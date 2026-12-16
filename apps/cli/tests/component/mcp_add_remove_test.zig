@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const headless = @import("metacodes-runner").headless;
 const core = @import("test_core");
@@ -157,7 +157,7 @@ test "L2 mcp add writes a stdio server a new session connects; every other key s
     var session_arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer session_arena.deinit();
     const sa = session_arena.allocator();
-    const config = cc.parseArgsForTest(&.{ "metacodes", "--permission", "bypassPermissions", "--base-url", (try sa.dupeZ(u8, url)).ptr }, sa);
+    const config = cli_args.parse(&.{ "metacodes", "--permission", "bypassPermissions", "--base-url", (try sa.dupeZ(u8, url)).ptr }, sa);
     try testing.expect(config.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(sa, .{});
     defer io_rt.deinit();

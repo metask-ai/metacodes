@@ -17,6 +17,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const startup = @import("metacodes-runner").startup;
 const routing = @import("metacodes-runner").routing;
@@ -61,7 +62,7 @@ test "L2: --provider/--channel/--offer parse into Config" {
         "--offer",
         "offer-0123456789abcdef0123456789abcdef",
     };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     defer a.free(config.provider_profile.?);
     defer a.free(config.provider_channel.?);
     defer a.free(config.provider_offer.?);

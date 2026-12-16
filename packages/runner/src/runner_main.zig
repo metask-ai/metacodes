@@ -47,25 +47,24 @@ pub fn main(init: std.process.Init) !void {
         printHelp();
         std.process.exit(0);
     }
-    startup.recordForwardedCommand(allocator);
+    @import("metacodes-base").app.invocation.recordForwardedCommand(allocator);
     @import("feedback.zig").build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
     const directories = launch.Directories.parse(argv);
-    startup.begin(directories);
-    if (kernel_commands.run(init, allocator, directories)) |code| {
-        std.process.exit(code);
-    }
     try startup.start(init, directories, .{
         .printHelp = printHelp,
         .printHelpAll = printHelp,
-        .unsupportedSession = unsupportedSession,
+        .host = .{ .headless = .{
+            .command = kernel_commands.run,
+            .unsupportedSession = unsupportedSession,
+        } },
     });
 }
 
 fn printHelp() void {
-    startup.dumpWrite(help);
+    launch.dumpWrite(help);
 }
 
-fn unsupportedSession(mode: startup.SessionMode) []const u8 {
+fn unsupportedSession(mode: launch.SessionMode) []const u8 {
     return switch (mode) {
         .serve => "serve belongs to `metacodes`; metacodes-runner runs one prompt",
         .web => "--web belongs to `metacodes`; metacodes-runner runs one prompt",

@@ -3,7 +3,7 @@
 //! These tests prove declaration -> resolver -> Client request header wiring.
 
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const core = @import("test_core");
 
 test "L2 auth: --auth-precedence parses into Config" {
@@ -13,6 +13,6 @@ test "L2 auth: --auth-precedence parses into Config" {
         "--auth-precedence",
         "oauth-first",
     };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     try std.testing.expectEqual(core.types_mod.AuthPrecedence.oauth_first, config.auth_precedence);
 }

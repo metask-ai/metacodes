@@ -228,3 +228,34 @@ test "a FIFO named as the launcher is turned away without waiting for a writer (
     }
     try testing.expectEqualStrings("metacodes", commandName(testing.allocator, .{ .launcher = fifo, .argv0 = exe, .self_exe = exe }));
 }
+
+pub fn recordInvocation(argv: []const [:0]const u8) void {
+    started_as = if (argv.len > 0) argv[0] else null;
+}
+
+/// Argv[0], recorded by `main` for `invokedCommand`.
+var started_as: ?[]const u8 = null;
+
+var forwarded_as: ?[]const u8 = null;
+
+pub fn recordForwardedCommand(allocator: std.mem.Allocator) void {
+    const paths = @import("platform").paths;
+    const name = allocator.dupe(u8, paths.invokedCommandEnv() orelse return) catch return;
+    const accepted = nameOf(name) orelse return;
+    if (accepted.len == name.len) forwarded_as = name;
+}
+
+/// The command the user ran (`metacodes-dev` for a side-by-side development
+/// install), for the hints that tell them what to run next: a hint naming
+/// another install's command signs in that install, not this one (#482).
+/// Resolved only when a hint is printed; `scratch` holds the launcher while
+/// it is checked.
+pub fn invokedCommand(scratch: std.mem.Allocator) []const u8 {
+    if (forwarded_as) |name| return name;
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return commandName(scratch, .{
+        .launcher = @import("platform").paths.launcherEnv(),
+        .argv0 = started_as,
+        .self_exe = @import("platform").paths.selfExeRealPath(&exe_buf),
+    });
+}

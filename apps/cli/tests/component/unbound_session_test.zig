@@ -21,7 +21,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const startup = @import("metacodes-runner").startup;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -164,7 +164,7 @@ fn unboundApp(case: *Case, io: std.Io, base_url: []const u8) !*App {
 /// empty key, keeps from being sent.
 fn unboundAppWithKey(case: *Case, io: std.Io, base_url: []const u8, key: []const u8) !*App {
     const a = case.arena();
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--base-url", (try a.dupeZ(u8, base_url)).ptr }, a);
+    var config = cli_args.parse(&.{ "metacodes", "--base-url", (try a.dupeZ(u8, base_url)).ptr }, a);
     try testing.expect(config.parse_error == null);
     config.state_root = case.state;
     return App.initWithOptions(testing.allocator, io, config, key, .{
@@ -287,7 +287,7 @@ test "unbound: a durable /model choice binds the session, opens its directory, a
     try testing.expectEqual(@as(usize, 0), server.requestCount());
 
     // The next plain start resolves the stored default to DeepSeek.
-    var next = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var next = cli_args.parse(&.{"metacodes"}, a);
     next.state_root = case.state;
     try testing.expect(startup.applyStoredDefault(&next, a, null));
     try testing.expectEqualStrings("deepseek", next.resolved_provider_id orelse "");

@@ -128,8 +128,8 @@ macOS 套件设 `METACODES_TEST_REQUIRE_TLS=1`,缺工具也算失败。Windows �
 (`tls_front.zig` 的 `WINDOWS_SKIP_REASON`):被测的 TLS 客户端是各平台同一份
 `std.crypto.tls`,由 Linux 和 macOS 覆盖。
 
-组件测试按「用到的最高一层」放:用到 cli 的(`cc` 里来自 `apps/cli/src` 的声明、`main.zig`
-里的 `parseArgsForTest` 等函数,或经 `METACODES_TEST_CLI_BIN` 只测 CLI 自身的 help、preset)放
+组件测试按「用到的最高一层」放:用到 cli 的(`cc` 里来自 `apps/cli/src` 的声明、`cli_arguments.zig`
+里绑定 CLI 帮助输出的运行器参数解析器,或经 `METACODES_TEST_CLI_BIN` 只测 CLI 自身的 help、preset)放
 `apps/cli/tests/component/`,其余留在 `tests/component/`。`tests/component/`、`tests/integration/`、
 `tests/contract/` 和 `tests/helpers/` 用 `@import("test_core")`,根是 `tests/helpers/test_core.zig`,只经
 `metacodes-internal` 导出内核侧的名字,编译不依赖 `apps/cli/`。测运行器(`packages/runner`,headless 运行、stream-json 输出、App 启动)的用例同样放 `tests/component/`,经 `@import("test_runner")`(根是 `tests/helpers/test_runner.zig`)取运行器的名字,它和 `test_core` 共用同一份 `metacodes-internal`。要看整个进程的行为(信号、启动时的拒绝、落盘的账本)时,用例经环境变量

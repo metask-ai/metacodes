@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const platform = @import("platform");
@@ -107,7 +107,7 @@ const Session = struct {
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
         const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions", "--base-url", "http://127.0.0.1:1/v1/messages" };
-        var config = cc.parseArgsForTest(&argv, a);
+        var config = cli_args.parse(&argv, a);
         try std.testing.expect(config.parse_error == null);
         config.mcp_connect = mode;
         self.io_rt = platform.signal.threadedIo(a, .{});

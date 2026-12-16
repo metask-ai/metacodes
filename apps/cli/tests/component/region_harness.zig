@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const ppaths = @import("platform").paths;
 pub const vterm = @import("vterm.zig");
 
@@ -70,7 +71,7 @@ pub const AppFixture = struct {
         self.guards[2] = try EnvGuard.set(gpa, "METACODES_KG_AUTOSTART", "0");
         errdefer self.guards[2].restore();
 
-        const config = cc.parseArgsForTest(argv, arena);
+        const config = cli_args.parse(argv, arena);
         if (config.parse_error != null) return error.TestUnexpectedResult;
         self.io_rt = @import("platform").signal.threadedIo(arena, .{});
         errdefer self.io_rt.deinit();
