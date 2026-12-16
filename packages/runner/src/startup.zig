@@ -146,6 +146,26 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{parse_err});
         std.process.exit(2);
     }
+    if (config.show_version) {
+        // `--json` is the headless output flag; with `--version` it selects the
+        // build identity document (doc/API.md, CLI surface).
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        const info = version_info.BuildInfo.fromOptions(build_options);
+        const render: *const fn (*std.Io.Writer, []const u8, version_info.BuildInfo) std.Io.Writer.Error!void =
+            if (config.json_output)
+                version_info.writeJson
+            else if (config.verbose)
+                version_info.writeText
+            else
+                version_info.writeShort;
+        render(&out.writer, VERSION, info) catch |err| {
+            std.debug.print("error: cannot render --version ({s})\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        dumpWrite(out.written());
+        return;
+    }
     // The web surface's bind address and token (#252/#253): environment
     // fallbacks and the non-loopback refusal, before anything starts.
     if (resolveWebSurface(&config, .{
@@ -225,27 +245,6 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
             std.debug.print("error: a teammate key requires a named provider and channel\n", .{});
             std.process.exit(2);
         }
-    }
-
-    if (config.show_version) {
-        // `--json` is the headless output flag; with `--version` it selects the
-        // build identity document (doc/API.md, CLI surface).
-        var out: std.Io.Writer.Allocating = .init(allocator);
-        defer out.deinit();
-        const info = version_info.BuildInfo.fromOptions(build_options);
-        const render: *const fn (*std.Io.Writer, []const u8, version_info.BuildInfo) std.Io.Writer.Error!void =
-            if (config.json_output)
-                version_info.writeJson
-            else if (config.verbose)
-                version_info.writeText
-            else
-                version_info.writeShort;
-        render(&out.writer, VERSION, info) catch |err| {
-            std.debug.print("error: cannot render --version ({s})\n", .{@errorName(err)});
-            std.process.exit(1);
-        };
-        dumpWrite(out.written());
-        return;
     }
 
     // The state root, after `--version` (which needs no state) and before
