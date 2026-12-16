@@ -105,3 +105,6 @@ jobs:
       - name: Tests
         working-directory: apps/cli/tui-rs
         run: cargo test --locked --no-fail-fast --lib --bins --test windows_paths --test windows_home --test windows_newline
+      - name: Tests (crossterm console input)
+        working-directory: apps/cli/tui-rs
+        run: cargo test --locked --manifest-path third_party/crossterm/Cargo.toml --lib unknown_input_record
