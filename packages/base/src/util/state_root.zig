@@ -160,7 +160,7 @@ fn resolveRaw(inputs: Inputs, buf: []u8) Error!RawResolved {
         if (try manifestRoot(prefix, buf)) |path| return .{ .path = path, .source = .install };
     };
     var home_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const home_input = if (is_windows) platform.paths.windowsHomeFrom(inputs.home, null, &home_buf) else inputs.home;
+    const home_input = if (is_windows) platform.paths.windowsHomeFrom(inputs.home, null, null, null, &home_buf) else inputs.home;
     const home = nonEmpty(home_input) orelse return error.NoStateRoot;
     return .{ .path = try joinInto(buf, &.{ home, default_dir_name }), .source = .home };
 }

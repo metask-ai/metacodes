@@ -782,7 +782,7 @@ fn envValue(environ: ?*const std.process.Environ.Map, name: []const u8) ?[]const
 
 fn homeValueFor(comptime windows: bool, environ: ?*const std.process.Environ.Map, out: []u8) ?[]const u8 {
     if (!windows) return envValue(environ, "HOME");
-    return @import("platform").paths.windowsHomeFrom(envValue(environ, "HOME"), envValue(environ, "USERPROFILE"), out);
+    return @import("platform").paths.windowsHomeFrom(envValue(environ, "HOME"), envValue(environ, "USERPROFILE"), envValue(environ, "HOMEDRIVE"), envValue(environ, "HOMEPATH"), out);
 }
 
 fn envSet(environ: ?*const std.process.Environ.Map, name: []const u8) bool {

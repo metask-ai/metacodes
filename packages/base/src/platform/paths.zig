@@ -33,6 +33,8 @@ fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
 var home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var userprofile_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var home_resolved_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var homedrive_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var homepath_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var temp_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var state_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var sessions_dir_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
@@ -51,7 +53,7 @@ fn envNonEmptyW(name: [*:0]const u16, out: []u8) ?[]const u8 {
 }
 extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;
 
-pub fn windowsHomeFrom(home: ?[]const u8, userprofile: ?[]const u8, out: []u8) ?[]const u8 {
+pub fn windowsHomeFrom(home: ?[]const u8, userprofile: ?[]const u8, homedrive: ?[]const u8, homepath: ?[]const u8, out: []u8) ?[]const u8 {
     if (home) |h| {
         if (h.len > 0) {
             if (isWindowsNativeAbsolute(h)) return h;
@@ -59,8 +61,13 @@ pub fn windowsHomeFrom(home: ?[]const u8, userprofile: ?[]const u8, out: []u8) ?
         }
     }
     if (userprofile) |u| if (u.len > 0) return u;
-    if (home) |h| if (h.len > 0) return h;
-    return null;
+    const drive = homedrive orelse "";
+    const path = homepath orelse "";
+    if (drive.len == 0 or path.len == 0 or drive.len + path.len > out.len) return null;
+    @memcpy(out[0..drive.len], drive);
+    @memcpy(out[drive.len .. drive.len + path.len], path);
+    const composed = out[0 .. drive.len + path.len];
+    return if (isWindowsNativeAbsolute(composed)) composed else null;
 }
 
 fn isWindowsSeparator(c: u8) bool {
@@ -102,13 +109,15 @@ fn msysHomeToWindows(s: []const u8, out: []u8) ?[]const u8 {
     return out[0..len];
 }
 
-/// 用户 home 目录。POSIX=$HOME;Windows=windowsHomeFrom($HOME, $USERPROFILE),UTF-8。
+/// 用户 home 目录。POSIX=$HOME;Windows=windowsHomeFrom($HOME, $USERPROFILE, $HOMEDRIVE, $HOMEPATH),UTF-8。
 /// 返回 null=均未设(调用方决定 error.NoHome / 兜底)。
 pub fn homeDir() ?[]const u8 {
     if (is_windows) {
         const home = envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("HOME"), &home_utf8);
         const profile = envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("USERPROFILE"), &userprofile_utf8);
-        return windowsHomeFrom(home, profile, &home_resolved_utf8);
+        const drive = envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("HOMEDRIVE"), &homedrive_utf8);
+        const path = envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("HOMEPATH"), &homepath_utf8);
+        return windowsHomeFrom(home, profile, drive, path, &home_resolved_utf8);
     }
     return envNonEmpty("HOME");
 }
@@ -178,6 +187,23 @@ pub fn envOwnedZ(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[
     const value = std.mem.span(raw);
     if (value.len == 0) return null;
     return try gpa.dupeZ(u8, value);
+}
+
+pub fn envIsSet(name: []const u8) bool {
+    if (is_windows) {
+        var wname: [256:0]u16 = undefined;
+        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return false;
+        if (wlen >= wname.len) return false;
+        wname[wlen] = 0;
+        var probe: [1]u16 = undefined;
+        return GetEnvironmentVariableW(&wname, &probe, 0) > 1;
+    }
+    var zname: [256:0]u8 = undefined;
+    if (name.len >= zname.len) return false;
+    @memcpy(zname[0..name.len], name);
+    zname[name.len] = 0;
+    const raw = std.c.getenv(zname[0..name.len :0].ptr) orelse return false;
+    return raw[0] != 0;
 }
 
 pub const invoked_command_env_name = "METACODES_INVOKED_COMMAND";
@@ -586,36 +612,46 @@ test "selfExeRealPath of the real test binary is an existing absolute path" {
 test "W-P1-08 windowsHomeFrom: native paths as is, MSYS drive forms converted, else USERPROFILE, else HOME" {
     var out: [std.fs.max_path_bytes]u8 = undefined;
     const profile = "C:\\profile";
-    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("C:\\home\\a", profile, &out).?);
-    try std.testing.expectEqualStrings("c:\\home\\a", windowsHomeFrom("c:\\home\\a", profile, &out).?);
-    try std.testing.expectEqualStrings("c:/home/a", windowsHomeFrom("c:/home/a", profile, &out).?);
-    try std.testing.expectEqualStrings("\\\\srv\\share\\a", windowsHomeFrom("\\\\srv\\share\\a", profile, &out).?);
-    try std.testing.expectEqualStrings("//srv/share/a", windowsHomeFrom("//srv/share/a", profile, &out).?);
-    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/c/home/a", profile, &out).?);
-    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/C/home/a", profile, &out).?);
-    try std.testing.expectEqualStrings("C:\\", windowsHomeFrom("/c", profile, &out).?);
-    try std.testing.expectEqualStrings("C:\\", windowsHomeFrom("/c/", profile, &out).?);
-    try std.testing.expectEqualStrings("D:\\", windowsHomeFrom("/d", profile, &out).?);
-    try std.testing.expectEqualStrings("E:\\x", windowsHomeFrom("/cygdrive/e/x", profile, &out).?);
-    try std.testing.expectEqualStrings("C:\\", windowsHomeFrom("/cygdrive/c", profile, &out).?);
-    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/cygdrive/c/home/a", profile, &out).?);
-    try std.testing.expectEqualStrings(profile, windowsHomeFrom("/cygdrive/1", profile, &out).?);
-    try std.testing.expectEqualStrings(profile, windowsHomeFrom("/home/a", profile, &out).?);
-    try std.testing.expectEqualStrings(profile, windowsHomeFrom("/ab/c", profile, &out).?);
-    try std.testing.expectEqualStrings(profile, windowsHomeFrom("relative\\path", profile, &out).?);
-    try std.testing.expectEqualStrings(profile, windowsHomeFrom("", profile, &out).?);
-    try std.testing.expectEqualStrings(profile, windowsHomeFrom(null, profile, &out).?);
-    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/c/home/a", "", &out).?);
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("C:\\home\\a", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("c:\\home\\a", windowsHomeFrom("c:\\home\\a", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("c:/home/a", windowsHomeFrom("c:/home/a", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("\\\\srv\\share\\a", windowsHomeFrom("\\\\srv\\share\\a", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("//srv/share/a", windowsHomeFrom("//srv/share/a", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/c/home/a", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/C/home/a", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("C:\\", windowsHomeFrom("/c", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("C:\\", windowsHomeFrom("/c/", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("D:\\", windowsHomeFrom("/d", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("E:\\x", windowsHomeFrom("/cygdrive/e/x", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("C:\\", windowsHomeFrom("/cygdrive/c", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/cygdrive/c/home/a", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom("/cygdrive/1", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom("/home/a", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom("/ab/c", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom("relative\\path", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom("", profile, null, null, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom(null, profile, null, null, &out).?);
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/c/home/a", "", null, null, &out).?);
 }
 
-test "W-P1-08 windowsHomeFrom: without USERPROFILE the original HOME is kept, and nothing gives null" {
+test "W-P1-08 windowsHomeFrom: /home/a without USERPROFILE is an error unless HOMEDRIVE+HOMEPATH complete it" {
     var out: [std.fs.max_path_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("/home/a", windowsHomeFrom("/home/a", null, &out).?);
-    try std.testing.expectEqualStrings("relative\\path", windowsHomeFrom("relative\\path", "", &out).?);
-    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/c/home/a", null, &out).?);
-    try std.testing.expect(windowsHomeFrom("", null, &out) == null);
-    try std.testing.expect(windowsHomeFrom("", "", &out) == null);
-    try std.testing.expect(windowsHomeFrom(null, null, &out) == null);
+    try std.testing.expect(windowsHomeFrom("/home/a", null, null, null, &out) == null);
+    try std.testing.expectEqualStrings("C:\\Users\\u", windowsHomeFrom("/home/a", null, "C:", "\\Users\\u", &out).?);
+}
+
+test "W-P1-08 windowsHomeFrom: a relative HOME without USERPROFILE is an error unless HOMEDRIVE+HOMEPATH complete it" {
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expect(windowsHomeFrom("relative\\path", null, null, null, &out) == null);
+    try std.testing.expectEqualStrings("C:\\Users\\u", windowsHomeFrom("relative\\path", "", "C:", "\\Users\\u", &out).?);
+}
+
+test "W-P1-08 windowsHomeFrom: without USERPROFILE, HOMEDRIVE+HOMEPATH must form a native path, else null" {
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("C:\\Users\\u", windowsHomeFrom(null, null, "C:", "\\Users\\u", &out).?);
+    try std.testing.expect(windowsHomeFrom(null, null, "C:", "Users\\u", &out) == null);
+    try std.testing.expect(windowsHomeFrom("", null, null, "\\Users\\u", &out) == null);
+    try std.testing.expect(windowsHomeFrom("", "", "", "", &out) == null);
 }
 
 fn putEnvForTest(name: [:0]const u8, value: ?[]const u8) !void {
@@ -647,4 +683,13 @@ test "W-P0-05 envOwnedZ: a set variable comes back as UTF-8, an empty or unset o
     try std.testing.expect((try envOwnedZ(std.testing.allocator, "METACODES_TEST_ENV_OWNED")) == null);
     try putEnvForTest("METACODES_TEST_ENV_OWNED", null);
     try std.testing.expect((try envOwnedZ(std.testing.allocator, "METACODES_TEST_ENV_OWNED")) == null);
+}
+
+test "envIsSet: an empty variable is unset, a set non-empty one is set" {
+    try putEnvForTest("METACODES_TEST_ENV_SET", "");
+    try std.testing.expect(!envIsSet("METACODES_TEST_ENV_SET"));
+    try putEnvForTest("METACODES_TEST_ENV_SET", "C:\\x.json");
+    try std.testing.expect(envIsSet("METACODES_TEST_ENV_SET"));
+    try putEnvForTest("METACODES_TEST_ENV_SET", null);
+    try std.testing.expect(!envIsSet("METACODES_TEST_ENV_SET"));
 }

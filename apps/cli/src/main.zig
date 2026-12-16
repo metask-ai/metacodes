@@ -2,6 +2,7 @@ const std = @import("std");
 const model_name = @import("metacodes-base").api.model_name;
 const builtin = @import("builtin");
 const platform_term = @import("platform").terminal;
+const platform_paths = @import("platform").paths;
 const terminal_prompt = @import("app/terminal_prompt.zig");
 const pfs = @import("platform").fs;
 const process_startup = @import("metacodes-base").app.startup;
@@ -1715,7 +1716,7 @@ const readLine = terminal_prompt.readLine;
 fn logoutThroughKernel(account: AccountCommand, provider: []const u8) u8 {
     const allocator = account.allocator;
     const state_dir = account.state_dir;
-    if (std.ascii.eqlIgnoreCase(provider, "metask") and state_dir.len == 0 and std.c.getenv("METACODES_AUTH_FILE") == null and std.c.getenv("METACODES_OAUTH_DIR") == null) {
+    if (metaskStateRootMissing(provider, state_dir)) {
         std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
         return 1;
     }
@@ -2271,4 +2272,19 @@ test {
     _ = &@import("daemon/serve.zig"); // U10-D
     _ = &@import("daemon/serve_multi.zig"); // U10-C:强制编译分析(否则死代码藏编译错)
     _ = &@import("daemon/uds.zig"); // U10-B:UDS+NDJSON 绑定
+}
+
+fn metaskStateRootMissing(provider: []const u8, state_dir: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(provider, "metask") and state_dir.len == 0 and !platform_paths.envIsSet("METACODES_AUTH_FILE") and !platform_paths.envIsSet("METACODES_OAUTH_DIR");
+}
+
+test "logout: an empty METACODES_AUTH_FILE or METACODES_OAUTH_DIR is unset, a set one names a credential location" {
+    const paths = @import("platform").paths;
+    paths.setEnv("METACODES_AUTH_FILE", "");
+    paths.setEnv("METACODES_OAUTH_DIR", "");
+    defer paths.unsetEnv("METACODES_AUTH_FILE");
+    defer paths.unsetEnv("METACODES_OAUTH_DIR");
+    try std.testing.expect(metaskStateRootMissing("metask", ""));
+    paths.setEnv("METACODES_AUTH_FILE", "/custom/auth.json");
+    try std.testing.expect(!metaskStateRootMissing("metask", ""));
 }

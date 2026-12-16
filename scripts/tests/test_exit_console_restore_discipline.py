@@ -26,7 +26,6 @@ ALLOWED_EXITS = {
 
 
 def code_lines(text: str):
-    """Yield (line number, line) for lines outside test blocks, with comments dropped."""
     depth = 0
     test_depth: int | None = None
     for number, line in enumerate(text.splitlines(), start=1):
