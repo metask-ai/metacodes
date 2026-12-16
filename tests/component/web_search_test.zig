@@ -373,3 +373,143 @@ test "L2: an OpenAI Chat Completions route searches through its gateway's Messag
 test "L2: an OpenAI Responses route searches through its gateway's Messages endpoint" {
     try expectSearchThroughGatewayMessages(.responses, "/v1/responses", RESPONSES_WEB_SEARCH_CALL_SSE, RESPONSES_FINAL_SSE);
 }
+
+const MAIN_WEB_SEARCH_CALL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_search\",\"name\":\"WebSearch\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"zig language\\\"}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const MAIN_FINAL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"answered without searching\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const SEARCH_UNAVAILABLE_BODY = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"search backend busy\"}}";
+
+const ScriptedGate = struct {
+    answers: []const bool,
+    asked: usize = 0,
+    bounds: [8]cc.request_gate.RequestBound = undefined,
+
+    fn gate(self: *ScriptedGate) cc.request_gate.Gate {
+        return .{ .ctx = @ptrCast(self), .allows_fn = unbounded, .allows_request_fn = bounded };
+    }
+
+    fn unbounded(raw: *anyopaque) bool {
+        return bounded(raw, .{ .max_input_tokens = std.math.maxInt(u64), .max_output_tokens = std.math.maxInt(u64) });
+    }
+
+    fn bounded(raw: *anyopaque, bound: cc.request_gate.RequestBound) bool {
+        const self: *ScriptedGate = @ptrCast(@alignCast(raw));
+        if (self.asked < self.bounds.len) self.bounds[self.asked] = bound;
+        const answer = self.asked < self.answers.len and self.answers[self.asked];
+        self.asked += 1;
+        return answer;
+    }
+};
+
+const GatedSearchRun = struct {
+    srv: *harness.MockServer,
+    stop_reason: cc.agent_loop.StopReason,
+
+    fn searchRequests(self: GatedSearchRun) usize {
+        var n: usize = 0;
+        for (0..self.srv.requestCount()) |i| {
+            if (std.mem.indexOf(u8, self.srv.requestAt(i).?.body(), "web_search_20250305") != null) n += 1;
+        }
+        return n;
+    }
+
+    fn lastBody(self: GatedSearchRun) []const u8 {
+        return self.srv.requestAt(self.srv.requestCount() - 1).?.body();
+    }
+};
+
+fn runGatedSearch(gate: *ScriptedGate, srv: *harness.MockServer) !GatedSearchRun {
+    const a = std.testing.allocator;
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var registry = try cc.agent_job_registry.AgentJobRegistry.init(std.heap.c_allocator, "test-key", url, "claude-3-5-haiku-20241022", .anthropic);
+    defer registry.deinit();
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = makeClient(a, io_runtime.io(), url);
+    defer client.deinit();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "search the web for zig");
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const tool_defs = try cc.tools.toToolDefinitions(a);
+    defer a.free(tool_defs);
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+
+    const result = try cc.agent_loop.run(&conv, client.provider(), tool_defs, &perm, .{
+        .max_turns = 4,
+        .agent_jobs = &registry,
+        .request_gate = gate.gate(),
+    }, &be, a);
+    return .{ .srv = srv, .stop_reason = result.stop_reason };
+}
+
+fn expectRefusedSearchResult(run: GatedSearchRun) !void {
+    const body = run.lastBody();
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tool_use_id\":\"toolu_search\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"is_error\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "request gate refused") != null);
+}
+
+test "L2: a request gate that refuses WebSearch's request keeps it off the wire and the Run goes on" {
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ MAIN_WEB_SEARCH_CALL_SSE, MAIN_FINAL_SSE }, 0);
+    defer srv.stop();
+    var gate = ScriptedGate{ .answers = &.{ true, false, true } };
+    const run = try runGatedSearch(&gate, srv);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, run.stop_reason);
+    try std.testing.expectEqual(@as(usize, 3), gate.asked);
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), run.searchRequests());
+    try expectRefusedSearchResult(run);
+}
+
+test "L2: a request gate is asked before WebSearch's retry and a refused retry is not sent" {
+    var srv = try harness.MockServer.startHttpCassette(
+        &[_][]const u8{ MAIN_WEB_SEARCH_CALL_SSE, SEARCH_UNAVAILABLE_BODY, MAIN_FINAL_SSE },
+        &[_][]const u8{ "HTTP/1.1 200 OK", "HTTP/1.1 503 Service Unavailable", "HTTP/1.1 200 OK" },
+    );
+    defer srv.stop();
+    var gate = ScriptedGate{ .answers = &.{ true, true, false, true } };
+    const run = try runGatedSearch(&gate, srv);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, run.stop_reason);
+    try std.testing.expectEqual(@as(usize, 4), gate.asked);
+    try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 1), run.searchRequests());
+    try expectRefusedSearchResult(run);
+}
+
+test "L2: a request gate counts WebSearch's request with that request's bound" {
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ MAIN_WEB_SEARCH_CALL_SSE, WEB_SEARCH_SSE, MAIN_FINAL_SSE }, 0);
+    defer srv.stop();
+    var gate = ScriptedGate{ .answers = &.{ true, true, true } };
+    const run = try runGatedSearch(&gate, srv);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, run.stop_reason);
+    try std.testing.expectEqual(@as(usize, 3), gate.asked);
+    try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 1), run.searchRequests());
+    const search = srv.requestAt(1).?;
+    try std.testing.expect(std.mem.indexOf(u8, search.body(), "web_search_20250305") != null);
+    const sent_max_tokens = try std.fmt.parseInt(u64, search.jsonField("max_tokens") orelse return error.MaxTokensMissing, 10);
+    try std.testing.expectEqual(sent_max_tokens, gate.bounds[1].max_output_tokens);
+    try std.testing.expect(gate.bounds[1].max_input_tokens > 0);
+    try std.testing.expect(gate.bounds[1].max_input_tokens < gate.bounds[0].max_input_tokens);
+    try std.testing.expect(std.mem.indexOf(u8, run.lastBody(), "Web search results for query") != null);
+}
