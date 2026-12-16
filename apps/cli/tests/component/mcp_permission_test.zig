@@ -321,10 +321,10 @@ test "L2 #473 default asks before an MCP tool runs: allow_once runs it, deny_onc
     try expectCase(.{ .mode = "default", .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
 }
 
-test "L2 #473 acceptEdits and auto ask before an MCP tool runs" {
+test "L2 #473 acceptEdits asks before an MCP tool runs; auto runs it without asking" {
     try expectCase(.{ .mode = "acceptEdits", .asks = true, .runs = true });
-    try expectCase(.{ .mode = "auto", .asks = true, .runs = true });
-    try expectCase(.{ .mode = "auto", .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
+    try expectCase(.{ .mode = "acceptEdits", .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
+    try expectCase(.{ .mode = "auto", .asks = false, .runs = true });
 }
 
 test "L2 #473 dontAsk denies an MCP tool without asking; bypassPermissions runs it without asking" {

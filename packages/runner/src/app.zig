@@ -985,6 +985,7 @@ pub const App = struct {
         const app = try allocator.create(App);
         errdefer allocator.destroy(app);
         var active_config = config;
+        if (!config.permission_mode_explicit) active_config.permission_mode = @import("metacodes-internal").permission.settings.startupMode(null);
         active_config.preview = try @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview);
 
         const state_root_default = if (active_config.state_root.len == 0)
@@ -1049,7 +1050,7 @@ pub const App = struct {
             .api_client = client_mod.Client.initWithBaseUrl(allocator, io, api_key, config.model, config.base_url),
             .tool_defs = &.{}, // 占位，下面重建
             .tool_defs_arena = std.heap.ArenaAllocator.init(allocator),
-            .permission_ctx = permission_mod.createContext(config.permission_mode, allocator),
+            .permission_ctx = permission_mod.createContext(active_config.permission_mode, allocator),
             .abort = AbortSignal.init(),
             .skills = SkillSet.init(allocator),
             .skill_runtime = skill_cli_adapter.Runtime.init(allocator, io),
@@ -1421,6 +1422,11 @@ pub const App = struct {
         app.loadSettings() catch |err| {
             @import("metacodes-internal").util.log.debug("permission", "no settings loaded: {s}", .{@errorName(err)});
         };
+        if (!app.config.permission_mode_explicit) {
+            const startup = @import("metacodes-internal").permission.settings.startupMode(if (app.settings) |*merged| merged else null);
+            app.config.permission_mode = startup;
+            app.setPermMode(startup);
+        }
 
         // 初始化 job registry
         app.jobs = JobRegistry.init(allocator) catch |err| blk: {
@@ -5762,10 +5768,15 @@ pub const App = struct {
     /// 逐级建 `{home}/.metacodes/projects/<hash>`(Linus H1)。best-effort:失败静默
     /// (下游 writeIdPointer 会 log.warn;此处仅尽量把目录建出来)。
     /// Shift+Tab 的纯状态机:当前 mode → 下一个 mode。
-    /// 循环档(default/acceptEdits)两者轮转;非循环档(bypass/auto/dont_ask)→ default。
+    /// 循环档(default/acceptEdits/bypassPermissions)轮转;bypassPermissions 被 settings 禁用时跳过;非循环档(auto/dont_ask)→ default。
     /// 抽成纯函数让状态机可纯单测(不构造 App),cyclePermMode 只做副作用接线。
-    pub fn nextPermMode(mode: types.PermissionMode) types.PermissionMode {
-        return @import("metacodes-base").util.permission_mode.nextInteractive(mode);
+    pub fn nextPermMode(mode: types.PermissionMode, bypass_allowed: bool) types.PermissionMode {
+        return switch (mode) {
+            .default, .prompt => .accept_edits,
+            .accept_edits => if (bypass_allowed) .bypass_permissions else .default,
+            .bypass_permissions, .bypass => .default,
+            .auto, .dont_ask => .default,
+        };
     }
 
     /// **当前权限模式的单一运行时真理源(U2 S2)**:permission_ctx.mode(atomic load)。
@@ -5788,9 +5799,9 @@ pub const App = struct {
         app.permission_ctx.setMode(to);
     }
 
-    /// Shift+Tab:循环权限模式 default → acceptEdits → default。
+    /// Shift+Tab:循环权限模式 default → acceptEdits → bypassPermissions → default。
     pub fn cyclePermMode(app: *App) void {
-        app.setPermMode(nextPermMode(app.permMode()));
+        app.setPermMode(nextPermMode(app.permMode(), app.permission_ctx.modeAllowed(.bypass_permissions)));
     }
 
     pub fn sessionRoute(app: *const App) inputs.Route {
@@ -6236,7 +6247,7 @@ pub const App = struct {
         const home: ?[]const u8 = @import("metacodes-internal").platform.paths.homeDir();
 
         const ms = try loader.load(app.allocator, .{
-            .managed = null,
+            .managed = app.config.managed_settings_path,
             .cli = app.config.settings_path,
             .project_root = app.project_dir,
             .home = home,
@@ -7766,22 +7777,26 @@ test "App init/deinit" {
     _ = App;
 }
 
-test "nextPermMode: Shift+Tab 循环状态机" {
-    // 循环档两者轮转:default → acceptEdits → default(plan 模式已移除)。
-    // 此前只有慢 PTY(test_mode_commit T08)覆盖;下沉成纯单测。
-    try std.testing.expectEqual(types.PermissionMode.accept_edits, App.nextPermMode(.default));
-    try std.testing.expectEqual(types.PermissionMode.default, App.nextPermMode(.accept_edits));
-    // prompt 别名等价 default → acceptEdits。
-    try std.testing.expectEqual(types.PermissionMode.accept_edits, App.nextPermMode(.prompt));
-    // 非循环档(bypass/auto/dont_ask)→ default(对齐 cc:从特殊模式按一次回循环起点)。
-    try std.testing.expectEqual(types.PermissionMode.default, App.nextPermMode(.bypass_permissions));
-    try std.testing.expectEqual(types.PermissionMode.default, App.nextPermMode(.bypass));
-    try std.testing.expectEqual(types.PermissionMode.default, App.nextPermMode(.auto));
-    try std.testing.expectEqual(types.PermissionMode.default, App.nextPermMode(.dont_ask));
-    // 两步回到起点(完整一圈)。
+test "nextPermMode: Shift+Tab cycles default, acceptEdits, bypassPermissions" {
+    try std.testing.expectEqual(types.PermissionMode.accept_edits, App.nextPermMode(.default, true));
+    try std.testing.expectEqual(types.PermissionMode.bypass_permissions, App.nextPermMode(.accept_edits, true));
+    try std.testing.expectEqual(types.PermissionMode.default, App.nextPermMode(.bypass_permissions, true));
+    try std.testing.expectEqual(types.PermissionMode.accept_edits, App.nextPermMode(.prompt, true));
+    try std.testing.expectEqual(types.PermissionMode.default, App.nextPermMode(.bypass, true));
+    try std.testing.expectEqual(types.PermissionMode.default, App.nextPermMode(.auto, true));
+    try std.testing.expectEqual(types.PermissionMode.default, App.nextPermMode(.dont_ask, true));
     try std.testing.expectEqual(
         types.PermissionMode.default,
-        App.nextPermMode(App.nextPermMode(.default)),
+        App.nextPermMode(App.nextPermMode(App.nextPermMode(.default, true), true), true),
+    );
+}
+
+test "nextPermMode: a disabled bypassPermissions is skipped" {
+    try std.testing.expectEqual(types.PermissionMode.default, App.nextPermMode(.accept_edits, false));
+    try std.testing.expectEqual(types.PermissionMode.accept_edits, App.nextPermMode(.default, false));
+    try std.testing.expectEqual(
+        types.PermissionMode.default,
+        App.nextPermMode(App.nextPermMode(.default, false), false),
     );
 }
 
@@ -8046,13 +8061,28 @@ test "U2 S2: permission_mode 单一源 — permMode 读 ctx,cyclePermMode 只写
     try std.testing.expectEqual(types.PermissionMode.default, app.permMode());
     app.cyclePermMode(); // default → accept_edits
     try std.testing.expectEqual(types.PermissionMode.accept_edits, app.permMode());
-    app.cyclePermMode(); // accept_edits → default
+    app.cyclePermMode();
+    try std.testing.expectEqual(types.PermissionMode.bypass_permissions, app.permMode());
+    app.cyclePermMode();
     try std.testing.expectEqual(types.PermissionMode.default, app.permMode());
 
     // task#14 修复机制:直写 permission_ctx.mode 的路径,permMode()=ctx 即时反映
     // (旧版靠 loop.zig sync-back 补 config,web 漏了它致 /state 陈旧)。
     app.permission_ctx.setMode(.auto);
     try std.testing.expectEqual(types.PermissionMode.auto, app.permMode()); // web /state 现在读这个,不陈旧
+}
+
+test "cyclePermMode: a disabled bypassPermissions is skipped" {
+    const settings_mod = @import("metacodes-internal").permission.settings;
+    var layers = [_]settings_mod.Layer{.{ .source = .user, .allow = &.{}, .ask = &.{}, .deny = &.{}, .disable_bypass_permissions_mode = true }};
+    var merged = settings_mod.MergedSettings{ .layers = &layers, .allocator = std.testing.allocator };
+    var app: App = undefined;
+    app.permission_ctx = permission_mod.createContext(.accept_edits, std.testing.allocator);
+    app.permission_ctx.settings = &merged;
+    app.cyclePermMode();
+    try std.testing.expectEqual(types.PermissionMode.default, app.permMode());
+    app.cyclePermMode();
+    try std.testing.expectEqual(types.PermissionMode.accept_edits, app.permMode());
 }
 
 test "U3 syncModelMirrors: 所有 model 镜像同步(含 swarm.model,Linus U3 抓的第7点)" {

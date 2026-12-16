@@ -226,7 +226,8 @@ fn command_line_permission_rules_come_first_and_the_settings_file_is_a_layer() {
     };
     cli.add_allowed("Read, Bash(git status) ,,");
     cli.add_disallowed("Bash(rm *)");
-    let places = PermissionPlaces::discover(dir.path(), None).with_cli(cli);
+    let mut places = PermissionPlaces::discover(dir.path(), None).with_cli(cli);
+    places.managed = None;
     let rules = places.load();
     assert_eq!(
         rules.allow,

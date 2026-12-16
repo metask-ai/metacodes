@@ -2505,9 +2505,10 @@ pub fn open_viewer(state: &mut UiState, now: Instant) -> Vec<Effect> {
     vec![Effect::Kernel(calls::Ask::Viewer)]
 }
 
-pub fn next_permission_mode(mode: &str) -> &'static str {
-    match mode {
-        "default" | "prompt" | "" => "accept_edits",
+pub fn next_permission_mode(mode: &str, bypass_allowed: bool) -> &'static str {
+    match reports::canonical_mode(mode) {
+        "default" => "accept_edits",
+        "acceptEdits" if bypass_allowed => "full_access",
         _ => "default",
     }
 }
@@ -3225,7 +3226,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
                 .as_deref()
                 .unwrap_or(&state.info.permission_mode);
             return vec![Effect::SetPermissionMode(
-                next_permission_mode(from).to_string(),
+                next_permission_mode(from, !state.info.bypass_disabled).to_string(),
             )];
         }
         KeyCode::Char('r') if ctrl => {
@@ -3371,6 +3372,13 @@ impl UiState {
     pub fn slash_menu(&self) -> Vec<complete::SlashCmd> {
         if !self.menus_visible() {
             return Vec::new();
+        }
+        let modes = complete::mode_argument_matches(self.composer.text());
+        if !modes.is_empty() {
+            return modes
+                .into_iter()
+                .filter(|c| c.enabled(self.preview))
+                .collect();
         }
         let rows: Vec<complete::SlashCmd> = self
             .skill_rows

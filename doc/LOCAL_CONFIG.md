@@ -487,6 +487,20 @@ in this file (`--key-env <NAME>`), or in its own key file
 The file sets nothing else either: it is not loaded into the environment, so
 tools and commands that metacodes runs do not see its values.
 
+## Permission mode at startup
+
+`.claude/settings.json` is not this file, and it is read for permissions only.
+Its `permissions.defaultMode` names the mode a start runs in when `--permission`
+is not given, and a `permissions.disableBypassPermissionsMode: true` in any of
+its layers keeps the start and `/mode` out of `bypassPermissions`. Without
+either, a start runs in `bypassPermissions`. A managed file
+(`/Library/Application Support/ClaudeCode/managed-settings.json` on macOS,
+`/etc/claude-code/managed-settings.json` on Linux) is the highest layer; Windows
+has no managed layer yet. A settings file that cannot be parsed starts in
+`default` with bypass off; an empty file, a file with a byte-order mark, or one
+with comments counts the same way, so write plain JSON. The order, and the rules
+that still apply in every mode, are in [doc/API.md](API.md#permission-modes-at-startup).
+
 ## Checking it
 
 `metacodes doctor` reports the file's path, whether it was read, which names

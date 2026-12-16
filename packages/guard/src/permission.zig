@@ -255,12 +255,12 @@ test "shim createContext + check dont_ask" {
     try std.testing.expect(checkPermission(&ctx, "Bash", "{\"command\":\"ls\"}") == .deny);
 }
 
-test "Monitor asks in default, acceptEdits and auto, is denied in dontAsk and runs in bypassPermissions" {
+test "Monitor asks in default and acceptEdits, runs in auto and bypassPermissions, is denied in dontAsk" {
     const args = "{\"command\":\"tail -f build.log\",\"description\":\"build log\"}";
     const cases = [_]struct { mode: types.PermissionMode, want: PermissionResult }{
         .{ .mode = .default, .want = .ask },
         .{ .mode = .accept_edits, .want = .ask },
-        .{ .mode = .auto, .want = .ask },
+        .{ .mode = .auto, .want = .allow },
         .{ .mode = .dont_ask, .want = .deny },
         .{ .mode = .bypass_permissions, .want = .allow },
     };
@@ -271,7 +271,7 @@ test "Monitor asks in default, acceptEdits and auto, is denied in dontAsk and ru
     }
 }
 
-test "EnterWorktree and ExitWorktree ask in default, acceptEdits and auto, are denied in dontAsk and run in bypassPermissions" {
+test "EnterWorktree and ExitWorktree ask in default and acceptEdits, run in auto and bypassPermissions, are denied in dontAsk" {
     const calls = [_]struct { name: []const u8, args: []const u8 }{
         .{ .name = "EnterWorktree", .args = "{\"path\":\"/srv/checkout\"}" },
         .{ .name = "ExitWorktree", .args = "{\"action\":\"remove\",\"discard_changes\":true}" },
@@ -279,7 +279,7 @@ test "EnterWorktree and ExitWorktree ask in default, acceptEdits and auto, are d
     const cases = [_]struct { mode: types.PermissionMode, want: PermissionResult }{
         .{ .mode = .default, .want = .ask },
         .{ .mode = .accept_edits, .want = .ask },
-        .{ .mode = .auto, .want = .ask },
+        .{ .mode = .auto, .want = .allow },
         .{ .mode = .dont_ask, .want = .deny },
         .{ .mode = .bypass_permissions, .want = .allow },
     };

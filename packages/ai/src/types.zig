@@ -170,6 +170,8 @@ pub const Config = struct {
     /// 非 null = 用户 CLI 明确指定的值，尊重覆盖。
     max_tokens: ?u32 = null,
     permission_mode: PermissionMode = .prompt,
+    permission_mode_explicit: bool = false,
+    managed_settings_path: ?[]const u8 = null,
     no_theme: bool = false,
     verbose: bool = false,
     /// LSP 集成(被动诊断 + 符号来源)。**默认开**;`--no-lsp` 关闭(`--lsp` 保留为显式开启,

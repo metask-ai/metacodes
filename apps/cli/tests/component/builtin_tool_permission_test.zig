@@ -156,13 +156,15 @@ const Session = struct {
     io_rt: std.Io.Threaded,
     app: *App,
 
-    fn init(self: *Session, base_url: []const u8, mode: [*:0]const u8) !void {
+    fn init(self: *Session, base_url: []const u8, mode: ?[*:0]const u8) !void {
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
         const url = try a.dupeZ(u8, base_url);
-        const argv = [_][*:0]const u8{ "metacodes", "--permission", mode, "--base-url", url.ptr, "--model", "test-model" };
-        const config = cli_args.parse(&argv, a);
+        const with_mode = [_][*:0]const u8{ "metacodes", "--permission", mode orelse "default", "--base-url", url.ptr, "--model", "test-model" };
+        const without_mode = [_][*:0]const u8{ "metacodes", "--base-url", url.ptr, "--model", "test-model" };
+        const argv: []const [*:0]const u8 = if (mode != null) &with_mode else &without_mode;
+        const config = cli_args.parse(argv, a);
         try std.testing.expect(config.parse_error == null);
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
@@ -199,7 +201,7 @@ const Session = struct {
 };
 
 const MonitorCase = struct {
-    mode: [*:0]const u8,
+    mode: ?[*:0]const u8 = null,
     answer: ui_request.PermissionChoice = .deny_once,
     asks: bool,
     runs: bool,
@@ -211,6 +213,8 @@ const MonitorCase = struct {
 const DECLINED = "user declined 'Monitor' via prompt";
 const DENIED_BY_MODE = "tool 'Monitor' denied by permission rule or permission mode";
 const ALLOW_MONITOR = "{\"permissions\":{\"allow\":[\"Monitor\"]}}";
+const DENY_MONITOR = "{\"permissions\":{\"deny\":[\"Monitor\"]}}";
+const ASK_MONITOR = "{\"permissions\":{\"ask\":[\"Monitor\"]}}";
 const READS_KEYCHAIN = ": security find-generic-password -s none -w; touch <marker>";
 
 fn monitorJobs(app: *App) usize {
@@ -252,7 +256,7 @@ fn expectMonitorCase(case: MonitorCase) !void {
     const ran = if (case.runs) try home.waitForCommand() else try home.commandRan();
     const jobs = monitorJobs(session.app);
     errdefer std.debug.print("mode={s} answer={s}: asked {d} time(s), command ran={}, jobs={d}\n", .{
-        case.mode,
+        case.mode orelse "(startup default)",
         @tagName(case.answer),
         host.asked,
         ran,
@@ -289,8 +293,20 @@ test "L2 acceptEdits asks before Monitor starts a command" {
     try expectMonitorCase(.{ .mode = "acceptEdits", .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
 }
 
-test "L2 auto asks before Monitor starts a command" {
-    try expectMonitorCase(.{ .mode = "auto", .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
+test "L2 auto runs Monitor without asking" {
+    try expectMonitorCase(.{ .mode = "auto", .asks = false, .runs = true });
+}
+
+test "L2 auto still asks before a Monitor command that reads a credential store" {
+    try expectMonitorCase(.{ .mode = "auto", .command = READS_KEYCHAIN, .asks = true, .runs = false, .refusal = DECLINED });
+}
+
+test "L2 auto still denies a Monitor call that a deny rule names" {
+    try expectMonitorCase(.{ .mode = "auto", .settings = DENY_MONITOR, .asks = false, .runs = false, .refusal = DENIED_BY_MODE });
+}
+
+test "L2 auto still asks before a Monitor call that an ask rule names" {
+    try expectMonitorCase(.{ .mode = "auto", .settings = ASK_MONITOR, .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
 }
 
 test "L2 dontAsk denies Monitor without asking" {
@@ -303,6 +319,77 @@ test "L2 bypassPermissions runs Monitor without asking" {
 
 test "L2 an allow rule for Monitor still asks before a command that reads a credential store" {
     try expectMonitorCase(.{ .mode = "default", .settings = ALLOW_MONITOR, .command = READS_KEYCHAIN, .asks = true, .runs = false, .refusal = DECLINED });
+}
+
+test "L2 with no --permission the product starts in bypassPermissions and Monitor runs without asking" {
+    try expectMonitorCase(.{ .asks = false, .runs = true });
+}
+
+test "L2 with no --permission, a deny rule still denies Monitor under the bypass startup" {
+    try expectMonitorCase(.{ .settings = DENY_MONITOR, .asks = false, .runs = false, .refusal = DENIED_BY_MODE });
+}
+
+test "L2 with no --permission, an ask rule still asks under the bypass startup" {
+    try expectMonitorCase(.{ .settings = ASK_MONITOR, .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
+}
+
+test "L2 with no --permission, a Monitor command that reads a credential store asks under the bypass startup" {
+    try expectMonitorCase(.{ .command = READS_KEYCHAIN, .asks = true, .runs = false, .refusal = DECLINED });
+}
+
+test "L2 settings defaultMode default starts asking, with no --permission" {
+    try expectMonitorCase(.{ .settings = "{\"permissions\":{\"defaultMode\":\"default\"}}", .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
+}
+
+test "L2 --permission default outranks a settings defaultMode of bypassPermissions" {
+    try expectMonitorCase(.{ .mode = "default", .settings = "{\"permissions\":{\"defaultMode\":\"bypassPermissions\"}}", .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
+}
+
+test "L2 disableBypassPermissionsMode turns the bypass startup into default, which asks" {
+    try expectMonitorCase(.{ .settings = "{\"permissions\":{\"defaultMode\":\"bypassPermissions\",\"disableBypassPermissionsMode\":true}}", .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
+}
+
+test "L2 an explicit bypassPermissions or auto under the settings disable starts in default" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var home: Home = undefined;
+    try home.init("{\"permissions\":{\"disableBypassPermissionsMode\":true,\"disableAutoMode\":true}}");
+    defer home.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    for ([_][*:0]const u8{ "bypassPermissions", "auto" }) |mode| {
+        var session: Session = undefined;
+        try session.init(url, mode);
+        defer session.deinit();
+        try std.testing.expectEqualStrings("default", @tagName(session.app.permMode()));
+    }
+}
+
+test "L2 an /add-dir settings reload keeps the mode the user set" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var home: Home = undefined;
+    try home.init(null);
+    defer home.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var session: Session = undefined;
+    try session.init(url, null);
+    defer session.deinit();
+    try std.testing.expectEqualStrings("bypass_permissions", @tagName(session.app.permMode()));
+    session.app.setPermMode(.default);
+
+    try home.tmp.dir.createDirPath(std.testing.io, "extra");
+    const extra = try std.fmt.allocPrint(a, "{s}/extra", .{home.root});
+    defer a.free(extra);
+    try session.app.addDirectory(extra);
+    try std.testing.expectEqualStrings("default", @tagName(session.app.permMode()));
 }
 
 test "L2 bypassPermissions still asks before a Monitor command that reads a credential store" {
@@ -397,7 +484,7 @@ test "L2 default asks before EnterWorktree and before ExitWorktree" {
     });
 }
 
-test "L2 acceptEdits and auto ask before EnterWorktree moves the working root" {
+test "L2 acceptEdits asks before EnterWorktree moves the working root; auto moves it without asking" {
     try expectWorktreeCase(.{
         .mode = "acceptEdits",
         .then_exit = false,
@@ -408,9 +495,8 @@ test "L2 acceptEdits and auto ask before EnterWorktree moves the working root" {
     try expectWorktreeCase(.{
         .mode = "auto",
         .then_exit = false,
-        .answers = &.{.deny_once},
-        .asked = &.{"EnterWorktree"},
-        .root_moved = false,
+        .asked = &.{},
+        .root_moved = true,
     });
 }
 
