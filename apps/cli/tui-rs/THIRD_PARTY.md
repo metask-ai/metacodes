@@ -42,7 +42,7 @@ of the registry crate with `[patch.crates-io]`, so ratatui uses it too. The
 files are those of the 0.29.0 `.crate` with line endings normalized to LF
 (upstream ships most of them with CRLF), less the upstream repository files
 `.github/`, `.gitignore`, `.travis.yml`, `docs/`, `README.md`, `CHANGELOG.md`
-and `examples/README.md`, plus one three-line patch:
+and `examples/README.md`, plus two patches:
 
 - `src/event/sys/unix/parse.rs`, `parse_csi_special_key_code`: a sequence
   `CSI 27 ; <modifiers> ; <code> ~` (xterm modifyOtherKeys, and tmux's
@@ -50,7 +50,16 @@ and `examples/README.md`, plus one three-line patch:
   `CSI <code> ; <modifiers> u`, so Shift+Enter (`CSI 27;2;13~`) and Ctrl+letter
   (`CSI 27;5;99~`) become key events; crossterm 0.29.0 rejects it and drops
   the bytes. Three lines, before `let mut split`.
+- `src/event/source/windows.rs` and `Cargo.toml` (#1561): `try_read` reads
+  each console input record with `ReadConsoleInputW` itself and drops a record
+  whose `EventType` is not one of the five crossterm_winapi 0.9.1 knows, instead
+  of calling `Console::read_single_input_event`, whose
+  `From<INPUT_RECORD> for InputRecord` panics on any other type. The `winapi`
+  dependency enables `consoleapi`, `wincon` and `impl-default` for it. The
+  test `unknown_input_record_type_is_skipped` in that file writes an
+  `EventType` 0 record and a key press to the console input buffer.
 
 Drop the directory and the `[patch.crates-io]` entry when an upgrade to a
-crossterm that parses this form on its own lands;
-`tests/single_screen.rs` (`check5_*`) shows whether it does.
+crossterm that parses this form on its own and no longer panics on an unknown
+input record type lands; `tests/single_screen.rs` (`check5_*`) and
+`unknown_input_record_type_is_skipped` show whether it does.
