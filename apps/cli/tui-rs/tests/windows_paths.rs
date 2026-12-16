@@ -847,3 +847,40 @@ fn resolve_state_root_on_windows_applies_the_same_home_rule() {
         Err(StateRootError::NoStateRoot)
     );
 }
+
+#[test]
+fn a_userprofile_that_is_not_a_windows_absolute_path_is_not_used() {
+    assert_eq!(windows_home(Some("/home/a"), Some(r"Users\p"), None), None);
+    assert_eq!(
+        windows_home(Some("/home/a"), Some("relative"), Some(r"C:\Users\p")),
+        Some(PathBuf::from(r"C:\Users\p"))
+    );
+    assert_eq!(windows_home(None, Some(r"\Users\p"), None), None);
+    assert_eq!(
+        windows_home(Some("/home/a"), Some(r"C:Users\p"), None),
+        None
+    );
+}
+
+#[test]
+fn the_missing_state_root_message_says_what_applies_on_each_platform() {
+    use metacodes_tui::kernel::StateRootError;
+    assert_eq!(
+        StateRootError::NoStateRoot.message_in(false),
+        "metacodes-tui: --state-dir, METACODES_HOME or HOME is required"
+    );
+    assert_eq!(
+        StateRootError::NoStateRoot.message_in(true),
+        "metacodes-tui: --state-dir, METACODES_HOME, HOME or USERPROFILE is required; a HOME that is not a Windows absolute path (drive, UNC or MSYS form) is not used"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_name_with_a_backslash_is_never_offered_as_a_completion() {
+    use metacodes_tui::composer::complete::at_candidates;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(r"sub\x.txt"), "").unwrap();
+    let done = at_candidates(r"@sub\x", 6, dir.path(), 0);
+    assert!(done.candidates.is_empty(), "{:?}", done.candidates);
+}

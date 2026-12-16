@@ -628,6 +628,10 @@ pub enum StateRootError {
 
 impl StateRootError {
     pub fn message(self) -> String {
+        self.message_in(cfg!(windows))
+    }
+
+    pub fn message_in(self, windows: bool) -> String {
         match self {
             StateRootError::NotAbsolute => {
                 format!(
@@ -639,6 +643,9 @@ impl StateRootError {
             ),
             StateRootError::ManifestInvalid => format!(
                 "error: this install's {INSTALL_MANIFEST} is invalid; fix it, or override with --state-dir / {STATE_ENV}"
+            ),
+            StateRootError::NoStateRoot if windows => format!(
+                "metacodes-tui: --state-dir, {STATE_ENV}, HOME or USERPROFILE is required; a HOME that is not a Windows absolute path (drive, UNC or MSYS form) is not used"
             ),
             StateRootError::NoStateRoot => {
                 format!("metacodes-tui: --state-dir, {STATE_ENV} or HOME is required")
@@ -824,7 +831,9 @@ pub fn home_from_in(inputs: HomeInputs, windows: bool) -> Option<std::path::Path
     {
         return Some(std::path::PathBuf::from(native));
     }
-    if let Some(profile) = env_path(inputs.profile) {
+    if let Some(profile) =
+        env_path(inputs.profile).filter(|profile| profile.to_str().is_some_and(is_windows_absolute))
+    {
         return Some(profile);
     }
     inputs

@@ -409,7 +409,7 @@ fn run_editor_process(editor: &str, path: &Path) -> Option<std::process::ExitSta
         WindowsEditorCommand::Program => Command::new(editor).arg(path).status().ok(),
         WindowsEditorCommand::CmdLine(line) => Command::new("cmd.exe")
             .env(EDIT_PATH_ENV, path)
-            .raw_arg(format!("/D /S /C \"{line}\""))
+            .raw_arg(cmd_arguments(&line))
             .status()
             .ok(),
     }
@@ -440,6 +440,11 @@ fn windows_editor_command(editor: &str, editor_is_file: bool) -> WindowsEditorCo
     } else {
         WindowsEditorCommand::CmdLine(format!("{editor} \"%{EDIT_PATH_ENV}%\""))
     }
+}
+
+#[cfg(any(windows, test))]
+fn cmd_arguments(line: &str) -> String {
+    format!("/D /V:OFF /S /C \"{line}\"")
 }
 
 fn finish_edited_text(raw: &str) -> String {
@@ -515,8 +520,17 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::WindowsEditorCommand;
+    use super::cmd_arguments;
     use super::finish_edited_text;
     use super::windows_editor_command;
+
+    #[test]
+    fn the_cmd_line_runs_with_delayed_expansion_off() {
+        assert_eq!(
+            cmd_arguments(r#"code "%METACODES_EDIT_PATH%""#),
+            r#"/D /V:OFF /S /C "code "%METACODES_EDIT_PATH%"""#
+        );
+    }
 
     #[test]
     fn a_crlf_save_reads_back_with_unix_line_breaks() {
