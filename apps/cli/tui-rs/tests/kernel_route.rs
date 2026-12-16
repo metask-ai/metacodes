@@ -3144,3 +3144,134 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
         }
     });
 }
+
+const FLASH_NICE: &str = "GLM-5.3-Flash-Nice";
+
+fn chat_only_models(messages_endpoint: &str) -> String {
+    format!(
+        r#"{{"data":[{{"id":"{FLASH_NICE}","max_tokens":2048,"max_input_tokens":204798,"capabilities":{{"endpoints":{{{messages_endpoint}"responses":{{"supported":false}},"chat_completions":{{"supported":true}}}}}}}},{{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000,"capabilities":{{"endpoints":{{"messages":{{"supported":true}},"chat_completions":{{"supported":true}}}}}}}}]}}"#
+    )
+}
+
+fn chat_only_listings() -> [(&'static str, String); 3] {
+    [
+        (
+            "messages false",
+            chat_only_models(r#""messages":{"supported":false},"#),
+        ),
+        ("messages missing", chat_only_models("")),
+        (
+            "messages unknown",
+            chat_only_models(r#""messages":{"supported":"unknown"},"#),
+        ),
+    ]
+}
+
+fn signed_in_on(listing: &str) -> Boot {
+    let mut boot = Boot::new();
+    boot.provider = MockProvider::start(vec![
+        Step::Json(listing.to_string()),
+        Step::Text("ok".into()),
+        Step::Text("ok".into()),
+        Step::Text("ok".into()),
+    ]);
+    let session = signed_in_to(&boot.provider).to_string();
+    boot.file("oauth/metask.json", &session)
+}
+
+fn messages_requests(gateway: &MockProvider) -> usize {
+    gateway
+        .seen()
+        .iter()
+        .filter(|h| h.path.ends_with("/v1/messages"))
+        .count()
+}
+
+fn restart_cold(s: Started) -> Started {
+    let Started {
+        boot,
+        kernel,
+        inbox,
+    } = s;
+    drop(kernel);
+    drop(inbox);
+    boot.start()
+}
+
+fn chat_offer(s: &mut Started) -> Value {
+    s.offers("metask")
+        .into_iter()
+        .find(|o| o["model"] == FLASH_NICE)
+        .expect("the chat-only model is offered")
+}
+
+fn expect_chat_turn(s: &mut Started, case: &str) {
+    let (head, body) = s.first_request();
+    assert_eq!(head.path, "/v1/chat/completions", "{case}");
+    assert_eq!(body["model"], FLASH_NICE, "{case}");
+    assert!(carries(&head, "tok-session-8888"), "{case}: {head:?}");
+    assert_eq!(messages_requests(&s.boot.provider), 0, "{case}");
+}
+
+#[test]
+fn a_chat_only_metask_model_chosen_at_sign_in_goes_to_chat_completions_after_a_cold_start() {
+    locked(|| {
+        for (case, listing) in chat_only_listings() {
+            let mut s = signed_in_on(&listing)
+                .file(
+                    "auth.json",
+                    &json!({ "selected_model": FLASH_NICE }).to_string(),
+                )
+                .start();
+            refresh(&mut s);
+            let mut s = restart_cold(s);
+            let route = s.kernel().route_summary().expect("route");
+            assert_eq!(route.model, FLASH_NICE, "{case}");
+            expect_chat_turn(&mut s, case);
+        }
+    });
+}
+
+#[test]
+fn a_chat_only_metask_default_chosen_in_model_goes_to_chat_completions_after_a_cold_start() {
+    locked(|| {
+        let listing = chat_only_listings()[0].1.clone();
+        let mut s = signed_in_on(&listing)
+            .file(
+                "auth.json",
+                &json!({ "selected_model": "glm-5.3" }).to_string(),
+            )
+            .start();
+        refresh(&mut s);
+        let offer = chat_offer(&mut s);
+        assert_eq!(offer["protocol"], "openai_chat");
+        let mut commit = pick(&offer);
+        commit.scope = Scope::Global;
+        s.kernel().select_offer(&commit).expect("select");
+        let stored = std::fs::read_to_string(s.boot.sandbox.state.join("config.json"))
+            .expect("config written");
+        s.boot.files.retain(|(name, _)| name != "auth.json");
+        s.boot.files.push(("config.json".into(), stored));
+        let mut s = restart_cold(s);
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.model, FLASH_NICE);
+        expect_chat_turn(&mut s, "stored /model default");
+    });
+}
+
+#[test]
+fn switching_to_a_chat_only_metask_model_in_the_session_sends_the_next_turn_to_chat_completions() {
+    locked(|| {
+        let listing = chat_only_listings()[0].1.clone();
+        let mut s = signed_in_on(&listing)
+            .file(
+                "auth.json",
+                &json!({ "selected_model": "glm-5.3" }).to_string(),
+            )
+            .start();
+        refresh(&mut s);
+        let offer = chat_offer(&mut s);
+        s.kernel().select_offer(&pick(&offer)).expect("select");
+        expect_chat_turn(&mut s, "session switch");
+    });
+}

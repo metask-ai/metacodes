@@ -272,15 +272,7 @@ pub fn pick(
             "unknown channel '{channel}' for the selected provider"
         ));
     }
-    let mut offers = parse_offers(&catalog.offers(&json!({ "provider": entry.id }).to_string())?);
-    if entry.id == super::start::METASK
-        && want.offer_id.is_none()
-        && let Some(model) = want.model
-        && !offers.iter().any(|o| o.matches(model))
-    {
-        let _ = catalog.offers(&json!({ "provider": entry.id, "refresh": true }).to_string());
-        offers = parse_offers(&catalog.offers(&json!({ "provider": entry.id }).to_string())?);
-    }
+    let offers = parse_offers(&catalog.offers(&json!({ "provider": entry.id }).to_string())?);
     let on_channel = |o: &&OfferRef| want.channel.is_none_or(|c| o.channel == c);
     if let Some(id) = want.offer_id {
         let found = offers

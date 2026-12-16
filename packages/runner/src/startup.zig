@@ -418,7 +418,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const infer_metask_gateway = requested_base_url == null and !metask_legacy_requested;
     if (infer_metask_gateway and std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")) {
         const session = try loadStartupMetask(&startup_metask, init.gpa, config.state_root);
-        config.base_url = try startupMetaskGateway(allocator, session);
+        config.base_url = if (try startupMetaskGateway(allocator, session)) |gateway| try allocator.dupe(u8, gateway) else null;
     }
     // Whether level 4 decided the route: a stored Metask default then also
     // takes the browser sign-in's key (`browserSignInKey`).
@@ -426,8 +426,9 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const start_key = routing.StartKey.at(startup_decision);
     var pending_model: ?provider_ids_mod.Slug = null;
     if (config.provider_profile) |profile_name| {
-        if (config.model_explicit and teammate_key == null and std.ascii.eqlIgnoreCase(profile_name, "metask") and !routing.compiledMetaskLists(allocator, config.model)) {
-            if (config.base_url) |url| config.base_url = metaskEndpointBase(url);
+        const session_model_waits_for_list = config.model_explicit and teammate_key == null and !metask_legacy_requested and
+            start_key == .from_config and startup_facts.metask_session and std.ascii.eqlIgnoreCase(profile_name, "metask");
+        if (session_model_waits_for_list) {
             pending_model = provider_ids_mod.Slug.lit("metask");
             config.resolved_provider_id = try allocator.dupe(u8, "metask");
         } else switch (routing.applyStartRoute(&config, allocator, profile_name, start_key)) {
@@ -436,7 +437,6 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 pending_model = provider;
                 config.resolved_provider_id = try allocator.dupe(u8, provider.slice());
             },
-            .model_unlisted => unreachable,
         }
     } else if (config.provider_offer != null) {
         // An offer id names its own provider; requiring `--provider` beside it
@@ -601,6 +601,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             if (no_sign_in and saved_selection) if (browserSignInKey(allocator, config.state_root)) |key| {
                 config.base_url = if (requested_base_url) |url| metaskEndpointBase(url) else null;
                 applyProviderRoute(&config, allocator, "metask");
+                pending_model = null;
                 browser_key = true;
                 break :blk key;
             };
@@ -701,37 +702,30 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         };
     }
     var metask_start_listing: app_mod.App.MetaskStartListing = .not_needed;
-    if (pending_model) |provider| {
-        if (unbound == null and !introspection_only) {
-            const start_secret: ?[]const u8 = if (provider_secret) |secret| secret else if (resolved_credential) |credential| credential.bearer_token else null;
-            const may_list = start_secret != null and (teammate_key == null or !config.model_explicit);
-            if (may_list) {
-                const secret = start_secret.?;
-                const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, secret);
-                metask_start_listing = listed.handed;
-                switch (listed.handed) {
-                    .live => |live| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }),
-                    .kept => |body| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }),
-                    .failed => |why| {
-                        if (config.model_explicit) {
-                            log.info("catalog", "the Metask model list is not available; the explicit model keeps the compiled route: {s}", .{why});
-                            bindPendingModel(&config, allocator, start_key, null);
-                        } else {
-                            log.info("catalog", "no model is chosen and Metask's model list is not available: {s}", .{why});
-                            if (!may_open_unbound) routing.failStartupRoute(allocator, .{ .model_unchosen = provider });
-                            unbound = .{ .metask_model_unchosen = why };
-                        }
-                    },
-                    .not_needed => unreachable,
-                }
-            } else if (config.model_explicit) {
-                bindPendingModel(&config, allocator, start_key, null);
+    if (pending_model) |provider| if (unbound == null and !introspection_only) {
+        const start_secret: ?[]const u8 = if (provider_secret) |secret| secret else if (resolved_credential) |credential| credential.bearer_token else null;
+        const lists_at_start = !config.model_explicit or config.metask_oauth_selected;
+        if (start_secret != null and lists_at_start) {
+            const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, start_secret.?, !config.model_explicit);
+            metask_start_listing = listed.handed;
+            switch (listed.handed) {
+                .live => |live| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }),
+                .kept => |body| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }),
+                .failed => |why| if (config.model_explicit) {
+                    log.info("catalog", "Metask's model list is not available; the chosen model takes the compiled route: {s}", .{why});
+                    bindPendingModel(&config, allocator, start_key, null);
+                } else {
+                    log.info("catalog", "no model is chosen and Metask's model list is not available: {s}", .{why});
+                    if (!may_open_unbound) routing.failStartupRoute(allocator, .{ .model_unchosen = provider });
+                    unbound = .{ .metask_model_unchosen = why };
+                },
+                .not_needed => unreachable,
             }
         } else if (config.model_explicit) {
             bindPendingModel(&config, allocator, start_key, null);
         }
-        if (config.model_explicit or unbound == null) if (teammate_key == null) try applyMetaskWire(&config, allocator);
-    }
+        if (unbound == null and teammate_key == null) try applyMetaskWire(&config, allocator);
+    };
     if (metask_scope) if (resolved_credential) |credential| if (!isUsableConfiguredSession(config, credential.source)) {
         // A sign-in without a key and model to run: the TUI opens unbound
         // (the reminder says so; `/login` finishes it), anything else stops.
@@ -742,8 +736,6 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         log.info("auth", "Metask login is incomplete: the TUI opens without a model", .{});
         unbound = .metask_login_incomplete;
     };
-    if (unbound == null) routing.refuseIneffectiveOpenAIProtocol(&config);
-    routing.logRoute(&config);
     // Unbound, the session holds no key at all: none is ever sent.
     const api_key = if (unbound != null)
         ""
@@ -1548,7 +1540,6 @@ fn bindPendingModel(config: *types.Config, allocator: std.mem.Allocator, start_k
     switch (routing.applyListedStartRoute(config, allocator, config.provider_profile, start_key, listing)) {
         .bound => {},
         .model_unchosen => |provider| routing.failStartupRoute(allocator, .{ .model_unchosen = provider }),
-        .model_unlisted => |model| routing.failUnlistedModel(model),
     }
 }
 
@@ -1566,6 +1557,7 @@ fn listMetaskAtStart(
     config: *const types.Config,
     session: ?*const provider_oauth_mod.Session,
     secret: []const u8,
+    honors_no_probe: bool,
 ) ListedAtStart {
     var messages_buffer: [1024]u8 = undefined;
     const route: metask_listing.Route, const gateway: []const u8, const wires: provider_host.Host.MetaskWires = if (config.metask_oauth_selected) session_route: {
@@ -1586,7 +1578,7 @@ fn listMetaskAtStart(
         break :key_route .{ .{ .key = .{ .messages_url = messages_url, .api_key = secret } }, gateway, .messages };
     };
     var why: []const u8 = listing_not_kept;
-    if (std.c.getenv("METACODES_NO_PROBE") == null) switch (metask_listing.fetch(allocator, io, route, metask_listing.LISTING_DEADLINE_MS)) {
+    if (!honors_no_probe or std.c.getenv("METACODES_NO_PROBE") == null) switch (metask_listing.fetch(allocator, io, route, metask_listing.LISTING_DEADLINE_MS)) {
         .body => |body| if (listingIngests(allocator, gateway, body, wires)) {
             metask_listing.keep(allocator, config.state_root, route, body);
             return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs() } }, .gateway = gateway, .wires = wires };

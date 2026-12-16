@@ -390,8 +390,6 @@ fn ownOrFail(
     return .{ .route = route };
 }
 
-/// The one offer for `model` on the profile's default channel, or null when
-/// that channel has none or several (a wire choice).
 fn metaskMessagesOffer(
     catalog: *const registry_mod.OfferCatalog,
     profile: *const profile_mod.ProviderProfile,
@@ -410,6 +408,8 @@ fn metaskMessagesOffer(
     return found;
 }
 
+/// The one offer for `model` on the profile's default channel, or null when
+/// that channel has none or several (a wire choice).
 fn onDefaultChannel(
     catalog: *const registry_mod.OfferCatalog,
     default_channel: ?profile_mod.ChannelDescriptor,
