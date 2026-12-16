@@ -9,6 +9,7 @@ use crossterm::event::KeyModifiers;
 use crossterm::event::MouseEvent;
 use crossterm::event::MouseEventKind;
 use metacodes_tui::app::Event;
+use metacodes_tui::app::metask;
 use metacodes_tui::app::metask::Stage;
 use metacodes_tui::app::model_picker::Commit;
 use metacodes_tui::app::model_picker::Scope;
@@ -995,4 +996,119 @@ fn a_paste_reaches_the_sign_in_box_over_the_agent_switcher() {
         calls(&d, Slot::LoginSubmit),
         vec!["http://127.0.0.1:9/callback?code=abc".to_string()]
     );
+}
+
+fn open_first_choice(d: &mut Driver) {
+    let fx = metask::open_first_choice(&mut d.state);
+    d.apply_effects(fx);
+}
+
+fn awaiting_models(d: &mut Driver) {
+    poll(
+        d,
+        &format!(
+            r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"dev@example.com",{MODELS}}}"#
+        ),
+    );
+}
+
+#[test]
+fn first_choice_is_due_only_for_a_stored_sign_in_with_no_model_chosen() {
+    let unchosen = json!({"metask": {"session": {"path": "p"}, "auth_file": {"state": "absent"}}});
+    assert!(metask::first_choice_due(true, &unchosen));
+    assert!(!metask::first_choice_due(false, &unchosen));
+
+    let chosen = json!({"metask": {"session": {"path": "p"}, "auth_file": {"state": "stored", "model": "glm-5"}}});
+    assert!(!metask::first_choice_due(true, &chosen));
+
+    let logged_out = json!({"metask": {"session": null, "auth_file": {"state": "absent"}}});
+    assert!(!metask::first_choice_due(true, &logged_out));
+
+    let logged_in_again =
+        json!({"metask": {"session": {"path": "p"}, "auth_file": {"state": "absent"}}});
+    assert!(metask::first_choice_due(true, &logged_in_again));
+}
+
+#[test]
+fn first_start_lists_the_kept_models_and_stores_the_chosen_one_with_action_choose() {
+    let mut d = driver(true);
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"replaced":"nothing_replaced"}"#.into()),
+    );
+    open_first_choice(&mut d);
+    assert_eq!(
+        calls(&d, Slot::LoginBegin),
+        vec![r#"{"method":"stored_session","open_browser":false,"provider":"metask"}"#.to_string()]
+    );
+    awaiting_models(&mut d);
+    assert_eq!(stage(&d), Some(Stage::ChooseModel));
+    key(&mut d, KeyCode::Enter);
+    key(&mut d, KeyCode::Enter);
+    let completes = calls(&d, Slot::LoginComplete);
+    assert_eq!(completes.len(), 1, "{completes:?}");
+    assert!(
+        completes[0].starts_with(r#"{"action":"choose","#),
+        "{completes:?}"
+    );
+    assert!(completes[0].contains(r#""model":"glm-5""#), "{completes:?}");
+    assert_eq!(d.kernel.rebinds.len(), 1, "{:?}", d.kernel.rebinds);
+    assert_eq!(d.kernel.rebinds[0].0, "metask");
+    assert_eq!(d.kernel.rebinds[0].1.as_deref(), Some("glm-5"));
+    assert!(d.state.metask_dialog.is_none());
+    assert!(
+        texts(&d)
+            .iter()
+            .any(|(_, t)| t.starts_with("Default model set to glm-5"))
+    );
+}
+
+#[test]
+fn escape_at_the_first_choice_records_nothing_so_the_next_start_asks_again() {
+    let mut d = driver(true);
+    open_first_choice(&mut d);
+    awaiting_models(&mut d);
+    assert_eq!(stage(&d), Some(Stage::ChooseModel));
+    key(&mut d, KeyCode::Esc);
+    assert!(calls(&d, Slot::LoginComplete).is_empty());
+    assert!(d.kernel.rebinds.is_empty());
+    assert!(!calls(&d, Slot::LoginCancel).is_empty());
+}
+
+#[test]
+fn a_refused_first_choice_says_so_and_binds_nothing() {
+    let mut d = driver(true);
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"error":"model is not one the sign-in's model list offers","step":""}"#.into()),
+    );
+    open_first_choice(&mut d);
+    awaiting_models(&mut d);
+    key(&mut d, KeyCode::Enter);
+    key(&mut d, KeyCode::Enter);
+    assert!(d.kernel.rebinds.is_empty());
+    assert!(
+        texts(&d)
+            .iter()
+            .any(|(kind, t)| *kind == CellKind::ResultDanger
+                && t.starts_with(
+                    "Model not chosen: model is not one the sign-in's model list offers"
+                ))
+    );
+}
+
+#[test]
+fn a_choice_that_cannot_be_written_to_auth_json_says_so_and_binds_nothing() {
+    let mut d = driver(true);
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"error":"signed in, but the model choice could not be stored in auth.json: WriteFailed","step":"auth_file_write"}"#.into()),
+    );
+    open_first_choice(&mut d);
+    awaiting_models(&mut d);
+    key(&mut d, KeyCode::Enter);
+    key(&mut d, KeyCode::Enter);
+    assert!(d.kernel.rebinds.is_empty());
+    assert!(texts(&d).iter().any(|(kind, t)| *kind == CellKind::ResultDanger
+        && t.starts_with("Model not chosen: signed in, but the model choice could not be stored in auth.json")));
 }

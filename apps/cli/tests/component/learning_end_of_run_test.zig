@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const startup = @import("metacodes-runner").startup;
 const core = @import("test_core");
 const learning = core.learning_turn;
 fn parse(arena: std.mem.Allocator, argv: []const [*:0]const u8) core.types_mod.Config {
@@ -19,7 +20,7 @@ test "L2 learning-turn flags: no verdict source is refused, like --check-gate wi
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const resolve = cc.resolveLearningTurn;
+    const resolve = startup.resolveLearningTurn;
     // Alone, in either mode, REPL or print mode: refused.
     for ([_][]const [*:0]const u8{
         &.{ "metacodes", "--learning-turn" },
@@ -61,7 +62,7 @@ test "L2 learning-turn flags: METACODES_LEARNING_TURN arms print mode only; a fl
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const resolve = cc.resolveLearningTurn;
+    const resolve = startup.resolveLearningTurn;
     {
         var config = parse(arena, &.{ "metacodes", "-p", "hi" });
         try std.testing.expect(resolve(&config, .{ .mode = "enforce", .host_check_armed = true }, arena) == null);

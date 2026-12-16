@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const platform = @import("platform");
 
@@ -99,7 +100,7 @@ const Workspace = struct {
 const Session = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn init(self: *Session, mode: core.types_mod.McpConnect) !void {
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -111,7 +112,7 @@ const Session = struct {
         config.mcp_connect = mode;
         self.io_rt = platform.signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Session) void {

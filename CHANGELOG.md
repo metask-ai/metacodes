@@ -57,6 +57,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`metacodes login` no longer asks for a model.** A Metask sign-in is stored
+  as soon as the sign-in finishes, with no model chosen, and the command says
+  so. The first `metacodes` opened in a terminal after that sign-in asks for a
+  model and a reasoning level (the models of the list the sign-in kept, with no
+  request to Metask), and does not ask again once one is chosen. `/logout` or
+  `metacodes logout` starts this over: the next sign-in asks again. A new
+  sign-in with no chosen model also forgets a stored `/model` default; a
+  re-sign-in keeps the chosen model. Esc at the question records nothing. A
+  headless `metacodes -p` or `metacodes-runner` with a Metask sign-in and no
+  model chosen stops before any request and says to pass `--model` or open
+  `metacodes` once in a terminal; `--model` and a stored `/model` default are
+  used as before.
 - **Generated `chatgpt-codex` model catalog from `openai/codex` (`scripts/sync_codex_models.py`):**
   moved the ChatGPT (Codex) model table into the generated file
   `packages/ai/src/provider/profiles/chatgpt_codex_models.zig`, synced it to
@@ -135,6 +147,7 @@ status, compatibility boundaries, and entry points are defined by
 - **The transcript viewer keeps its place when the window is resized.** The top of the viewer stays on the same text after a resize instead of jumping to another part of the conversation.
 - **Scrolling up at the top of a short conversation keeps following the bottom.** The `/help` Commands tab moves with ↑ after the window grows, and the Metask sign-in shows the paste box only when the server accepts a pasted address.
 - **Resuming after Ctrl+Z restores the window title, and an external SIGTSTP no longer leaves the alternate screen twice.**
+- **Flag capability probes using `<flag> --version` no longer fail on headless-only flags:** `parseArgs` and `startup.start` now exit before runtime mode-combination checks once `--version` is parsed, so probes such as `metacodes --verification-final-gate --version` and `metacodes --requirement-ledger --version` (used by `metacodes-bench`) succeed again while unknown flags and invalid flag values with `--version` still fail closed with exit 2.
 - **A slash command typed while `/bug` or `/feedback` waits for an answer runs instead of becoming the report.** The Rust TUI's report prompts now treat a known command (`/clear`, `/model`, `/help`, ...) as leaving the report: the unsent report is cancelled, its staged files are removed, and the command runs. Previously `/clear` was taken as the bug description, and `/model` at the attach prompt sent a ticket whose body was `/clear`.
 - **The attach, upload and export prompts of `/bug` and `/feedback` accept only `y`/`yes` and `n`/`no`/empty Enter.** Any other answer asks again and sends nothing; the error prompt keeps passing other text on as a message. Esc in the Rust TUI cancels an unsent report ("Feedback cancelled.") once the input is empty; with a draft, two Esc presses clear the draft first.
 - **The `/model` picker in the Rust TUI scrolls with the mouse wheel by region

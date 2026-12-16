@@ -12,7 +12,8 @@
 const std = @import("std");
 const testing = std.testing;
 const cc = @import("cc");
-const Native = @import("../helpers/tui_native.zig");
+const app_mod = @import("metacodes-runner").app_root;
+const Native = @import("tui_native.zig");
 const core = @import("test_core");
 const pfs = @import("platform").fs; // 可移植文件 IO(std.c.open 的 O 在 Windows 是 void)
 const ppaths = @import("platform").paths;
@@ -154,7 +155,7 @@ test "TuiBackend.emit: 空 content 的类A tool_result 也 commit(P2.1 修空输
 test "TuiBackend.emit: usage 累加进 usage_acc" {
     var region = try makeRegion(testing.allocator);
     defer region.deinit();
-    var acc = cc.app_module.UsageTotals{};
+    var acc = app_mod.UsageTotals{};
     var tb = tui_backend.TuiBackend.init(&region);
     var adapter: Native = .{ .tui = &tb, .usage = &acc };
     const be = adapter.backend();

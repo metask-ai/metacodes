@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const headless = @import("metacodes-runner").headless;
 const core = @import("test_core");
 const pfs = @import("platform").fs;
@@ -160,7 +161,7 @@ test "L2 mcp add writes a stdio server a new session connects; every other key s
     try testing.expect(config.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(sa, .{});
     defer io_rt.deinit();
-    const app = try cc.app_module.App.init(sa, io_rt.io(), config, "test-key");
+    const app = try App.init(sa, io_rt.io(), config, "test-key");
     defer app.deinit();
     const connected = for (app.mcp_report.servers) |server| {
         if (std.mem.eql(u8, server.name, "gate")) break server;

@@ -39,6 +39,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const app_mod = @import("metacodes-runner").app_root;
 const state_env = @import("metacodes-runner").app.state_env;
 const core = @import("test_core");
 
@@ -661,7 +662,7 @@ test "state .env: doctor lists the names it reads and ignores, never a value (#4
 // ── in process: the App's own reads ─────────────────────────────────────────
 
 const ppaths = @import("platform").paths;
-const App = cc.app_module.App;
+const App = app_mod.App;
 
 /// Sets (or unsets, with null) one variable and puts the old value back.
 const EnvGuard = struct {
@@ -793,6 +794,8 @@ test "state .env: a catalog refresh reads its credential_env from it (#486)" {
     var env: InProcessEnv = .{};
     try env.init((try a.dupeZ(u8, case.home)).ptr);
     defer env.deinit();
+    var openrouter = try EnvGuard.set("OPENROUTER_API_KEY", null);
+    defer openrouter.restore();
     var catalog = try harness.MockServer.startRepeatingStatus("{\"data\":[]}", "HTTP/1.1 200 OK", "");
     defer catalog.stop();
     // Not "openrouter": that id is built in, and a configured catalog naming
@@ -808,13 +811,20 @@ test "state .env: a catalog refresh reads its credential_env from it (#486)" {
 
     const app = try startedApp(&case, io_runtime.io(), &layer);
     defer app.deinit();
-    _ = app.refreshProviderCatalogs() catch 0;
+    const providers = app.sessionInteraction().providers;
+    const empty = try providers.refresh(providers.ctx, null);
+    try testing.expectEqual(@as(usize, 0), empty.count);
+    const failure = empty.last_error orelse return error.MissingCatalogError;
+    try testing.expect(failure == error.InvalidDocument);
     try testing.expect(catalog.requestCount() >= 1);
     for (0..catalog.requestCount()) |index| {
         const request = catalog.requestAt(index) orelse continue;
         try testing.expect(std.mem.startsWith(u8, requestLine(request), "GET /api/v1/models "));
         try testing.expectEqualStrings("Bearer sk-catalog-from-file", headerValue(request, "authorization") orelse "");
     }
+    try case.write("state/config.json", "{}");
+    const next = try providers.refresh(providers.ctx, null);
+    try testing.expect(next.last_error == null);
 }
 
 /// The picker as it is drawn, monochrome, 160 columns wide.
@@ -1288,7 +1298,7 @@ test "state .env: keys of two providers and no name leave the TUI without a mode
     try testing.expectEqual(cc.repl_picker_host.Result.committed, result);
     // Bound, with the file's key, and billed as from `.env`.
     try testing.expect(app.unbound() == null);
-    try testing.expectEqual(cc.app_module.route_state_mod.CredentialOrigin.local_config, app.route_state.bound);
+    try testing.expectEqual(app_mod.route_state_mod.CredentialOrigin.local_config, app.route_state.bound);
     try testing.expectEqualStrings("sk-relay-two", app.api_key);
     const stored = try case.tmp.dir.readFileAlloc(testing.io, "state/config.json", a, .limited(1 << 20));
     try expectContains(stored, "\"global_selection\"");

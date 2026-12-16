@@ -137,6 +137,7 @@ pub struct MetaskDialog {
     pub model_index: usize,
     pub effort: Option<String>,
     pub chosen: bool,
+    pub chooser: bool,
     pub picker: Picker,
 }
 
@@ -286,6 +287,7 @@ impl MetaskDialog {
             model_index: 0,
             effort: None,
             chosen: false,
+            chooser: false,
             picker: Picker::open(None, None),
         }
     }
@@ -319,6 +321,14 @@ impl MetaskDialog {
     }
 
     pub fn begin_request(&self) -> String {
+        if self.chooser {
+            return json!({
+                "provider": "metask",
+                "method": "stored_session",
+                "open_browser": false,
+            })
+            .to_string();
+        }
         json!({
             "provider": "metask",
             "method": if self.device_code { "device_code" } else { "browser" },
@@ -328,6 +338,14 @@ impl MetaskDialog {
     }
 
     pub fn complete_request(&self) -> String {
+        if self.chooser {
+            return json!({
+                "action": "choose",
+                "model": self.chosen_model().map(|m| m.id.clone()),
+                "effort": self.effort,
+            })
+            .to_string();
+        }
         if self.chosen_model().is_some_and(|m| m.chat_only) {
             return json!({ "action": "complete", "model": null, "effort": null }).to_string();
         }
@@ -702,7 +720,9 @@ pub fn apply(state: &mut UiState, action: Action) -> Vec<Effect> {
             let Some(dialog) = &state.metask_dialog else {
                 return Vec::new();
             };
-            let purpose = if dialog.chosen_model().is_some_and(|m| m.chat_only) {
+            let purpose = if dialog.chooser {
+                Purpose::MetaskChosen
+            } else if dialog.chosen_model().is_some_and(|m| m.chat_only) {
                 Purpose::MetaskStoredChat
             } else {
                 Purpose::MetaskStored
@@ -831,6 +851,84 @@ fn unchanged(state: &mut UiState, why: &str) -> Vec<Effect> {
         ),
     ));
     fx
+}
+
+pub fn first_choice_due(pending: bool, status: &Value) -> bool {
+    pending
+        && status["metask"]["session"].is_object()
+        && status["metask"]["auth_file"]["model"].is_null()
+}
+
+pub fn open_first_choice(state: &mut UiState) -> Vec<Effect> {
+    let mut dialog = MetaskDialog::new(
+        MetaskArgs {
+            open_browser: false,
+            device_code: false,
+            over_ssh: false,
+            reauth: false,
+        },
+        String::new(),
+    );
+    dialog.chooser = true;
+    dialog.set_page_rows(crate::view::model_picker::page_rows(state.height));
+    let action = dialog.start();
+    state.metask_dialog = Some(dialog);
+    let mut fx = apply(state, action);
+    fx.push(Effect::Redraw);
+    fx
+}
+
+pub fn chosen(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
+    let Some(dialog) = state.metask_dialog.take() else {
+        return Vec::new();
+    };
+    let cancel = ask(Purpose::MetaskCancelled, Slot::LoginCancel, String::new());
+    if let Some(err) = refusal(&outcome) {
+        let mut fx = vec![cancel];
+        fx.extend(say(
+            state,
+            CellKind::ResultDanger,
+            &format!("Model not chosen: {err}; metacodes asks again the next time it opens"),
+        ));
+        return fx;
+    }
+    let Some(model) = dialog.chosen_model().map(|m| m.id.clone()) else {
+        return vec![cancel];
+    };
+    vec![
+        cancel,
+        Effect::Kernel(super::calls::Ask::Rebind {
+            purpose: Purpose::MetaskChosenBound(model.clone()),
+            provider: "metask".to_string(),
+            model: Some(model),
+            effort: dialog.effort.clone(),
+        }),
+    ]
+}
+
+pub fn chosen_bound(
+    state: &mut UiState,
+    model: String,
+    outcome: Result<String, String>,
+) -> Vec<Effect> {
+    match outcome {
+        Ok(json) => {
+            let reload = super::reports::adopt_route(state, &json);
+            super::reports::sync_remembered_effort(state);
+            let mut fx = vec![reload];
+            fx.extend(say(
+                state,
+                CellKind::CommandResult,
+                &format!("Default model set to {model}; new sessions start on it"),
+            ));
+            fx
+        }
+        Err(why) => say(
+            state,
+            CellKind::ResultDanger,
+            &format!("Could not start on {model}: {why}"),
+        ),
+    }
 }
 
 pub fn stored(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {

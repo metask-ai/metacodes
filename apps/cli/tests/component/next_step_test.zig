@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 
 const testing = std.testing;
@@ -292,7 +293,7 @@ test "the line names the provider a /model pick moved the session to" {
     var config = cc.parseArgsForTest(&.{ "metacodes", "--api-key", metask_key, "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" }, a);
     try testing.expect(config.parse_error == null);
     config.state_root = state;
-    const app = try cc.app_module.App.init(testing.allocator, io_runtime.io(), config, metask_key);
+    const app = try App.init(testing.allocator, io_runtime.io(), config, metask_key);
     defer app.deinit();
 
     const Advice = @import("metacodes-base").next_step.Advice;

@@ -123,6 +123,52 @@ At idle, `adopt` takes completed catalogs and starts a due Metask list
 refresh. While the picker is open, `poll` also checks account keys and
 reports which rows need redrawing.
 
+Use `model_routes.Session.runAlias` on the current session. Release the
+returned `app.model_aliases.Result` with `deinit`. A listing owns its rows
+and strings, so it can outlive the configuration document and the session.
+Other results borrow command arguments and active route text until the next
+change. An ambiguous selection carries up to four examples from the same
+lookup, including their provider, channel, protocol and offer ID.
+
+Use `session_host.Interaction.providers` for the live session. The list
+visitor borrows each route for the call. Do not change the catalog while
+visiting it. The summary gives the count and revision of that same catalog.
+Enabling or disabling returns whether the provider serves the current
+session. Removal calls the SDK operation supplied by the host. Returning
+`null` requests settings-only removal. An error stops the change. Refresh
+notifies the host before downloading the built-in OpenRouter listing and
+returns both the successful count and the last per-catalog failure.
+
+The terminal reads `session_host.Interaction.auth` to check whether the
+active route uses the stored Metask sign-in. The SDK owns logout and
+revocation. On success, pass the default-cleared flag to `metask_signed_out`
+or the canonical provider ID and both removal flags to `provider_signed_out`.
+A Metask session can switch to a preset or provider from the local configuration.
+A provider logout unbinds only a route using the removed credential. Render
+the change while the SDK reply and session are alive, before the next route
+change. The provider ID in a missing-key result is held by value.
+
+For sign-in, use the session's `key_overrides` with the SDK provider's
+aliases. After a key grant, `refresh_listing` can start a background download.
+It calls `downloading` only for a blocking download, including the fallback
+when a background job cannot start. Then `signed_in` applies the new
+credential to a matching route. Without an explicit model choice, a Metask
+session on the same gateway picks up the new sign-in. A different gateway
+returns `other_gateway` and leaves the running route in place.
+
+For an explicit Metask model choice, call `bind_metask` after SDK storage
+and roll back storage if binding fails. The choice borrows the dialog's
+model list for the call. Only after the SDK finishes successfully should
+`finish_metask` apply any default removal and return the active model name,
+borrowed until the next route change.
+
+When verifying a stored sign-in, call `platform.fs.regularFileIdentity`
+on the descriptor used to read the file. Compare the identity alongside
+the path metadata and content digest. An atomic replacement can preserve
+both the bytes and timestamps. The identity uses the volume and file ID
+on Windows and the device and inode on POSIX. A non-regular file returns
+null. A failed identity query returns `error.StatFailed`.
+
 For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
 product runtime. Adding a server selects its name, listing selects all
 servers, and `--no-check` skips the call. The runtime waits for the selected
@@ -136,6 +182,11 @@ client and configuration data until the next change. The adapter copies
 the authentication scheme into the SDK route and owns the resulting
 policy JSON and permission lists. Skill discovery uses the session's
 original workspace with the current additional directories and plugins.
+
+The launcher passes `app.session_host.Terminal` to the interactive host
+after startup and any requested restore. The host borrows the session,
+commands, updates, graph access, I/O and notices until it returns. The
+launcher retains ownership. Print startup notices once after the banner.
 
 The terminal borrows `app.session_host.Session` while its foreground and
 background sessions are open. Read a fresh `Launch` for each new session,
@@ -152,6 +203,41 @@ the route picker on the live session and update its selection directory
 after switching foreground sessions. Use the active SDK run for input
 control when available. During startup waits and compaction, the fallback
 cancels the provider currently in use.
+
+Use `Interaction.local_tools.list` on the session thread to show the
+available tools without waiting for startup. It applies settled updates,
+reports any registration failure, then visits built-in and dynamic tools
+in order. Names and descriptions are borrowed during each visit. Before
+a side query or skill needs local tools, wait while `pending` is true and
+call `prepare` unless interrupted. An existing tool set stays usable during
+a reconnect. Track the SDK session’s configured MCP servers separately.
+
+Read `Interaction.model_labels` when preparing feedback. The labels borrow
+the current route. When the user opts into attaching a conversation, take
+both the ID and directory from the same foreground SDK session. A temporary
+stand-in has no files to attach. Ask for confirmation on the masked preview
+before uploading any files.
+
+Use `Interaction.next_step` for interactive advice after a model failure.
+For a side question or recap, build the prompt from the foreground history
+and call `Interaction.answer_side_query` once. The caller owns the returned
+text. The request offers no tools and leaves the transcript unchanged.
+
+Resolve each memory file with `Interaction.memory_path` when listing or
+editing it. The returned path uses the caller's buffer. Project and local
+files follow the current working directory. User instructions come from
+the home directory, and the automatic index uses the session's configured
+memory directory. Omit unavailable files from the list and report a
+missing directory when the user asks to edit one.
+
+Startup and interactive resume both return a `ResumedConversation`. A
+restored model name is borrowed until the next route change. For interactive
+resume, validate the saved ID and replace the SDK session before passing its
+directory to `Interaction.select_directory` with `.restore`. If the directory
+or stored route is unavailable, keep the current model. Use `.follow` for
+other foreground changes, including startup after it already restored the
+route. Replay uses the current workspace and verbosity. Exit hints use the
+foreground SDK session ID and only the explicit paths in `resume_options`.
 
 After synchronizing the route, call `Interaction.turn` with the foreground
 permission mode, including a pending choice. The result borrows the active
@@ -186,12 +272,19 @@ A separate worktree needs a project root and runs with configured MCP
 disabled. The lead uses the result of its own MCP connection attempt.
 
 Use `app.config_reports` for terminal diagnostics. The banner and
-`/doctor` read problem counts without building a listing. A detailed
-report covers one section at a time. Its arrays live in the caller's
+`Interaction.doctor_report` read current problem counts without building
+a listing. Call `Interaction.config_report` for the requested section
+each time the user opens it. Its arrays live in the caller's
 scratch arena and its strings borrow the current configuration. Render
 it before a catalog refresh, then discard the arena. Only tool events
 supply a matcher. A null command denotes an empty entry and a null
 timeout leaves the default implicit.
+
+For `/cost`, compute the total from the foreground SDK session's usage
+and model. Display the model name from `Interaction.model_labels`. Check
+`Interaction.skills.teamwork_enabled` for new team runs. Completion uses
+the same setting. Users can still inspect a saved run with
+`/teamwork status` when the preview is off.
 
 Read `Interaction.status` when rendering `/status` or `/config`. The
 report borrows the active model and provider details until the next

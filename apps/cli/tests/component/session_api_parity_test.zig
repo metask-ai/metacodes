@@ -1,5 +1,6 @@
 const std = @import("std");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const headless_runner = @import("metacodes-runner").headless;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
@@ -38,7 +39,7 @@ const AppFixture = struct {
     io_rt: std.Io.Threaded,
     home_guard: EnvGuard,
     probe_guard: EnvGuard,
-    app: *cc.app_module.App,
+    app: *App,
 
     /// **in-place** 初始化(self 必须是 caller 栈上的最终地址):arena.allocator()/io_rt.io()
     /// 捕获 &self.arena/&self.io_rt——按值返回会悬垂(App 持着搬走前的旧地址)。
@@ -65,7 +66,7 @@ const AppFixture = struct {
 
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(allocator, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(allocator, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *AppFixture) void {
@@ -159,7 +160,7 @@ test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Sk
 
 test "SessionService: compact → compacted + 结构化 data + render" {
     const a = std.testing.allocator;
-    var app: cc.app_module.App = undefined;
+    var app: App = undefined;
     app.conversation = .init(a);
     defer app.conversation.deinit();
     app.api_client.model = "test-model";
@@ -177,7 +178,7 @@ test "SessionService: compact → compacted + 结构化 data + render" {
 
 test "SessionService: compact acts past half of the model's input window" {
     const a = std.testing.allocator;
-    var app: cc.app_module.App = undefined;
+    var app: App = undefined;
     app.conversation = .init(a);
     defer app.conversation.deinit();
     app.api_client.model = "small-window";
@@ -495,7 +496,7 @@ test "L2 goal (issue #277): every CLI Run charges the App's goal and goal.json f
 }
 
 test "U11: /mode 命名设置(含连字符归一)与非法名" {
-    var app: cc.app_module.App = undefined;
+    var app: App = undefined;
     app.config = core.types_mod.Config{};
     app.permission_ctx = @import("metacodes-internal").permission_root.createContext(.default, std.testing.allocator);
     var svc = session_service.SessionService.init(app.sessionCommands());

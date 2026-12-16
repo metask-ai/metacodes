@@ -16,6 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const pfs = @import("platform").fs;
@@ -58,7 +59,7 @@ const Fixture = struct {
     io_rt: std.Io.Threaded,
     guards: [4]EnvGuard,
     previous_cwd: []u8,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn setup(self: *Fixture) !void {
         const a = std.testing.allocator;
@@ -105,7 +106,7 @@ const Fixture = struct {
 
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(allocator, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(allocator, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Fixture) void {

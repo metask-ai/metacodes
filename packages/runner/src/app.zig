@@ -6,9 +6,11 @@
 //! M1.5 起加入 AbortSignal + SIGINT 绑定。signal handler 只做 atomic store，async-signal-safe。
 
 const std = @import("std");
+const session_auth = @import("metacodes-base").app.session_auth;
 const session_host = @import("metacodes-base").app.session_host;
 const reports = @import("metacodes-base").app.config_reports;
 const inputs = @import("metacodes-base").app.session_inputs;
+const provider_commands = @import("metacodes-base").app.provider_commands;
 const provider_keys = @import("metacodes-base").app.provider_keys;
 const startup_view = @import("metacodes-base").app.startup_view;
 const next_step = @import("metacodes-base").next_step;
@@ -119,7 +121,6 @@ const provider_selection_mod = @import("metacodes-internal").provider.selection;
 const provider_ids_mod = @import("metacodes-internal").provider.ids;
 const provider_credential_mod = @import("metacodes-internal").provider.credential;
 const provider_config_doc = @import("metacodes-internal").provider.config_doc;
-const alias_mod = @import("app/aliases.zig");
 const model_listing_mod = @import("model_listing.zig");
 const route_strings_mod = @import("app/route_strings.zig");
 pub const route_state_mod = @import("app/route_state.zig");
@@ -679,11 +680,6 @@ pub const App = struct {
     /// are recorded once; a restart starts from the journal's current head
     /// rather than replaying a ring that may already have evicted.
     provider_audit_cursor: u64 = 0,
-    /// Why the most recent catalog refresh skipped a provider, if it did. A
-    /// per-catalog failure must not abort the others, so it is recorded rather
-    /// than propagated — and reported, because a silently skipped refresh looks
-    /// exactly like a successful one.
-    last_catalog_refresh_error: ?[]const u8 = null,
     session_follows_global: bool = false,
     /// 模型档位表(<state root>/config.json 的 model_tiers;null=未配置)。
     model_tiers_table: ?@import("metacodes-internal").api.model_tiers.TierTable = null,
@@ -918,7 +914,6 @@ pub const App = struct {
     mcp_relists: std.ArrayList(*McpRelist) = .empty,
     skills_current: ?*SkillSet = null,
     skills_generations: std.ArrayList(*SkillSet) = .empty,
-    skill_watch: ?mcp_hotplug.Watch = null,
     skill_reload_ms: i64 = 0,
     skill_changed: std.ArrayList([]u8) = .empty,
     /// 当前激活的 skill 状态(allowed/disallowed 临时白黑名单)。
@@ -1238,7 +1233,6 @@ pub const App = struct {
                 @import("metacodes-internal").util.log.warn("skill", "register Skill tool failed: {s}", .{@errorName(err)});
             };
         }
-        app.adoptSkillWatch();
 
         // Process tools enter the CLI through its canonical typed dynamic
         // registry. Definitions borrow the immutable snapshot (destroyed only
@@ -2457,7 +2451,7 @@ pub const App = struct {
             switched: Switched,
             /// Nothing to fall back to: unbound (`signed_out`).
             unbound,
-            missing_key: MissingKey,
+            missing_key: session_auth.MissingKey,
         };
 
         pub const Switched = struct {
@@ -2466,14 +2460,6 @@ pub const App = struct {
             /// Where the key it runs on came from.
             origin: route_state_mod.CredentialOrigin,
             preset: ?[]const u8 = null,
-        };
-
-        pub const MissingKey = struct {
-            preset: ?[]const u8,
-            name: []const u8,
-            provider: provider_ids_mod.Slug,
-            variable: ?[]const u8,
-            login: bool,
         };
     };
 
@@ -2485,6 +2471,7 @@ pub const App = struct {
     /// Keys of other providers are not touched.
     pub fn signOutOfMetask(app: *App) !SignOut {
         const root = app.stateRoot();
+        try sign_out_mod.checkMetaskSignIns(app.allocator, root);
         // At the server first (#527): the refresh token is read from the
         // file removed below. Bounded, as the REPL waits for it.
         const revoke = metask_oauth_mod.revokeStoredSession(root, metask_oauth_mod.siteUrl(), 3000);
@@ -2650,16 +2637,10 @@ pub const App = struct {
         return result;
     }
 
-    pub const ProviderSignedOut = struct {
-        unbound: bool = false,
-        local_variable: ?[]const u8 = null,
-        shell_variable: ?[]const u8 = null,
-    };
-
-    pub fn adoptProviderSignOut(app: *App, provider_name: []const u8, key_removed: bool, sign_in_removed: bool) !ProviderSignedOut {
+    pub fn adoptProviderSignOut(app: *App, provider_name: []const u8, key_removed: bool, sign_in_removed: bool) !session_auth.ProviderChange {
         const provider_id = try provider_ids_mod.Slug.parse(provider_name);
         const host = try app.providerHost();
-        var result: ProviderSignedOut = .{};
+        var result: session_auth.ProviderChange = .{};
         if (app.oauth_session_provider) |id| if (id.eql(provider_id) and !provider_id.eqlText("metask")) {
             app.dropOAuthSession();
         };
@@ -2847,7 +2828,7 @@ pub const App = struct {
         };
     }
 
-    fn missingLocalKey(app: *App, host: *provider_host_mod.Host, local: LocalRoute) ?SignOut.MissingKey {
+    fn missingLocalKey(app: *App, host: *provider_host_mod.Host, local: LocalRoute) ?session_auth.MissingKey {
         var arena_state = std.heap.ArenaAllocator.init(app.allocator);
         defer arena_state.deinit();
         const resolved = (presets_mod.resolveLocal(arena_state.allocator(), &host.registry, local) catch return null) orelse return null;
@@ -2856,7 +2837,7 @@ pub const App = struct {
         return .{
             .preset = presetName(local),
             .name = profile.display_name,
-            .provider = profile.id,
+            .provider = @import("metacodes-base").app.model_offers.Slug.parse(profile.id.slice()) catch unreachable,
             .variable = setup.variable,
             .login = setup.sign_in or profile.api_key_setup != null,
         };
@@ -2970,7 +2951,6 @@ pub const App = struct {
             app.allocator.destroy(set);
         }
         app.skills_generations.deinit(app.allocator);
-        if (app.skill_watch) |*watch| watch.deinit();
         app.clearSkillChanged();
         app.skill_changed.deinit(app.allocator);
         app.skill_overrides.deinit();
@@ -3729,24 +3709,21 @@ pub const App = struct {
         } });
     }
 
-    pub fn hasOpenRouterKey(app: *App) bool {
-        const host = app.providerHost() catch return false;
-        const key = app.providerSecretIn(host, openrouter_profile_id) orelse return false;
-        std.crypto.secureZero(u8, key);
-        app.allocator.free(key);
-        return true;
-    }
-
     /// Fetch OpenRouter's listing now with the key OpenRouter's requests
     /// would use (a sign-in, `/providers refresh`), keep it, and take it.
     /// Returns how many models it lists; null when no key is set.
     pub fn refreshOpenRouterListing(app: *App) !?usize {
+        return app.downloadOpenRouterListing(null);
+    }
+
+    fn downloadOpenRouterListing(app: *App, notice: ?provider_commands.DownloadNotice) !?usize {
         const host = try app.providerHost();
         const key = app.providerSecretIn(host, openrouter_profile_id) orelse return null;
         defer {
             std.crypto.secureZero(u8, key);
             app.allocator.free(key);
         }
+        if (notice) |notify| notify();
         app.dropOpenRouterRefresh();
         const count = openrouter_catalog_mod.refresh(app.allocator, app.io, app.stateRoot(), key, host) catch |err| {
             app.openrouter_failure = openrouter_catalog_mod.Failure.of(err);
@@ -3994,38 +3971,6 @@ pub const App = struct {
             .setup = providerSetup(host, offer.provider_id),
             .new_billing_name = if (changed and profile != null) profile.?.display_name else null,
         };
-    }
-
-    pub fn runAlias(app: *App, rest: []const u8) alias_mod.Result {
-        if (std.mem.eql(u8, rest, "help") or std.mem.eql(u8, rest, "--help")) return .help;
-        var store = alias_mod.Store.open(app) catch |err| return .{ .unavailable = err };
-        defer store.deinit();
-        if (rest.len == 0) {
-            const listing = store.list(app) catch |err| return .{ .list_failed = err };
-            return .{ .listing = listing };
-        }
-        var parts = std.mem.tokenizeScalar(u8, rest, ' ');
-        const verb = parts.next() orelse return .help;
-        if (std.mem.eql(u8, verb, "pin")) {
-            const name = parts.next() orelse return .pin_usage;
-            return .{ .pin = .{ .name = name, .result = store.pin(app, name) } };
-        }
-        if (std.mem.eql(u8, verb, "float")) {
-            const name = parts.next() orelse return .float_usage;
-            const selector = parts.next() orelse return .float_usage;
-            return .{ .float = .{ .name = name, .selector = selector, .result = store.float(name, selector) } };
-        }
-        if (std.mem.eql(u8, verb, "remove")) {
-            const name = parts.next() orelse return .remove_usage;
-            store.remove(name) catch |err| return .{ .remove_failed = .{ .name = name, .err = err } };
-            return .{ .removed = name };
-        }
-        if (std.mem.eql(u8, verb, "use")) {
-            const name = parts.next() orelse return .use_usage;
-            const used = store.use(app, name) catch |err| alias_mod.Use{ .failed = err };
-            return .{ .use = .{ .name = name, .result = used } };
-        }
-        return .help;
     }
 
     pub const ModelListing = model_listing_mod.ModelListing;
@@ -5234,7 +5179,7 @@ pub const App = struct {
     /// messages (App.init opened one at zero, which would append them a second
     /// time), the session's goal and its own model route (`--resume <id>`
     /// prints the result, as `/resume` does). Leaves the App unchanged on error.
-    pub fn resumePersistedConversation(app: *App) !ResumedConversation {
+    pub fn resumePersistedConversation(app: *App) !session_host.ResumedConversation {
         std.debug.assert(app.conversation.len() == 0);
         if (app.transcript_conflict != null) return error.SessionAlreadyOpen;
         if (app.transcript_format_unsupported != null) return error.UnsupportedTranscriptFormat;
@@ -5256,29 +5201,15 @@ pub const App = struct {
         return .{ .messages = app.conversation.len(), .route = route };
     }
 
-    /// What resuming a stored session restored.
-    pub const ResumedConversation = struct {
-        messages: usize,
-        route: RouteRestore,
-    };
-
-    /// The resumed session's own model route (`restoreSessionSelection`).
-    pub const RouteRestore = union(enum) {
-        /// It stored none; the current route serves it.
-        kept,
-        restored,
-        /// It stored one that no longer resolves; the current route is kept.
-        unavailable: anyerror,
-    };
-
     /// Restore the route the session being resumed committed, and keep the
     /// writer's `metadata.model` on the route that will serve it (the writer
     /// was opened before the route changed).
-    pub fn restoreSessionRoute(app: *App) RouteRestore {
+    pub fn restoreSessionRoute(app: *App) session_host.RouteRestore {
         const restored = app.restoreSessionSelection() catch |err| return .{ .unavailable = err };
         if (!restored) return .kept;
-        if (app.transcript_writer) |*writer| writer.model = app.activeModel();
-        return .restored;
+        const model = app.activeModel();
+        if (app.transcript_writer) |*writer| writer.model = model;
+        return .{ .restored = model };
     }
 
     /// This session's transcript is on disk: it persisted a turn, or it was
@@ -5549,38 +5480,33 @@ pub const App = struct {
     /// previous catalog in place — a stale catalog is a far better answer than
     /// an empty one, and every pin stays resolvable because offer ids are
     /// derived from the stable binding.
-    ///
-    /// Returns the number of providers refreshed.
-    pub fn refreshProviderCatalogs(app: *App) !usize {
-        app.last_catalog_refresh_error = null;
-        var refreshed: usize = 0;
-        // The built-in OpenRouter's own listing, when a key is set for it.
-        if (app.refreshOpenRouterListing()) |listed| {
-            if (listed != null) refreshed += 1;
+    pub fn refreshProviderCatalogs(app: *App, notice: ?provider_commands.DownloadNotice) !provider_commands.Refresh {
+        var result: provider_commands.Refresh = .{};
+        if (app.downloadOpenRouterListing(notice)) |listed| {
+            if (listed != null) result.count += 1;
         } else |err| {
-            app.last_catalog_refresh_error = @errorName(err);
+            result.last_error = err;
         }
-        return refreshed + try app.refreshConfiguredCatalogs();
+        try app.refreshConfiguredCatalogs(&result);
+        return result;
     }
 
-    /// The catalogs `provider_catalogs` names by URL.
-    fn refreshConfiguredCatalogs(app: *App) !usize {
-        var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch return 0;
+    fn refreshConfiguredCatalogs(app: *App, result: *provider_commands.Refresh) !void {
+        var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch return;
         defer store.deinit();
-        const text = store.readText() catch return 0;
+        const text = store.readText() catch return;
         defer app.allocator.free(text);
 
         var arena = std.heap.ArenaAllocator.init(app.allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, text, .{}) catch return 0;
-        if (root != .object) return 0;
-        const section = root.object.get("provider_catalogs") orelse return 0;
-        if (section != .object) return 0;
+        const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, text, .{}) catch return;
+        if (root != .object) return;
+        const section = root.object.get("provider_catalogs") orelse return;
+        if (section != .object) return;
 
         const host = try app.providerHost();
         const io = app.api_client.http_client.io;
-        var refreshed: usize = 0;
 
         var it = section.object.iterator();
         while (it.next()) |pair| {
@@ -5600,7 +5526,7 @@ pub const App = struct {
                 .url = models_url,
                 .bearer = bearer,
             }) catch |err| {
-                app.last_catalog_refresh_error = @errorName(err);
+                result.last_error = err;
                 continue;
             };
             defer app.allocator.free(models.body);
@@ -5618,7 +5544,7 @@ pub const App = struct {
                             .url = url,
                             .bearer = bearer,
                         }) catch |err| {
-                            app.last_catalog_refresh_error = @errorName(err);
+                            result.last_error = err;
                             continue;
                         };
                         // The list owns the body from here; on a failed append
@@ -5632,12 +5558,11 @@ pub const App = struct {
             }
 
             host.ingestOpenRouter(provider_id, models.body, documents.items) catch |err| {
-                app.last_catalog_refresh_error = @errorName(err);
+                result.last_error = err;
                 continue;
             };
-            refreshed += 1;
+            result.count += 1;
         }
-        return refreshed;
     }
 
     /// Project the provider control plane's new events into the TinyKG audit
@@ -5999,6 +5924,19 @@ pub const App = struct {
 
     pub fn sessionHost(app: *App) session_host.Session {
         return @import("app/session_host.zig").bind(app);
+    }
+
+    pub fn terminalSession(app: *App) session_host.Terminal {
+        return .{
+            .session = app.sessionHost(),
+            .interaction = app.sessionInteraction(),
+            .commands = app.sessionCommands(),
+            .updates = app.sessionUpdates(),
+            .graph = app.kgCommands(),
+            .io = app.io,
+            .startup_alert = app.startup_alert,
+            .startup_notice = app.startup_notice,
+        };
     }
 
     pub fn sessionInteraction(app: *App) session_host.Interaction {
@@ -6882,28 +6820,20 @@ pub const App = struct {
         app.skill_changed.clearRetainingCapacity();
     }
 
-    fn adoptSkillWatch(app: *App) void {
-        const paths = app.skill_runtime.watchPaths(app.allocator) catch return;
-        defer {
-            for (paths) |path| app.allocator.free(path);
-            app.allocator.free(paths);
-        }
-        const watch = mcp_hotplug.Watch.init(app.allocator, paths) catch return;
-        if (app.skill_watch) |*old| old.deinit();
-        app.skill_watch = watch;
-    }
-
     pub fn pollSkillChanges(app: *App) void {
-        const watch = if (app.skill_watch) |*watch| watch else return;
         const now = util_time_mod.nowMs();
         if (now - app.skill_reload_ms < MCP_RELOAD_INTERVAL_MS) return;
-        if (!watch.changed()) return;
-        app.skill_reload_ms = now;
-        app.reloadSkills() catch |err| @import("metacodes-internal").util.log.warn("skill", "Skills could not be read again: {s}", .{@errorName(err)});
+        if (!app.skill_runtime.sourcesChanged()) return;
+        const changed = app.reloadSkills() catch |err| {
+            app.skill_reload_ms = now;
+            @import("metacodes-internal").util.log.warn("skill", "Skills could not be read again: {s}", .{@errorName(err)});
+            return;
+        };
+        if (changed) app.skill_reload_ms = now;
     }
 
-    fn reloadSkills(app: *App) !void {
-        const cwd = app.cwd_abs orelse return;
+    fn reloadSkills(app: *App) !bool {
+        const cwd = app.cwd_abs orelse return false;
         const next = try app.allocator.create(SkillSet);
         next.* = SkillSet.init(app.allocator);
         var adopted = false;
@@ -6916,7 +6846,7 @@ pub const App = struct {
         var scratch = std.heap.ArenaAllocator.init(app.allocator);
         defer scratch.deinit();
         const add_dirs = cliAddDirs(scratch.allocator(), app.config.add_dirs, cwd) catch &.{};
-        try app.skill_runtime.reloadDefaultWithExtraSources(
+        const changed = try app.skill_runtime.reloadDefaultWithExtraSources(
             cwd,
             @import("metacodes-internal").platform.paths.homeDir() orelse "",
             app.stateRoot(),
@@ -6925,6 +6855,7 @@ pub const App = struct {
             if (app.plugin_snapshot) |snapshot| snapshot.skill_sources else &.{},
             next,
         );
+        if (!changed) return false;
         const previous = app.currentSkills();
         for (next.skills.items) |skill| {
             const before = previous.find(skill.name) orelse continue;
@@ -6939,11 +6870,11 @@ pub const App = struct {
         app.skills_generations.appendAssumeCapacity(next);
         adopted = true;
         app.skills_current = next;
-        app.adoptSkillWatch();
         if (app.dyn_registry.find(SKILL_TOOL_NAME) == null and app.skill_runtime.hasModelInvocable()) {
             try skill_tool_mod.registerSkillTool(&app.dyn_registry, &app.skill_runtime);
             try app.publishSkillTool();
         }
+        return true;
     }
 
     fn publishSkillTool(app: *App) !void {
