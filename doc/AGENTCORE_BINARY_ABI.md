@@ -4774,7 +4774,8 @@ route credential's rules (`invalid_web_search` with `"field":"api_key"`;
 backend's `auth_scheme`, which takes the values above; without one the key is
 presented as the Messages client presents a key by default,
 `authorization: Bearer`. `model` is not empty (`invalid_web_search` with
-`"field":"model"`). An unknown field in the object is `INVALID_ARGUMENT`, as
+`"field":"model"`) and, like the route's `model`, at most
+`MAX_METADATA_STRING_BYTES_V1` bytes (`RESOURCE_LIMIT`). An unknown field in the object is `INVALID_ARGUMENT`, as
 anywhere in the request, so a library older than `web_search` refuses it
 instead of ignoring it. The backend belongs to the route: a `set_route`
 without it removes it, and a key of its own is erased with the route. The
@@ -4782,8 +4783,10 @@ result echoes it as `{"base_url","model","auth_scheme","credential"}`, where
 `credential` is `own` or `route` and the key never appears, and `describe`
 reports the same object as `web_search`, null without one. It is not saved in
 checkpoints; after a restore the Host calls `set_route` again. Sub-agents
-(`Task`, `Agent`, `TaskBatch`) do not use the backend yet: on a route other
-than Anthropic they still go without `WebSearch`, which a later change adds.
+(`Task`, `Agent`, `TaskBatch`) do not use the backend yet: on an Anthropic
+route that has one they still search on the Anthropic route itself, with its
+model and credential, and on any other route they go without `WebSearch`. A
+later change gives them the backend in both cases.
 
 `SessionHostConfigV1` carries none of `auth_scheme`, `dialect` and
 `web_search`. A Host that creates or restores a Session on a route that needs

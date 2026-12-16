@@ -412,13 +412,13 @@ provider 的 Session（OpenAI Chat Completions、Responses、Gemini、Bedrock �
 `setModel`）；`api_key` 可省略，复用路由凭据和路由的 `auth_scheme`，随 `updateCredential` 一起更新。
 不同源时两者都必须给出，否则创建或 `setRoute` 以 `error.WebSearchCredentialRequired` /
 `error.WebSearchModelRequired` 失败，Session 保持原状；其余校验失败是
-`error.InvalidWebSearchEndpoint`、`error.InvalidWebSearchModel`、`error.InvalidWebSearchCredential`，
+`error.InvalidWebSearchEndpoint`、`error.InvalidWebSearchModel`（`model` 为空、不是 UTF-8 或超过 1 MiB，与 C ABI 的 `MAX_METADATA_STRING_BYTES_V1` 相同）、`error.InvalidWebSearchCredential`，
 `checkWebSearchBackend` 可在调用前做同样的检查。`setRoute` 的错误集
 `RouteMutationError` 因此并入了 `WebSearchBackendError`（上面五个错误，只增不减）：对它做穷尽
 `switch` 的嵌入方要为这五个错误补分支，用 `else` 分支的不受影响；C ABI 不变。自带 key 而不写 `auth_scheme` 时，按 Messages
 client 的缺省方式（`authorization: Bearer`）发送。后端随路由一起替换：不带 `web_search` 的
 `setRoute` 会清除它，自带的 key 在替换和销毁时清零；`webSearchBackend()` 返回当前配置（借用）。
-后端不进 checkpoint 和 transcript。子代理暂不使用后端，后续补上。
+后端不进 checkpoint 和 transcript。子代理暂不使用后端：Anthropic 主路由配了后端时，子代理仍在 Anthropic 路由本身上搜索；其他路由上子代理没有 `WebSearch`。两种情况都在后续一起补上。
 
 ### Session 范围的权限与 transcript 持久化
 

@@ -1168,6 +1168,8 @@ pub const WebSearchBackendError = error{
     WebSearchModelRequired,
 };
 
+const max_web_search_model_bytes = 1024 * 1024;
+
 pub fn checkWebSearchBackend(
     provider_kind: types.ProviderKind,
     openai_protocol: types.OpenAIProtocol,
@@ -1175,7 +1177,7 @@ pub fn checkWebSearchBackend(
     backend: WebSearchBackend,
 ) WebSearchBackendError!void {
     if (custom_admin.baseUrlProblem(backend.base_url) != null) return error.InvalidWebSearchEndpoint;
-    if (backend.model) |model| if (model.len == 0 or !std.unicode.utf8ValidateSlice(model)) return error.InvalidWebSearchModel;
+    if (backend.model) |model| if (model.len == 0 or model.len > max_web_search_model_bytes or !std.unicode.utf8ValidateSlice(model)) return error.InvalidWebSearchModel;
     if (backend.api_key) |key| credential_cell.validate(key) catch return error.InvalidWebSearchCredential;
     if (url_util.sameOrigin(backend.base_url, provider_factory.routeEndpoint(provider_kind, openai_protocol, route_base_url))) return;
     if (backend.api_key == null) return error.WebSearchCredentialRequired;
@@ -8547,4 +8549,19 @@ test "AgentSession.inheritPermissions: the lead replaces its rules and directori
     stop.store(true, .release);
     thread.join();
     try std.testing.expectEqual(@as(usize, 2000), denied + allowed);
+}
+
+test "#1551 a search backend's model is at most as long as an AgentCore metadata string" {
+    const a = std.testing.allocator;
+    const at_limit = try a.alloc(u8, 1024 * 1024);
+    defer a.free(at_limit);
+    @memset(at_limit, 'm');
+    const route_url = "http://127.0.0.1:9/v1/chat/completions";
+    const backend_url = "http://127.0.0.1:9/v1/messages";
+    try checkWebSearchBackend(.openai, .chat_completions, route_url, .{ .base_url = backend_url, .model = at_limit });
+    const past_limit = try a.alloc(u8, 1024 * 1024 + 1);
+    defer a.free(past_limit);
+    @memset(past_limit, 'm');
+    try std.testing.expectError(error.InvalidWebSearchModel, checkWebSearchBackend(.openai, .chat_completions, route_url, .{ .base_url = backend_url, .model = past_limit }));
+    try std.testing.expectError(error.InvalidWebSearchModel, checkWebSearchBackend(.openai, .chat_completions, route_url, .{ .base_url = "http://127.0.0.1:10/v1/messages", .model = past_limit, .api_key = "search-key" }));
 }

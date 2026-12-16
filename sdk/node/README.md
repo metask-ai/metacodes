@@ -60,7 +60,9 @@ both are required. `authScheme` takes the values `set_route`'s `auth_scheme`
 takes; without it an own key is sent as `authorization: Bearer`. The Session
 passes it to AgentCore with `set_route` right after creation, so it needs
 `apiKey`. `describe().web_search` reports it without the key. Sub-agents do
-not use the backend yet.
+not use the backend yet: on an Anthropic route they still search on that
+route, and on any other route they have no `WebSearch`; a later release gives
+them the backend.
 
 ```js
 const session = runtime.session('gpt-5', {

@@ -82,6 +82,8 @@ pub fn webSearchBackend(
     const search = request.web_search orelse return null;
     if (search.api_key) |key| if (key.len > wire.MAX_CREDENTIAL_BYTES_V1)
         return auth.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the web_search backend's api_key exceeds an AgentCore ABI v1 limit");
+    if (search.model) |model| if (model.len > wire.MAX_METADATA_STRING_BYTES_V1)
+        return auth.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the web_search backend's model exceeds an AgentCore ABI v1 limit");
     const auth_scheme = if (search.auth_scheme) |scheme_text| parseAuthScheme(scheme_text) orelse
         return provider.invalid(failure, "invalid_auth_scheme", &.{.{ .key = "auth_scheme", .value = scheme_text }}) else null;
     const backend = agent_session.WebSearchBackend{

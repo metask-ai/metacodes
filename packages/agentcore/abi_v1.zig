@@ -19133,3 +19133,26 @@ test "external tools fall back to the mode: auto and bypass run them, default an
         try std.testing.expectEqual(case.want, externalModeFallback(case.mode));
     }
 }
+
+test "#1551 set_route refuses a search backend model past MAX_METADATA_STRING_BYTES_V1 with RESOURCE_LIMIT" {
+    const a = std.testing.allocator;
+    const limit: usize = @intCast(wire.MAX_METADATA_STRING_BYTES_V1);
+    const past_limit = try a.alloc(u8, limit + 1);
+    defer a.free(past_limit);
+    @memset(past_limit, 'm');
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const request = session_route.RouteRequest{
+        .provider_kind_code = wire.PROVIDER_OPENAI,
+        .api_key = "route-key",
+        .model = "route-model",
+        .web_search = .{ .base_url = "http://127.0.0.1:10/v1/messages", .model = past_limit, .api_key = "search-key" },
+    };
+    try std.testing.expectError(error.Refused, session_route.webSearchBackend(request, .openai, .chat_completions, "http://127.0.0.1:9/v1/chat/completions", &failure));
+    try std.testing.expectEqual(wire.STATUS_RESOURCE_LIMIT, failure.status);
+    try std.testing.expect(failure.result == null);
+
+    var at_limit_request = request;
+    at_limit_request.web_search.?.model = past_limit[0..limit];
+    const accepted = try session_route.webSearchBackend(at_limit_request, .openai, .chat_completions, "http://127.0.0.1:9/v1/chat/completions", &failure);
+    try std.testing.expectEqual(limit, accepted.?.model.?.len);
+}
