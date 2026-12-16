@@ -47,6 +47,7 @@ pub const Action = union(enum) {
 
 pub const Session = struct {
     ctx: *anyopaque,
+    teamwork_enabled: *const fn (*anyopaque) bool,
     completions: *const fn (*anyopaque, std.mem.Allocator) error{OutOfMemory}!Completions,
     catalog: *const fn (*anyopaque, std.mem.Allocator) error{OutOfMemory}!?Catalog,
     save: *const fn (*anyopaque, std.mem.Allocator, []const Change) SaveError!void,

@@ -193,7 +193,7 @@ const Session = struct {
         const fd = pfs.open(input_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
         if (fd < 0) return error.InputFile;
         defer _ = pfs.close(fd);
-        try cc.repl_loop.run(self.app, a, .{ .input_fd = fd });
+        try cc.repl_loop.run(self.app.terminalSession(), a, .{ .input_fd = fd });
     }
 };
 
@@ -586,7 +586,7 @@ const KernelRepl = struct {
     }
 
     fn runRepl(self: *KernelRepl) void {
-        self.outcome = cc.repl_loop.run(self.app, self.arena.allocator(), .{ .input_fd = self.input[0] });
+        self.outcome = cc.repl_loop.run(self.app.terminalSession(), self.arena.allocator(), .{ .input_fd = self.input[0] });
     }
 
     fn send(self: *KernelRepl, text: []const u8) !void {

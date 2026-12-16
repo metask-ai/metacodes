@@ -184,6 +184,44 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, haystack, needle) != null;
 }
 
+test "L2 the session finds a new skill even when watched metadata matches the last observation" {
+    var fixture: Fixture = undefined;
+    try fixture.setup(&.{FINAL_SSE}, &.{ "alpha", "beta" });
+    defer fixture.deinit();
+
+    const updates = fixture.app.sessionUpdates();
+    try fixture.writeSkill("gamma", "Run the new steps.");
+    const path = try std.fs.path.join(fixture.arena.allocator(), &.{ fixture.home, ".claude", "skills" });
+    for (fixture.app.skill_runtime.watch.?.roots) |*root| {
+        if (!std.mem.eql(u8, root.path, path)) continue;
+        root.seen.link = try pfs.statNoFollow(root.path.ptr);
+        break;
+    } else return error.MissingSkillRoot;
+    try std.testing.expect(updates.poll_skills(updates.ctx, false) != null);
+    try std.testing.expect(fixture.app.currentSkills().find("gamma") != null);
+    fixture.app.skill_reload_ms = 0;
+    try std.testing.expect(updates.poll_skills(updates.ctx, false) == null);
+}
+
+test "L2 an empty skill directory updates the watch without replacing the catalog or delaying SKILL.md" {
+    var fixture: Fixture = undefined;
+    try fixture.setup(&.{FINAL_SSE}, &.{"alpha"});
+    defer fixture.deinit();
+
+    const app = fixture.app;
+    const updates = app.sessionUpdates();
+    const snapshot = app.skill_runtime.currentSnapshot();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "home/.claude/skills/late");
+    try std.testing.expect(app.skill_runtime.sourcesChanged());
+    try std.testing.expect(updates.poll_skills(updates.ctx, false) == null);
+    try std.testing.expect(app.skill_runtime.currentSnapshot() == snapshot);
+    try std.testing.expect(updates.poll_skills(updates.ctx, true) != null);
+
+    try fixture.writeSkill("late", "Now available.");
+    try std.testing.expect(updates.poll_skills(updates.ctx, false) != null);
+    try std.testing.expect(app.currentSkills().find("late") != null);
+}
+
 test "L2 a skill added during a Run is told before the next request and the Skill tool runs it; the prefix stays the same" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

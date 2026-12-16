@@ -1,4 +1,5 @@
 const std = @import("std");
+const reports = @import("metacodes-base").app.config_reports;
 const host = @import("metacodes-base").app.session_host;
 const root = @import("../app.zig");
 const App = root.App;
@@ -47,6 +48,8 @@ pub fn interaction(app: *App) host.Interaction {
         .answer_side_query = answerSideQuery,
         .memory_path = memoryPath,
         .turn = turn,
+        .config_report = configReport,
+        .doctor_report = doctorReport,
         .status = status,
         .write_notice = writeNotice,
         .permission_report = root.PermissionPolicy.reportPermissions,
@@ -86,7 +89,15 @@ fn listLocalTools(ctx: *anyopaque, visit: host.LocalTools.Visit) void {
     }
 }
 
-fn status(ctx: *anyopaque) @import("metacodes-base").app.config_reports.Status {
+fn configReport(ctx: *anyopaque, arena: std.mem.Allocator, section: reports.Section) error{OutOfMemory}!reports.Report {
+    return session(ctx).configReport(arena, section);
+}
+
+fn doctorReport(ctx: *anyopaque) reports.Doctor {
+    return session(ctx).doctorReport();
+}
+
+fn status(ctx: *anyopaque) reports.Status {
     return session(ctx).statusReport();
 }
 
@@ -171,7 +182,7 @@ fn selectDirectory(ctx: *anyopaque, dir: []const u8, action: host.DirectoryActio
     };
 }
 
-fn banner(ctx: *anyopaque, buffer: []u8) @import("metacodes-base").app.config_reports.Banner {
+fn banner(ctx: *anyopaque, buffer: []u8) reports.Banner {
     return session(ctx).banner(buffer);
 }
 

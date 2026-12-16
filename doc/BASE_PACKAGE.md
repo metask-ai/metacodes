@@ -183,6 +183,11 @@ the authentication scheme into the SDK route and owns the resulting
 policy JSON and permission lists. Skill discovery uses the session's
 original workspace with the current additional directories and plugins.
 
+The launcher passes `app.session_host.Terminal` to the interactive host
+after startup and any requested restore. The host borrows the session,
+commands, updates, graph access, I/O and notices until it returns. The
+launcher retains ownership. Print startup notices once after the banner.
+
 The terminal borrows `app.session_host.Session` while its foreground and
 background sessions are open. Read a fresh `Launch` for each new session,
 restore or handoff. A new session without a route binding stays ephemeral
@@ -267,12 +272,19 @@ A separate worktree needs a project root and runs with configured MCP
 disabled. The lead uses the result of its own MCP connection attempt.
 
 Use `app.config_reports` for terminal diagnostics. The banner and
-`/doctor` read problem counts without building a listing. A detailed
-report covers one section at a time. Its arrays live in the caller's
+`Interaction.doctor_report` read current problem counts without building
+a listing. Call `Interaction.config_report` for the requested section
+each time the user opens it. Its arrays live in the caller's
 scratch arena and its strings borrow the current configuration. Render
 it before a catalog refresh, then discard the arena. Only tool events
 supply a matcher. A null command denotes an empty entry and a null
 timeout leaves the default implicit.
+
+For `/cost`, compute the total from the foreground SDK session's usage
+and model. Display the model name from `Interaction.model_labels`. Check
+`Interaction.skills.teamwork_enabled` for new team runs. Completion uses
+the same setting. Users can still inspect a saved run with
+`/teamwork status` when the preview is off.
 
 Read `Interaction.status` when rendering `/status` or `/config`. The
 report borrows the active model and provider details until the next

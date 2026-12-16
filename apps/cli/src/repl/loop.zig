@@ -12,7 +12,6 @@ const pfs = @import("platform").fs;
 const platform_sync = @import("platform").sync;
 const platform_term = @import("platform").terminal;
 const posix = std.posix;
-const app_mod = @import("metacodes-runner").app_root;
 const side_query = @import("side_query.zig");
 const permission_rules = @import("../permission_rules.zig");
 const skill_catalog = @import("../skill_catalog.zig");
@@ -129,8 +128,8 @@ pub const Terminal = struct {
         stopSplash(of(ctx).splash);
     }
 
-    pub fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) !void {
-        try run(app, gpa, .{ .resumed = resumed, .splash = of(ctx).splash });
+    pub fn interact(ctx: *anyopaque, terminal: session_host.Terminal, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) !void {
+        try run(terminal, gpa, .{ .resumed = resumed, .splash = of(ctx).splash });
     }
 };
 
@@ -190,7 +189,7 @@ fn logSplash(outcome: splash_player.Outcome, plan: splash_player.Plan, mode: @im
     @import("metacodes-base").util.log.debug("splash", "{s} ({d}x{d}, {s})", .{ @tagName(outcome), plan.layout.cols, plan.layout.rows, @tagName(mode) });
 }
 
-pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !void {
+pub fn run(terminal: session_host.Terminal, allocator: std.mem.Allocator, startup: Startup) !void {
     // A splash still playing ends before an error below is printed.
     var splash = startup.splash;
     errdefer stopSplash(splash);
@@ -204,7 +203,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     if (startup.resumed == null and platform_term.isatty(1)) suggestion_git.start();
     defer suggestion_git.finish();
 
-    const interaction = app.sessionInteraction();
+    const interaction = terminal.interaction;
     const state_root = interaction.settings(interaction.ctx).state_root;
     var model_line: [256]u8 = undefined;
     switch (splash) {
@@ -212,20 +211,19 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .not_started => if (platform_term.isatty(1)) playStartupSplash(state_root, allocator),
         .off => {},
     }
-    const product = app.sessionHost();
+    const product = terminal.session;
     printStartupBanner(interaction.banner(interaction.ctx, &model_line));
     splash = .off; // ended (and freed) by the banner
-    if (app.startup_alert) |alert| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.danger, alert, session_theme.theme.reset });
+    if (terminal.startup_alert) |alert| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.danger, alert, session_theme.theme.reset });
     // A stored default passed over for want of a credential (#485): once.
-    if (app.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.warn, notice, session_theme.theme.reset });
-    const panes = DialogHost{ .allocator = app.allocator, .terminate_requested = interaction.terminate_requested };
+    if (terminal.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.warn, notice, session_theme.theme.reset });
+    const panes = DialogHost{ .allocator = allocator, .terminate_requested = interaction.terminate_requested };
     printFirstStartNotice(&interaction, allocator);
 
     printStartupSuggestion(&suggestion_git);
 
     // U11(issue #3):config/会话 mutation 统一走 SessionService(web/daemon 同一命令面);
-    // 渲染仍留 TUI。借 *App、不持 backend,方法只在本(driver)线程调。
-    var svc = session_service.SessionService.init(app.sessionCommands());
+    var svc = session_service.SessionService.init(terminal.commands);
     var history = history_mod.History.init(allocator);
     defer history.deinit();
 
@@ -262,7 +260,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // 终端 tab 标题反映 session 状态(idle/working/需要输入)。仅 tty;退出时还原原标题。
     if (tty) terminal_title.save();
     defer if (tty) terminal_title.restore();
-    if (tty) terminal_title.setPhase(app.cwd_abs, .idle);
+    if (tty) terminal_title.setPhase(interaction.settings(interaction.ctx).cwd, .idle);
 
     // 待发送队列:生成期用户按回车提交的消息进此队列;本轮 LLM 结束后,主循环从队首
     // 逐条取出作为后续 input 续发,直到队空(对齐 Claude Code commandQueue)。
@@ -281,9 +279,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 
     const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
     const skills_host = interaction.skills;
-    const graph = app.kgCommands();
+    const graph = terminal.graph;
     const initial = product.launch(product.ctx);
-    var abi_start = try startAbi(product, interaction, app.sessionUpdates(), initial, allocator);
+    var abi_start = try startAbi(product, interaction, terminal.updates, initial, allocator);
     defer abi_start.deinit(allocator);
     const first_id: AbiSessionId = if (startup.resumed != null) .{ .saved = product.id.asSlice() } else .{ .new = product.id.asSlice() };
     const first_route = session_open.route(initial.route) catch {
@@ -548,7 +546,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     };
                     var arena = std.heap.ArenaAllocator.init(allocator);
                     defer arena.deinit();
-                    const report = app.configReport(arena.allocator(), section) catch {
+                    const report = interaction.config_report(interaction.ctx, arena.allocator(), section) catch {
                         reportError();
                         continue;
                     };
@@ -646,7 +644,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                         \\Usage:       {d} input, {d} output, {d} cache read, {d} cache write
                         \\Model:       {s}
                         \\
-                    , .{ u.costUsd(session.model), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, app.displayModel() });
+                    , .{ u.costUsd(session.model), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, interaction.model_labels(interaction.ctx).model });
                     continue;
                 },
                 // issue #16:`/models` 选的是**凭证**(账号 API key),不是路由。路由选择归
@@ -732,7 +730,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .doctor => {
-                    handleDoctor(app.doctorReport(), allocator);
+                    handleDoctor(interaction.doctor_report(interaction.ctx), allocator);
                     continue;
                 },
                 .config => {
@@ -758,7 +756,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .teamwork => {
-                    teamwork_session.handle(&frontend, app.config.preview.features(), .{
+                    teamwork_session.handle(&frontend, skills_host.teamwork_enabled(skills_host.ctx), .{
                         .state_root = state_root,
                         .abort = product.abort,
                         .reader = teamwork_reader.reader(),
@@ -789,7 +787,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .@"terminal-setup" => {
-                    handleTerminalSetup(allocator, app.io, state_root, command.args);
+                    handleTerminalSetup(allocator, terminal.io, state_root, command.args);
                     continue;
                 },
                 .@"add-dir" => {
@@ -5892,61 +5890,8 @@ test "/loop command parser covers user input command surface" {
     try std.testing.expectEqual(@as(std.meta.Tag(LoopCommand), .invalid), std.meta.activeTag(parseLoopCommand("forever")));
 }
 
-test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt semantics without cancelling agents (#1364)" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+pub fn testTurnEndHandoff(interaction: session_host.Interaction, pty: anytype, comptime DelayedWriter: type) !void {
     const a = std.testing.allocator;
-    const Pty = struct {
-        master: c_int,
-        slave: c_int,
-        done: std.atomic.Value(bool) = .init(false),
-        drainer: ?std.Thread = null,
-
-        extern "c" fn posix_openpt(oflag: std.c.O) c_int;
-        extern "c" fn grantpt(fd: c_int) c_int;
-        extern "c" fn unlockpt(fd: c_int) c_int;
-        extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
-
-        fn open() !*@This() {
-            const master = posix_openpt(.{ .ACCMODE = .RDWR, .NOCTTY = true });
-            if (master < 0) return error.SkipZigTest;
-            errdefer _ = std.c.close(master);
-            if (grantpt(master) != 0 or unlockpt(master) != 0) return error.SkipZigTest;
-            const name = ptsname(master) orelse return error.SkipZigTest;
-            const slave = pfs.openZ(std.mem.span(name), .{ .ACCMODE = .RDWR, .NOCTTY = true }, 0) catch return error.SkipZigTest;
-            errdefer _ = std.c.close(slave);
-            const self = try std.testing.allocator.create(@This());
-            errdefer std.testing.allocator.destroy(self);
-            self.* = .{ .master = master, .slave = slave };
-            self.drainer = try @import("platform").thread.spawn(.waiter, drainMaster, .{self});
-            return self;
-        }
-
-        fn drainMaster(self: *@This()) void {
-            var buf: [512]u8 = undefined;
-            while (!self.done.load(.acquire)) {
-                var fds = [_]std.c.pollfd{.{ .fd = self.master, .events = std.c.POLL.IN, .revents = 0 }};
-                if (std.c.poll(&fds, 1, 20) <= 0) continue;
-                if (std.c.read(self.master, &buf, buf.len) <= 0) break;
-            }
-        }
-
-        fn write(self: *@This(), bytes: []const u8) !void {
-            try std.testing.expect(pfs.writeAll(self.master, bytes));
-            var tries: usize = 0;
-            while (tries < 50 and platform_term.waitReadable(self.slave, 0) <= 0) : (tries += 1) {
-                util_time.sleepMs(2);
-            }
-        }
-
-        fn close(self: *@This()) void {
-            self.done.store(true, .release);
-            if (self.drainer) |t| t.join();
-            _ = std.c.close(self.slave);
-            _ = std.c.close(self.master);
-            std.testing.allocator.destroy(self);
-        }
-    };
-
     const PanelStub = struct {
         cancelled: std.atomic.Value(bool) = .init(false),
 
@@ -5990,36 +5935,6 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
             return null;
         }
     };
-
-    const DelayedWriter = struct {
-        pty: *Pty,
-        delay_ms: u64,
-        bytes: []const u8,
-        second_delay_ms: u64 = 0,
-        second_bytes: []const u8 = "",
-
-        fn run(self: @This()) void {
-            util_time.sleepMs(self.delay_ms);
-            _ = pfs.writeAll(self.pty.master, self.bytes);
-            if (self.second_bytes.len > 0) {
-                util_time.sleepMs(self.second_delay_ms);
-                _ = pfs.writeAll(self.pty.master, self.second_bytes);
-            }
-        }
-    };
-
-    var pty = try Pty.open();
-    defer pty.close();
-
-    if (input.enterRawMode(pty.slave)) |first| input.restoreMode(pty.slave, first);
-
-    var app_arena = std.heap.ArenaAllocator.init(a);
-    defer app_arena.deinit();
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    const app = try app_mod.App.init(app_arena.allocator(), io_rt.io(), .{ .model = "claude-sonnet-4-20250514" }, "test-key");
-    defer app.deinit();
-    const interaction = app.sessionInteraction();
 
     var sink = std.Io.Writer.Allocating.init(a);
     defer sink.deinit();

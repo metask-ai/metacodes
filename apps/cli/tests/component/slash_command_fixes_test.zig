@@ -169,7 +169,7 @@ const Repl = struct {
         const fd = pfs.open(input_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
         if (fd < 0) return error.InputFile;
         defer _ = pfs.close(fd);
-        try cc.repl_loop.run(self.app, a, .{ .input_fd = fd });
+        try cc.repl_loop.run(self.app.terminalSession(), a, .{ .input_fd = fd });
     }
 
     fn request(self: *Repl, index: usize) ![]const u8 {
