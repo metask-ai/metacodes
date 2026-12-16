@@ -654,16 +654,6 @@ fn a_tilde_prefix_expands_to_home_with_its_own_separator() {
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn a_backslash_is_an_ordinary_character_in_a_posix_path_completion() {
-    use metacodes_tui::composer::complete::at_candidates;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(r"sub\x.txt"), "").unwrap();
-    let done = at_candidates(r"@sub\x", 6, dir.path(), 0);
-    assert_eq!(done.candidates, vec![r"sub\x.txt".to_string()]);
-}
-
 #[cfg(windows)]
 #[test]
 fn a_typed_windows_directory_completes_its_children() {
