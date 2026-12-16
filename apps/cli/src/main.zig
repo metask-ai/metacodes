@@ -12,7 +12,6 @@ const argsIter = process_startup.argsIter;
 const invokedCommand = startup.invokedCommand;
 const dumpWrite = startup.dumpWrite;
 const hostStateRoot = process_startup.hostStateRoot;
-const loadLocalConfig = configuration.loadLocalConfig;
 const http_surface = @import("metacodes-base").util.http_surface;
 pub const WebEnv = http_surface.Env;
 pub const resolveWebSurface = http_surface.resolve;
@@ -1323,11 +1322,11 @@ fn printLoginStatus(allocator: std.mem.Allocator, state_dir: []const u8, signed:
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    var local = loadLocalConfig(allocator, arena, state_dir);
-    defer local.deinit();
+    const config = try startup.loginConfig(allocator, arena, state_dir);
+    defer config.close(config.ctx);
     const metask = signed.status.metask;
     const file = metask.auth_file;
-    const preview = try startup.loginPreview(arena, state_dir, &local, .{
+    const preview = try config.preview(config.ctx, .{
         .session = metask.session != null,
         .unreadable = file != null and file.?.state == .unreadable,
         .browser = file != null and file.?.browser_sign_in,
@@ -1339,17 +1338,20 @@ fn printLoginStatus(allocator: std.mem.Allocator, state_dir: []const u8, signed:
     printHostNotices(signed.notices);
     const chosen = if (preview.chosen_provider) |name| signed.find(name) else null;
     const sources = app_providers_cli.keySources(arena);
-    const shadow = if (chosen) |provider| configuration.storedKeyOverride(provider.id, sources orelse &.{}, &local) else null;
+    const shadow = if (chosen) |provider| config.overrides.source(arena, provider.id, sources orelse &.{}) else null;
     login_status.printKeys(arena, chosen, sources, shadow, preview.env_path, command);
 }
 
 fn warnShadowed(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var local = loadLocalConfig(gpa, arena.allocator(), state_dir);
-    defer local.deinit();
+    const config = startup.loginConfig(gpa, arena.allocator(), state_dir) catch {
+        std.debug.print("warning: Could not check whether an environment variable overrides the stored key.\n", .{});
+        return true;
+    };
+    defer config.close(config.ctx);
     var buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
-    const notice = app_providers_cli.storedKeyShadowNotice(gpa, id, configuration.localOverrides(&local), &buffer) orelse return false;
+    const notice = app_providers_cli.storedKeyShadowNotice(gpa, id, config.overrides, &buffer) orelse return false;
     std.debug.print("warning: {s}\n", .{notice});
     return true;
 }
@@ -1754,7 +1756,7 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
         std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
         return 1;
     }
-    const gateway_default = if (std.ascii.eqlIgnoreCase(provider, "metask")) startup.metaskGatewayDefault(allocator, io, state_dir) else null;
+    const gateway_default = startup.prepareLogout(allocator, io, state_dir, provider);
     var answer = kernel_auth.logout(allocator, provider) catch |err| {
         std.debug.print("Logout failed: {s}\n", .{@errorName(err)});
         return 1;
@@ -1787,10 +1789,10 @@ fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, result
     if (auth_file_removed) std.debug.print("Removed {s} (an older browser sign-in, a key, or the model choice).\n", .{result.auth_file_path});
     if (key_removed) std.debug.print("Removed the stored key for Metask.\n", .{});
     if (!session_removed and !auth_file_removed and !key_removed) std.debug.print("No Metask sign-in was stored.\n", .{});
-    const default_cleared = result.default_cleared or
-        (if (gateway_default) |pin| startup.forgetStoredDefault(allocator, state_dir, pin) else false);
-    if (default_cleared) std.debug.print("Forgot the default model, which was a Metask one.\n", .{});
-    printRemainingMetaskKeys(allocator, state_dir);
+    const remaining = startup.finishMetaskLogout(allocator, state_dir, gateway_default, result.default_cleared);
+    if (remaining.default_cleared) std.debug.print("Forgot the default model, which was a Metask one.\n", .{});
+    if (remaining.shell_key) std.debug.print("METASK_API_KEY is still set in your shell; a start signs in with it until you unset it.\n", .{});
+    if (remaining.local_key_path) |path| std.debug.print("METASK_API_KEY is still set in {s}; remove it there to stay signed out.\n", .{path});
     std.debug.print("Logged out. No secret was printed.\n", .{});
     return 0;
 }
@@ -1822,21 +1824,6 @@ fn printProviderLogout(result: auth_sdk.AuthProviderLogout) u8 {
         std.debug.print("{s} is stored for {s}.\n", .{ sign_in.nothingStoredText(result.accepts.key, result.accepts.sign_in), label });
     }
     return 0;
-}
-
-/// A `METASK_API_KEY` that signs a plain start in again, though nothing was
-/// stored: in the shell, or in this install's `.env` (names only).
-const metask_api_key_env = "METASK_API_KEY";
-
-fn printRemainingMetaskKeys(allocator: std.mem.Allocator, state_dir: []const u8) void {
-    if (startup.routing.nonEmptyEnv(metask_api_key_env) != null) {
-        std.debug.print("METASK_API_KEY is still set in your shell; a start signs in with it until you unset it.\n", .{});
-    }
-    var local = configuration.localVariable(allocator, state_dir, metask_api_key_env) orelse return;
-    defer local.deinit();
-    if (local.get(metask_api_key_env) != null) {
-        std.debug.print("METASK_API_KEY is still set in {s}; remove it there to stay signed out.\n", .{local.path});
-    }
 }
 
 fn requireInteractiveLogin() !void {
