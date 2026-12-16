@@ -60,7 +60,7 @@ variables, `config.json` and the stored logins, by the built-in interface's
 rules ([doc/LOCAL_CONFIG.md](../../../doc/LOCAL_CONFIG.md)).
 
 On Windows the home directory is `HOME` when it is a drive path (`X:\...` or
-`X:/...`) or a UNC path, and `HOME` written as an MSYS path (`/c/Users/name`,
+`X:/...`) or a UNC path, and `HOME` written as an MSYS path (`/c/home/name`,
 `/cygdrive/c/...`) is translated to `C:\Users\name`. Any other `HOME` falls
 back to `USERPROFILE`. Unix paths are used as they are.
 

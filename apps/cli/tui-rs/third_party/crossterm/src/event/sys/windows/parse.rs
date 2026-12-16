@@ -377,3 +377,53 @@ fn parse_mouse_event_record(
         modifiers,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HIGH: u16 = 0xD83D;
+    const LOW: u16 = 0xDE00;
+
+    fn record(key_down: bool, u_char: u16) -> KeyEventRecord {
+        KeyEventRecord {
+            key_down,
+            repeat_count: 1,
+            virtual_key_code: 0,
+            virtual_scan_code: 0,
+            u_char,
+            control_key_state: unsafe { std::mem::transmute::<u32, ControlKeyState>(0) },
+        }
+    }
+
+    fn emoji() -> Option<Event> {
+        Some(Event::Key(KeyEvent::new(
+            KeyCode::Char('😀'),
+            KeyModifiers::NONE,
+        )))
+    }
+
+    #[test]
+    fn surrogate_key_up_alone_is_not_buffered() {
+        let mut buffer = None;
+        assert_eq!(handle_key_event(record(false, HIGH), &mut buffer), None);
+        assert_eq!(buffer, None);
+    }
+
+    #[test]
+    fn surrogate_pair_with_key_up_events_is_one_character() {
+        let mut buffer = None;
+        let events: Vec<_> = [(true, HIGH), (false, HIGH), (true, LOW), (false, LOW)]
+            .into_iter()
+            .map(|(key_down, unit)| handle_key_event(record(key_down, unit), &mut buffer))
+            .collect();
+        assert_eq!(events, [None, None, emoji(), None]);
+    }
+
+    #[test]
+    fn surrogate_pair_from_key_down_events_is_one_character() {
+        let mut buffer = None;
+        assert_eq!(handle_key_event(record(true, HIGH), &mut buffer), None);
+        assert_eq!(handle_key_event(record(true, LOW), &mut buffer), emoji());
+    }
+}

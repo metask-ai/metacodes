@@ -655,11 +655,11 @@ fn a_windows_home_is_used_as_typed_or_translated_from_an_msys_path() {
     };
     for (home, expected) in [
         (r"C:\Users\a", r"C:\Users\a"),
-        ("c:/Users/a", "c:/Users/a"),
+        ("c:/work/a", "c:/work/a"),
         (r"\\srv\share\a", r"\\srv\share\a"),
         ("//srv/share/a", "//srv/share/a"),
-        ("/c/Users/a", r"C:\Users\a"),
-        ("/C/Users/a", r"C:\Users\a"),
+        ("/c/home/a", r"C:\home\a"),
+        ("/C/home/a", r"C:\home\a"),
         ("/d", r"D:\"),
         ("/cygdrive/e/x", r"E:\x"),
     ] {
@@ -689,8 +689,8 @@ fn a_windows_home_is_used_as_typed_or_translated_from_an_msys_path() {
 #[test]
 fn a_posix_home_is_never_translated() {
     assert_eq!(
-        home_from_in(some("/c/Users/a"), some(r"C:\Users\p"), false),
-        Some(PathBuf::from("/c/Users/a"))
+        home_from_in(some("/c/home/a"), some(r"C:\Users\p"), false),
+        Some(PathBuf::from("/c/home/a"))
     );
     assert_eq!(
         home_from_in(some("/d"), None, false),

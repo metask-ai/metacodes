@@ -206,7 +206,7 @@ status, compatibility boundaries, and entry points are defined by
   Windows Emoji or extended Han character is no longer dropped or repeated by the crossterm key parser when its key-up
   surrogate arrives; the terminal title, the `@` file completion and the tool cards split paths on both `/` and `\` on
   Windows (a drive root keeps its `\`), while on Unix a backslash stays an ordinary file-name character; `/add-dir`
-  expands `~\` on Windows as well as `~/`. A Windows `HOME` that Git Bash gives as `/c/Users/name` (or `/cygdrive/c/...`)
+  expands `~\` on Windows as well as `~/`. A Windows `HOME` that Git Bash gives as `/c/home/name` (or `/cygdrive/c/...`)
   is read as `C:\Users\name`, and a `HOME` that is neither a drive nor a UNC path falls back to `USERPROFILE`; the Zig and
   Rust sides use the same rule ([apps/cli/tui-rs](apps/cli/tui-rs/README.md)).
 - **Flag capability probes using `<flag> --version` no longer fail on headless-only flags:** `parseArgs` and `startup.start` now exit before runtime mode-combination checks once `--version` is parsed, so probes such as `metacodes --verification-final-gate --version` and `metacodes --requirement-ledger --version` (used by `metacodes-bench`) succeed again while unknown flags and invalid flag values with `--version` still fail closed with exit 2.
