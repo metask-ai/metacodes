@@ -182,6 +182,14 @@ fn adoptRemembered(host: *provider_host.Host, root: []const u8, wanted: ?Listing
     return true;
 }
 
+fn adoptKeptSession(host: *provider_host.Host, root: []const u8) bool {
+    const gateway = sessionGateway(root) orelse return false;
+    defer allocator.free(gateway);
+    const kept = metask_listing_mod.kept(allocator, root, .{ .session = .{ .gateway = gateway, .bearer = "" } }) orelse return false;
+    defer allocator.free(kept);
+    return adoptListed(host, root, .session, gateway, kept);
+}
+
 fn adoptListed(host: *provider_host.Host, root: []const u8, route: ListingRoute, gateway: []const u8, body: []const u8) bool {
     host.ingestMetask(gateway, body, route.wires()) catch return false;
     remember(root, route, gateway, body);
@@ -209,7 +217,7 @@ pub fn build(failure: *Failure, root: []const u8, listing: Listing) Error!Built 
     const outcome: Refresh = switch (listing) {
         .remembered => |refresh| remembered: {
             const outcome: Refresh = if (refresh) refreshSession(root) else .not_asked;
-            _ = adoptRemembered(host, root, null, null);
+            _ = adoptRemembered(host, root, null, null) or adoptKeptSession(host, root);
             break :remembered outcome;
         },
         .session => |refresh| listSession(host, root, refresh),

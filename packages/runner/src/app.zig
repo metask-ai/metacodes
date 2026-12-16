@@ -1937,6 +1937,7 @@ pub const App = struct {
             .route = route,
             .env_path = (try app.credentialGuide(arena)).path,
             .metask_site_url = @import("metacodes-internal").core.auth.METASK_SITE_URL,
+            .metask_signed_in = app.config.metask_oauth_selected,
         }, surface);
     }
 

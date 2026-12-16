@@ -1042,3 +1042,51 @@ fn a_named_metask_start_with_no_sign_in_does_not_say_the_model_is_unchosen() {
         "{chosen:?}"
     );
 }
+
+struct TwoWireCatalog {
+    provider: &'static str,
+}
+
+impl Catalog for TwoWireCatalog {
+    fn providers(&mut self) -> Result<String, String> {
+        Ok(providers_json(&Value::Null))
+    }
+
+    fn offers(&mut self, _request: &str) -> Result<String, String> {
+        let p = self.provider;
+        Ok(json!({ "offers": [
+            offer("o-chat", p, "default", "glm-5.3-flash", "openai_chat", "https://gw.example/v1/chat/completions"),
+            offer("o-messages", p, "default", "glm-5.3-flash", "anthropic_messages", "https://gw.example/v1/messages"),
+            offer("o-chat-only", p, "default", "GLM-5.3-Flash-Nice", "openai_chat", "https://gw.example/v1/chat/completions"),
+        ]})
+        .to_string())
+    }
+}
+
+fn pick_two_wire(provider: &'static str, model: &str) -> Result<super::catalog::Picked, String> {
+    let providers = super::catalog::Providers::parse(&providers_json(&Value::Null));
+    super::catalog::pick(
+        &mut TwoWireCatalog { provider },
+        &providers,
+        &super::catalog::Want {
+            provider: Some(provider),
+            model: Some(model),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn a_metask_model_listed_on_both_wires_starts_on_its_messages_offer() {
+    let picked = pick_two_wire("metask", "glm-5.3-flash").expect("one route");
+    assert_eq!(picked.offer.offer_id, "o-messages");
+    assert_eq!(picked.offer.protocol, "anthropic_messages");
+    let chat_only = pick_two_wire("metask", "GLM-5.3-Flash-Nice").expect("one route");
+    assert_eq!(chat_only.offer.protocol, "openai_chat");
+}
+
+#[test]
+fn another_provider_listing_a_model_on_two_wires_of_one_channel_still_asks_which() {
+    let refused = pick_two_wire("deepseek", "glm-5.3-flash").expect_err("ambiguous");
+    assert!(refused.contains("several routes"), "{refused}");
+}

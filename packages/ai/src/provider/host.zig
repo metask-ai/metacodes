@@ -366,11 +366,15 @@ pub const Host = struct {
     const METASK_CHAT_ONLY = [_]profile_mod.Protocol{.openai_chat};
 
     fn metaskProtocols(model: metask_catalog.Model, wires: MetaskWires) ?[]const profile_mod.Protocol {
-        const messages = model.messages != .unsupported;
         if (wires == .messages) {
-            if (!messages) return null;
+            if (model.messages == .unsupported) return null;
             return &.{};
         }
+        const messages = switch (model.messages) {
+            .supported => true,
+            .unsupported => false,
+            .unknown => model.chat_completions != .supported,
+        };
         const chat = switch (model.chat_completions) {
             .supported => true,
             .unsupported => false,
@@ -999,6 +1003,39 @@ test "the www gateway offers a model it serves only on Chat Completions on the C
         }
         try std.testing.expectEqual(@as(usize, 2), offered);
     }
+}
+
+test "#1559: a session model whose only declared route is Chat Completions is offered on Chat alone, whether Messages is false, missing or unknown" {
+    const a = std.testing.allocator;
+    const document =
+        \\{"object":"list","data":[
+        \\ {"id":"chat-false","capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":true}}}},
+        \\ {"id":"chat-missing","capabilities":{"endpoints":{"chat_completions":{"supported":true}}}},
+        \\ {"id":"chat-unknown","capabilities":{"endpoints":{"messages":{"supported":"unknown"},"chat_completions":{"supported":true}}}},
+        \\ {"id":"undeclared"},
+        \\ {"id":"messages-declared","capabilities":{"endpoints":{"messages":{"supported":true}}}}
+        \\]}
+    ;
+    const host = try Host.create(a);
+    defer host.destroy();
+    try host.ingestMetask("https://www.metask-ai.com", document, .messages_and_chat);
+    var chat: usize = 0;
+    var undeclared: usize = 0;
+    var messages_declared: usize = 0;
+    for (host.kernel.catalogSnapshot().items()) |item| {
+        if (!item.provider_id.eqlText("metask")) continue;
+        if (std.mem.startsWith(u8, item.request_model_id, "chat-")) {
+            chat += 1;
+            try std.testing.expectEqualStrings("openai_chat", item.protocol);
+        } else if (std.mem.eql(u8, item.request_model_id, "undeclared")) {
+            undeclared += 1;
+        } else {
+            messages_declared += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), chat);
+    try std.testing.expectEqual(@as(usize, 2), undeclared);
+    try std.testing.expectEqual(@as(usize, 2), messages_declared);
 }
 
 test "a www gateway model that only switches thinking off and on is offered Thinking none or high" {
