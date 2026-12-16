@@ -60,9 +60,17 @@ variables, `config.json` and the stored logins, by the built-in interface's
 rules ([doc/LOCAL_CONFIG.md](../../../doc/LOCAL_CONFIG.md)).
 
 On Windows the home directory is `HOME` when it is a drive path (`X:\...` or
-`X:/...`) or a UNC path, and `HOME` written as an MSYS path (`/c/home/name`,
-`/cygdrive/c/...`) is translated to `C:\Users\name`. Any other `HOME` falls
-back to `USERPROFILE`. Unix paths are used as they are.
+`X:/...`), a UNC path, or an MSYS path (`/c/home/name`, `/cygdrive/c/...`),
+which is translated to `C:\home\name`. Any other `HOME` (for example
+`/home/a` or a relative path) falls back to `USERPROFILE`. When there is no
+`USERPROFILE`, `HOMEDRIVE` and `HOMEPATH` are joined instead; if that does not
+give an absolute Windows path, the state root cannot be resolved and the TUI
+stops with an error rather than using a guessed directory. Unix paths are used
+as they are.
+
+A `HOME` that resolves differently from earlier builds moves the state
+directory: the login and sessions kept under the old directory are not found
+under the new one.
 
 The launcher says which key inserts a newline in this terminal in
 `METACODES_TUI_NEWLINE`: `shift-enter`, `ctrl-j` or `backslash`, then

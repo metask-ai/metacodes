@@ -12,6 +12,7 @@ use metacodes_tui::app::UiState;
 use metacodes_tui::app::terminal::Selection;
 use metacodes_tui::app::terminal::SelectionState;
 use metacodes_tui::app::terminal::web_url;
+use metacodes_tui::kernel::HomeInputs;
 use metacodes_tui::kernel::home_from;
 use metacodes_tui::kernel::home_from_in;
 use metacodes_tui::kernel::without_verbatim;
@@ -27,7 +28,14 @@ fn some(s: &str) -> Option<OsString> {
 #[test]
 fn home_prefers_home_then_the_windows_profile() {
     assert_eq!(
-        home_from_in(some("/h"), some(r"C:\Users\p"), false),
+        home_from_in(
+            HomeInputs {
+                home: some("/h"),
+                profile: some(r"C:\Users\p"),
+                drive_path: None,
+            },
+            false,
+        ),
         Some(PathBuf::from("/h"))
     );
     assert_eq!(
@@ -147,6 +155,7 @@ fn the_rescue_sequence_still_ends_every_mode_it_started() {
 
 #[cfg(windows)]
 mod windows {
+    use metacodes_tui::kernel::HomeInputs;
     use std::path::Path;
     use std::path::PathBuf;
 
@@ -269,7 +278,7 @@ mod windows {
         )
         .unwrap();
         let exe = verbatim(&prefix.join(r"bin\metacodes-tui.exe"));
-        let root = resolve_state_root(None, None, Some(&exe), None).unwrap();
+        let root = resolve_state_root(None, None, Some(&exe), HomeInputs::default()).unwrap();
         assert_eq!(root, prefix.join("state"));
         assert!(plain(&root), "{}", root.display());
     }
@@ -278,15 +287,33 @@ mod windows {
     fn a_verbatim_state_dir_home_or_install_root_reaches_the_kernel_plain() {
         let some = |s: &str| Some(std::ffi::OsString::from(s));
         assert_eq!(
-            resolve_state_root(Some(Path::new(r"\\?\C:\state\")), None, None, None),
+            resolve_state_root(
+                Some(Path::new(r"\\?\C:\state\")),
+                None,
+                None,
+                HomeInputs::default()
+            ),
             Ok(PathBuf::from(r"C:\state"))
         );
         assert_eq!(
-            resolve_state_root(None, some(r"\\?\D:\shared\.metacodes"), None, None),
+            resolve_state_root(
+                None,
+                some(r"\\?\D:\shared\.metacodes"),
+                None,
+                HomeInputs::default()
+            ),
             Ok(PathBuf::from(r"D:\shared\.metacodes"))
         );
         assert_eq!(
-            resolve_state_root(None, None, None, some(r"\\?\C:\Users\someone")),
+            resolve_state_root(
+                None,
+                None,
+                None,
+                HomeInputs {
+                    home: some(r"\\?\C:\Users\someone"),
+                    ..Default::default()
+                }
+            ),
             Ok(PathBuf::from(r"C:\Users\someone\.metacodes"))
         );
         let prefix = tempfile::tempdir().unwrap();
@@ -300,7 +327,7 @@ mod windows {
         .unwrap();
         let exe = prefix.join(r"bin\metacodes-tui.exe");
         assert_eq!(
-            resolve_state_root(None, None, Some(&exe), None),
+            resolve_state_root(None, None, Some(&exe), HomeInputs::default()),
             Ok(PathBuf::from(r"C:\shared\state"))
         );
     }
@@ -648,52 +675,185 @@ fn a_typed_windows_directory_completes_its_children() {
     assert_eq!(done.candidates, vec!["x.txt".to_string()]);
 }
 
+fn windows_home(
+    home: Option<&str>,
+    profile: Option<&str>,
+    drive_path: Option<&str>,
+) -> Option<PathBuf> {
+    home_from_in(
+        HomeInputs {
+            home: home.map(Into::into),
+            profile: profile.map(Into::into),
+            drive_path: drive_path.map(Into::into),
+        },
+        true,
+    )
+}
+
 #[test]
-fn a_windows_home_is_used_as_typed_or_translated_from_an_msys_path() {
-    let windows = |home: Option<&str>, profile: Option<&str>| {
-        home_from_in(home.map(Into::into), profile.map(Into::into), true)
-    };
-    for (home, expected) in [
-        (r"C:\Users\a", r"C:\Users\a"),
-        ("c:/work/a", "c:/work/a"),
-        (r"\\srv\share\a", r"\\srv\share\a"),
-        ("//srv/share/a", "//srv/share/a"),
-        ("/c/home/a", r"C:\home\a"),
-        ("/C/home/a", r"C:\home\a"),
-        ("/d", r"D:\"),
-        ("/cygdrive/e/x", r"E:\x"),
+fn a_windows_home_in_drive_or_unc_form_is_used_as_typed() {
+    for home in [
+        r"C:\Users\a",
+        "c:/work/a",
+        r"\\srv\share\a",
+        "//srv/share/a",
     ] {
         assert_eq!(
-            windows(Some(home), None),
-            Some(PathBuf::from(expected)),
+            windows_home(Some(home), Some(r"D:\profile"), None),
+            Some(PathBuf::from(home)),
             "HOME={home}"
         );
     }
-    for home in ["/home/a", "", "relative\\path", "/ab/c"] {
+}
+
+#[test]
+fn an_msys_home_is_translated_to_a_windows_path() {
+    assert_eq!(
+        windows_home(Some("/c/home/a"), None, None),
+        Some(PathBuf::from(r"C:\home\a"))
+    );
+    assert_eq!(
+        windows_home(Some("/C/home/a"), Some(r"D:\profile"), None),
+        Some(PathBuf::from(r"C:\home\a"))
+    );
+    assert_eq!(
+        windows_home(Some("/d"), None, None),
+        Some(PathBuf::from(r"D:\"))
+    );
+    assert_eq!(
+        windows_home(Some("/cygdrive/e/work"), None, None),
+        Some(PathBuf::from(r"E:\work"))
+    );
+}
+
+#[test]
+fn an_unusable_home_with_userprofile_falls_back_to_userprofile() {
+    for home in ["/home/a", "relative\\path", "/ab/c", ""] {
         assert_eq!(
-            windows(Some(home), Some(r"C:\Users\p")),
+            windows_home(Some(home), Some(r"C:\Users\p"), None),
             Some(PathBuf::from(r"C:\Users\p")),
             "HOME={home}"
         );
     }
     assert_eq!(
-        windows(Some("/home/a"), None),
-        Some(PathBuf::from("/home/a"))
-    );
-    assert_eq!(
-        windows(None, Some(r"C:\Users\p")),
+        windows_home(None, Some(r"C:\Users\p"), None),
         Some(PathBuf::from(r"C:\Users\p"))
     );
 }
 
 #[test]
-fn a_posix_home_is_never_translated() {
+fn without_userprofile_an_unusable_home_takes_homedrive_and_homepath() {
     assert_eq!(
-        home_from_in(some("/c/home/a"), some(r"C:\Users\p"), false),
+        windows_home(Some("/home/a"), None, Some(r"C:\Users\p")),
+        Some(PathBuf::from(r"C:\Users\p"))
+    );
+    assert_eq!(
+        windows_home(Some("relative\\path"), None, Some(r"D:\Users\q")),
+        Some(PathBuf::from(r"D:\Users\q"))
+    );
+    assert_eq!(
+        windows_home(Some(""), None, Some(r"C:\Users\p")),
+        Some(PathBuf::from(r"C:\Users\p"))
+    );
+    assert_eq!(
+        windows_home(None, None, Some(r"C:\Users\p")),
+        Some(PathBuf::from(r"C:\Users\p"))
+    );
+}
+
+#[test]
+fn a_usable_home_wins_over_homedrive_and_homepath() {
+    assert_eq!(
+        windows_home(Some(r"C:\Users\a"), None, Some(r"D:\x")),
+        Some(PathBuf::from(r"C:\Users\a"))
+    );
+}
+
+#[test]
+fn without_userprofile_or_a_usable_homedrive_homepath_the_home_is_refused() {
+    assert_eq!(windows_home(Some("/home/a"), None, None), None);
+    assert_eq!(windows_home(Some("relative\\path"), None, None), None);
+    assert_eq!(windows_home(Some(""), None, None), None);
+    assert_eq!(windows_home(None, None, None), None);
+    assert_eq!(
+        windows_home(Some("/home/a"), None, Some("C:Users\\p")),
+        None
+    );
+}
+
+#[test]
+fn homedrive_and_homepath_join_only_when_both_are_set() {
+    use metacodes_tui::kernel::home_drive_path;
+    assert_eq!(
+        home_drive_path(some("C:"), some(r"\Users\p")),
+        some(r"C:\Users\p")
+    );
+    assert_eq!(home_drive_path(some("C:"), None), None);
+    assert_eq!(home_drive_path(None, some(r"\Users\p")), None);
+    assert_eq!(home_drive_path(some(""), some(r"\Users\p")), None);
+}
+
+#[test]
+fn a_posix_home_is_never_translated_or_replaced() {
+    assert_eq!(
+        home_from_in(
+            HomeInputs {
+                home: some("/c/home/a"),
+                profile: some(r"C:\Users\p"),
+                drive_path: None,
+            },
+            false,
+        ),
         Some(PathBuf::from("/c/home/a"))
     );
     assert_eq!(
-        home_from_in(some("/d"), None, false),
+        home_from_in(
+            HomeInputs {
+                home: some("/d"),
+                ..Default::default()
+            },
+            false,
+        ),
         Some(PathBuf::from("/d"))
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn resolve_state_root_on_posix_uses_the_home_as_given() {
+    use metacodes_tui::kernel::resolve_state_root;
+    let root = resolve_state_root(
+        None,
+        None,
+        None,
+        HomeInputs {
+            home: some("/home/a"),
+            ..Default::default()
+        },
+    );
+    assert_eq!(root, Ok(PathBuf::from("/home/a/.metacodes")));
+}
+
+#[cfg(windows)]
+#[test]
+fn resolve_state_root_on_windows_applies_the_same_home_rule() {
+    use metacodes_tui::kernel::StateRootError;
+    use metacodes_tui::kernel::resolve_state_root;
+    let home = |home: &str, drive: Option<&str>| HomeInputs {
+        home: some(home),
+        profile: None,
+        drive_path: drive.map(Into::into),
+    };
+    assert_eq!(
+        resolve_state_root(None, None, None, home("/c/home/a", None)),
+        Ok(PathBuf::from(r"C:\home\a\.metacodes"))
+    );
+    assert_eq!(
+        resolve_state_root(None, None, None, home("/home/a", Some(r"C:\Users\p"))),
+        Ok(PathBuf::from(r"C:\Users\p\.metacodes"))
+    );
+    assert_eq!(
+        resolve_state_root(None, None, None, home("/home/a", None)),
+        Err(StateRootError::NoStateRoot)
     );
 }
