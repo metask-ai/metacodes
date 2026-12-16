@@ -318,22 +318,38 @@ pub fn physicalPath(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}
     const query = scratch[0 .. std.fs.max_path_bytes + 1];
     const found = scratch[std.fs.max_path_bytes + 1 ..];
     var end = path.len;
-    while (end > 0) {
-        if (path[end - 1] == ':') return null;
-        @memcpy(query[0..end], path[0..end]);
-        query[end] = 0;
+    while (true) {
+        const prefix: []const u8 = if (end == 0) "." else path[0..end];
+        @memcpy(query[0..prefix.len], prefix);
+        query[prefix.len] = 0;
         if (pfs.finalPath(@ptrCast(query.ptr), found.ptr)) |resolved_z| {
             const resolved = std.mem.span(resolved_z);
+            const joiner: []const u8 = if (end == 0) "/" else "";
             const tail = path[end..];
-            const out = try gpa.alloc(u8, resolved.len + tail.len);
+            const out = try gpa.alloc(u8, resolved.len + joiner.len + tail.len);
             @memcpy(out[0..resolved.len], resolved);
-            @memcpy(out[resolved.len..], tail);
+            @memcpy(out[resolved.len .. resolved.len + joiner.len], joiner);
+            @memcpy(out[resolved.len + joiner.len ..], tail);
             return out;
         }
-        while (end > 0 and !isPathSeparator(host_windows, path[end - 1])) end -= 1;
-        while (end > 0 and isPathSeparator(host_windows, path[end - 1])) end -= 1;
+        if (end == 0) return null;
+        end = parentPrefixEnd(path, end) orelse return null;
     }
-    return null;
+}
+
+fn parentPrefixEnd(path: []const u8, end: usize) ?usize {
+    var cut = end;
+    while (cut > 0 and !isPathSeparator(host_windows, path[cut - 1])) cut -= 1;
+    if (cut == 0) return 0;
+    var parent = cut - 1;
+    while (parent > 0 and isPathSeparator(host_windows, path[parent - 1])) parent -= 1;
+    const parent_end: usize = if (parent == 0)
+        1
+    else if (host_windows and parent == 2 and path[1] == ':')
+        3
+    else
+        parent;
+    return if (parent_end < end) parent_end else null;
 }
 
 fn openedSpelling(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]u8 {

@@ -1948,13 +1948,23 @@ The check reads the path the tool opens (Write's `file_path` or `path`, Edit's
 `file_path`, NotebookEdit's `notebook_path`, trimmed, `~`-expanded and resolved
 against the working directory) and the physical path its longest existing
 prefix resolves to, so a symbolic link or a Windows short name into `.git`
-asks too. The `acceptEdits` working-directory check and the `permissions.deny`,
+asks too; when no physical path can be worked out, the write asks.
+
+The `acceptEdits` working-directory check and the `permissions.deny`,
 `permissions.ask` and `permissions.allow` path rules (`Read(...)`, `Edit(...)`,
-`Write(...)`) read that same path. Deny and ask path rules match it as the
-protected paths do on every platform; an allow path rule matches as the host
-opens files: case-insensitively with both separators on Windows, and
-case-sensitively with `/` only elsewhere, where a differently spelled path
-asks instead.
+`Write(...)`) read the path the tool opens, but they do not yet follow links
+the way the protected-path check does. On Linux and macOS they also compare
+the resolved path of a file that already exists (an allow rule and the
+working-directory check need both paths, a deny or ask rule either); a new
+file below a linked directory, or a link whose target cannot be resolved, is
+judged by the path as written. On Windows they do not follow symbolic links or
+junctions at all. Following links there, and failing closed when a link cannot
+be resolved, is tracked in
+[#1567](https://github.com/metask-ai/metacodes/issues/1567). Deny and ask path
+rules match as the protected paths do on every platform; an allow path rule
+matches as the host opens files: case-insensitively with both separators on
+Windows, and case-sensitively with `/` only elsewhere, where a differently
+spelled path asks instead.
 
 AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
 and `disableAutoMode` do not apply to them; the host decides which modes it offers.

@@ -496,7 +496,7 @@ fn isProtectedTarget(ctx: *const Context, tool_name: []const u8, args: []const u
     const target = (toolTarget(ctx, tool_name, args, gpa) catch return true) orelse return false;
     defer gpa.free(target);
     if (settings_mod.isProtectedPath(target)) return true;
-    const physical = (rule_spec.physicalPath(gpa, target) catch return true) orelse return false;
+    const physical = (rule_spec.physicalPath(gpa, target) catch return true) orelse return true;
     defer gpa.free(physical);
     return settings_mod.isProtectedPath(physical);
 }
@@ -1253,4 +1253,30 @@ test "#1558 Windows: a short (8.3) name of a protected file or directory still a
         try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = args });
     }
     if (shortened == 0) return error.SkipZigTest;
+}
+
+test "#1558 a target whose physical path cannot be worked out asks" {
+    const too_long = "{\"file_path\":\"/proj/" ++ "d" ** (std.fs.max_path_bytes + 16) ++ "\",\"content\":\"x\"}";
+    for ([_]@import("mode.zig").Mode{ .accept_edits, .bypass_permissions }) |mode| {
+        const ctx = Context{ .mode = mode, .match_ctx = .{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u" }, .path_check_allocator = std.testing.allocator };
+        try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = too_long });
+        try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"/proj/src/new.txt\",\"content\":\"x\"}" });
+        try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/deeper/new.txt\",\"content\":\"x\"}" });
+    }
+}
+
+test "#1558 a link named with a colon into .git asks for a new file below it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".git/hooks");
+    try tmp.dir.symLink(std.testing.io, ".git", "link:", .{ .is_directory = true });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    for ([_]@import("mode.zig").Mode{ .accept_edits, .bypass_permissions }) |mode| {
+        const ctx = Context{ .mode = mode, .match_ctx = .{ .cwd = root, .project_root = root, .home = "/home/u" }, .path_check_allocator = a };
+        try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"link:/hooks/pre-commit\",\"content\":\"x\"}" });
+        try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/new.txt\",\"content\":\"x\"}" });
+    }
 }
