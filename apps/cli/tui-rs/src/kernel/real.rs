@@ -797,6 +797,7 @@ struct Binding {
     unbound: Option<String>,
     started_without_metask_sign_in: bool,
     first_start: bool,
+    model_choice_pending: bool,
     notices: Vec<String>,
     endpoint_override: Option<(String, String)>,
     preset: Option<String>,
@@ -851,6 +852,7 @@ impl RealKernel {
         }
         if let Some(input) = kernel.config.startup.take() {
             kernel.start_input = Some(input.clone());
+            let model_pinned = input.flags.model.is_some();
             let chosen =
                 crate::route::start::choose(input, &mut kernel).map_err(|detail| KernelError {
                     status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
@@ -863,6 +865,11 @@ impl RealKernel {
                 chosen.unbound,
                 Some(crate::route::Unbound::MissingCredential { metask: true, .. })
             );
+            let model_choice_pending = !model_pinned
+                && matches!(
+                    chosen.unbound,
+                    Some(crate::route::Unbound::MetaskModelUnchosen)
+                );
             kernel.config.route = chosen.route;
             kernel.binding = Some(Binding {
                 credentials: chosen.credentials,
@@ -871,6 +878,7 @@ impl RealKernel {
                 unbound,
                 started_without_metask_sign_in,
                 first_start,
+                model_choice_pending,
                 notices: chosen.notices,
                 endpoint_override: chosen.endpoint_override,
                 preset: chosen.preset,
@@ -2047,6 +2055,10 @@ impl Kernel for RealKernel {
                 .as_ref()
                 .is_some_and(|b| b.started_without_metask_sign_in),
             first_start: self.binding.as_ref().is_some_and(|b| b.first_start),
+            model_choice_pending: self
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.model_choice_pending),
             notices: self
                 .binding
                 .as_ref()

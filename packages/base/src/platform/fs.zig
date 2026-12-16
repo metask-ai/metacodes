@@ -1449,6 +1449,13 @@ pub fn pathKindNoFollow(path_z: [*:0]const u8) PathKind {
     }
 }
 
+pub fn readLink(path_z: [*:0]const u8, buffer: []u8) ?[]const u8 {
+    if (is_windows) return null;
+    const count = std.c.readlink(path_z, buffer.ptr, buffer.len);
+    if (count < 0) return null;
+    return buffer[0..@intCast(count)];
+}
+
 test "pathKindNoFollow distinguishes missing regular directory and symlink" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

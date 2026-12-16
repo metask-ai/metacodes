@@ -19,6 +19,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const auth = @import("../core/auth.zig");
+const stored_sign_in = @import("stored_sign_in.zig");
 const provider_oauth = @import("../provider/oauth.zig");
 const provider_ids = @import("../provider/ids.zig");
 const config_store = @import("../provider/config_store.zig");
@@ -41,7 +42,20 @@ pub const Removed = struct {
     }
 };
 
-pub const Error = error{ OutOfMemory, RemoveFailed };
+pub const Error = error{ OutOfMemory, RemoveFailed, UnsafeAuthPath };
+pub const CheckError = error{ OutOfMemory, UnsafeAuthPath };
+
+pub fn checkMetaskSignIns(allocator: std.mem.Allocator, state_root: []const u8) CheckError!void {
+    const path = auth.authFilePath(allocator, state_root) catch |err| switch (err) {
+        error.NoHome => return,
+        else => return error.OutOfMemory,
+    };
+    defer allocator.free(path);
+    stored_sign_in.checkAuthRemoval(allocator, path) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnsafeAuthPath, error.AuthPathUnreachable => error.UnsafeAuthPath,
+    };
+}
 
 /// Delete both Metask sign-ins. One that is not there is not an error.
 pub fn removeMetaskSignIns(allocator: std.mem.Allocator, state_root: []const u8) Error!Removed {
@@ -54,9 +68,10 @@ pub fn removeMetaskSignIns(allocator: std.mem.Allocator, state_root: []const u8)
         defer allocator.free(path);
         const path_z = try allocator.dupeZ(u8, path);
         defer allocator.free(path_z);
-        if (!pfs.exists(path_z)) break :browser;
-        auth.clearDefault(allocator, state_root) catch |err| switch (err) {
+        if (pfs.pathKindNoFollow(path_z.ptr) == .missing) break :browser;
+        stored_sign_in.removeAuthFile(allocator, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.UnsafeAuthPath, error.AuthPathUnreachable => return error.UnsafeAuthPath,
             else => return error.RemoveFailed,
         };
         removed.browser = true;
@@ -163,4 +178,86 @@ test "signing out deletes the copy of the session's model list kept on this mach
     const removed = try removeMetaskSignIns(a, root);
     try testing.expect(removed.device);
     try testing.expect(metask_listing.kept(a, root, route) == null);
+}
+
+test "signing out through a symlinked auth.json removes the file it points to and the link" {
+    if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.json", .data = "{\"api_key\":\"sk-logout\"}" });
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, testing.io, "target.json", "auth.json", .{});
+
+    const removed = try removeMetaskSignIns(a, root);
+    try testing.expect(removed.browser);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "target.json", .{}));
+    const link_z = try std.fmt.allocPrintSentinel(a, "{s}/auth.json", .{root}, 0);
+    defer a.free(link_z);
+    try testing.expect(pfs.pathKindNoFollow(link_z.ptr) == .missing);
+}
+
+test "signing out through a dangling symlinked auth.json removes the link without an error" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, testing.io, "missing.json", "auth.json", .{});
+
+    const removed = try removeMetaskSignIns(a, root);
+    try testing.expect(removed.browser);
+    const link_z = try std.fmt.allocPrintSentinel(a, "{s}/auth.json", .{root}, 0);
+    defer a.free(link_z);
+    try testing.expect(pfs.pathKindNoFollow(link_z.ptr) == .missing);
+}
+
+test "signing out refuses a symlinked auth.json whose target is not a regular file and removes nothing" {
+    if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try tmp.dir.createDirPath(testing.io, "dir");
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, testing.io, "dir", "auth.json", .{});
+    try tmp.dir.createDirPath(testing.io, "oauth");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "oauth/metask.json", .data = "{}" });
+
+    try testing.expectError(error.UnsafeAuthPath, removeMetaskSignIns(a, root));
+    const link_z = try std.fmt.allocPrintSentinel(a, "{s}/auth.json", .{root}, 0);
+    defer a.free(link_z);
+    try testing.expect(pfs.isSymlink(link_z.ptr));
+    try tmp.dir.access(testing.io, "dir", .{});
+    try tmp.dir.access(testing.io, "oauth/metask.json", .{});
+}
+
+test "signing out refuses a symlinked auth.json whose target cannot be reached and removes nothing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try tmp.dir.createDirPath(testing.io, "locked");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "locked/target.json", .data = "{\"api_key\":\"sk-keep\"}" });
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, testing.io, "locked/target.json", "auth.json", .{});
+    const locked_z = try std.fmt.allocPrintSentinel(a, "{s}/locked", .{root}, 0);
+    defer a.free(locked_z);
+    _ = pfs.chmod(locked_z.ptr, 0o000);
+    defer _ = pfs.chmod(locked_z.ptr, 0o700);
+
+    try testing.expectError(error.UnsafeAuthPath, removeMetaskSignIns(a, root));
+
+    const link_z = try std.fmt.allocPrintSentinel(a, "{s}/auth.json", .{root}, 0);
+    defer a.free(link_z);
+    try testing.expect(pfs.pathKindNoFollow(link_z.ptr) == .other);
+    _ = pfs.chmod(locked_z.ptr, 0o700);
+    const kept = try tmp.dir.readFileAlloc(testing.io, "locked/target.json", a, .limited(1 << 16));
+    defer a.free(kept);
+    try testing.expectEqualStrings("{\"api_key\":\"sk-keep\"}", kept);
 }

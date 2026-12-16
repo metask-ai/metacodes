@@ -277,8 +277,9 @@ zig build example                          # embed the runtime from Zig
 
 On a machine without a browser (a server, an SSH session), sign in with a
 device code instead: `metacodes login --provider metask --no-browser` prints
-a link and a code to confirm on any device, then asks for the model and
-reasoning level (`/login metask` in the TUI). In an SSH session `metacodes
+a link and a code to confirm on any device, then stores the sign-in with no
+model chosen: the first `metacodes` you open in a terminal asks for a model and
+reasoning level (`/login metask` in the TUI chooses them at once). In an SSH session `metacodes
 login` takes the device code by itself and `/login` offers it first. A browser
 sign-in finished on another computer ends on a page that does not load: paste
 that page's address back into metacodes to finish it here. Either sign-in is

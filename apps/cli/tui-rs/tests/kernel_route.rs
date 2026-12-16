@@ -666,7 +666,13 @@ fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
             .to_string()
         };
         let now = metacodes_tui::route::start::now_seconds();
-        let mut s = boot.file("oauth/metask.json", &stored(now + 3600)).start();
+        let mut s = boot
+            .file("oauth/metask.json", &stored(now + 3600))
+            .file(
+                "auth.json",
+                &json!({"selected_model": "session-model", "reasoning_effort": "low"}).to_string(),
+            )
+            .start();
         assert_eq!(
             s.kernel().route_summary().expect("route").provider,
             "metask"
@@ -856,6 +862,70 @@ fn an_unknown_provider_named_at_start_is_refused_without_the_key() {
             err.detail
         );
         no_secret_in(&err.detail);
+    });
+}
+
+fn metask_session_file(gateway: &str) -> String {
+    let expires = metacodes_tui::route::start::now_seconds() + 3600;
+    json!({
+        "schema_version": 1,
+        "access_token": "tok-session-8888",
+        "refresh_token": "refresh",
+        "expires_at": expires,
+        "gateway_url": gateway,
+    })
+    .to_string()
+}
+
+#[test]
+fn a_metask_session_with_no_chosen_model_leaves_the_model_choice_pending() {
+    locked(|| {
+        let boot = Boot::new();
+        let gateway = boot.provider.origin();
+        let mut s = boot
+            .file("oauth/metask.json", &metask_session_file(&gateway))
+            .start();
+        let info = s.kernel().session_info();
+        assert!(info.unbound.is_some());
+        assert!(info.model_choice_pending);
+    });
+}
+
+#[test]
+fn a_metask_session_started_with_a_model_flag_is_not_left_pending() {
+    locked(|| {
+        let mut boot = Boot::new();
+        let gateway = boot.provider.origin();
+        boot.flags.provider = Some("metask".into());
+        boot.flags.model = Some("flag-model".into());
+        let mut s = boot
+            .file("oauth/metask.json", &metask_session_file(&gateway))
+            .start();
+        assert_eq!(
+            s.kernel().route_summary().expect("route").model,
+            "flag-model"
+        );
+        assert!(!s.kernel().session_info().model_choice_pending);
+    });
+}
+
+#[test]
+fn a_metask_session_that_already_chose_a_model_is_not_pending() {
+    locked(|| {
+        let boot = Boot::new();
+        let gateway = boot.provider.origin();
+        let mut s = boot
+            .file("oauth/metask.json", &metask_session_file(&gateway))
+            .file(
+                "auth.json",
+                &json!({"selected_model": "session-model"}).to_string(),
+            )
+            .start();
+        assert_eq!(
+            s.kernel().route_summary().expect("route").model,
+            "session-model"
+        );
+        assert!(!s.kernel().session_info().model_choice_pending);
     });
 }
 
@@ -1262,8 +1332,13 @@ fn signing_out_of_metask_moves_the_session_to_the_env_provider_or_leaves_it_unbo
     locked(|| {
         for with_env_key in [true, false] {
             let gateway = MockProvider::start(vec![]);
-            let mut boot =
-                Boot::new().file("oauth/metask.json", &signed_in_to(&gateway).to_string());
+            let mut boot = Boot::new()
+                .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+                .file(
+                    "auth.json",
+                    &json!({"selected_model": "session-model", "reasoning_effort": "low"})
+                        .to_string(),
+                );
             if with_env_key {
                 boot = boot.file(".env", "DEEPSEEK_API_KEY=sk-file-deepseek-5555\n");
             }

@@ -853,7 +853,6 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
 
     switch (mode) {
         .browser => {
-            // A model has to be chosen at a terminal: ask before the browser.
             requireInteractiveLogin() catch |err| {
                 std.debug.print("Login setup needs an interactive terminal: {s}\n", .{@errorName(err)});
                 return 1;
@@ -1092,72 +1091,33 @@ const CompletionRefusal = struct { @"error": []const u8 = "", step: []const u8 =
 
 const Completion = struct {
     replaced: auth_sdk.AuthReplaced = .nothing_replaced,
-    default_forgotten: bool = false,
-    default_error: ?[]const u8 = null,
-    default_unreadable: bool = false,
 };
 
-/// `metacodes login` in the browser or from `--oauth-token-json`, and
-/// `metacodes login --provider metask` at a terminal (#527): the model and
-/// reasoning level are chosen from the models the sign-in lists; then the
-/// sign-in is stored as the Metask session with the choice, a stored `/model`
-/// default is forgotten, and a Metask session it replaced revoked (#560).
-/// Prints `done` (no full stop), the account it signed in as when the
-/// server says, on success.
+fn printNoModelYet() void {
+    std.debug.print("No model is chosen yet: open metacodes once in a terminal to choose a default model.\n", .{});
+}
+
 fn finishMetaskSignIn(allocator: std.mem.Allocator, login: kernel_auth.Login, settled: *const Polled, done: []const u8) u8 {
     const poll = settled.poll;
     if (!poll.is("awaiting_completion")) return printListingFailure(poll);
-    const choice = promptModelAndEffort(allocator, poll.models orelse &.{}) catch |err| {
-        std.debug.print("Login setup failed: {s}; nothing was stored.\n", .{@errorName(err)});
-        return 1;
-    };
-    const effort_name: ?[]const u8 = if (choice.effort) |effort| effort.name() else null;
-    var answer = login.complete(allocator, .{ .model = choice.model.id, .effort = effort_name }) catch |err| {
+    var answer = login.complete(allocator, .{ .model = @as(?[]const u8, null) }) catch |err| {
         std.debug.print("The sign-in was not stored: {s}\n", .{@errorName(err)});
         return 1;
     };
     defer answer.deinit();
     if (!answer.ok()) {
         const refusal = answer.decode(CompletionRefusal) catch CompletionRefusal{ .@"error" = answer.diagnostic };
-        if (std.mem.eql(u8, refusal.step, "auth_file_read")) {
-            std.debug.print("Signed in, but the model choice was not stored: auth.json could not be read ({s}).\n", .{refusal.@"error"});
-        } else if (std.mem.eql(u8, refusal.step, "auth_file_write")) {
-            std.debug.print("Signed in, but the model choice was not stored: {s}\n", .{refusal.@"error"});
-        } else {
-            std.debug.print("The sign-in was not stored: {s}\n", .{refusal.@"error"});
-        }
+        std.debug.print("The sign-in was not stored: {s}\n", .{refusal.@"error"});
         return 1;
     }
     const completion = answer.decode(Completion) catch Completion{};
-    if (choice.effort) |effort| {
-        std.debug.print("{s}{s}{s}. Model {s}, reasoning {s}. Secrets were not printed.\n", .{
-            done,
-            if (poll.account != null) " as " else "",
-            poll.account orelse "",
-            choice.model.id,
-            sign_in.effortLabel(choice.model.effort_vocabulary, effort),
-        });
-    } else if (sign_in.allowsDefaultEffort(choice.model)) {
-        std.debug.print("{s}{s}{s}. Model {s}, reasoning default. Secrets were not printed.\n", .{
-            done,
-            if (poll.account != null) " as " else "",
-            poll.account orelse "",
-            choice.model.id,
-        });
-    } else {
-        std.debug.print("{s}{s}{s}. Model {s}. Secrets were not printed.\n", .{
-            done,
-            if (poll.account != null) " as " else "",
-            poll.account orelse "",
-            choice.model.id,
-        });
-    }
+    std.debug.print("{s}{s}{s}. Secrets were not printed.\n", .{
+        done,
+        if (poll.account != null) " as " else "",
+        poll.account orelse "",
+    });
     printReplacedNote(completion.replaced);
-    if (completion.default_error) |why| {
-        std.debug.print("warning: the stored default model could not be {s} ({s}); the next start may use it\n", .{ if (completion.default_unreadable) "read" else "cleared", why });
-    } else if (completion.default_forgotten) {
-        std.debug.print("Forgot the stored default model: new sessions start on Metask.\n", .{});
-    }
+    printNoModelYet();
     return 0;
 }
 
@@ -1190,16 +1150,8 @@ fn runMetaskBrowserLogin(allocator: std.mem.Allocator, open_browser: bool, reaut
     return finishMetaskSignIn(allocator, login, &settled, "Signed in to Metask in the browser");
 }
 
-/// `metacodes login --provider metask`: the device code (#499, #527). At a
-/// terminal the model and reasoning level are chosen next, as after the
-/// browser sign-in, and the sign-in is stored the same way
-/// (`finishMetaskSignIn`): without a model a start on it would run the
-/// compiled default, which the gateway does not serve. Without a terminal (a
-/// script that confirms the code elsewhere) only the session is stored, as
-/// before, and the start that uses it names its model.
 fn runMetaskDeviceLogin(allocator: std.mem.Allocator, open_browser: bool) u8 {
-    const interactive = platform_term.isatty(0) and platform_term.isatty(2);
-    const login = beginMetask(allocator, .{ .method = "device_code", .open_browser = open_browser, .list_models = interactive }, .{ .prefix = "error: Metask device login failed (", .suffix = ")" }) orelse return 1;
+    const login = beginMetask(allocator, .{ .method = "device_code", .open_browser = open_browser }, .{ .prefix = "error: Metask device login failed (", .suffix = ")" }) orelse return 1;
     defer login.release();
     var watch: LoginWatch = .{ .device_lines = true };
     var settled = waitForLogin(allocator, login, &watch) catch |err| {
@@ -1211,9 +1163,6 @@ fn runMetaskDeviceLogin(allocator: std.mem.Allocator, open_browser: bool) u8 {
     if (std.mem.eql(u8, poll.failure_step orelse "", "sign_in") or poll.is("cancelled")) {
         std.debug.print("error: Metask device login failed ({s})\n", .{poll.failure orelse poll.state});
         return 1;
-    }
-    if (interactive) {
-        return finishMetaskSignIn(allocator, login, &settled, "Signed in to Metask with the device code");
     }
     if (!poll.is("awaiting_completion")) {
         const failure = poll.failure orelse poll.state;
@@ -1241,7 +1190,7 @@ fn runMetaskDeviceLogin(allocator: std.mem.Allocator, open_browser: bool) u8 {
     const completion = answer.decode(Completion) catch Completion{};
     std.debug.print("Stored Metask OAuth session. No secret was printed.\n", .{});
     printReplacedNote(completion.replaced);
-    std.debug.print("No model was chosen (not at a terminal): start with --model <id>, or choose one with /model.\n", .{});
+    printNoModelYet();
     return 0;
 }
 

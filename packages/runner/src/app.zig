@@ -2471,6 +2471,7 @@ pub const App = struct {
     /// Keys of other providers are not touched.
     pub fn signOutOfMetask(app: *App) !SignOut {
         const root = app.stateRoot();
+        try sign_out_mod.checkMetaskSignIns(app.allocator, root);
         // At the server first (#527): the refresh token is read from the
         // file removed below. Bounded, as the REPL waits for it.
         const revoke = metask_oauth_mod.revokeStoredSession(root, metask_oauth_mod.siteUrl(), 3000);

@@ -357,6 +357,8 @@ fn run_fake(args: Args, newline: Option<Newline>) -> ExitCode {
             cli_permissions: args.permissions,
             add_dirs: Vec::new(),
             newline,
+            first_choice_allowed: std::io::IsTerminal::is_terminal(&std::io::stdin())
+                && std::io::IsTerminal::is_terminal(&std::io::stdout()),
         },
         move |sink| {
             if let Some(wait) = script.startup {
@@ -481,6 +483,8 @@ fn run_kernel(args: Args, newline: Option<Newline>) -> ExitCode {
             cli_permissions: args.permissions,
             add_dirs,
             newline,
+            first_choice_allowed: std::io::IsTerminal::is_terminal(&std::io::stdin())
+                && std::io::IsTerminal::is_terminal(&std::io::stdout()),
         },
         |sink| {
             RealKernel::start(config, sink).map_err(|e| {

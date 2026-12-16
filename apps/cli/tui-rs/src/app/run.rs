@@ -50,6 +50,7 @@ pub struct RunOptions {
     pub cli_permissions: super::settings::CliPermissions,
     pub add_dirs: Vec<String>,
     pub newline: Option<crate::term::newline::Newline>,
+    pub first_choice_allowed: bool,
 }
 
 enum Incoming {
@@ -452,6 +453,13 @@ pub fn prepare_state<K: Kernel>(
     )) {
         let v: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
         state.slash_rows = super::login::menu_rows(&v);
+        if super::metask::first_choice_due(state.info.model_choice_pending, &v)
+            && options.first_choice_allowed
+        {
+            let fx = super::metask::open_first_choice(&mut state);
+            let mut ignored = Pending::default();
+            apply_all(&mut state, fx, kernel, &mut ignored);
+        }
     }
     let home = crate::kernel::home_dir();
     if let Some(request) = super::skills::catalog_request(

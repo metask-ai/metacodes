@@ -20998,6 +20998,35 @@ fn authFileOrAbsent(fixture: *AuthFixture, path: []const u8) !?[]const u8 {
     };
 }
 
+test "L2 auth: a Metask logout refused for an auth.json that is not a file revokes nothing and removes nothing" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var replies = [_][]const u8{"{}"};
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+    const imported = try fixture.importToken("{\"provider\":\"metask\"}", try fixture.tokenJson(origin, "at-logout-refused"));
+    try std.testing.expectEqual(wire.STATUS_OK, imported.code);
+    try fixture.settings.tmp.dir.createDirPath(std.testing.io, "dir");
+    const link_z = try std.fmt.allocPrintSentinel(a, "{s}/auth.json", .{fixture.settings.root}, 0);
+    try @import("platform").test_support.symlinkOrSkip(fixture.settings.tmp.dir, std.testing.io, "dir", "auth.json", .{ .is_directory = true });
+
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const code = fixture.api.auth().logout()(fixture.runtime, sdk.bytesView("{\"provider\":\"metask\"}"), &out, &diagnostic);
+    const message = try fixture.take(&diagnostic);
+    _ = try fixture.take(&out);
+    try std.testing.expectEqual(wire.STATUS_CORE_ERROR, code);
+    try std.testing.expect(std.mem.indexOf(u8, message, "not revoked") != null);
+    try std.testing.expectEqual(@as(usize, 0), site.requestCount());
+    try fixture.settings.tmp.dir.access(std.testing.io, "oauth/metask.json", .{});
+    try std.testing.expect(@import("platform").fs.pathKindNoFollow(link_z.ptr) == .other);
+}
+
 test "L2 auth: pending completion never undoes a later key login token import or logout" {
     const Change = enum { key, token, logout };
     const Ending = enum { rollback, cancel, release, finish };
