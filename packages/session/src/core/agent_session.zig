@@ -5528,10 +5528,12 @@ test "request overrides outlive the run policy that named them, and a Task sub-a
     defer tool_provider.deinit();
     try std.testing.expectEqualStrings("cache-kiwi", tool_provider.provider().requestOverrides().prompt_cache_key.?);
     try std.testing.expectEqual(@as(?u32, 777), session.agent_jobs.?.limits.?.max_tokens_override);
+    try std.testing.expectEqualStrings("cache-kiwi", session.agent_jobs.?.request_overrides.prompt_cache_key.?);
 
     try session.setRunPolicy(.{});
     try std.testing.expect(session.provider.provider().requestOverrides().prompt_cache_key == null);
     try std.testing.expectEqual(@as(?u32, null), session.agent_jobs.?.limits.?.max_tokens_override);
+    try std.testing.expect(session.agent_jobs.?.request_overrides.isEmpty());
 }
 
 test "each provider the Session builds is configured as its path's row says" {
