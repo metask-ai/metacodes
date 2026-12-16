@@ -116,3 +116,23 @@ fn a_resize_keeps_the_same_text_at_the_top_of_the_viewer() {
     let line = open.doc.plain_lines(30)[top].clone();
     assert!(line.contains(&token), "top line {line:?} lost {token:?}");
 }
+
+#[test]
+fn alt_q_and_alt_esc_do_not_close_the_viewer_but_plain_q_and_esc_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let msgs = long_conversation(60);
+    let mut d = viewer_driver(dir.path(), viewer_at(&msgs, 0));
+    press(&mut d, KeyCode::Char('q'), KeyModifiers::ALT);
+    assert!(d.state.viewer.is_some(), "Alt+q closed the viewer");
+    press(&mut d, KeyCode::Esc, KeyModifiers::ALT);
+    assert!(d.state.viewer.is_some(), "Alt+Esc closed the viewer");
+    press(&mut d, KeyCode::Char('q'), KeyModifiers::NONE);
+    assert!(d.state.viewer.is_none(), "plain q should close the viewer");
+
+    let mut d = viewer_driver(dir.path(), viewer_at(&msgs, 0));
+    press(&mut d, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(
+        d.state.viewer.is_none(),
+        "plain Esc should close the viewer"
+    );
+}

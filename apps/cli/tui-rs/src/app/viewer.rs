@@ -226,7 +226,7 @@ impl Viewer {
         let view = Self::view_rows(height);
         let top = self.top(width, height);
         let next = match key.code {
-            KeyCode::Esc | KeyCode::Char('q') if !ctrl => return Step::Done,
+            KeyCode::Esc | KeyCode::Char('q') if !ctrl && !alt => return Step::Done,
             KeyCode::Char('c') if ctrl => return Step::Done,
             KeyCode::Char(_) if ctrl || alt => return Step::None,
             KeyCode::Up | KeyCode::Char('k') => top.saturating_sub(1),

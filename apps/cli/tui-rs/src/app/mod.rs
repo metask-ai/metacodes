@@ -1150,13 +1150,12 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Paste(mut text) => {
             state.press = None;
             let cleared = state.clear_kept_selection();
-            if state.viewer.is_some()
-                || (state.dialog.is_none() && state.picker.is_none() && state.help_dialog.is_some())
-            {
+            if state.viewer.is_some() {
             } else if let Some(dialog) = &mut state.dialog {
                 if !dialog.paste(&text) {
                     state.gate.close(now);
                 }
+            } else if state.help_dialog.is_some() {
             } else if let Some(dialog) = &mut state.login_dialog {
                 let action = dialog.paste(&text);
                 calls::scrub(&mut text);
@@ -3118,6 +3117,10 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             if let Some(held) = state.gate.take_held() {
                 fx.extend(dialog_key(state, held, now));
                 if state.dialog.is_none() {
+                    return fx;
+                }
+                if !state.dialog.as_ref().is_some_and(Dialog::takes_text) {
+                    state.gate.close(now);
                     return fx;
                 }
             }

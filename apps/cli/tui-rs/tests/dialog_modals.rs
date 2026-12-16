@@ -396,3 +396,53 @@ fn a_paste_reaches_the_teamwork_edit_line_over_the_agent_switcher() {
         Some("zz".to_string())
     );
 }
+
+#[test]
+fn a_character_right_after_a_held_key_that_leaves_the_text_field_does_not_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user go\nassistant done\nend\n", 100, 40, dir.path());
+    d.state.gate = Gate::new(Timing::IMMEDIATE);
+    d.state.dialog = Some(ask(&["A", "B"]));
+    d.event(key(KeyCode::Down, KeyModifiers::NONE));
+    d.event(key(KeyCode::Down, KeyModifiers::NONE));
+    d.state.gate = Gate::new(Timing::INTERACTIVE);
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(1000 + ms);
+    d.state.gate.shown(t0);
+    metacodes_tui::app::dispatch(&mut d.state, key(KeyCode::Up, KeyModifiers::NONE), at(0));
+    let fx = metacodes_tui::app::dispatch(
+        &mut d.state,
+        key(KeyCode::Char('1'), KeyModifiers::NONE),
+        at(5),
+    );
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::Answer(_))),
+        "the character after the held key answered the dialog: {fx:?}"
+    );
+    assert!(
+        d.state.dialog.is_some(),
+        "the character after the held key answered the dialog"
+    );
+}
+
+#[test]
+fn a_paste_with_help_open_over_the_model_picker_does_not_reach_the_picker() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user go\nassistant done\nend\n", 100, 40, dir.path());
+    d.event(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert!(
+        d.state.picker.is_some(),
+        "Ctrl+O should open the model picker"
+    );
+    d.state.help_dialog = Some(HelpDialog::new(0));
+    d.event(Event::Paste("zz".into()));
+    assert_eq!(
+        d.state.picker.as_ref().unwrap().filter,
+        "",
+        "the paste reached the picker under help"
+    );
+    assert!(
+        d.state.composer.text().is_empty(),
+        "paste leaked to the composer"
+    );
+}
