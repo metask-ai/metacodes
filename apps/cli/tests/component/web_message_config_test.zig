@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const pnet = @import("platform").net;
@@ -163,7 +164,7 @@ const AppFixture = struct {
 
         const argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", START_MODEL, "--permission", "default" };
         const teams_argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", START_MODEL, "--permission", "bypassPermissions", "--agent-teams" };
-        var config = cc.parseArgsForTest(if (teams) &teams_argv else &argv, allocator);
+        var config = cli_args.parse(if (teams) &teams_argv else &argv, allocator);
         try std.testing.expect(config.parse_error == null);
         config.state_root = root;
         config.long_horizon_arm = .codex_style; // no TinyKG service in a unit of this size
@@ -2978,7 +2979,7 @@ fn setupMetaskWebFixture(
         try allocator.dupeZ(u8, messages_url);
 
     const argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", model, "--permission", "default" };
-    var config = cc.parseArgsForTest(&argv, allocator);
+    var config = cli_args.parse(&argv, allocator);
     try std.testing.expect(config.parse_error == null);
     config.state_root = root;
     config.long_horizon_arm = .codex_style;
@@ -3229,7 +3230,7 @@ fn setupMetaskWebNoProbeFixture(
     const url_z = try allocator.dupeZ(u8, messages_url);
 
     const argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", model, "--permission", "default" };
-    var config = cc.parseArgsForTest(&argv, allocator);
+    var config = cli_args.parse(&argv, allocator);
     try std.testing.expect(config.parse_error == null);
     config.state_root = root;
     config.long_horizon_arm = .codex_style;

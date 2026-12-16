@@ -1,5 +1,6 @@
 const std = @import("std");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const sdk = @import("agentcore-sdk");
 const abi = @import("agentcore-abi");
@@ -203,7 +204,7 @@ test "L2 REPL loop driver: real goal turns use macro policy and restore the next
     defer frontend.close() catch unreachable;
     const owner = try fx.evaluationTools(1_000_000_000, 1_000_000, &.{"Write"});
     defer owner.release();
-    var args = cc.parseArgsForTest(&.{"metacodes"}, fx.arena.allocator());
+    var args = cli_args.parse(&.{"metacodes"}, fx.arena.allocator());
     args.host_check_command = "echo checked >> checks.txt";
     args.check_gate = true;
     const config = app_mod.turnPolicy(&args);
@@ -269,7 +270,7 @@ test "L2 REPL loop driver: Ctrl+B keeps history continuation and the next step r
     defer owner.release();
     var abort = AbortSignal.init();
     const bindings = loopBindings(&abort, owner);
-    const config = app_mod.turnPolicy(&cc.parseArgsForTest(&.{"metacodes"}, fx.arena.allocator()));
+    const config = app_mod.turnPolicy(&cli_args.parse(&.{"metacodes"}, fx.arena.allocator()));
     var goal: cc.repl_loop.goal_commands.Client = .{ .session = frontend.session() };
     try goal.apply(.{ .set = "old foreground goal" });
     var remaining: u32 = 2;
@@ -334,7 +335,7 @@ test "L2 REPL loop driver: Ctrl+B keeps history continuation and the next step r
 }
 
 fn prepareModel(fx: *Fixture, source: constraints.Source, evaluation: ?*policy.Evaluation, checks: bool, model: constraints.ModelContext) !policy.Prepared {
-    var args = cc.parseArgsForTest(&.{"metacodes"}, fx.arena.allocator());
+    var args = cli_args.parse(&.{"metacodes"}, fx.arena.allocator());
     args.host_check_command = "printf 'checked\\n' >> checks.txt";
     args.check_gate = checks;
     const config = app_mod.turnPolicy(&args);

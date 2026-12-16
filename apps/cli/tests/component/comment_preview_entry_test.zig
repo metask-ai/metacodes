@@ -1,5 +1,5 @@
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const startup = @import("metacodes-runner").startup;
 const core = @import("test_core");
@@ -113,7 +113,7 @@ const Fixture = struct {
         errdefer self.server.stop();
         const url_z = try allocator.dupeZ(u8, try self.server.urlOwned(allocator));
         const argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", "test-model", "--permission", "bypassPermissions", "--preview" };
-        const config = cc.parseArgsForTest(&argv, allocator);
+        const config = cli_args.parse(&argv, allocator);
         try std.testing.expect(config.parse_error == null);
 
         self.previous_cwd = try core.util_fs.getCwd(a);

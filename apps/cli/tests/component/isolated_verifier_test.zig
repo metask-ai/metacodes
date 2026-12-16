@@ -10,13 +10,13 @@
 //! provider plays both the actor and the verifier, in request order.
 
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const startup = @import("metacodes-runner").startup;
 const core = @import("test_core");
 
 const iv = core.isolated_verifier;
 fn parse(arena: std.mem.Allocator, argv: []const [*:0]const u8) core.types_mod.Config {
-    return cc.parseArgsForTest(argv, arena);
+    return cli_args.parse(argv, arena);
 }
 
 test "L2 isolated verifier flags: a pinned check is required, the model needs a verifier, the learning turn is refused" {

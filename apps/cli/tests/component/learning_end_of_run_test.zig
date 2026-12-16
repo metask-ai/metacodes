@@ -8,12 +8,12 @@
 //! is written; a mock provider for the request.
 
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const startup = @import("metacodes-runner").startup;
 const core = @import("test_core");
 const learning = core.learning_turn;
 fn parse(arena: std.mem.Allocator, argv: []const [*:0]const u8) core.types_mod.Config {
-    return cc.parseArgsForTest(argv, arena);
+    return cli_args.parse(argv, arena);
 }
 
 test "L2 learning-turn flags: no verdict source is refused, like --check-gate without --host-check" {

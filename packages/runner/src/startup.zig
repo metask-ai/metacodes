@@ -73,55 +73,9 @@ pub const HelpPrinters = arguments.HelpPrinters;
 const hostStateRoot = launch.hostStateRoot;
 const hostSessionsRoot = launch.hostSessionsRoot;
 
-const session_host = @import("metacodes-base").app.session_host;
-
-pub const Service = union(enum) {
-    web: session_host.Session,
-    daemon: session_host.Session,
-    multi: struct {
-        pool: session_host.Pool,
-        initial: usize,
-        max_sessions: usize,
-        uds_path: ?[]const u8,
-    },
-};
-
-pub const SessionMode = enum { interactive, web, serve };
-
-pub const KernelStart = struct {
-    state_dir: []const u8,
-    sessions_dir: []const u8,
-    verbose: bool,
-    quiet_stderr: bool,
-    preview: types.PreviewFeatures,
-    session: ?struct {
-        enable_teams: bool,
-        progress_updates: bool,
-    },
-};
-
 pub fn configureNativeKernel(state_dir: []const u8) void {
     if (state_dir.len > 0) @import("metacodes-internal").core.context_caps.configureStateRoot(state_dir);
 }
-
-pub const Frontend = struct {
-    printHelp: *const fn () void,
-    printHelpAll: *const fn () void,
-    unsupportedSession: ?*const fn (SessionMode) []const u8 = null,
-    offerUpdate: ?*const fn (init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void = null,
-    terminal: ?Terminal = null,
-
-    const Terminal = struct {
-        ctx: *anyopaque,
-        startKernel: *const fn (KernelStart) void,
-        interrupt: *const fn () void,
-        beforeApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, state_root: []const u8, no_theme: bool, quiet_stderr: bool) void,
-        afterApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, state_root: []const u8) void,
-        abandon: *const fn (ctx: *anyopaque) void,
-        host: *const fn (Service, web_surface.Surface) anyerror!u8,
-        interact: *const fn (ctx: *anyopaque, terminal: session_host.Terminal, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) anyerror!void,
-    };
-};
 
 const invokedCommand = invocation.invokedCommand;
 const dumpWrite = launch.dumpWrite;
@@ -144,13 +98,15 @@ pub fn commands(io: std.Io) launch.Commands {
     };
 }
 
-pub fn begin(directories: launch.Directories) void {
+pub inline fn start(init: std.process.Init, directories: launch.Directories, frontend: launch.Frontend) !void {
+    const allocator = init.arena.allocator();
     keepRuntimeKeyFdFromChildren();
     directories.apply();
-}
-
-pub fn start(init: std.process.Init, directories: launch.Directories, frontend: Frontend) !void {
-    const allocator = init.arena.allocator();
+    const exit_code = switch (frontend.host) {
+        .terminal => |ui| try ui.command(init, allocator, directories, commands(init.io)),
+        .headless => |runner| runner.command(init, allocator, directories),
+    };
+    if (exit_code) |code| std.process.exit(code);
 
     var teamwork_host_config: types.Config = .{};
     const teamwork_request = try maybePrepareTeamwork(init, allocator, directories.consumed, &teamwork_host_config);
@@ -328,15 +284,17 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
 
     const mode = sessionMode(config);
     const interactive_tui = mode == .interactive;
-    if (teamwork_request == null and mode != null) {
-        if (frontend.unsupportedSession) |refusalText| {
-            std.debug.print("error: {s}\n", .{refusalText(mode.?)});
-            std.process.exit(2);
-        }
-    }
-    if (frontend.offerUpdate) |offer| {
-        if (interactive_tui) offer(init, allocator, config.state_root);
-    }
+    const terminal: ?launch.Frontend.Terminal = switch (frontend.host) {
+        .terminal => |ui| ui,
+        .headless => |runner| blk: {
+            if (teamwork_request == null and mode != null) {
+                std.debug.print("error: {s}\n", .{runner.unsupportedSession(mode.?)});
+                std.process.exit(2);
+            }
+            break :blk null;
+        },
+    };
+    if (interactive_tui) if (terminal) |ui| ui.offerUpdate(init, allocator, config.state_root);
 
     // --- <state root>/.env (#486) ---
     // The install's local configuration, read once: a layer below the process
@@ -544,15 +502,19 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     // 非 TUI 模式(teammate/serve/web/resume/headless/dump)无渲染流,保留 stderr 日志。
     const quiet_stderr = interactive_tui and !config.verbose and platform_term.isatty(2);
     if (quiet_stderr) log.setStderrEnabled(false);
-    const terminal = frontend.terminal;
     if (terminal) |ui| {
         const preview = @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+        const features = preview.features();
+        var enabled: launch.Preview = .{};
+        inline for (std.enums.values(types.PreviewFeature)) |feature| {
+            @field(enabled, @tagName(feature)) = features.has(feature);
+        }
         ui.startKernel(.{
             .state_dir = config.state_root,
             .sessions_dir = config.sessions_root,
             .verbose = config.verbose,
             .quiet_stderr = quiet_stderr,
-            .preview = preview.features(),
+            .preview = enabled,
             .session = if (mode != null) .{
                 .enable_teams = config.agent_teams,
                 .progress_updates = config.progress_updates,
@@ -988,7 +950,7 @@ fn resumeLoadFailure(err: anyerror) []const u8 {
     return @errorName(err);
 }
 
-fn runService(ui: Frontend.Terminal, app: *app_mod.App, config: *const types.Config, api_key: []const u8, port: u16) u8 {
+fn runService(ui: launch.Frontend.Terminal, app: *app_mod.App, config: *const types.Config, api_key: []const u8, port: u16) u8 {
     const log = @import("metacodes-base").util.log;
     var version_buffer: [version_info.MAX_VERSION_LEN]u8 = undefined;
     const version = version_info.fullVersion(&version_buffer, VERSION, version_info.BuildInfo.fromOptions(build_options));
@@ -1393,7 +1355,7 @@ fn printNextStep(app: *app_mod.App, allocator: std.mem.Allocator, failure: *cons
     std.debug.print("{s}\n", .{line});
 }
 
-fn sessionMode(config: types.Config) ?SessionMode {
+fn sessionMode(config: types.Config) ?launch.SessionMode {
     if (config.serve_port != null) return .serve;
     if (config.web_port != null) return .web;
     if (config.resume_response != null or config.prompt != null or

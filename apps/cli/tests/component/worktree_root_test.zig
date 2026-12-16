@@ -24,7 +24,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
@@ -214,7 +214,7 @@ const Fixture = struct {
         errdefer self.server.stop();
         const url_z = try allocator.dupeZ(u8, try self.server.urlOwned(allocator));
         const argv = [_][*:0]const u8{ "metacodes", "-p", "hi", "--base-url", url_z.ptr, "--model", "test-model", "--model-display-name", WORKTREE_DISPLAY_NAME, "--permission", "bypassPermissions" };
-        const config = cc.parseArgsForTest(&argv, allocator);
+        const config = cli_args.parse(&argv, allocator);
         try std.testing.expect(config.parse_error == null);
 
         // The App snapshots the process cwd as its session root.

@@ -168,6 +168,66 @@ pub fn hostSessionsRoot() error{StateRootRejected}![]const u8 {
 
 const keys = @import("provider_keys.zig");
 
+const session_host = @import("session_host.zig");
+
+pub const Service = union(enum) {
+    web: session_host.Session,
+    daemon: session_host.Session,
+    multi: struct {
+        pool: session_host.Pool,
+        initial: usize,
+        max_sessions: usize,
+        uds_path: ?[]const u8,
+    },
+};
+
+pub const SessionMode = enum { interactive, web, serve };
+
+pub const KernelStart = struct {
+    state_dir: []const u8,
+    sessions_dir: []const u8,
+    verbose: bool,
+    quiet_stderr: bool,
+    preview: Preview,
+    session: ?struct {
+        enable_teams: bool,
+        progress_updates: bool,
+    },
+};
+
+pub const Preview = struct {
+    execute_code: bool = false,
+    teamwork: bool = false,
+    comment_guard: bool = false,
+    background_watchdog: bool = false,
+    monitor_events: bool = false,
+};
+
+pub const Frontend = struct {
+    printHelp: *const fn () void,
+    printHelpAll: *const fn () void,
+    host: union(enum) {
+        terminal: Terminal,
+        headless: struct {
+            command: *const fn (std.process.Init, std.mem.Allocator, Directories) ?u8,
+            unsupportedSession: *const fn (SessionMode) []const u8,
+        },
+    },
+
+    pub const Terminal = struct {
+        command: *const fn (std.process.Init, std.mem.Allocator, Directories, Commands) anyerror!?u8,
+        offerUpdate: *const fn (std.process.Init, std.mem.Allocator, []const u8) void,
+        ctx: *anyopaque,
+        startKernel: *const fn (KernelStart) void,
+        interrupt: *const fn () void,
+        beforeApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, state_root: []const u8, no_theme: bool, quiet_stderr: bool) void,
+        afterApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, state_root: []const u8) void,
+        abandon: *const fn (ctx: *anyopaque) void,
+        host: *const fn (Service, @import("../util/http_surface.zig").Surface) anyerror!u8,
+        interact: *const fn (ctx: *anyopaque, terminal: session_host.Terminal, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) anyerror!void,
+    };
+};
+
 pub const Commands = struct {
     install: Installation,
     mcp: @import("mcp_probe.zig").Checker,

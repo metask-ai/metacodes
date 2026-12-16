@@ -23,6 +23,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const core = @import("test_core");
 const pnet = @import("platform").net;
@@ -159,7 +160,7 @@ const Fixture = struct {
         const url = try arena.dupeZ(u8, try self.provider.urlOwned(arena));
         const base_argv = [_][*:0]const u8{ "metacodes", "serve", "0", "--base-url", url.ptr, "--model", "test-model", "--permission", options.permission };
         const teams_argv = base_argv ++ [_][*:0]const u8{"--agent-teams"};
-        var config = cc.parseArgsForTest(if (options.agent_teams) &teams_argv else &base_argv, arena);
+        var config = cli_args.parse(if (options.agent_teams) &teams_argv else &base_argv, arena);
         try std.testing.expect(config.parse_error == null);
         config.state_root = self.state_root;
 
@@ -1373,17 +1374,17 @@ test "#254 flags: --sessions N ≥ 0 and --max-sessions M ≥ 1 for serve only; 
         .{ .argv = &.{ "metacodes", "--uds", "/tmp/x.sock" }, .ok = false },
     };
     for (cases) |case| {
-        const config = cc.parseArgsForTest(case.argv, allocator);
+        const config = cli_args.parse(case.argv, allocator);
         if ((config.parse_error == null) != case.ok) {
             for (case.argv) |arg| std.debug.print("{s} ", .{arg});
             std.debug.print("→ {?s}\n", .{config.parse_error});
             return error.UnexpectedParse;
         }
     }
-    const zero = cc.parseArgsForTest(&.{ "metacodes", "serve", "--sessions", "0", "--max-sessions", "3" }, allocator);
+    const zero = cli_args.parse(&.{ "metacodes", "serve", "--sessions", "0", "--max-sessions", "3" }, allocator);
     try std.testing.expectEqual(@as(?usize, 0), zero.serve_sessions);
     try std.testing.expectEqual(@as(?usize, 3), zero.serve_max_sessions);
-    const plain = cc.parseArgsForTest(&.{ "metacodes", "serve" }, allocator);
+    const plain = cli_args.parse(&.{ "metacodes", "serve" }, allocator);
     try std.testing.expectEqual(@as(?usize, null), plain.serve_sessions);
 }
 

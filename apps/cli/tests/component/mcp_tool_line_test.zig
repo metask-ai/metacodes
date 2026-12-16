@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const Native = @import("tui_native.zig");
 const hosted_run = @import("../helpers/hosted_run.zig");
@@ -147,7 +148,7 @@ const Session = struct {
         const a = self.arena.allocator();
         const url = try a.dupeZ(u8, base_url);
         const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions", "--base-url", url.ptr, "--model", "test-model" };
-        const config = cc.parseArgsForTest(&argv, a);
+        const config = cli_args.parse(&argv, a);
         try std.testing.expect(config.parse_error == null);
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
