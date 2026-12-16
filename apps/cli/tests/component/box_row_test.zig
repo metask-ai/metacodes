@@ -1,5 +1,6 @@
 const std = @import("std");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const harness = @import("region_harness.zig");
 
 const testing = std.testing;
@@ -134,7 +135,7 @@ fn foldedReply(t: *harness.Term) !usize {
     return expectHeld(t, thinking, "thinking folded");
 }
 
-fn drawInputBox(t: *harness.Term, app: *harness.App) void {
+fn drawInputBox(t: *harness.Term, app: *App) void {
     t.region.beginInput(.builtin);
     t.region.setInput("", 0);
     t.region.render(app.accountCatalog());

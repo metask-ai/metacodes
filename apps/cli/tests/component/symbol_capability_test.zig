@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
@@ -76,7 +77,7 @@ const AppFixture = struct {
     io_rt: std.Io.Threaded,
     home_guard: EnvGuard,
     probe_guard: EnvGuard,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn setup(self: *AppFixture, argv: []const [*:0]const u8) !void {
         self.tmp = std.testing.tmpDir(.{});
@@ -100,7 +101,7 @@ const AppFixture = struct {
 
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(allocator, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(allocator, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *AppFixture) void {

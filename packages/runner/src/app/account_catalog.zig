@@ -6,6 +6,25 @@ pub fn bind(app: *App) catalog.Source {
     return .{ .ctx = app, .status = status, .key = key, .model = model, .reasoning = reasoning };
 }
 
+pub fn menu(app: *App) catalog.Menu {
+    return .{ .source = bind(app), .available = available, .ensure_keys = ensureKeys, .select_key = selectKey };
+}
+
+fn available(ctx: *anyopaque) bool {
+    const app: *const App = @ptrCast(@alignCast(ctx));
+    return app.hasAccountKeyList();
+}
+
+fn ensureKeys(ctx: *anyopaque) void {
+    const app: *App = @ptrCast(@alignCast(ctx));
+    app.ensureApiKeyCatalog();
+}
+
+fn selectKey(ctx: *anyopaque, index: usize) !void {
+    const app: *App = @ptrCast(@alignCast(ctx));
+    try app.selectApiKeyForModels(index);
+}
+
 fn status(ctx: *anyopaque, kind: catalog.Kind) catalog.Status {
     const app: *const App = @ptrCast(@alignCast(ctx));
     return switch (kind) {

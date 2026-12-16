@@ -37,6 +37,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const internal = @import("metacodes-internal");
@@ -928,11 +929,10 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     defer io_runtime.deinit();
     var config = cc.parseArgsForTest(&.{"metacodes"}, a);
     config.state_root = case.state;
-    const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+    const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
-    const settings = try app.providerSettings("deepseek");
-    try testing.expect(!settings.in_use);
-    try settings.change(.disable);
+    const providers = app.sessionInteraction().providers;
+    try testing.expect(!try providers.set_enabled(providers.ctx, "deepseek", false));
 
     const log_before = log.snapshotForTest();
     defer log.restoreForTest(log_before);
@@ -947,22 +947,22 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     try cc.kernel_runtime.start(.{ .state_dir = case.state, .release_layout = false, .quiet_stderr = true });
 
     try case.write("state/config.json.lock", try std.fmt.allocPrint(a, "{d} 4102444800000", .{@import("platform").process.currentPid()}));
-    try testing.expectError(error.LockBusy, cc.repl_loop.removeFromSession(app, "relay"));
+    try testing.expectError(error.LockBusy, cc.repl_loop.removeFromSession(providers, "relay"));
     try testing.expect((try case.definition("relay")) != null);
     try testing.expect(case.exists("state/keys/relay.json"));
     try case.tmp.dir.deleteFile(testing.io, "state/config.json.lock");
-    const removed = try cc.repl_loop.removeFromSession(app, "relay");
+    const removed = try cc.repl_loop.removeFromSession(providers, "relay");
     try testing.expect(removed.definition);
     try testing.expect(removed.key);
     try testing.expect((try case.definition("relay")) == null);
     try testing.expect(!case.exists("state/keys/relay.json"));
 
-    const shipped = try cc.repl_loop.removeFromSession(app, "deepseek");
+    const shipped = try cc.repl_loop.removeFromSession(providers, "deepseek");
     try testing.expect(!shipped.definition);
     try expectAbsent(try case.read("state/config.json"), "\"deepseek\"");
 
     try defineByHand(&case, "broken", "{\"channels\":\"unreadable\",\"models\":[{\"request_model_id\":\"m\"}]}");
-    const broken = try cc.repl_loop.removeFromSession(app, "broken");
+    const broken = try cc.repl_loop.removeFromSession(providers, "broken");
     try testing.expect(broken.definition);
     try testing.expect((try case.definition("broken")) == null);
 }
@@ -979,16 +979,22 @@ test "the TUI's /alias lists each alias on its own provider's route" {
     defer io_runtime.deinit();
     var config = cc.parseArgsForTest(&.{"metacodes"}, a);
     config.state_root = case.state;
-    const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
-    defer app.deinit();
+    var result = blk: {
+        const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+        defer app.deinit();
+        const session = app.modelRoutes();
 
-    try testing.expect(app.runAlias("float first relay-model").float.result == .floated);
-    try testing.expect(app.runAlias("float second other-model").float.result == .floated);
-    var result = app.runAlias("");
+        try testing.expect(session.runAlias("float first relay-model").float.result == .floated);
+        try testing.expect(session.runAlias("float second other-model").float.result == .floated);
+        break :blk session.runAlias("");
+    };
     defer result.deinit();
     const listing = result.listing;
     try testing.expectEqual(@as(usize, 2), listing.entries.len);
+    try testing.expectEqualStrings("first", listing.entries[0].name);
+    try testing.expectEqualStrings("second", listing.entries[1].name);
     for (listing.entries, [_][]const u8{ "relay", "other" }, [_][]const u8{ "relay-model", "other-model" }) |*entry, provider, model| {
+        try testing.expectEqualStrings(model, entry.selector.?);
         const route = &(entry.route orelse return error.AliasUnresolved);
         try testing.expectEqualStrings(provider, route.provider());
         try testing.expectEqualStrings(model, route.model);
@@ -1007,13 +1013,14 @@ test "an ambiguous alias reports the routes from the failed selection even after
     defer io_runtime.deinit();
     var config = cc.parseArgsForTest(&.{"metacodes"}, case.arena());
     config.state_root = case.state;
-    const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+    const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
 
-    try testing.expect(app.runAlias("float work shared-model").float.result == .floated);
-    const used = app.runAlias("use work");
-    try testing.expect(app.runAlias("remove work") == .removed);
-    try testing.expect(app.runAlias("use work").use.result == .missing);
+    const session = app.modelRoutes();
+    try testing.expect(session.runAlias("float work shared-model").float.result == .floated);
+    const used = session.runAlias("use work");
+    try testing.expect(session.runAlias("remove work") == .removed);
+    try testing.expect(session.runAlias("use work").use.result == .missing);
     try testing.expect(used.use.result == .ambiguous);
     const routes = &used.use.result.ambiguous;
     try testing.expectEqual(@as(u16, 2), routes.match_count);

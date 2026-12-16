@@ -17,6 +17,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 
 const es = core.api_aws_event_stream;
@@ -128,7 +129,7 @@ test "L2 bedrock: the built-in profile's startup route drives an App to the Conv
     defer guards[2].restore();
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    const app = try cc.app_module.App.init(a, io_runtime.io(), config, "brk-key");
+    const app = try App.init(a, io_runtime.io(), config, "brk-key");
     defer app.deinit();
 
     var handle = try app.provider().sendStream(&HI, null, null, null, null, null, "");

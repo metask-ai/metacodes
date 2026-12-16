@@ -9,6 +9,25 @@ pub const Source = struct {
     reasoning: *const fn (*anyopaque, usize) Reasoning,
 };
 
+pub const Menu = struct {
+    source: Source,
+    available: *const fn (*anyopaque) bool,
+    ensure_keys: *const fn (*anyopaque) void,
+    select_key: *const fn (*anyopaque, usize) anyerror!void,
+
+    pub fn isAvailable(self: Menu) bool {
+        return self.available(self.source.ctx);
+    }
+
+    pub fn ensureKeys(self: Menu) void {
+        self.ensure_keys(self.source.ctx);
+    }
+
+    pub fn selectKey(self: Menu, index: usize) !void {
+        try self.select_key(self.source.ctx, index);
+    }
+};
+
 pub const Kind = enum { keys, models };
 pub const Status = struct { count: usize, loading: bool };
 

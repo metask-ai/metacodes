@@ -78,6 +78,18 @@ status, compatibility boundaries, and entry points are defined by
   `the stored key for <id> could not be removed: <path>`,
   `the stored login for <id> could not be removed: <path>`, and, for Metask,
   `the stored default could not be checked (<error>)` ([doc/API.md](doc/API.md)).
+- **`metacodes login` no longer asks for a model.** A Metask sign-in is stored
+  as soon as the sign-in finishes, with no model chosen, and the command says
+  so. The first `metacodes` opened in a terminal after that sign-in asks for a
+  model and a reasoning level (the models of the list the sign-in kept, with no
+  request to Metask), and does not ask again once one is chosen. `/logout` or
+  `metacodes logout` starts this over: the next sign-in asks again. A new
+  sign-in with no chosen model also forgets a stored `/model` default; a
+  re-sign-in keeps the chosen model. Esc at the question records nothing. A
+  headless `metacodes -p` or `metacodes-runner` with a Metask sign-in and no
+  model chosen stops before any request and says to pass `--model` or open
+  `metacodes` once in a terminal; `--model` and a stored `/model` default are
+  used as before.
 - **Generated `chatgpt-codex` model catalog from `openai/codex` (`scripts/sync_codex_models.py`):**
   moved the ChatGPT (Codex) model table into the generated file
   `packages/ai/src/provider/profiles/chatgpt_codex_models.zig`, synced it to
@@ -147,6 +159,7 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Flag capability probes using `<flag> --version` no longer fail on headless-only flags:** `parseArgs` and `startup.start` now exit before runtime mode-combination checks once `--version` is parsed, so probes such as `metacodes --verification-final-gate --version` and `metacodes --requirement-ledger --version` (used by `metacodes-bench`) succeed again while unknown flags and invalid flag values with `--version` still fail closed with exit 2.
 - **A slash command typed while `/bug` or `/feedback` waits for an answer runs instead of becoming the report.** The Rust TUI's report prompts now treat a known command (`/clear`, `/model`, `/help`, ...) as leaving the report: the unsent report is cancelled, its staged files are removed, and the command runs. Previously `/clear` was taken as the bug description, and `/model` at the attach prompt sent a ticket whose body was `/clear`.
 - **The attach, upload and export prompts of `/bug` and `/feedback` accept only `y`/`yes` and `n`/`no`/empty Enter.** Any other answer asks again and sends nothing; the error prompt keeps passing other text on as a message. Esc in the Rust TUI cancels an unsent report ("Feedback cancelled.") once the input is empty; with a draft, two Esc presses clear the draft first.
 - **The `/model` picker in the Rust TUI scrolls with the mouse wheel by region
@@ -211,6 +224,38 @@ status, compatibility boundaries, and entry points are defined by
   AgentCore 0.22.0 refuses such a checkpoint as corrupt and older libraries as
   incompatible ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#a-rejected-image),
   #1453).
+
+- **The Rust TUI's composer keys and hints do what they say:** a collapsed
+  paste no longer shows a "paste again to expand" hint that did nothing, so the
+  permission mode stays in the footer; `?` typed in shell mode is text, not the
+  shortcut panel; Ctrl+R closes the shortcut panel first and a second Ctrl+R
+  steps to older history matches; Ctrl+Y clears the "Ctrl+Y to paste deleted
+  text" hint; PageUp and PageDown while the `/` or `@` menu is open no longer
+  scroll the conversation behind it (they do nothing there); the help page
+  names `pgup / pgdn to scroll conversation` and `/transcript`; the Ask note
+  hint reads `ctrl+g to edit in $EDITOR`.
+- **Ctrl+G in the Rust TUI names a missing editor and keeps the draft when the
+  editor fails:** with neither `$VISUAL` nor `$EDITOR` set, the draft or note
+  says `$VISUAL/$EDITOR not set` and the screen is not cleared; an editor that
+  exits non-zero (for example vim `:cq`) leaves the draft or note as it was;
+  the draft's temporary file path is shell-quoted, so a temp directory with
+  spaces or special characters works.
+  The exit code shown is the editor's real code (a signal exit is 128 plus the
+  signal number); the Memory edit message (`/memory edit`) shows the same code.
+- **The transcript viewer is `/transcript` only in the Rust TUI:** Ctrl+X Ctrl+O
+  is gone, Ctrl+O no longer closes the viewer (q and Esc do), and the viewer's
+  footer and the fold hint name `/transcript`.
+- **Ctrl+X Ctrl+K stops background agents as well as background shells in the
+  Rust TUI:** the count in `[killed N background task(s)]` includes both; the
+  agent list hint says "stop all background tasks", and pressing Ctrl+X shows
+  `ctrl+k to stop all background tasks` in the footer until the next key. After
+  Ctrl+X, any key other than Ctrl+K only cancels the prefix: it triggers nothing
+  and is not typed.
+- **The "new content below" banner in the Rust TUI no longer says
+  `(Ctrl+End to jump)`:** Ctrl+End itself is unchanged.
+- **Ctrl+Alt+H no longer deletes a word in the Rust TUI composer:** on Windows
+  an AltGr+H keystroke used to delete the previous word; it now types `h`.
+  Ctrl+W and Alt+Backspace still delete a word.
 
 ## 0.18.1 — 2026-12-10
 

@@ -9,6 +9,7 @@ const metask_sign_in = @import("metacodes-ai").api.metask_sign_in;
 const login_worker = @import("metacodes-ai").api.login_worker;
 const provider_login = @import("metacodes-ai").api.provider_login;
 const metask_oauth = @import("metacodes-ai").api.metask_oauth;
+const metask_listing = @import("metacodes-ai").api.metask_listing;
 const oauth_revoke = @import("metacodes-ai").api.oauth_revoke;
 const openrouter_login = @import("metacodes-ai").api.openrouter_login;
 const sign_out = @import("metacodes-ai").api.sign_out;
@@ -58,7 +59,7 @@ pub const Failure = struct {
 
 pub const Error = error{Refused};
 
-pub const Method = enum { browser, device_code, api_key, token_response };
+pub const Method = enum { browser, device_code, api_key, token_response, stored_session };
 
 const BeginRequest = struct {
     provider: []const u8 = "metask",
@@ -75,7 +76,7 @@ const BeginRequest = struct {
 };
 
 const CompleteRequest = struct {
-    action: enum { complete, store, finish, rollback } = .complete,
+    action: enum { complete, store, choose, finish, rollback } = .complete,
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
 };
@@ -468,6 +469,8 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*Login {
         try beginMetask(login, request, failure);
         return login;
     }
+    if (request.method == .stored_session)
+        return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "stored_session applies to Metask");
     if (request.method == .token_response)
         return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "token_response applies to Metask; use import_token_response");
     if (request.timeout_ms != null)
@@ -534,6 +537,7 @@ fn beginMetask(login: *Login, request: BeginRequest, failure: *Failure) Error!vo
             login.stage = .{ .metask_input = options };
         },
         .token_response => login.stage = .{ .metask_input = options },
+        .stored_session => try beginStored(login, failure),
         .browser, .device_code => {
             const worker = metask_sign_in.Worker.create(allocator, processIo(), options) catch return outOfMemory(failure);
             worker.paste_box.prompt = pastePrompt(request);
@@ -544,6 +548,25 @@ fn beginMetask(login: *Login, request: BeginRequest, failure: *Failure) Error!vo
             login.stage = .{ .metask = worker };
         },
     }
+}
+
+fn beginStored(login: *Login, failure: *Failure) Error!void {
+    const unreadable = "the stored Metask sign-in could not be read";
+    var session = provider_oauth.Session.initHome(allocator, login.root, provider_ids.Slug.lit("metask")) catch return refuse(failure, wire.STATUS_INTERNAL_ERROR, unreadable);
+    defer session.deinit();
+    const loaded = session.load() catch return refuse(failure, wire.STATUS_INTERNAL_ERROR, unreadable);
+    if (!loaded) return refuse(failure, wire.STATUS_INVALID_STATE, "no Metask sign-in is stored; sign in first");
+    const tokens = session.tokens orelse return refuse(failure, wire.STATUS_INVALID_STATE, "no Metask sign-in is stored; sign in first");
+    const gateway = (metask_oauth.modelGateway(tokens.gateway_url) catch null) orelse return refuse(failure, wire.STATUS_INVALID_STATE, "the stored Metask sign-in names no model gateway");
+    const models = metask_listing.kept(allocator, login.root, .{ .session = .{ .gateway = gateway, .bearer = "" } }) orelse
+        return refuse(failure, wire.STATUS_INVALID_STATE, "no model list is kept for the stored Metask sign-in; sign in again");
+    defer allocator.free(models);
+    const worker = metask_sign_in.Worker.create(allocator, processIo(), .{ .open_browser = false, .progress = false, .list_models = false }) catch return outOfMemory(failure);
+    worker.adoptStored(gateway, models) catch {
+        worker.release();
+        return outOfMemory(failure);
+    };
+    login.stage = .{ .metask = worker };
 }
 
 fn pastePrompt(request: BeginRequest) ?[]const u8 {
@@ -779,6 +802,7 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
         error.OutOfMemory => return outOfMemory(failure),
         else => return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "request_json must be {\"model\":\"<id>\",\"effort\":\"<level>\"|null}"),
     };
+    if (request.action == .choose) return chooseStored(login, worker, request, failure);
     if (request.action == .finish or request.action == .rollback) {
         if (request.model != null or request.effort != null)
             return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "finish and rollback take no model or effort");
@@ -847,6 +871,22 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
     return finishCompletion(outcome, forgotten, failure);
 }
 
+fn chooseStored(login: *Login, worker: *const metask_sign_in.Worker, request: CompleteRequest, failure: *Failure) Error![]u8 {
+    if (login.method != .stored_session) return refuse(failure, wire.STATUS_INVALID_STATE, "choose applies to a stored Metask sign-in");
+    const model = request.model orelse return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "choose requires a model");
+    if (model.len == 0) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "choose requires a model");
+    const effort: ?types.ReasoningEffort = if (request.effort) |name|
+        types.ReasoningEffort.parse(name) orelse return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "unknown reasoning effort")
+    else
+        null;
+    try requireOffered(worker, model, effort, failure);
+    const path = core_auth.authFilePath(allocator, login.root) catch |err| return refuseStep(failure, auth_file_message, err, "auth_file_write");
+    defer allocator.free(path);
+    stored_sign_in.setSessionChoice(allocator, path, model, effort) catch |err| return refuseStep(failure, auth_file_message, err, "auth_file_write");
+    login.completed = true;
+    return finishCompletion(.nothing_replaced, .none, failure);
+}
+
 fn rememberLoginModels(login: *Login) void {
     const worker = login.stage.metask;
     if (worker.gateway) |gateway| if (worker.models_json) |models| {
@@ -895,6 +935,10 @@ fn requireOffered(worker: *const metask_sign_in.Worker, model: []const u8, effor
 }
 
 const auth_file_message = "signed in, but the model choice could not be stored in auth.json";
+const auth_file_unreadable_message = "the sign-in was not stored: auth.json cannot be read, so it was left as it was";
+const auth_file_dangling_message = "the sign-in was not stored: auth.json is a link to a file that does not exist, so it was left as it was";
+const auth_file_not_regular_message = "the sign-in was not stored: auth.json is not a regular file or a link to one, so it was left as it was";
+const auth_file_unsafe_message = "the Metask sign-in was not revoked and nothing was removed: auth.json is not a regular file or a link to one, or its target cannot be reached";
 
 fn loadStored(root: []const u8, failure: *Failure) Error!core_auth.StoredCredentials {
     return core_auth.loadDefault(allocator, root) catch |err| switch (err) {
@@ -925,7 +969,17 @@ const DefaultForgotten = stored_sign_in.DefaultForgotten;
 fn refuseStorage(failure: *Failure, err: anyerror, storage: stored_sign_in.Failure) Error {
     if (storage.rollback_error) |restore_err|
         return refuseStep(failure, importMessage(restore_err), restore_err, "session");
-    return refuseStep(failure, if (storage.step == .session) importMessage(err) else auth_file_message, err, @tagName(storage.step));
+    const message = switch (storage.step) {
+        .session => importMessage(err),
+        .auth_file_read => switch (err) {
+            error.OutOfMemory => importMessage(err),
+            error.DanglingAuthLink => auth_file_dangling_message,
+            error.UnsafeAuthPath => auth_file_not_regular_message,
+            else => auth_file_unreadable_message,
+        },
+        .auth_file_write => auth_file_message,
+    };
+    return refuseStep(failure, message, err, @tagName(storage.step));
 }
 
 fn writeCompletion(out: *Writer, outcome: metask_oauth.ReplacedOutcome, forgotten: DefaultForgotten) !void {
@@ -1035,12 +1089,17 @@ fn writeUnknownLogout(out: *Writer, name: []const u8) !void {
 }
 
 fn logoutMetask(out: *Writer, arena: std.mem.Allocator, root: []const u8, host: *provider_host.Host, failure: *Failure) Error!void {
+    sign_out.checkMetaskSignIns(allocator, root) catch |err| return switch (err) {
+        error.OutOfMemory => outOfMemory(failure),
+        error.UnsafeAuthPath => refuse(failure, wire.STATUS_CORE_ERROR, auth_file_unsafe_message),
+    };
     const paths = metaskPaths(arena, root);
     const revocation = metask_oauth.revokeStoredSession(root, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
     offer_catalog.forgetMetask();
     const removed = sign_out.removeMetaskSignIns(allocator, root) catch |err| return switch (err) {
         error.OutOfMemory => outOfMemory(failure),
         error.RemoveFailed => refuse(failure, wire.STATUS_CORE_ERROR, "the Metask sign-in could not be removed"),
+        error.UnsafeAuthPath => refuse(failure, wire.STATUS_CORE_ERROR, auth_file_unsafe_message),
     };
     const key_removed = api_key_store.remove(allocator, root, Slug.lit("metask")) catch |err| return switch (err) {
         error.OutOfMemory => outOfMemory(failure),

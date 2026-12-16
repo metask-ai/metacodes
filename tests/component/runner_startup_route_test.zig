@@ -511,7 +511,7 @@ test "runner -p: a provider key the provider rejects, or whose balance ran out, 
 }
 
 const KEPT_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-kept\",\"max_input_tokens\":64000,\"max_tokens\":8000}]}";
-const UNCHOSEN = "error: no model is chosen for metask and its model list is not available; pass --model or choose one with /model";
+const UNCHOSEN = "error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.";
 const LISTING_KEY = "sk-unit-metask-listing-1276";
 
 fn listingRequests(server: *harness.MockServer) usize {
@@ -550,7 +550,7 @@ fn keptSessionListing(case: *Case, gateway: []const u8) ?[]u8 {
     return core.api_metask_listing.kept(testing.allocator, case.state, .{ .session = .{ .gateway = gateway, .bearer = "" } });
 }
 
-test "runner start #1276: a Metask session with no chosen model lists its gateway once and binds the first model listed, with -p and with --provider metask" {
+test "runner start #1276: a Metask session with no chosen model stops -p, with and without --provider metask, before any request" {
     for ([_][]const []const u8{ &.{ "-p", "hi" }, &.{ "--provider", "metask", "-p", "hi" } }) |args| {
         var case: Case = undefined;
         try case.init();
@@ -558,18 +558,15 @@ test "runner start #1276: a Metask session with no chosen model lists its gatewa
         const a = case.arena();
         var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
         defer gateway.stop();
-        const origin = try originOf(a, gateway);
-        try case.storeSession(origin);
+        try case.storeSession(try originOf(a, gateway));
 
         const out = try case.runProbing(&.{}, args);
-        try expectListingThenTurn(out, gateway, SESSION_TOKEN, "glm-5");
+        try testing.expectEqual(@as(i32, 2), out.exit_code);
+        try expectContains(out.stderr, UNCHOSEN);
         try expectAbsent(out.stderr, SESSION_TOKEN);
-        const kept = keptSessionListing(&case, origin) orelse return error.NotKept;
-        defer testing.allocator.free(kept);
-        try expectContains(kept, "glm-5-air");
+        try testing.expectEqual(@as(usize, 0), gateway.requestCount());
     }
 }
-
 test "runner start #1276: --provider metask with a Metask key and no model lists the key's gateway with the key, once, and binds its first model" {
     var case: Case = undefined;
     try case.init();
@@ -674,7 +671,7 @@ test "runner start #1276: --provider metask with a key on a gateway and no model
     try expectListingThenTurn(out, gateway, LISTING_KEY, "glm-5");
 }
 
-test "runner start #1276: a Metask session started with --provider metask --base-url lists that address, not the session's gateway, and runs there" {
+test "runner start #1276: a Metask session started with --provider metask --base-url and no chosen model stops -p before any request, and names no address" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
@@ -686,10 +683,11 @@ test "runner start #1276: a Metask session started with --provider metask --base
     try case.storeSession(try originOf(a, stored));
 
     const out = try case.runProbing(&.{}, &.{ "--provider", "metask", "--base-url", try originOf(a, named), "-p", "hi" });
-    try expectListingThenTurn(out, named, SESSION_TOKEN, "glm-kept");
+    try testing.expectEqual(@as(i32, 2), out.exit_code);
+    try expectContains(out.stderr, UNCHOSEN);
     try testing.expectEqual(@as(usize, 0), stored.requestCount());
+    try testing.expectEqual(@as(usize, 0), named.requestCount());
 }
-
 test "runner start #1276: a Metask session whose gateway does not list uses the list kept on this machine, and METACODES_NO_PROBE uses it without asking" {
     var case: Case = undefined;
     try case.init();
@@ -699,6 +697,7 @@ test "runner start #1276: a Metask session whose gateway does not list uses the 
     defer failing.stop();
     const origin = try originOf(a, failing);
     try case.storeSession(origin);
+    try case.write("state/auth.json", "{\"selected_model\":\"glm-kept\"}");
     core.api_metask_listing.keep(testing.allocator, case.state, .{ .session = .{ .gateway = origin, .bearer = "" } }, KEPT_MODELS);
 
     const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
@@ -714,9 +713,11 @@ test "runner start #1276: a Metask session whose gateway does not list uses the 
     defer quiet.stop();
     const quiet_origin = try originOf(a, quiet);
     try case.storeSession(quiet_origin);
+    try case.write("state/auth.json", "{\"selected_model\":\"glm-kept\"}");
     core.api_metask_listing.keep(testing.allocator, case.state, .{ .session = .{ .gateway = quiet_origin, .bearer = "" } }, KEPT_MODELS);
     const offline = try case.run(&.{}, &.{ "-p", "hi" });
-    try expectRequest(offline, quiet, 1, "/v1/messages", SESSION_TOKEN, "glm-kept");
+    try expectRequest(offline, quiet, 2, "/v1/messages", SESSION_TOKEN, "glm-kept");
+    try testing.expect(std.mem.startsWith(u8, requestLine(quiet.requestAt(0).?), "GET /v1/models"));
 }
 
 test "runner start #1276: with no model list and no kept copy, -p, serve and --web stop with exit 2 and send nothing" {
@@ -758,16 +759,19 @@ test "runner start #1276: a chosen model makes no listing request of the start's
     try testing.expectEqualStrings("\"glm-5-air\"", (gateway.lastRequest() orelse return error.NoRequestCaptured).jsonField("model") orelse "");
 }
 
-test "runner start #1276: signing out deletes the kept list, so the next start lists again" {
+test "runner start #1276: signing out deletes the kept list, and the next start with no chosen model stops before any listing" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
     const a = case.arena();
-    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_SSE, GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
     defer gateway.stop();
     const origin = try originOf(a, gateway);
     try case.storeSession(origin);
-    try expectListingThenTurn(try case.runProbing(&.{}, &.{ "-p", "hi" }), gateway, SESSION_TOKEN, "glm-5");
+    try case.write("state/auth.json", "{\"selected_model\":\"glm-5\"}");
+    core.api_metask_listing.keep(testing.allocator, case.state, .{ .session = .{ .gateway = origin, .bearer = "" } }, GATEWAY_MODELS);
+    const first = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    try testing.expectEqual(@as(i32, 0), first.exit_code);
     const kept = keptSessionListing(&case, origin) orelse return error.NotKept;
     testing.allocator.free(kept);
 
@@ -777,10 +781,10 @@ test "runner start #1276: signing out deletes the kept list, so the next start l
 
     try case.storeSession(origin);
     const again = try case.runProbing(&.{}, &.{ "-p", "hi" });
-    try testing.expectEqual(@as(i32, 0), again.exit_code);
-    try testing.expectEqual(@as(usize, 2), listingRequests(gateway));
+    try testing.expectEqual(@as(i32, 2), again.exit_code);
+    try expectContains(again.stderr, UNCHOSEN);
+    try testing.expectEqual(@as(usize, 2), gateway.requestCount());
 }
-
 test "runner start #1276: an expired session with a chosen model is renewed once and the turn carries the renewed token" {
     var case: Case = undefined;
     try case.init();

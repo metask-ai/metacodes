@@ -472,7 +472,7 @@ fn ask_preview_sits_beside_the_options_and_takes_notes() {
     assert!(
         editing
             .iter()
-            .any(|l| l == "ctrl+g to edit in Vim · Esc to cancel")
+            .any(|l| l == "ctrl+g to edit in $EDITOR · Esc to cancel")
     );
     for c in "wide".chars() {
         d.event(key(KeyCode::Char(c)));

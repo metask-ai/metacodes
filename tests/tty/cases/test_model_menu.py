@@ -244,6 +244,19 @@ def test_tty_models_after_model_selection_shows_reasoning_default_none(bin_path)
         a._fail(f"思考深度菜单应追加服务端支持的 effort:\n{menu}")
 
 
+def test_models_typed_during_startup_loads_keys_without_another_keypress(bin_path):
+    from cases.test_startup_splash import _sent_during_startup
+
+    server, base_url = _start_two_step_mock()
+    try:
+        _, screen = _sent_during_startup(bin_path, "/models", wait_for("Dev key"),
+                                         env={"METACODE_API_KEYS_URL": _keys_endpoint(base_url)})
+    finally:
+        server.shutdown()
+    assert "Dev key" in screen
+    assert len(_ModelsTwoStepMock.key_auths) == 1
+
+
 def test_tty_models_first_shows_account_api_keys_not_model_list(bin_path):
     server, base_url = _start_two_step_mock()
     try:

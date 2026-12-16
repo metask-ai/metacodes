@@ -1322,6 +1322,20 @@ fn terminal_setup_reads_like_the_in_session_command() {
 }
 
 #[test]
+fn the_ctrl_x_prefix_names_the_key_that_completes_it() {
+    let mut d = driver("");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('x'),
+        KeyModifiers::CONTROL,
+    )));
+    let footer = d.rows().last().unwrap().clone();
+    assert!(
+        footer.starts_with(" ctrl+k to stop all background tasks"),
+        "{footer:?}"
+    );
+}
+
+#[test]
 fn ctrl_x_ctrl_k_kills_the_background_tasks_and_says_how_many() {
     let mut d = driver("");
     d.kernel.background_shells = 2;

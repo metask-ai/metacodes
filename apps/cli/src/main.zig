@@ -4,39 +4,14 @@ const builtin = @import("builtin");
 const platform_term = @import("platform").terminal;
 const terminal_prompt = @import("app/terminal_prompt.zig");
 const pfs = @import("platform").fs;
-const platform_net = @import("platform").net;
-const app_mod = @import("metacodes-runner").app_root;
 const startup = @import("metacodes-runner").startup;
 const process_startup = @import("metacodes-base").app.startup;
 const configuration = startup.configuration;
-const routing = startup.routing;
 const Config = startup.arguments.Config;
 const argsIter = process_startup.argsIter;
-const applyStoredDefault = startup.applyStoredDefault;
-pub const fetchMissingOpenRouterListing = startup.fetchMissingOpenRouterListing;
-pub const storedDefaultOn = startup.storedDefaultOn;
-const providerDisplayName = routing.providerDisplayName;
-const nonEmptyEnv = routing.nonEmptyEnv;
-pub const applyStartupOutcome = routing.applyStartupOutcome;
-pub const applyProviderRoute = routing.applyProviderRoute;
-pub const applyStartRoute = routing.applyStartRoute;
-pub const StartKey = routing.StartKey;
-pub const inferProviderKind = routing.inferProviderKind;
 const invokedCommand = startup.invokedCommand;
-pub const TeammateHost = startup.TeammateHost;
-pub const interactiveRepl = startup.interactiveRepl;
 const dumpWrite = startup.dumpWrite;
 const hostStateRoot = process_startup.hostStateRoot;
-const loadLocalConfig = configuration.loadLocalConfig;
-const hostRoot = configuration.hostRoot;
-pub const selectedProfileIsMetask = configuration.selectedProfileIsMetask;
-const buildProviderHost = configuration.buildProviderHost;
-pub fn resolveProviderScopedCredential(allocator: std.mem.Allocator, config: Config, profile_name: []const u8) !configuration.ScopedCredential {
-    return configuration.resolveProviderScopedCredential(allocator, config, profile_name, invokedCommand);
-}
-pub const providerSignInToken = configuration.providerSignInToken;
-pub const resolveLearningTurn = startup.resolveLearningTurn;
-pub const resolveVerifier = startup.resolveVerifier;
 const http_surface = @import("metacodes-base").util.http_surface;
 pub const WebEnv = http_surface.Env;
 pub const resolveWebSurface = http_surface.resolve;
@@ -94,7 +69,6 @@ const util_time = @import("metacodes-base").util.time;
 const platform_fs = @import("platform").fs;
 pub const repl_loop = @import("repl/loop.zig");
 pub const repl_cmd_output = @import("repl/cmd_output.zig");
-pub const app_module = app_mod;
 // Integration binds the MCP server here; all preparation and lifecycle
 // ownership remain in teamwork_command (stdin/stdout belong to the callback).
 pub const app_install = @import("app/install.zig");
@@ -138,19 +112,6 @@ pub const repl_picker_host = @import("repl/picker_host.zig");
 
 pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator) Config {
     return startup.parseArgsForTest(argv, allocator, printHelp);
-}
-
-/// Restore the durable global selection committed by a previous `global` scope
-/// commit. Nothing is applied when no selection was ever committed, so the
-/// historical path stays byte-identical for every installation that has not
-/// used the picker.
-///
-/// A stored pin that no longer resolves is fatal on purpose. The alternative —
-/// falling back to model-name inference — would silently run a different vendor
-/// than the one the user chose, which is the exact substitution the offer model
-/// exists to prevent.
-pub fn applyPersistedGlobalSelection(config: *Config, allocator: std.mem.Allocator) bool {
-    return applyStoredDefault(config, allocator, null);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -892,7 +853,6 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
 
     switch (mode) {
         .browser => {
-            // A model has to be chosen at a terminal: ask before the browser.
             requireInteractiveLogin() catch |err| {
                 std.debug.print("Login setup needs an interactive terminal: {s}\n", .{@errorName(err)});
                 return 1;
@@ -1131,72 +1091,33 @@ const CompletionRefusal = struct { @"error": []const u8 = "", step: []const u8 =
 
 const Completion = struct {
     replaced: auth_sdk.AuthReplaced = .nothing_replaced,
-    default_forgotten: bool = false,
-    default_error: ?[]const u8 = null,
-    default_unreadable: bool = false,
 };
 
-/// `metacodes login` in the browser or from `--oauth-token-json`, and
-/// `metacodes login --provider metask` at a terminal (#527): the model and
-/// reasoning level are chosen from the models the sign-in lists; then the
-/// sign-in is stored as the Metask session with the choice, a stored `/model`
-/// default is forgotten, and a Metask session it replaced revoked (#560).
-/// Prints `done` (no full stop), the account it signed in as when the
-/// server says, on success.
+fn printNoModelYet() void {
+    std.debug.print("No model is chosen yet: open metacodes once in a terminal to choose a default model.\n", .{});
+}
+
 fn finishMetaskSignIn(allocator: std.mem.Allocator, login: kernel_auth.Login, settled: *const Polled, done: []const u8) u8 {
     const poll = settled.poll;
     if (!poll.is("awaiting_completion")) return printListingFailure(poll);
-    const choice = promptModelAndEffort(allocator, poll.models orelse &.{}) catch |err| {
-        std.debug.print("Login setup failed: {s}; nothing was stored.\n", .{@errorName(err)});
-        return 1;
-    };
-    const effort_name: ?[]const u8 = if (choice.effort) |effort| effort.name() else null;
-    var answer = login.complete(allocator, .{ .model = choice.model.id, .effort = effort_name }) catch |err| {
+    var answer = login.complete(allocator, .{ .model = @as(?[]const u8, null) }) catch |err| {
         std.debug.print("The sign-in was not stored: {s}\n", .{@errorName(err)});
         return 1;
     };
     defer answer.deinit();
     if (!answer.ok()) {
         const refusal = answer.decode(CompletionRefusal) catch CompletionRefusal{ .@"error" = answer.diagnostic };
-        if (std.mem.eql(u8, refusal.step, "auth_file_read")) {
-            std.debug.print("Signed in, but the model choice was not stored: auth.json could not be read ({s}).\n", .{refusal.@"error"});
-        } else if (std.mem.eql(u8, refusal.step, "auth_file_write")) {
-            std.debug.print("Signed in, but the model choice was not stored: {s}\n", .{refusal.@"error"});
-        } else {
-            std.debug.print("The sign-in was not stored: {s}\n", .{refusal.@"error"});
-        }
+        std.debug.print("The sign-in was not stored: {s}\n", .{refusal.@"error"});
         return 1;
     }
     const completion = answer.decode(Completion) catch Completion{};
-    if (choice.effort) |effort| {
-        std.debug.print("{s}{s}{s}. Model {s}, reasoning {s}. Secrets were not printed.\n", .{
-            done,
-            if (poll.account != null) " as " else "",
-            poll.account orelse "",
-            choice.model.id,
-            sign_in.effortLabel(choice.model.effort_vocabulary, effort),
-        });
-    } else if (sign_in.allowsDefaultEffort(choice.model)) {
-        std.debug.print("{s}{s}{s}. Model {s}, reasoning default. Secrets were not printed.\n", .{
-            done,
-            if (poll.account != null) " as " else "",
-            poll.account orelse "",
-            choice.model.id,
-        });
-    } else {
-        std.debug.print("{s}{s}{s}. Model {s}. Secrets were not printed.\n", .{
-            done,
-            if (poll.account != null) " as " else "",
-            poll.account orelse "",
-            choice.model.id,
-        });
-    }
+    std.debug.print("{s}{s}{s}. Secrets were not printed.\n", .{
+        done,
+        if (poll.account != null) " as " else "",
+        poll.account orelse "",
+    });
     printReplacedNote(completion.replaced);
-    if (completion.default_error) |why| {
-        std.debug.print("warning: the stored default model could not be {s} ({s}); the next start may use it\n", .{ if (completion.default_unreadable) "read" else "cleared", why });
-    } else if (completion.default_forgotten) {
-        std.debug.print("Forgot the stored default model: new sessions start on Metask.\n", .{});
-    }
+    printNoModelYet();
     return 0;
 }
 
@@ -1229,16 +1150,8 @@ fn runMetaskBrowserLogin(allocator: std.mem.Allocator, open_browser: bool, reaut
     return finishMetaskSignIn(allocator, login, &settled, "Signed in to Metask in the browser");
 }
 
-/// `metacodes login --provider metask`: the device code (#499, #527). At a
-/// terminal the model and reasoning level are chosen next, as after the
-/// browser sign-in, and the sign-in is stored the same way
-/// (`finishMetaskSignIn`): without a model a start on it would run the
-/// compiled default, which the gateway does not serve. Without a terminal (a
-/// script that confirms the code elsewhere) only the session is stored, as
-/// before, and the start that uses it names its model.
 fn runMetaskDeviceLogin(allocator: std.mem.Allocator, open_browser: bool) u8 {
-    const interactive = platform_term.isatty(0) and platform_term.isatty(2);
-    const login = beginMetask(allocator, .{ .method = "device_code", .open_browser = open_browser, .list_models = interactive }, .{ .prefix = "error: Metask device login failed (", .suffix = ")" }) orelse return 1;
+    const login = beginMetask(allocator, .{ .method = "device_code", .open_browser = open_browser }, .{ .prefix = "error: Metask device login failed (", .suffix = ")" }) orelse return 1;
     defer login.release();
     var watch: LoginWatch = .{ .device_lines = true };
     var settled = waitForLogin(allocator, login, &watch) catch |err| {
@@ -1250,9 +1163,6 @@ fn runMetaskDeviceLogin(allocator: std.mem.Allocator, open_browser: bool) u8 {
     if (std.mem.eql(u8, poll.failure_step orelse "", "sign_in") or poll.is("cancelled")) {
         std.debug.print("error: Metask device login failed ({s})\n", .{poll.failure orelse poll.state});
         return 1;
-    }
-    if (interactive) {
-        return finishMetaskSignIn(allocator, login, &settled, "Signed in to Metask with the device code");
     }
     if (!poll.is("awaiting_completion")) {
         const failure = poll.failure orelse poll.state;
@@ -1280,7 +1190,7 @@ fn runMetaskDeviceLogin(allocator: std.mem.Allocator, open_browser: bool) u8 {
     const completion = answer.decode(Completion) catch Completion{};
     std.debug.print("Stored Metask OAuth session. No secret was printed.\n", .{});
     printReplacedNote(completion.replaced);
-    std.debug.print("No model was chosen (not at a terminal): start with --model <id>, or choose one with /model.\n", .{});
+    printNoModelYet();
     return 0;
 }
 
@@ -1361,11 +1271,11 @@ fn printLoginStatus(allocator: std.mem.Allocator, state_dir: []const u8, signed:
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    var local = loadLocalConfig(allocator, arena, state_dir);
-    defer local.deinit();
+    const config = try startup.loginConfig(allocator, arena, state_dir);
+    defer config.close(config.ctx);
     const metask = signed.status.metask;
     const file = metask.auth_file;
-    const preview = try startup.loginPreview(arena, state_dir, &local, .{
+    const preview = try config.preview(config.ctx, .{
         .session = metask.session != null,
         .unreadable = file != null and file.?.state == .unreadable,
         .browser = file != null and file.?.browser_sign_in,
@@ -1377,17 +1287,20 @@ fn printLoginStatus(allocator: std.mem.Allocator, state_dir: []const u8, signed:
     printHostNotices(signed.notices);
     const chosen = if (preview.chosen_provider) |name| signed.find(name) else null;
     const sources = app_providers_cli.keySources(arena);
-    const shadow = if (chosen) |provider| configuration.storedKeyOverride(provider.id, sources orelse &.{}, &local) else null;
+    const shadow = if (chosen) |provider| config.overrides.source(arena, provider.id, sources orelse &.{}) else null;
     login_status.printKeys(arena, chosen, sources, shadow, preview.env_path, command);
 }
 
 fn warnShadowed(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var local = loadLocalConfig(gpa, arena.allocator(), state_dir);
-    defer local.deinit();
+    const config = startup.loginConfig(gpa, arena.allocator(), state_dir) catch {
+        std.debug.print("warning: Could not check whether an environment variable overrides the stored key.\n", .{});
+        return true;
+    };
+    defer config.close(config.ctx);
     var buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
-    const notice = app_providers_cli.storedKeyShadowNotice(gpa, id, configuration.localOverrides(&local), &buffer) orelse return false;
+    const notice = app_providers_cli.storedKeyShadowNotice(gpa, id, config.overrides, &buffer) orelse return false;
     std.debug.print("warning: {s}\n", .{notice});
     return true;
 }
@@ -1792,7 +1705,7 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
         std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
         return 1;
     }
-    const gateway_default = if (std.ascii.eqlIgnoreCase(provider, "metask")) startup.metaskGatewayDefault(allocator, io, state_dir) else null;
+    const gateway_default = startup.prepareLogout(allocator, io, state_dir, provider);
     var answer = kernel_auth.logout(allocator, provider) catch |err| {
         std.debug.print("Logout failed: {s}\n", .{@errorName(err)});
         return 1;
@@ -1817,8 +1730,7 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
 
 fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, result: auth_sdk.AuthMetaskLogout, gateway_default: ?[]const u8) u8 {
     const signed_in = result.removed.session or result.removed.auth_file or result.removed.key;
-    _ = result.default_cleared or
-        (if (gateway_default) |pin| startup.forgetStoredDefault(allocator, state_dir, pin) else false);
+    const remaining = startup.finishMetaskLogout(allocator, state_dir, gateway_default, result.default_cleared);
     if (signed_in) {
         std.debug.print("Logged out of Metask.\n", .{});
     } else {
@@ -1826,7 +1738,8 @@ fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, result
     }
     printAuthRevocation(result.revocation, "Metask");
     if (result.default_error) |why| std.debug.print("warning: the stored default could not be checked ({s})\n", .{why});
-    printRemainingMetaskKeys(allocator, state_dir);
+    if (remaining.shell_key) std.debug.print("warning: METASK_API_KEY is still set in your shell; a start signs in with it until you unset it.\n", .{});
+    if (remaining.local_key_path != null) std.debug.print("warning: METASK_API_KEY is still set in .env; remove it there to stay signed out.\n", .{});
     return 0;
 }
 
@@ -1852,21 +1765,6 @@ fn printProviderLogout(result: auth_sdk.AuthProviderLogout) u8 {
         if (result.key_manage_url) |url| std.debug.print("warning: the key still works on {s} until you delete it there: {s}\n", .{ label, url });
     }
     return 0;
-}
-
-/// A `METASK_API_KEY` that signs a plain start in again, though nothing was
-/// stored: in the shell, or in this install's `.env` (names only).
-const metask_api_key_env = "METASK_API_KEY";
-
-fn printRemainingMetaskKeys(allocator: std.mem.Allocator, state_dir: []const u8) void {
-    if (nonEmptyEnv(metask_api_key_env) != null) {
-        std.debug.print("warning: METASK_API_KEY is still set in your shell; a start signs in with it until you unset it.\n", .{});
-    }
-    var local = configuration.localVariable(allocator, state_dir, metask_api_key_env) orelse return;
-    defer local.deinit();
-    if (local.get(metask_api_key_env) != null) {
-        std.debug.print("warning: METASK_API_KEY is still set in .env; remove it there to stay signed out.\n", .{});
-    }
 }
 
 fn requireInteractiveLogin() !void {
@@ -2113,14 +2011,6 @@ fn reportOAuthFailure(provider: []const u8, method: LoginMethod, failure: []cons
     return 1;
 }
 
-pub fn resolveProviderScopedSecret(
-    allocator: std.mem.Allocator,
-    config: Config,
-    profile_name: []const u8,
-) ![]u8 {
-    return (try resolveProviderScopedCredential(allocator, config, profile_name)).secret;
-}
-
 const core_help =
     \\metacodes — embeddable agent core and coding CLI
     \\
@@ -2160,11 +2050,11 @@ const core_help =
     \\  --settings <path>         Extra settings JSON (CLI layer)
     \\  --state-dir <path>        State root for config, credentials, KG, and MCP
     \\  --sessions-dir <path>     Root directory for saved sessions
-    \\  --preview[=<list>]        Enable preview features: execute_code, teamwork, comment_guard, background_watchdog, monitor_events
+    \\  --preview[=<list>]        Enable preview features: execute_code, teamwork,
+    \\                            comment_guard, background_watchdog, monitor_events
     \\  --no-preview[=<list>]     Disable all or listed preview features, overriding config.json
     \\  --no-theme                Disable terminal colors
     \\  --verbose                 Verbose output
-    \\  --zig-tui                 Use the built-in terminal UI instead of metacodes-tui (env METACODES_TUI=zig)
     \\
     \\Headless:
     \\  -p, --print <prompt>      Run one prompt and exit (no REPL)
@@ -2222,6 +2112,7 @@ const extended_help =
     \\  --no-lsp                      Disable language server integration in headless mode
     \\  --agent-teams                 Enable teams/teammates (TeamCreate/SendMessage; parallel teammate agents)
     \\  --teammate-mode <mode>        Teammate isolation: "process" (git worktree) or "thread" (default, shared dir)
+    \\  --zig-tui                     Use the built-in terminal UI instead of metacodes-tui (env METACODES_TUI=zig)
     \\
     \\Evaluation & harness gates (headless -p):
     \\  --verification-checkpoint              Enable the experimental post-test checkpoint

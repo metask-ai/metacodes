@@ -1,5 +1,7 @@
 const std = @import("std");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
+const startup = @import("metacodes-runner").startup;
 const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;
@@ -74,7 +76,7 @@ const Fixture = struct {
     previous_cwd: []u8,
     target: [:0]const u8,
     responses: [2][]const u8,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn setup(self: *Fixture) !void {
         const a = std.testing.allocator;
@@ -121,7 +123,7 @@ const Fixture = struct {
 
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Fixture) void {
@@ -182,7 +184,7 @@ test "L2 comment preview: a process teammate's Write refuses a new comment" {
     try fx.app.conversation.appendText(.user, "write new.py");
     var sink = core.writer_backend.WriterBackend.initNull();
     const backend = sink.backend();
-    const options = cc.TeammateHost.loopOptions(fx.app, &sw, session, core.session_id.gen(), "worker@proj");
+    const options = startup.TeammateHost.loopOptions(fx.app, &sw, session, core.session_id.gen(), "worker@proj");
     const result = try core.agent_loop.run(&fx.app.conversation, fx.app.provider(), fx.app.tool_defs, &fx.app.permission_ctx, options, &backend, fx.app.allocator);
     try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try fx.expectWriteRefused();
