@@ -1265,7 +1265,7 @@ test "#1558 a target whose physical path cannot be worked out asks" {
     }
 }
 
-test "#1558 a link named with a colon into .git asks for a new file below it" {
+test "#1558 a link named with a colon into .git asks for a new file in a new directory below it" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1276,7 +1276,7 @@ test "#1558 a link named with a colon into .git asks for a new file below it" {
     const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
     for ([_]@import("mode.zig").Mode{ .accept_edits, .bypass_permissions }) |mode| {
         const ctx = Context{ .mode = mode, .match_ctx = .{ .cwd = root, .project_root = root, .home = "/home/u" }, .path_check_allocator = a };
-        try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"link:/hooks/pre-commit\",\"content\":\"x\"}" });
+        try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"link:/new-dir/pre-commit\",\"content\":\"x\"}" });
         try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/new.txt\",\"content\":\"x\"}" });
     }
 }
