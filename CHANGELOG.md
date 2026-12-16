@@ -294,6 +294,13 @@ status, compatibility boundaries, and entry points are defined by
 - **Ctrl+Alt+H no longer deletes a word in the Rust TUI composer:** on Windows
   an AltGr+H keystroke used to delete the previous word; it now types `h`.
   Ctrl+W and Alt+Backspace still delete a word.
+- **A Metask model served only on Chat Completions is sent to `/v1/chat/completions`, never `/v1/messages` (#1559).** After signing in, `GLM-5.3-Flash-Nice` and similar models answered `400 unsupported_endpoint` on a restart, on `-p --model` and `--provider metask --model`, and in subagents, and the first-start model chooser refused them. A chosen model on the Metask sign-in is now bound from the gateway's model list (the live one, or the copy kept on this machine when the gateway does not answer), the chooser accepts the Chat-only models it lists, and `metacodes-tui` reads the kept list on a cold start. A model the gateway serves on both endpoints stays on Messages. On the API-key route, which offers Messages models only, a gateway `unsupported_endpoint` answer under `-p` now names `--provider metask --openai-protocol chat_completions`.
+
+### Security
+
+- Protected paths can no longer be written by spelling them differently (#1558). In every mode a Write, Edit or NotebookEdit of `.ENV`, `.git\config`, `.GIT/config`, `sub\.git\HEAD`, `.SSH\id_rsa`, `.env.`, `.env `, `.env::$DATA` or `C:.env` asks, as `.env` and `.git/config` do; `.docker/config.json` and `.kube/config` are protected for the first time; a write through a symbolic link, a junction or a Windows short name into a protected directory asks; and a write whose physical path cannot be worked out asks too. A run that cannot ask (`-p`, a host that denies) refuses the call.
+- The protected-path check reads the tool's own path argument (NotebookEdit's `notebook_path`) after the tool's own trimming and resolution, so a decoy argument or leading whitespace no longer changes the verdict, and `acceptEdits` no longer treats `" /etc/x"` as a file in the working directory.
+- Deny and ask path rules, in settings and in `config.json` `permission_rules`, match both separators and any ASCII case on every platform: `secrets\api.key` and `SECRETS/api.key` hit `secrets/**`. Allow rules still compare exactly outside Windows, so a differently spelled path asks. A rule's directory anchor must end at a segment boundary, and `//C:/...` rules now match on Windows.
 
 ## 0.18.1 — 2026-12-10
 
