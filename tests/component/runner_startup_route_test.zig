@@ -1284,3 +1284,54 @@ test "runner start #1559: a model the list serves on both wires keeps the Messag
     try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/messages "));
     try testing.expectEqualStrings("\"glm-5.3\"", turn.jsonField("model") orelse "");
 }
+
+const TASK_TOOL_USE_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_task\",\"name\":\"Task\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"subagent_type\\\":\\\"general-purpose\\\",\\\"prompt\\\":\\\"say ok\\\",\\\"description\\\":\\\"probe\\\"}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+fn messagesTurns(server: *harness.MockServer) usize {
+    var count: usize = 0;
+    for (0..server.requestCount()) |index| {
+        const captured = server.requestAt(index) orelse continue;
+        if (std.mem.startsWith(u8, requestLine(captured), "POST /v1/messages ")) count += 1;
+    }
+    return count;
+}
+
+test "runner start #1559: -p --model a model the list serves on both wires keeps /v1/messages" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ MESSAGES_FALSE, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    const out = try case.runProbing(&.{}, &.{ "--model", "glm-5.3", "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 0), chatTurns(gateway));
+    try testing.expectEqual(@as(usize, 1), messagesTurns(gateway));
+    try testing.expectEqualStrings("\"glm-5.3\"", (gateway.lastRequest() orelse return error.NoRequestCaptured).jsonField("model") orelse "");
+}
+
+test "runner start #1559: a subagent of a session on a model the list serves on both wires keeps /v1/messages" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ MESSAGES_FALSE, TASK_TOOL_USE_SSE, ANTHROPIC_SSE, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    const out = try case.runProbing(&.{}, &.{ "--model", "glm-5.3", "-p", "hi" });
+    errdefer {
+        std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+        for (0..gateway.requestCount()) |index| std.debug.print("request {d}: {s}\n", .{ index, requestLine(gateway.requestAt(index).?) });
+    }
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 0), chatTurns(gateway));
+    try testing.expectEqual(@as(usize, 3), messagesTurns(gateway));
+}

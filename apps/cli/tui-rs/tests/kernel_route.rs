@@ -3236,26 +3236,49 @@ fn a_chat_only_metask_model_chosen_at_sign_in_goes_to_chat_completions_after_a_c
 fn a_chat_only_metask_default_chosen_in_model_goes_to_chat_completions_after_a_cold_start() {
     locked(|| {
         let listing = chat_only_listings()[0].1.clone();
-        let mut s = signed_in_on(&listing)
-            .file(
-                "auth.json",
-                &json!({ "selected_model": "glm-5.3" }).to_string(),
-            )
-            .start();
-        refresh(&mut s);
-        let offer = chat_offer(&mut s);
-        assert_eq!(offer["protocol"], "openai_chat");
-        let mut commit = pick(&offer);
-        commit.scope = Scope::Global;
-        s.kernel().select_offer(&commit).expect("select");
-        let stored = std::fs::read_to_string(s.boot.sandbox.state.join("config.json"))
-            .expect("config written");
-        s.boot.files.retain(|(name, _)| name != "auth.json");
-        s.boot.files.push(("config.json".into(), stored));
-        let mut s = restart_cold(s);
-        let route = s.kernel().route_summary().expect("route");
-        assert_eq!(route.model, FLASH_NICE);
-        expect_chat_turn(&mut s, "stored /model default");
+        for (model, path, other) in [
+            (FLASH_NICE, "/v1/chat/completions", "/v1/messages"),
+            ("glm-5.3", "/v1/messages", "/v1/chat/completions"),
+        ] {
+            let mut s = signed_in_on(&listing)
+                .file(
+                    "auth.json",
+                    &json!({ "selected_model": "glm-5.3" }).to_string(),
+                )
+                .start();
+            refresh(&mut s);
+            let offer = s
+                .offers("metask")
+                .into_iter()
+                .find(|o| {
+                    o["model"] == model
+                        && (model == FLASH_NICE || o["protocol"] == "anthropic_messages")
+                })
+                .expect("the model is offered");
+            let mut commit = pick(&offer);
+            commit.scope = Scope::Global;
+            s.kernel().select_offer(&commit).expect("select");
+            let stored = std::fs::read_to_string(s.boot.sandbox.state.join("config.json"))
+                .expect("config written");
+            s.boot.files.retain(|(name, _)| name != "auth.json");
+            s.boot.files.push(("config.json".into(), stored));
+            let mut s = restart_cold(s);
+            let route = s.kernel().route_summary().expect("route");
+            assert_eq!(route.model, model);
+            let (head, body) = s.first_request();
+            assert_eq!(head.path, path, "{model}");
+            assert_eq!(body["model"], model);
+            assert_eq!(
+                s.boot
+                    .provider
+                    .seen()
+                    .iter()
+                    .filter(|h| h.path.ends_with(other))
+                    .count(),
+                0,
+                "{model}"
+            );
+        }
     });
 }
 
