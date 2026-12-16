@@ -1,5 +1,5 @@
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const ppaths = @import("platform").paths;
 
@@ -65,7 +65,7 @@ const Fixture = struct {
             "--model",           WIDE,         "--permission",
             "bypassPermissions",
         };
-        const config = cc.parseArgsForTest(&argv, allocator);
+        const config = cli_args.parse(&argv, allocator);
         try std.testing.expect(config.parse_error == null);
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();

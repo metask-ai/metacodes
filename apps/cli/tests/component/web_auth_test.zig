@@ -14,6 +14,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const core = @import("test_core");
 const pnet = @import("platform").net;
 
@@ -572,7 +573,7 @@ const Parsed = struct {
 };
 
 fn parse(a: std.mem.Allocator, argv: []const [*:0]const u8) Parsed {
-    const config = cc.parseArgsForTest(argv, a);
+    const config = cli_args.parse(argv, a);
     return .{ .config = config, .owned_token = config.web_token };
 }
 

@@ -7,7 +7,6 @@ const pfs = @import("platform").fs;
 const startup = @import("metacodes-runner").startup;
 const process_startup = @import("metacodes-base").app.startup;
 const invocation = @import("metacodes-base").app.invocation;
-const Config = startup.arguments.Config;
 const argsIter = process_startup.argsIter;
 const invokedCommand = invocation.invokedCommand;
 const dumpWrite = process_startup.dumpWrite;
@@ -110,10 +109,6 @@ pub const repl_model_picker = @import("repl/picker_catalog.zig").model;
 pub const repl_model_picker_view = @import("repl/model_picker_view.zig");
 pub const repl_picker_host = @import("repl/picker_host.zig");
 
-pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator) Config {
-    return startup.parseArgsForTest(argv, allocator, printHelp);
-}
-
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(allocator);
@@ -127,18 +122,13 @@ pub fn main(init: std.process.Init) !void {
         printHelpAll();
         std.process.exit(0);
     }
-    startup.begin(directories);
-
-    if (try maybeRunCommand(init, allocator, directories, startup.commands(init.io))) |code| {
-        std.process.exit(code);
-    }
-
     var terminal: repl.Terminal = .{};
     try startup.start(init, directories, .{
         .printHelp = printHelp,
         .printHelpAll = printHelpAll,
-        .offerUpdate = offerUpdateThenHandOver,
-        .terminal = .{
+        .host = .{ .terminal = .{
+            .command = maybeRunCommand,
+            .offerUpdate = offerUpdateThenHandOver,
             .ctx = &terminal,
             .startKernel = startKernel,
             .interrupt = host_shutdown.request,
@@ -147,7 +137,7 @@ pub fn main(init: std.process.Init) !void {
             .abandon = repl.Terminal.abandon,
             .host = host,
             .interact = repl.Terminal.interact,
-        },
+        } },
     });
 }
 
@@ -158,7 +148,7 @@ fn forwardKernelCommand(argv: []const [:0]const u8, leading: usize, allocator: s
     runner_forward.run(allocator, argv, subcommand, command_name);
 }
 
-fn startKernel(input: startup.KernelStart) void {
+fn startKernel(input: process_startup.KernelStart) void {
     const uses_session = input.session != null;
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     kernel_runtime.start(.{
@@ -176,7 +166,7 @@ fn startKernel(input: startup.KernelStart) void {
     }) catch std.process.exit(2);
 }
 
-fn host(service: startup.Service, surface: http_surface.Surface) !u8 {
+fn host(service: process_startup.Service, surface: http_surface.Surface) !u8 {
     switch (service) {
         .web => |session| return web_session.run(session, surface),
         .daemon => |session| {
@@ -356,7 +346,7 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
 /// What to do after installing (#484, 第十节第 9 条), while this install's
 /// state root has neither a Metask sign-in (`auth.json`) nor a `.env`: start
 /// it and `/login`, or put a provider key in its own `.env`.
-fn writeInstallNextStep(installation: process_startup.Installation, w: *std.Io.Writer, state_root: []const u8, command: []const u8) !void {
+pub fn writeInstallNextStep(installation: process_startup.Installation, w: *std.Io.Writer, state_root: []const u8, command: []const u8) !void {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const setup = installation.pending_setup(state_root, &path_buf) orelse return;
     try w.print("  next: run `{s}` and type /login to sign in to Metask,\n", .{command});
@@ -2179,7 +2169,7 @@ const extended_help =
     \\
 ;
 
-fn printHelp() void {
+pub fn printHelp() void {
     dumpWrite(core_help ++ short_help_footer);
 }
 
@@ -2203,77 +2193,6 @@ test "Metask login dispatch uses JSON device flow except token import" {
     try std.testing.expect(!metaskUsesDeviceFlow(.status));
     try std.testing.expect(!metaskUsesDeviceFlow(.api_key));
     try std.testing.expect(!metaskUsesDeviceFlow(.oauth_json));
-}
-
-test "install names the next step while the state root has neither a sign-in nor a .env (#484)" {
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
-
-    var out: std.Io.Writer.Allocating = .init(a);
-    defer out.deinit();
-    const installation = startup.commands(std.testing.io).install;
-    try writeInstallNextStep(installation, &out.writer, root, "metacodes-dev");
-    const env_path = try std.fs.path.join(a, &.{ root, ".env" });
-    defer a.free(env_path);
-    const expected = try std.fmt.allocPrint(a,
-        \\  next: run `metacodes-dev` and type /login to sign in to Metask,
-        \\        or put your provider key in {s} (template: .env.example), then run it
-        \\
-    , .{env_path});
-    defer a.free(expected);
-    try std.testing.expectEqualStrings(expected, out.written());
-
-    // Signed in, or configured: nothing to say.
-    for ([_][]const u8{ "auth.json", ".env" }) |name| {
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "{}" });
-        var quiet: std.Io.Writer.Allocating = .init(a);
-        defer quiet.deinit();
-        try writeInstallNextStep(installation, &quiet.writer, root, "metacodes");
-        try std.testing.expectEqualStrings("", quiet.written());
-        try tmp.dir.deleteFile(std.testing.io, name);
-    }
-}
-
-test "--resume takes a session id for the REPL and fails closed without one or beside another mode" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const ok = parseArgsForTest(&[_][*:0]const u8{ "metacodes", "--resume", "000001a16627", "--model", "m" }, a);
-    try std.testing.expect(ok.parse_error == null);
-    try std.testing.expectEqualStrings("000001a16627", ok.resume_session.?);
-    try std.testing.expectEqualStrings("m", ok.model);
-    // The id resolves against the stored sessions in main, before App.init.
-    try std.testing.expect(ok.session_id == null);
-
-    const missing = [_][]const [*:0]const u8{
-        &.{ "metacodes", "--resume" },
-        &.{ "metacodes", "--resume", "" },
-        &.{ "metacodes", "--resume", "--model", "m" },
-    };
-    for (missing) |argv| {
-        const config = parseArgsForTest(argv, a);
-        try std.testing.expectEqualStrings("missing session id for --resume", config.parse_error.?);
-    }
-
-    const Conflict = struct { argv: []const [*:0]const u8, flag: []const u8 };
-    const conflicts = [_]Conflict{
-        .{ .argv = &.{ "metacodes", "--resume", "x", "-p", "hi" }, .flag = "-p/--print or -" },
-        .{ .argv = &.{ "metacodes", "--web", "--resume", "x" }, .flag = "--web" },
-        .{ .argv = &.{ "metacodes", "serve", "--resume", "x" }, .flag = "serve" },
-        .{ .argv = &.{ "metacodes", "--resume", "x", "--resume-response", "{}" }, .flag = "--resume-response" },
-        .{ .argv = &.{ "metacodes", "--resume", "x", "--session", "0123456789abcdef01234567" }, .flag = "--session" },
-        .{ .argv = &.{ "metacodes", "--resume", "x", "--agent-name", "w" }, .flag = "--agent-name" },
-        .{ .argv = &.{ "metacodes", "--resume", "x", "--dump-prompt" }, .flag = "--dump-prompt" },
-        .{ .argv = &.{ "metacodes", "--resume", "x", "--dump-plugins" }, .flag = "--dump-plugins" },
-    };
-    for (conflicts) |c| {
-        const config = parseArgsForTest(c.argv, a);
-        const expected = try std.fmt.allocPrint(a, "--resume opens the interactive REPL and cannot be combined with {s}", .{c.flag});
-        try std.testing.expectEqualStrings(expected, config.parse_error.?);
-    }
 }
 
 test {

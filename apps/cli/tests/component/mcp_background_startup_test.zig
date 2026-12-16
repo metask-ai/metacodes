@@ -22,6 +22,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const startup = @import("metacodes-runner").startup;
 const headless = @import("metacodes-runner").headless;
@@ -143,7 +144,7 @@ const Session = struct {
         var argv: std.ArrayList([*:0]const u8) = .initBuffer(&argv_buffer);
         argv.appendSliceAssumeCapacity(&.{ "metacodes", "--permission", "bypassPermissions", "--base-url", url.ptr });
         if (model) |m| argv.appendSliceAssumeCapacity(&.{ "--model", (try a.dupeZ(u8, m)).ptr });
-        var config = cc.parseArgsForTest(argv.items, a);
+        var config = cli_args.parse(argv.items, a);
         try std.testing.expect(config.parse_error == null);
         config.mcp_connect = mode;
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
@@ -350,7 +351,7 @@ test "only the interactive REPL defers the MCP join" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const repl = cc.parseArgsForTest(&.{"metacodes"}, arena.allocator());
+    const repl = cli_args.parse(&.{"metacodes"}, arena.allocator());
     try std.testing.expect(startup.interactiveRepl(repl));
     // Default: App.init connects (tests, library hosts, every other frontend).
     try std.testing.expectEqual(core.types_mod.McpConnect.app_init, repl.mcp_connect);
@@ -362,7 +363,7 @@ test "only the interactive REPL defers the MCP join" {
         &.{ "metacodes", "--agent-teams", "--agent-name", "x", "--team-name", "t" },
     };
     for (others) |argv| {
-        const config = cc.parseArgsForTest(argv, arena.allocator());
+        const config = cli_args.parse(argv, arena.allocator());
         try std.testing.expect(!startup.interactiveRepl(config));
     }
 }

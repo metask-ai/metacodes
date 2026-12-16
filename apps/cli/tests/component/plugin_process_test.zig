@@ -4,7 +4,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -223,13 +223,13 @@ test "L2 repeatable --process-plugin-dir is an explicit executable authority" {
         "plugins/two",
         "--dump-plugins",
     };
-    const config = cc.parseArgsForTest(&argv, arena.allocator());
+    const config = cli_args.parse(&argv, arena.allocator());
     try std.testing.expect(config.parse_error == null);
     try std.testing.expectEqualStrings("plugins/one\x00plugins/two", config.process_plugin_dirs.?);
     try std.testing.expect(config.plugin_dirs == null);
 
     const missing = [_][*:0]const u8{ "metacodes", "--process-plugin-dir" };
-    const invalid = cc.parseArgsForTest(&missing, arena.allocator());
+    const invalid = cli_args.parse(&missing, arena.allocator());
     try std.testing.expect(invalid.parse_error != null);
 }
 
@@ -264,7 +264,7 @@ test "L2 CLI process package preserves typed artifact through DynRegistry and Ag
         "-p",
         "run",
     };
-    var config = cc.parseArgsForTest(&argv, allocator);
+    var config = cli_args.parse(&argv, allocator);
     try std.testing.expect(config.parse_error == null);
     config.long_horizon_arm = .codex_style;
 

@@ -10,7 +10,7 @@
 //! Responses SSE 形态;解析只认 data 行的 "type" 字段,event 行被跳过)。
 
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const core = @import("test_core");
 
 const openai = core.api_openai;
@@ -18,21 +18,21 @@ test "Responses(flag): --openai-protocol responses 解析进 Config;词表外 fa
     const a = std.testing.allocator;
     {
         const argv = [_][*:0]const u8{ "metacodes", "--openai-protocol", "responses" };
-        const config = cc.parseArgsForTest(&argv, a);
+        const config = cli_args.parse(&argv, a);
         try std.testing.expect(config.parse_error == null);
         try std.testing.expectEqual(core.types_mod.OpenAIProtocol.responses, config.openai_protocol);
     }
     {
         // 别名 "chat" 与默认值等价。
         const argv = [_][*:0]const u8{ "metacodes", "--openai-protocol", "chat" };
-        const config = cc.parseArgsForTest(&argv, a);
+        const config = cli_args.parse(&argv, a);
         try std.testing.expect(config.parse_error == null);
         try std.testing.expectEqual(core.types_mod.OpenAIProtocol.chat_completions, config.openai_protocol);
     }
     {
         // 拼错 → parse error(main 打印后 exit 2),绝不静默落默认端点。
         const argv = [_][*:0]const u8{ "metacodes", "--openai-protocol", "response" };
-        const config = cc.parseArgsForTest(&argv, a);
+        const config = cli_args.parse(&argv, a);
         try std.testing.expect(config.parse_error != null);
         a.free(config.parse_error.?);
     }

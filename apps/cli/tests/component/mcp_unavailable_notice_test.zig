@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const headless = @import("metacodes-runner").headless;
 const hosted_run = @import("../helpers/hosted_run.zig");
@@ -129,7 +129,7 @@ test "L2 a configured MCP server that answered 401 is named, with its remedy, by
     const aa = arena.allocator();
     const url_z = try aa.dupeZ(u8, url);
     const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions", "--base-url", url_z.ptr, "--model", "test-model" };
-    const parsed = cc.parseArgsForTest(&argv, aa);
+    const parsed = cli_args.parse(&argv, aa);
     try std.testing.expect(parsed.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(aa, .{});
     defer io_rt.deinit();
@@ -160,7 +160,7 @@ test "L2 a configured MCP server that answered 401 is named, with its remedy, by
 
 fn startupApp(aa: std.mem.Allocator, io: std.Io) !*app_mod.App {
     const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions", "--base-url", "http://127.0.0.1:1/v1/messages", "--model", "test-model" };
-    const parsed = cc.parseArgsForTest(&argv, aa);
+    const parsed = cli_args.parse(&argv, aa);
     try std.testing.expect(parsed.parse_error == null);
     return app_mod.App.init(aa, io, parsed, "test-key");
 }
@@ -302,7 +302,7 @@ test "L2 a server added inside the working directories after the session started
     const aa = arena.allocator();
     const url_z = try aa.dupeZ(u8, url);
     const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions", "--base-url", url_z.ptr, "--model", "test-model" };
-    const parsed = cc.parseArgsForTest(&argv, aa);
+    const parsed = cli_args.parse(&argv, aa);
     try std.testing.expect(parsed.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(aa, .{});
     defer io_rt.deinit();
@@ -377,7 +377,7 @@ test "L2 a stored login that the server does not accept leaves it needing author
     const aa = arena.allocator();
     const url_z = try aa.dupeZ(u8, url);
     const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions", "--base-url", url_z.ptr, "--model", "test-model" };
-    const parsed = cc.parseArgsForTest(&argv, aa);
+    const parsed = cli_args.parse(&argv, aa);
     try std.testing.expect(parsed.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(aa, .{});
     defer io_rt.deinit();

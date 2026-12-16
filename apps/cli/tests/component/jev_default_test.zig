@@ -22,7 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -100,7 +100,7 @@ fn withAppUrl(
     defer probe_guard.restore();
 
     const argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", "glm-5.2" };
-    var config = cc.parseArgsForTest(&argv, allocator);
+    var config = cli_args.parse(&argv, allocator);
     try std.testing.expect(config.parse_error == null);
     config.state_root = state_root;
     config.jev_builtin_default = builtin_default;

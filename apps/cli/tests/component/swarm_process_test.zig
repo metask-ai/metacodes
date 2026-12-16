@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const routing = @import("metacodes-runner").routing;
 const core = @import("test_core");
@@ -53,7 +54,7 @@ test "L2 SW6 A: teammate 身份 args 解析进 config" {
         "--parent-session-id", "sess9",        "--teammate-lease-id", "lease9",      "--teammate-cwd",
         "/tmp/wt7",
     };
-    const cfg = cc.parseArgsForTest(&argv, a);
+    const cfg = cli_args.parse(&argv, a);
     // 注:parseArgsForTest 用 arena/allocator dupe;这里 testing.allocator 会报泄漏若 dupe 未 free。
     // config 字符串归调用方——测试结束前 free。
     defer {
@@ -97,7 +98,7 @@ test "L2: a teammate's own parser takes the route arguments after its identity a
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const config = cc.parseArgsForTest(parse_argv.items, arena.allocator());
+    const config = cli_args.parse(parse_argv.items, arena.allocator());
     try std.testing.expect(config.parse_error == null);
     try std.testing.expectEqualStrings("prov-x", config.provider_profile.?);
     try std.testing.expectEqualStrings("primary", config.provider_channel.?);
@@ -134,7 +135,7 @@ test "L2: buildTeammateArgv 写出的 argv,teammate 自己的解析器真的认 
     // 用 arena 一把回收,省得逐字段 free 还漏。
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const config = cc.parseArgsForTest(parse_argv.items, arena.allocator());
+    const config = cli_args.parse(parse_argv.items, arena.allocator());
     try std.testing.expect(config.parse_error == null); // 整条命令行合法
     try std.testing.expect(!config.lsp_enabled); // 且真的关掉了
     try std.testing.expect(config.preview.isComplete());
@@ -287,7 +288,7 @@ const AppLead = struct {
         const arena = self.arena_state.allocator();
         var argv: std.ArrayList([*:0]const u8) = .empty;
         for (args) |arg| try argv.append(arena, (try arena.dupeZ(u8, arg)).ptr);
-        var config = cc.parseArgsForTest(argv.items, arena);
+        var config = cli_args.parse(argv.items, arena);
         config.state_root = real.home;
         const host = try core.provider_host.Host.create(arena);
         defer host.destroy();
@@ -428,7 +429,7 @@ test "L2: the Task's model and effort reach the teammate's own parser after the 
         for (argv) |item| try parse_argv.append(a, item orelse continue);
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const config = cc.parseArgsForTest(parse_argv.items, arena.allocator());
+        const config = cli_args.parse(parse_argv.items, arena.allocator());
         try std.testing.expect(config.parse_error == null);
         try std.testing.expectEqualStrings(case.model, config.model);
         try std.testing.expectEqual(case.effort, config.reasoning_effort);
@@ -451,7 +452,7 @@ test "L2: a process teammate gets the lead's command-line --base-url and start k
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const url = "http://127.0.0.1:9/v1";
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--provider", "metask", "--base-url", url, "--model", "flag-model" }, arena);
+    var config = cli_args.parse(&.{ "metacodes", "--provider", "metask", "--base-url", url, "--model", "flag-model" }, arena);
     config.state_root = home;
     config.resolved_provider_id = "metask";
     config.resolved_channel_id = .lit("primary");
@@ -530,7 +531,7 @@ test "L2: a start key longer than a teammate's descriptor takes is not handed, a
     const arena = arena_state.allocator();
     const url = "http://127.0.0.1:9/v1";
     const long_key = [_]u8{'k'} ** (tp.max_handed_key_bytes + 1);
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--provider", "metask", "--base-url", url, "--model", "flag-model" }, arena);
+    var config = cli_args.parse(&.{ "metacodes", "--provider", "metask", "--base-url", url, "--model", "flag-model" }, arena);
     config.state_root = home;
     config.resolved_provider_id = "metask";
     config.resolved_channel_id = .lit("primary");

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -80,13 +80,13 @@ test "L2 repeatable --plugin-dir is a fail-closed external configuration contrac
         "plugins/two",
         "--dump-plugins",
     };
-    const config = cc.parseArgsForTest(&argv, arena.allocator());
+    const config = cli_args.parse(&argv, arena.allocator());
     try std.testing.expect(config.parse_error == null);
     try std.testing.expectEqualStrings("plugins/one\x00plugins/two", config.plugin_dirs.?);
     try std.testing.expect(config.dump_plugins);
 
     const missing = [_][*:0]const u8{ "metacodes", "--plugin-dir" };
-    const invalid = cc.parseArgsForTest(&missing, arena.allocator());
+    const invalid = cli_args.parse(&missing, arena.allocator());
     try std.testing.expect(invalid.parse_error != null);
     try std.testing.expect(std.mem.indexOf(u8, invalid.parse_error.?, "missing value for --plugin-dir") != null);
 }
@@ -125,7 +125,7 @@ test "L2 CLI plugin package reaches App canonical Skill Agent and provider reque
         "--permission",
         "bypassPermissions",
     };
-    var config = cc.parseArgsForTest(&argv, allocator);
+    var config = cli_args.parse(&argv, allocator);
     try std.testing.expect(config.parse_error == null);
     config.long_horizon_arm = .codex_style;
     config.provider_profile = "zai-coding-plan";

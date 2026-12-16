@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const pfs = @import("platform").fs;
@@ -119,7 +120,7 @@ const Repl = struct {
         errdefer self.server.stop();
         const url = try a.dupeZ(u8, try self.server.urlOwned(a));
         const argv = [_][*:0]const u8{ "metacodes", "--base-url", url.ptr, "--model", "test-model", "--permission", options.permission.ptr };
-        var config = cc.parseArgsForTest(&argv, a);
+        var config = cli_args.parse(&argv, a);
         try testing.expect(config.parse_error == null);
         config.state_root = try std.fs.path.join(a, &.{ home, ".metacodes" });
 
