@@ -1484,6 +1484,7 @@ const ToolAdmission = struct {
         const hookset = permission_ctx.hooks;
         var pc_nohooks = permission_ctx.scopedDerive(null);
         pc_nohooks.hooks = null;
+        pc_nohooks.tool_call_id = tu.id;
         const tool_exec = tool_exec_mod;
         // 权限侧真名(review round 2 / R2-3):hook 匹配、分类、规则与 ask 记忆都必须
         // 看**将被执行的名字**。dispatcher 宇宙 exact-name 不修;遗留分支用与 executeOne

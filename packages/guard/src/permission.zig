@@ -83,6 +83,7 @@ pub const PermissionContext = struct {
     /// Optional consumer-owned decision seam. AgentCore uses it; CLI/App leave
     /// it null so their existing Permission behavior is unchanged.
     decision_override: ?PermissionDecisionOverride = null,
+    tool_call_id: ?[]const u8 = null,
     /// UI 请求 runner(权限框经它让前端渲染)。重构前是 prompt.zig 的 g_ui_runner 全局
     /// (多 Session 会串台 + 指向已失效 TuiBackend 的 UAF)。现挂 per-session ctx。
     /// null = 无 runner → ask 退回文字 prompt。见 UiRequester。
@@ -203,6 +204,7 @@ pub fn checkPermissionClassified(
         .settings = settings,
         .session_rules = ctx.session_rules,
         .decision_override = ctx.decision_override,
+        .tool_call_id = ctx.tool_call_id,
         .match_ctx = mctx,
         .sandbox = ctx.sandbox,
         .hooks = ctx.hooks,

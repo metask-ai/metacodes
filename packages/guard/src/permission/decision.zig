@@ -94,6 +94,13 @@ pub const DecisionOverride = struct {
         arguments_json: []const u8,
         imported: ImportedDecision,
     ) ?Decision,
+    decideCallFn: ?*const fn (
+        ctx: *anyopaque,
+        tool_call_id: []const u8,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        imported: ImportedDecision,
+    ) ?Decision = null,
 
     pub fn decide(
         self: DecisionOverride,
@@ -101,6 +108,18 @@ pub const DecisionOverride = struct {
         arguments_json: []const u8,
         imported: ImportedDecision,
     ) ?Decision {
+        return self.decideFn(self.ctx, tool_name, arguments_json, imported);
+    }
+
+    pub fn decideCall(
+        self: DecisionOverride,
+        tool_call_id: ?[]const u8,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        imported: ImportedDecision,
+    ) ?Decision {
+        if (tool_call_id) |id| if (self.decideCallFn) |decide_call|
+            return decide_call(self.ctx, id, tool_name, arguments_json, imported);
         return self.decideFn(self.ctx, tool_name, arguments_json, imported);
     }
 };
@@ -120,6 +139,7 @@ pub const Context = struct {
     session_rules: ?*SessionRules = null,
     /// AgentCore-only optional seam; product callers leave it null.
     decision_override: ?DecisionOverride = null,
+    tool_call_id: ?[]const u8 = null,
     /// rule_spec 匹配上下文(cwd / project_root / home),用于 path / bash compound 等。
     match_ctx: rule_spec.MatchContext = .{},
     /// Bash 工具实际使用的沙箱设置(与 ToolContext.sandbox 同一份)。autoAllowBashIfSandboxed
@@ -170,7 +190,7 @@ fn resolveImported(
         // Fixed decisions are reported through the same seam so AgentCore can
         // retain canonical provenance.  Its return value is deliberately
         // ignored: the shared layer remains the sole authority for ceilings.
-        _ = override.decide(tool_name, arguments_json, imported);
+        _ = override.decideCall(ctx.tool_call_id, tool_name, arguments_json, imported);
     }
     return imported.resolved().?;
 }
@@ -266,7 +286,7 @@ pub fn checkClassified(
             .ask => .ask,
             .allow => .allow,
         };
-        if (override.decide(tool_name, args, imported_view)) |overridden| {
+        if (override.decideCall(ctx.tool_call_id, tool_name, args, imported_view)) |overridden| {
             log.debug("permission", "consumer override tool={s} -> {s}", .{
                 tool_name,
                 @tagName(overridden),
@@ -812,6 +832,62 @@ test "consumer override observes complete provenance without weakening Core ceil
     }, "Bash", "{\"command\":\"echo ok\"}"));
     try std.testing.expectEqual(ImportedDecision.active_skill_deny, probe.seen.?);
     try std.testing.expectEqual(ImportedSource.active_skill, probe.seen.?.source());
+}
+
+test "consumer override receives the call id the context carries, and only through decideCallFn" {
+    const Probe = struct {
+        plain: usize = 0,
+        seen_id: ?[]const u8 = null,
+
+        fn decide(raw: *anyopaque, _: []const u8, _: []const u8, _: ImportedDecision) ?Decision {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.plain += 1;
+            return .ask;
+        }
+
+        fn decideCall(raw: *anyopaque, tool_call_id: []const u8, _: []const u8, _: []const u8, _: ImportedDecision) ?Decision {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.seen_id = tool_call_id;
+            return .ask;
+        }
+    };
+    var probe = Probe{};
+    const with_call = DecisionOverride{ .ctx = &probe, .decideFn = Probe.decide, .decideCallFn = Probe.decideCall };
+    try std.testing.expectEqual(Decision.ask, check(&.{
+        .mode = .default,
+        .decision_override = with_call,
+        .tool_call_id = "toolu_1_1",
+    }, "Read", "{\"file_path\":\"a.txt\"}"));
+    try std.testing.expectEqualStrings("toolu_1_1", probe.seen_id.?);
+    try std.testing.expectEqual(@as(usize, 0), probe.plain);
+
+    probe = .{};
+    try std.testing.expectEqual(Decision.ask, check(&.{
+        .mode = .default,
+        .decision_override = with_call,
+    }, "Read", "{\"file_path\":\"a.txt\"}"));
+    try std.testing.expect(probe.seen_id == null);
+    try std.testing.expectEqual(@as(usize, 1), probe.plain);
+
+    probe = .{};
+    try std.testing.expectEqual(Decision.ask, check(&.{
+        .mode = .default,
+        .decision_override = .{ .ctx = &probe, .decideFn = Probe.decide },
+        .tool_call_id = "toolu_1_1",
+    }, "Read", "{\"file_path\":\"a.txt\"}"));
+    try std.testing.expect(probe.seen_id == null);
+    try std.testing.expectEqual(@as(usize, 1), probe.plain);
+
+    probe = .{};
+    var deny_memory = SessionRules{};
+    deny_memory.rememberDeny("Read");
+    try std.testing.expectEqual(Decision.deny, check(&.{
+        .mode = .default,
+        .session_rules = &deny_memory,
+        .decision_override = with_call,
+        .tool_call_id = "toolu_2_0",
+    }, "Read", "{\"file_path\":\"a.txt\"}"));
+    try std.testing.expectEqualStrings("toolu_2_0", probe.seen_id.?);
 }
 
 test "null consumer override leaves the shared decision chain inert" {
