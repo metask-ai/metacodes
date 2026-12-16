@@ -1488,3 +1488,43 @@ def test_cli_reauth_drops_the_old_key_keeps_the_other_fields_and_asks_nothing(bi
             after = json.load(f)
         assert "api_key" not in after, after
         assert after.get("unknown") is True, after
+
+
+CHAT_ONLY_MODEL = "GLM-5.3-Flash-Nice"
+CHAT_ONLY_ENTRY = json.loads('{"id": "GLM-5.3-Flash-Nice", "object": "model", "created": 1756771200, "owned_by": "metask", "display_name": "GLM-5.3-Flash-Nice", "type": "model", "capabilities": {"audio_input": {"supported": false}, "audio_output": {"supported": false}, "endpoints": {"videos": {"supported": false}, "messages": {"supported": false}, "responses": {"supported": false}, "embeddings": {"supported": false}, "audio_speech": {"supported": false}, "chat_completions": {"supported": true}, "images_generations": {"supported": false}}, "image_input": {"supported": true}, "image_output": {"supported": false}, "input": {"pdf": {"supported": true}, "file": {"supported": true}, "text": {"supported": true}, "audio": {"supported": false}, "image": {"supported": true}, "video": {"supported": false}}, "limits": {"context_window": 204798, "max_output_tokens": 2048}, "output": {"text": {"supported": true}, "audio": {"supported": false}, "image": {"supported": false}, "video": {"supported": false}}, "pdf_input": {"supported": true}, "structured_outputs": {"supported": true}, "thinking": {"supported": false}, "video_input": {"supported": false}, "video_output": {"supported": false}}, "max_input_tokens": 204798, "max_tokens": 2048, "studio_enabled": true, "generation_limits": {"chatAdmission": {"maxInFlight": 16, "maxLongInFlight": 14, "maxRequestBytes": 16777216, "shortOutputTokens": 2048, "shortRequestBytes": 32768, "totalTimeoutSeconds": 1800}, "contextTokens": 204798, "maxOutputTokens": 2048}}')
+
+
+def test_a_chat_only_model_chosen_after_a_cli_sign_in_goes_to_chat_completions_after_a_restart(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("the CLI's choices are answered over a POSIX pty here")
+    launcher = _install_with_tui(bin_path)
+    with MetaskMock(models=[CHAT_ONLY_ENTRY, DEFAULT_MODELS[1]]) as mock:
+        home, state, env = _case(mock)
+        work = case_tmpdir("cc-tty-chat-only-work-")
+        code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"], _cli_env(env), [])
+        assert code == 0, out.decode("utf-8", "replace")
+
+        chose = run(launcher, [
+            wait_for("Search:", 30),
+            "type:Flash-Nice",
+            "key:enter",
+            "sleep:2",
+            "key:enter",
+            "sleep:2",
+        ], env=env, base_url=None, cwd=work, term_size=(30, 140))
+        assert b"Search:" in chose, chose[-2000:]
+        with open(os.path.join(state, "auth.json")) as f:
+            assert json.load(f)["selected_model"] == CHAT_ONLY_MODEL, "the chosen model was not stored"
+        assert mock.messages == [] and mock.chats == [], (mock.messages, mock.chats)
+
+        cold = run(launcher, [
+            READY,
+            "type:hi",
+            "key:enter",
+            wait_for(mock.reply, 30),
+            "sleep:1",
+        ], env=env, base_url=None, cwd=work, term_size=(30, 140))
+        print("mock requests:", [(method, path) for method, path, _ in mock.requests])
+        assert mock.messages == [], (mock.messages, cold.decode("utf-8", "replace")[-2000:])
+        assert mock.chats == [(f"Bearer {ACCESS_TOKEN}", CHAT_ONLY_MODEL)], (mock.chats, cold.decode("utf-8", "replace")[-2000:])
+        assert mock.reply.encode() in cold, cold[-2000:]
