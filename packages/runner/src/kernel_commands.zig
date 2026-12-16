@@ -13,7 +13,7 @@ const version_info = @import("metacodes-internal").version_info;
 const build_options = @import("build_info");
 
 const VERSION = @import("metacodes-internal").version.semver;
-const dumpWrite = startup.dumpWrite;
+const dumpWrite = launch.dumpWrite;
 const hostRoot = configuration.hostRoot;
 const localConfigAllowlist = configuration.localConfigAllowlist;
 
@@ -31,7 +31,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, directories: la
     const sessions_dir = if (command == .doctor) "" else launch.hostSessionsRoot() catch return 2;
     const explicit_state_dir: ?[]const u8 = if (directories.state_dir != null) state_dir else null;
     const explicit_sessions_dir: ?[]const u8 = if (directories.sessions_dir != null) sessions_dir else null;
-    const command_name = startup.invokedCommand(allocator);
+    const command_name = @import("metacodes-base").app.invocation.invokedCommand(allocator);
     startup.configureNativeKernel(state_dir);
     return switch (command) {
         .doctor => runDoctor(&args, allocator, init.io),

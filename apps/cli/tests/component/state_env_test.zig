@@ -39,6 +39,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const state_env = @import("metacodes-runner").app.state_env;
 const core = @import("test_core");
@@ -735,7 +736,7 @@ fn sendOneTurn(app: *App) !void {
 /// A session started on the historical path (`--api-key`, Metask), whose
 /// `/model` picks bind the relay `config.json` defines.
 fn startedApp(case: *Case, io: std.Io, layer: ?*const state_env.Loaded) !*App {
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--api-key", "sk-metask-flag", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" }, case.arena());
+    var config = cli_args.parse(&.{ "metacodes", "--api-key", "sk-metask-flag", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" }, case.arena());
     try testing.expect(config.parse_error == null);
     config.state_root = case.state;
     config.credential_env_fallback = if (layer) |loaded| loaded.lookup() else null;
@@ -1098,7 +1099,7 @@ test "state .env: /model lists a provider whose key is only in the file as one a
 /// A session started on the relay `config.json` defines, with its own key:
 /// not on Metask, so no Metask key of the session's own.
 fn relayApp(case: *Case, io: std.Io) !*App {
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--provider", "house-relay", "--api-key", "sk-relay-flag", "--base-url", "http://127.0.0.1:9/relay/v1", "--model", "relay-model" }, case.arena());
+    var config = cli_args.parse(&.{ "metacodes", "--provider", "house-relay", "--api-key", "sk-relay-flag", "--base-url", "http://127.0.0.1:9/relay/v1", "--model", "relay-model" }, case.arena());
     try testing.expect(config.parse_error == null);
     config.state_root = case.state;
     return App.init(testing.allocator, io, config, "sk-relay-flag");
@@ -1185,7 +1186,7 @@ test "state .env: a session that started without a key lists no provider, and /m
     }
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" }, a);
+    var config = cli_args.parse(&.{ "metacodes", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" }, a);
     try testing.expect(config.parse_error == null);
     config.state_root = case.state;
     const app = try App.init(testing.allocator, io_runtime.io(), config, "");
@@ -1257,7 +1258,7 @@ test "state .env: keys of two providers and no name leave the TUI without a mode
     // environment, and the providers it names none of.
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" }, a);
+    var config = cli_args.parse(&.{ "metacodes", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" }, a);
     try testing.expect(config.parse_error == null);
     config.state_root = case.state;
     config.credential_env_fallback = layer.lookup();

@@ -37,6 +37,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const state_env = @import("metacodes-runner").app.state_env;
 const presets = @import("metacodes-runner").app.presets;
 const core = @import("test_core");
@@ -334,7 +335,7 @@ fn signedInApp(case: *Case, io: std.Io, gateway: []const u8, layer: ?*const stat
 
 fn signedInAppFallingBackTo(case: *Case, io: std.Io, gateway: []const u8, layer: ?*const state_env.Loaded, local_route: ?App.LocalRoute) !*App {
     const a = case.arena();
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--base-url", (try std.fmt.allocPrintSentinel(a, "{s}/v1/messages", .{gateway}, 0)).ptr, "--model", "glm-5" }, a);
+    var config = cli_args.parse(&.{ "metacodes", "--base-url", (try std.fmt.allocPrintSentinel(a, "{s}/v1/messages", .{gateway}, 0)).ptr, "--model", "glm-5" }, a);
     try testing.expect(config.parse_error == null);
     config.state_root = case.state;
     config.credential_env_fallback = if (layer) |loaded| loaded.lookup() else null;
@@ -578,7 +579,7 @@ test "/login: the stored Metask session becomes the session's route at once, its
     defer io_runtime.deinit();
 
     // Unbound, as `main` starts the TUI with nothing configured.
-    var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var config = cli_args.parse(&.{"metacodes"}, a);
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
@@ -637,7 +638,7 @@ test "a session built without a key offers no empty Metask key: a Metask pick re
 
     // The historical route with an empty key, as a host that has none
     // builds it: the Metask key route is recorded with nothing in it.
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--base-url", (try std.fmt.allocPrintSentinel(a, "{s}/v1/messages", .{try originOf(a, gateway)}, 0)).ptr }, a);
+    var config = cli_args.parse(&.{ "metacodes", "--base-url", (try std.fmt.allocPrintSentinel(a, "{s}/v1/messages", .{try originOf(a, gateway)}, 0)).ptr }, a);
     config.state_root = case.state;
     config.credential_env_fallback = layer.lookup();
     const app = try App.init(testing.allocator, io_runtime.io(), config, "");
@@ -720,7 +721,7 @@ test "a second /login's first request carries its own token to its own gateway, 
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
 
-    var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var config = cli_args.parse(&.{"metacodes"}, a);
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
@@ -780,7 +781,7 @@ test "a second /login takes the list the gateway answers then: /model lists and 
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
 
-    var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var config = cli_args.parse(&.{"metacodes"}, a);
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
@@ -855,7 +856,7 @@ fn expectRevocationOf(server: *harness.MockServer, index: usize, comptime access
 
 /// A session on no route, as `main` starts the TUI with nothing configured.
 fn unboundApp(case: *Case, io: std.Io) !*App {
-    var config = cc.parseArgsForTest(&.{"metacodes"}, case.arena());
+    var config = cli_args.parse(&.{"metacodes"}, case.arena());
     config.state_root = case.state;
     return App.initWithOptions(testing.allocator, io, config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
 }
@@ -1087,7 +1088,7 @@ test "/login that cannot bind a first session keeps the default and stores no pa
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
 
-    var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var config = cli_args.parse(&.{"metacodes"}, a);
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
@@ -1132,7 +1133,7 @@ test "/logout with .env configuring Metask: the session goes on with .env's key 
 
     // Started on the historical route; `.env` holds only a Metask key, so it
     // configures Metask.
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--base-url", (try std.fmt.allocPrintSentinel(a, "{s}/v1/messages", .{try originOf(a, gateway)}, 0)).ptr, "--model", "glm-5" }, a);
+    var config = cli_args.parse(&.{ "metacodes", "--base-url", (try std.fmt.allocPrintSentinel(a, "{s}/v1/messages", .{try originOf(a, gateway)}, 0)).ptr, "--model", "glm-5" }, a);
     config.state_root = case.state;
     config.credential_env_fallback = layer.lookup();
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, METASK_KEY, .{
@@ -1248,13 +1249,13 @@ test "a named provider without its key starts unbound: no offer is marked curren
     // The offer `--provider house-relay` resolves to, which `main` records
     // for the session (`config.selected_offer_id`).
     const named = blk: {
-        var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+        var config = cli_args.parse(&.{"metacodes"}, a);
         config.state_root = case.state;
         const probe = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
         defer probe.deinit();
         break :blk try offerIdText(probe, "house-relay", "relay-model", "openai_chat");
     };
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--provider", "house-relay" }, a);
+    var config = cli_args.parse(&.{ "metacodes", "--provider", "house-relay" }, a);
     config.state_root = case.state;
     config.selected_offer_id = &named;
     // No key for it: `main` opens the TUI unbound (第十节第 3 条).
@@ -1291,7 +1292,7 @@ test "/logout <provider>: the stored key goes, and a session that ran on it hold
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
 
-    var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var config = cli_args.parse(&.{"metacodes"}, a);
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
@@ -1385,7 +1386,7 @@ fn storeRelaySignIn(case: *Case, access: []const u8) !void {
 /// A session started on no route, put on `model` the way a `/model` pick
 /// puts it.
 fn sessionOn(case: *Case, io: std.Io, model: []const u8) !*App {
-    var config = cc.parseArgsForTest(&.{"metacodes"}, case.arena());
+    var config = cli_args.parse(&.{"metacodes"}, case.arena());
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io, config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     errdefer app.deinit();
@@ -1545,7 +1546,7 @@ test "/logout revokes the Metask session at the server first, as the metacodes c
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
 
-    var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var config = cli_args.parse(&.{"metacodes"}, a);
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
@@ -1813,7 +1814,7 @@ fn storeDefault(case: *Case, provider: []const u8, model: []const u8) !void {
     const a = case.arena();
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
-    var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var config = cli_args.parse(&.{"metacodes"}, a);
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();

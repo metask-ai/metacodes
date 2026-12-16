@@ -3,13 +3,13 @@
 //! remains identical across the opt-in treatment and disabled control.
 
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 test "CLI verification checkpoint flag is explicit and defaults off" {
     const a = std.testing.allocator;
     const disabled_argv = [_][*:0]const u8{"metacodes"};
-    try std.testing.expect(!cc.parseArgsForTest(&disabled_argv, a).verification_checkpoint);
+    try std.testing.expect(!cli_args.parse(&disabled_argv, a).verification_checkpoint);
     const enabled_argv = [_][*:0]const u8{ "metacodes", "-p", "hi", "--verification-checkpoint" };
-    const enabled = cc.parseArgsForTest(&enabled_argv, a);
+    const enabled = cli_args.parse(&enabled_argv, a);
     defer if (enabled.prompt) |p| a.free(p);
     try std.testing.expect(enabled.parse_error == null);
     try std.testing.expect(enabled.verification_checkpoint);

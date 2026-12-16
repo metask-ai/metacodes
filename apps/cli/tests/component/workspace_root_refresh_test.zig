@@ -17,7 +17,7 @@
 //! 会污染同一测试进程里的其它用例。
 
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
@@ -75,7 +75,7 @@ const AppFixture = struct {
         errdefer self.probe_guard.restore();
 
         const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions" };
-        const config = cc.parseArgsForTest(&argv, allocator);
+        const config = cli_args.parse(&argv, allocator);
         try std.testing.expect(config.parse_error == null);
 
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});

@@ -10,7 +10,7 @@
 //!     counts (must-read-first table, file-change journal).
 
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const ppaths = @import("platform").paths;
 
@@ -55,7 +55,7 @@ test "/clear: a new session with empty context; the old one stays in scope" {
     defer kg_guard.restore();
 
     const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions" };
-    const config = cc.parseArgsForTest(&argv, allocator);
+    const config = cli_args.parse(&argv, allocator);
     try std.testing.expect(config.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(allocator, .{});
     defer io_rt.deinit();

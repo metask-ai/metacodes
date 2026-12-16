@@ -1,5 +1,6 @@
 const std = @import("std");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
@@ -82,7 +83,7 @@ const Fixture = struct {
         errdefer self.server.stop();
         const url = try self.server.urlOwned(alloc);
         const argv = [_][*:0]const u8{ "metacodes", "--base-url", (try alloc.dupeZ(u8, url)).ptr, "--model", "test-model", "--permission", "bypassPermissions" };
-        const config = cc.parseArgsForTest(&argv, alloc);
+        const config = cli_args.parse(&argv, alloc);
         try std.testing.expect(config.parse_error == null);
         self.io = @import("platform").signal.threadedIo(alloc, .{});
         errdefer self.io.deinit();
@@ -303,7 +304,7 @@ test "L2 REPL run policy: omitted thresholds use kernel defaults and disabled ga
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const alloc = arena.allocator();
-    var config = cc.parseArgsForTest(&.{"metacodes"}, alloc);
+    var config = cli_args.parse(&.{"metacodes"}, alloc);
     config.host_check_command = "exit 0";
     config.check_gate = true;
     config.check_gate_observe = true;

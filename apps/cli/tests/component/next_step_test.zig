@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 
@@ -290,7 +291,7 @@ test "the line names the provider a /model pick moved the session to" {
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
     // The historical path: Metask, by `--api-key`.
-    var config = cc.parseArgsForTest(&.{ "metacodes", "--api-key", metask_key, "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" }, a);
+    var config = cli_args.parse(&.{ "metacodes", "--api-key", metask_key, "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" }, a);
     try testing.expect(config.parse_error == null);
     config.state_root = state;
     const app = try App.init(testing.allocator, io_runtime.io(), config, metask_key);

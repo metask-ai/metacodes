@@ -2,7 +2,7 @@ const std = @import("std");
 const session_bundle = @import("metacodes-internal").core.session_bundle;
 const feedback = @import("feedback.zig");
 const feedback_bundle = @import("feedback_bundle.zig");
-const startup = @import("startup.zig");
+const launch = @import("metacodes-base").app.startup;
 
 pub const usage =
     \\usage: metacodes feedback send --kind <suggestion|bug|error> [report options]
@@ -222,8 +222,8 @@ fn emit(arena: std.mem.Allocator, line: Line) u8 {
 
 fn writeLine(arena: std.mem.Allocator, line: anytype) !void {
     const json = try std.json.Stringify.valueAlloc(arena, line, .{ .emit_null_optional_fields = false });
-    startup.dumpWrite(json);
-    startup.dumpWrite("\n");
+    launch.dumpWrite(json);
+    launch.dumpWrite("\n");
 }
 
 const ParseError = error{

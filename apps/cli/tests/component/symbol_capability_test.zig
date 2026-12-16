@@ -16,7 +16,7 @@
 //! 是否存在(否则又是一个"parse 了但没接线"的静默 no-op)。
 
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -60,7 +60,7 @@ test "L2 follow-on: LSP 默认开,--no-lsp 关,--lsp 覆盖(最后一个赢)" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     for (cases) |c| {
-        const config = cc.parseArgsForTest(c.argv, arena.allocator());
+        const config = cli_args.parse(c.argv, arena.allocator());
         try std.testing.expect(config.parse_error == null); // --no-lsp 必须是已知 flag
         if (config.lsp_enabled != c.want) {
             std.debug.print("lsp_enabled={} want={} ({s})\n", .{ config.lsp_enabled, c.want, c.why });
@@ -96,7 +96,7 @@ const AppFixture = struct {
         self.probe_guard = try EnvGuard.set(std.testing.allocator, "METACODES_NO_PROBE", "1");
         errdefer self.probe_guard.restore();
 
-        const config = cc.parseArgsForTest(argv, allocator);
+        const config = cli_args.parse(argv, allocator);
         try std.testing.expect(config.parse_error == null);
 
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});

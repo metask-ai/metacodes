@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 
@@ -146,7 +146,7 @@ test "L2 an App built without the CLI's command name gets no command lines in it
         }
     }
     const argv = [_][*:0]const u8{ "metacodes", "--base-url", "http://127.0.0.1:1/v1/messages", "--model", "test-model" };
-    var parsed = cc.parseArgsForTest(&argv, aa);
+    var parsed = cli_args.parse(&argv, aa);
     try testing.expect(parsed.parse_error == null);
     parsed.mcp_connect = .disabled;
     var io_rt = @import("platform").signal.threadedIo(aa, .{});

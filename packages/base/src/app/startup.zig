@@ -165,3 +165,106 @@ pub fn hostSessionsRoot() error{StateRootRejected}![]const u8 {
     };
     return resolved.path;
 }
+
+const keys = @import("provider_keys.zig");
+
+const session_host = @import("session_host.zig");
+
+pub const Service = union(enum) {
+    web: session_host.Session,
+    daemon: session_host.Session,
+    multi: struct {
+        pool: session_host.Pool,
+        initial: usize,
+        max_sessions: usize,
+        uds_path: ?[]const u8,
+    },
+};
+
+pub const SessionMode = enum { interactive, web, serve };
+
+pub const KernelStart = struct {
+    state_dir: []const u8,
+    sessions_dir: []const u8,
+    verbose: bool,
+    quiet_stderr: bool,
+    preview: Preview,
+    session: ?struct {
+        enable_teams: bool,
+        progress_updates: bool,
+    },
+};
+
+pub const Preview = struct {
+    execute_code: bool = false,
+    teamwork: bool = false,
+    comment_guard: bool = false,
+    background_watchdog: bool = false,
+    monitor_events: bool = false,
+};
+
+pub const Frontend = struct {
+    printHelp: *const fn () void,
+    printHelpAll: *const fn () void,
+    host: union(enum) {
+        terminal: Terminal,
+        headless: struct {
+            command: *const fn (std.process.Init, std.mem.Allocator, Directories) ?u8,
+            unsupportedSession: *const fn (SessionMode) []const u8,
+        },
+    },
+
+    pub const Terminal = struct {
+        command: *const fn (std.process.Init, std.mem.Allocator, Directories, Commands) anyerror!?u8,
+        offerUpdate: *const fn (std.process.Init, std.mem.Allocator, []const u8) void,
+        ctx: *anyopaque,
+        startKernel: *const fn (KernelStart) void,
+        interrupt: *const fn () void,
+        beforeApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, state_root: []const u8, no_theme: bool, quiet_stderr: bool) void,
+        afterApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, state_root: []const u8) void,
+        abandon: *const fn (ctx: *anyopaque) void,
+        host: *const fn (Service, @import("../util/http_surface.zig").Surface) anyerror!u8,
+        interact: *const fn (ctx: *anyopaque, terminal: session_host.Terminal, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) anyerror!void,
+    };
+};
+
+pub const Commands = struct {
+    install: Installation,
+    mcp: @import("mcp_probe.zig").Checker,
+    provider_keys: *const fn (std.mem.Allocator, []const u8) keys.Reader,
+    accounts: Accounts,
+};
+
+pub const Installation = struct {
+    defaults: *const fn (std.mem.Allocator) anyerror!InstallDefaults,
+    pending_setup: *const fn ([]const u8, []u8) ?LocalSetup,
+};
+
+pub const InstallDefaults = struct {
+    models: []const u8,
+    template: []const u8,
+};
+
+pub const LocalSetup = struct {
+    path: []const u8,
+    example: []const u8,
+};
+
+pub const Accounts = struct {
+    login_config: *const fn (std.mem.Allocator, std.mem.Allocator, []const u8) anyerror!keys.LoginConfig,
+    prepare_logout: *const fn (std.mem.Allocator, std.Io, []const u8, []const u8) ?[]const u8,
+    finish_metask_logout: *const fn (std.mem.Allocator, []const u8, ?[]const u8, bool) keys.MetaskLogout,
+    refresh_signed_in_models: *const fn (std.mem.Allocator, std.Io, []const u8, []const u8) anyerror!?usize,
+    print_notices: *const fn (?[]const u8, ?[]const u8) void,
+};
+
+/// Write pipeable command output directly to stdout, without routing it through
+/// stderr-oriented diagnostics or a buffered logger.
+pub fn dumpWrite(bytes: []const u8) void {
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const n = platform.fs.write(1, bytes[pos..]);
+        if (n <= 0) break;
+        pos += @as(usize, @intCast(n));
+    }
+}
