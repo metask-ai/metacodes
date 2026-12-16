@@ -38,7 +38,6 @@
 //!     判），heredoc 正文每行各算一段——与 rule_spec 同
 
 const std = @import("std");
-const common = @import("../tools/common.zig");
 const Decision = @import("decision.zig").Decision;
 const util_json = @import("metacodes-base").util.json;
 const rule_spec = @import("rule_spec.zig");
@@ -122,7 +121,7 @@ pub const RuleSet = struct {
             }
 
             if (r.path_glob) |pattern| {
-                if (!self.pathMatches(pattern, args)) continue;
+                if (!self.pathMatches(pattern, tool_name, args, r.decision)) continue;
             }
 
             return r.decision;
@@ -139,7 +138,7 @@ pub const RuleSet = struct {
         for (self.rules.items) |r| {
             if (!std.mem.eql(u8, r.tool, tool_name)) continue;
             if (r.path_glob) |pattern| {
-                if (!self.pathMatches(pattern, args)) continue;
+                if (!self.pathMatches(pattern, tool_name, args, r.decision)) continue;
             }
             verdict = stricter(verdict, r.decision);
             if (r.command_prefix == null) return verdict; // 余下的段都停在这条,后面的规则够不着
@@ -147,18 +146,18 @@ pub const RuleSet = struct {
         return stricter(verdict, null);
     }
 
-    fn pathMatches(self: *const RuleSet, pattern: []const u8, args: []const u8) bool {
-        // 优先 file_path（Edit），回退 path（Write）
-        const path_raw = common.extractJsonArg(args, "file_path") orelse
-            common.extractJsonArg(args, "path") orelse return false;
+    fn pathMatches(self: *const RuleSet, pattern: []const u8, tool_name: []const u8, args: []const u8, decision: Decision) bool {
+        const path_raw = rule_spec.toolPathArg(tool_name, args);
+        if (path_raw.len == 0) return false;
         // **B1 修复(第5镜像点)**:globMatch 前 canonicalize——unescape(与工具层落盘
         // 同函数)+ 词法折叠 `..`(相对折叠,本匹配器无 cwd 锚)。否则 allow 规则
         // path_glob `src/**` 对 `src/../../etc/passwd` 匹配 → 静默放行逃逸写。
         // 折叠后 `../etc/passwd` 不再匹配 `src/**`。canonicalize 失败 → 保守用原文
         // (仅 OOM / 超长病态路径,工具层同样会拒)。
-        const canon = canonicalizeForGlob(self.allocator, path_raw);
+        const fold = decision != .allow or host_windows;
+        const canon = canonicalizeForGlob(self.allocator, path_raw, fold);
         defer if (canon.owned) |o| self.allocator.free(o);
-        return globMatch(pattern, canon.path);
+        return globMatchFolded(pattern, canon.path, fold);
     }
 };
 
@@ -180,10 +179,15 @@ fn strictness(d: ?Decision) u2 {
 /// (rule_spec.foldLexicalRel,相对折叠——本匹配器无 cwd)。返回 {path, owned}:owned 非 null
 /// 时 caller 须 free。任一步失败(OOM / 超长)→ 保守退回原文(owned=null)。
 const Canon = struct { path: []const u8, owned: ?[]u8 };
-fn canonicalizeForGlob(alloc: std.mem.Allocator, path_raw: []const u8) Canon {
+const host_windows = @import("builtin").os.tag == .windows;
+fn canonicalizeForGlob(alloc: std.mem.Allocator, path_raw: []const u8, fold: bool) Canon {
     const unesc = util_json.unescapeString(path_raw, alloc) catch return .{ .path = path_raw, .owned = null };
+    const opened = std.mem.trim(u8, unesc, " \t\r\n");
     var fold_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const folded = rule_spec.foldLexicalRel(&fold_buf, unesc) orelse {
+    const folded = (if (fold)
+        rule_spec.foldLexicalRelAnySeparator(&fold_buf, opened)
+    else
+        rule_spec.foldLexicalRel(&fold_buf, opened)) orelse {
         // 折叠失败(超长):至少用 unescape 后的(owned),仍消除转义分歧
         return .{ .path = unesc, .owned = unesc };
     };
@@ -199,10 +203,14 @@ fn canonicalizeForGlob(alloc: std.mem.Allocator, path_raw: []const u8) Canon {
 /// - `**` 任意字符序列（含 `/`）
 /// - 其他字符精确匹配
 pub fn globMatch(pattern: []const u8, text: []const u8) bool {
-    return globMatchImpl(pattern, 0, text, 0);
+    return globMatchImpl(pattern, 0, text, 0, false);
 }
 
-fn globMatchImpl(pattern: []const u8, pi: usize, text: []const u8, ti: usize) bool {
+fn globMatchFolded(pattern: []const u8, text: []const u8, fold: bool) bool {
+    return globMatchImpl(pattern, 0, text, 0, fold);
+}
+
+fn globMatchImpl(pattern: []const u8, pi: usize, text: []const u8, ti: usize, fold: bool) bool {
     var p = pi;
     var t = ti;
 
@@ -218,7 +226,7 @@ fn globMatchImpl(pattern: []const u8, pi: usize, text: []const u8, ti: usize) bo
                 if (next_p == pattern.len) return true; // trailing ** 匹配一切
                 var k = t;
                 while (true) {
-                    if (globMatchImpl(pattern, next_p, text, k)) return true;
+                    if (globMatchImpl(pattern, next_p, text, k, fold)) return true;
                     if (k >= text.len) return false;
                     k += 1;
                 }
@@ -227,9 +235,9 @@ fn globMatchImpl(pattern: []const u8, pi: usize, text: []const u8, ti: usize) bo
                 const next_p = p + 1;
                 var k = t;
                 while (true) {
-                    if (globMatchImpl(pattern, next_p, text, k)) return true;
+                    if (globMatchImpl(pattern, next_p, text, k, fold)) return true;
                     if (k >= text.len) return false;
-                    if (text[k] == '/') return false;
+                    if (rule_spec.isPathSeparator(fold, text[k])) return false;
                     k += 1;
                 }
             }
@@ -238,13 +246,13 @@ fn globMatchImpl(pattern: []const u8, pi: usize, text: []const u8, ti: usize) bo
         if (t >= text.len) return false;
 
         if (pc == '?') {
-            if (text[t] == '/') return false;
+            if (rule_spec.isPathSeparator(fold, text[t])) return false;
             p += 1;
             t += 1;
             continue;
         }
 
-        if (pc == text[t]) {
+        if (rule_spec.pathByte(fold, pc) == rule_spec.pathByte(fold, text[t])) {
             p += 1;
             t += 1;
             continue;
@@ -524,4 +532,48 @@ test "RuleSet 判不了(内存不足)时取可能的最严决定" {
         defer rs.allocator = a;
         try std.testing.expectEqual(@as(?Decision, .deny), rs.match("Bash", &args));
     }
+}
+
+fn pathRules1558(a: std.mem.Allocator, tool: []const u8, entries: []const struct { []const u8, Decision }) !RuleSet {
+    var rs = RuleSet.init(a);
+    errdefer rs.deinit();
+    for (entries) |entry| try rs.append(.{
+        .tool = try a.dupe(u8, tool),
+        .path_glob = try a.dupe(u8, entry[0]),
+        .decision = entry[1],
+    });
+    return rs;
+}
+
+fn expectMatch1558(expected: ?Decision, rs: *const RuleSet, tool: []const u8, args: []const u8) !void {
+    std.testing.expectEqual(expected, rs.match(tool, args)) catch |err| {
+        std.debug.print("tool={s} args={s}\n", .{ tool, args });
+        return err;
+    };
+}
+
+test "#1558 a deny or ask path_glob reads both separators and ignores ASCII case on every platform" {
+    for ([_]Decision{ .deny, .ask }) |decision| {
+        var rs = try pathRules1558(std.testing.allocator, "Write", &.{.{ "secrets/**", decision }});
+        defer rs.deinit();
+        try expectMatch1558(decision, &rs, "Write", "{\"file_path\":\"secrets\\\\api.key\"}");
+        try expectMatch1558(decision, &rs, "Write", "{\"file_path\":\"SECRETS/api.key\"}");
+        try expectMatch1558(decision, &rs, "Write", "{\"file_path\":\"Secrets\\\\sub\\\\api.key\"}");
+        try expectMatch1558(decision, &rs, "Write", "{\"file_path\":\" secrets/api.key\"}");
+        try expectMatch1558(decision, &rs, "Write", "{\"file_path\":\"src\\\\..\\\\secrets\\\\api.key\"}");
+        try expectMatch1558(null, &rs, "Write", "{\"file_path\":\"public\\\\api.key\"}");
+    }
+    var nb = try pathRules1558(std.testing.allocator, "NotebookEdit", &.{.{ "secrets/**", .deny }});
+    defer nb.deinit();
+    try expectMatch1558(.deny, &nb, "NotebookEdit", "{\"notebook_path\":\"secrets/a.ipynb\",\"new_source\":\"x\"}");
+}
+
+test "#1558 an allow path_glob keeps the host's own reading" {
+    var rs = try pathRules1558(std.testing.allocator, "Write", &.{.{ "src/**", .allow }});
+    defer rs.deinit();
+    const windows = @import("builtin").os.tag == .windows;
+    try expectMatch1558(if (windows) .allow else null, &rs, "Write", "{\"file_path\":\"SRC/a.zig\"}");
+    try expectMatch1558(if (windows) .allow else null, &rs, "Write", "{\"file_path\":\"src\\\\a.zig\"}");
+    if (windows) try expectMatch1558(null, &rs, "Write", "{\"file_path\":\"src/..\\\\..\\\\Windows\\\\evil.txt\"}");
+    try expectMatch1558(.allow, &rs, "Write", "{\"file_path\":\"src/a.zig\"}");
 }

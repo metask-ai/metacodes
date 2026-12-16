@@ -27,6 +27,9 @@ const std = @import("std");
 const tt = @import("metacodes-base").tools.test_tmp; // 测试 fixture 唯一路径(并发隔离)
 const pfs = @import("platform").fs;
 const mcp_naming = @import("../mcp/naming.zig");
+const path_mod = @import("metacodes-base").util.path;
+
+const host_windows = @import("builtin").os.tag == .windows;
 
 pub const Spec = union(enum) {
     /// 整工具(无 specifier 或 `*`)
@@ -222,7 +225,7 @@ pub fn matchesMode(spec: *const RuleSpec, mctx: *const MatchContext, tool_name: 
         .all => true,
         .bash_pattern => |pat| matchesBashCompound(pat, mctx, args, mode),
         .powershell_pattern => |pat| matchesBashPattern(pat, extractCommand(args)),
-        .path_pattern => |pp| matchesPathDual(pp, mctx, extractPath(args), mode),
+        .path_pattern => |pp| matchesPathDual(pp, mctx, toolPathArg(tool_name, args), mode),
         .web_domain => |dom| matchesWebDomain(dom, args),
         .skill_match => |sm| matchesSkill(sm, args),
         .agent_name => |an| matchesAgent(an, args),
@@ -238,19 +241,24 @@ fn matchesPathDual(pp: PathPattern, mctx: *const MatchContext, file_path_raw: []
     // 路径**物理存在**时兜住 `..`;新建文件 / 不存在的父目录 realpath 失败 → 退回纯词法
     // orig_match,若不折叠 `..` 则 allow 规则被绕过、deny 规则被降级。故词法折叠是主防线,
     // realpath 是 symlink 的额外一层。unescape 用 util_json.unescapeString(与工具层同函数)。
+    const fail_closed = mode != .allow;
+    const gpa = mctx.alloc orelse std.heap.page_allocator;
+    const target = (resolveToolPath(gpa, file_path_raw, mctx) catch return fail_closed) orelse return false;
+    defer gpa.free(target);
     var canon_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var unesc_owned: ?[]u8 = null;
-    defer if (unesc_owned) |u| (mctx.alloc.?).free(u);
+    var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
     const file_path: []const u8 = blk: {
-        const a = mctx.alloc orelse break :blk file_path_raw; // 降级:无 alloc(单测干净字面量)
-        const unesc = util_json_mod.unescapeString(file_path_raw, a) catch break :blk file_path_raw;
-        unesc_owned = unesc;
-        var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const abs = resolveAbs(&abs_buf, unesc, mctx) orelse break :blk unesc;
-        break :blk normalizeLexical(&canon_buf, abs) orelse unesc;
+        const abs = resolveAbs(&abs_buf, target, mctx) orelse break :blk target;
+        break :blk normalizeLexical(&canon_buf, abs) orelse abs;
     };
 
-    const orig_match = matchesPathPattern(pp, mctx, file_path);
+    const fold = mode != .allow or host_windows;
+    var orig_match = matchesPathPattern(pp, mctx, file_path, fold);
+    if (!orig_match and fold) {
+        const opened = (openedSpelling(gpa, file_path) catch return fail_closed) orelse file_path;
+        defer if (opened.ptr != file_path.ptr) gpa.free(opened);
+        orig_match = opened.ptr != file_path.ptr and matchesPathPattern(pp, mctx, opened, fold);
+    }
 
     // ⚠️ Windows 已知限制(review F6):realpath 层整个跳过。pfs.realpath 走 CRT
     // `_fullpath`——**纯词法**,不解 symlink/junction,该层在 Windows 提供不了任何
@@ -258,7 +266,7 @@ fn matchesPathDual(pp: PathPattern, mctx: *const MatchContext, file_path_raw: []
     // 制造假分歧,把所有 allow 规则打进双匹配分支误杀。真解析需
     // GetFinalPathNameByHandle(roadmap)。缓解:Windows 创建 symlink 需管理员/开发者
     // 模式,攻击面有限。POSIX 语义零变化。
-    if (@import("builtin").os.tag == .windows) return orig_match;
+    if (host_windows) return orig_match;
 
     // 尝试 realpath 解析(symlink 额外一层;用 canonicalize 后的路径,escaped 原文 realpath 会失败)
     var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -268,12 +276,107 @@ fn matchesPathDual(pp: PathPattern, mctx: *const MatchContext, file_path_raw: []
         // 无链接 / 解析失败:单路径语义(此时 orig_match 已基于折叠后路径,`..` 不再漏)
         return orig_match;
     }
-    const target_match = matchesPathPattern(pp, mctx, resolved.?);
+    const target_match = matchesPathPattern(pp, mctx, resolved.?, fold);
 
     return switch (mode) {
         .allow => orig_match and target_match, // 双匹配才放行
         .deny, .ask => orig_match or target_match, // 任一匹配即触发
     };
+}
+
+pub fn toolPathArg(tool_name: []const u8, args: []const u8) []const u8 {
+    if (std.mem.eql(u8, tool_name, "NotebookEdit")) return extractStringField(args, "notebook_path") orelse "";
+    if (std.mem.eql(u8, tool_name, "Edit")) return extractStringField(args, "file_path") orelse "";
+    if (std.mem.eql(u8, tool_name, "Write") or std.mem.eql(u8, tool_name, "Read")) {
+        return extractStringField(args, "file_path") orelse extractStringField(args, "path") orelse "";
+    }
+    return extractPath(args);
+}
+
+pub fn resolveToolPath(gpa: std.mem.Allocator, escaped: []const u8, mctx: *const MatchContext) error{OutOfMemory}!?[]u8 {
+    if (escaped.len == 0) return null;
+    const unescaped = util_json_mod.unescapeString(escaped, gpa) catch return error.OutOfMemory;
+    const normalized = path_mod.normalize(gpa, unescaped, .{
+        .home = mctx.home,
+        .base_dir = mctx.cwd,
+        .resolve_relative = mctx.cwd.len > 0,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => {
+            gpa.free(unescaped);
+            return error.OutOfMemory;
+        },
+        else => return unescaped,
+    };
+    gpa.free(unescaped);
+    return normalized;
+}
+
+pub fn physicalPath(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]u8 {
+    if (path.len == 0 or path.len > std.fs.max_path_bytes) return null;
+    const scratch = try gpa.alloc(u8, 2 * (std.fs.max_path_bytes + 1));
+    defer gpa.free(scratch);
+    const query = scratch[0 .. std.fs.max_path_bytes + 1];
+    const found = scratch[std.fs.max_path_bytes + 1 ..];
+    var end = path.len;
+    while (true) {
+        const prefix: []const u8 = if (end == 0) "." else path[0..end];
+        @memcpy(query[0..prefix.len], prefix);
+        query[prefix.len] = 0;
+        if (pfs.finalPath(@ptrCast(query.ptr), found.ptr)) |resolved_z| {
+            const resolved = std.mem.span(resolved_z);
+            const joiner: []const u8 = if (end == 0) "/" else "";
+            const tail = path[end..];
+            const out = try gpa.alloc(u8, resolved.len + joiner.len + tail.len);
+            @memcpy(out[0..resolved.len], resolved);
+            @memcpy(out[resolved.len .. resolved.len + joiner.len], joiner);
+            @memcpy(out[resolved.len + joiner.len ..], tail);
+            return out;
+        }
+        if (end == 0) return null;
+        end = parentPrefixEnd(path, end) orelse return null;
+    }
+}
+
+fn parentPrefixEnd(path: []const u8, end: usize) ?usize {
+    var cut = end;
+    while (cut > 0 and !isPathSeparator(host_windows, path[cut - 1])) cut -= 1;
+    if (cut == 0) return 0;
+    var parent = cut - 1;
+    while (parent > 0 and isPathSeparator(host_windows, path[parent - 1])) parent -= 1;
+    const parent_end: usize = if (parent == 0)
+        1
+    else if (host_windows and parent == 2 and path[1] == ':')
+        3
+    else
+        parent;
+    return if (parent_end < end) parent_end else null;
+}
+
+fn openedSpelling(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]u8 {
+    const out = try gpa.alloc(u8, path.len);
+    defer gpa.free(out);
+    var len: usize = 0;
+    var start: usize = 0;
+    var first = true;
+    while (start <= path.len) {
+        var end = start;
+        while (end < path.len and !isPathSeparator(true, path[end])) end += 1;
+        const segment = path[start..end];
+        const is_drive = first and segment.len == 2 and segment[1] == ':' and std.ascii.isAlphabetic(segment[0]);
+        const without_stream = if (is_drive) segment else segment[0 .. std.mem.indexOfScalar(u8, segment, ':') orelse segment.len];
+        const trimmed = std.mem.trimEnd(u8, without_stream, ". ");
+        const kept = if (trimmed.len == 0 or std.mem.eql(u8, segment, "..")) segment else trimmed;
+        @memcpy(out[len .. len + kept.len], kept);
+        len += kept.len;
+        if (end < path.len) {
+            out[len] = path[end];
+            len += 1;
+        }
+        first = false;
+        start = end + 1;
+    }
+    if (std.mem.eql(u8, out[0..len], path)) return null;
+    return try gpa.dupe(u8, out[0..len]);
 }
 
 const util_json_mod = @import("metacodes-base").util.json;
@@ -430,8 +533,8 @@ fn matchGlobImpl(p: []const u8, pi: usize, s: []const u8, si: usize) bool {
 // 路径匹配(gitignore-style + 锚点)
 // ============================================================================
 
-fn matchesPathPattern(pp: PathPattern, mctx: *const MatchContext, file_path_in: []const u8) bool {
-    const is_windows = @import("builtin").os.tag == .windows;
+fn matchesPathPattern(pp: PathPattern, mctx: *const MatchContext, file_path_in: []const u8, fold: bool) bool {
+    const is_windows = host_windows;
     var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
     const abs_raw = resolveAbs(&abs_buf, file_path_in, mctx) orelse return false;
     // Windows:词法规范化成 "X:/a/b"(正斜杠、盘符大写)再比对——否则 "D:\x" 对
@@ -441,6 +544,7 @@ fn matchesPathPattern(pp: PathPattern, mctx: *const MatchContext, file_path_in: 
 
     var wbase_buf: [std.fs.max_path_bytes]u8 = undefined;
     const base: []const u8 = blk: {
+        if (is_windows and pp.anchor == .absolute and hasDriveGlob(pp.glob)) break :blk "";
         const raw = anchorBase(pp.anchor, mctx) orelse return false;
         if (!is_windows) break :blk raw;
         if (pp.anchor == .absolute) {
@@ -451,24 +555,39 @@ fn matchesPathPattern(pp: PathPattern, mctx: *const MatchContext, file_path_in: 
         break :blk normalizeLexical(&wbase_buf, raw) orelse return false;
     };
 
-    if (!pathStartsWith(abs, base)) return false;
+    const folding = fold or is_windows;
+    if (!isUnder(abs, base, folding)) return false;
 
     var rel: []const u8 = abs[base.len..];
-    if (rel.len > 0 and rel[0] == '/') rel = rel[1..];
+    if (rel.len > 0 and isPathSeparator(folding, rel[0])) rel = rel[1..];
 
     // gitignore 语义:pattern 无 / → 匹配任意深度的 basename
-    if (std.mem.indexOfScalar(u8, pp.glob, '/') == null) {
-        return basenameMatchesAnyDepth(pp.glob, rel);
+    if (!containsPathSeparator(folding, pp.glob)) {
+        return basenameMatchesAnyDepth(pp.glob, rel, folding);
     }
-    return matchGitignoreGlob(pp.glob, rel);
+    return matchGitignoreGlob(pp.glob, rel, folding);
+}
+
+fn hasDriveGlob(glob: []const u8) bool {
+    return glob.len >= 3 and std.ascii.isAlphabetic(glob[0]) and glob[1] == ':' and isPathSeparator(true, glob[2]);
 }
 
 /// gitignore 风格:无 / 的 pattern 匹配任意深度的 basename。
-fn basenameMatchesAnyDepth(pattern: []const u8, rel: []const u8) bool {
-    // 直接 basename
-    const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
-    const name = if (slash) |i| rel[i + 1 ..] else rel;
-    return matchGitignoreGlob(pattern, name);
+fn basenameMatchesAnyDepth(pattern: []const u8, rel: []const u8, fold: bool) bool {
+    var cut = rel.len;
+    while (cut > 0 and !isPathSeparator(fold, rel[cut - 1])) cut -= 1;
+    return matchGitignoreGlob(pattern, rel[cut..], fold);
+}
+
+fn isUnder(path: []const u8, base: []const u8, fold: bool) bool {
+    if (path.len < base.len) return false;
+    if (fold) {
+        for (path[0..base.len], base) |p, b| {
+            if (pathByte(true, p) != pathByte(true, b)) return false;
+        }
+    } else if (!std.mem.startsWith(u8, path, base)) return false;
+    if (base.len == 0 or path.len == base.len) return true;
+    return isPathSeparator(fold, base[base.len - 1]) or isPathSeparator(fold, path[base.len]);
 }
 
 fn anchorBase(anchor: PathAnchor, mctx: *const MatchContext) ?[]const u8 {
@@ -613,19 +732,37 @@ fn normalizeLexical(buf: []u8, path: []const u8) ?[]const u8 {
 /// → `../etc/x`(不再匹配 `src/**`),消除 B1 `..` 逃逸。绝对路径 `/proj/../etc` → `/etc`。
 /// 输出写进 buf;path 超出 buf 或空 → null。语义对齐 Go filepath.Clean / Rust Path 词法。
 pub fn foldLexicalRel(buf: []u8, path: []const u8) ?[]const u8 {
+    return foldLexicalRelSeparators(buf, path, false);
+}
+
+pub fn foldLexicalRelAnySeparator(buf: []u8, path: []const u8) ?[]const u8 {
+    return foldLexicalRelSeparators(buf, path, true);
+}
+
+fn foldLexicalRelSeparators(buf: []u8, path: []const u8, any_separator: bool) ?[]const u8 {
     if (path.len == 0) return null;
     if (path.len > buf.len) return null;
-    const absolute = path[0] == '/';
+    var rest = path;
+    var absolute = isPathSeparator(any_separator, path[0]);
     var len: usize = 0; // 已写入长度(不含前导 / 的隐式根)
+    var root_len: usize = 0;
+    if (any_separator and host_windows and path.len >= 2 and path[1] == ':' and std.ascii.isAlphabetic(path[0])) {
+        buf[0] = std.ascii.toUpper(path[0]);
+        buf[1] = ':';
+        len = 2;
+        root_len = 2;
+        absolute = true;
+        rest = path[2..];
+    }
     // 段栈用 buf 本身;相对路径无法抵消的前导 `..` 段原样保留(has_poppable 判 last_seg==".."
     // 阻止后续段错误抵消它)。
-    var it = std.mem.splitScalar(u8, path, '/');
+    var it = std.mem.splitAny(u8, rest, if (any_separator) "/\\" else "/");
     while (it.next()) |seg| {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
         if (std.mem.eql(u8, seg, "..")) {
             // 能否弹出上一段?能弹的条件:存在一个"非前导 .."的已写段。
             const has_poppable = blk: {
-                if (len == 0) break :blk false;
+                if (len <= root_len) break :blk false;
                 // 最后一段起点
                 const last_start = std.mem.lastIndexOfScalar(u8, buf[0..len], '/');
                 const seg_start = if (last_start) |i| i + 1 else 0;
@@ -679,12 +816,26 @@ fn joinPath(buf: []u8, a: []const u8, b: []const u8) ?[]const u8 {
 }
 
 /// gitignore 风格 glob:`*` 单段、`**` 多段。
-fn matchGitignoreGlob(pattern: []const u8, path: []const u8) bool {
+fn matchGitignoreGlob(pattern: []const u8, path: []const u8, fold: bool) bool {
     // 简化:** 当作 `*` 包含 / 处理;`*` 不跨 /
-    return matchGitignoreImpl(pattern, 0, path, 0);
+    return matchGitignoreImpl(pattern, 0, path, 0, fold);
 }
 
-fn matchGitignoreImpl(p: []const u8, pi: usize, s: []const u8, si: usize) bool {
+pub fn isPathSeparator(fold: bool, c: u8) bool {
+    return c == '/' or (fold and c == '\\');
+}
+
+pub fn pathByte(fold: bool, c: u8) u8 {
+    if (!fold) return c;
+    return if (c == '\\') '/' else std.ascii.toLower(c);
+}
+
+fn containsPathSeparator(fold: bool, s: []const u8) bool {
+    for (s) |c| if (isPathSeparator(fold, c)) return true;
+    return false;
+}
+
+fn matchGitignoreImpl(p: []const u8, pi: usize, s: []const u8, si: usize, fold: bool) bool {
     var i = pi;
     var j = si;
     while (i < p.len) {
@@ -692,10 +843,10 @@ fn matchGitignoreImpl(p: []const u8, pi: usize, s: []const u8, si: usize) bool {
             // ** 吞任意(含 /)
             i += 2;
             // 跳一个 / 让 `**/` 匹配
-            if (i < p.len and p[i] == '/') i += 1;
+            if (i < p.len and isPathSeparator(fold, p[i])) i += 1;
             if (i >= p.len) return true;
             while (j <= s.len) : (j += 1) {
-                if (matchGitignoreImpl(p, i, s, j)) return true;
+                if (matchGitignoreImpl(p, i, s, j, fold)) return true;
             }
             return false;
         }
@@ -704,28 +855,21 @@ fn matchGitignoreImpl(p: []const u8, pi: usize, s: []const u8, si: usize) bool {
             i += 1;
             if (i >= p.len) {
                 // 末尾 *:吞到下个 / 或 EOL
-                while (j < s.len and s[j] != '/') j += 1;
+                while (j < s.len and !isPathSeparator(fold, s[j])) j += 1;
                 return j == s.len;
             }
             while (j <= s.len) : (j += 1) {
-                if (matchGitignoreImpl(p, i, s, j)) return true;
-                if (j < s.len and s[j] == '/') break; // * 不跨 /
+                if (matchGitignoreImpl(p, i, s, j, fold)) return true;
+                if (j < s.len and isPathSeparator(fold, s[j])) break; // * 不跨 /
             }
             return false;
         }
         if (j >= s.len) return false;
-        if (p[i] != s[j]) return false;
+        if (pathByte(fold, p[i]) != pathByte(fold, s[j])) return false;
         i += 1;
         j += 1;
     }
     return j == s.len;
-}
-
-/// 裸文件名匹配任意深度(gitignore 语义)。
-fn basenameMatches(pattern: []const u8, path: []const u8) bool {
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
-    const name = if (slash) |i| path[i + 1 ..] else path;
-    return matchGitignoreGlob(pattern, name);
 }
 
 // ============================================================================
@@ -944,11 +1088,11 @@ test "matchesBashPattern: suffix '* install'" {
 }
 
 test "matchGitignoreGlob: ** recursive, * single segment" {
-    try testing.expect(matchGitignoreGlob("**/*.ts", "src/foo.ts"));
-    try testing.expect(matchGitignoreGlob("**/*.ts", "deep/nested/foo.ts"));
-    try testing.expect(matchGitignoreGlob("src/**", "src/foo/bar.ts"));
-    try testing.expect(!matchGitignoreGlob("src/*", "src/foo/bar.ts")); // * 不跨 /
-    try testing.expect(matchGitignoreGlob("src/*", "src/foo.ts"));
+    try testing.expect(matchGitignoreGlob("**/*.ts", "src/foo.ts", false));
+    try testing.expect(matchGitignoreGlob("**/*.ts", "deep/nested/foo.ts", false));
+    try testing.expect(matchGitignoreGlob("src/**", "src/foo/bar.ts", false));
+    try testing.expect(!matchGitignoreGlob("src/*", "src/foo/bar.ts", false)); // * 不跨 /
+    try testing.expect(matchGitignoreGlob("src/*", "src/foo.ts", false));
 }
 
 test "hostFromUrl: extract hostname" {
@@ -1337,4 +1481,64 @@ test "P1 修复: 绝对锚 allow //Users/x/secrets/** 命中" {
     // project 内不误命中绝对锚 /Users 规则
     const args2 = try std.fmt.bufPrint(&abuf, "{{\"file_path\":\"/proj/Users/x/secrets/k\"}}", .{});
     try testing.expect(!matchesMode(&r, &mctx, "Write", args2, .allow));
+}
+
+fn expectRule1558(expected: bool, rule: []const u8, mctx: *const MatchContext, tool: []const u8, args: []const u8, mode: RuleMode) !void {
+    const r = try parseRule(rule);
+    testing.expectEqual(expected, matchesMode(&r, mctx, tool, args, mode)) catch |err| {
+        std.debug.print("rule={s} mode={s} tool={s} args={s}\n", .{ rule, @tagName(mode), tool, args });
+        return err;
+    };
+}
+
+test "#1558 deny and ask path rules read both separators and ignore ASCII case on every platform" {
+    const mctx = MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u", .alloc = testing.allocator };
+    for ([_]RuleMode{ .deny, .ask }) |mode| {
+        try expectRule1558(true, "Write(secrets/**)", &mctx, "Write", "{\"file_path\":\"secrets\\\\api.key\"}", mode);
+        try expectRule1558(true, "Write(secrets/**)", &mctx, "Write", "{\"file_path\":\"SECRETS/api.key\"}", mode);
+        try expectRule1558(true, "Write(secrets/**)", &mctx, "Write", "{\"file_path\":\"/PROJ/Secrets/api.key\"}", mode);
+        try expectRule1558(true, "Write(secrets\\**)", &mctx, "Write", "{\"file_path\":\"secrets/api.key\"}", mode);
+        try expectRule1558(true, "Edit(.env)", &mctx, "Edit", "{\"file_path\":\"sub\\\\.ENV\"}", mode);
+        try expectRule1558(true, "Edit(/config/*.json)", &mctx, "Edit", "{\"file_path\":\"Config\\\\App.JSON\"}", mode);
+        try expectRule1558(true, "Read(~/.aws/**)", &mctx, "Read", "{\"file_path\":\"~/.AWS/credentials\"}", mode);
+        try expectRule1558(false, "Write(secrets/**)", &mctx, "Write", "{\"file_path\":\"public\\\\api.key\"}", mode);
+        try expectRule1558(false, "Write(src/*)", &mctx, "Write", "{\"file_path\":\"src\\\\a\\\\b.zig\"}", mode);
+    }
+}
+
+test "#1558 deny rules judge the path the tool opens: trimmed, its own argument, Windows segment decorations" {
+    const mctx = MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u", .alloc = testing.allocator };
+    try expectRule1558(true, "Write(secrets/**)", &mctx, "Write", "{\"file_path\":\" secrets/api.key\"}", .deny);
+    try expectRule1558(true, "Write(//etc/**)", &mctx, "Write", "{\"file_path\":\"\\t/etc/passwd\"}", .deny);
+    try expectRule1558(true, "Read(.env)", &mctx, "Read", "{\"notebook_path\":\"src/a.txt\",\"path\":\".env\"}", .deny);
+    try expectRule1558(true, "Write(secrets/**)", &mctx, "Write", "{\"file_path\":\"secrets./api.key\"}", .deny);
+    try expectRule1558(true, "Write(.env)", &mctx, "Write", "{\"file_path\":\".env::$DATA\"}", .deny);
+}
+
+test "#1558 allow path rules keep the host's own reading" {
+    const mctx = MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u", .alloc = testing.allocator };
+    const windows = @import("builtin").os.tag == .windows;
+    try expectRule1558(windows, "Write(src/**)", &mctx, "Write", "{\"file_path\":\"SRC/a.zig\"}", .allow);
+    try expectRule1558(windows, "Write(src/**)", &mctx, "Write", "{\"file_path\":\"src\\\\a.zig\"}", .allow);
+    try expectRule1558(true, "Write(src/**)", &mctx, "Write", "{\"file_path\":\" src/a.zig\"}", .allow);
+    try expectRule1558(false, "Write(src/**)", &mctx, "Write", "{\"file_path\":\"src/../.env\"}", .allow);
+}
+
+test "#1558 Windows: a drive-anchored rule matches the full drive path, case and separators folded" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const mctx = MatchContext{ .cwd = "C:/proj", .project_root = "C:/proj", .home = "C:/profiles/u", .alloc = testing.allocator };
+    try expectRule1558(true, "Write(//C:/Windows/**)", &mctx, "Write", "{\"file_path\":\"c:\\\\windows\\\\System32\\\\x.dll\"}", .deny);
+    try expectRule1558(false, "Write(//C:/Windows/**)", &mctx, "Write", "{\"file_path\":\"D:\\\\Windows\\\\x.dll\"}", .deny);
+    try expectRule1558(true, "Write(secrets/**)", &mctx, "Write", "{\"file_path\":\"C:\\\\proj\\\\Secrets\\\\api.key\"}", .deny);
+    try expectRule1558(false, "Write(src/**)", &mctx, "Write", "{\"file_path\":\"C:\\\\proj\\\\src\\\\..\\\\..\\\\Windows\\\\evil.txt\"}", .allow);
+    try expectRule1558(true, "Write(src/**)", &mctx, "Write", "{\"file_path\":\"c:\\\\PROJ\\\\Src\\\\a.zig\"}", .allow);
+}
+
+test "#1558 a path rule's anchor is a whole directory, not a name prefix" {
+    const mctx = MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u", .alloc = testing.allocator };
+    for ([_]RuleMode{ .allow, .deny }) |mode| {
+        try expectRule1558(false, "Write(src/**)", &mctx, "Write", "{\"file_path\":\"/projsrc/a.zig\"}", mode);
+        try expectRule1558(false, "Write(/src/**)", &mctx, "Write", "{\"file_path\":\"/projsrc/a.zig\"}", mode);
+        try expectRule1558(true, "Write(src/**)", &mctx, "Write", "{\"file_path\":\"/proj/src/a.zig\"}", mode);
+    }
 }

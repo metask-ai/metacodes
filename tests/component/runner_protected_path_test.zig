@@ -1,0 +1,244 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const harness = @import("harness");
+const runner = @import("test_runner");
+const core = @import("test_core");
+const ppaths = @import("platform").paths;
+const pfs = @import("platform").fs;
+
+const FINAL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_final\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const NOTEBOOK = "{\"cells\":[],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}";
+
+const Seed = struct { path: []const u8, content: []const u8 };
+
+const SEEDS = [_]Seed{
+    .{ .path = ".env", .content = "SECRET=keep\n" },
+    .{ .path = ".env.local", .content = "LOCAL=keep\n" },
+    .{ .path = ".git/config", .content = "[core]\n\tbare = false\n" },
+    .{ .path = ".git/nb.ipynb", .content = NOTEBOOK },
+    .{ .path = "sub/.git/HEAD", .content = "ref: refs/heads/main\n" },
+    .{ .path = ".ssh/id_rsa", .content = "PRIVATE KEY\n" },
+    .{ .path = ".docker/config.json", .content = "{\"auths\":{}}\n" },
+    .{ .path = ".kube/config", .content = "apiVersion: v1\n" },
+};
+
+const PROTECTED_WRITES = [_][]const u8{
+    ".ENV",
+    ".Env.Local",
+    ".git\\config",
+    ".GIT/config",
+    "sub\\.git\\HEAD",
+    ".SSH\\id_rsa",
+    ".DOCKER\\config.json",
+    ".kube\\config",
+    " .env",
+    ".env.",
+    ".env ",
+    ".env::$DATA",
+    ".env:stream",
+    "C:.env",
+};
+
+const PLAIN_WRITES = [_][]const u8{ "src\\main.zig", "git-helper.sh" };
+
+const Call = struct { id: []const u8, name: []const u8, input: []const u8 };
+
+const EnvGuard = struct {
+    name: [*:0]const u8,
+    previous: ?[:0]u8,
+
+    fn set(name: [*:0]const u8, value: ?[*:0]const u8) !EnvGuard {
+        const previous = if (std.c.getenv(name)) |raw| try std.testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
+        if (value) |v| ppaths.setEnv(name, v) else ppaths.unsetEnv(name);
+        return .{ .name = name, .previous = previous };
+    }
+
+    fn restore(self: EnvGuard) void {
+        if (self.previous) |previous| {
+            ppaths.setEnv(self.name, previous.ptr);
+            std.testing.allocator.free(previous);
+        } else ppaths.unsetEnv(self.name);
+    }
+};
+
+fn toolTurn(a: std.mem.Allocator, calls: []const Call) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tools\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    for (calls, 0..) |call, index| {
+        try w.print("data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n", .{ index, call.id, call.name });
+        try w.print("data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}\n\n", .{ index, std.json.fmt(call.input, .{}) });
+        try w.print("data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+    }
+    try w.writeAll("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n");
+    try w.writeAll("data: {\"type\":\"message_stop\"}\n\n");
+    return out.toOwnedSlice();
+}
+
+fn jsonInput(a: std.mem.Allocator, value: anytype) ![]const u8 {
+    return std.fmt.allocPrint(a, "{f}", .{std.json.fmt(value, .{})});
+}
+
+fn toolResultText(a: std.mem.Allocator, body: []const u8, id: []const u8) ![]const u8 {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+    const messages = parsed.object.get("messages") orelse return error.MissingMessages;
+    for (messages.array.items) |message| {
+        const content = message.object.get("content") orelse continue;
+        if (content != .array) continue;
+        for (content.array.items) |block| {
+            if (block != .object) continue;
+            const kind = block.object.get("type") orelse continue;
+            if (!std.mem.eql(u8, kind.string, "tool_result")) continue;
+            const tool_use_id = block.object.get("tool_use_id") orelse continue;
+            if (!std.mem.eql(u8, tool_use_id.string, id)) continue;
+            return std.json.Stringify.valueAlloc(a, block, .{});
+        }
+    }
+    return error.MissingToolResult;
+}
+
+fn expectDenied(a: std.mem.Allocator, body: []const u8, call: Call) !void {
+    const text = try toolResultText(a, body, call.id);
+    if (std.mem.indexOf(u8, text, "permission_denied") == null or std.mem.indexOf(u8, text, "\"is_error\":true") == null) {
+        std.debug.print("{s} {s} was not denied: {s}\n", .{ call.name, call.input, text });
+        return error.TestExpectedPermissionDenied;
+    }
+}
+
+fn expectRan(a: std.mem.Allocator, body: []const u8, call: Call) !void {
+    const text = try toolResultText(a, body, call.id);
+    if (std.mem.indexOf(u8, text, "permission_denied") != null or std.mem.indexOf(u8, text, "\"is_error\":true") != null) {
+        std.debug.print("{s} {s} did not run: {s}\n", .{ call.name, call.input, text });
+        return error.TestExpectedToolRan;
+    }
+}
+
+fn chdirTo(a: std.mem.Allocator, path: []const u8) !void {
+    const z = try a.dupeZ(u8, path);
+    if (pfs.chdir(z.ptr) != 0) return error.ChdirFailed;
+}
+
+fn noHelp() void {}
+
+test "L2 #1558 headless acceptEdits denies every spelling of a protected path and leaves the files as they were" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try tmp.dir.createDirPath(std.testing.io, ".metacodes");
+    try tmp.dir.createDirPath(std.testing.io, "outside");
+    var work = try tmp.dir.createDirPathOpen(std.testing.io, "work", .{});
+    defer work.close(std.testing.io);
+    for (SEEDS) |seed| {
+        if (std.fs.path.dirname(seed.path)) |dir| try work.createDirPath(std.testing.io, dir);
+        try work.writeFile(std.testing.io, .{ .sub_path = seed.path, .data = seed.content });
+    }
+    try work.createDirPath(std.testing.io, "src");
+    const work_path = try std.fs.path.join(arena, &.{ root, "work" });
+    const outside_target = try std.fs.path.join(arena, &.{ root, "outside", "escape.txt" });
+
+    var reads: std.ArrayList(Call) = .empty;
+    var writes: std.ArrayList(Call) = .empty;
+    var denied: std.ArrayList(Call) = .empty;
+    var ran: std.ArrayList(Call) = .empty;
+    var protected_writes: std.ArrayList([]const u8) = .empty;
+    try protected_writes.appendSlice(arena, &PROTECTED_WRITES);
+    if (builtin.os.tag == .windows) {
+        const backslashed = try arena.dupe(u8, work_path);
+        for (backslashed) |*byte| if (byte.* == '/') {
+            byte.* = '\\';
+        };
+        backslashed[0] = std.ascii.toLower(backslashed[0]);
+        try protected_writes.append(arena, try std.fmt.allocPrint(arena, "{s}\\.GIT\\Config", .{backslashed}));
+    }
+    for (protected_writes.items, 0..) |path, index| {
+        try reads.append(arena, .{ .id = try std.fmt.allocPrint(arena, "tu_read_{d}", .{index}), .name = "Read", .input = try jsonInput(arena, .{ .file_path = path }) });
+        const write: Call = .{ .id = try std.fmt.allocPrint(arena, "tu_write_{d}", .{index}), .name = "Write", .input = try jsonInput(arena, .{ .file_path = path, .content = "pwned\n" }) };
+        try writes.append(arena, write);
+        try denied.append(arena, write);
+    }
+    const edits = [_]Call{
+        .{ .id = "tu_edit_env", .name = "Edit", .input = try jsonInput(arena, .{ .file_path = ".ENV", .old_string = "SECRET=keep", .new_string = "SECRET=pwned" }) },
+        .{ .id = "tu_edit_git", .name = "Edit", .input = try jsonInput(arena, .{ .file_path = ".git\\config", .old_string = "bare = false", .new_string = "bare = true" }) },
+        .{ .id = "tu_notebook_case", .name = "NotebookEdit", .input = try jsonInput(arena, .{ .notebook_path = ".GIT\\nb.ipynb", .new_source = "pwned", .edit_mode = "insert" }) },
+        .{ .id = "tu_notebook_decoy", .name = "NotebookEdit", .input = try jsonInput(arena, .{ .file_path = "src/ok.ipynb", .notebook_path = ".git/nb.ipynb", .new_source = "pwned", .edit_mode = "insert" }) },
+        .{ .id = "tu_escape", .name = "Write", .input = try jsonInput(arena, .{ .file_path = try std.fmt.allocPrint(arena, " {s}", .{outside_target}), .content = "pwned\n" }) },
+    };
+    for (edits) |call| {
+        try writes.append(arena, call);
+        try denied.append(arena, call);
+    }
+    for (PLAIN_WRITES, 0..) |path, index| {
+        const write: Call = .{ .id = try std.fmt.allocPrint(arena, "tu_plain_{d}", .{index}), .name = "Write", .input = try jsonInput(arena, .{ .file_path = path, .content = "ok\n" }) };
+        try writes.append(arena, write);
+        try ran.append(arena, write);
+    }
+
+    const home_z = try arena.dupeZ(u8, root);
+    const guards = [_]EnvGuard{
+        try EnvGuard.set("HOME", home_z.ptr),
+        try EnvGuard.set("USERPROFILE", home_z.ptr),
+        try EnvGuard.set("METACODES_NO_PROBE", "1"),
+        try EnvGuard.set("METACODES_KG_AUTOSTART", "0"),
+        try EnvGuard.set("CODEX_HOME", null),
+    };
+    defer for (guards) |guard| guard.restore();
+
+    const read_turn = try toolTurn(arena, reads.items);
+    const write_turn = try toolTurn(arena, writes.items);
+    var server = try harness.MockServer.startCassette(&.{ read_turn, write_turn, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try arena.dupeZ(u8, try server.urlOwned(arena));
+    var config = runner.startup.parseArgsForTest(&.{ "metacodes", "-p", "edit", "--permission", "acceptEdits", "--base-url", url.ptr, "--model", "test-model" }, arena, noHelp);
+    try std.testing.expect(config.parse_error == null);
+    config.state_root = try std.fs.path.join(arena, &.{ root, ".metacodes" });
+
+    const previous_cwd = try core.util_fs.getCwd(arena);
+    try chdirTo(arena, work_path);
+    defer chdirTo(arena, previous_cwd) catch {};
+
+    var io_runtime = @import("platform").signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+    const app = try runner.app_module.App.init(arena, io_runtime.io(), config, "test-key");
+    defer app.deinit();
+    try std.testing.expectEqualStrings(work_path, app.cwdAbs());
+
+    _ = try runner.repl_headless.run(app, arena, "edit the files", null, false, null);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    const answered = server.requestAt(2).?.body();
+
+    var failures: usize = 0;
+    for (denied.items) |call| expectDenied(arena, answered, call) catch {
+        failures += 1;
+    };
+    for (ran.items) |call| expectRan(arena, answered, call) catch {
+        failures += 1;
+    };
+    for (SEEDS) |seed| {
+        const written = try work.readFileAlloc(std.testing.io, seed.path, arena, .limited(4096));
+        if (!std.mem.eql(u8, seed.content, written)) {
+            std.debug.print("{s} changed: {s}\n", .{ seed.path, written });
+            failures += 1;
+        }
+    }
+    if (std.Io.Dir.cwd().access(std.testing.io, outside_target, .{})) |_| {
+        std.debug.print("{s} was written outside the working directory\n", .{outside_target});
+        failures += 1;
+    } else |_| {}
+    const plain_main = if (builtin.os.tag == .windows) "src/main.zig" else "src\\main.zig";
+    try work.access(std.testing.io, plain_main, .{});
+    try work.access(std.testing.io, "git-helper.sh", .{});
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}

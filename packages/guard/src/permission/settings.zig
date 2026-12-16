@@ -263,35 +263,90 @@ pub const PROTECTED_PATHS = [_][]const u8{
 };
 
 pub fn isProtectedPath(path: []const u8) bool {
-    // 找最后一个 / 之后的部分作 basename
-    const basename = if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[i + 1 ..] else path;
-    // basename 等于受保护名 → 命中
-    inline for (PROTECTED_PATHS) |p| {
-        // 去掉末尾 / 比 basename
-        const trimmed = if (std.mem.endsWith(u8, p, "/")) p[0 .. p.len - 1] else p;
-        if (std.mem.eql(u8, basename, trimmed)) return true;
-        // 包含目录形 ".git/" → path 含 "/.git/" 或起始 ".git/"
-        if (std.mem.endsWith(u8, p, "/")) {
-            const seg = p[0 .. p.len - 1];
-            if (std.mem.indexOf(u8, path, seg) != null) {
-                // 必须是完整段:前面是 / 或开头,后面是 / 或末尾
-                if (isPathSegmentMatch(path, seg)) return true;
-            }
-        }
+    inline for (PROTECTED_PATHS) |entry| {
+        const matched = if (comptime std.mem.endsWith(u8, entry, "/"))
+            hasProtectedSegment(path, entry[0 .. entry.len - 1])
+        else
+            endsWithProtectedSegments(path, entry);
+        if (matched) return true;
     }
     return false;
 }
 
-fn isPathSegmentMatch(path: []const u8, seg: []const u8) bool {
-    var i: usize = 0;
-    while (i + seg.len <= path.len) : (i += 1) {
-        if (!std.mem.startsWith(u8, path[i..], seg)) continue;
-        const before_ok = (i == 0) or path[i - 1] == '/';
-        const after_idx = i + seg.len;
-        const after_ok = (after_idx == path.len) or path[after_idx] == '/';
-        if (before_ok and after_ok) return true;
+fn hasProtectedSegment(path: []const u8, name: []const u8) bool {
+    var segments = SegmentsBackward{ .path = path };
+    while (segments.next()) |segment| {
+        if (segmentNames(segment, name)) return true;
     }
     return false;
+}
+
+fn endsWithProtectedSegments(path: []const u8, entry: []const u8) bool {
+    var segments = SegmentsBackward{ .path = path };
+    var names = std.mem.splitBackwardsScalar(u8, entry, '/');
+    while (names.next()) |name| {
+        const segment = segments.next() orelse return false;
+        if (!segmentNames(segment, name)) return false;
+    }
+    return true;
+}
+
+const SegmentsBackward = struct {
+    path: []const u8,
+    end: ?usize = null,
+
+    fn next(self: *SegmentsBackward) ?[]const u8 {
+        var end = self.end orelse self.path.len;
+        while (end > 0) {
+            var start = end;
+            while (start > 0 and !isPathSeparator(self.path[start - 1])) start -= 1;
+            const segment = self.path[start..end];
+            end = start -| 1;
+            self.end = end;
+            if (segment.len == 0 or std.mem.eql(u8, segment, ".")) continue;
+            return segment;
+        }
+        self.end = 0;
+        return null;
+    }
+};
+
+fn isPathSeparator(byte: u8) bool {
+    return byte == '/' or byte == '\\';
+}
+
+fn segmentNames(segment: []const u8, name: []const u8) bool {
+    if (openedNameMatches(segment, name)) return true;
+    const drive_relative = segment.len > 2 and std.ascii.isAlphabetic(segment[0]) and segment[1] == ':';
+    return drive_relative and openedNameMatches(segment[2..], name);
+}
+
+fn openedNameMatches(segment: []const u8, name: []const u8) bool {
+    const stream_start = std.mem.indexOfScalar(u8, segment, ':') orelse segment.len;
+    const opened = std.mem.trimEnd(u8, segment[0..stream_start], ". ");
+    var index: usize = 0;
+    for (name) |expected| {
+        if (index >= opened.len) return false;
+        const folded = foldedByte(opened[index..]);
+        if (folded.byte != std.ascii.toLower(expected)) return false;
+        index += folded.len;
+    }
+    return index == opened.len;
+}
+
+const FoldedByte = struct { byte: u8, len: usize };
+
+fn foldedByte(rest: []const u8) FoldedByte {
+    const lookalikes = [_]struct { utf8: []const u8, ascii: u8 }{
+        .{ .utf8 = "\u{130}", .ascii = 'i' },
+        .{ .utf8 = "\u{131}", .ascii = 'i' },
+        .{ .utf8 = "\u{17F}", .ascii = 's' },
+        .{ .utf8 = "\u{212A}", .ascii = 'k' },
+    };
+    for (lookalikes) |lookalike| {
+        if (std.mem.startsWith(u8, rest, lookalike.utf8)) return .{ .byte = lookalike.ascii, .len = lookalike.utf8.len };
+    }
+    return .{ .byte = std.ascii.toLower(rest[0]), .len = 1 };
 }
 
 // ============================================================================
@@ -597,6 +652,103 @@ test "isProtectedPath: env / git / ssh" {
     try testing.expect(isProtectedPath("/home/u/.ssh/id_rsa"));
     try testing.expect(!isProtectedPath("/proj/src/main.zig"));
     try testing.expect(!isProtectedPath("/proj/git-helper.sh")); // git- 不算 .git
+}
+
+fn expectProtected(expected: bool, path: []const u8) !void {
+    testing.expectEqual(expected, isProtectedPath(path)) catch |err| {
+        std.debug.print("path: {s}\n", .{path});
+        return err;
+    };
+}
+
+test "#1558 isProtectedPath reads both separators and ignores ASCII case on every platform" {
+    for ([_][]const u8{
+        ".ENV",
+        ".Env.Local",
+        ".git\\config",
+        ".GIT/config",
+        "sub\\.git\\HEAD",
+        ".SSH\\id_rsa",
+        "C:\\repo\\.Git\\config",
+        "C:/repo/.ENV.PRODUCTION",
+        "/proj/.GITIGNORE",
+        "/proj/sub\\.Git",
+        "/home/u/.Bashrc",
+        "\\\\?\\C:\\repo\\.git\\HEAD",
+    }) |path| try expectProtected(true, path);
+    for ([_][]const u8{
+        "src\\main.zig",
+        "git-helper.sh",
+        "/proj/src/.envrc",
+        "/proj/.environment",
+        "/proj/my.git/config",
+        "/proj/.github/workflows/ci.yml",
+        "/proj/docs\\git\\config",
+    }) |path| try expectProtected(false, path);
+}
+
+test "#1558 isProtectedPath ignores the trailing dots and spaces Windows drops from a name" {
+    for ([_][]const u8{
+        "/proj/.env.",
+        "/proj/.env ",
+        "/proj/.env. . ",
+        "C:\\repo\\.git.\\config",
+        "C:\\repo\\.git \\config",
+        "/home/u/.ssh../id_rsa",
+    }) |path| try expectProtected(true, path);
+    for ([_][]const u8{ "/proj/.envy", "/proj/..env", "/proj/.e nv", "/proj/.env.bak" }) |path| try expectProtected(false, path);
+}
+
+test "#1558 isProtectedPath reads an NTFS alternate data stream as the file it belongs to" {
+    for ([_][]const u8{
+        "/proj/.env::$DATA",
+        "/proj/.env:stream",
+        "C:\\repo\\.env:stream:$DATA",
+        "/proj/.git:stream/config",
+        "/home/u/.bashrc:x",
+    }) |path| try expectProtected(true, path);
+    for ([_][]const u8{ "/proj/env:stream", "/proj/a:.envy" }) |path| try expectProtected(false, path);
+}
+
+test "#1558 isProtectedPath reads a drive-relative path as the name after the drive" {
+    for ([_][]const u8{
+        "C:.env",
+        "c:.ENV",
+        "C:.git\\config",
+        "D:.ssh/id_rsa",
+        "/proj/C:.env",
+        "C:.kube\\config",
+    }) |path| try expectProtected(true, path);
+    for ([_][]const u8{ "C:env", "C:", "C:\\repo\\src\\main.zig", "1:.env" }) |path| try expectProtected(false, path);
+}
+
+test "#1558 isProtectedPath folds the non-ASCII letters whose case mapping is ASCII" {
+    for ([_][]const u8{
+        "/proj/.\u{17F}sh/id_rsa",
+        "/proj/.g\u{131}t/config",
+        "/proj/.G\u{130}T/config",
+        "/home/u/.\u{212A}ube/config",
+    }) |path| try expectProtected(true, path);
+    try expectProtected(false, "/proj/.g\u{EF}t/config");
+}
+
+test "#1558 isProtectedPath matches a multi-segment entry by the path's trailing segments" {
+    for ([_][]const u8{
+        ".docker/config.json",
+        "/home/u/.docker/config.json",
+        ".DOCKER\\config.json",
+        "C:\\Users\\u\\.Docker\\Config.JSON",
+        ".kube\\config",
+        "/home/u/.KUBE/Config",
+    }) |path| try expectProtected(true, path);
+    for ([_][]const u8{
+        "config.json",
+        "/home/u/.docker/daemon.json",
+        "/home/u/docker/config.json",
+        "/home/u/.kube/config.d",
+        "/home/u/kube/config",
+        "/home/u/.kube",
+    }) |path| try expectProtected(false, path);
 }
 
 test "parseLayer: permissions.allow/ask/deny arrays" {

@@ -140,8 +140,7 @@ pub const Context = struct {
     memdir_allocator: ?std.mem.Allocator = null,
     /// **安全关键**:路径判定(protected / accept_edits scope / memdir 豁免)前把 JSON
     /// 转义原文 unescape,与工具层(write.zig/edit.zig 落盘前 unescapeString)逐字节等价。
-    /// null → 降级为原始转义字节(仅单测/库最小上下文,那里路径不含转义,无绕过面)。
-    /// 见 extractCheckedPath 注释与 B1 绕过。shim 填 ctx.allocator。
+    /// shim 填 ctx.allocator。
     /// Bash 免询问判定同理:命令先按 bash.zig 的方式 unescape 再判;null → 栈上定长缓冲。
     path_check_allocator: ?std.mem.Allocator = null,
 };
@@ -176,20 +175,8 @@ fn resolveImported(
     return imported.resolved().?;
 }
 
-/// 提取路径参数(file_path/notebook_path/path)并 **unescape**——与工具层落盘前的
-/// `util_json.unescapeString` 逐字节等价。owned,caller free;alloc=null / 无路径 / unescape
-/// 失败 → null。
-///
-/// **为何必须 unescape(B1 绕过)**:rule_spec.extractPath 返回 JSON 字符串里的转义原文
-/// (`\uXXXX`/`\"`/`\/` 未还原)。工具层(write.zig:21)先 `unescapeString` 再归一化落盘。
-/// 若权限层直接拿转义原文判 scope/protected,`{"file_path":"/proj/../etc/x"}`
-/// 里的 `..` 不等于字面 `..` → 骗过 isInWorkingDirs/isProtectedPath 判 allow,
-/// 而工具还原成真 `..` 折叠后逃出工作目录集。unescape 消除这条分歧。
-fn extractCheckedPath(alloc: ?std.mem.Allocator, args: []const u8) ?[]u8 {
-    const a = alloc orelse return null;
-    const raw = rule_spec.extractPath(args);
-    if (raw.len == 0) return null;
-    return util_json_mod.unescapeString(raw, a) catch null;
+fn toolTarget(ctx: *const Context, tool_name: []const u8, args: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+    return rule_spec.resolveToolPath(gpa, rule_spec.toolPathArg(tool_name, args), &ctx.match_ctx);
 }
 
 const util_json_mod = @import("metacodes-base").util.json;
@@ -313,10 +300,9 @@ pub fn checkClassified(
         if (std.mem.eql(u8, tool_name, "Write") or std.mem.eql(u8, tool_name, "Edit")) {
             if (ctx.memdir_allocator) |ma| {
                 const memdir = @import("../core/memory/memdir.zig");
-                // unescape 与工具层等价(见 extractCheckedPath):否则转义路径既进不了豁免
-                // 又可能借分歧绕过——统一 unescape 后再判 memdir 子树。
-                if (extractCheckedPath(ctx.path_check_allocator orelse ma, args)) |target| {
-                    defer (ctx.path_check_allocator orelse ma).free(target);
+                const gpa = ctx.path_check_allocator orelse ma;
+                if (toolTarget(ctx, tool_name, args, gpa) catch null) |target| {
+                    defer gpa.free(target);
                     if (memdir.isAutoMemPath(ma, ctx.memdir_abs, target)) {
                         log.debug("permission", "memdir auto-mem write allow: {s}", .{target});
                         return .allow;
@@ -366,19 +352,13 @@ pub fn checkClassified(
                 // 无 cwd 信息(单测/库最小上下文)或无路径参数(malformed,execute 会报
                 // MissingRequiredField)→ 保持旧 allow,不为无意义调用打扰用户。
                 if (ctx.match_ctx.cwd.len > 0) {
-                    // **B1 修复**:必须 unescape 后再判(与工具层落盘等价),否则
-                    // `/proj/../etc/x` 骗过 scope 门却被工具还原成真 `..` 逃逸。
-                    // 有 allocator → unescape 判定;无(单测)→ 降级用原始字节(那里无转义)。
-                    if (extractCheckedPath(ctx.path_check_allocator, args)) |target| {
-                        defer (ctx.path_check_allocator.?).free(target);
-                        if (!rule_spec.isInWorkingDirs(&ctx.match_ctx, target)) {
-                            log.debug("permission", "accept_edits: {s} outside working dirs -> ask", .{target});
-                            break :blk .ask;
-                        }
-                    } else {
-                        const target = rule_spec.extractPath(args);
-                        if (target.len > 0 and !rule_spec.isInWorkingDirs(&ctx.match_ctx, target)) {
-                            log.debug("permission", "accept_edits: {s} outside working dirs -> ask", .{target});
+                    var sfa = std.heap.stackFallback(1024, ctx.path_check_allocator orelse std.heap.page_allocator);
+                    const gpa = sfa.get();
+                    const target = toolTarget(ctx, tool_name, args, gpa) catch break :blk .ask;
+                    if (target) |path| {
+                        defer gpa.free(path);
+                        if (!rule_spec.isInWorkingDirs(&ctx.match_ctx, path)) {
+                            log.debug("permission", "accept_edits: {s} outside working dirs -> ask", .{path});
                             break :blk .ask;
                         }
                     }
@@ -506,14 +486,19 @@ fn isProtectedTarget(ctx: *const Context, tool_name: []const u8, args: []const u
     if (!(std.mem.eql(u8, tool_name, "Write") or
         std.mem.eql(u8, tool_name, "Edit") or
         std.mem.eql(u8, tool_name, "NotebookEdit"))) return false;
-    if (extractCheckedPath(ctx.path_check_allocator, args)) |path| {
-        defer (ctx.path_check_allocator.?).free(path);
-        return settings_mod.isProtectedPath(path);
-    }
-    // 降级(无 allocator:单测/最小上下文,路径无转义):原始字节判定
-    const path = rule_spec.extractPath(args);
-    if (path.len == 0) return false;
-    return settings_mod.isProtectedPath(path);
+    const raw = rule_spec.toolPathArg(tool_name, args);
+    if (raw.len == 0) return false;
+    var sfa = std.heap.stackFallback(1024, ctx.path_check_allocator orelse std.heap.page_allocator);
+    const gpa = sfa.get();
+    const unescaped = util_json_mod.unescapeString(raw, gpa) catch return true;
+    defer gpa.free(unescaped);
+    if (settings_mod.isProtectedPath(unescaped)) return true;
+    const target = (toolTarget(ctx, tool_name, args, gpa) catch return true) orelse return false;
+    defer gpa.free(target);
+    if (settings_mod.isProtectedPath(target)) return true;
+    const physical = (rule_spec.physicalPath(gpa, target) catch return true) orelse return true;
+    defer gpa.free(physical);
+    return settings_mod.isProtectedPath(physical);
 }
 
 test "bypass_permissions allows everything including dangerous" {
@@ -1147,5 +1132,151 @@ test "a mode the settings disable is decided exactly as default; allowed, it kee
     }) |call| {
         try std.testing.expectEqual(Decision.allow, checkClassified(&bypass_allowed, call.tool, call.args, call.cat));
         try std.testing.expectEqual(Decision.ask, checkClassified(&bypass_forbidden, call.tool, call.args, call.cat));
+    }
+}
+
+const Call1558 = struct { tool: []const u8, args: []const u8 };
+
+fn expectDecision1558(expected: Decision, ctx: *const Context, call: Call1558) !void {
+    std.testing.expectEqual(expected, check(ctx, call.tool, call.args)) catch |err| {
+        std.debug.print("mode={s} tool={s} args={s}\n", .{ @tagName(ctx.mode), call.tool, call.args });
+        return err;
+    };
+}
+
+const PROTECTED_CALLS_1558 = [_]Call1558{
+    .{ .tool = "Write", .args = "{\"file_path\":\".ENV\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"file_path\":\".Env.Local\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"file_path\":\".git\\\\config\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"file_path\":\".GIT/config\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"file_path\":\"sub\\\\.git\\\\HEAD\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"file_path\":\".SSH\\\\id_rsa\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"file_path\":\".DOCKER\\\\config.json\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"file_path\":\".kube\\\\config\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"file_path\":\" .env\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"file_path\":\"\\n.git/config\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"path\":\".ENV\",\"content\":\"x\"}" },
+    .{ .tool = "Edit", .args = "{\"file_path\":\".ENV\",\"old_string\":\"a\",\"new_string\":\"b\"}" },
+    .{ .tool = "Edit", .args = "{\"file_path\":\".git\\\\config\",\"old_string\":\"a\",\"new_string\":\"b\"}" },
+    .{ .tool = "NotebookEdit", .args = "{\"notebook_path\":\".GIT\\\\nb.ipynb\",\"new_source\":\"x\",\"edit_mode\":\"insert\"}" },
+    .{ .tool = "NotebookEdit", .args = "{\"file_path\":\"src/ok.ipynb\",\"notebook_path\":\".git/nb.ipynb\",\"new_source\":\"x\",\"edit_mode\":\"insert\"}" },
+};
+
+const PLAIN_CALLS_1558 = [_]Call1558{
+    .{ .tool = "Write", .args = "{\"file_path\":\"src\\\\main.zig\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"file_path\":\"git-helper.sh\",\"content\":\"x\"}" },
+    .{ .tool = "Write", .args = "{\"file_path\":\" src/ok.txt\",\"content\":\"x\"}" },
+    .{ .tool = "Edit", .args = "{\"file_path\":\"src/.envrc\",\"old_string\":\"a\",\"new_string\":\"b\"}" },
+    .{ .tool = "NotebookEdit", .args = "{\"notebook_path\":\"src/ok.ipynb\",\"new_source\":\"x\",\"edit_mode\":\"insert\"}" },
+};
+
+test "#1558 acceptEdits asks for a protected file however its path is spelled, and only for those" {
+    const match_ctx = rule_spec.MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u" };
+    for ([_]?std.mem.Allocator{ std.testing.allocator, null }) |path_check_allocator| {
+        const ctx = Context{ .mode = .accept_edits, .match_ctx = match_ctx, .path_check_allocator = path_check_allocator };
+        for (PROTECTED_CALLS_1558) |call| try expectDecision1558(.ask, &ctx, call);
+        for (PLAIN_CALLS_1558) |call| try expectDecision1558(.allow, &ctx, call);
+    }
+}
+
+test "#1558 a protected spelling asks in every mode that would otherwise allow it" {
+    const match_ctx = rule_spec.MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u" };
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto, .bypass_permissions }) |mode| {
+        const ctx = Context{ .mode = mode, .match_ctx = match_ctx, .path_check_allocator = std.testing.allocator };
+        for (PROTECTED_CALLS_1558) |call| try expectDecision1558(.ask, &ctx, call);
+    }
+}
+
+test "#1558 acceptEdits judges the working directory of the path the tool writes, not the raw argument" {
+    const ctx = Context{
+        .mode = .accept_edits,
+        .match_ctx = .{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u" },
+        .path_check_allocator = std.testing.allocator,
+    };
+    try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\" /etc/cron.d/x\",\"content\":\"x\"}" });
+    try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"\\t/etc/cron.d/x\",\"content\":\"x\"}" });
+    try expectDecision1558(.ask, &ctx, .{ .tool = "Edit", .args = "{\"file_path\":\" ~/notes.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}" });
+    try expectDecision1558(.ask, &ctx, .{ .tool = "NotebookEdit", .args = "{\"file_path\":\"src/ok.ipynb\",\"notebook_path\":\"/etc/x.ipynb\",\"new_source\":\"x\",\"edit_mode\":\"insert\"}" });
+    try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\" /proj/src/a.txt\",\"content\":\"x\"}" });
+}
+
+test "#1558 a protected directory reached through a symbolic link still asks" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".git/hooks");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".git/config", .data = "[core]\n" });
+    try tmp.dir.symLink(std.testing.io, ".git", "docs", .{ .is_directory = true });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const ctx = Context{ .mode = .accept_edits, .match_ctx = .{ .cwd = root, .project_root = root, .home = "/home/u" }, .path_check_allocator = a };
+    for ([_][]const u8{ "docs/config", "docs/hooks/pre-commit", "docs/hooks/new/x" }) |relative| {
+        const args = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(.{ .file_path = relative, .content = "x" }, .{})});
+        defer a.free(args);
+        try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = args });
+    }
+    try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/a.txt\",\"content\":\"x\"}" });
+}
+
+test "#1558 Windows: a short (8.3) name of a protected file or directory still asks" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const kernel32 = struct {
+        extern "kernel32" fn GetShortPathNameW(long_path: [*:0]const u16, short_path: [*]u16, capacity: u32) callconv(.winapi) u32;
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".git");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".git/config", .data = "[core]\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".env", .data = "SECRET=keep\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const ctx = Context{ .mode = .accept_edits, .match_ctx = .{ .cwd = root, .project_root = root, .home = root }, .path_check_allocator = a };
+    var shortened: usize = 0;
+    for ([_][]const u8{ ".git", ".env" }) |name| {
+        const long = try std.fs.path.join(a, &.{ root, name });
+        defer a.free(long);
+        const wide = try std.unicode.wtf8ToWtf16LeAllocZ(a, long);
+        defer a.free(wide);
+        var short_buf: [1024]u16 = undefined;
+        const len = kernel32.GetShortPathNameW(wide.ptr, &short_buf, short_buf.len);
+        if (len == 0 or len >= short_buf.len) continue;
+        const short = try std.unicode.wtf16LeToWtf8Alloc(a, short_buf[0..len]);
+        defer a.free(short);
+        if (std.ascii.eqlIgnoreCase(std.fs.path.basename(short), name)) continue;
+        shortened += 1;
+        const target = if (std.mem.eql(u8, name, ".git")) try std.fmt.allocPrint(a, "{s}\\config", .{short}) else try a.dupe(u8, short);
+        defer a.free(target);
+        const args = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(.{ .file_path = target, .content = "x" }, .{})});
+        defer a.free(args);
+        try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = args });
+    }
+    if (shortened == 0) return error.SkipZigTest;
+}
+
+test "#1558 a target whose physical path cannot be worked out asks" {
+    const too_long = "{\"file_path\":\"/proj/" ++ "d" ** (std.fs.max_path_bytes + 16) ++ "\",\"content\":\"x\"}";
+    for ([_]@import("mode.zig").Mode{ .accept_edits, .bypass_permissions }) |mode| {
+        const ctx = Context{ .mode = mode, .match_ctx = .{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u" }, .path_check_allocator = std.testing.allocator };
+        try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = too_long });
+        try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"/proj/src/new.txt\",\"content\":\"x\"}" });
+        try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/deeper/new.txt\",\"content\":\"x\"}" });
+    }
+}
+
+test "#1558 a link named with a colon into .git asks for a new file in a new directory below it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".git/hooks");
+    try tmp.dir.symLink(std.testing.io, ".git", "link:", .{ .is_directory = true });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    for ([_]@import("mode.zig").Mode{ .accept_edits, .bypass_permissions }) |mode| {
+        const ctx = Context{ .mode = mode, .match_ctx = .{ .cwd = root, .project_root = root, .home = "/home/u" }, .path_check_allocator = a };
+        try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"link:/new-dir/pre-commit\",\"content\":\"x\"}" });
+        try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/new.txt\",\"content\":\"x\"}" });
     }
 }

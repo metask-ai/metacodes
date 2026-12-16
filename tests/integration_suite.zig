@@ -197,6 +197,7 @@ test {
     _ = @import("component/runner_openrouter_listing_test.zig");
     _ = @import("component/runner_teammate_route_test.zig");
     _ = @import("component/runner_memdir_carveout_test.zig");
+    _ = @import("component/runner_protected_path_test.zig");
     _ = @import("component/runner_worktree_root_test.zig");
     _ = @import("component/runner_add_dir_test.zig");
     _ = @import("component/runner_mcp_background_startup_test.zig");
