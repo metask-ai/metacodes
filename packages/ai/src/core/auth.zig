@@ -15,6 +15,7 @@ const std = @import("std");
 const rng = @import("platform").rng;
 const process = @import("platform").process;
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const net = @import("platform").net;
 const sync = @import("platform").sync;
 const builtin = @import("builtin");
@@ -267,7 +268,7 @@ pub const StoredCredentials = struct {
 /// `METACODES_AUTH_FILE`, else `<state_root>/auth.json`. An empty state root
 /// (the host has none) is `error.NoHome`.
 pub fn authFilePath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
-    if (std.c.getenv(AUTH_FILE_ENV)) |p| return allocator.dupe(u8, std.mem.span(p));
+    if (try platform_paths.envOwnedZ(allocator, AUTH_FILE_ENV)) |p| return p;
     if (state_root.len == 0) return error.NoHome;
     return std.fs.path.join(allocator, &.{ state_root, "auth.json" });
 }

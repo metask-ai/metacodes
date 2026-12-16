@@ -186,8 +186,8 @@ try {
     if (-not $unitGuards -and (Test-Path -LiteralPath $record -PathType Leaf)) {
         $unitVersion = $null
         $installedVersion = $null
-        try { $unitVersion = (Get-Content -Raw -LiteralPath (Join-Path $root 'manifest.json') | ConvertFrom-Json).release.version } catch { }
-        try { $installedVersion = (Get-Content -Raw -LiteralPath $record | ConvertFrom-Json).version } catch { }
+        try { $unitVersion = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $root 'manifest.json') | ConvertFrom-Json).release.version } catch { }
+        try { $installedVersion = (Get-Content -Raw -Encoding UTF8 -LiteralPath $record | ConvertFrom-Json).version } catch { }
         if ($unitVersion -and $installedVersion -and (Test-OlderVersion $unitVersion $installedVersion)) {
             if (-not $AllowDowngrade -and -not $Force) {
                 throw "install.ps1: $Prefix holds metacodes $installedVersion, newer than $unitVersion; pass -AllowDowngrade to replace it with this older one, or choose another -Prefix"

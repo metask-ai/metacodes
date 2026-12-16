@@ -31,6 +31,8 @@ fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
 // 静态缓冲:homeDir/tempDir 的返回值被调用方长期持有(App 配置),不能借用栈;每次调用都重新
 // 读环境(测试会 setEnv 后再调),并发调用写入同样的字节,无害。
 var home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var userprofile_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var home_resolved_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var temp_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var state_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var sessions_dir_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
@@ -49,13 +51,64 @@ fn envNonEmptyW(name: [*:0]const u16, out: []u8) ?[]const u8 {
 }
 extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;
 
-/// 用户 home 目录。POSIX=$HOME;Windows=$HOME 优先(少见但尊重)否则 $USERPROFILE,UTF-8。
+pub fn windowsHomeFrom(home: ?[]const u8, userprofile: ?[]const u8, out: []u8) ?[]const u8 {
+    if (home) |h| {
+        if (h.len > 0) {
+            if (isWindowsNativeAbsolute(h)) return h;
+            if (msysHomeToWindows(h, out)) |converted| return converted;
+        }
+    }
+    if (userprofile) |u| if (u.len > 0) return u;
+    if (home) |h| if (h.len > 0) return h;
+    return null;
+}
+
+fn isWindowsSeparator(c: u8) bool {
+    return c == '/' or c == '\\';
+}
+
+fn isWindowsNativeAbsolute(s: []const u8) bool {
+    if (s.len >= 3 and std.ascii.isAlphabetic(s[0]) and s[1] == ':' and isWindowsSeparator(s[2])) return true;
+    if (s.len < 5 or !isWindowsSeparator(s[0]) or s[1] != s[0]) return false;
+    const server_end = std.mem.indexOfAny(u8, s[2..], "/\\") orelse return false;
+    if (server_end == 0) return false;
+    const share = s[2 + server_end + 1 ..];
+    const share_end = std.mem.indexOfAny(u8, share, "/\\") orelse share.len;
+    return share_end > 0;
+}
+
+fn msysHomeToWindows(s: []const u8, out: []u8) ?[]const u8 {
+    if (s.len == 0 or s[0] != '/') return null;
+    var rest: []const u8 = undefined;
+    var letter: u8 = undefined;
+    if (std.mem.startsWith(u8, s, "/cygdrive/")) {
+        const after = s["/cygdrive/".len..];
+        if (after.len == 0 or !std.ascii.isAlphabetic(after[0])) return null;
+        if (after.len > 1 and after[1] != '/') return null;
+        letter = after[0];
+        rest = if (after.len > 1) after[2..] else after[1..];
+    } else {
+        if (s.len < 2 or !std.ascii.isAlphabetic(s[1])) return null;
+        if (s.len > 2 and s[2] != '/') return null;
+        letter = s[1];
+        rest = if (s.len > 2) s[3..] else s[2..];
+    }
+    const len = 3 + rest.len;
+    if (len > out.len) return null;
+    out[0] = std.ascii.toUpper(letter);
+    out[1] = ':';
+    out[2] = '\\';
+    for (rest, 0..) |c, i| out[3 + i] = if (c == '/') '\\' else c;
+    return out[0..len];
+}
+
+/// 用户 home 目录。POSIX=$HOME;Windows=windowsHomeFrom($HOME, $USERPROFILE),UTF-8。
 /// 返回 null=均未设(调用方决定 error.NoHome / 兜底)。
 pub fn homeDir() ?[]const u8 {
     if (is_windows) {
-        if (envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("HOME"), &home_utf8)) |h| return h;
-        if (envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("USERPROFILE"), &home_utf8)) |u| return u;
-        return null;
+        const home = envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("HOME"), &home_utf8);
+        const profile = envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("USERPROFILE"), &userprofile_utf8);
+        return windowsHomeFrom(home, profile, &home_resolved_utf8);
     }
     return envNonEmpty("HOME");
 }
@@ -96,6 +149,35 @@ pub const launcher_env_name = "METACODES_LAUNCHER";
 pub fn launcherEnv() ?[]const u8 {
     if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral(launcher_env_name), &launcher_utf8);
     return envNonEmpty(launcher_env_name);
+}
+
+pub fn envOwnedZ(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[:0]u8 {
+    if (is_windows) {
+        var wname: [256:0]u16 = undefined;
+        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return null;
+        if (wlen >= wname.len) return null;
+        wname[wlen] = 0;
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
+        if (n == 0 or n >= wbuf.len) return null;
+        const value = std.unicode.utf16LeToUtf8AllocZ(gpa, wbuf[0..n]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        if (value.len == 0) {
+            gpa.free(value);
+            return null;
+        }
+        return value;
+    }
+    var zname: [256:0]u8 = undefined;
+    if (name.len >= zname.len) return null;
+    @memcpy(zname[0..name.len], name);
+    zname[name.len] = 0;
+    const raw = std.c.getenv(zname[0..name.len :0].ptr) orelse return null;
+    const value = std.mem.span(raw);
+    if (value.len == 0) return null;
+    return try gpa.dupeZ(u8, value);
 }
 
 pub const invoked_command_env_name = "METACODES_INVOKED_COMMAND";
@@ -499,4 +581,70 @@ test "selfExeRealPath of the real test binary is an existing absolute path" {
     @memcpy(z[0..p.len], p);
     z[p.len] = 0;
     try std.testing.expect(@import("fs.zig").exists(z[0..p.len :0]));
+}
+
+test "W-P1-08 windowsHomeFrom: native paths as is, MSYS drive forms converted, else USERPROFILE, else HOME" {
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    const profile = "C:\\profile";
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("C:\\home\\a", profile, &out).?);
+    try std.testing.expectEqualStrings("c:\\home\\a", windowsHomeFrom("c:\\home\\a", profile, &out).?);
+    try std.testing.expectEqualStrings("c:/home/a", windowsHomeFrom("c:/home/a", profile, &out).?);
+    try std.testing.expectEqualStrings("\\\\srv\\share\\a", windowsHomeFrom("\\\\srv\\share\\a", profile, &out).?);
+    try std.testing.expectEqualStrings("//srv/share/a", windowsHomeFrom("//srv/share/a", profile, &out).?);
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/c/home/a", profile, &out).?);
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/C/home/a", profile, &out).?);
+    try std.testing.expectEqualStrings("C:\\", windowsHomeFrom("/c", profile, &out).?);
+    try std.testing.expectEqualStrings("C:\\", windowsHomeFrom("/c/", profile, &out).?);
+    try std.testing.expectEqualStrings("D:\\", windowsHomeFrom("/d", profile, &out).?);
+    try std.testing.expectEqualStrings("E:\\x", windowsHomeFrom("/cygdrive/e/x", profile, &out).?);
+    try std.testing.expectEqualStrings("C:\\", windowsHomeFrom("/cygdrive/c", profile, &out).?);
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/cygdrive/c/home/a", profile, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom("/cygdrive/1", profile, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom("/home/a", profile, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom("/ab/c", profile, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom("relative\\path", profile, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom("", profile, &out).?);
+    try std.testing.expectEqualStrings(profile, windowsHomeFrom(null, profile, &out).?);
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/c/home/a", "", &out).?);
+}
+
+test "W-P1-08 windowsHomeFrom: without USERPROFILE the original HOME is kept, and nothing gives null" {
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("/home/a", windowsHomeFrom("/home/a", null, &out).?);
+    try std.testing.expectEqualStrings("relative\\path", windowsHomeFrom("relative\\path", "", &out).?);
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("/c/home/a", null, &out).?);
+    try std.testing.expect(windowsHomeFrom("", null, &out) == null);
+    try std.testing.expect(windowsHomeFrom("", "", &out) == null);
+    try std.testing.expect(windowsHomeFrom(null, null, &out) == null);
+}
+
+fn putEnvForTest(name: [:0]const u8, value: ?[]const u8) !void {
+    if (!is_windows) {
+        if (value) |v| {
+            const vz = try std.testing.allocator.dupeZ(u8, v);
+            defer std.testing.allocator.free(vz);
+            setEnv(name.ptr, vz.ptr);
+        } else unsetEnv(name.ptr);
+        return;
+    }
+    var wname: [256:0]u16 = undefined;
+    const wn = try std.unicode.utf8ToUtf16Le(&wname, name);
+    wname[wn] = 0;
+    if (value) |v| {
+        var wval: [1024:0]u16 = undefined;
+        const wv = try std.unicode.utf8ToUtf16Le(&wval, v);
+        wval[wv] = 0;
+        _ = SetEnvironmentVariableW(&wname, &wval);
+    } else _ = SetEnvironmentVariableW(&wname, null);
+}
+
+test "W-P0-05 envOwnedZ: a set variable comes back as UTF-8, an empty or unset one as null" {
+    try putEnvForTest("METACODES_TEST_ENV_OWNED", "C:\\Users\\张三\\auth.json");
+    const got = (try envOwnedZ(std.testing.allocator, "METACODES_TEST_ENV_OWNED")).?;
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("C:\\Users\\张三\\auth.json", got);
+    try putEnvForTest("METACODES_TEST_ENV_OWNED", "");
+    try std.testing.expect((try envOwnedZ(std.testing.allocator, "METACODES_TEST_ENV_OWNED")) == null);
+    try putEnvForTest("METACODES_TEST_ENV_OWNED", null);
+    try std.testing.expect((try envOwnedZ(std.testing.allocator, "METACODES_TEST_ENV_OWNED")) == null);
 }

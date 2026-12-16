@@ -118,7 +118,7 @@ pub fn prepare(init: std.process.Init) !process_startup.Directories {
     process_startup.initializeProcess(argv, null, printHelp);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "--help-all")) {
         printHelpAll();
-        std.process.exit(0);
+        platform_term.exitProcess(0);
     }
     return directories;
 }
@@ -164,7 +164,7 @@ fn startKernel(input: process_startup.KernelStart) void {
         .progress_updates = if (input.session) |session| session.progress_updates else false,
         .telemetry_on = uses_session,
         .kg_service_executable = if (uses_session) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
-    }) catch std.process.exit(2);
+    }) catch platform_term.exitProcess(2);
 }
 
 fn host(service: process_startup.Service, surface: http_surface.Surface) !u8 {
@@ -552,7 +552,7 @@ fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root:
         var answer_buf: [16]u8 = undefined;
         const len = terminal_prompt.readLine(&answer_buf) catch 0;
         switch (update_notice.parseChoice(answer_buf[0..len])) {
-            .update => if (installOfferedUpdate(init, allocator, found.prefix, state_root)) std.process.exit(0),
+            .update => if (installOfferedUpdate(init, allocator, found.prefix, state_root)) platform_term.exitProcess(0),
             .skip_version => {
                 cache.skipped = latest;
                 update_notice.writeCache(allocator, state_root, cache);
