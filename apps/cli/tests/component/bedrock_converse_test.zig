@@ -16,7 +16,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 
@@ -108,7 +108,7 @@ test "L2 bedrock: the built-in profile's startup route drives an App to the Conv
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const argv = [_][*:0]const u8{"metacodes"};
-    var config = cc.parseArgsForTest(&argv, arena.allocator());
+    var config = cli_args.parse(&argv, arena.allocator());
     config.provider_kind = route.transport;
     config.base_url = route.endpoint_url;
     config.model = route.request_model_id;

@@ -9,7 +9,7 @@
 //! surface is an external contract; skew must fail closed (声明=接线=测试).
 
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const core = @import("test_core");
 
 fn parseErr(config: anytype, needle: []const u8) !void {
@@ -24,7 +24,7 @@ fn freeErr(a: std.mem.Allocator, config: anytype) void {
 test "unknown --flag is rejected with a message naming it" {
     const a = std.testing.allocator;
     const argv = [_][*:0]const u8{ "metacodes", "--definitely-not-a-real-flag" };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     defer freeErr(a, config);
     try parseErr(config, "unknown flag '--definitely-not-a-real-flag'");
 }
@@ -32,7 +32,7 @@ test "unknown --flag is rejected with a message naming it" {
 test "unknown positional word is rejected too" {
     const a = std.testing.allocator;
     const argv = [_][*:0]const u8{ "metacodes", "strayword" };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     defer freeErr(a, config);
     try parseErr(config, "unexpected positional argument 'strayword'");
 }
@@ -42,7 +42,7 @@ test "parse stops at the first unknown argument" {
     // --verbose comes AFTER the bad flag: parsing must have stopped, so it
     // stays false and the recorded offender is the first unknown arg.
     const argv = [_][*:0]const u8{ "metacodes", "--bogus", "--verbose" };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     defer freeErr(a, config);
     try parseErr(config, "'--bogus'");
     try std.testing.expect(!config.verbose);
@@ -51,7 +51,7 @@ test "parse stops at the first unknown argument" {
 test "--version parses cleanly and requests the version exit path" {
     const a = std.testing.allocator;
     const argv = [_][*:0]const u8{ "metacodes", "--version" };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     defer freeErr(a, config);
     try std.testing.expect(config.parse_error == null);
     try std.testing.expect(config.show_version);
@@ -62,7 +62,7 @@ test "--version parses cleanly and requests the version exit path" {
 test "--version combines cleanly with --verbose and --json in either order" {
     const a = std.testing.allocator;
     const verbose_after = [_][*:0]const u8{ "metacodes", "--version", "--verbose" };
-    const c1 = cc.parseArgsForTest(&verbose_after, a);
+    const c1 = cli_args.parse(&verbose_after, a);
     defer freeErr(a, c1);
     try std.testing.expect(c1.parse_error == null);
     try std.testing.expect(c1.show_version);
@@ -70,7 +70,7 @@ test "--version combines cleanly with --verbose and --json in either order" {
     try std.testing.expect(!c1.json_output);
 
     const verbose_before = [_][*:0]const u8{ "metacodes", "--verbose", "--version" };
-    const c2 = cc.parseArgsForTest(&verbose_before, a);
+    const c2 = cli_args.parse(&verbose_before, a);
     defer freeErr(a, c2);
     try std.testing.expect(c2.parse_error == null);
     try std.testing.expect(c2.show_version);
@@ -78,14 +78,14 @@ test "--version combines cleanly with --verbose and --json in either order" {
     try std.testing.expect(!c2.json_output);
 
     const json_after = [_][*:0]const u8{ "metacodes", "--version", "--json" };
-    const c3 = cc.parseArgsForTest(&json_after, a);
+    const c3 = cli_args.parse(&json_after, a);
     defer freeErr(a, c3);
     try std.testing.expect(c3.parse_error == null);
     try std.testing.expect(c3.show_version);
     try std.testing.expect(c3.json_output);
 
     const both = [_][*:0]const u8{ "metacodes", "--verbose", "--version", "--json" };
-    const c4 = cc.parseArgsForTest(&both, a);
+    const c4 = cli_args.parse(&both, a);
     defer freeErr(a, c4);
     try std.testing.expect(c4.parse_error == null);
     try std.testing.expect(c4.show_version);
@@ -108,7 +108,7 @@ test "every known evaluation treatment flag still parses cleanly" {
         "--requirement-ledger-observe",
         "--no-theme",
     };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     defer freeErr(a, config);
     defer if (config.prompt) |p| a.free(p);
     try std.testing.expect(config.parse_error == null);
@@ -140,7 +140,7 @@ test "every overlay VALUE flag parses with a legitimate value" {
         "--reasoning-effort",
         "high",
     };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     try std.testing.expect(config.parse_error == null);
     try std.testing.expectEqual(@as(?u32, 32768), config.max_tokens);
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), config.reasoning_effort);
@@ -162,7 +162,7 @@ test "out-of-vocabulary flag values fail closed" {
         .{ .argv = .{ "metacodes", "--web", "70000" }, .needle = "invalid port '70000'" },
     };
     for (cases) |case| {
-        const config = cc.parseArgsForTest(&case.argv, a);
+        const config = cli_args.parse(&case.argv, a);
         defer freeErr(a, config);
         try parseErr(config, case.needle);
     }
@@ -171,7 +171,7 @@ test "out-of-vocabulary flag values fail closed" {
 test "missing value for a value-required flag fails closed" {
     const a = std.testing.allocator;
     const argv = [_][*:0]const u8{ "metacodes", "--max-tokens" };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     defer freeErr(a, config);
     try parseErr(config, "missing value for --max-tokens");
 }
@@ -186,7 +186,7 @@ fn expectMissingValue(flags: []const [*:0]const u8) !void {
             &.{ "metacodes", "--verbose", flag },
         };
         for (leading) |argv| {
-            const config = cc.parseArgsForTest(argv, a);
+            const config = cli_args.parse(argv, a);
             const expected = try std.fmt.allocPrint(a, "missing value for {s}", .{std.mem.span(flag)});
             std.testing.expectEqualStrings(expected, config.parse_error orelse "") catch |err| {
                 std.debug.print("argv ends with {s}\n", .{std.mem.span(flag)});
@@ -217,12 +217,12 @@ test "--add-dir without a value fails closed instead of starting without it" {
 test "teammate-mode accepts its documented vocabulary" {
     const a = std.testing.allocator;
     const process_argv = [_][*:0]const u8{ "metacodes", "--teammate-mode", "process" };
-    var config = cc.parseArgsForTest(&process_argv, a);
+    var config = cli_args.parse(&process_argv, a);
     try std.testing.expect(config.parse_error == null);
     try std.testing.expect(config.teammate_out_of_process);
     // "thread" is the in-process name documented in --help.
     const thread_argv = [_][*:0]const u8{ "metacodes", "--teammate-mode", "thread" };
-    config = cc.parseArgsForTest(&thread_argv, a);
+    config = cli_args.parse(&thread_argv, a);
     try std.testing.expect(config.parse_error == null);
     try std.testing.expect(!config.teammate_out_of_process);
 }
@@ -230,7 +230,7 @@ test "teammate-mode accepts its documented vocabulary" {
 test "in-range optional web port still parses" {
     const a = std.testing.allocator;
     const argv = [_][*:0]const u8{ "metacodes", "--web", "8080" };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     try std.testing.expect(config.parse_error == null);
     try std.testing.expectEqual(@as(?u16, 8080), config.web_port);
 }
@@ -238,7 +238,7 @@ test "in-range optional web port still parses" {
 test "argv0 alone yields a clean default config" {
     const a = std.testing.allocator;
     const argv = [_][*:0]const u8{"metacodes"};
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     try std.testing.expect(config.parse_error == null);
 }
 
@@ -249,7 +249,7 @@ test "--image collects repeatable paths with -p (issue #10 flag wiring)" {
     defer arena.deinit();
     const a = arena.allocator();
     const argv = [_][*:0]const u8{ "metacodes", "--image", "a.png", "--image", "b.jpg", "-p", "hi" };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     try std.testing.expect(config.parse_error == null);
     // \x00 分隔累加(appendNulList 约定),顺序保持。
     try std.testing.expectEqualStrings("a.png\x00b.jpg", config.images.?);
@@ -259,7 +259,7 @@ test "--image collects repeatable paths with -p (issue #10 flag wiring)" {
 test "--image without a value is rejected" {
     const a = std.testing.allocator;
     const argv = [_][*:0]const u8{ "metacodes", "--image" };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     defer freeErr(a, config);
     try parseErr(config, "missing value for --image");
 }
@@ -267,7 +267,7 @@ test "--image without a value is rejected" {
 test "--image without -p/--print fails closed (no silent drop into TUI/serve)" {
     const a = std.testing.allocator;
     const argv = [_][*:0]const u8{ "metacodes", "--image", "a.png" };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     defer freeErr(a, config);
     defer if (config.images) |imgs| a.free(imgs);
     try parseErr(config, "--image requires -p/--print");

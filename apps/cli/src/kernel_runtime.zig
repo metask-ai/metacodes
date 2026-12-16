@@ -1,4 +1,5 @@
 const std = @import("std");
+const Preview = @import("metacodes-base").app.startup.Preview;
 const sdk = @import("agentcore-sdk");
 const process = @import("platform").process;
 
@@ -114,10 +115,9 @@ pub fn stop() void {
     g_runtime = null;
 }
 
-pub fn previewBits(features: anytype) u64 {
+pub fn previewBits(features: Preview) u64 {
     var bits: u64 = 0;
-    inline for (@typeInfo(@TypeOf(features)).@"struct".fields) |field| {
-        if (comptime std.mem.eql(u8, field.name, "_unused")) continue;
+    inline for (@typeInfo(Preview).@"struct".fields) |field| {
         if (@field(features, field.name)) bits |= @field(sdk.types, previewConstant(field.name));
     }
     return bits;
@@ -189,8 +189,9 @@ test "verbose raises the kernel's level to info and keeps METACODES_LOG's module
 }
 
 test "each preview feature maps to the ABI bit of the same name" {
-    const Features = packed struct(u8) { execute_code: bool = false, teamwork: bool = false, monitor_events: bool = false, _unused: u5 = 0 };
-    try std.testing.expectEqual(@as(u64, 0), previewBits(Features{}));
-    try std.testing.expectEqual(sdk.types.PREVIEW_TEAMWORK, previewBits(Features{ .teamwork = true }));
-    try std.testing.expectEqual(sdk.types.PREVIEW_EXECUTE_CODE | sdk.types.PREVIEW_MONITOR_EVENTS, previewBits(Features{ .execute_code = true, .monitor_events = true }));
+    try std.testing.expectEqual(@as(u64, 0), previewBits(.{}));
+    try std.testing.expectEqual(sdk.types.PREVIEW_TEAMWORK, previewBits(.{ .teamwork = true }));
+    try std.testing.expectEqual(sdk.types.PREVIEW_EXECUTE_CODE | sdk.types.PREVIEW_MONITOR_EVENTS, previewBits(.{ .execute_code = true, .monitor_events = true }));
+    try std.testing.expectEqual(sdk.types.PREVIEW_COMMENT_GUARD, previewBits(.{ .comment_guard = true }));
+    try std.testing.expectEqual(sdk.types.PREVIEW_BACKGROUND_WATCHDOG, previewBits(.{ .background_watchdog = true }));
 }

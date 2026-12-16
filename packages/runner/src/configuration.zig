@@ -1,4 +1,5 @@
 const std = @import("std");
+const launch = @import("metacodes-base").app.startup;
 const pfs = @import("metacodes-internal").platform.fs;
 const state_env_mod = @import("app/state_env.zig");
 const route_state_mod = @import("app/route_state.zig");
@@ -81,24 +82,14 @@ fn countTools(arena: std.mem.Allocator, tools_json: []const u8) usize {
     return if (tools == .array) tools.array.items.len else 0;
 }
 
-pub const InstallDefaults = struct {
-    models: []const u8,
-    template: []const u8,
-};
-
-pub fn installDefaults(arena: std.mem.Allocator) !InstallDefaults {
+pub fn installDefaults(arena: std.mem.Allocator) !launch.InstallDefaults {
     return .{
         .models = state_env_mod.bundled_models_toml,
         .template = try state_env_mod.renderBuiltinExample(arena),
     };
 }
 
-pub const LocalSetup = struct {
-    path: []const u8,
-    example: []const u8,
-};
-
-pub fn pendingLocalSetup(root: []const u8, buffer: []u8) ?LocalSetup {
+pub fn pendingLocalSetup(root: []const u8, buffer: []u8) ?launch.LocalSetup {
     if (root.len == 0) return null;
     const auth = std.fmt.bufPrintZ(buffer, "{s}{c}auth.json", .{ root, std.fs.path.sep }) catch return null;
     if (pfs.exists(auth.ptr)) return null;

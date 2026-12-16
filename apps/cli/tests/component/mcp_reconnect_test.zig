@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const core = @import("test_core");
 const pfs = @import("platform").fs;
@@ -136,7 +137,7 @@ const Session = struct {
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
         const url = try a.dupeZ(u8, base_url);
-        var config = cc.parseArgsForTest(&.{ "metacodes", "--permission", "bypassPermissions", "--base-url", url.ptr }, a);
+        var config = cli_args.parse(&.{ "metacodes", "--permission", "bypassPermissions", "--base-url", url.ptr }, a);
         try std.testing.expect(config.parse_error == null);
         config.mcp_connect = .first_request;
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
@@ -400,7 +401,7 @@ const KernelRepl = struct {
         try cc.kernel_runtime.start(.{ .state_dir = try std.fs.path.join(a, &.{ ws.root, ".metacodes" }), .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.live });
         errdefer stopKernel();
         const url = try a.dupeZ(u8, base_url);
-        var config = cc.parseArgsForTest(&.{ "metacodes", "--permission", "bypassPermissions", "--base-url", url.ptr }, a);
+        var config = cli_args.parse(&.{ "metacodes", "--permission", "bypassPermissions", "--base-url", url.ptr }, a);
         try std.testing.expect(config.parse_error == null);
         config.mcp_connect = .disabled;
         self.io_rt = @import("platform").signal.threadedIo(a, .{});

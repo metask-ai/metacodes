@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const core = @import("test_core");
 
 const MINIMAL_END_TURN_SSE =
@@ -42,7 +42,7 @@ test "L2 Stage7: --base-url 解析进 Config.base_url" {
         "--model",
         "claude-3-5-haiku-20241022",
     };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     try std.testing.expect(config.base_url != null);
     try std.testing.expectEqualStrings("http://127.0.0.1:9999/v1/messages", config.base_url.?);
     try std.testing.expectEqualStrings("claude-3-5-haiku-20241022", config.model);
@@ -62,7 +62,7 @@ test "L2: transport model and actor-visible model identity remain separate" {
         "glm-5.2",
         "--dump-prompt",
     };
-    const config = cc.parseArgsForTest(&argv, a);
+    const config = cli_args.parse(&argv, a);
     defer a.free(config.model);
     defer a.free(config.model_display_name.?);
 

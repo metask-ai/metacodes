@@ -12,6 +12,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const native = @import("../helpers/web_native.zig");
 const core = @import("test_core");
 
@@ -315,22 +316,22 @@ test "L2 web: --web 解析(带端口/裸 flag 默认 7777/后跟别的 flag 不�
     const a = std.testing.allocator;
     {
         const argv = [_][*:0]const u8{ "metacodes", "--web", "8080" };
-        try std.testing.expectEqual(@as(?u16, 8080), cc.parseArgsForTest(&argv, a).web_port);
+        try std.testing.expectEqual(@as(?u16, 8080), cli_args.parse(&argv, a).web_port);
     }
     {
         const argv = [_][*:0]const u8{ "metacodes", "--web" };
-        try std.testing.expectEqual(@as(?u16, 7777), cc.parseArgsForTest(&argv, a).web_port);
+        try std.testing.expectEqual(@as(?u16, 7777), cli_args.parse(&argv, a).web_port);
     }
     {
         // 裸 --web 后跟非数字 flag:不吞 --verbose,双双生效
         const argv = [_][*:0]const u8{ "metacodes", "--web", "--verbose" };
-        const config = cc.parseArgsForTest(&argv, a);
+        const config = cli_args.parse(&argv, a);
         try std.testing.expectEqual(@as(?u16, 7777), config.web_port);
         try std.testing.expect(config.verbose);
     }
     {
         const argv = [_][*:0]const u8{"metacodes"};
-        try std.testing.expectEqual(@as(?u16, null), cc.parseArgsForTest(&argv, a).web_port);
+        try std.testing.expectEqual(@as(?u16, null), cli_args.parse(&argv, a).web_port);
     }
 }
 
@@ -339,7 +340,7 @@ test "U8: --resume-response 解析进 config.resume_response(内联 + @file)" {
     {
         // 内联 JSON 直接进 config。
         const argv = [_][*:0]const u8{ "metacodes", "--resume-response", "{\"choice\":\"Red\"}" };
-        const cfg = cc.parseArgsForTest(&argv, a);
+        const cfg = cli_args.parse(&argv, a);
         defer if (cfg.resume_response) |r| a.free(r); // owned dupe,须释放(否则泄漏)
         try std.testing.expect(cfg.resume_response != null);
         try std.testing.expectEqualStrings("{\"choice\":\"Red\"}", cfg.resume_response.?);
@@ -360,7 +361,7 @@ test "U8: --resume-response 解析进 config.resume_response(内联 + @file)" {
         var argbuf: [600]u8 = undefined;
         const at_arg = try std.fmt.bufPrintZ(&argbuf, "@{s}", .{path});
         const argv = [_][*:0]const u8{ "metacodes", "--resume-response", at_arg.ptr };
-        const cfg = cc.parseArgsForTest(&argv, a);
+        const cfg = cli_args.parse(&argv, a);
         defer if (cfg.resume_response) |r| a.free(r); // owned(readFileAll dupe),须释放
         try std.testing.expect(cfg.resume_response != null);
         try std.testing.expectEqualStrings(content, cfg.resume_response.?);
@@ -368,7 +369,7 @@ test "U8: --resume-response 解析进 config.resume_response(内联 + @file)" {
     {
         // 无 flag → null(不启用 resume)。
         const argv = [_][*:0]const u8{"metacodes"};
-        try std.testing.expectEqual(@as(?[]const u8, null), cc.parseArgsForTest(&argv, a).resume_response);
+        try std.testing.expectEqual(@as(?[]const u8, null), cli_args.parse(&argv, a).resume_response);
     }
 }
 

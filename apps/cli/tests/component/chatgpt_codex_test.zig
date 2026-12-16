@@ -40,7 +40,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const startup = @import("metacodes-runner").startup;
 const configuration = @import("metacodes-runner").configuration;
@@ -234,7 +234,7 @@ test "L2 chatgpt-codex: a stored default counts its sign-in by being stored, nea
         if (std.mem.eql(u8, candidate.request_model_id, "gpt-6-luna")) break candidate;
     } else return error.OfferMissing;
     const selection = core.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global);
-    var config = cc.parseArgsForTest(&.{"metacodes"}, arena);
+    var config = cli_args.parse(&.{"metacodes"}, arena);
     config.state_root = root.path;
 
     const access = try accessToken(a, ACCOUNT);
@@ -300,7 +300,7 @@ test "L2 chatgpt-codex: shared credential dry and quiet checks never resolve a h
     defer token_server.stop();
     var profile = codex.PROFILE;
     profile.oauth_token_url = try token_server.urlOwned(arena_state.allocator());
-    var config = cc.parseArgsForTest(&.{"metacodes"}, arena_state.allocator());
+    var config = cli_args.parse(&.{"metacodes"}, arena_state.allocator());
     config.state_root = root.path;
     config.api_key = null;
     for ([_]service.CredentialReport{ .keys_only, .quiet }) |report| {
@@ -450,7 +450,7 @@ const Case = struct {
     fn storeDefault(self: *Case, model: []const u8) !void {
         var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
         defer io_runtime.deinit();
-        var config = cc.parseArgsForTest(&.{"metacodes"}, self.arena());
+        var config = cli_args.parse(&.{"metacodes"}, self.arena());
         config.state_root = self.state;
         const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
         defer app.deinit();
@@ -592,7 +592,7 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
     try case.storeSignIn(access);
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
-    var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var config = cli_args.parse(&.{"metacodes"}, a);
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
@@ -634,7 +634,7 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
     try testing.expectEqualStrings("chatgpt-codex", route.provider_id.slice());
     try testing.expectEqualStrings("gpt-6-luna", route.request_model_id);
     try testing.expectEqual(core.provider_profile.RequestProfile.chatgpt_codex, route.dialect.request_profile.?);
-    var next = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var next = cli_args.parse(&.{"metacodes"}, a);
     next.state_root = case.state;
     const scoped = try startup.resolveProviderScopedCredential(a, next, "chatgpt-codex");
     try testing.expectEqualStrings(access, scoped.secret);

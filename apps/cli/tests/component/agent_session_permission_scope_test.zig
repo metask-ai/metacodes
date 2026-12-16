@@ -12,7 +12,7 @@
 
 const std = @import("std");
 const pfs = @import("platform").fs;
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 
@@ -104,7 +104,7 @@ test "L2 App answers allow_always into the project settings file its loader read
     defer probe_guard.restore();
 
     const argv = [_][*:0]const u8{"metacodes"};
-    const config = cc.parseArgsForTest(&argv, allocator);
+    const config = cli_args.parse(&argv, allocator);
     try std.testing.expect(config.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(allocator, .{});
     defer io_rt.deinit();

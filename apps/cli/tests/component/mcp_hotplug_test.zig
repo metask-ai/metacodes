@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
@@ -158,7 +159,7 @@ const Session = struct {
         var argv: std.ArrayList([*:0]const u8) = .empty;
         try argv.appendSlice(a, &.{ "metacodes", "--permission", "bypassPermissions", "--base-url", url.ptr, "--model", "test-model" });
         try argv.appendSlice(a, extra);
-        const config = cc.parseArgsForTest(argv.items, a);
+        const config = cli_args.parse(argv.items, a);
         try std.testing.expect(config.parse_error == null);
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
@@ -572,7 +573,7 @@ const KernelRepl = struct {
         var argv: std.ArrayList([*:0]const u8) = .empty;
         try argv.appendSlice(a, &.{ "metacodes", "--permission", "bypassPermissions", "--base-url", url.ptr });
         try argv.appendSlice(a, extra);
-        var config = cc.parseArgsForTest(argv.items, a);
+        var config = cli_args.parse(argv.items, a);
         try std.testing.expect(config.parse_error == null);
         config.mcp_connect = .disabled;
         self.io_rt = @import("platform").signal.threadedIo(a, .{});

@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
@@ -164,7 +164,7 @@ const Session = struct {
         const with_mode = [_][*:0]const u8{ "metacodes", "--permission", mode orelse "default", "--base-url", url.ptr, "--model", "test-model" };
         const without_mode = [_][*:0]const u8{ "metacodes", "--base-url", url.ptr, "--model", "test-model" };
         const argv: []const [*:0]const u8 = if (mode != null) &with_mode else &without_mode;
-        const config = cc.parseArgsForTest(argv, a);
+        const config = cli_args.parse(argv, a);
         try std.testing.expect(config.parse_error == null);
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();

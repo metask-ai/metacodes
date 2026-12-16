@@ -17,7 +17,7 @@
 //!     the session has since left is dropped.
 
 const std = @import("std");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const routing = @import("metacodes-runner").routing;
 const core = @import("test_core");
@@ -129,7 +129,7 @@ const Fixture = struct {
             "--model",
             "claude-sonnet-4-5",
         };
-        var config = cc.parseArgsForTest(&argv, arena);
+        var config = cli_args.parse(&argv, arena);
         try std.testing.expect(config.parse_error == null);
         config.state_root = self.state;
         return app_mod.App.initWithOptions(std.testing.allocator, self.io_rt.io(), config, "test-key", options);
@@ -163,7 +163,7 @@ const Fixture = struct {
         try self.storeMetaskSession(gateway, access);
         const arena = self.arena.allocator();
         const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions", "--provider", "metask" };
-        var config = cc.parseArgsForTest(&argv, arena);
+        var config = cli_args.parse(&argv, arena);
         try std.testing.expect(config.parse_error == null);
         config.state_root = self.state;
         config.metask_oauth_selected = true;
@@ -535,7 +535,7 @@ test "L2 startup: the Metask sign-in list, once older than the refresh interval,
 fn startOnDeepSeek(fx: *Fixture, endpoint_base: []const u8) !*app_mod.App {
     const arena = fx.arena.allocator();
     const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions", "--provider", "deepseek" };
-    var config = cc.parseArgsForTest(&argv, arena);
+    var config = cli_args.parse(&argv, arena);
     try std.testing.expect(config.parse_error == null);
     config.state_root = fx.state;
     var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);

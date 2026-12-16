@@ -22,6 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -106,7 +107,7 @@ const Fixture = struct {
         errdefer self.autostart_guard.restore();
 
         const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions" };
-        const config = cc.parseArgsForTest(&argv, allocator);
+        const config = cli_args.parse(&argv, allocator);
         try std.testing.expect(config.parse_error == null);
 
         // The App snapshots the process cwd as its session root.

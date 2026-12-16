@@ -1,6 +1,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -125,7 +126,7 @@ const Case = struct {
     }
 
     fn config(self: *Case, argv: []const [*:0]const u8) !core.types_mod.Config {
-        var parsed = cc.parseArgsForTest(argv, self.arena.allocator());
+        var parsed = cli_args.parse(argv, self.arena.allocator());
         try std.testing.expect(parsed.parse_error == null);
         parsed.state_root = self.root;
         return parsed;

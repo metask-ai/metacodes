@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -96,7 +96,7 @@ const Fixture = struct {
             DISPLAY_NAME,    "--permission", "bypassPermissions",
             "--dump-prompt",
         };
-        const config = cc.parseArgsForTest(&argv, allocator);
+        const config = cli_args.parse(&argv, allocator);
         try std.testing.expect(config.parse_error == null);
 
         self.previous_cwd = try core.util_fs.getCwd(a);

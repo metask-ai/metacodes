@@ -37,6 +37,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -911,7 +912,7 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
 
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
-    var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var config = cli_args.parse(&.{"metacodes"}, a);
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
@@ -961,7 +962,7 @@ test "the TUI's /alias lists each alias on its own provider's route" {
 
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
-    var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+    var config = cli_args.parse(&.{"metacodes"}, a);
     config.state_root = case.state;
     var result = blk: {
         const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
@@ -995,7 +996,7 @@ test "an ambiguous alias reports the routes from the failed selection even after
     }
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
-    var config = cc.parseArgsForTest(&.{"metacodes"}, case.arena());
+    var config = cli_args.parse(&.{"metacodes"}, case.arena());
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
