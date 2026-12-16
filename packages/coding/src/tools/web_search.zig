@@ -22,13 +22,14 @@ const json_mod = @import("metacodes-ai").json;
 const api_stream = @import("metacodes-ai").api.stream;
 const admission = @import("metacodes-ai").api.web_search_admission;
 const ToolContext = @import("context.zig").ToolContext;
+const request_gate = @import("../core/request_gate.zig");
+const agent_loop = @import("../core/agent_loop.zig");
+const RetryReporter = @import("metacodes-ai").RetryReporter;
 
 /// 子请求建连重试上限(< 主对话 defaultMaxRetries=10:工具内快速失败优于长时间钉死)。
 /// LOCKSTEP:WorkBuddy 审计按这个预算给 websearch 失败记录设上界
 /// (launch_gate.py `websearch_failures > 3 * websearch_dispatches`)——改这里
 /// 必须同步改审计,否则重试耗尽的付费 trial 会在 commit 期被误杀。
-/// 已知张力(登记):评估模式主循环 providerAttemptLimit=1(请求门/事件/cassette
-/// 一一对应不变量),本重试绕过了该帽——二期把它接进同一 limit。
 const WEB_SEARCH_MAX_RETRIES: u32 = 3;
 
 pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
@@ -75,7 +76,17 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     // retry 版:主对话有建连重试兜底,WebSearch 子请求原走无重试版,恰是最易撞瞬态网络错的路径。
     // 次数按语义配比例:主对话 10 次(唯一的路,必须兜);子请求 3 次(网络真挂时快速失败让模型
     // 换路子,不钉死工具调用两分钟)。
-    var stream = client.sendMessageStreamFullRetry(&msgs, sys_prompt, &tools_one, ctx.abort, null, tc, WEB_SEARCH_MAX_RETRIES, 0, null) catch |err| {
+    var admission_gate = AttemptGate{ .gate = ctx.request_gate };
+    if (ctx.request_gate != null) {
+        const search_provider = client.provider();
+        admission_gate.bound = .{
+            .max_input_tokens = agent_loop.serializedRequestInputTokenReserve(allocator, search_provider, &msgs, sys_prompt, &tools_one, null) catch std.math.maxInt(u64),
+            .max_output_tokens = search_provider.maxTokensFor(null),
+        };
+    }
+    if (!admission_gate.admits()) return refused(ctx, allocator, query);
+    var stream = client.sendMessageStreamFullRetry(&msgs, sys_prompt, &tools_one, ctx.abort, null, tc, WEB_SEARCH_MAX_RETRIES, 0, admission_gate.reporter()) catch |err| {
+        if (admission_gate.refused) return refused(ctx, allocator, query);
         setDetail(ctx, allocator, "web search request failed: {s}", .{@errorName(err)});
         return error.WebSearchFailed;
     };
@@ -158,6 +169,38 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
 
 /// 搜索被服务端暂停(stop_reason pause_turn)但已有部分结果时,置于结果最前的说明。
 const PAUSED_NOTE = "NOTE: The search service paused this search before it finished (stop_reason pause_turn), so the results below may be incomplete. Search again, or narrow the query, if they do not cover the question.";
+
+const AttemptGate = struct {
+    gate: ?request_gate.Gate,
+    bound: request_gate.RequestBound = .{ .max_input_tokens = std.math.maxInt(u64), .max_output_tokens = std.math.maxInt(u64) },
+    refused: bool = false,
+
+    fn admits(self: *AttemptGate) bool {
+        const gate = self.gate orelse return true;
+        if (gate.allowsRequest(self.bound)) return true;
+        self.refused = true;
+        return false;
+    }
+
+    fn reporter(self: *AttemptGate) ?RetryReporter {
+        if (self.gate == null) return null;
+        return .{ .state = @ptrCast(self), .failedFn = failed, .beforeAttemptFn = beforeAttempt };
+    }
+
+    fn failed(_: *anyopaque, _: u32, _: u32, _: u64) bool {
+        return true;
+    }
+
+    fn beforeAttempt(state: *anyopaque, _: u32, _: u32) bool {
+        const self: *AttemptGate = @ptrCast(@alignCast(state));
+        return self.admits();
+    }
+};
+
+fn refused(ctx: *const ToolContext, allocator: std.mem.Allocator, query: []const u8) error{RequestBudgetDenied} {
+    setDetail(ctx, allocator, "web search for \"{s}\" was not sent: the run's request gate refused this provider request. Answer without searching, or end the turn.", .{query});
+    return error.RequestBudgetDenied;
+}
 
 fn setDetail(ctx: *const ToolContext, allocator: std.mem.Allocator, comptime fmt: []const u8, a: anytype) void {
     const slot = ctx.error_detail orelse return;
