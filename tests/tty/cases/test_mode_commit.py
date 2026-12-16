@@ -20,16 +20,16 @@ def test_T08_shift_tab_cycle(bin_path):
     a.assert_border_class("accent")          # 边框不随 mode 变(对齐 cc,撤销旧 plan→warn)
 
 
-def test_T08b_shift_tab_cycle_returns_to_default_after_bypass(bin_path):
+def test_T08b_shift_tab_cycle_closes_after_accept_edits(bin_path):
+    # 循环只有两档(plan 模式已移除):第三下从 acceptEdits 回到 default。
     raw = run(bin_path, ["sleep:0.8", "key:shift_tab", "sleep:0.2",
-                         "key:shift_tab", "sleep:0.2", "key:shift_tab", "sleep:0.2",
-                         "key:shift_tab", "sleep:0.3"])
+                         "key:shift_tab", "sleep:0.2", "key:shift_tab", "sleep:0.3"])
     a = TTYAssert(raw)
     fr = a.footer_row()
     if fr is None:
         a._fail("无 footer 行")
     if "? for shortcuts" not in a.final.line_text(fr):
-        a._fail(f"四下 Shift+Tab 后应回到 default,实际 '{a.final.line_text(fr)}'")
+        a._fail(f"三下 Shift+Tab 后应回到 default,实际 '{a.final.line_text(fr)}'")
 
 
 SHIFT_TABS = ("shift_tab", "shift_tab_csi_u", "shift_tab_modify_other_keys")
@@ -56,14 +56,11 @@ def test_permissions_matches_the_mode_selected_with_shift_tab(bin_path):
     a.assert_prose_contains("Permission mode: acceptEdits")
 
 
-def test_permissions_matches_bypass_reached_with_shift_tab(bin_path):
-    raw = run(bin_path, [READY, "key:shift_tab", wait_for("accept edits on", 10),
-                         "key:shift_tab", wait_for("bypass permissions on", 10),
-                         "type:/permissions", "key:enter", wait_for("Permission mode:", 10)],
-              permission="default")
+def test_permissions_matches_the_mode_shift_tab_leaves_bypass_for(bin_path):
+    raw = run(bin_path, [READY, "key:shift_tab", wait_for("? for shortcuts", 10),
+                         "type:/permissions", "key:enter", wait_for("Permission mode:", 10)])
     a = TTYAssert(raw)
-    a.assert_footer_mode("bypass permissions")
-    a.assert_prose_contains("Permission mode: bypassPermissions")
+    a.assert_prose_contains("Permission mode: default")
 
 
 def test_T08e_mode_set_on_the_session_carries_into_a_cleared_session(bin_path):
