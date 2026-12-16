@@ -6,7 +6,7 @@ const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const net = @import("platform").net;
 
-const App = cc.app_module.App;
+const App = @import("metacodes-runner").app_root.App;
 const Slug = core.provider_ids.Slug;
 const ui_request = core.ui_request;
 const REFRESH_MARGIN_SECONDS = core.provider_oauth.REFRESH_MARGIN_SECONDS;

@@ -15,6 +15,7 @@ const state_env_mod = app_state_env;
 const app_route_state = @import("app/route_state.zig");
 const route_state_mod = app_route_state;
 const startup_view = @import("metacodes-base").app.startup_view;
+const provider_keys = @import("metacodes-base").app.provider_keys;
 const startup_order = @import("app/startup_order.zig");
 const app_presets = @import("app/presets.zig");
 const metask_session_list = @import("app/metask_session_list.zig");
@@ -72,21 +73,53 @@ pub const HelpPrinters = arguments.HelpPrinters;
 const hostStateRoot = launch.hostStateRoot;
 const hostSessionsRoot = launch.hostSessionsRoot;
 
-pub const Frontend = struct {
-    ctx: *anyopaque,
-    vtable: *const VTable,
+const session_host = @import("metacodes-base").app.session_host;
 
-    pub const VTable = struct {
-        printHelp: *const fn () void,
-        printHelpAll: *const fn () void,
-        refuse: *const fn (config: *const types.Config) ?[]const u8,
-        offerUpdate: *const fn (init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void,
-        startKernel: *const fn (allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void,
-        beforeApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void,
-        afterApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, app: *app_mod.App, config: *const types.Config) void,
+pub const Service = union(enum) {
+    web: session_host.Session,
+    daemon: session_host.Session,
+    multi: struct {
+        pool: session_host.Pool,
+        initial: usize,
+        max_sessions: usize,
+        uds_path: ?[]const u8,
+    },
+};
+
+pub const SessionMode = enum { interactive, web, serve };
+
+pub const KernelStart = struct {
+    state_dir: []const u8,
+    sessions_dir: []const u8,
+    verbose: bool,
+    quiet_stderr: bool,
+    preview: types.PreviewFeatures,
+    session: ?struct {
+        enable_teams: bool,
+        progress_updates: bool,
+    },
+};
+
+pub fn configureNativeKernel(state_dir: []const u8) void {
+    if (state_dir.len > 0) @import("metacodes-internal").core.context_caps.configureStateRoot(state_dir);
+}
+
+pub const Frontend = struct {
+    printHelp: *const fn () void,
+    printHelpAll: *const fn () void,
+    unsupportedSession: ?*const fn (SessionMode) []const u8 = null,
+    offerUpdate: ?*const fn (init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void = null,
+    terminal: ?Terminal = null,
+
+    const Terminal = struct {
+        ctx: *anyopaque,
+        startKernel: *const fn (KernelStart) void,
+        interrupt: *const fn () void,
+        beforeApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, state_root: []const u8, no_theme: bool, quiet_stderr: bool) void,
+        afterApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, state_root: []const u8) void,
         abandon: *const fn (ctx: *anyopaque) void,
-        host: *const fn (ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config, api_key: []const u8, version: []const u8) void,
-        interact: *const fn (ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config) anyerror!void,
+        host: *const fn (Service, web_surface.Surface) anyerror!u8,
+        interact: *const fn (ctx: *anyopaque, terminal: session_host.Terminal, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) anyerror!void,
     };
 };
 
@@ -105,13 +138,33 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     var teamwork_host_config: types.Config = .{};
     const teamwork_request = try maybePrepareTeamwork(init, allocator, directories.consumed, &teamwork_host_config);
     var config = if (teamwork_request != null) teamwork_host_config else parseArgs(init, allocator, .{
-        .short = frontend.vtable.printHelp,
-        .all = frontend.vtable.printHelpAll,
+        .short = frontend.printHelp,
+        .all = frontend.printHelpAll,
     });
 
     if (config.parse_error) |parse_err| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{parse_err});
         std.process.exit(2);
+    }
+    if (config.show_version) {
+        // `--json` is the headless output flag; with `--version` it selects the
+        // build identity document (doc/API.md, CLI surface).
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        const info = version_info.BuildInfo.fromOptions(build_options);
+        const render: *const fn (*std.Io.Writer, []const u8, version_info.BuildInfo) std.Io.Writer.Error!void =
+            if (config.json_output)
+                version_info.writeJson
+            else if (config.verbose)
+                version_info.writeText
+            else
+                version_info.writeShort;
+        render(&out.writer, VERSION, info) catch |err| {
+            std.debug.print("error: cannot render --version ({s})\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        dumpWrite(out.written());
+        return;
     }
     // The web surface's bind address and token (#252/#253): environment
     // fallbacks and the non-loopback refusal, before anything starts.
@@ -194,27 +247,6 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         }
     }
 
-    if (config.show_version) {
-        // `--json` is the headless output flag; with `--version` it selects the
-        // build identity document (doc/API.md, CLI surface).
-        var out: std.Io.Writer.Allocating = .init(allocator);
-        defer out.deinit();
-        const info = version_info.BuildInfo.fromOptions(build_options);
-        const render: *const fn (*std.Io.Writer, []const u8, version_info.BuildInfo) std.Io.Writer.Error!void =
-            if (config.json_output)
-                version_info.writeJson
-            else if (config.verbose)
-                version_info.writeText
-            else
-                version_info.writeShort;
-        render(&out.writer, VERSION, info) catch |err| {
-            std.debug.print("error: cannot render --version ({s})\n", .{@errorName(err)});
-            std.process.exit(1);
-        };
-        dumpWrite(out.written());
-        return;
-    }
-
     // The state root, after `--version` (which needs no state) and before
     // anything that reads or writes some.
     config.state_root = hostStateRoot() catch std.process.exit(2);
@@ -277,13 +309,17 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         std.process.exit(checkProviders(allocator));
     }
 
-    if (teamwork_request == null) {
-        if (frontend.vtable.refuse(&config)) |refusal| {
-            std.debug.print("error: {s}\n", .{refusal});
+    const mode = sessionMode(config);
+    const interactive_tui = mode == .interactive;
+    if (teamwork_request == null and mode != null) {
+        if (frontend.unsupportedSession) |refusalText| {
+            std.debug.print("error: {s}\n", .{refusalText(mode.?)});
             std.process.exit(2);
         }
     }
-    if (interactiveRepl(config)) frontend.vtable.offerUpdate(init, allocator, config.state_root);
+    if (frontend.offerUpdate) |offer| {
+        if (interactive_tui) offer(init, allocator, config.state_root);
+    }
 
     // --- <state root>/.env (#486) ---
     // The install's local configuration, read once: a layer below the process
@@ -292,7 +328,7 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     var local_config = loadLocalConfig(init.gpa, allocator, config.state_root);
     defer local_config.deinit();
     // The TUI gets its warning in the log, once it owns the terminal (below).
-    const tui_owns_stderr = interactiveRepl(config) and !config.verbose and platform_term.isatty(2);
+    const tui_owns_stderr = interactive_tui and !config.verbose and platform_term.isatty(2);
     if (!tui_owns_stderr) warnLocalConfig(allocator, &local_config, .stderr);
 
     // --- provider 选择 ---
@@ -325,7 +361,7 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         .gpa = init.gpa,
         .session = &startup_metask,
     } else null;
-    const stops_unbound = !(config.dump_prompt or config.dump_plugins) and !(interactiveRepl(config) and platform_term.isatty(0));
+    const stops_unbound = !(config.dump_prompt or config.dump_plugins) and !(interactive_tui and platform_term.isatty(0));
     var stored_list: ?MetaskList = null;
     if (startup_facts.stored_default == .unresolved) if (lookUpStoredDefault(allocator, config, metask_search)) |stored| switch (stored.lookup) {
         .found => |list| stored_list = list,
@@ -396,6 +432,12 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         applyStoredLoginSelection(allocator, &config) catch |err| {
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
         };
+    }
+    if (stops_unbound and !config.model_explicit and !preset_applied and !metask_legacy_requested and startup_facts.metask_session and
+        std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask"))
+    {
+        applyStoredLoginSelection(allocator, &config) catch {};
+        if (!config.model_explicit) routing.failNoModelChosen();
     }
     const requested_base_url = config.base_url;
     const infer_metask_gateway = requested_base_url == null and !metask_legacy_requested;
@@ -483,17 +525,32 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     // **必须在 App.init 之前**:init 期的 warn/err(如 KG 降级告警)否则抢在 gate 前直接打进终端,
     // 留在 TUI 上方成残行,且超宽行在 strict-autowrap 终端还会折行挤歪整屏。
     // 非 TUI 模式(teammate/serve/web/resume/headless/dump)无渲染流,保留 stderr 日志。
-    const interactive_tui = interactiveRepl(config);
     const quiet_stderr = interactive_tui and !config.verbose and platform_term.isatty(2);
     if (quiet_stderr) log.setStderrEnabled(false);
-    frontend.vtable.startKernel(allocator, &config, quiet_stderr);
+    const terminal = frontend.terminal;
+    if (terminal) |ui| {
+        const preview = @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+        ui.startKernel(.{
+            .state_dir = config.state_root,
+            .sessions_dir = config.sessions_root,
+            .verbose = config.verbose,
+            .quiet_stderr = quiet_stderr,
+            .preview = preview.features(),
+            .session = if (mode != null) .{
+                .enable_teams = config.agent_teams,
+                .progress_updates = config.progress_updates,
+            } else null,
+        });
+    } else {
+        configureNativeKernel(config.state_root);
+    }
     if (quiet_stderr) warnLocalConfig(allocator, &local_config, .log);
     // The REPL shows its prompt while MCP servers connect and TinyKG comes
     // up, and joins both before its first request. The REPL, --web and serve
     // run on an AgentCore Session, which connects the configured MCP servers
     // itself; every other frontend waits for them in App.init.
     if (interactive_tui) config.kg_connect = .first_request;
-    if (interactive_tui or config.web_port != null or config.serve_port != null) config.mcp_connect = .disabled;
+    if (mode != null) config.mcp_connect = .disabled;
 
     // Introspection builds the same App/Plugin snapshot but cannot issue a
     // provider request, so it neither requires credentials nor consumes the
@@ -783,16 +840,17 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         .command_line_base_url = if (baseUrlFollowsFlag(config.base_url, command_line_base_url)) command_line_base_url else null,
         .handed_key = if (start_key_from_flag and unbound == null) api_key else null,
     };
-    frontend.vtable.beforeApp(frontend.ctx, gpa, allocator, &config, quiet_stderr);
+    const interactive = if (interactive_tui) terminal else null;
+    if (interactive) |ui| ui.beforeApp(ui.ctx, gpa, allocator, config.state_root, config.no_theme, quiet_stderr);
     const app = app: {
-        errdefer frontend.vtable.abandon(frontend.ctx);
+        errdefer if (interactive) |ui| ui.abandon(ui.ctx);
         break :app try app_mod.App.initWithOptions(gpa, init.io, config, api_key, init_options);
     };
     defer app.deinit();
-    frontend.vtable.afterApp(frontend.ctx, gpa, app, &config);
-
+    if (interactive) |ui| ui.afterApp(ui.ctx, gpa, app.stateRoot());
+    if (terminal) |ui| @atomicStore(?*const fn () void, &app_mod.interrupt_listener, ui.interrupt, .seq_cst);
     app.installSigintHandler() catch |err| {
-        frontend.vtable.abandon(frontend.ctx);
+        if (interactive) |ui| ui.abandon(ui.ctx);
         return err;
     };
 
@@ -838,13 +896,18 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         std.process.exit(code);
     }
 
-    // `GET /health` reports exactly what `--version` prints (#251). The
-    // buffer lives in this frame, which every serving path below leaves only
-    // through std.process.exit.
-    var version_buffer: [version_info.MAX_VERSION_LEN]u8 = undefined;
-    const running_version = version_info.fullVersion(&version_buffer, VERSION, version_info.BuildInfo.fromOptions(build_options));
-
-    frontend.vtable.host(frontend.ctx, app, gpa, &config, api_key, running_version);
+    if (terminal) |ui| {
+        if (config.serve_port == null or config.serve_sessions != 0) {
+            var buf: [256]u8 = undefined;
+            if (sessionOpenFailure(app, &buf)) |reason| {
+                ui.abandon(ui.ctx);
+                sessionFailure(app, "open", reason);
+            }
+        }
+        if (config.serve_port orelse config.web_port) |port| {
+            std.process.exit(runService(ui, app, &config, api_key, port));
+        }
+    }
 
     // U8:`--resume-response <json>` → 恢复挂起的 session(read suspend.json→resumeRun),不进 REPL。
     if (config.resume_response) |resp| {
@@ -868,7 +931,79 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         std.process.exit(code);
     }
 
-    try frontend.vtable.interact(frontend.ctx, app, gpa, &config);
+    const ui = terminal orelse return error.NoPrompt;
+    const resumed = if (config.resume_session != null)
+        app.resumePersistedConversation() catch |err| {
+            ui.abandon(ui.ctx);
+            var buf: [256]u8 = undefined;
+            const reason = switch (err) {
+                error.SessionAlreadyOpen => app.describeTranscriptConflict(&buf),
+                error.UnsupportedTranscriptFormat => app.transcript_format_unsupported orelse resumeLoadFailure(err),
+                else => resumeLoadFailure(err),
+            };
+            sessionFailure(app, "resume", reason);
+        }
+    else
+        null;
+    try ui.interact(ui.ctx, app.terminalSession(), gpa, resumed);
+}
+
+fn sessionOpenFailure(app: *const app_mod.App, buf: []u8) ?[]const u8 {
+    if (app.transcript_conflict != null) return app.describeTranscriptConflict(buf);
+    if (app.transcript_format_unsupported) |msg| return msg;
+    if (app.transcript_meta_error) |err| return resumeLoadFailure(err);
+    return null;
+}
+
+fn sessionFailure(app: *app_mod.App, operation: []const u8, reason: []const u8) noreturn {
+    std.debug.print("error: cannot {s} session {s}: {s}\n", .{ operation, app.session_id.asSlice(), reason });
+    app.deinit();
+    std.process.exit(1);
+}
+
+fn resumeLoadFailure(err: anyerror) []const u8 {
+    if (err == error.WithdrawnDocumentBlock) return "this session contains a PDF document block from the withdrawn " ++
+        "first-class document input; it cannot be resumed faithfully by this build";
+    if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry, or copy/fork the session to a new id";
+    if (err == error.UnsupportedTranscriptFormat) return "saved session uses a newer format version than this build supports; upgrade before continuing";
+    if (err == error.MetaTooLarge) return "saved session meta.json exceeds the 1 MiB safety limit and cannot be opened for writing";
+    if (err == error.InvalidMeta) return "saved session meta.json is invalid or corrupted and cannot be opened for writing";
+    return @errorName(err);
+}
+
+fn runService(ui: Frontend.Terminal, app: *app_mod.App, config: *const types.Config, api_key: []const u8, port: u16) u8 {
+    const log = @import("metacodes-base").util.log;
+    var version_buffer: [version_info.MAX_VERSION_LEN]u8 = undefined;
+    const version = version_info.fullVersion(&version_buffer, VERSION, version_info.BuildInfo.fromOptions(build_options));
+    const surface = web_surface.fromConfig(config, port, version);
+    if (config.serve_port != null and (config.serve_sessions != null or config.uds_path != null)) {
+        const initial = config.serve_sessions orelse 1;
+        const pool = app_mod.SessionFactory.takePool(std.heap.c_allocator, .{ .config = config.*, .api_key = api_key }, app, initial > 0) catch |err| {
+            log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
+            return 1;
+        };
+        return ui.host(.{ .multi = .{
+            .pool = pool,
+            .initial = initial,
+            .max_sessions = web_surface.sessionCap(config.*),
+            .uds_path = config.uds_path,
+        } }, surface) catch |err| {
+            log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
+            return 1;
+        };
+    }
+
+    defer app.deinit();
+    if (config.serve_port != null) {
+        return ui.host(.{ .daemon = app.sessionHost() }, surface) catch |err| {
+            log.err("daemon", "serve failed: {s}", .{@errorName(err)});
+            return 1;
+        };
+    }
+    return ui.host(.{ .web = app.sessionHost() }, surface) catch |err| {
+        log.err("web", "web session failed: {s}", .{@errorName(err)});
+        return 1;
+    };
 }
 
 pub const teamwork_mcp_host: ?teamwork_command.McpHost = .{ .serveFn = serveTeamworkMcp };
@@ -889,8 +1024,23 @@ pub fn lookUpStoredDefault(allocator: std.mem.Allocator, config: types.Config, m
     return routing.lookUpStoredDefault(allocator, config, metask, invokedCommand);
 }
 pub const keptMetaskList = routing.keptMetaskList;
-pub const metaskGatewayDefault = routing.metaskGatewayDefault;
-pub const forgetStoredDefault = routing.forgetStoredDefault;
+pub fn prepareLogout(arena: std.mem.Allocator, io: std.Io, state_dir: []const u8, provider: []const u8) ?[]const u8 {
+    if (!std.ascii.eqlIgnoreCase(provider, "metask")) return null;
+    return routing.metaskGatewayDefault(arena, io, state_dir);
+}
+
+pub fn finishMetaskLogout(arena: std.mem.Allocator, state_dir: []const u8, gateway_default: ?[]const u8, default_cleared: bool) provider_keys.MetaskLogout {
+    const variable = "METASK_API_KEY";
+    var result: provider_keys.MetaskLogout = .{
+        .default_cleared = default_cleared or (if (gateway_default) |pin| routing.forgetStoredDefault(arena, state_dir, pin) else false),
+        .shell_key = routing.nonEmptyEnv(variable) != null,
+    };
+    var local = configuration.localVariable(arena, state_dir, variable) orelse return result;
+    defer local.deinit();
+    if (local.get(variable) != null) result.local_key_path = arena.dupe(u8, local.path) catch null;
+    return result;
+}
+
 const UnavailablePreset = routing.UnavailablePreset;
 const unavailableDefaultAlert = routing.unavailableDefaultAlert;
 const unavailablePresetAlert = routing.unavailablePresetAlert;
@@ -909,7 +1059,28 @@ fn metaskKeySource(oauth_first: bool, local_key: bool, login: startup_view.Login
     return null;
 }
 
-pub fn loginPreview(arena: std.mem.Allocator, state_dir: []const u8, local: *const state_env_mod.Loaded, login: startup_view.Login) !startup_view.Preview {
+pub fn loginConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, state_dir: []const u8) !provider_keys.LoginConfig {
+    const Config = struct {
+        arena: std.mem.Allocator,
+        state_dir: []const u8,
+        local: state_env_mod.Loaded,
+
+        fn preview(ctx: *anyopaque, login: startup_view.Login) !startup_view.Preview {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return loginPreview(self.arena, self.state_dir, &self.local, login);
+        }
+
+        fn close(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.local.deinit();
+        }
+    };
+    const config = try arena.create(Config);
+    config.* = .{ .arena = arena, .state_dir = state_dir, .local = loadLocalConfig(gpa, arena, state_dir) };
+    return .{ .ctx = config, .overrides = configuration.localOverrides(&config.local), .preview = Config.preview, .close = Config.close };
+}
+
+fn loginPreview(arena: std.mem.Allocator, state_dir: []const u8, local: *const state_env_mod.Loaded, login: startup_view.Login) !startup_view.Preview {
     var config: types.Config = .{ .state_root = state_dir };
     applyAuthPrecedenceEnv(&config);
     const inputs = routing.prepareStartup(arena, &config, local, .status);
@@ -1232,13 +1403,19 @@ fn printNextStep(app: *app_mod.App, allocator: std.mem.Allocator, failure: *cons
     std.debug.print("{s}\n", .{line});
 }
 
+fn sessionMode(config: types.Config) ?SessionMode {
+    if (config.serve_port != null) return .serve;
+    if (config.web_port != null) return .web;
+    if (config.resume_response != null or config.prompt != null or
+        config.teammate_name.len > 0 or config.dump_prompt or config.dump_plugins) return null;
+    return .interactive;
+}
+
 /// Whether this run ends in the interactive REPL (`repl.run`): no daemon,
 /// web, headless, resumed-suspension, teammate or dump frontend was asked
 /// for. Only that frontend shows a prompt before its MCP servers connect.
 pub fn interactiveRepl(config: types.Config) bool {
-    return config.serve_port == null and config.web_port == null and
-        config.resume_response == null and config.prompt == null and
-        config.teammate_name.len == 0 and !config.dump_prompt and !config.dump_plugins;
+    return sessionMode(config) == .interactive;
 }
 
 /// Write pipeable command output directly to stdout, without routing it through

@@ -18,7 +18,7 @@ const cc = @import("cc");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
-const App = cc.app_module.App;
+const App = @import("metacodes-runner").app_root.App;
 const Vendor = core.api_dialect.Vendor;
 
 const OPENAI_END_TURN_SSE =

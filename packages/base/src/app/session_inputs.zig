@@ -60,8 +60,15 @@ pub const PermissionRules = struct {
 pub const Permissions = struct {
     ctx: *anyopaque,
     snapshot: *const fn (*anyopaque, std.mem.Allocator) Error!PermissionRules,
+    remembered_count: ?*const fn (*anyopaque) usize = null,
 
     pub const Error = error{ OutOfMemory, InvalidRule, ResourceLimit };
+
+    pub fn alwaysComesBack(writes_settings_file: bool, home: []const u8, write_root: []const u8, read_root: ?[]const u8) bool {
+        const project = read_root orelse return false;
+        if (!writes_settings_file or home.len == 0) return false;
+        return std.mem.eql(u8, write_root, project);
+    }
 };
 
 pub const RequestOverrides = struct {
@@ -87,7 +94,56 @@ pub const Policy = struct {
     host_command: []const u8,
 };
 
+pub const Worktree = struct {
+    state_root: []const u8,
+    repo_root: []const u8,
+};
+
+pub const StallGate = enum { host_default, enforce, observe, off };
+
+pub const TurnPolicy = struct {
+    pub const Mode = enum { enforce, observe };
+    pub const Check = struct { command: []const u8, mode: Mode, max_continuations: ?u8 };
+    pub const Verifier = struct { mode: Mode, model: ?[]const u8 };
+    pub const Cadence = struct { observe: bool, first: ?u32, second: ?u32 };
+
+    check_gate: ?Check = null,
+    isolated_verifier: ?Verifier = null,
+    learning_turn: ?Mode = null,
+    test_integrity: ?Mode = null,
+    stall_gate: StallGate = .host_default,
+    delivery_cadence: ?Cadence = null,
+    progress_updates: bool = true,
+    progress_updates_observe: bool = false,
+};
+
+pub const Turn = struct {
+    pub const Model = struct {
+        provider: []const u8,
+        model: []const u8,
+        permission_mode: []const u8,
+        max_input_tokens: u64,
+        max_output_tokens: u64,
+    };
+
+    model: Model,
+    policy: TurnPolicy,
+};
+
+pub const Launch = struct {
+    workspace: Workspace,
+    route: Route,
+    skills: Skills,
+    permissions: Permissions,
+    mode: PermissionMode,
+    policy: Policy,
+    configured_mcp: bool,
+    stall_gate: StallGate,
+    worktree: ?Worktree,
+};
+
 pub const Updates = struct {
+    teammate_launch: ?*const fn (*anyopaque) ?Launch = null,
     ctx: *anyopaque,
     refresh_route: *const fn (*anyopaque) Routing,
     record_mode: *const fn (*anyopaque, PermissionMode) void,
@@ -99,6 +155,8 @@ pub const Updates = struct {
         route: Route,
         tiers: ?Tiers,
         refresh_error: ?anyerror,
+        credential_changed: bool = false,
+        provider_profile: ?[]const u8 = null,
     };
 
     pub const SkillUpdate = struct {

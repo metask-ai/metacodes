@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const harness = @import("harness");
@@ -101,7 +102,7 @@ const Fixture = struct {
     autostart_guard: EnvGuard,
     server: *harness.MockServer,
     previous_cwd: []u8,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn setup(self: *Fixture, responses: []const []const u8, settings: []const File) !void {
         const a = std.testing.allocator;
@@ -148,7 +149,7 @@ const Fixture = struct {
 
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Fixture) void {
@@ -304,7 +305,9 @@ test "L2 skillOverrides: listing, admission, and a /skills change reach the requ
         // The plain `/skills` report names every non-default state.
         var out: std.Io.Writer.Allocating = .init(a);
         defer out.deinit();
-        try cc.repl_loop.writeSkillsReport(&out.writer, app);
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try cc.repl_loop.writeConfigReport(&out.writer, try app.configReport(scratch.allocator(), .skills));
         try expectContains(out.written(), "/alpha\x1b[0m \x1b[2m(user · off)");
         try expectContains(out.written(), "/beta\x1b[0m \x1b[2m(user · name-only)");
         try expectContains(out.written(), "/gamma\x1b[0m \x1b[2m(user)");

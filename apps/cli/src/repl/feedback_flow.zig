@@ -9,10 +9,8 @@ const max_error_reports: usize = 16;
 
 pub const Context = struct {
     root: []const u8,
-    model: []const u8,
-    provider: ?[]const u8,
-    session: SessionId,
-    dir: ?[]const u8,
+    labels: @import("metacodes-base").app.session_host.Interaction.ModelLabels,
+    frontend: *@import("foreground.zig").Frontend,
 };
 
 pub const Step = enum { idle, suggestion_text, bug_description, bug_attach, bug_confirm, bug_export };
@@ -91,13 +89,16 @@ pub const Flow = struct {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
+        const session = ctx.frontend.session();
+        const dir = if (attach and ctx.frontend.standsIn() == .none) session.sessionDirectory() catch null else null;
+        defer if (dir) |path| session.gpa.free(path);
         const json = std.json.Stringify.valueAlloc(arena, .{
             .kind = kind,
             .description = description,
-            .model = ctx.model,
-            .provider = ctx.provider,
-            .session_id = if (attach) ctx.session.asSlice() else null,
-            .session_dir = if (attach) ctx.dir else null,
+            .model = ctx.labels.model,
+            .provider = ctx.labels.provider,
+            .session_id = if (attach) session.session_id else null,
+            .session_dir = dir,
         }, .{}) catch return self.fail("out of memory");
         self.draft = feedback.Draft.open(self.gpa, ctx.root, json) catch |err| return self.fail(@errorName(err));
         if (attach) {
@@ -178,13 +179,13 @@ pub const Flow = struct {
         cmd_output.print("{s}Feedback could not be prepared: {s}{s}\n", .{ session_theme.theme.danger, why, session_theme.theme.reset });
     }
 
-    pub fn reportModelError(self: *Flow, ctx: Context, session_id: []const u8, failure: ?sdk.protocol.ModelError) void {
-        self.enterSession(SessionId.fromSlice(session_id) orelse ctx.session);
+    pub fn reportModelError(self: *Flow, ctx: Context, failure: ?sdk.protocol.ModelError) void {
+        self.enterSession(SessionId.fromSlice(ctx.frontend.session().session_id) orelse SessionId.single);
         if (reportsEnabled()) send_report: {
             const json = std.json.Stringify.valueAlloc(self.gpa, .{
                 .kind = "error",
-                .model = ctx.model,
-                .provider = ctx.provider,
+                .model = ctx.labels.model,
+                .provider = ctx.labels.provider,
                 .diagnostics = .{
                     .stop_reason = "api_error",
                     .category = if (failure) |f| @tagName(f.category) else null,

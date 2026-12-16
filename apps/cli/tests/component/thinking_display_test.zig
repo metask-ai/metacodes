@@ -1,7 +1,8 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
-const Native = @import("../helpers/tui_native.zig");
+const App = @import("metacodes-runner").app_root.App;
+const Native = @import("tui_native.zig");
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -69,7 +70,7 @@ const Fixture = struct {
     guards: [4]EnvGuard,
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    app: *cc.app_module.App,
+    app: *App,
     server: *harness.MockServer,
 
     fn init(self: *Fixture, bodies: []const []const u8) !void {
@@ -101,7 +102,7 @@ const Fixture = struct {
         try std.testing.expect(config.parse_error == null);
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn restoreEnv(self: *Fixture) void {

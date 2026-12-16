@@ -503,9 +503,17 @@ grep -q "BOUND_OK" <<<"$bound_out" || fail "queue bound checks did not finish: $
 
 stop_daemon "$TMP/multi.out"
 
+saved=("$TMP/state/projects"/*/"$A/meta.json")
+[[ ${#saved[@]} -eq 1 && -f "${saved[0]}" ]] || fail "expected one saved session A"
+future="$ROOT/tests/fixtures/saved_sessions/v2_future/meta.json"
+cp "$future" "${saved[0]}"
+expect_start_failure 1 "cannot open session $A: " "$TMP/future.out" \
+  "$BIN" serve 0 --session "$A" --sessions 1 --api-key test --base-url "$BASE_URL"
+grep -q 'format_version 2' "$TMP/future.out" || fail "missing saved format diagnostic"
+
 # ── #254: --sessions 0 starts empty; the cap answers 429 ────────────────────
 start_daemon "$TMP/zero.out" METACODES_WEB_TOKEN="$token" \
-  "$BIN" serve 0 --sessions 0 --max-sessions 1 --api-key test --base-url "$BASE_URL"
+  "$BIN" serve 0 --session "$A" --sessions 0 --max-sessions 1 --api-key test --base-url "$BASE_URL"
 wait_listening "$TMP/zero.out"
 url="$DAEMON_URL"
 check_health "$url" "$version" 0
@@ -518,5 +526,6 @@ grep -q '"ok":true' <<<"$("${CURL[@]}" "${auth[@]}" -X POST "$url/s/$D/message" 
   fail "/s/D/message not accepted"
 events_until '"run_done".*end_turn' "${auth[@]}" "$url/s/$D/events" >/dev/null || fail "D produced no run"
 stop_daemon "$TMP/zero.out"
+cmp "$future" "${saved[0]}" || fail "startup changed the unsupported session"
 
 echo "PASS: serve-multi e2e — /health, bearer token (HTTP) vs 0600 UDS, routing isolation, UDS list/message/attach/interrupt/respond/capabilities, per-session /state·/command, dynamic create/list/resume/destroy/restore (#254), --sessions 0 and the 429 cap, the 64-item queue bound over HTTP and UDS (#447), SIGINT shutdown"

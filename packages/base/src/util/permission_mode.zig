@@ -24,3 +24,10 @@ pub const PermissionMode = enum(u8) {
     /// @deprecated 用 bypass_permissions
     bypass = 7,
 };
+
+pub fn nextInteractive(mode: PermissionMode) PermissionMode {
+    return switch (mode) {
+        .default, .prompt => .accept_edits,
+        .accept_edits, .auto, .dont_ask, .bypass_permissions, .bypass => .default,
+    };
+}

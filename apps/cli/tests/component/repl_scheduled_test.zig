@@ -1,5 +1,6 @@
 const std = @import("std");
 const cc = @import("cc");
+const app_mod = @import("metacodes-runner").app_root;
 const sdk = @import("agentcore-sdk");
 const abi = @import("agentcore-abi");
 const harness = @import("harness");
@@ -211,7 +212,7 @@ test "L2 REPL loop driver: blockers preserve the count, failed starts consume an
     var queue = cc.repl_msg_queue.MsgQueue.init(a);
     defer queue.deinit();
     var abort = AbortSignal.init();
-    const config = cc.parseArgsForTest(&.{"metacodes"}, fixture.arena.allocator());
+    const config = app_mod.turnPolicy(&cc.parseArgsForTest(&.{"metacodes"}, fixture.arena.allocator()));
     const bindings: policy.Bindings = .{
         .journal_available = true,
         .evaluation = null,

@@ -10,7 +10,7 @@ const ppaths = @import("platform").paths;
 pub const vterm = @import("vterm.zig");
 
 pub const RenderRegion = cc.tui_render_region.RenderRegion;
-pub const App = cc.app_module.App;
+const App = @import("metacodes-runner").app_root.App;
 
 const EnvGuard = struct {
     gpa: std.mem.Allocator,
@@ -47,6 +47,10 @@ pub const AppFixture = struct {
     }
 
     pub fn create(gpa: std.mem.Allocator) !*AppFixture {
+        return createWithArgs(gpa, &.{ "metacodes", "--permission", "bypassPermissions" });
+    }
+
+    pub fn createWithArgs(gpa: std.mem.Allocator, argv: []const [*:0]const u8) !*AppFixture {
         const self = try gpa.create(AppFixture);
         errdefer gpa.destroy(self);
         self.gpa = gpa;
@@ -66,8 +70,7 @@ pub const AppFixture = struct {
         self.guards[2] = try EnvGuard.set(gpa, "METACODES_KG_AUTOSTART", "0");
         errdefer self.guards[2].restore();
 
-        const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions" };
-        const config = cc.parseArgsForTest(&argv, arena);
+        const config = cc.parseArgsForTest(argv, arena);
         if (config.parse_error != null) return error.TestUnexpectedResult;
         self.io_rt = @import("platform").signal.threadedIo(arena, .{});
         errdefer self.io_rt.deinit();

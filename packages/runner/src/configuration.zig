@@ -15,8 +15,6 @@ const provider_profile = @import("metacodes-internal").provider.profile;
 const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
 const oauth_exchange_mod = @import("metacodes-internal").api.oauth_exchange;
 
-pub const resolvePreview = @import("metacodes-internal").core.file_config.resolvePreview;
-
 const probe = @import("metacodes-base").app.mcp_probe;
 const mcp_startup = @import("metacodes-internal").mcp.startup;
 const paths = @import("metacodes-internal").platform.paths;
@@ -451,13 +449,6 @@ fn localOverride(ctx: *const anyopaque, _: std.mem.Allocator, aliases: []const K
 pub fn sessionOverride(arena: std.mem.Allocator, root: []const u8, fallback: ?provider_credential.EnvLookup, aliases: []const KeyEnv) ?keys.Override {
     const source = keySource(aliases, fallback, .any) orelse return null;
     return .{ .name = source.name, .path = if (source.local) localConfigPath(arena, root) else null };
-}
-
-pub fn storedKeyOverride(id: []const u8, sources: []const startup_view.KeySources, local: *const state_env_mod.Loaded) ?startup_view.KeySource {
-    for (sources) |source| {
-        if (std.mem.eql(u8, source.id, id)) return keySource(source.key.env, local.lookup(), .any);
-    }
-    return null;
 }
 
 pub fn localVariable(allocator: std.mem.Allocator, root: []const u8, name: []const u8) ?state_env_mod.Loaded {

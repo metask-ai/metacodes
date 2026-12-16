@@ -17,12 +17,10 @@ const dumpWrite = startup.dumpWrite;
 const hostRoot = configuration.hostRoot;
 const localConfigAllowlist = configuration.localConfigAllowlist;
 
-pub const StartKernel = *const fn (state_dir: []const u8) bool;
-
 const feedback_reproduce = @import("feedback_reproduce.zig");
 const KernelCommand = @import("metacodes-internal").kernel_command.KernelCommand;
 
-pub fn run(init: std.process.Init, allocator: std.mem.Allocator, directories: launch.Directories, start_kernel: StartKernel) ?u8 {
+pub fn run(init: std.process.Init, allocator: std.mem.Allocator, directories: launch.Directories) ?u8 {
     var args = launch.argsIter(init);
     defer args.deinit();
     _ = args.next();
@@ -34,7 +32,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, directories: la
     const explicit_state_dir: ?[]const u8 = if (directories.state_dir != null) state_dir else null;
     const explicit_sessions_dir: ?[]const u8 = if (directories.sessions_dir != null) sessions_dir else null;
     const command_name = startup.invokedCommand(allocator);
-    if (!start_kernel(state_dir)) return 2;
+    startup.configureNativeKernel(state_dir);
     return switch (command) {
         .doctor => runDoctor(&args, allocator, init.io),
         .feedback => feedback_reproduce.run(&args, allocator, init.io, state_dir, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name),

@@ -148,6 +148,7 @@ pub struct SessionInfo {
     pub unbound: Option<String>,
     pub started_without_metask_sign_in: bool,
     pub first_start: bool,
+    pub model_choice_pending: bool,
     pub notices: Vec<String>,
     pub banner_alerts: Vec<String>,
     pub config_problems: Option<String>,
@@ -496,7 +497,7 @@ pub trait Kernel {
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
         None
     }
-    fn kill_background_shells(&mut self) -> Result<usize, String> {
+    fn kill_background_jobs(&mut self) -> Result<usize, String> {
         Err("Unsupported".to_string())
     }
     fn update_permission_rules(&mut self, _rules: &PermissionRules) -> Result<(), String> {

@@ -39,7 +39,7 @@ pub const InputHost = struct {
     ctx: *anyopaque,
     picker: *const fn (*anyopaque, *RenderRegion, PickerAction) ?[]const u8,
     persists: bool,
-    remember: *const fn (*anyopaque, []const u8, PermissionChoice) void,
+    permission_memory: @import("../../permission_choice.zig").Memory,
     fallback: InputControl,
 };
 
@@ -461,7 +461,7 @@ pub const TuiBackend = struct {
             const th = if (self.theme) |t| t.* else theme_mod.dark;
             break :prompt perm_dialog.promptLoop(snap.alloc, th, snap.fd, 2, tool, args, hard, host.persists) orelse .deny_once;
         };
-        host.remember(host.ctx, tool, choice);
+        host.permission_memory.remember(host.permission_memory.ctx, tool, choice);
         return choice;
     }
 

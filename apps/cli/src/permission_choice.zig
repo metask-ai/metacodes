@@ -3,6 +3,11 @@ const protocol = @import("agentcore-sdk").protocol;
 
 pub const PermissionChoice = @import("metacodes-base").wire_v1.PermissionChoice;
 
+pub const Memory = struct {
+    ctx: *anyopaque,
+    remember: *const fn (*anyopaque, []const u8, PermissionChoice) void,
+};
+
 fn offered(request: protocol.PermissionRequest, choice: protocol.PermissionChoice) bool {
     return std.mem.indexOfScalar(protocol.PermissionChoice, request.responses, choice) != null;
 }

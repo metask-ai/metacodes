@@ -654,6 +654,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             return;
         }
     }
+    if (config.show_version) return;
     // `--image` 只在 headless prompt 模式(-p/--print/stdin `-`)消费;其它任何模式
     // (TUI/serve/web/dump)静默忽略违背 issue #10"图绝不静默丢"铁律与 flag 面
     // fail-closed 契约。统一在 parse 尾部拒绝(parseArgsForTest 可测)。
@@ -721,7 +722,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             setParseError(config, allocator, "--model-display-name requires -p/--print (headless mode) or --dump-prompt", .{});
         } else if (config.process_plugin_dirs != null and !config.dump_plugins) {
             setParseError(config, allocator, "--process-plugin-dir requires -p/--print (headless mode) or --dump-plugins", .{});
-        } else if (config.json_output and !config.show_version and !config.dump_plugins and !config.check_providers) {
+        } else if (config.json_output and !config.dump_plugins and !config.check_providers) {
             setParseError(config, allocator, "--json requires -p/--print (headless mode), --version, --dump-plugins, or --check-providers", .{});
         }
     }
@@ -1010,4 +1011,45 @@ test "web and serve modes reject all 14 unforwarded run-policy gate flags" {
             try expectParseErrorContains(argv.items, expected);
         }
     }
+}
+
+test "--version probes accept valid headless and gate flags while rejecting unknown flags and bad values" {
+    const probed = [_][*:0]const u8{
+        "--verification-final-gate",
+        "--requirement-ledger",
+        "--test-integrity",
+        "--delivery-cadence",
+        "--stall-gate",
+        "--preview=execute_code",
+        "--preview=comment_guard",
+        "--harnessmm",
+        "--preview=teamwork",
+        "--verification-checkpoint",
+        "--verification-final-observe",
+        "--requirement-ledger-observe",
+        "--lsp",
+        "--no-lsp",
+        "--stream-json",
+        "--suspendable",
+        "--check-gate",
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (probed) |flag| {
+        const before = [_][*:0]const u8{ "metacodes", flag, "--version" };
+        const c1 = parseArgsForTest(&before, a, noopHelp);
+        try std.testing.expect(c1.parse_error == null);
+        try std.testing.expect(c1.show_version);
+
+        const after = [_][*:0]const u8{ "metacodes", "--version", flag };
+        const c2 = parseArgsForTest(&after, a, noopHelp);
+        try std.testing.expect(c2.parse_error == null);
+        try std.testing.expect(c2.show_version);
+    }
+
+    try expectParseErrorContains(&.{ "metacodes", "--not-a-real-bench-feature", "--version" }, "unknown flag '--not-a-real-bench-feature'");
+    try expectParseErrorContains(&.{ "metacodes", "--version", "--not-a-real-bench-feature" }, "unknown flag '--not-a-real-bench-feature'");
+    try expectParseErrorContains(&.{ "metacodes", "--preview=not_a_real_bench_feature", "--version" }, "not_a_real_bench_feature");
+    try expectParseErrorContains(&.{ "metacodes", "--max-tokens", "bogus", "--version" }, "invalid value 'bogus' for --max-tokens");
 }

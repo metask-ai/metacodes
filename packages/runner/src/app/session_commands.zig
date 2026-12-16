@@ -1,6 +1,7 @@
 const std = @import("std");
 const App = @import("../app.zig").App;
-const Updates = @import("metacodes-base").app.session_inputs.Updates;
+const inputs = @import("metacodes-base").app.session_inputs;
+const Updates = inputs.Updates;
 const commands = @import("metacodes-base").app.session_commands;
 const models = @import("metacodes-base").app.session_models;
 const PermissionMode = @import("metacodes-base").util.permission_mode.PermissionMode;
@@ -92,6 +93,7 @@ fn stateRoot(ctx: *anyopaque) []const u8 {
 pub fn updates(app: *App) Updates {
     return .{
         .ctx = app,
+        .teammate_launch = teammateLaunch,
         .refresh_route = refreshRoute,
         .record_mode = recordMode,
         .cwd = cwd,
@@ -100,13 +102,25 @@ pub fn updates(app: *App) Updates {
     };
 }
 
+fn teammateLaunch(ctx: *anyopaque) ?inputs.Launch {
+    const app = session(ctx);
+    return if (app.config.agent_teams) app.sessionLaunch() else null;
+}
+
 fn refreshRoute(ctx: *anyopaque) Updates.Routing {
     const app = session(ctx);
     var failure: ?anyerror = null;
-    _ = app.refreshRouteCredential() catch |err| {
+    const changed = app.refreshRouteCredential() catch |err| blk: {
         failure = err;
+        break :blk false;
     };
-    return .{ .route = app.sessionRoute(), .tiers = app.sessionTiers(), .refresh_error = failure };
+    return .{
+        .route = app.sessionRoute(),
+        .tiers = app.sessionTiers(),
+        .refresh_error = failure,
+        .credential_changed = changed,
+        .provider_profile = app.config.provider_profile,
+    };
 }
 
 fn recordMode(ctx: *anyopaque, mode: PermissionMode) void {

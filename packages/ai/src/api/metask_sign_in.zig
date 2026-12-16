@@ -217,6 +217,13 @@ pub const Worker = struct {
         try self.startSignIn();
     }
 
+    pub fn adoptStored(self: *Worker, gateway_origin: []const u8, models_json: []const u8) error{ OutOfMemory, AlreadyStarted }!void {
+        if (self.currentState() != .idle) return error.AlreadyStarted;
+        self.gateway = try self.allocator.dupe(u8, gateway_origin);
+        self.models_json = try self.allocator.dupe(u8, models_json);
+        self.settle(.models_ready);
+    }
+
     fn begin(self: *Worker, from: State, to: State) error{AlreadyStarted}!void {
         if (self.state.cmpxchgStrong(@intFromEnum(from), @intFromEnum(to), .acq_rel, .acquire) != null) return error.AlreadyStarted;
     }

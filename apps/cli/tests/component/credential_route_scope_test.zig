@@ -37,10 +37,11 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const app_mod = @import("metacodes-runner").app_root;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
-const App = cc.app_module.App;
+const App = app_mod.App;
 const Slug = core.provider_ids.Slug;
 
 const SESSION_KEY = "fake-session-key-0001";
@@ -225,7 +226,7 @@ fn sentBearer(server: *harness.MockServer, index: usize, secret: []const u8) boo
 }
 
 /// Send one turn on whatever route the session is on now.
-fn waitTaken(app: *cc.app_module.App, comptime taken: fn (*cc.app_module.App) bool) !void {
+fn waitTaken(app: *app_mod.App, comptime taken: fn (*app_mod.App) bool) !void {
     var waited_ms: u32 = 0;
     while (!taken(app)) : (waited_ms += 5) {
         if (waited_ms > 20_000) return error.WaitTimedOut;
@@ -233,14 +234,14 @@ fn waitTaken(app: *cc.app_module.App, comptime taken: fn (*cc.app_module.App) bo
     }
 }
 
-fn loadApiKeyCatalog(app: *cc.app_module.App) !void {
+fn loadApiKeyCatalog(app: *app_mod.App) !void {
     app.ensureApiKeyCatalog();
-    try waitTaken(app, cc.app_module.App.takeApiKeyCatalog);
+    try waitTaken(app, app_mod.App.takeApiKeyCatalog);
 }
 
-fn pickApiKey(app: *cc.app_module.App, index: usize) !void {
+fn pickApiKey(app: *app_mod.App, index: usize) !void {
     try app.selectApiKeyForModels(index);
-    try waitTaken(app, cc.app_module.App.takeModelsRefresh);
+    try waitTaken(app, app_mod.App.takeModelsRefresh);
 }
 
 fn sendOneTurn(app: *App) !void {
@@ -583,15 +584,19 @@ fn deviceSessionApp(case: *Case, metask_origin: []const u8, io: std.Io) !*App {
     return deviceSessionAppOn(case, metask_origin, io, null);
 }
 
-fn deviceSessionAppOn(case: *Case, metask_origin: []const u8, io: std.Io, selected_offer: ?[]const u8) !*App {
-    try case.setEnv("RELAY_TOKEN", RELAY_KEY);
-    const now = core.util_time.nowUnix();
+fn storeDeviceLogin(case: *Case, metask_origin: []const u8, now: i64) !void {
     try case.storeOAuthLogin("metask", .{
         .access_token = METASK_ACCESS,
         .refresh_token = "fake-metask-refresh",
         .expires_in_seconds = 3600,
         .gateway_url = metask_origin,
     }, now);
+}
+
+fn deviceSessionAppOn(case: *Case, metask_origin: []const u8, io: std.Io, selected_offer: ?[]const u8) !*App {
+    try case.setEnv("RELAY_TOKEN", RELAY_KEY);
+    const now = core.util_time.nowUnix();
+    try storeDeviceLogin(case, metask_origin, now);
     try case.storeOAuthLogin("house-oauth", .{
         .access_token = OAUTH_ACCESS_1,
         .refresh_token = "fake-oauth-refresh-1",
@@ -736,6 +741,17 @@ test "L2 credential scope: a Metask sign-in stored for the session's gateway is 
     try std.testing.expect(app.oauth_session == null);
     try std.testing.expect(try app.refreshRouteCredential());
     try std.testing.expectEqualStrings("fake-metask-access-0011", app.api_key);
+
+    const updates = app.sessionUpdates();
+    try storeDeviceLogin(&case, metask_origin, now);
+    try std.testing.expectEqual(App.MetaskLoginAdoption.adopted, app.adoptMetaskLogin());
+    const changed = updates.refresh_route(updates.ctx);
+    try std.testing.expect(changed.refresh_error == null);
+    try std.testing.expect(changed.credential_changed);
+    try std.testing.expectEqualStrings(METASK_ACCESS, changed.route.binding.?.api_key);
+    const same = updates.refresh_route(updates.ctx);
+    try std.testing.expect(same.refresh_error == null);
+    try std.testing.expect(!same.credential_changed);
 }
 
 test "L2 credential scope: a gateway model served only on Chat Completions is listed on the Metask sign-in's Chat route alone" {
@@ -1502,12 +1518,12 @@ test "L2 credential scope: a locked default does not hide a live route change" {
     try std.testing.expect(sentBearer(relay, 0, RELAY_KEY));
     try case.tmp.dir.deleteFile(std.testing.io, "config.json.lock");
 
-    try std.testing.expect(app.runAlias("pin active").pin.result == .pinned);
+    try std.testing.expect(app.modelRoutes().runAlias("pin active").pin.result == .pinned);
     try case.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "runtime-selection.json", .data = "{" });
     const selected = picker.useSelector(app.modelRoutes(), "relay-model");
     try std.testing.expect(selected == .switched);
     try std.testing.expect(selected.switched.?.target == .session);
-    const alias = app.runAlias("use active").use.result.switched;
+    const alias = app.modelRoutes().runAlias("use active").use.result.switched;
     try std.testing.expect(alias.save_failure.?.target == .session);
     try case.tmp.dir.deleteFile(std.testing.io, "runtime-selection.json");
     try std.testing.expect(picker.useSelector(app.modelRoutes(), "relay-model").switched == null);

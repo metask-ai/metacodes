@@ -723,7 +723,7 @@ fn memory_edit_reports_what_the_editor_did() {
     });
     d.event(Event::Edited {
         target: EditTarget::Memory(path.clone()),
-        outcome: EditOutcome::Status(256),
+        outcome: EditOutcome::Status(3),
     });
     let text: String = d
         .state
@@ -741,7 +741,7 @@ fn memory_edit_reports_what_the_editor_did() {
     );
     assert!(
         text.contains(&format!(
-            "editor exited non-zero (rc=256); file is at:\n  {}",
+            "editor exited non-zero (rc=3); file is at:\n  {}",
             path.display()
         )),
         "{text}"

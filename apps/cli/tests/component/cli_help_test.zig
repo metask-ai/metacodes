@@ -76,9 +76,9 @@ test "subcommand help writes to stdout" {
     }
 }
 
-test "top-level help names the way to keep the built-in terminal interface" {
-    try expectHelp(&.{"--help"}, "  --zig-tui ");
-    try expectHelp(&.{"--help"}, "(env METACODES_TUI=zig)");
+test "top-level --help-all names the way to keep the built-in terminal interface" {
+    try expectHelp(&.{"--help-all"}, "  --zig-tui ");
+    try expectHelp(&.{"--help-all"}, "(env METACODES_TUI=zig)");
 }
 
 fn runCliInEmptyHome(a: std.mem.Allocator, home: []const u8, args: []const []const u8) !core.tools_common.SpawnOut {
@@ -151,13 +151,12 @@ test "top-level --help is concise, grouped, and omits internal evaluation flags"
         "  login ",
         "  logout ",
         "  --help-all ",
-        "  --zig-tui ",
-        "(env METACODES_TUI=zig)",
     }) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, result.stdout, needle) != null);
     }
 
     for ([_][]const u8{
+        "--zig-tui",
         "--verification-final-gate",
         "--delivery-cadence",
         "--harnessmm",
@@ -184,6 +183,7 @@ test "top-level --help-all prints full reference, works after valid flags, refus
         "Plugins, debugging & headless tools:",
         "Evaluation & harness gates (headless -p):",
         "--web ",
+        "--zig-tui ",
         "--verification-final-gate",
         "--delivery-cadence",
         "--harnessmm",

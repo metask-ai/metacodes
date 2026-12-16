@@ -500,6 +500,27 @@ pub fn fileInfo(fd: Fd) error{StatFailed}!FileInfo {
     };
 }
 
+pub const FileIdentity = extern struct {
+    volume: u64,
+    id: [16]u8,
+};
+
+pub fn regularFileIdentity(fd: Fd) error{StatFailed}!?FileIdentity {
+    const info = try fileInfo(fd);
+    if (!info.is_regular) return null;
+    if (!is_windows) return .{ .volume = info.device, .id = @bitCast(@as(u128, info.inode)) };
+
+    const raw = _get_osfhandle(fd);
+    if (raw == -1) return error.StatFailed;
+    const handle: std.os.windows.HANDLE = @ptrFromInt(@as(usize, @bitCast(raw)));
+    const FileIdInfo = 18;
+    var identity: FileIdentity = undefined;
+    if (GetFileInformationByHandleEx(handle, FileIdInfo, &identity, @sizeOf(FileIdentity)) == 0) return error.StatFailed;
+    return identity;
+}
+
+extern "kernel32" fn GetFileInformationByHandleEx(handle: std.os.windows.HANDLE, class: u32, info: *anyopaque, size: u32) callconv(.winapi) c_int;
+
 /// `_fstat64` keeps whole seconds; the handle's write time has 100 ns.
 fn windowsModifiedNs(fd: Fd) ?i128 {
     const raw = _get_osfhandle(fd);
@@ -1426,6 +1447,13 @@ pub fn pathKindNoFollow(path_z: [*:0]const u8) PathKind {
         }
         return if ((@as(u32, @intCast(st.mode)) & S_IFMT) == S_IFREG) .regular else .other;
     }
+}
+
+pub fn readLink(path_z: [*:0]const u8, buffer: []u8) ?[]const u8 {
+    if (is_windows) return null;
+    const count = std.c.readlink(path_z, buffer.ptr, buffer.len);
+    if (count < 0) return null;
+    return buffer[0..@intCast(count)];
 }
 
 test "pathKindNoFollow distinguishes missing regular directory and symlink" {

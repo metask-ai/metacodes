@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const harness = @import("harness");
@@ -69,7 +70,7 @@ const Fixture = struct {
     previous_cwd: []u8,
     root: []const u8,
     home: []const u8,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn setup(self: *Fixture, responses: []const []const u8, skills: []const []const u8) !void {
         const a = std.testing.allocator;
@@ -101,7 +102,7 @@ const Fixture = struct {
         self.previous_cwd = try core.util_fs.getCwd(a);
         try chdirTo(repo);
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Fixture) void {
@@ -182,6 +183,44 @@ fn toolResult(body: []const u8, id: []const u8) ![]const u8 {
 
 fn contains(haystack: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, haystack, needle) != null;
+}
+
+test "L2 the session finds a new skill even when watched metadata matches the last observation" {
+    var fixture: Fixture = undefined;
+    try fixture.setup(&.{FINAL_SSE}, &.{ "alpha", "beta" });
+    defer fixture.deinit();
+
+    const updates = fixture.app.sessionUpdates();
+    try fixture.writeSkill("gamma", "Run the new steps.");
+    const path = try std.fs.path.join(fixture.arena.allocator(), &.{ fixture.home, ".claude", "skills" });
+    for (fixture.app.skill_runtime.watch.?.roots) |*root| {
+        if (!std.mem.eql(u8, root.path, path)) continue;
+        root.seen.link = try pfs.statNoFollow(root.path.ptr);
+        break;
+    } else return error.MissingSkillRoot;
+    try std.testing.expect(updates.poll_skills(updates.ctx, false) != null);
+    try std.testing.expect(fixture.app.currentSkills().find("gamma") != null);
+    fixture.app.skill_reload_ms = 0;
+    try std.testing.expect(updates.poll_skills(updates.ctx, false) == null);
+}
+
+test "L2 an empty skill directory updates the watch without replacing the catalog or delaying SKILL.md" {
+    var fixture: Fixture = undefined;
+    try fixture.setup(&.{FINAL_SSE}, &.{"alpha"});
+    defer fixture.deinit();
+
+    const app = fixture.app;
+    const updates = app.sessionUpdates();
+    const snapshot = app.skill_runtime.currentSnapshot();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "home/.claude/skills/late");
+    try std.testing.expect(app.skill_runtime.sourcesChanged());
+    try std.testing.expect(updates.poll_skills(updates.ctx, false) == null);
+    try std.testing.expect(app.skill_runtime.currentSnapshot() == snapshot);
+    try std.testing.expect(updates.poll_skills(updates.ctx, true) != null);
+
+    try fixture.writeSkill("late", "Now available.");
+    try std.testing.expect(updates.poll_skills(updates.ctx, false) != null);
+    try std.testing.expect(app.currentSkills().find("late") != null);
 }
 
 test "L2 a skill added during a Run is told before the next request and the Skill tool runs it; the prefix stays the same" {

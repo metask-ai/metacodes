@@ -7,6 +7,7 @@ const abi = @import("agentcore-abi");
 const sdk = @import("agentcore-sdk");
 const core = @import("metacodes-core");
 const wire = sdk.types;
+const pfs = @import("platform").fs;
 
 const testing = std.testing;
 const MCP_AUTH_MOCK = "tests/_harness/mock_mcp_auth_server.py";
@@ -163,12 +164,12 @@ const Fixture = struct {
         try testing.expectEqual(wire.STATUS_OK, self.api.auth().submitLoginInput()(login, sdk.bytesView(input), &diagnostic));
     }
 
-    fn complete(self: *Fixture, login: *wire.LoginHandle, request: []const u8) !struct { code: u32, json: []const u8 } {
+    fn complete(self: *Fixture, login: *wire.LoginHandle, request: []const u8) !struct { code: u32, json: []const u8, message: []const u8 } {
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        defer self.api.bufferRelease()(&diagnostic);
         const code = self.api.auth().completeLogin()(login, sdk.bytesView(request), &out, &diagnostic);
-        return .{ .code = code, .json = try self.take(&out) };
+        const json = try self.take(&out);
+        return .{ .code = code, .json = json, .message = try self.take(&diagnostic) };
     }
 
     fn cancel(self: *Fixture, login: *wire.LoginHandle) !void {
@@ -392,4 +393,230 @@ test "L2 kernel login ABI: a Metask browser sign-in cancelled while a session is
 
     try testing.expectEqualStrings(before, try fixture.read("oauth/metask.json"));
     try testing.expectEqual(@as(usize, 0), site.requestCount());
+}
+
+const KEPT_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"glm-5-air\",\"max_input_tokens\":128000,\"max_tokens\":16000}]}";
+const CHOOSE_CONFIG = "{\"global_selection\":{\"target\":{\"kind\":\"auto_route\",\"selector\":\"c-model\"},\"scope\":\"global\"}}";
+
+test "L2 kernel login ABI: a stored Metask sign-in with its list kept lets a model be chosen: auth.json takes it, the session and the stored default stay as they were, nothing is sent" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.startCassette(&.{ KEPT_MODELS, KEPT_MODELS, KEPT_MODELS, KEPT_MODELS }, 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+
+    try storeSessionWithListing(&fixture, origin);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = CHOOSE_CONFIG });
+    const session_before = try fixture.read("oauth/metask.json");
+    const config_before = try fixture.read("config.json");
+    const requests_before = site.requestCount();
+
+    const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(login);
+    const listed = try fixture.settle(login);
+    try testing.expectEqualStrings("awaiting_completion", listed.get("state").?.string);
+    try expectContains(listed.get("models_json").?.string, "glm-5-air");
+
+    const done = try fixture.complete(login, "{\"action\":\"choose\",\"model\":\"glm-5\",\"effort\":null}");
+    try testing.expectEqual(wire.STATUS_OK, done.code);
+    try testing.expectEqualStrings("nothing_replaced", (try fixture.object(done.json)).get("replaced").?.string);
+
+    const auth = try fixture.read("auth.json");
+    try testing.expectEqualStrings("glm-5", (try authField(fixture.arena(), auth, "selected_model")).?.string);
+    try testing.expectEqualStrings(session_before, try fixture.read("oauth/metask.json"));
+    try testing.expectEqualStrings(config_before, try fixture.read("config.json"));
+    try testing.expectEqual(requests_before, site.requestCount());
+}
+
+test "L2 kernel login ABI: choosing a model the stored sign-in's list does not offer stores nothing" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.startCassette(&.{ KEPT_MODELS, KEPT_MODELS, KEPT_MODELS, KEPT_MODELS }, 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    try storeSessionWithListing(&fixture, origin);
+    const requests_before = site.requestCount();
+
+    const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(login);
+    _ = try fixture.settle(login);
+    const refused = try fixture.complete(login, "{\"action\":\"choose\",\"model\":\"not-listed\",\"effort\":null}");
+    try testing.expect(refused.code != wire.STATUS_OK);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "auth.json", .{}));
+    try testing.expectEqual(requests_before, site.requestCount());
+}
+
+fn storeSessionWithListing(fixture: *Fixture, origin: []const u8) !void {
+    const login = try fixture.begin("{\"method\":\"token_response\",\"progress\":false}");
+    defer fixture.release(login);
+    try fixture.submit(login, try fixture.tokenJson(origin, "at-listed"));
+    try testing.expectEqualStrings("awaiting_completion", (try fixture.settle(login)).get("state").?.string);
+    const done = try fixture.complete(login, "{}");
+    try testing.expectEqual(wire.STATUS_OK, done.code);
+}
+
+const KEPT_AUTH = "{\"api_key\":\"sk-kept-key\",\"oauth\":{\"access_token\":\"at-stored\",\"refresh_token\":\"rt-stored\",\"token_type\":\"Bearer\",\"expires_at\":4102444800},\"unknown\":true,\"selected_model\":\"old-model\"}";
+
+fn authField(arena: std.mem.Allocator, bytes: []const u8, name: []const u8) !?std.json.Value {
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
+    return value.object.get(name);
+}
+
+test "L2 kernel login ABI: choose keeps auth.json's api_key, oauth and other fields and changes only the model and level" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.startCassette(&.{ KEPT_MODELS, KEPT_MODELS, KEPT_MODELS, KEPT_MODELS }, 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    try storeSessionWithListing(&fixture, origin);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "auth.json", .data = KEPT_AUTH });
+    const before = site.requestCount();
+
+    const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(login);
+    _ = try fixture.settle(login);
+    const done = try fixture.complete(login, "{\"action\":\"choose\",\"model\":\"glm-5\",\"effort\":null}");
+    try testing.expectEqual(wire.STATUS_OK, done.code);
+
+    const auth = try fixture.read("auth.json");
+    try testing.expectEqualStrings("glm-5", (try authField(fixture.arena(), auth, "selected_model")).?.string);
+    try testing.expect((try authField(fixture.arena(), auth, "reasoning_effort")) == null);
+    try testing.expectEqualStrings("sk-kept-key", (try authField(fixture.arena(), auth, "api_key")).?.string);
+    try testing.expect((try authField(fixture.arena(), auth, "unknown")).?.bool);
+    try testing.expectEqualStrings("rt-stored", (try authField(fixture.arena(), auth, "oauth")).?.object.get("refresh_token").?.string);
+    try testing.expectEqual(before, site.requestCount());
+}
+
+test "L2 kernel login ABI: a choice whose auth.json write fails leaves the stored file whole" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.startCassette(&.{ KEPT_MODELS, KEPT_MODELS, KEPT_MODELS, KEPT_MODELS }, 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    try storeSessionWithListing(&fixture, origin);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "auth.json", .data = KEPT_AUTH });
+    try fixture.tmp.dir.createDirPath(testing.io, "auth.json.tmp");
+
+    const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(login);
+    _ = try fixture.settle(login);
+    const refused = try fixture.complete(login, "{\"action\":\"choose\",\"model\":\"glm-5\",\"effort\":null}");
+    try testing.expect(refused.code != wire.STATUS_OK);
+    try testing.expectEqualStrings(KEPT_AUTH, try fixture.read("auth.json"));
+}
+
+test "L2 kernel login ABI: a fresh sign-in with no model drops auth.json's api_key, oauth and chosen model, and the stored default" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.start("{}", 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "auth.json", .data = KEPT_AUTH });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = CHOOSE_CONFIG });
+
+    const login = try fixture.begin("{\"method\":\"token_response\",\"progress\":false,\"list_models\":false}");
+    defer fixture.release(login);
+    try fixture.submit(login, try fixture.tokenJson(origin, "at-fresh"));
+    try testing.expectEqualStrings("awaiting_completion", (try fixture.settle(login)).get("state").?.string);
+    const done = try fixture.complete(login, "{}");
+    try testing.expectEqual(wire.STATUS_OK, done.code);
+
+    const auth = try fixture.read("auth.json");
+    try testing.expect(((try authField(fixture.arena(), auth, "api_key"))) == null);
+    try testing.expect(((try authField(fixture.arena(), auth, "oauth"))) == null);
+    try testing.expect(((try authField(fixture.arena(), auth, "selected_model"))) == null);
+    try testing.expect(std.mem.indexOf(u8, try fixture.read("config.json"), "global_selection") == null);
+}
+
+test "L2 kernel login ABI: a sign-in whose auth.json cannot be read is refused before anything is stored, and the stored session stays as it was" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.start("{}", 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    _ = try fixture.importToken(try fixture.tokenJson(origin, "at-before-unreadable"));
+    const session_before = try fixture.read("oauth/metask.json");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "auth.json", .data = "{\"api_key\":\"sk-kept\"}" });
+    const auth_z = try std.fmt.allocPrintSentinel(a, "{s}/auth.json", .{fixture.root}, 0);
+    _ = pfs.chmod(auth_z.ptr, 0o000);
+    defer _ = pfs.chmod(auth_z.ptr, 0o600);
+
+    const login = try fixture.begin("{\"method\":\"token_response\",\"progress\":false,\"list_models\":false}");
+    defer fixture.release(login);
+    try fixture.submit(login, try fixture.tokenJson(origin, "at-unreadable-new"));
+    _ = try fixture.settle(login);
+    const done = try fixture.complete(login, "{}");
+    try testing.expectEqual(wire.STATUS_CORE_ERROR, done.code);
+    try expectContains(done.message, "auth.json");
+    try testing.expectEqual(@as(usize, 0), site.requestCount());
+    _ = pfs.chmod(auth_z.ptr, 0o600);
+    try testing.expectEqualStrings(session_before, try fixture.read("oauth/metask.json"));
+}
+
+test "L2 kernel login ABI: a sign-in whose auth.json is a dangling link is refused and the message says the link points to nothing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.start("{}", 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    _ = try fixture.importToken(try fixture.tokenJson(origin, "at-before-dangling"));
+    const session_before = try fixture.read("oauth/metask.json");
+    try @import("platform").test_support.symlinkOrSkip(fixture.tmp.dir, testing.io, "missing-auth.json", "auth.json", .{});
+
+    const login = try fixture.begin("{\"method\":\"token_response\",\"progress\":false,\"list_models\":false}");
+    defer fixture.release(login);
+    try fixture.submit(login, try fixture.tokenJson(origin, "at-dangling-new"));
+    _ = try fixture.settle(login);
+    const done = try fixture.complete(login, "{}");
+    try testing.expectEqual(wire.STATUS_CORE_ERROR, done.code);
+    try expectContains(done.message, "does not exist");
+    try testing.expectEqual(@as(usize, 0), site.requestCount());
+    try testing.expectEqualStrings(session_before, try fixture.read("oauth/metask.json"));
+}
+
+test "L2 kernel login ABI: a re-sign-in while a session is stored keeps the chosen model and drops the old api_key" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.start("{}", 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    _ = try fixture.importToken(try fixture.tokenJson(origin, "at-before-reauth"));
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "auth.json", .data = "{\"api_key\":\"sk-old-key\",\"selected_model\":\"glm-5\",\"reasoning_effort\":\"low\"}" });
+
+    const login = try fixture.begin("{\"method\":\"token_response\",\"progress\":false,\"list_models\":false}");
+    defer fixture.release(login);
+    try fixture.submit(login, try fixture.tokenJson(origin, "at-reauth"));
+    _ = try fixture.settle(login);
+    const done = try fixture.complete(login, "{}");
+    try testing.expectEqual(wire.STATUS_OK, done.code);
+
+    const auth = try fixture.read("auth.json");
+    try testing.expect((try authField(fixture.arena(), auth, "api_key")) == null);
+    try testing.expectEqualStrings("glm-5", (try authField(fixture.arena(), auth, "selected_model")).?.string);
 }

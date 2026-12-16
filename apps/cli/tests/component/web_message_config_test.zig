@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const pnet = @import("platform").net;
 const pfs = @import("platform").fs;
@@ -120,7 +121,7 @@ const AppFixture = struct {
     guards: [6]EnvGuard,
     guard_count: usize,
     mock: *harness.MockServer,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn setup(self: *AppFixture, responses: []const []const u8) !void {
         return self.setupWithSettings(responses, null);
@@ -176,7 +177,7 @@ const AppFixture = struct {
         resetKernelProcess();
         try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin, .progress_updates = config.progress_updates, .telemetry_on = telemetry, .enable_teams = teams });
         errdefer stopKernel();
-        self.app = try cc.app_module.App.init(allocator, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(allocator, self.io_rt.io(), config, "test-key");
     }
 
     fn guard(self: *AppFixture, name: [*:0]const u8, value: ?[*:0]const u8) !void {
@@ -277,13 +278,14 @@ const DefaultRunHost = struct {
     resources: *cc.web_abi_host.OwnedBackend,
     abi: cc.web_session.WebAbi,
 
-    fn open(app: *cc.app_module.App, saved: bool) !DefaultRunHost {
+    fn open(app: *App, saved: bool) !DefaultRunHost {
         const a = std.testing.allocator;
         app.releaseTranscriptWriterForAbi();
         const resources = try cc.web_abi_host.OwnedBackend.create(a);
         resources.backend.abort = &app.abort;
         const session = try openDefaultRunSession(app, saved, resources.callbacks());
-        return .{ .resources = resources, .abi = try cc.web_session.WebAbi.init(a, session, app) };
+        const product = app.sessionHost();
+        return .{ .resources = resources, .abi = try cc.web_session.WebAbi.init(a, session, try product.driver(product.ctx, a)) };
     }
 
     fn close(self: *DefaultRunHost) !void {
@@ -300,7 +302,7 @@ const RUN_ID_SSE =
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
 
-fn openDefaultRunSession(app: *cc.app_module.App, saved: bool, host: cc.abi_session.OwnedHost) !*cc.abi_session.Session {
+fn openDefaultRunSession(app: *App, saved: bool, host: cc.abi_session.OwnedHost) !*cc.abi_session.Session {
     const kernel = cc.kernel_runtime.started() orelse {
         host.release(host.callbacks.ctx);
         return error.RuntimeNotStarted;
@@ -339,7 +341,7 @@ fn setRunGoal(session: *cc.abi_session.Session) !void {
     try std.testing.expectEqual(sdk.types.STATUS_OK, session.api.goal().set()(session.handle, &request_goal, &diagnostic));
 }
 
-fn expectRunHistory(app: *cc.app_module.App, expected: u64) !void {
+fn expectRunHistory(app: *App, expected: u64) !void {
     const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
     const a = std.testing.allocator;
     for (0..@intCast(expected)) |offset| {
@@ -372,7 +374,7 @@ fn expectRunHistory(app: *cc.app_module.App, expected: u64) !void {
 
 const RestoredInput = enum { message, batch, history, history_only };
 
-fn finishDefaultRun(host: *DefaultRunHost, app: *cc.app_module.App, kind: RestoredInput, text: []const u8) !void {
+fn finishDefaultRun(host: *DefaultRunHost, app: *App, kind: RestoredInput, text: []const u8) !void {
     const wb = &host.resources.backend;
     var batch: cc.web_session.CommandBatch = .{};
     defer batch.deinit(std.testing.allocator);
@@ -653,7 +655,7 @@ fn requestModel(mock: *harness.MockServer, index: usize) ![]const u8 {
 // ── the `--web` loop on its own thread ────────────────────────────────────────
 
 const WebRun = struct {
-    app: *cc.app_module.App,
+    app: *App,
     port: u16,
     thread: std.Thread = undefined,
     exit_code: u8 = 255,
@@ -715,7 +717,7 @@ const WebRun = struct {
 
     fn main(self: *WebRun) void {
         defer self.ended.store(true, .release);
-        self.exit_code = cc.web_session.run(self.app, self.app.allocator, .{ .address = pnet.loopback(self.port), .version = "0.0.0-test" }) catch |err| {
+        self.exit_code = cc.web_session.run(self.app.sessionHost(), .{ .address = pnet.loopback(self.port), .version = "0.0.0-test" }) catch |err| {
             self.failure = err;
             return;
         };
@@ -1862,18 +1864,18 @@ const DaemonHost = struct {
     binding: cc.web_session.SessionBinding,
     srv: *cc.web_server.WebServer,
 
-    fn start(self: *DaemonHost, app: *cc.app_module.App) !void {
+    fn start(self: *DaemonHost, app: *App) !void {
         return self.startWithCommands(app, &.{});
     }
 
-    fn startWithCommands(self: *DaemonHost, app: *cc.app_module.App, commands: []const []const u8) !void {
+    fn startWithCommands(self: *DaemonHost, app: *App, commands: []const []const u8) !void {
         return self.startConfigured(app, commands, null);
     }
 
-    fn startConfigured(self: *DaemonHost, app: *cc.app_module.App, commands: []const []const u8, saved_default: ?bool) !void {
+    fn startConfigured(self: *DaemonHost, app: *App, commands: []const []const u8, saved_default: ?bool) !void {
         const a = std.testing.allocator;
         const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
-        self.binding = .{ .app = app };
+        self.binding = .{ .product = app.sessionHost() };
         self.host = try SessionHost.create(a, app.session_id, @ptrCast(&self.binding), cc.daemon_app_driver.driverFn, null, null);
         const resources = try cc.web_abi_host.OwnedBackend.adopt(a, &self.host.journal, self.host, SessionHost.releaseAfterSession);
         resources.inbox = &self.host.inbox;
@@ -1883,7 +1885,7 @@ const DaemonHost = struct {
         const session = if (saved_default) |saved|
             try openDefaultRunSession(app, saved, resources.callbacks())
         else
-            try cc.web_session.openAbiSession(app, a, kernel, resources);
+            try cc.web_session.openAbiSession(self.binding.product, a, kernel, resources);
         try self.binding.bindSession(a, session, resources, &self.host.generating);
         errdefer self.binding.deinit();
         self.srv = try self.binding.startServer(a, .{ .version = "0.0.0-test" });
@@ -1910,7 +1912,7 @@ const DaemonHost = struct {
 
     fn resolve(ctx: *anyopaque, id: []const u8) ?cc.web_server.Lease {
         const self: *DaemonHost = @ptrCast(@alignCast(ctx));
-        if (!std.mem.eql(u8, id, self.binding.app.session_id.asSlice())) return null;
+        if (!std.mem.eql(u8, id, self.binding.product.id.asSlice())) return null;
         return .{
             .view = self.binding.view(),
             .ctx = ctx,
@@ -2896,7 +2898,7 @@ test "L2 web --agent-teams: a Task with a name starts the teammate, and its answ
     var stopped = false;
     defer if (!stopped) web.stop() catch {};
 
-    const ack = try postMessage(a, web.port, "{\"text\":\"form a team and delegate\"}");
+    const ack = try postMessage(a, web.port, "{\"text\":\"form a team and delegate\",\"model\":\"" ++ TURN_MODEL ++ "\"}");
     defer a.free(ack);
     try std.testing.expect(std.mem.indexOf(u8, ack, "200 OK") != null);
 
@@ -2908,6 +2910,7 @@ test "L2 web --agent-teams: a Task with a name starts the teammate, and its answ
         }
         core.util_time.sleepMs(20);
     }
+    try std.testing.expectEqualStrings("\"" ++ TURN_MODEL ++ "\"", try requestModel(fx.mock, 3));
     const member = (fx.mock.requestAt(3) orelse return error.TestExpectedProviderRequest).body();
     try std.testing.expect(std.mem.indexOf(u8, member, "find the answer") != null);
     const lead = (fx.mock.requestAt(4) orelse return error.TestExpectedProviderRequest).body();
@@ -2991,7 +2994,7 @@ fn setupMetaskWebFixture(
     resetKernelProcess();
     try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin, .progress_updates = config.progress_updates });
     errdefer stopKernel();
-    fx.app = try cc.app_module.App.init(allocator, fx.io_rt.io(), config, "sk-loopback-test-only");
+    fx.app = try App.init(allocator, fx.io_rt.io(), config, "sk-loopback-test-only");
 }
 
 test "L2 web Metask probe propagates catalog in memory to AbiSession on both wires without disk cache" {
@@ -3177,7 +3180,7 @@ test "L2 web ABI follows SessionService for /effort max, /effort default, route 
     }
 }
 
-fn seedCompactableSession(app: *cc.app_module.App) !void {
+fn seedCompactableSession(app: *App) !void {
     const a = std.testing.allocator;
     app.releaseTranscriptWriterForAbi();
     const resources = try cc.web_abi_host.OwnedBackend.create(a);
@@ -3237,7 +3240,7 @@ fn setupMetaskWebNoProbeFixture(
     resetKernelProcess();
     try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin, .progress_updates = config.progress_updates });
     errdefer stopKernel();
-    fx.app = try cc.app_module.App.init(allocator, fx.io_rt.io(), config, "sk-loopback-noprobes");
+    fx.app = try App.init(allocator, fx.io_rt.io(), config, "sk-loopback-noprobes");
 }
 
 test "L2 web and serve first action /review and /compact bind metask dialect before any message" {

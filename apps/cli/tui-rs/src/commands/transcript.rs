@@ -4,7 +4,7 @@ use crate::app::UiState;
 
 pub const COMMAND: Command = Command {
     name: "transcript",
-    description: "Browse the conversation (Ctrl+X Ctrl+O)",
+    description: "Browse the conversation",
     takes_args: false,
     run,
     during_reply: super::now,

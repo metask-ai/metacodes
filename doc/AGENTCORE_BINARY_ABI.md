@@ -3368,13 +3368,13 @@ key, a device code or a PKCE verifier.
 | Slot | Request | Result |
 |---|---|---|
 | `status(runtime, out_status_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env"}, "providers": [{"id","label","aliases","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at","described","limit_usd","free_tier","manage_url"}, "oauth", "oauth_support", "key_grant": null \| {"origin"}, "key_setup": null \| {"note","default_page","pages": [{"id","label","url"}]}, "methods": ["browser","device_code","api_key"]}]}` |
-| `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key"\|"token_response", "open_browser": true, "client_id": null, "key_page": null, "port": null, "paste_prompt": false, "check": true, "timeout_ms": null, "progress": true, "list_models": true}` | a login handle |
+| `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key"\|"token_response"\|"stored_session", "open_browser": true, "client_id": null, "key_page": null, "port": null, "paste_prompt": false, "check": true, "timeout_ms": null, "progress": true, "list_models": true}` | a login handle |
 | `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","failure_step","account","gateway","models_json","verification_uri","user_code","models": null \| [{"id","max_input_tokens","max_output_tokens","efforts","effort_vocabulary"}]}` |
 | `submit_login_input(login, input, out_error)` | the pasted callback address, the API key, a key grant's code, or a Metask token response | none |
-| `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>"\|null, "effort": "<level>"\|null, "action": "complete"\|"store"\|"finish"\|"rollback"}` | `{"provider":"metask","replaced","default_forgotten","default_error","default_unreadable"}`; a refusal after the checks also writes `{"error","step": "session"\|"auth_file_read"\|"auth_file_write"}` |
+| `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>"\|null, "effort": "<level>"\|null, "action": "complete"\|"store"\|"choose"\|"finish"\|"rollback"}` | `{"provider":"metask","replaced","default_forgotten","default_error","default_unreadable"}`; a sign-in whose `auth.json` cannot be read, is a dangling link or is not a regular file is refused with step `auth_file_read` before anything is stored, and the session it would have replaced is not revoked; a refusal after the checks also writes `{"error","step": "session"\|"auth_file_read"\|"auth_file_write"}` |
 | `cancel_login(login, out_error)` | none | none |
 | `release_login(login)` | none | none |
-| `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed. Every logout result also carries `config_warning` (why part of `config.json` did not apply, or null) and `shadowed_notice` (a configured provider a built-in one now replaces, or null), which the CLI prints as warnings |
+| `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed. A Metask logout whose `auth.json` is not a regular file or a link to one, or whose link target cannot be reached, fails with status 7 and a message saying the session was not revoked, before anything is revoked or removed; a symlinked `auth.json` is followed (its target, then the link), and a dangling link is removed alone on POSIX; on Windows a link target cannot be read here, so a dangling link is refused instead, with nothing removed. Every logout result also carries `config_warning` (why part of `config.json` did not apply, or null) and `shadowed_notice` (a configured provider a built-in one now replaces, or null), which the CLI prints as warnings |
 | `import_token_response(runtime, request_json, token_response, out_result_json, out_error)` | `{"provider": "metask", "client_id": null}` plus the token endpoint's answer | `{"config_warning","shadowed_notice","provider","replaced"}`; a refusal also writes `{"config_warning","shadowed_notice","provider","error","cause"}`, where `error` is `UnknownProvider`, `ProviderHasNoTokenEndpoint`, `ProviderAcceptsNoOAuthKind`, `InvalidTokenResponse`, `MissingRefreshToken`, `MetaskGatewayMissing`, `MetaskGatewayNotOrigin`, `StoreOpenFailed`, `ClientRecordFailed` or `TokenStoreFailed` and `cause` names the failing step's own error or is null; Metask ignores `client_id` |
 
 The Zig SDK exposes `decodeAuthLogoutResult` and `decodeAuthImportResult`,
@@ -3419,18 +3419,21 @@ browser on another computer ended on; a refused one is named in
 `paste_refusal`. In `awaiting_input` it takes the key, which is checked with
 the provider and stored. Input in any other state is `INVALID_STATE`.
 
-A provider's sign-in stores its own result. A Metask sign-in stores nothing
-until `complete_login` names the model and reasoning level: a model
-`models_json` lists as served on `/v1/messages` and a level that model offers,
-anything else being `INVALID_ARGUMENT` with the sign-in still waiting. A
-sign-in cancelled while it waits is `cancelled` and stores nothing. It stores the session and the choice, forgets a stored `/model`
-default (`default_unreadable` says the stored default could not be read,
-rather than cleared), and revokes the Metask session it replaced, reporting the outcome as
-`replaced` (`nothing_replaced`, `revoked`, `failed`, `timed_out`,
+A provider's sign-in stores its own result. A Metask sign-in with a model stores
+the session and the choice only once `complete_login` names a model and a level
+that the sign-in's list offers (`models_json`, served on `/v1/messages`), with
+any other choice being `INVALID_ARGUMENT` and the sign-in still waiting. A
+sign-in with a null `model` stores only the session (see below). A sign-in
+cancelled while it waits is `cancelled` and stores nothing. A completed sign-in
+forgets a stored `/model` default only when it stores a choice or is a new
+sign-in (`default_unreadable` says the stored default could not be read,
+rather than cleared), and revokes the Metask session it replaced, reporting the
+outcome as `replaced` (`nothing_replaced`, `revoked`, `failed`, `timed_out`,
 `other_site`). `cancel_login` may be called from any thread and ends the wait
 at its next check; `release_login` cancels and frees the handle, after which
 the handle is invalid. Calls on one handle are otherwise serialized by the
-Host. `logout` revokes at the server first, then removes the stored files;
+Host. `logout` first checks that `auth.json` can be removed (a refusal
+revokes nothing), then revokes at the server, then removes the stored files;
 `revocation` is `revoked`, `nothing_stored`, `not_offered`, `failed` or
 `timed_out`. `import_token_response` stores a token response obtained
 elsewhere for a provider that signs in with OAuth.
@@ -3453,8 +3456,16 @@ from a token response obtained elsewhere, taken by `submit_login_input`.
 `api_key` takes a Metask key, lists the models its endpoint
 (`METACODES_BASE_URL`, else Metask's) answers, and `complete_login` stores
 the key with the choice in `auth.json`, without a session. `complete_login`
-with a null `model` stores only the session: no choice, and a stored `/model`
-default stays.
+with a null `model` stores only the session: no choice. A new sign-in (no Metask
+session stored before it) also drops `api_key`, `oauth`, `selected_model` and
+`reasoning_effort` from `auth.json` and forgets a stored `/model` default; a
+re-sign-in while a session is stored (`--reauth`) drops `api_key` and `oauth`
+and keeps the chosen model. `begin_login` with `method: "stored_session"` lists
+the models the stored sign-in kept on this machine, without OAuth and without a
+request. `complete_login` with `{"action":"choose","model","effort"}` writes only
+`selected_model` and `reasoning_effort` to `auth.json`, atomically (a temporary
+file, then a rename), keeps every other field, and sends nothing; a write that
+fails leaves the stored file as it was.
 
 ### Deferred Metask completion
 

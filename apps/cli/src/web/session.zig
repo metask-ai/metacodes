@@ -13,8 +13,9 @@
 //! SSE 连接收到 session_closed → stop server)。生成期的 abort 只中断当前 run(对齐 TUI)。
 
 const std = @import("std");
+const session_inputs = @import("metacodes-base").app.session_inputs;
 const time = @import("metacodes-base").util.time;
-const app_mod = @import("metacodes-runner").app_root;
+const session_host = @import("metacodes-base").app.session_host;
 const sdk = @import("agentcore-sdk");
 const abi_session = @import("../abi_session.zig");
 const abi_host = @import("abi_host.zig");
@@ -353,7 +354,7 @@ pub const WebAbi = struct {
     gpa: std.mem.Allocator,
     session: *abi_session.Session,
     service: session_service_mod.SessionService,
-    updates: @import("metacodes-base").app.session_inputs.Updates,
+    updates: session_inputs.Updates,
     abort: *AbortSignal,
     mutex: sync.Mutex = .{},
     model: []u8 = &.{},
@@ -369,19 +370,19 @@ pub const WebAbi = struct {
     team: teammates.Team,
     plugin_inventory_json: []u8,
 
-    pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, app: *app_mod.App) !WebAbi {
+    pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, driver: session_host.Driver) !WebAbi {
         var self: WebAbi = .{
-            .plugin_inventory_json = try app.describePlugins(gpa),
+            .plugin_inventory_json = driver.plugin_inventory_json,
             .gpa = gpa,
             .session = session,
-            .service = session_service_mod.SessionService.init(app.sessionCommands()),
-            .updates = app.sessionUpdates(),
-            .abort = &app.abort,
+            .service = session_service_mod.SessionService.init(driver.commands),
+            .updates = driver.updates,
+            .abort = driver.abort,
             .route = .{ .gpa = gpa },
             .team = .{ .gpa = gpa, .api = session.api, .runtime = session.runtime },
         };
         errdefer self.deinit();
-        const active = app.sessionRoute();
+        const active = driver.route;
         self.effort = active.effort;
         var opened = session_open.route(active) catch return self;
         opened.auth_scheme = .{};
@@ -485,24 +486,26 @@ pub const WebAbi = struct {
         return if (text) |input| .{ .text = input } else null;
     }
 
-    pub fn startTeammates(self: *WebAbi, app: *app_mod.App) void {
-        if (!app.config.agent_teams) return;
+    fn startTeammates(self: *WebAbi) void {
+        const current = self.updates.teammate_launch orelse return;
+        const launch = current(self.updates.ctx) orelse return;
         const team_name = (self.session.teamName(self.gpa) catch return) orelse return;
         self.gpa.free(team_name);
         const kernel = kernel_runtime.started() orelse return;
-        var start = TeammateStart.open(app, self.gpa, kernel) catch |err| {
+        const start = SessionStart.init(launch, self.gpa, kernel, launch.configured_mcp) catch |err| {
             log.warn("swarm", "teammates could not be started: {s}", .{@errorName(err)});
             return;
         };
-        defer start.close(self.gpa);
-        const config = start.config(app) catch |err| {
+        defer start.deinit(self.gpa);
+        const placement = teammates.Placement.prepare(self.gpa, launch.worktree, launch.policy) catch |err| {
             log.warn("swarm", "teammates could not be started: {s}", .{@errorName(err)});
             return;
         };
+        defer placement.deinit(self.gpa);
         self.team.fulfil(.{
             .lead = self.session,
-            .config = config,
-            .placement = start.placement(app),
+            .config = start.config(.{ .new = "" }),
+            .placement = placement,
             .max_turns = run_max_turns,
         }) catch log.warn("swarm", "teammates could not be started: out of memory", .{});
     }
@@ -686,76 +689,71 @@ fn waitForMcp(client: *mcp_status.Client, gpa: std.mem.Allocator, abort: *const 
     while (!abort.isAborted() and !client.settled(gpa)) time.sleepMs(20);
 }
 
-fn connectMcp(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) bool {
-    if (app.sessionMcpDirs() == null) return false;
-    var client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = app.sessionWorkspace().root };
+fn connectMcp(launch: session_inputs.Launch, abort: *const AbortSignal, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) bool {
+    if (!launch.configured_mcp) return false;
+    var client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = launch.workspace.root };
     client.connect(gpa, null) catch |err| {
         const why = client.lastRefusal();
         log.warn("mcp", "the configured MCP servers were not connected: {s}", .{if (why.len > 0) why else @errorName(err)});
         return false;
     };
-    waitForMcp(&client, gpa, &app.abort);
+    waitForMcp(&client, gpa, abort);
     return true;
 }
 
-const TeammateStart = struct {
+const SessionStart = struct {
+    workspace: session_inputs.Workspace,
+    route: abi_session.Route,
+    permission_mode_code: u32,
     rules: *permission_rules.Rules,
     skills: *skill_catalog.Catalog,
     policy_json: []u8,
-    worktree_policy_json: ?[]u8,
     team: sdk.types.TeamConfigV1,
 
-    fn open(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) !TeammateStart {
-        const rules = try session_open.permissionRules(gpa, app_mod.PermissionPolicy.forSession(app));
-        errdefer rules.destroy(gpa);
-        const workspace = app.sessionWorkspace();
-        const skills = try session_open.resolveSkills(app.sessionSkills(), gpa, kernel, workspace.root, workspace.home);
-        errdefer skills.destroy(gpa);
-        const policy_json = try leadPolicy(app, gpa, app.sessionMcpDirs() != null);
+    fn init(launch: session_inputs.Launch, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, configured_mcp: bool) !SessionStart {
+        const stall = @import("../app/run_policy.zig").interactiveStall(launch.stall_gate);
+        const policy_json = try session_open.runPolicyJson(launch.policy, gpa, .{
+            .configured_mcp = configured_mcp,
+            .stall_gate = if (stall) |mode| @tagName(mode) else null,
+        });
         errdefer gpa.free(policy_json);
-        const worktree_policy_json = if (worktreePlacement(app)) try session_open.runPolicyJson(app.sessionPolicy(), gpa, .{ .configured_mcp = false }) else null;
-        var team = std.mem.zeroes(sdk.types.TeamConfigV1);
-        team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
-        team.role_code = sdk.types.TEAM_ROLE_LEAD;
-        return .{ .rules = rules, .skills = skills, .policy_json = policy_json, .worktree_policy_json = worktree_policy_json, .team = team };
+        const rules = try session_open.permissionRules(gpa, launch.permissions);
+        errdefer rules.destroy(gpa);
+        const route = try session_open.route(launch.route);
+        const workspace = launch.workspace;
+        const skills = try session_open.resolveSkills(launch.skills, gpa, kernel, workspace.root, workspace.home);
+        return .{
+            .workspace = workspace,
+            .route = route,
+            .permission_mode_code = permissionCode(launch.mode),
+            .rules = rules,
+            .skills = skills,
+            .policy_json = policy_json,
+            .team = session_open.leadTeam(),
+        };
     }
 
-    fn close(self: *TeammateStart, gpa: std.mem.Allocator) void {
-        if (self.worktree_policy_json) |policy| gpa.free(policy);
-        gpa.free(self.policy_json);
+    fn deinit(self: *const SessionStart, gpa: std.mem.Allocator) void {
         self.skills.destroy(gpa);
         self.rules.destroy(gpa);
+        gpa.free(self.policy_json);
     }
 
-    fn config(self: *const TeammateStart, app: *app_mod.App) error{ProviderNotOnAbi}!abi_session.Config {
-        return session_open.config(app.sessionWorkspace(), .{
-            .route = try session_open.route(app.sessionRoute()),
-            .session_id = .{ .new = "" },
-            .permission_mode_code = permissionCode(app.permMode()),
+    fn config(self: *const SessionStart, session_id: session_open.SessionId) abi_session.Config {
+        return session_open.config(self.workspace, .{
+            .route = self.route,
+            .session_id = session_id,
+            .permission_mode_code = self.permission_mode_code,
             .rules = &self.rules.set,
             .skills = self.skills,
             .team = &self.team,
             .policy_json = self.policy_json,
         });
     }
-
-    fn placement(self: *const TeammateStart, app: *app_mod.App) teammates.Placement {
-        const policy = self.worktree_policy_json orelse return .shared;
-        return .{ .worktree = .{ .state_root = app.stateRoot(), .repo_root = app.project_dir_or_empty(), .run_policy_json = policy } };
-    }
 };
 
-fn worktreePlacement(app: *app_mod.App) bool {
-    return app.config.teammate_out_of_process and app.project_dir_or_empty().len > 0;
-}
-
-fn leadPolicy(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) error{OutOfMemory}![]u8 {
-    const stall = @import("../app/run_policy.zig").interactiveStall(app.config.stall_gate);
-    return session_open.runPolicyJson(app.sessionPolicy(), gpa, .{ .configured_mcp = configured_mcp, .stall_gate = if (stall) |mode| @tagName(mode) else null });
-}
-
-pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend) !*abi_session.Session {
-    resources.permission_memory = .{ .ctx = app, .remember = app_mod.PermissionPolicy.remember };
+pub fn openAbiSession(product: session_host.Session, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend) !*abi_session.Session {
+    resources.permission_memory = .{ .ctx = product.ctx, .remember = product.remember };
     var refusal: abi_session.Refusal = .{};
     var host = resources.callbacks();
     host.open_refusal = &refusal;
@@ -763,34 +761,19 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
     errdefer if (!transferred) {
         host.release(host.callbacks.ctx);
     };
-    const policy = try leadPolicy(app, gpa, connectMcp(app, gpa, kernel));
-    defer gpa.free(policy);
-    const rules = session_open.permissionRules(gpa, app_mod.PermissionPolicy.forSession(app)) catch |err| {
+    const launch = product.launch(product.ctx);
+    const connected = connectMcp(launch, product.abort, gpa, kernel);
+    const start = SessionStart.init(launch, gpa, kernel, connected) catch |err| {
         switch (err) {
             error.InvalidRule => log.err("web", "a permission rule in the settings or --allowedTools/--disallowedTools cannot be parsed; fix it and start again", .{}),
             error.ResourceLimit => log.err("web", "the permission rules exceed the limit (at most 1024 rules, 64 KiB each, 1 MiB in total); trim them and start again", .{}),
-            error.OutOfMemory => {},
+            else => {},
         }
         return err;
     };
-    defer rules.destroy(gpa);
-    const route = try session_open.route(app.sessionRoute());
-    const workspace = app.sessionWorkspace();
-    const skills = try session_open.resolveSkills(app.sessionSkills(), gpa, kernel, workspace.root, workspace.home);
-    defer skills.destroy(gpa);
-    var team = std.mem.zeroes(sdk.types.TeamConfigV1);
-    team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
-    team.role_code = sdk.types.TEAM_ROLE_LEAD;
-    const config = session_open.config(workspace, .{
-        .route = route,
-        .session_id = if (app.config.resume_session != null) .{ .saved = app.session_id.asSlice() } else .{ .new = app.session_id.asSlice() },
-        .permission_mode_code = permissionCode(app.permMode()),
-        .rules = &rules.set,
-        .skills = skills,
-        .team = &team,
-        .policy_json = policy,
-    });
-    app.releaseTranscriptWriterForAbi();
+    defer start.deinit(gpa);
+    const config = start.config(if (product.restore) .{ .saved = product.id.asSlice() } else .{ .new = product.id.asSlice() });
+    product.release_writer(product.ctx);
     transferred = true;
     return abi_session.Session.open(gpa, kernel.api, kernel.runtime, config, host) catch |err| {
         if (refusal.len > 0) log.err("web", "the agent kernel gave this reason for refusing the session: {s}", .{refusal.text()});
@@ -1128,7 +1111,6 @@ pub const DriverMode = union(enum) {
 };
 
 pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode: DriverMode) u8 {
-    const app = binding.app;
     const state = &binding.state;
     const wb = state.wb;
     const abi = state.abi;
@@ -1192,7 +1174,7 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
         defer arena.deinit();
         const failure = abi.session.lastModelError(arena.allocator());
         wb.endRun(.{ .stop_reason = @tagName(stop), .model_error = failure });
-        abi.startTeammates(app);
+        abi.startTeammates();
         if (stop == .aborted) switch (mode) {
             .web => {
                 if (signal.reason() == .user_ctrl_c) break;
@@ -1207,49 +1189,41 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
 const SessionId = @import("metacodes-base").util.session_id.SessionId;
 
 pub const SessionBindings = struct {
-    pub const Launch = struct {
-        first: ?*app_mod.App = null,
-        source: app_mod.SessionFactory.Source,
-    };
-
     gpa: std.mem.Allocator,
-    factory: app_mod.SessionFactory,
-
-    pub fn init(gpa: std.mem.Allocator, launch: Launch, initial: usize) !SessionBindings {
-        return .{ .gpa = gpa, .factory = try app_mod.SessionFactory.take(gpa, launch.source, launch.first, initial > 0) };
-    }
+    factory: session_host.Pool,
 
     pub fn deinit(self: *SessionBindings) void {
-        self.factory.deinit(self.gpa);
+        self.factory.release(self.factory.ctx);
     }
 
     pub fn takeFirst(self: *SessionBindings) ?SessionBinding {
-        return .{ .app = self.factory.takeFirst() orelse return null };
+        return .{ .product = self.factory.take_first(self.factory.ctx) orelse return null };
     }
 
     pub const Prepared = struct {
         pool: *const SessionBindings,
         id: SessionId,
-        files: ?app_mod.SessionFiles,
+        history: ?session_host.History,
         restore: bool,
 
         pub fn deinit(self: Prepared) void {
-            if (self.files) |saved| saved.deinit(self.pool.gpa);
+            if (self.history) |saved| self.pool.gpa.free(saved.dir);
         }
 
         pub fn bind(self: Prepared, io: std.Io, id: *const SessionId) !SessionBinding {
-            const app = try self.pool.factory.open(self.pool.gpa, io, id, self.restore);
-            std.debug.assert(std.mem.eql(u8, app.session_id.asSlice(), self.id.asSlice()));
-            return .{ .app = app };
+            const factory = self.pool.factory;
+            const product = try factory.open(factory.ctx, io, id, self.restore);
+            std.debug.assert(std.mem.eql(u8, product.id.asSlice(), self.id.asSlice()));
+            return .{ .product = product };
         }
 
         pub fn diagnoseFormat(self: Prepared, binding: *const SessionBinding, diag: *server_mod.CreateDiagnostic) void {
-            if (binding.app.transcript_format_unsupported) |msg| if (msg.len > 0) {
+            if (binding.product.format_error) |msg| if (msg.len > 0) {
                 diag.set(msg);
                 return;
             };
-            const saved = self.files orelse return;
-            const msg = saved.unsupportedDiagnostic(self.pool.gpa) orelse return;
+            const saved = self.history orelse return;
+            const msg = saved.diagnostic(saved.dir, self.pool.gpa) orelse return;
             defer self.pool.gpa.free(msg);
             diag.set(msg);
         }
@@ -1264,46 +1238,41 @@ pub const SessionBindings = struct {
         return .{
             .pool = self,
             .id = id,
-            .files = try self.factory.preflight(self.gpa, id, restore, &diagnostic),
+            .history = try self.factory.preflight(self.factory.ctx, self.gpa, id, restore, &diagnostic),
             .restore = restore,
         };
     }
 };
 
 pub const SessionBinding = struct {
-    app: *app_mod.App,
+    product: session_host.Session,
     state: StateSource = undefined,
     abi: WebAbi = undefined,
     config_sink: WebConfigSink = undefined,
 
     pub fn interrupt(self: *SessionBinding, reason: @import("metacodes-base").util.abort.Reason) void {
-        self.app.abort.abort(reason);
+        self.product.abort.abort(reason);
         self.abi.session.abort(self.state.wb.runId());
     }
 
     pub fn id(self: *const SessionBinding) SessionId {
-        return self.app.session_id;
+        return self.product.id.*;
     }
 
     pub fn stopBackgroundWork(self: *SessionBinding) !void {
         try self.abi.stop();
-        self.app.stopBackgroundWork();
+        self.product.stop(self.product.ctx);
     }
 
     pub fn releaseOwned(self: *const SessionBinding) void {
-        self.app.deinit();
-    }
-
-    pub fn prepareSingleDaemon(self: *SessionBinding) !SessionId {
-        try self.app.installSigintHandler();
-        return self.app.session_id;
+        self.product.release(self.product.ctx);
     }
 
     pub fn open(self: *SessionBinding, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend, generating: *std.atomic.Value(bool)) !void {
         const wb = &resources.backend;
-        wb.abort = &self.app.abort;
-        wb.usage_totals = &self.app.usage;
-        const session = openAbiSession(self.app, gpa, kernel, resources) catch |err| {
+        wb.abort = self.product.abort;
+        wb.usage_totals = self.product.usage;
+        const session = openAbiSession(self.product, gpa, kernel, resources) catch |err| {
             log.err("web", "the agent kernel refused the web session: {s}", .{@errorName(err)});
             return err;
         };
@@ -1313,7 +1282,7 @@ pub const SessionBinding = struct {
     pub fn bindSession(self: *SessionBinding, gpa: std.mem.Allocator, session: *abi_session.Session, resources: *abi_host.OwnedBackend, generating: *std.atomic.Value(bool)) !void {
         errdefer closeOrDefer(session);
         const wb = &resources.backend;
-        self.abi = try WebAbi.init(gpa, session, self.app);
+        self.abi = try WebAbi.init(gpa, session, try self.product.driver(self.product.ctx, gpa));
         errdefer self.abi.deinit();
         try self.abi.publish();
         self.state = .{
@@ -1324,7 +1293,7 @@ pub const SessionBinding = struct {
             .abi = &self.abi,
         };
         self.config_sink = .{ .wb = wb, .mode_source = .kernel };
-        self.app.subscribeConfigEvents(self.config_sink.sink());
+        self.product.subscribe(self.product.ctx, self.config_sink.sink());
     }
 
     pub fn view(self: *SessionBinding) server_mod.SessionView {
@@ -1332,7 +1301,7 @@ pub const SessionBinding = struct {
             .journal = self.state.journal,
             .web_backend = self.state.wb,
             .inbox = self.state.inbox,
-            .abort = &self.app.abort,
+            .abort = self.product.abort,
             .generating = self.state.generating,
             .state_ctx = @ptrCast(&self.state),
             .state_fn = &StateSource.snapshot,
@@ -1357,13 +1326,13 @@ pub const SessionBinding = struct {
     }
 
     pub fn close(self: *SessionBinding) !void {
-        self.app.subscribeConfigEvents(null);
+        self.product.subscribe(self.product.ctx, null);
         try self.abi.session.close();
         self.abi.deinit();
     }
 
     pub fn deinit(self: *SessionBinding) void {
-        self.app.subscribeConfigEvents(null);
+        self.product.subscribe(self.product.ctx, null);
         const session = self.abi.session;
         self.abi.deinit();
         closeOrDefer(session);
@@ -1379,14 +1348,13 @@ pub const SessionBinding = struct {
 
 /// 跑 web 会话直到退出(空闲期 SIGINT)。返回进程退出码。`surface` = bind 地址/端口、
 /// token、/health 版本(main 解析 flag+env,#251-#253)。
-pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.Surface) !u8 {
-    _ = allocator;
+pub fn run(product: session_host.Session, surface: server_mod.Surface) !u8 {
     const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
     // web 侧资源统一 c_allocator:emit/journal/HTTP 连接线程并发分配,必须线程安全,
     // 不依赖调用方传入的 allocator 是否线程安全。生命周期 = 本函数,deinit 成对。
     const web_alloc = std.heap.c_allocator;
 
-    var binding = SessionBinding{ .app = app };
+    var binding = SessionBinding{ .product = product };
     var generating = std.atomic.Value(bool).init(false);
     const resources = try abi_host.OwnedBackend.create(web_alloc);
     try binding.open(web_alloc, kernel, resources, &generating);

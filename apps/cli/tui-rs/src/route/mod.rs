@@ -109,6 +109,7 @@ pub struct RouteSummary {
 pub enum Unbound {
     NothingConfigured,
     MetaskLoginIncomplete,
+    MetaskModelUnchosen,
     MissingCredential {
         display_name: String,
         variables: Vec<String>,
@@ -150,6 +151,9 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
         Unbound::NothingConfigured => w.push_str("No model is set up.\n"),
         Unbound::MetaskLoginIncomplete => w.push_str(
             "No model is set up: the Metask sign-in has no API key and model chosen yet.\n",
+        ),
+        Unbound::MetaskModelUnchosen => w.push_str(
+            "No model is set up: the Metask sign-in has no model chosen yet; /model chooses one.\n",
         ),
         Unbound::SignedOut => w.push_str("No model is set up: you signed out of Metask.\n"),
         Unbound::MissingCredential {

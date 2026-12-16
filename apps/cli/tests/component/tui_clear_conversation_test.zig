@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const ppaths = @import("platform").paths;
 
 const EnvGuard = struct {
@@ -58,7 +59,7 @@ test "/clear: a new session with empty context; the old one stays in scope" {
     try std.testing.expect(config.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(allocator, .{});
     defer io_rt.deinit();
-    const app = try cc.app_module.App.init(allocator, io_rt.io(), config, "test-key");
+    const app = try App.init(allocator, io_rt.io(), config, "test-key");
     defer app.deinit();
 
     try app.conversation.appendText(.user, "remember the number 42");

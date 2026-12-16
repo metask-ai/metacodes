@@ -58,6 +58,7 @@ const shutdown = @import("../host_shutdown.zig");
 const session_id_mod = @import("metacodes-base").util.session_id;
 const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const SubmissionQueue = @import("../web/submission.zig").SubmissionQueue;
+const session_host = @import("metacodes-base").app.session_host;
 const web_session = @import("../web/session.zig");
 const server_mod = @import("../web/server.zig");
 const WebBackend = @import("../web/backend.zig").WebBackend;
@@ -168,9 +169,9 @@ pub const MultiDaemon = struct {
     /// False once a transport's stop left a connection thread running.
     transports_drained: bool = true,
 
-    pub fn start(gpa: std.mem.Allocator, launch: web_session.SessionBindings.Launch, options: Options) !*MultiDaemon {
+    pub fn start(gpa: std.mem.Allocator, pool: session_host.Pool, options: Options) !*MultiDaemon {
         std.debug.assert(options.max_sessions >= 1 and options.initial <= options.max_sessions);
-        var sessions = try web_session.SessionBindings.init(gpa, launch, options.initial);
+        var sessions: web_session.SessionBindings = .{ .gpa = gpa, .factory = pool };
         const md = gpa.create(MultiDaemon) catch |err| {
             sessions.deinit();
             return err;
@@ -789,10 +790,10 @@ fn udsList(ctx: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
 
 /// 跑 daemon 直到 SIGINT。返回进程退出码。app0 = main 预建 app(N ≥ 1 时作首个 session,N = 0 时立即
 /// 释放)。`surface`:HTTP 面的 bind/token/版本(#251-#253;UDS 不受影响,仍是 0600 文件权限)。
-pub fn serveMulti(launch: web_session.SessionBindings.Launch, options: Options) !u8 {
+pub fn serveMulti(pool: session_host.Pool, options: Options) !u8 {
     // SIGINT handler 由 App 装,经 main 登记的 interrupt_listener 置 host_shutdown(+ 不再戳 app0.abort,见 detachSigintAbort)。
     // 主循环 poll shutdown.requested(),并在每个 tick 回收已销毁且 lease 已全部归还的 session。
-    const md = try MultiDaemon.start(std.heap.c_allocator, launch, options);
+    const md = try MultiDaemon.start(std.heap.c_allocator, pool, options);
     var label_buffer: [64]u8 = undefined;
     md.srv.?.announce(std.fmt.bufPrint(&label_buffer, "metacodes daemon ({d} sessions)", .{options.initial}) catch "metacodes daemon");
 

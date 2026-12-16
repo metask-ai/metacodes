@@ -8,7 +8,7 @@ const server_mod = @import("../web/server.zig");
 
 pub fn serve(binding: *web_session.SessionBinding, surface: server_mod.Surface) !u8 {
     const web_alloc = std.heap.c_allocator;
-    const id = try binding.prepareSingleDaemon();
+    const id = binding.id();
     const host = try app_driver.attach(binding, web_alloc, id);
     defer binding.deinit();
     defer {

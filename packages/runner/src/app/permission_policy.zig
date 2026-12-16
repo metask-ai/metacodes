@@ -2,7 +2,6 @@ const std = @import("std");
 const App = @import("../app.zig").App;
 const permission = @import("metacodes-internal").permission;
 const log = @import("metacodes-base").util.log;
-const hooks = permission.hooks;
 
 pub const Error = permission.settings.RuleSetError;
 
@@ -10,7 +9,7 @@ const inputs = @import("metacodes-base").app.session_inputs;
 pub const Snapshot = inputs.PermissionRules;
 
 pub fn forSession(app: *App) inputs.Permissions {
-    return .{ .ctx = app, .snapshot = readSnapshot };
+    return .{ .ctx = app, .snapshot = readSnapshot, .remembered_count = rememberedCount };
 }
 
 fn readSnapshot(ctx: *anyopaque, arena: std.mem.Allocator) Error!Snapshot {
@@ -57,7 +56,8 @@ pub fn snapshot(app: *App, arena: std.mem.Allocator) Error!Snapshot {
     return .{ .allow = lists.allow, .ask = lists.ask, .deny = lists.deny, .remembered = remembered };
 }
 
-pub fn rememberedCount(app: *App) usize {
+fn rememberedCount(ctx: *anyopaque) usize {
+    const app: *App = @ptrCast(@alignCast(ctx));
     const session_rules = &app.session_rules;
     _ = session_rules.mutex.lock();
     defer _ = session_rules.mutex.unlock();
@@ -90,33 +90,39 @@ const Collector = struct {
     }
 };
 
-pub const HookReport = struct {
-    pub const event_list = hooks.EVENT_LIST;
-    pub const Group = struct {
-        name: []const u8,
-        tool_event: bool,
-        entries: []const hooks.HookEntry,
-    };
+const Report = @import("metacodes-base").app.session_host.PermissionReport;
 
-    groups: ?[std.enums.values(hooks.Event).len]Group,
-    problems: []const hooks.Problem,
-};
+fn rawRules(arena: std.mem.Allocator, rules: []const permission.settings.Rule) ![]const []const u8 {
+    const values = try arena.alloc([]const u8, rules.len);
+    for (values, rules) |*value, rule| value.* = rule.raw;
+    return values;
+}
 
-pub fn hookReport(app: *const App) HookReport {
-    var report: HookReport = .{
-        .groups = null,
-        .problems = if (app.hook_diagnostics) |*diag| diag.items() else &.{},
-    };
-    if (app.hooks) |*set| {
-        var groups: [std.enums.values(hooks.Event).len]HookReport.Group = undefined;
-        for (std.enums.values(hooks.Event), &groups) |event, *group| {
-            group.* = .{
-                .name = @tagName(event),
-                .tool_event = event == .PreToolUse or event == .PostToolUse,
-                .entries = set.entries(event),
-            };
-        }
-        report.groups = groups;
+pub fn reportPermissions(ctx: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}!Report {
+    const app: *App = @ptrCast(@alignCast(ctx));
+    var report: Report = .{};
+    if (app.rule_set) |*legacy| {
+        const rules = try arena.alloc(Report.Rule, legacy.rules.items.len);
+        for (rules, legacy.rules.items) |*item, rule| item.* = .{
+            .decision = @tagName(rule.decision),
+            .tool = rule.tool,
+            .command_prefix = rule.command_prefix,
+            .path_glob = rule.path_glob,
+        };
+        report.rules = rules;
+    }
+    if (app.settings) |*settings| {
+        const layers = try arena.alloc(Report.Layer, settings.layers.len);
+        for (layers, settings.layers) |*item, layer| item.* = .{
+            .source = @tagName(layer.source),
+            .allow = try rawRules(arena, layer.allow),
+            .ask = try rawRules(arena, layer.ask),
+            .deny = try rawRules(arena, layer.deny),
+            .additional_directories = layer.additional_directories,
+        };
+        report.layers = layers;
+        report.bypass_disabled = settings.isBypassDisabled();
+        report.auto_disabled = settings.isAutoModeDisabled();
     }
     return report;
 }

@@ -266,13 +266,16 @@ pub fn slashNthMatch(catalog: SlashCatalog, line: []const u8, idx: usize) ?Slash
 /// 构建 `/` 命令源:内建表 + 可由用户调用的 skill(`user-invocable: false` 的不进菜单)。
 /// 与内建命令同名的 skill 不列出——loop 先分派内建命令,那个 skill 无法经 `/` 运行。
 /// 返回的 entries 与名字由 `arena` 持有。
-pub const SlashSkill = struct {
-    name: []const u8,
-    description: []const u8,
-    argument_hint: []const u8 = "",
-    takes_arguments: bool = false,
-    user_invocable: bool = true,
-};
+pub const SlashSkill = @import("metacodes-base").app.skill_commands.Completion;
+
+pub fn scopeName(scope: @import("metacodes-base").app.skill_sources.SourceScope) []const u8 {
+    return switch (scope) {
+        .enterprise => "enterprise",
+        .personal => "user",
+        .project => "project",
+        .plugin => "plugin",
+    };
+}
 
 pub fn buildSlashCatalog(
     arena: std.mem.Allocator,
@@ -293,6 +296,7 @@ pub fn buildSlashCatalog(
             .desc = try collapseWhitespace(arena, skill.description),
             .kind = .skill,
             .hint = skill.argument_hint,
+            .source = if (skill.scope) |scope| scopeName(scope) else "",
             .takes_args = skill.argument_hint.len != 0 or skill.takes_arguments,
         });
     }

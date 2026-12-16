@@ -144,21 +144,26 @@ stop_daemon() {
   grep -q "daemon closed" "$log" || fail "no 'daemon closed' in $log"
 }
 
-# expect_refusal <log> [VAR=value ...] <command...>: must exit 2 at once, never serve.
-expect_refusal() {
+expect_start_failure() {
+  local expected="$1" reason="$2"
+  shift 2
   local log="$1"
   start_daemon "$@"
   local deadline=$((SECONDS + 10))
   while kill -0 "$DAEMON_PID" 2>/dev/null; do
-    ((SECONDS < deadline)) || fail "a refused bind started serving ($log)"
+    ((SECONDS < deadline)) || fail "daemon did not refuse startup ($log)"
     sleep 0.05
   done
   local rc=0
   wait "$DAEMON_PID" || rc=$?
   DAEMON_PID=""
-  [[ $rc -eq 2 ]] || fail "refused bind exited $rc, not 2 ($log)"
-  grep -q "refusing to serve on" "$log" || fail "no refusal message in $log"
-  if grep -q "Ctrl+C to quit" "$log"; then fail "a refused bind printed a listening line ($log)"; fi
+  [[ $rc -eq $expected ]] || fail "startup exited $rc, expected $expected ($log)"
+  grep -qF -- "$reason" "$log" || fail "missing '$reason' in $log"
+  if grep -q "Ctrl+C to quit" "$log"; then fail "a refused startup printed a listening line ($log)"; fi
+}
+
+expect_refusal() {
+  expect_start_failure 2 "refusing to serve on" "$@"
 }
 
 # http_code <curl args...>: the status code only.

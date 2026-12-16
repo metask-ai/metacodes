@@ -254,6 +254,7 @@ pub enum FakeListing {
 }
 
 pub struct FakeKernel {
+    pub model_choice_pending: bool,
     script: Script,
     next: usize,
     sink: KernelSink,
@@ -338,6 +339,7 @@ impl FakeKernel {
     pub fn new(script: Script, pace: Pace, sink: KernelSink) -> Self {
         let refuse_new_session = script.refuse_new_session.clone();
         let mut kernel = Self {
+            model_choice_pending: false,
             script,
             next: 0,
             sink,
@@ -807,6 +809,7 @@ impl Kernel for FakeKernel {
             unbound: self.unbound.clone(),
             started_without_metask_sign_in: false,
             first_start: false,
+            model_choice_pending: self.model_choice_pending,
             notices: Vec::new(),
             banner_alerts: self.banner_alerts.clone(),
             config_problems: self.config_problems.summary(),
@@ -1054,7 +1057,7 @@ impl Kernel for FakeKernel {
         Ok(())
     }
 
-    fn kill_background_shells(&mut self) -> Result<usize, String> {
+    fn kill_background_jobs(&mut self) -> Result<usize, String> {
         Ok(std::mem::take(&mut self.background_shells))
     }
 

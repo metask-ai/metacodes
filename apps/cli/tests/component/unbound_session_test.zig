@@ -22,11 +22,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const startup = @import("metacodes-runner").startup;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const testing = std.testing;
-const App = cc.app_module.App;
+const App = @import("metacodes-runner").app_root.App;
 
 const PLACEHOLDER = "sk-placeholder-never-sent";
 
@@ -288,7 +289,7 @@ test "unbound: a durable /model choice binds the session, opens its directory, a
     // The next plain start resolves the stored default to DeepSeek.
     var next = cc.parseArgsForTest(&.{"metacodes"}, a);
     next.state_root = case.state;
-    try testing.expect(cc.applyPersistedGlobalSelection(&next, a));
+    try testing.expect(startup.applyStoredDefault(&next, a, null));
     try testing.expectEqualStrings("deepseek", next.resolved_provider_id orelse "");
     try testing.expectEqualStrings("deepseek-v4-pro", next.model);
 }

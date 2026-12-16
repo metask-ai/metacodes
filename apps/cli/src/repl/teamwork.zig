@@ -72,13 +72,13 @@ pub const Session = struct {
         }
     }
 
-    pub fn handle(self: *Session, frontend: *Frontend, preview: anytype, host: Host, args: []const u8) void {
+    pub fn handle(self: *Session, frontend: *Frontend, enabled: bool, host: Host, args: []const u8) void {
         self.poll(frontend);
         if (std.mem.eql(u8, args, "status") or std.mem.startsWith(u8, args, "status ")) {
             self.showStatus(frontend, std.mem.trim(u8, args["status".len..], " \t"));
             return;
         }
-        if (!preview.teamwork) {
+        if (!enabled) {
             cmd_output.print("{s}/teamwork is a preview feature and it is off. Start metacodes with --preview=teamwork (or --preview), or set \"preview\": {{\"teamwork\": true}} in config.json.{s}\n", .{ theme.danger, theme.reset });
             return;
         }

@@ -331,7 +331,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/transcript",
-        desc: "Browse the conversation (Ctrl+X Ctrl+O)",
+        desc: "Browse the conversation",
         hint: "",
         args: Args::None,
         hidden: false,

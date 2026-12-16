@@ -14,6 +14,8 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const startup = @import("metacodes-runner").startup;
+const routing = @import("metacodes-runner").routing;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const pfs = @import("platform").fs;
@@ -137,7 +139,7 @@ const Case = struct {
     /// The credential `metacodes --provider <name>` would start with.
     fn secretFor(self: *Case, name: [:0]const u8) ![]u8 {
         const argv = [_][*:0]const u8{ "metacodes", "--provider", name.ptr };
-        return cc.resolveProviderScopedSecret(std.testing.allocator, try self.config(&argv), name);
+        return (try startup.resolveProviderScopedCredential(std.testing.allocator, try self.config(&argv), name)).secret;
     }
 };
 
@@ -242,7 +244,7 @@ test "L2 Kimi Code: KIMI_CODE_API_KEY reaches the subscription's Responses endpo
 
 fn startRoute(case: *Case, argv: []const [*:0]const u8, provider: []const u8) !core.types_mod.Config {
     var config = try case.config(argv);
-    cc.applyProviderRoute(&config, case.arena.allocator(), provider);
+    routing.applyProviderRoute(&config, case.arena.allocator(), provider);
     return config;
 }
 
@@ -303,12 +305,12 @@ const NamedStart = struct { base_url: []const u8, secret: []u8 };
 fn namedStartOnDescriptor(case: *Case, argv: []const [*:0]const u8, provider: [:0]const u8) !NamedStart {
     const arena = case.arena.allocator();
     var config = try case.config(argv);
-    try std.testing.expect(cc.applyStartRoute(&config, arena, provider, cc.StartKey.at(.named)) == .bound);
+    try std.testing.expect(routing.applyStartRoute(&config, arena, provider, routing.StartKey.at(.named)) == .bound);
     var runtime = try core.core_auth.resolveRuntimeCredential(arena, config.state_root, config.api_key, config.auth_precedence);
     defer runtime.deinit(arena);
     try std.testing.expectEqual(core.core_auth.CredentialSource.fd_api_key, runtime.source);
     config.api_key = runtime.bearer_token;
-    const secret = try cc.resolveProviderScopedSecret(std.testing.allocator, config, provider);
+    const secret = (try startup.resolveProviderScopedCredential(std.testing.allocator, config, provider)).secret;
     return .{ .base_url = try arena.dupe(u8, config.base_url.?), .secret = secret };
 }
 
@@ -325,8 +327,8 @@ test "L2 #1250 a key on METACODES_API_KEY_FD is the credential, so the stored ke
     try std.testing.expectEqualStrings("sk-moonshot-china", china.secret);
     try std.testing.expectEqualStrings("https://api.moonshot.cn/v1/chat/completions", china.base_url);
 
-    try std.testing.expectEqual(cc.StartKey.from_config, cc.StartKey.at(.local_provider));
-    try std.testing.expectEqual(cc.StartKey.from_config, cc.StartKey.at(.preset));
+    try std.testing.expectEqual(routing.StartKey.from_config, routing.StartKey.at(.local_provider));
+    try std.testing.expectEqual(routing.StartKey.from_config, routing.StartKey.at(.preset));
 
     try storeKey(&case, "kimi", "sk-moonshot-china-stored", "cn");
     try handOnDescriptor(&case, "sk-moonshot-global-handed");
@@ -345,7 +347,7 @@ test "L2 #1250 a key on METACODES_API_KEY_FD is the credential, so the stored ke
     try storeKey(&case, "kimi", "sk-moonshot-global", "global");
     try case.setEnv(core.core_auth.RUNTIME_API_KEY_FD_ENV, null);
     var stored_start = try case.config(&plain);
-    try std.testing.expect(cc.applyStartRoute(&stored_start, case.arena.allocator(), "kimi", cc.StartKey.at(.named)) == .bound);
+    try std.testing.expect(routing.applyStartRoute(&stored_start, case.arena.allocator(), "kimi", routing.StartKey.at(.named)) == .bound);
     try std.testing.expectEqualStrings("https://api.moonshot.ai/v1/chat/completions", stored_start.base_url.?);
 }
 

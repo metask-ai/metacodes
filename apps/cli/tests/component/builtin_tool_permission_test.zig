@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const pfs = @import("platform").fs;
@@ -153,7 +154,7 @@ const Host = struct {
 const Session = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn init(self: *Session, base_url: []const u8, mode: ?[*:0]const u8) !void {
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -167,7 +168,7 @@ const Session = struct {
         try std.testing.expect(config.parse_error == null);
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Session) void {
@@ -216,7 +217,7 @@ const DENY_MONITOR = "{\"permissions\":{\"deny\":[\"Monitor\"]}}";
 const ASK_MONITOR = "{\"permissions\":{\"ask\":[\"Monitor\"]}}";
 const READS_KEYCHAIN = ": security find-generic-password -s none -w; touch <marker>";
 
-fn monitorJobs(app: *cc.app_module.App) usize {
+fn monitorJobs(app: *App) usize {
     const registry = if (app.jobs) |*jobs| jobs else return 0;
     _ = registry.mu.lock();
     defer _ = registry.mu.unlock();

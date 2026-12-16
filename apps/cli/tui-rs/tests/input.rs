@@ -383,12 +383,17 @@ fn question_mark_on_an_empty_prompt_toggles_the_shortcut_panel_in_the_footer() {
     assert_eq!(
         panel[5],
         format!(
-            "  {:<31}pgup / pgdn, home / end in lists",
+            "  {:<31}pgup / pgdn to scroll conversation",
             "ctrl + o to choose a model"
         )
     );
     assert_eq!(panel[6], "  ctrl + t to toggle tasks".to_string());
     assert!(rows.iter().all(|row| !row.contains("ctrl + b")));
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("/transcript for full transcript"))
+    );
+    assert!(rows.iter().all(|row| !row.contains("ctrl + x ctrl + o")));
     d.event(key(KeyCode::Esc));
     assert!(!d.state.help_open);
     assert!(d.state.composer.is_empty());
@@ -410,14 +415,14 @@ fn shortcut_grid_uses_three_columns_when_wide_enough() {
     use metacodes_tui::view::shortcut_columns;
     let unknown = Newline::UNKNOWN;
     assert_eq!(shortcut_columns(unknown, 80), 2);
-    assert_eq!(shortcut_columns(unknown, 93), 3);
-    assert_eq!(shortcut_columns(unknown, 92), 2);
-    assert_eq!(shortcut_columns(unknown, 65), 2);
-    assert_eq!(shortcut_columns(unknown, 64), 1);
-    assert_eq!(shortcut_columns(Newline::ShiftEnter, 97), 3);
-    assert_eq!(shortcut_columns(Newline::ShiftEnter, 96), 2);
-    assert_eq!(shortcut_columns(Newline::ShiftEnter, 65), 2);
-    assert_eq!(shortcut_columns(Newline::ShiftEnter, 64), 1);
+    assert_eq!(shortcut_columns(unknown, 95), 3);
+    assert_eq!(shortcut_columns(unknown, 94), 2);
+    assert_eq!(shortcut_columns(unknown, 67), 2);
+    assert_eq!(shortcut_columns(unknown, 66), 1);
+    assert_eq!(shortcut_columns(Newline::ShiftEnter, 99), 3);
+    assert_eq!(shortcut_columns(Newline::ShiftEnter, 98), 2);
+    assert_eq!(shortcut_columns(Newline::ShiftEnter, 67), 2);
+    assert_eq!(shortcut_columns(Newline::ShiftEnter, 66), 1);
 }
 
 #[test]
@@ -477,7 +482,13 @@ fn killing_text_shows_the_ctrl_y_hint_until_the_next_typed_character() {
         KeyModifiers::CONTROL,
     )));
     assert_eq!(d.state.composer.text(), "hello world");
-    assert!(d.state.paste_hint);
+    assert!(!d.state.paste_hint);
+    assert_eq!(d.notice(), None);
+    assert!(
+        !d.rows()
+            .iter()
+            .any(|r| r.contains("Ctrl+Y to paste deleted text"))
+    );
     typed(&mut d, "!");
     assert_eq!(d.state.above_box_notice(), None);
     d.event(Event::Key(KeyEvent::new(
@@ -564,10 +575,7 @@ fn a_large_paste_is_stored_under_the_state_root_and_sent_expanded() {
         std::fs::read_to_string(root.path().join("pastes/1.txt")).unwrap(),
         "one\ntwo\nthree\nfour"
     );
-    assert_eq!(
-        d.rows().last().unwrap().split("  ").next().unwrap(),
-        " paste again to expand"
-    );
+    assert!(!d.rows().last().unwrap().contains("paste again"));
     typed(&mut d, " please");
     d.event(key(KeyCode::Enter));
     assert_eq!(
@@ -1365,4 +1373,127 @@ fn ctrl_c_during_a_burst_clears_the_buffered_text_too() {
     settle_burst(&mut d);
     assert_eq!(d.state.composer.text(), "");
     assert!(texts(&d, CellKind::User).is_empty());
+}
+
+#[test]
+fn a_collapsed_paste_keeps_the_mode_indicator_in_the_footer() {
+    let root = tempfile::tempdir().unwrap();
+    let mut d = driver("");
+    d.state.state_root = Some(root.path().to_path_buf());
+    d.event(key(KeyCode::BackTab));
+    d.event(Event::Paste("one\ntwo\nthree\nfour".into()));
+    assert_eq!(d.state.composer.text(), "[Pasted text #1 +3 lines]");
+    let footer = d.rows().last().unwrap().clone();
+    assert!(
+        footer.starts_with(" ⏵⏵ accept edits on"),
+        "footer: {footer:?}"
+    );
+    assert!(!footer.contains("paste again"), "footer: {footer:?}");
+}
+
+#[test]
+fn the_help_panel_closes_when_ctrl_r_opens_the_history_search() {
+    let mut d = driver("");
+    d.state.history = vec!["git status".into()];
+    d.event(key(KeyCode::Char('?')));
+    assert!(d.state.help_open);
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(!d.state.help_open);
+    assert!(d.state.search.is_some());
+    assert_eq!(d.rows().last().unwrap(), "(reverse-search)`':");
+}
+
+#[test]
+fn ctrl_r_again_steps_to_older_history_matches_and_stops_at_the_oldest() {
+    let mut d = driver("");
+    d.state.history = vec![
+        "git status".into(),
+        "cargo test".into(),
+        "git log".into(),
+        "git add .".into(),
+    ];
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    typed(&mut d, "git");
+    assert_eq!(d.rows().last().unwrap(), "(reverse-search)`git': git add .");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.rows().last().unwrap(), "(reverse-search)`git': git log");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(
+        d.rows().last().unwrap(),
+        "(reverse-search)`git': git status"
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(
+        d.rows().last().unwrap(),
+        "(reverse-search)`git': git status"
+    );
+    typed(&mut d, "x");
+    assert_eq!(d.rows().last().unwrap(), "(reverse-search)`gitx':");
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.search.is_none());
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn a_question_mark_in_shell_mode_is_typed_not_the_shortcut_panel() {
+    let mut d = driver("");
+    typed(&mut d, "!");
+    assert!(d.state.shell_mode);
+    typed(&mut d, "?");
+    assert!(!d.state.help_open);
+    assert_eq!(d.state.composer.text(), "?");
+    assert!(d.state.shell_mode);
+}
+
+#[test]
+fn page_keys_while_a_slash_menu_is_open_do_not_scroll_the_conversation() {
+    let mut control = driver("");
+    for i in 0..60 {
+        control
+            .state
+            .transcript
+            .push(CellKind::ResultDim, &format!("line {i}"));
+    }
+    control.state.transcript.scroll_to_bottom();
+    control.event(key(KeyCode::PageUp));
+    assert!(
+        !control.state.transcript.is_following(),
+        "control: PageUp scrolls"
+    );
+
+    let mut d = driver("");
+    for i in 0..60 {
+        d.state
+            .transcript
+            .push(CellKind::ResultDim, &format!("line {i}"));
+    }
+    d.state.transcript.scroll_to_bottom();
+    typed(&mut d, "/");
+    assert!(!d.state.slash_menu().is_empty());
+    let before = d.state.transcript.top_index(80, 10);
+    d.event(key(KeyCode::PageUp));
+    assert!(
+        d.state.transcript.is_following(),
+        "PageUp scrolled the conversation"
+    );
+    d.event(key(KeyCode::PageDown));
+    assert!(d.state.transcript.is_following());
+    assert_eq!(d.state.transcript.top_index(80, 10), before);
+    assert_eq!(d.state.composer.text(), "/");
+    assert!(!d.state.slash_menu().is_empty());
 }

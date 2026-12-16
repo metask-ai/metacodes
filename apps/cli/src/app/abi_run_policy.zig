@@ -19,7 +19,7 @@ pub const Prepared = struct {
     evaluation: ?*Evaluation,
     max_turns: u32,
 
-    pub fn init(gpa: std.mem.Allocator, source: policy.Source, config: anytype, bindings: Bindings) !Prepared {
+    pub fn init(gpa: std.mem.Allocator, source: policy.Source, config: @import("metacodes-base").app.session_inputs.TurnPolicy, bindings: Bindings) !Prepared {
         const allowed_tools = if (bindings.evaluation) |owner| owner.allowedTools() else null;
         const json = try policy.constraintsJson(gpa, source, config, bindings.limits, bindings.journal_available, allowed_tools);
         errdefer gpa.free(json);

@@ -24,7 +24,7 @@ const cc = @import("cc");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
-const App = cc.app_module.App;
+const App = @import("metacodes-runner").app_root.App;
 const picker_host = cc.repl_picker_host;
 
 const RELAY_KEY = "relay-secret";
