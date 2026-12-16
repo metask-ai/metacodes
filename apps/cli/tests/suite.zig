@@ -27,6 +27,7 @@ comptime {
     _ = @import("component/web_abi_host_test.zig");
     _ = @import("component/repl_abi_host_test.zig");
     _ = @import("component/repl_foreground_test.zig");
+    _ = @import("component/turn_end_handoff_test.zig");
     _ = @import("component/repl_run_inputs_test.zig");
     _ = @import("component/repl_run_policy_test.zig");
     _ = @import("component/repl_abi_policy_test.zig");

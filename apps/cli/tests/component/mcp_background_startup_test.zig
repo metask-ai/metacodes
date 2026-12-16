@@ -22,6 +22,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
+const startup = @import("metacodes-runner").startup;
 const headless = @import("metacodes-runner").headless;
 const core = @import("test_core");
 const pfs = @import("platform").fs;
@@ -130,7 +132,7 @@ const Workspace = struct {
 const Session = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn init(self: *Session, base_url: []const u8, mode: core.types_mod.McpConnect, model: ?[]const u8) !void {
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -146,7 +148,7 @@ const Session = struct {
         config.mcp_connect = mode;
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Session) void {
@@ -349,7 +351,7 @@ test "only the interactive REPL defers the MCP join" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const repl = cc.parseArgsForTest(&.{"metacodes"}, arena.allocator());
-    try std.testing.expect(cc.interactiveRepl(repl));
+    try std.testing.expect(startup.interactiveRepl(repl));
     // Default: App.init connects (tests, library hosts, every other frontend).
     try std.testing.expectEqual(core.types_mod.McpConnect.app_init, repl.mcp_connect);
     const others = [_][]const [*:0]const u8{
@@ -361,7 +363,7 @@ test "only the interactive REPL defers the MCP join" {
     };
     for (others) |argv| {
         const config = cc.parseArgsForTest(argv, arena.allocator());
-        try std.testing.expect(!cc.interactiveRepl(config));
+        try std.testing.expect(!startup.interactiveRepl(config));
     }
 }
 

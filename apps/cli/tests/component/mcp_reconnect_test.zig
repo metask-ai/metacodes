@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const app_mod = @import("metacodes-runner").app_root;
 const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
@@ -128,7 +129,7 @@ const Workspace = struct {
 const Session = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    app: *cc.app_module.App,
+    app: *app_mod.App,
 
     fn init(self: *Session, base_url: []const u8) !void {
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -140,7 +141,7 @@ const Session = struct {
         config.mcp_connect = .first_request;
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try app_mod.App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Session) void {
@@ -267,7 +268,7 @@ test "L2 /mcp reconnect of a name no session connects says why and changes nothi
     const app = session.app;
     try std.testing.expect(app.toolSurfaceReady());
     const defs = app.tool_defs.ptr;
-    const Start = cc.app_module.McpReconnectStart;
+    const Start = app_mod.McpReconnectStart;
     try std.testing.expectEqual(Start{ .not_configured = .disabled }, try app.beginMcpReconnect(.{ .server = "off" }));
     try std.testing.expectEqual(Start{ .not_configured = .unknown }, try app.beginMcpReconnect(.{ .server = "nobody" }));
     try std.testing.expect(app.toolSurfaceReady());
@@ -384,7 +385,7 @@ const mcp = cc.repl_loop.mcp_status;
 const KernelRepl = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    app: *cc.app_module.App,
+    app: *app_mod.App,
     input: [2]c_int,
     thread: std.Thread,
     outcome: anyerror!void = {},
@@ -404,7 +405,7 @@ const KernelRepl = struct {
         config.mcp_connect = .disabled;
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try app_mod.App.init(a, self.io_rt.io(), config, "test-key");
         errdefer self.app.deinit();
         if (std.c.pipe(&self.input) != 0) return error.Pipe;
         for (self.input) |fd| if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.Pipe;
@@ -467,7 +468,7 @@ fn configServers(a: std.mem.Allocator, entries: []const []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "{{{s}}}", .{joined});
 }
 
-fn storeLogin(a: std.mem.Allocator, app: *cc.app_module.App, server_url: []const u8) !void {
+fn storeLogin(a: std.mem.Allocator, app: *app_mod.App, server_url: []const u8) !void {
     var browser: Browser = .{};
     var result = core.mcp_oauth.login(a, std.testing.io, app.stateRoot(), .{
         .name = "authd",

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const harness = @import("harness");
@@ -69,7 +70,7 @@ const Fixture = struct {
     previous_cwd: []u8,
     root: []const u8,
     home: []const u8,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn setup(self: *Fixture, responses: []const []const u8, skills: []const []const u8) !void {
         const a = std.testing.allocator;
@@ -101,7 +102,7 @@ const Fixture = struct {
         self.previous_cwd = try core.util_fs.getCwd(a);
         try chdirTo(repo);
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Fixture) void {

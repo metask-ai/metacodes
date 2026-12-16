@@ -23,6 +23,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const app_mod = @import("metacodes-runner").app_root;
 const core = @import("test_core");
 const pnet = @import("platform").net;
 const psync = @import("platform").sync;
@@ -190,7 +191,7 @@ const Fixture = struct {
 
     fn startDaemon(self: *Fixture) !*MultiDaemon {
         const gpa = std.heap.c_allocator;
-        const pool = try cc.app_module.SessionFactory.takePool(gpa, .{ .config = self.config, .api_key = "test-key" }, null, false);
+        const pool = try app_mod.SessionFactory.takePool(gpa, .{ .config = self.config, .api_key = "test-key" }, null, false);
         return MultiDaemon.start(gpa, pool, self.daemon_options);
     }
 
@@ -814,7 +815,7 @@ test "#254 a destroyed session keeps its id until it is reaped: 409 while closin
 test "daemon session pool releases both directory copies on allocation failure" {
     const Case = struct {
         fn build(gpa: std.mem.Allocator) !void {
-            const pool = try cc.app_module.SessionFactory.takePool(gpa, .{
+            const pool = try app_mod.SessionFactory.takePool(gpa, .{
                 .config = .{ .state_root = "state", .sessions_root = "history" },
                 .api_key = "",
             }, null, false);
@@ -834,11 +835,11 @@ test "#254 the destroy's provider cancel is serialized with a route switch (App.
     defer held.release();
     const state: *cc.web_session.StateSource = @ptrCast(@alignCast(held.view.state_ctx));
     const binding: *cc.web_session.SessionBinding = @fieldParentPtr("state", state);
-    const app: *cc.app_module.App = @alignCast(@fieldParentPtr("abort", binding.product.abort));
+    const app: *app_mod.App = @alignCast(@fieldParentPtr("abort", binding.product.abort));
 
     const Canceller = struct {
         returned: std.atomic.Value(bool) = .init(false),
-        fn run(self: *@This(), target: *cc.app_module.App) void {
+        fn run(self: *@This(), target: *app_mod.App) void {
             // What app_driver.abortFn does from a destroy thread (nothing is in
             // flight here, so it shuts nothing down).
             target.cancelInFlightRequest(&target.abort);

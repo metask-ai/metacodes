@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const app_mod = @import("metacodes-runner").app_root;
 const headless = @import("metacodes-runner").headless;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
@@ -132,7 +133,7 @@ test "L2 a configured MCP server that answered 401 is named, with its remedy, by
     try std.testing.expect(parsed.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(aa, .{});
     defer io_rt.deinit();
-    const app = try cc.app_module.App.init(aa, io_rt.io(), parsed, "test-key");
+    const app = try app_mod.App.init(aa, io_rt.io(), parsed, "test-key");
     defer app.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), app.mcp_unavailable.len);
@@ -157,11 +158,11 @@ test "L2 a configured MCP server that answered 401 is named, with its remedy, by
     try std.testing.expect(std.mem.indexOf(u8, after_call, REMEDY) != null);
 }
 
-fn startupApp(aa: std.mem.Allocator, io: std.Io) !*cc.app_module.App {
+fn startupApp(aa: std.mem.Allocator, io: std.Io) !*app_mod.App {
     const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions", "--base-url", "http://127.0.0.1:1/v1/messages", "--model", "test-model" };
     const parsed = cc.parseArgsForTest(&argv, aa);
     try std.testing.expect(parsed.parse_error == null);
-    return cc.app_module.App.init(aa, io, parsed, "test-key");
+    return app_mod.App.init(aa, io, parsed, "test-key");
 }
 
 test "L2 a server in ~/.metacode/config.toml starts with the session, is reported by headless, and mcpImport.metacode=false leaves it out" {
@@ -223,7 +224,7 @@ test "L2 a server in ~/.metacode/config.toml starts with the session, is reporte
         try std.testing.expect(std.mem.startsWith(u8, notice, "warning: MCP server 'locked' did not connect: the server requires authorization"));
         try std.testing.expect(std.mem.indexOf(u8, notice, REMEDY) != null);
 
-        var usage: cc.app_module.UsageTotals = .{};
+        var usage: app_mod.UsageTotals = .{};
         const line = try headless.buildResultLine(a, "done", "final", null, null, app.mcp_unavailable, .{ .stop_reason = .end_turn, .turns = 1, .tool_calls = 0 }, &usage, "m");
         defer a.free(line);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, std.mem.trimEnd(u8, line, "\n"), .{});
@@ -253,7 +254,7 @@ const SEARCH_FRESH_SSE = toolUseSse("tu_search", "ToolSearch", "{\\\"query\\\":\
 const CALL_FRESH_SSE = toolUseSse("tu_call", "mcp__fresh__generate", "{}");
 const NOT_LOADED = "'fresh' (added during this session inside the working directories; `/mcp reconnect fresh` connects it);";
 
-fn runSearchAndCall(app: *cc.app_module.App, prompt: []const u8) !void {
+fn runSearchAndCall(app: *app_mod.App, prompt: []const u8) !void {
     try app.conversation.appendText(.user, prompt);
     var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 4;
@@ -305,7 +306,7 @@ test "L2 a server added inside the working directories after the session started
     try std.testing.expect(parsed.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(aa, .{});
     defer io_rt.deinit();
-    const app = try cc.app_module.App.init(aa, io_rt.io(), parsed, "test-key");
+    const app = try app_mod.App.init(aa, io_rt.io(), parsed, "test-key");
     defer app.deinit();
     try std.testing.expectEqual(@as(usize, 0), app.mcp_report.servers.len);
 
@@ -380,7 +381,7 @@ test "L2 a stored login that the server does not accept leaves it needing author
     try std.testing.expect(parsed.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(aa, .{});
     defer io_rt.deinit();
-    const app = try cc.app_module.App.init(aa, io_rt.io(), parsed, "test-key");
+    const app = try app_mod.App.init(aa, io_rt.io(), parsed, "test-key");
     defer app.deinit();
     try std.testing.expectEqual(@as(usize, 1), app.mcp_unavailable.len);
 

@@ -43,7 +43,7 @@ const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const testing = std.testing;
-const App = cc.app_module.App;
+const App = @import("metacodes-runner").app_root.App;
 
 const METASK_KEY = "sk-metask-login-key";
 const RELAY_KEY = "sk-relay-env-key";

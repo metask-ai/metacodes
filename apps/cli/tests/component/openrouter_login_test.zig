@@ -1,6 +1,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const startup = @import("metacodes-runner").startup;
 const core = @import("test_core");
 
 const ppaths = @import("platform").paths;
@@ -9,7 +10,7 @@ const testing = std.testing;
 const openrouter_login = core.api_openrouter_login;
 const key_store = core.provider_api_key_store;
 const Slug = core.provider_ids.Slug;
-const App = cc.app_module.App;
+const App = @import("metacodes-runner").app_root.App;
 
 const OPENROUTER = Slug.lit("openrouter");
 const KEY = "openrouter-cli-test-key";
@@ -166,11 +167,11 @@ test "L2 OpenRouter: the stored key starts an OpenRouter session and reaches its
 
     const argv = [_][*:0]const u8{ "metacodes", "--provider", "openrouter" };
     const config = try case.config(&argv);
-    const secret = try cc.resolveProviderScopedSecret(testing.allocator, config, "openrouter");
+    const secret = (try startup.resolveProviderScopedCredential(testing.allocator, config, "openrouter")).secret;
     defer testing.allocator.free(secret);
     try testing.expectEqualStrings(KEY, secret);
     // ...and not for another provider.
-    try testing.expectError(error.MissingCredentials, cc.resolveProviderScopedSecret(testing.allocator, config, "deepseek"));
+    try testing.expectError(error.MissingCredentials, startup.resolveProviderScopedCredential(testing.allocator, config, "deepseek"));
 
     // `--provider openrouter` the way a start resolves it, with the override
     // moving the route onto the mock: OpenRouter's router channel and model,
@@ -289,7 +290,7 @@ test "L2 OpenRouter: a stored default on an OpenRouter model starts with no list
 
     const argv = [_][*:0]const u8{"metacodes"};
     var config = try case.config(&argv);
-    try testing.expect(cc.applyPersistedGlobalSelection(&config, a));
+    try testing.expect(startup.applyStoredDefault(&config, a, null));
 
     try testing.expectEqualStrings("deepseek/deepseek-v4.1-flash", config.model);
     try testing.expectEqualStrings("openrouter", config.resolved_provider_id.?);
@@ -317,16 +318,16 @@ test "L2 OpenRouter: a start downloads a missing listing only with no probe barr
     const config = try case.config(&argv);
 
     try key_store.saveWithMeta(testing.allocator, case.root, OPENROUTER, .api_key, KEY, null, .{ .obtained = .browser_sign_in }, 1);
-    try testing.expect(cc.fetchMissingOpenRouterListing(a, config) == .skipped);
+    try testing.expect(startup.fetchMissingOpenRouterListing(a, config) == .skipped);
     try testing.expectEqual(@as(usize, 1), listing_server.requestCount());
 
     try dropKeptListing(&case);
     try case.setEnv("METACODES_NO_PROBE", "1");
-    try testing.expect(cc.fetchMissingOpenRouterListing(a, config) == .skipped);
+    try testing.expect(startup.fetchMissingOpenRouterListing(a, config) == .skipped);
     try case.setEnv("METACODES_NO_PROBE", null);
 
     _ = try key_store.remove(testing.allocator, case.root, OPENROUTER);
-    try testing.expect(cc.fetchMissingOpenRouterListing(a, config) == .skipped);
+    try testing.expect(startup.fetchMissingOpenRouterListing(a, config) == .skipped);
     try key_store.saveWithMeta(testing.allocator, case.root, OPENROUTER, .api_key, KEY, null, .{ .obtained = .browser_sign_in }, 1);
     try testing.expectEqual(@as(usize, 1), listing_server.requestCount());
 
@@ -338,7 +339,7 @@ test "L2 OpenRouter: a start downloads a missing listing only with no probe barr
         var refusing = try harness.MockServer.startRepeatingStatus("{\"error\":{\"message\":\"no\"}}", answer.status, "");
         defer refusing.stop();
         _ = try case.openRouterAt(refusing);
-        const outcome = cc.fetchMissingOpenRouterListing(a, config);
+        const outcome = startup.fetchMissingOpenRouterListing(a, config);
         try testing.expect(outcome == .failed);
         try testing.expectEqual(answer.failure, outcome.failed);
         try testing.expect(core.api_openrouter_catalog.keptAge(testing.allocator, case.root) == .none);

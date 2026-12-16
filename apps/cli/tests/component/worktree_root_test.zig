@@ -25,6 +25,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const harness = @import("harness");
@@ -170,7 +171,7 @@ const Fixture = struct {
     autostart_guard: EnvGuard,
     server: *harness.MockServer,
     previous_cwd: []u8,
-    app: *cc.app_module.App,
+    app: *App,
     /// The repository's physical path.
     repo: []const u8,
 
@@ -226,7 +227,7 @@ const Fixture = struct {
         errdefer self.io_rt.deinit();
         // The general-purpose allocator, as the product's `init.gpa`: memory a
         // per-call arena hands back is really freed (and poisoned) here.
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
         try std.testing.expectEqualStrings(self.repo, self.app.cwdAbs());
     }
 

@@ -22,6 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const pfs = @import("platform").fs;
@@ -68,7 +69,7 @@ const Fixture = struct {
     probe_guard: EnvGuard,
     autostart_guard: EnvGuard,
     previous_cwd: []u8,
-    app: *cc.app_module.App,
+    app: *App,
     home: []const u8,
     repo: []const u8,
 
@@ -116,7 +117,7 @@ const Fixture = struct {
 
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Fixture) void {

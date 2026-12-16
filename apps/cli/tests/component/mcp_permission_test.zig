@@ -28,6 +28,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const pfs = @import("platform").fs;
@@ -209,7 +210,7 @@ const Host = struct {
 const Session = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn init(self: *Session, base_url: []const u8, mode: [*:0]const u8) !void {
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -222,7 +223,7 @@ const Session = struct {
         try std.testing.expectEqual(core.types_mod.McpConnect.app_init, config.mcp_connect);
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Session) void {

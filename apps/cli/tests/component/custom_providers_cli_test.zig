@@ -37,6 +37,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const internal = @import("metacodes-internal");
@@ -912,7 +913,7 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     defer io_runtime.deinit();
     var config = cc.parseArgsForTest(&.{"metacodes"}, a);
     config.state_root = case.state;
-    const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+    const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
     const providers = app.sessionInteraction().providers;
     try testing.expect(!try providers.set_enabled(providers.ctx, "deepseek", false));
@@ -963,7 +964,7 @@ test "the TUI's /alias lists each alias on its own provider's route" {
     var config = cc.parseArgsForTest(&.{"metacodes"}, a);
     config.state_root = case.state;
     var result = blk: {
-        const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+        const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
         defer app.deinit();
         const session = app.modelRoutes();
 
@@ -996,7 +997,7 @@ test "an ambiguous alias reports the routes from the failed selection even after
     defer io_runtime.deinit();
     var config = cc.parseArgsForTest(&.{"metacodes"}, case.arena());
     config.state_root = case.state;
-    const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+    const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
 
     const session = app.modelRoutes();

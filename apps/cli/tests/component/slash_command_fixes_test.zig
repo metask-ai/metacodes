@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
@@ -84,7 +85,7 @@ const Repl = struct {
     previous_cwd: []u8,
     server: *harness.MockServer,
     io_rt: std.Io.Threaded,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn init(self: *Repl, options: Options, responses: []const []const u8) !void {
         self.tmp = testing.tmpDir(.{});
@@ -131,7 +132,7 @@ const Repl = struct {
         resetKernelProcess();
         try cc.kernel_runtime.start(.{ .state_dir = config.state_root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.live });
         errdefer stopKernel();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn restoreEnv(self: *Repl) void {
