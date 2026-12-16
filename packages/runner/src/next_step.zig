@@ -77,6 +77,7 @@ const Input = struct {
     /// How long until the request can succeed, when the failure said
     /// (`model_error.Detail.retry_after_ms`).
     retry_after_ms: ?u64 = null,
+    metask_signed_in: bool = false,
 };
 
 fn render(allocator: std.mem.Allocator, input: Input) !?[]u8 {
@@ -85,6 +86,7 @@ fn render(allocator: std.mem.Allocator, input: Input) !?[]u8 {
         .route = input.route,
         .env_path = input.env_path,
         .metask_site_url = auth.METASK_SITE_URL,
+        .metask_signed_in = input.metask_signed_in,
     }, input.surface);
 }
 
@@ -245,6 +247,27 @@ test "a used-up plan says when it resets; a plan without the service says to swi
         .route = codex,
         .surface = .interactive,
     });
+}
+
+test "#1559: Metask's unsupported_endpoint names the Chat Completions flags under -p, and in the TUI what the route can do" {
+    const flags = "Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions";
+    for ([_]bool{ false, true }) |signed_in| {
+        try expectLine(flags, .{ .category = .invalid_request, .code = "unsupported_endpoint", .route = .metask, .surface = .{ .print = "metacodes" }, .metask_signed_in = signed_in });
+    }
+    try expectLine("Metask does not serve this model on the Messages endpoint an API key uses. Sign in with /login, then choose it in /model.", .{
+        .category = .invalid_request,
+        .code = "unsupported_endpoint",
+        .route = .metask,
+        .surface = .interactive,
+    });
+    try expectLine("Metask does not serve this model on the endpoint this route sent it to. Choose it again in /model, which reads Metask's current model list.", .{
+        .category = .invalid_request,
+        .code = "unsupported_endpoint",
+        .route = .metask,
+        .surface = .interactive,
+        .metask_signed_in = true,
+    });
+    try expectLine("", .{ .category = .invalid_request, .code = "unsupported_endpoint", .route = deepseek, .surface = .interactive });
 }
 
 test "every other failure keeps the caller's advice" {

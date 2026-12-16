@@ -335,6 +335,18 @@ pub fn pick(
                     offer: (**chosen).clone(),
                 });
             }
+            let on_messages: Vec<&&OfferRef> = several
+                .iter()
+                .filter(|o| o.protocol == "anthropic_messages")
+                .collect();
+            if entry.id == super::start::METASK
+                && let [chosen] = on_messages.as_slice()
+            {
+                return Ok(Picked {
+                    model: chosen.model.clone(),
+                    offer: (**chosen).clone(),
+                });
+            }
             let mut out =
                 String::from("model matches several routes; select one with --channel or --offer:");
             for o in several.iter().take(4) {

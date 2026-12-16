@@ -3144,3 +3144,274 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
         }
     });
 }
+
+fn kernel_binds_chat_only_metask_models(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let parts: Vec<u32> = core.split('.').filter_map(|s| s.parse().ok()).collect();
+    matches!(parts.as_slice(), [maj, min, pat] if (*maj, *min, *pat) >= (0, 22, 1))
+}
+
+fn bundle_predates_1559() -> bool {
+    let version = metacodes_tui::kernel::real::BUNDLE_VERSION;
+    if kernel_binds_chat_only_metask_models(version) {
+        return false;
+    }
+    eprintln!(
+        "skipped: AgentCore {version} predates #1559 (cold offers read the kept Metask list, the sign-in lists Chat-only models)"
+    );
+    true
+}
+
+#[test]
+fn the_1559_kernel_is_any_agentcore_from_0_22_1_on() {
+    assert!(!kernel_binds_chat_only_metask_models("0.22.0"));
+    assert!(!kernel_binds_chat_only_metask_models("0.21.9"));
+    assert!(kernel_binds_chat_only_metask_models(
+        "0.22.1-dev+5df6693bcbfa"
+    ));
+    assert!(kernel_binds_chat_only_metask_models("0.22.1"));
+    assert!(kernel_binds_chat_only_metask_models("0.23.0"));
+}
+
+const FLASH_NICE: &str = "GLM-5.3-Flash-Nice";
+
+fn chat_only_models(messages_endpoint: &str) -> String {
+    format!(
+        r#"{{"data":[{{"id":"{FLASH_NICE}","max_tokens":2048,"max_input_tokens":204798,"capabilities":{{"endpoints":{{{messages_endpoint}"responses":{{"supported":false}},"chat_completions":{{"supported":true}}}}}}}},{{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000,"capabilities":{{"endpoints":{{"messages":{{"supported":true}},"chat_completions":{{"supported":true}}}}}}}}]}}"#
+    )
+}
+
+fn chat_only_listings() -> [(&'static str, String); 3] {
+    [
+        (
+            "messages false",
+            chat_only_models(r#""messages":{"supported":false},"#),
+        ),
+        ("messages missing", chat_only_models("")),
+        (
+            "messages unknown",
+            chat_only_models(r#""messages":{"supported":"unknown"},"#),
+        ),
+    ]
+}
+
+fn signed_in_on(listing: &str) -> Boot {
+    let mut boot = Boot::new();
+    boot.provider = MockProvider::start(vec![
+        Step::Json(listing.to_string()),
+        Step::Text("ok".into()),
+        Step::Text("ok".into()),
+        Step::Text("ok".into()),
+    ]);
+    let session = signed_in_to(&boot.provider).to_string();
+    boot.file("oauth/metask.json", &session)
+}
+
+fn messages_requests(gateway: &MockProvider) -> usize {
+    gateway
+        .seen()
+        .iter()
+        .filter(|h| h.path.ends_with("/v1/messages"))
+        .count()
+}
+
+fn restart_cold(s: Started) -> Started {
+    let Started {
+        boot,
+        kernel,
+        inbox,
+    } = s;
+    drop(kernel);
+    drop(inbox);
+    boot.start()
+}
+
+fn chat_offer(s: &mut Started) -> Value {
+    s.offers("metask")
+        .into_iter()
+        .find(|o| o["model"] == FLASH_NICE)
+        .expect("the chat-only model is offered")
+}
+
+fn expect_chat_turn(s: &mut Started, case: &str) {
+    let (head, body) = s.first_request();
+    assert_eq!(head.path, "/v1/chat/completions", "{case}");
+    assert_eq!(body["model"], FLASH_NICE, "{case}");
+    assert!(carries(&head, "tok-session-8888"), "{case}: {head:?}");
+    assert_eq!(messages_requests(&s.boot.provider), 0, "{case}");
+}
+
+#[test]
+fn a_chat_only_metask_model_chosen_at_sign_in_goes_to_chat_completions_after_a_cold_start() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        for (case, listing) in chat_only_listings() {
+            let mut s = signed_in_on(&listing)
+                .file(
+                    "auth.json",
+                    &json!({ "selected_model": FLASH_NICE }).to_string(),
+                )
+                .start();
+            refresh(&mut s);
+            let mut s = restart_cold(s);
+            let route = s.kernel().route_summary().expect("route");
+            assert_eq!(route.model, FLASH_NICE, "{case}");
+            expect_chat_turn(&mut s, case);
+        }
+    });
+}
+
+#[test]
+fn a_chat_only_metask_default_chosen_in_model_goes_to_chat_completions_after_a_cold_start() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let listing = chat_only_listings()[0].1.clone();
+        for (model, path, other) in [
+            (FLASH_NICE, "/v1/chat/completions", "/v1/messages"),
+            ("glm-5.3", "/v1/messages", "/v1/chat/completions"),
+        ] {
+            let mut s = signed_in_on(&listing)
+                .file(
+                    "auth.json",
+                    &json!({ "selected_model": "glm-5.3" }).to_string(),
+                )
+                .start();
+            refresh(&mut s);
+            let offer = s
+                .offers("metask")
+                .into_iter()
+                .find(|o| {
+                    o["model"] == model
+                        && (model == FLASH_NICE || o["protocol"] == "anthropic_messages")
+                })
+                .expect("the model is offered");
+            let mut commit = pick(&offer);
+            commit.scope = Scope::Global;
+            s.kernel().select_offer(&commit).expect("select");
+            let stored = std::fs::read_to_string(s.boot.sandbox.state.join("config.json"))
+                .expect("config written");
+            s.boot.files.retain(|(name, _)| name != "auth.json");
+            s.boot.files.push(("config.json".into(), stored));
+            let mut s = restart_cold(s);
+            let route = s.kernel().route_summary().expect("route");
+            assert_eq!(route.model, model);
+            let (head, body) = s.first_request();
+            assert_eq!(head.path, path, "{model}");
+            assert_eq!(body["model"], model);
+            assert_eq!(
+                s.boot
+                    .provider
+                    .seen()
+                    .iter()
+                    .filter(|h| h.path.ends_with(other))
+                    .count(),
+                0,
+                "{model}"
+            );
+        }
+    });
+}
+
+#[test]
+fn switching_to_a_chat_only_metask_model_in_the_session_sends_the_next_turn_to_chat_completions() {
+    locked(|| {
+        let listing = chat_only_listings()[0].1.clone();
+        let mut s = signed_in_on(&listing)
+            .file(
+                "auth.json",
+                &json!({ "selected_model": "glm-5.3" }).to_string(),
+            )
+            .start();
+        refresh(&mut s);
+        let offer = chat_offer(&mut s);
+        s.kernel().select_offer(&pick(&offer)).expect("select");
+        expect_chat_turn(&mut s, "session switch");
+    });
+}
+
+fn choose_at_sign_in(s: &mut Started, model: &str) {
+    s.kernel()
+        .call(&Call::Json(
+            Slot::LoginBegin,
+            json!({"provider": "metask", "method": "stored_session", "open_browser": false})
+                .to_string(),
+        ))
+        .expect("begin the stored sign-in's model choice");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let Ok(Reply::Json(text)) = s.kernel().call(&Call::Json(Slot::LoginPoll, String::new()))
+        else {
+            panic!("poll_login failed");
+        };
+        let polled: Value = serde_json::from_str(&text).expect("poll json");
+        if polled["state"] == "awaiting_completion" {
+            let offered: Vec<&str> = polled["models"]
+                .as_array()
+                .expect("the sign-in lists its models")
+                .iter()
+                .filter_map(|m| m["id"].as_str())
+                .collect();
+            assert!(offered.contains(&model), "{model} is not offered: {polled}");
+            break;
+        }
+        assert_ne!(polled["state"], "failed", "{polled}");
+        assert!(Instant::now() < deadline, "{polled}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let chosen = s.kernel().call(&Call::Json(
+        Slot::LoginComplete,
+        json!({"action": "choose", "model": model, "effort": null}).to_string(),
+    ));
+    assert!(chosen.is_ok(), "choosing {model} was refused: {chosen:?}");
+    let stored: Value = serde_json::from_str(
+        &std::fs::read_to_string(s.boot.sandbox.state.join("auth.json")).expect("auth.json"),
+    )
+    .expect("auth.json json");
+    assert_eq!(stored["selected_model"], model);
+}
+
+#[test]
+fn a_chat_only_metask_model_chosen_in_the_sign_in_chooser_is_stored_and_sent_to_chat_completions() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let listing = chat_only_listings()[0].1.clone();
+        for (model, path) in [
+            (FLASH_NICE, "/v1/chat/completions"),
+            ("glm-5.3", "/v1/messages"),
+        ] {
+            let mut s = signed_in_on(&listing).start();
+            refresh(&mut s);
+            choose_at_sign_in(&mut s, model);
+            let stored =
+                std::fs::read_to_string(s.boot.sandbox.state.join("auth.json")).expect("auth.json");
+            s.boot.files.push(("auth.json".into(), stored));
+            let mut s = restart_cold(s);
+            let route = s.kernel().route_summary().expect("route");
+            assert_eq!(route.model, model);
+            let (head, body) = s.first_request();
+            assert_eq!(head.path, path, "{model}");
+            assert_eq!(body["model"], model);
+            let other = if path == "/v1/messages" {
+                "/v1/chat/completions"
+            } else {
+                "/v1/messages"
+            };
+            assert_eq!(
+                s.boot
+                    .provider
+                    .seen()
+                    .iter()
+                    .filter(|h| h.path.ends_with(other))
+                    .count(),
+                0,
+                "{model}"
+            );
+        }
+    });
+}
