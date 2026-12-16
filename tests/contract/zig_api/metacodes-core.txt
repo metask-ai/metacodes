@@ -10543,7 +10543,9 @@ metacodes-core.permission.ImportedPermissionSource.session_memory
 metacodes-core.permission.PermissionDecisionOverride: struct
 metacodes-core.permission.PermissionDecisionOverride.ctx: *anyopaque
 metacodes-core.permission.PermissionDecisionOverride.decideFn: *const fn ( ctx: *anyopaque, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision
+metacodes-core.permission.PermissionDecisionOverride.decideCallFn: ?*const fn ( ctx: *anyopaque, tool_call_id: []const u8, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision = null
 metacodes-core.permission.PermissionDecisionOverride.decide: fn decide( self: DecisionOverride, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision
+metacodes-core.permission.PermissionDecisionOverride.decideCall: fn decideCall( self: DecisionOverride, tool_call_id: ?[]const u8, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision
 metacodes-core.permission.ToolCategory = metacodes-core.tool_context.ToolCategory
 metacodes-core.permission.RiskLevel: enum
 metacodes-core.permission.RiskLevel.low
@@ -10600,6 +10602,7 @@ metacodes-core.permission.PermissionContext.session_rules: ?*@import("session_ru
 metacodes-core.permission.PermissionContext.inherited: ?*LentPermissions = null
 metacodes-core.permission.PermissionContext.always_allow: AlwaysAllowScope = .session
 metacodes-core.permission.PermissionContext.decision_override: ?PermissionDecisionOverride = null
+metacodes-core.permission.PermissionContext.tool_call_id: ?[]const u8 = null
 metacodes-core.permission.PermissionContext.ui_requester: ?@import("ui_request.zig").UiRequester = null
 metacodes-core.permission.PermissionContext.no_interactive_prompt: bool = false
 metacodes-core.permission.PermissionContext.confirm_gate: ?@import("confirm_gate.zig").ConfirmGate = null
@@ -10639,6 +10642,7 @@ metacodes-core.permission_decision.Context.active_skill: ?*const @import("active
 metacodes-core.permission_decision.Context.settings: ?*const settings_mod.MergedSettings = null
 metacodes-core.permission_decision.Context.session_rules: ?*SessionRules = null
 metacodes-core.permission_decision.Context.decision_override: ?DecisionOverride = null
+metacodes-core.permission_decision.Context.tool_call_id: ?[]const u8 = null
 metacodes-core.permission_decision.Context.match_ctx: rule_spec.MatchContext = .{}
 metacodes-core.permission_decision.Context.sandbox: ?*const sandbox_config.SandboxSettings = null
 metacodes-core.permission_decision.Context.hooks: ?*const hooks_mod.HookSet = null
