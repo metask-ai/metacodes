@@ -1844,9 +1844,8 @@ test "metacodes logout removes both Metask sign-ins and a Metask default, says w
     const out = try runCli(&case, cli, &.{}, &.{"logout"});
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
     try testing.expectEqual(@as(i32, 0), out.exit_code);
-    try expectContains(out.stderr, "auth.json (an older browser sign-in, a key, or the model choice).");
-    try expectContains(out.stderr, "Removed the Metask sign-in and its refresh token (");
-    try expectContains(out.stderr, "Forgot the default model, which was a Metask one.");
+    try testing.expectEqualStrings("Logged out of Metask.\n", out.stderr);
+    try expectAbsent(out.stderr, case.state);
     for ([_][]const u8{ METASK_KEY, "at-device", "rt-device", "at-login", "rt-login" }) |secret| try expectAbsent(out.stderr, secret);
     try testing.expect(!case.exists("state/auth.json"));
     try testing.expect(!case.exists("state/oauth/metask.json"));
@@ -1867,7 +1866,117 @@ test "metacodes logout removes both Metask sign-ins and a Metask default, says w
 
     // Nothing left: says so.
     const again = try runCli(&case, cli, &.{}, &.{ "logout", "--provider", "metask" });
-    try expectContains(again.stderr, "No Metask sign-in was stored.");
+    try testing.expectEqualStrings("Not signed in to Metask.\n", again.stderr);
+}
+
+test "metacodes logout warns when Metask refuses the revocation, and says the sign-in stays valid there" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var replies = [_][]const u8{""};
+    var site = try harness.MockServer.startHttpCassette(&replies, &.{"HTTP/1.1 500 Internal Server Error"});
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try case.storeSession(origin, SESSION_TOKEN);
+
+    const out = try runCli(&case, cli, &.{try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{origin})}, &.{"logout"});
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqualStrings("Logged out of Metask.\nwarning: Metask could not revoke it; it stays valid there until it expires.\n", out.stderr);
+    try testing.expectEqual(@as(usize, 1), site.requestCount());
+    try expectAbsent(out.stderr, SESSION_TOKEN);
+    try expectAbsent(out.stderr, case.state);
+}
+
+test "metacodes logout --provider removes a stored key and says so in one line, with no path" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try relayConfig(a, try originOf(a, relay)));
+    try core.provider_api_key_store.save(testing.allocator, case.state, core.provider_ids.Slug.lit("house-relay"), .api_key, RELAY_KEY, null, core.util_time.nowUnix());
+
+    const out = try runCli(&case, cli, &.{}, &.{ "logout", "--provider", "house-relay" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqualStrings("Logged out of House relay.\n", out.stderr);
+    try expectAbsent(out.stderr, case.state);
+    try expectAbsent(out.stderr, RELAY_KEY);
+    try testing.expect(!case.exists("state/keys/house-relay.json"));
+}
+
+test "metacodes logout warns when Metask does not answer the revocation in time, and the sign-in is still removed" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var replies = [_][]const u8{""};
+    var site = try harness.MockServer.startCassetteSilent(&replies, 0, 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try case.storeSession(origin, SESSION_TOKEN);
+
+    const out = try runCli(&case, cli, &.{try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{origin})}, &.{"logout"});
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqualStrings("Logged out of Metask.\nwarning: Metask did not answer the revocation in time; it may stay valid there until it expires.\n", out.stderr);
+    try testing.expectEqual(@as(usize, 1), site.requestCount());
+    try testing.expect(!case.exists("state/oauth/metask.json"));
+    try expectAbsent(out.stderr, SESSION_TOKEN);
+}
+
+test "metacodes logout says the default model could not be checked, and still signs out" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var site = try harness.MockServer.startCassette(&.{""}, 0);
+    defer site.stop();
+    try case.storeSession(try originOf(a, site), SESSION_TOKEN);
+    try storeDefault(&case, "metask", "claude-sonnet-4-6");
+    try case.tmp.dir.createDirPath(testing.io, "state/config.json.tmp");
+
+    const out = try runCli(&case, cli, &.{try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{try originOf(a, site)})}, &.{"logout"});
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectContains(out.stderr, "Logged out of Metask.\n");
+    try expectContains(out.stderr, "warning: the stored default could not be checked (");
+    try expectAbsent(out.stderr, case.state);
+    try testing.expect(!case.exists("state/oauth/metask.json"));
+}
+
+test "metacodes logout names a METASK_API_KEY that still signs a start in, from the shell or .env, and never its value" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    try case.write("state/.env", "METASK_API_KEY=" ++ METASK_KEY ++ "\n");
+
+    const from_file = try runCli(&case, cli, &.{}, &.{"logout"});
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ from_file.exit_code, from_file.stderr });
+    try testing.expectEqual(@as(i32, 0), from_file.exit_code);
+    try testing.expectEqualStrings("Not signed in to Metask.\nwarning: METASK_API_KEY is still set in .env; remove it there to stay signed out.\n", from_file.stderr);
+    try expectAbsent(from_file.stderr, METASK_KEY);
+    try expectAbsent(from_file.stderr, case.state);
+
+    try case.write("state/.env", "");
+    const from_shell = try runCli(&case, cli, &.{"METASK_API_KEY=" ++ METASK_KEY}, &.{"logout"});
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ from_shell.exit_code, from_shell.stderr });
+    try testing.expectEqual(@as(i32, 0), from_shell.exit_code);
+    try testing.expectEqualStrings("Not signed in to Metask.\nwarning: METASK_API_KEY is still set in your shell; a start signs in with it until you unset it.\n", from_shell.stderr);
+    try expectAbsent(from_shell.stderr, METASK_KEY);
 }
 
 test "metacodes login status says which level decides a plain start and what each holds, never a secret" {
@@ -2492,7 +2601,8 @@ test "metacodes logout forgets a default on a gateway model by the list kept on 
 
     out = try runCli(&case, cli, &.{}, &.{"logout"});
     try testing.expectEqual(@as(i32, 0), out.exit_code);
-    try expectContains(out.stderr, "Forgot the default model, which was a Metask one.\n");
+    try expectContains(out.stderr, "Logged out of Metask.\n");
+    try expectAbsent(out.stderr, "Forgot");
     try testing.expect(!try storedSelection(&case));
     try testing.expectEqual(@as(usize, 3), gateway.requestCount());
 
@@ -2519,7 +2629,7 @@ test "metacodes logout with no list kept fetches Metask's list before it revokes
     const out = try runCli(&case, cli, &.{try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{origin})}, &.{"logout"});
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
     try testing.expectEqual(@as(i32, 0), out.exit_code);
-    try expectContains(out.stderr, "Forgot the default model, which was a Metask one.\n");
+    try testing.expectEqualStrings("Logged out of Metask.\n", out.stderr);
     try testing.expect(!try storedSelection(&case));
     try testing.expectEqual(@as(usize, 2), site.requestCount());
     const listing = site.requestAt(0).?;
