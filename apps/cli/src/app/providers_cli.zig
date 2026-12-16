@@ -1222,11 +1222,14 @@ pub fn logoutLeftover(gpa: std.mem.Allocator, state_root: []const u8, name: []co
     };
     const key_path = forgotten.key.path orelse "";
     const login_path = forgotten.login.path orelse "";
-    if (forgotten.key.removed) std.debug.print("Removed the stored key for {s} ({s}).\n", .{ name, key_path });
-    if (forgotten.key.left) std.debug.print("warning: the stored key for {s} could not be removed: {s}\n", .{ name, key_path });
-    if (forgotten.login.removed) std.debug.print("Removed the stored login for {s} ({s}); {s} is not defined here, so it was not revoked at the server.\n", .{ name, login_path, name });
-    if (forgotten.login.left) std.debug.print("warning: the stored login for {s} could not be removed: {s}\n", .{ name, login_path });
-    return if (forgotten.key.left or forgotten.login.left) 1 else 0;
+    if (forgotten.key.left or forgotten.login.left) {
+        if (forgotten.key.left) std.debug.print("warning: the stored key for {s} could not be removed: {s}\n", .{ name, key_path });
+        if (forgotten.login.left) std.debug.print("warning: the stored login for {s} could not be removed: {s}\n", .{ name, login_path });
+        return 1;
+    }
+    if (forgotten.key.removed or forgotten.login.removed) std.debug.print("Logged out of {s}.\n", .{name});
+    if (forgotten.login.removed) std.debug.print("warning: {s} is not defined here, so its login was not revoked at the server.\n", .{name});
+    return 0;
 }
 
 fn unknownProviderName(name: []const u8) u8 {
