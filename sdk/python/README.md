@@ -50,6 +50,31 @@ session = runtime.session("my-model", model_capabilities=[
 ])
 ```
 
+`web_search=metacodes.WebSearchBackend(base_url, model=None, api_key=None,
+auth_scheme=None)` gives the built-in `WebSearch` tool a search backend of its
+own: `base_url` is the full Anthropic Messages endpoint (https, or http on
+loopback). With it an OpenAI Chat Completions, Responses, Gemini or Bedrock
+Session offers `WebSearch` too, and every search goes to the backend; without
+it only an Anthropic Session offers `WebSearch`. On the Session's own origin
+`model` and `api_key` may be left out, and the search follows the Session's
+model and credential; on another origin both are required. `auth_scheme`
+takes the values `set_route`'s `auth_scheme` takes; without it an own key is
+sent as `authorization: Bearer`. The Session passes it to AgentCore with
+`set_route` right after creation, so it needs `api_key`.
+`describe()["web_search"]` reports it without the key. Sub-agents do not use
+the backend yet.
+
+```python
+session = runtime.session(
+    "gpt-5",
+    provider="openai",
+    api_key=os.environ["OPENAI_API_KEY"],
+    web_search=metacodes.WebSearchBackend(
+        "https://search.example.com/v1/messages", model="search-model", api_key=os.environ["SEARCH_API_KEY"]
+    ),
+)
+```
+
 ## Tools written in Python
 
 ```python

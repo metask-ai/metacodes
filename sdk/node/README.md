@@ -49,6 +49,27 @@ const session = runtime.session('my-model', {
 });
 ```
 
+`webSearch` gives the built-in `WebSearch` tool a search backend of its own,
+`{ baseUrl, model, apiKey, authScheme }`: `baseUrl` is the full Anthropic
+Messages endpoint (https, or http on loopback). With it an OpenAI Chat
+Completions, Responses, Gemini or Bedrock Session offers `WebSearch` too, and
+every search goes to the backend; without it only an Anthropic Session offers
+`WebSearch`. On the Session's own origin `model` and `apiKey` may be left out,
+and the search follows the Session's model and credential; on another origin
+both are required. `authScheme` takes the values `set_route`'s `auth_scheme`
+takes; without it an own key is sent as `authorization: Bearer`. The Session
+passes it to AgentCore with `set_route` right after creation, so it needs
+`apiKey`. `describe().web_search` reports it without the key. Sub-agents do
+not use the backend yet.
+
+```js
+const session = runtime.session('gpt-5', {
+  provider: 'openai',
+  apiKey: process.env.OPENAI_API_KEY,
+  webSearch: { baseUrl: 'https://search.example.com/v1/messages', model: 'search-model', apiKey: process.env.SEARCH_API_KEY },
+});
+```
+
 ## Tools written in JavaScript
 
 ```js

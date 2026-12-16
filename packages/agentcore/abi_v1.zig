@@ -3511,6 +3511,12 @@ const AbiSession = struct {
                 .persisting = self.transcript_writer != null,
                 .last_outcome = self.last_transcript_outcome,
             },
+            .web_search = if (self.core_session.webSearchBackend()) |backend| .{
+                .base_url = try a.dupe(u8, backend.base_url),
+                .model = if (backend.model) |name| try a.dupe(u8, name) else null,
+                .auth_scheme = try session_route.authSchemeText(a, backend.auth_scheme),
+                .own_credential = backend.api_key != null,
+            } else null,
         };
     }
 
@@ -8755,6 +8761,12 @@ const SessionDescriptionJson = struct {
         last_outcome: []const u8,
         last_error: ?[]const u8,
     },
+    web_search: ?struct {
+        base_url: []const u8,
+        model: ?[]const u8,
+        auth_scheme: ?[]const u8,
+        credential: []const u8,
+    },
 };
 
 const RestoreReportJson = struct {
@@ -8918,6 +8930,12 @@ fn encodeSessionDescription(
                 .failed => |err| @tagName(err),
             },
         },
+        .web_search = if (description.web_search) |search| .{
+            .base_url = search.base_url,
+            .model = search.model,
+            .auth_scheme = search.auth_scheme,
+            .credential = if (search.own_credential) "own" else "route",
+        } else null,
     };
     const encoded = stringifyJson(output_allocator, dto) catch
         return error.OutOfMemory;
@@ -11010,9 +11028,10 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         return provider_config.invalid(failure, "invalid_auth_scheme", &.{.{ .key = "auth_scheme", .value = scheme_text }}) else null;
     if (route.model.len > wire.MAX_METADATA_STRING_BYTES_V1 or route.api_key.len > wire.MAX_CREDENTIAL_BYTES_V1)
         return auth_login.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the route exceeds an AgentCore ABI v1 limit");
+    const base_url = if (route.base_url) |url| (if (url.len == 0) null else url) else null;
+    const web_search = try session_route.webSearchBackend(route, kind, protocol, base_url, failure);
     const projected = self.admitDurableReplacement(self.core_session.model.len, route.model.len) catch |err|
         return auth_login.refuse(failure, sessionMutationStatus(err), @errorName(err));
-    const base_url = if (route.base_url) |url| (if (url.len == 0) null else url) else null;
     try session_route.applyRoute(self.core_session, .{
         .provider_kind = kind,
         .openai_protocol = protocol,
@@ -11022,6 +11041,7 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .model = route.model,
         .base_url = base_url,
         .token_renewal = metask_renewal.forRoute(base_url),
+        .web_search = web_search,
     }, failure);
     self.core_session.metask_ledger = usesMetaskGateway(self.core_session.workspace.state_root, base_url);
     self.syncMetaskCatalog(true);
