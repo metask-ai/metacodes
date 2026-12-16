@@ -61,7 +61,13 @@ pub const Catalog = struct {
         /// image and video models beside the text ones and says so per
         /// endpoint. null = the catalog did not say.
         messages: ?bool = null,
+        chat_completions: ?bool = null,
         thinking_switch: model_adapter.ThinkingSwitch = .family,
+
+        pub fn servedOnMessagesOrChat(self: Entry) bool {
+            const messages = self.messages != false;
+            return messages or (self.chat_completions orelse messages);
+        }
 
         pub fn supportsReasoning(self: Entry, effort: types.ReasoningEffort) bool {
             return (self.reasoning_mask & reasoningBit(effort)) != 0;
@@ -117,7 +123,7 @@ pub const Catalog = struct {
         for (self.entries.items) |entry| {
             const id = try allocator.dupe(u8, entry.model_id);
             errdefer allocator.free(id);
-            try copy.entries.append(allocator, .{ .model_id = id, .max_tokens = entry.max_tokens, .max_input_tokens = entry.max_input_tokens, .reasoning_mask = entry.reasoning_mask, .image_input = entry.image_input, .effort_vocabulary = entry.effort_vocabulary, .messages = entry.messages, .thinking_switch = entry.thinking_switch });
+            try copy.entries.append(allocator, .{ .model_id = id, .max_tokens = entry.max_tokens, .max_input_tokens = entry.max_input_tokens, .reasoning_mask = entry.reasoning_mask, .image_input = entry.image_input, .effort_vocabulary = entry.effort_vocabulary, .messages = entry.messages, .chat_completions = entry.chat_completions, .thinking_switch = entry.thinking_switch });
         }
         return copy;
     }
@@ -127,12 +133,10 @@ pub const Catalog = struct {
         self.entries.deinit(self.allocator);
     }
 
-    /// Drop the models the catalog says are not served on `/v1/messages`
-    /// (`Entry.messages == false`); the ones it says nothing about stay.
-    pub fn dropMessagesUnsupported(self: *Catalog) void {
+    pub fn dropUnserved(self: *Catalog) void {
         var kept: usize = 0;
         for (self.entries.items) |entry| {
-            if (entry.messages == false) {
+            if (!entry.servedOnMessagesOrChat()) {
                 self.allocator.free(entry.model_id);
                 continue;
             }
@@ -179,7 +183,8 @@ pub const Catalog = struct {
             const reasoning_mask = if (gateway) |g| g.mask else if (caps) |c| effortBlockMask(c) else none_withheld;
             const effort_vocabulary = if (gateway) |g| g.vocabulary else if (caps) |c| effortBlockVocabulary(c) else .neutral;
             const image_input = extractImageInput(obj);
-            const messages = extractMessagesEndpoint(obj);
+            const messages = extractEndpoint(obj, "messages");
+            const chat_completions = extractEndpoint(obj, "chat_completions");
             const thinking_switch: model_adapter.ThinkingSwitch = if (gateway) |g|
                 g.thinking_switch
             else if ((reasoning_mask & ~none_withheld) == 0)
@@ -197,6 +202,7 @@ pub const Catalog = struct {
                 .image_input = image_input,
                 .effort_vocabulary = effort_vocabulary,
                 .messages = messages,
+                .chat_completions = chat_completions,
                 .thinking_switch = thinking_switch,
             });
             log.debug("catalog", "model {s}: max_tokens={?d} max_input_tokens={?d} image_input={?}", .{ id, mt, mit, image_input });
@@ -420,14 +426,14 @@ fn effortBlockVocabulary(caps: []const u8) EffortVocabulary {
     return .neutral;
 }
 
-/// `capabilities.endpoints.messages.supported`, as `extractImageInput` reads
+/// `capabilities.endpoints.<name>.supported`, as `extractImageInput` reads
 /// its field: true/false as written, null when any part is missing.
-fn extractMessagesEndpoint(obj: []const u8) ?bool {
+fn extractEndpoint(obj: []const u8, name: []const u8) ?bool {
     const caps = findObjectField(obj, "capabilities") orelse return null;
     const endpoints = findObjectField(caps, "endpoints") orelse return null;
-    const messages = findObjectField(endpoints, "messages") orelse return null;
-    const value_start = findFieldValueStart(messages, "supported") orelse return null;
-    const rest = messages[value_start..];
+    const endpoint = findObjectField(endpoints, name) orelse return null;
+    const value_start = findFieldValueStart(endpoint, "supported") orelse return null;
+    const rest = endpoint[value_start..];
     if (std.mem.startsWith(u8, rest, "true")) return true;
     if (std.mem.startsWith(u8, rest, "false")) return false;
     return null;
@@ -863,6 +869,45 @@ test "Metask's gateway catalog: reasoning levels from capabilities.reasoning.eff
     try std.testing.expectEqual(@as(?bool, false), catalog.entries.items[1].messages);
     try std.testing.expectEqual(none_withheld, catalog.entries.items[1].reasoning_mask);
     try std.testing.expectEqual(@as(?bool, null), catalog.entries.items[2].messages);
+    try std.testing.expectEqual(@as(?bool, true), glm.chat_completions);
+    try std.testing.expectEqual(@as(?bool, null), catalog.entries.items[1].chat_completions);
+    try std.testing.expectEqual(@as(?bool, null), catalog.entries.items[2].chat_completions);
+}
+
+test "dropUnserved keeps what a model is served on Messages or Chat Completions and what the catalog does not say" {
+    var catalog = Catalog.init(std.testing.allocator);
+    defer catalog.deinit();
+    try catalog.loadFromModelsListJson(
+        \\{"data":[
+        \\{"id":"both","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}},
+        \\{"id":"messages-only","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":false}}}},
+        \\{"id":"messages-only-unsaid-chat","capabilities":{"endpoints":{"messages":{"supported":true}}}},
+        \\{"id":"chat-only","capabilities":{"endpoints":{"messages":{"supported":false},"responses":{"supported":false},"chat_completions":{"supported":true}}}},
+        \\{"id":"chat-only-unsaid-messages","capabilities":{"endpoints":{"chat_completions":{"supported":true}}}},
+        \\{"id":"image","capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":false},"images_generations":{"supported":true}}}},
+        \\{"id":"video","capabilities":{"endpoints":{"messages":{"supported":false},"videos":{"supported":true}}}},
+        \\{"id":"says-nothing"},
+        \\{"id":"no-endpoints","capabilities":{"reasoning":{"supported":false}}}
+        \\]}
+    );
+    catalog.dropUnserved();
+    const expected = [_][]const u8{ "both", "messages-only", "messages-only-unsaid-chat", "chat-only", "chat-only-unsaid-messages", "says-nothing", "no-endpoints" };
+    try std.testing.expectEqual(expected.len, catalog.entries.items.len);
+    for (expected, catalog.entries.items) |id, entry| try std.testing.expectEqualStrings(id, entry.model_id);
+}
+
+test "a cloned catalog keeps what each model is served on" {
+    var catalog = Catalog.init(std.testing.allocator);
+    defer catalog.deinit();
+    try catalog.loadFromModelsListJson(
+        \\{"data":[{"id":"chat-only","capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":true}}}}]}
+    );
+    var copy = try catalog.clone(std.testing.allocator);
+    defer copy.deinit();
+    copy.dropUnserved();
+    try std.testing.expectEqual(@as(usize, 1), copy.entries.items.len);
+    try std.testing.expectEqual(@as(?bool, false), copy.entries.items[0].messages);
+    try std.testing.expectEqual(@as(?bool, true), copy.entries.items[0].chat_completions);
 }
 
 test "a gateway model that names no level is offered off and on only where the catalog says both can be sent" {

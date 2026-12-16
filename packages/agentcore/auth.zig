@@ -704,7 +704,7 @@ fn writePoll(out: *Writer, login: *Login) !void {
 
 fn loadOffered(catalog: *catalog_mod.Catalog, worker: *const metask_sign_in.Worker) void {
     catalog.loadFromModelsListJson(worker.models_json orelse "") catch {};
-    if (worker.api_key == null) catalog.dropMessagesUnsupported();
+    if (worker.api_key == null) catalog.dropUnserved();
 }
 
 fn writeModels(out: *Writer, worker: *const metask_sign_in.Worker) !void {

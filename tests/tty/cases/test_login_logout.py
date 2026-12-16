@@ -1493,12 +1493,17 @@ def test_cli_reauth_drops_the_old_key_keeps_the_other_fields_and_asks_nothing(bi
 CHAT_ONLY_MODEL = "GLM-5.3-Flash-Nice"
 CHAT_ONLY_ENTRY = json.loads('{"id": "GLM-5.3-Flash-Nice", "object": "model", "created": 1756771200, "owned_by": "metask", "display_name": "GLM-5.3-Flash-Nice", "type": "model", "capabilities": {"audio_input": {"supported": false}, "audio_output": {"supported": false}, "endpoints": {"videos": {"supported": false}, "messages": {"supported": false}, "responses": {"supported": false}, "embeddings": {"supported": false}, "audio_speech": {"supported": false}, "chat_completions": {"supported": true}, "images_generations": {"supported": false}}, "image_input": {"supported": true}, "image_output": {"supported": false}, "input": {"pdf": {"supported": true}, "file": {"supported": true}, "text": {"supported": true}, "audio": {"supported": false}, "image": {"supported": true}, "video": {"supported": false}}, "limits": {"context_window": 204798, "max_output_tokens": 2048}, "output": {"text": {"supported": true}, "audio": {"supported": false}, "image": {"supported": false}, "video": {"supported": false}}, "pdf_input": {"supported": true}, "structured_outputs": {"supported": true}, "thinking": {"supported": false}, "video_input": {"supported": false}, "video_output": {"supported": false}}, "max_input_tokens": 204798, "max_tokens": 2048, "studio_enabled": true, "generation_limits": {"chatAdmission": {"maxInFlight": 16, "maxLongInFlight": 14, "maxRequestBytes": 16777216, "shortOutputTokens": 2048, "shortRequestBytes": 32768, "totalTimeoutSeconds": 1800}, "contextTokens": 204798, "maxOutputTokens": 2048}}')
 
+BOTH_WIRES_MODEL = "glm-5.3-flash"
+BOTH_WIRES_ENTRY = {"id": BOTH_WIRES_MODEL, "max_input_tokens": 200000, "max_tokens": 32000,
+                    "capabilities": {"endpoints": {"messages": {"supported": True},
+                                                   "chat_completions": {"supported": True}}}}
 
-def test_a_chat_only_model_chosen_after_a_cli_sign_in_goes_to_chat_completions_after_a_restart(bin_path):
+
+def _choose_at_first_start_then_restart(bin_path, model, search, moves=()):
     if IS_WINDOWS:
         raise SkipTest("the CLI's choices are answered over a POSIX pty here")
     launcher = _install_with_tui(bin_path)
-    with MetaskMock(models=[CHAT_ONLY_ENTRY, DEFAULT_MODELS[1]]) as mock:
+    with MetaskMock(models=[CHAT_ONLY_ENTRY, BOTH_WIRES_ENTRY, DEFAULT_MODELS[1]]) as mock:
         home, state, env = _case(mock)
         work = case_tmpdir("cc-tty-chat-only-work-")
         code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"], _cli_env(env), [])
@@ -1506,15 +1511,17 @@ def test_a_chat_only_model_chosen_after_a_cli_sign_in_goes_to_chat_completions_a
 
         chose = run(launcher, [
             wait_for("Search:", 30),
-            "type:Flash-Nice",
+            f"type:{search}",
+            "sleep:1",
+            *moves,
             "key:enter",
-            "sleep:2",
-            "key:enter",
-            "sleep:2",
+            "sleep:3",
         ], env=env, base_url=None, cwd=work, term_size=(30, 140))
-        assert b"Search:" in chose, chose[-2000:]
+        chose_text = chose.decode("utf-8", "replace")
+        print(f"first start, {model}: exit screen tail:", chose_text[-600:])
+        assert "Model not chosen" not in chose_text, chose_text[-2000:]
         with open(os.path.join(state, "auth.json")) as f:
-            assert json.load(f)["selected_model"] == CHAT_ONLY_MODEL, "the chosen model was not stored"
+            assert json.load(f)["selected_model"] == model, "the chosen model was not stored"
         assert mock.messages == [] and mock.chats == [], (mock.messages, mock.chats)
 
         cold = run(launcher, [
@@ -1524,7 +1531,19 @@ def test_a_chat_only_model_chosen_after_a_cli_sign_in_goes_to_chat_completions_a
             wait_for(mock.reply, 30),
             "sleep:1",
         ], env=env, base_url=None, cwd=work, term_size=(30, 140))
-        print("mock requests:", [(method, path) for method, path, _ in mock.requests])
-        assert mock.messages == [], (mock.messages, cold.decode("utf-8", "replace")[-2000:])
-        assert mock.chats == [(f"Bearer {ACCESS_TOKEN}", CHAT_ONLY_MODEL)], (mock.chats, cold.decode("utf-8", "replace")[-2000:])
-        assert mock.reply.encode() in cold, cold[-2000:]
+        print(f"mock requests, {model}:", [(method, path) for method, path, _ in mock.requests])
+        return mock, cold
+
+
+def test_a_chat_only_model_chosen_in_the_sign_in_chooser_goes_to_chat_completions_after_a_restart(bin_path):
+    mock, cold = _choose_at_first_start_then_restart(bin_path, CHAT_ONLY_MODEL, "Flash-Nice")
+    assert mock.messages == [], (mock.messages, cold.decode("utf-8", "replace")[-2000:])
+    assert mock.chats == [(f"Bearer {ACCESS_TOKEN}", CHAT_ONLY_MODEL)], (mock.chats, cold.decode("utf-8", "replace")[-2000:])
+    assert mock.reply.encode() in cold, cold[-2000:]
+
+
+def test_a_model_served_on_both_wires_chosen_in_the_sign_in_chooser_stays_on_messages_after_a_restart(bin_path):
+    mock, cold = _choose_at_first_start_then_restart(bin_path, BOTH_WIRES_MODEL, "glm-5.3-flash", ("key:down",))
+    assert mock.chats == [], (mock.chats, cold.decode("utf-8", "replace")[-2000:])
+    assert mock.messages == [(f"Bearer {ACCESS_TOKEN}", BOTH_WIRES_MODEL)], (mock.messages, cold.decode("utf-8", "replace")[-2000:])
+    assert mock.reply.encode() in cold, cold[-2000:]

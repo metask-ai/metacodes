@@ -3275,3 +3275,83 @@ fn switching_to_a_chat_only_metask_model_in_the_session_sends_the_next_turn_to_c
         expect_chat_turn(&mut s, "session switch");
     });
 }
+
+fn choose_at_sign_in(s: &mut Started, model: &str) {
+    s.kernel()
+        .call(&Call::Json(
+            Slot::LoginBegin,
+            json!({"provider": "metask", "method": "stored_session", "open_browser": false})
+                .to_string(),
+        ))
+        .expect("begin the stored sign-in's model choice");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let Ok(Reply::Json(text)) = s.kernel().call(&Call::Json(Slot::LoginPoll, String::new()))
+        else {
+            panic!("poll_login failed");
+        };
+        let polled: Value = serde_json::from_str(&text).expect("poll json");
+        if polled["state"] == "awaiting_completion" {
+            let offered: Vec<&str> = polled["models"]
+                .as_array()
+                .expect("the sign-in lists its models")
+                .iter()
+                .filter_map(|m| m["id"].as_str())
+                .collect();
+            assert!(offered.contains(&model), "{model} is not offered: {polled}");
+            break;
+        }
+        assert_ne!(polled["state"], "failed", "{polled}");
+        assert!(Instant::now() < deadline, "{polled}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let chosen = s.kernel().call(&Call::Json(
+        Slot::LoginComplete,
+        json!({"action": "choose", "model": model, "effort": null}).to_string(),
+    ));
+    assert!(chosen.is_ok(), "choosing {model} was refused: {chosen:?}");
+    let stored: Value = serde_json::from_str(
+        &std::fs::read_to_string(s.boot.sandbox.state.join("auth.json")).expect("auth.json"),
+    )
+    .expect("auth.json json");
+    assert_eq!(stored["selected_model"], model);
+}
+
+#[test]
+fn a_chat_only_metask_model_chosen_in_the_sign_in_chooser_is_stored_and_sent_to_chat_completions() {
+    locked(|| {
+        let listing = chat_only_listings()[0].1.clone();
+        for (model, path) in [
+            (FLASH_NICE, "/v1/chat/completions"),
+            ("glm-5.3", "/v1/messages"),
+        ] {
+            let mut s = signed_in_on(&listing).start();
+            refresh(&mut s);
+            choose_at_sign_in(&mut s, model);
+            let stored =
+                std::fs::read_to_string(s.boot.sandbox.state.join("auth.json")).expect("auth.json");
+            s.boot.files.push(("auth.json".into(), stored));
+            let mut s = restart_cold(s);
+            let route = s.kernel().route_summary().expect("route");
+            assert_eq!(route.model, model);
+            let (head, body) = s.first_request();
+            assert_eq!(head.path, path, "{model}");
+            assert_eq!(body["model"], model);
+            let other = if path == "/v1/messages" {
+                "/v1/chat/completions"
+            } else {
+                "/v1/messages"
+            };
+            assert_eq!(
+                s.boot
+                    .provider
+                    .seen()
+                    .iter()
+                    .filter(|h| h.path.ends_with(other))
+                    .count(),
+                0,
+                "{model}"
+            );
+        }
+    });
+}

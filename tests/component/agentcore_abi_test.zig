@@ -19677,6 +19677,13 @@ test "L2 Host and kernel create child processes at the same time without leaking
 const AUTH_DEVICE_GRANT = "{\"device_code\":\"dev-334\",\"user_code\":\"CODE-334\",\"verification_uri\":\"http://127.0.0.1:9/device\",\"expires_in\":60,\"interval\":1}";
 const AUTH_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"high\"]}}},{\"id\":\"img-1\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false}}}}]}";
 const AUTH_USERINFO = "{\"name\":\"Ada\"}";
+const AUTH_MIXED_MODELS =
+    \\{"object":"list","data":[
+    \\ {"id":"glm-5","max_input_tokens":200000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},"reasoning":{"efforts":["low","high"]}}},
+    \\ {"id":"qwen-chat","max_input_tokens":128000,"capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":true}},"reasoning":{"efforts":["low","high"]}}},
+    \\ {"id":"img-1","capabilities":{"endpoints":{"messages":{"supported":false},"images_generations":{"supported":true}}}}
+    \\]}
+;
 const AUTH_ACCESS = "at-auth-abi-one";
 const AUTH_NEXT_ACCESS = "at-auth-abi-two";
 const AUTH_KEY = "sk-auth-abi-pasted-key";
@@ -20785,6 +20792,31 @@ test "L2 auth: a Metask sign-in cancelled while it waits for the model choice is
     try std.testing.expect(metask.get("session").? == .null);
     try std.testing.expectEqualStrings("absent", metask.get("auth_file").?.object.get("state").?.string);
     try std.testing.expectEqual(@as(usize, 4), site.requestCount());
+}
+
+test "L2 auth #1559: a Metask sign-in lists the models served on Messages or on Chat Completions and refuses one served on neither" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var replies = [_][]const u8{ AUTH_DEVICE_GRANT, "", AUTH_MIXED_MODELS, AUTH_USERINFO };
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    replies[1] = try fixture.tokenJson(origin, AUTH_ACCESS);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+
+    const login = try fixture.begin("{\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(login);
+    const state = try fixture.settle(login);
+    try std.testing.expectEqualStrings("awaiting_completion", state.get("state").?.string);
+    const listed = state.get("models").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), listed.len);
+    try std.testing.expectEqualStrings("glm-5", listed[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("qwen-chat", listed[1].object.get("id").?.string);
+    try std.testing.expectEqual(@as(i64, 128000), listed[1].object.get("max_input_tokens").?.integer);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"img-1\"}")).code);
 }
 
 test "L2 auth: a Metask token response or key lists its models before anything is stored; a sign-in completes without a model as the session alone, and a refused completion names its step" {

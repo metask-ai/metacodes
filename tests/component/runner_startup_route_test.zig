@@ -1265,3 +1265,22 @@ test "runner start #1559: a subagent of a session started on the chat-only model
         try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(turn, "authorization") orelse "");
     }
 }
+
+test "runner start #1559: a model the list serves on both wires keeps the Messages route after a restart on the sign-in's choice" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ MESSAGES_FALSE, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    try case.write("state/auth.json", "{\"selected_model\":\"glm-5.3\"}");
+    const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 0), chatTurns(gateway));
+    try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+    const turn = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/messages "));
+    try testing.expectEqualStrings("\"glm-5.3\"", turn.jsonField("model") orelse "");
+}
