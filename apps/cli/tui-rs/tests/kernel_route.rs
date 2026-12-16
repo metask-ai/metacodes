@@ -3145,6 +3145,34 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
     });
 }
 
+fn kernel_binds_chat_only_metask_models(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let parts: Vec<u32> = core.split('.').filter_map(|s| s.parse().ok()).collect();
+    matches!(parts.as_slice(), [maj, min, pat] if (*maj, *min, *pat) >= (0, 22, 1))
+}
+
+fn bundle_predates_1559() -> bool {
+    let version = metacodes_tui::kernel::real::BUNDLE_VERSION;
+    if kernel_binds_chat_only_metask_models(version) {
+        return false;
+    }
+    eprintln!(
+        "skipped: AgentCore {version} predates #1559 (cold offers read the kept Metask list, the sign-in lists Chat-only models)"
+    );
+    true
+}
+
+#[test]
+fn the_1559_kernel_is_any_agentcore_from_0_22_1_on() {
+    assert!(!kernel_binds_chat_only_metask_models("0.22.0"));
+    assert!(!kernel_binds_chat_only_metask_models("0.21.9"));
+    assert!(kernel_binds_chat_only_metask_models(
+        "0.22.1-dev+5df6693bcbfa"
+    ));
+    assert!(kernel_binds_chat_only_metask_models("0.22.1"));
+    assert!(kernel_binds_chat_only_metask_models("0.23.0"));
+}
+
 const FLASH_NICE: &str = "GLM-5.3-Flash-Nice";
 
 fn chat_only_models(messages_endpoint: &str) -> String {
@@ -3215,6 +3243,9 @@ fn expect_chat_turn(s: &mut Started, case: &str) {
 
 #[test]
 fn a_chat_only_metask_model_chosen_at_sign_in_goes_to_chat_completions_after_a_cold_start() {
+    if bundle_predates_1559() {
+        return;
+    }
     locked(|| {
         for (case, listing) in chat_only_listings() {
             let mut s = signed_in_on(&listing)
@@ -3234,6 +3265,9 @@ fn a_chat_only_metask_model_chosen_at_sign_in_goes_to_chat_completions_after_a_c
 
 #[test]
 fn a_chat_only_metask_default_chosen_in_model_goes_to_chat_completions_after_a_cold_start() {
+    if bundle_predates_1559() {
+        return;
+    }
     locked(|| {
         let listing = chat_only_listings()[0].1.clone();
         for (model, path, other) in [
@@ -3342,6 +3376,9 @@ fn choose_at_sign_in(s: &mut Started, model: &str) {
 
 #[test]
 fn a_chat_only_metask_model_chosen_in_the_sign_in_chooser_is_stored_and_sent_to_chat_completions() {
+    if bundle_predates_1559() {
+        return;
+    }
     locked(|| {
         let listing = chat_only_listings()[0].1.clone();
         for (model, path) in [
