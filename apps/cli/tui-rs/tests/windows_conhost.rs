@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Console::COMMON_LVB_TRAILING_BYTE;
 use windows_sys::Win32::System::Console::CONSOLE_SCREEN_BUFFER_INFO;
 use windows_sys::Win32::System::Console::COORD;
 use windows_sys::Win32::System::Console::GetConsoleScreenBufferInfo;
+use windows_sys::Win32::System::Console::GetConsoleWindow;
 use windows_sys::Win32::System::Console::ReadConsoleOutputW;
 use windows_sys::Win32::System::Console::SMALL_RECT;
 use windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE;
@@ -34,11 +35,29 @@ const WIDTH: u16 = 24;
 const ROWS: [&str; 2] = ["测试 目录", "> 中文 ok"];
 const TEST: &str = "chinese_takes_one_pair_of_cells_per_character_in_a_real_console";
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetClassNameW(
+        window: windows_sys::Win32::Foundation::HWND,
+        name: *mut u16,
+        room: i32,
+    ) -> i32;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Half {
     Whole,
     Lead,
     Trail,
+}
+
+fn console_window_class() -> String {
+    let window = unsafe { GetConsoleWindow() };
+    assert!(!window.is_null(), "the child has no console window");
+    let mut name = [0u16; 64];
+    let len = unsafe { GetClassNameW(window, name.as_mut_ptr(), name.len() as i32) };
+    assert!(len > 0, "GetClassNameW failed");
+    String::from_utf16_lossy(&name[..len as usize])
 }
 
 fn conout() -> windows_sys::Win32::Foundation::HANDLE {
@@ -122,11 +141,10 @@ fn pairs_hold(cells: &[(char, Half)]) -> bool {
 }
 
 fn render_here(start_cp: u32) -> String {
+    assert_eq!(console_window_class(), "ConsoleWindowClass");
     let handle = conout();
-    unsafe {
-        SetStdHandle(STD_OUTPUT_HANDLE, handle);
-        SetConsoleOutputCP(start_cp);
-    }
+    unsafe { SetStdHandle(STD_OUTPUT_HANDLE, handle) };
+    assert_ne!(unsafe { SetConsoleOutputCP(start_cp) }, 0);
     let _console = metacodes_tui::term::console::begin();
     assert!(
         metacodes_tui::term::console::vt(),
