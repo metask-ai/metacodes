@@ -4481,6 +4481,13 @@ poisons the Session under the existing callback-failed contract. A background
 failure after its parent returns poisons later operations rather than silently
 allowing another request.
 
+The built-in `WebSearch` tool sends a provider request of its own, and the
+gate is asked before every attempt of it, each connection retry included,
+with that request's bounds. A denied attempt is not sent and does not stop
+the Run with `budget`: the tool call returns an error result that says the
+request gate refused the search, and the model's next request goes through
+the gate as usual.
+
 The callback may run on any core worker, serialized per retained descriptor,
 without holding the Session lifecycle mutex. Blocking re-entry into that
 Session is unsupported; the existing abort and credential callback exceptions
