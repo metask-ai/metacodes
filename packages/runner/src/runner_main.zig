@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
         printHelp();
         std.process.exit(0);
     }
-    startup.recordForwardedCommand(allocator);
+    @import("metacodes-base").app.invocation.recordForwardedCommand(allocator);
     @import("feedback.zig").build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
     const directories = launch.Directories.parse(argv);
     startup.begin(directories);
@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn printHelp() void {
-    startup.dumpWrite(help);
+    launch.dumpWrite(help);
 }
 
 fn unsupportedSession(mode: startup.SessionMode) []const u8 {

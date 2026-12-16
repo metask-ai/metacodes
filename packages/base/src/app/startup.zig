@@ -165,3 +165,46 @@ pub fn hostSessionsRoot() error{StateRootRejected}![]const u8 {
     };
     return resolved.path;
 }
+
+const keys = @import("provider_keys.zig");
+
+pub const Commands = struct {
+    install: Installation,
+    mcp: @import("mcp_probe.zig").Checker,
+    provider_keys: *const fn (std.mem.Allocator, []const u8) keys.Reader,
+    accounts: Accounts,
+};
+
+pub const Installation = struct {
+    defaults: *const fn (std.mem.Allocator) anyerror!InstallDefaults,
+    pending_setup: *const fn ([]const u8, []u8) ?LocalSetup,
+};
+
+pub const InstallDefaults = struct {
+    models: []const u8,
+    template: []const u8,
+};
+
+pub const LocalSetup = struct {
+    path: []const u8,
+    example: []const u8,
+};
+
+pub const Accounts = struct {
+    login_config: *const fn (std.mem.Allocator, std.mem.Allocator, []const u8) anyerror!keys.LoginConfig,
+    prepare_logout: *const fn (std.mem.Allocator, std.Io, []const u8, []const u8) ?[]const u8,
+    finish_metask_logout: *const fn (std.mem.Allocator, []const u8, ?[]const u8, bool) keys.MetaskLogout,
+    refresh_signed_in_models: *const fn (std.mem.Allocator, std.Io, []const u8, []const u8) anyerror!?usize,
+    print_notices: *const fn (?[]const u8, ?[]const u8) void,
+};
+
+/// Write pipeable command output directly to stdout, without routing it through
+/// stderr-oriented diagnostics or a buffered logger.
+pub fn dumpWrite(bytes: []const u8) void {
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const n = platform.fs.write(1, bytes[pos..]);
+        if (n <= 0) break;
+        pos += @as(usize, @intCast(n));
+    }
+}

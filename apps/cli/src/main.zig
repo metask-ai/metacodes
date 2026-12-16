@@ -6,11 +6,11 @@ const terminal_prompt = @import("app/terminal_prompt.zig");
 const pfs = @import("platform").fs;
 const startup = @import("metacodes-runner").startup;
 const process_startup = @import("metacodes-base").app.startup;
-const configuration = startup.configuration;
+const invocation = @import("metacodes-base").app.invocation;
 const Config = startup.arguments.Config;
 const argsIter = process_startup.argsIter;
-const invokedCommand = startup.invokedCommand;
-const dumpWrite = startup.dumpWrite;
+const invokedCommand = invocation.invokedCommand;
+const dumpWrite = process_startup.dumpWrite;
 const hostStateRoot = process_startup.hostStateRoot;
 const http_surface = @import("metacodes-base").util.http_surface;
 pub const WebEnv = http_surface.Env;
@@ -119,7 +119,7 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(allocator);
     tui_handoff.begin(allocator, argv);
     const directories = process_startup.Directories.parse(argv);
-    startup.recordInvocation(argv);
+    invocation.recordInvocation(argv);
     forwardKernelCommand(argv, directories.consumed, allocator);
     process_startup.initializeProcess(argv, null, printHelp);
     defer process_startup.restoreProcess();
@@ -129,7 +129,7 @@ pub fn main(init: std.process.Init) !void {
     }
     startup.begin(directories);
 
-    if (try maybeRunAuthCommand(init, allocator, directories)) |code| {
+    if (try maybeRunCommand(init, allocator, directories, startup.commands(init.io))) |code| {
         std.process.exit(code);
     }
 
@@ -231,7 +231,7 @@ const install_usage =
     \\
 ;
 
-fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io: std.Io) u8 {
+fn runInstall(installation: process_startup.Installation, args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io: std.Io) u8 {
     const install = @import("app/install.zig");
     var options: install.Options = .{ .prefix = "" };
     while (args.next()) |arg| {
@@ -304,7 +304,7 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
         return 1;
     };
     // The template lists this version's built-in providers (#486).
-    const defaults = configuration.installDefaults(allocator) catch {
+    const defaults = installation.defaults(allocator) catch {
         std.debug.print("error: out of memory\n", .{});
         return 1;
     };
@@ -348,7 +348,7 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
     summary.writer.print("  update: {s} update\n", .{outcome.launcher orelse outcome.executable}) catch {};
     if (outcome.launcher == null) summary.writer.print("  add {s}{c}bin to PATH, or reinstall with --link <dir on PATH>\n", .{ outcome.prefix, std.fs.path.sep }) catch {};
     if (outcome.sdk) |sdk| summary.writer.print("  SDK: {s}\n", .{sdk}) catch {};
-    writeInstallNextStep(&summary.writer, outcome.state_root, std.fs.path.basename(outcome.launcher orelse outcome.executable)) catch {};
+    writeInstallNextStep(installation, &summary.writer, outcome.state_root, std.fs.path.basename(outcome.launcher orelse outcome.executable)) catch {};
     dumpWrite(summary.written());
     return 0;
 }
@@ -356,9 +356,9 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
 /// What to do after installing (#484, 第十节第 9 条), while this install's
 /// state root has neither a Metask sign-in (`auth.json`) nor a `.env`: start
 /// it and `/login`, or put a provider key in its own `.env`.
-fn writeInstallNextStep(w: *std.Io.Writer, state_root: []const u8, command: []const u8) !void {
+fn writeInstallNextStep(installation: process_startup.Installation, w: *std.Io.Writer, state_root: []const u8, command: []const u8) !void {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const setup = configuration.pendingLocalSetup(state_root, &path_buf) orelse return;
+    const setup = installation.pending_setup(state_root, &path_buf) orelse return;
     try w.print("  next: run `{s}` and type /login to sign in to Metask,\n", .{command});
     try w.print("        or put your provider key in {s} (template: {s}), then run it\n", .{
         setup.path, setup.example,
@@ -526,7 +526,7 @@ fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator,
     offerUpdate(init, allocator, state_root, tui != null);
     const newline_state = offerTerminalSetup(init, allocator, state_root, tui != null) orelse return;
     const path = tui orelse return;
-    tui_handoff.handOver(allocator, path, startup.invokedCommand(allocator), newline_state.text());
+    tui_handoff.handOver(allocator, path, invokedCommand(allocator), newline_state.text());
 }
 
 fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) ?@import("app/terminal_setup/newline.zig").State {
@@ -543,7 +543,7 @@ fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, stat
         .opted_out = std.c.getenv(offer.opt_out_env) != null,
     };
     if (!handing_over and !offer.wanted(launch)) return null;
-    const session = offer.Session.here(allocator, init.io, state_root, startup.invokedCommand(allocator)) catch return .{ .backslash = null };
+    const session = offer.Session.here(allocator, init.io, state_root, invokedCommand(allocator)) catch return .{ .backslash = null };
     return offer.atStart(allocator, launch, session, .{}).state;
 }
 
@@ -629,48 +629,69 @@ fn absolutePath(allocator: std.mem.Allocator, path: []const u8) ?[]const u8 {
     return std.fs.path.join(allocator, &.{ cwd, path }) catch null;
 }
 
-fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, directories: process_startup.Directories) !?u8 {
+const Command = enum { install, update, uninstall, login, logout, mcp, providers, @"terminal-setup" };
+
+fn maybeRunCommand(init: std.process.Init, allocator: std.mem.Allocator, directories: process_startup.Directories, services: process_startup.Commands) !?u8 {
     var args = argsIter(init);
     defer args.deinit();
     _ = args.next(); // 跳过 argv[0](程序名)
     for (0..directories.consumed) |_| _ = args.next(); // a leading --state-dir, already applied
-    const cmd = args.next() orelse return null;
-    const subcommands = [_][]const u8{ "install", "logout", "login", "mcp", "providers", "terminal-setup", "uninstall", "update" };
-    for (subcommands) |name| {
-        if (std.mem.eql(u8, cmd, name)) break;
-    } else return null;
-    if (std.mem.eql(u8, cmd, "install")) return runInstall(&args, allocator, init.io);
-    // `update` repairs an install whose state root may be broken, like `doctor`.
-    if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator, directories.state_dir);
-    if (std.mem.eql(u8, cmd, "uninstall")) return runUninstall(&args, init, allocator);
+    const cmd = std.meta.stringToEnum(Command, args.next() orelse return null) orelse return null;
+    switch (cmd) {
+        .install => return runInstall(services.install, &args, allocator, init.io),
+        .update => return runUpdate(&args, init, allocator, directories.state_dir),
+        .uninstall => return runUninstall(&args, init, allocator),
+        else => {},
+    }
     const state_dir = hostStateRoot() catch return 2;
     const sessions_dir = process_startup.hostSessionsRoot() catch return 2;
-    if (!std.mem.eql(u8, cmd, "login") and !printsOnlyHelp(allocator, init, directories.consumed, cmd)) {
+    if (cmd != .login and !printsOnlyHelp(allocator, init, directories.consumed, cmd)) {
         kernel_runtime.start(.{ .state_dir = state_dir, .sessions_dir = sessions_dir, .release_layout = build_options.release_layout }) catch return 2;
     }
-    if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, .{ .io = init.io, .check = configuration.checkMcp }, state_dir, invokedCommand(allocator));
-    if (std.mem.eql(u8, cmd, "providers")) return app_providers_cli.run(&args, allocator, configuration.providerKeys(allocator, state_dir), invokedCommand(allocator));
-    if (std.mem.eql(u8, cmd, "terminal-setup")) return @import("app/terminal_setup/cli.zig").run(&args, allocator, init.io, state_dir);
-    if (std.mem.eql(u8, cmd, "logout")) {
-        if (args.next()) |extra| {
-            if (std.mem.eql(u8, extra, "--provider")) {
-                const name = args.next() orelse {
-                    std.debug.print("usage: metacodes logout --provider <id>\n", .{});
-                    return 2;
-                };
-                if (args.next()) |more| {
-                    std.debug.print("error: unknown logout argument '{s}'\n", .{more});
-                    return 2;
-                }
-                return logoutThroughKernel(allocator, init.io, state_dir, name);
-            }
-            std.debug.print("error: unknown logout argument '{s}'\n", .{extra});
-            return 2;
-        }
-        return logoutThroughKernel(allocator, init.io, state_dir, "metask");
-    }
-    if (!std.mem.eql(u8, cmd, "login")) return null;
+    const account = AccountCommand{ .allocator = allocator, .io = init.io, .state_dir = state_dir, .services = services.accounts };
+    return switch (cmd) {
+        .mcp => @import("app/mcp_cli.zig").run(&args, allocator, services.mcp, state_dir, invokedCommand(allocator)),
+        .providers => app_providers_cli.run(&args, allocator, services.provider_keys(allocator, state_dir), invokedCommand(allocator)),
+        .@"terminal-setup" => @import("app/terminal_setup/cli.zig").run(&args, allocator, init.io, state_dir),
+        .logout => runLogout(account, &args),
+        .login => try runLogin(account, &args),
+        .install, .update, .uninstall => unreachable,
+    };
+}
 
+const AccountCommand = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    state_dir: []const u8,
+    services: process_startup.Accounts,
+
+    fn printHostNotices(self: AccountCommand, notices: auth_sdk.AuthHostNotices) void {
+        self.services.print_notices(notices.config_warning, notices.shadowed_notice);
+    }
+};
+
+fn runLogout(account: AccountCommand, args: *std.process.Args.Iterator) u8 {
+    if (args.next()) |extra| {
+        if (std.mem.eql(u8, extra, "--provider")) {
+            const name = args.next() orelse {
+                std.debug.print("usage: metacodes logout --provider <id>\n", .{});
+                return 2;
+            };
+            if (args.next()) |more| {
+                std.debug.print("error: unknown logout argument '{s}'\n", .{more});
+                return 2;
+            }
+            return logoutThroughKernel(account, name);
+        }
+        std.debug.print("error: unknown logout argument '{s}'\n", .{extra});
+        return 2;
+    }
+    return logoutThroughKernel(account, "metask");
+}
+
+fn runLogin(account: AccountCommand, args: *std.process.Args.Iterator) !u8 {
+    const allocator = account.allocator;
+    const state_dir = account.state_dir;
     var mode: LoginMode = .browser;
     var value: ?[]const u8 = null;
     // `--provider <id>` stores the token against that provider's own OAuth
@@ -790,7 +811,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
     }
 
     if (provider_name) |name| {
-        if (sign_ins) |held| printHostNotices(held.notices);
+        if (sign_ins) |held| account.printHostNotices(held.notices);
         // A provider whose own site hands out a key (OpenRouter's key grant)
         // signs in there unless a key is given: in the browser, or with
         // `--device-code` on another device.
@@ -799,7 +820,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
                 std.debug.print("error: that provider signs in without an OAuth client; drop --client-id\n", .{});
                 return 2;
             }
-            return runProviderKeyGrantLogin(allocator, init.io, state_dir, provider.?, .{
+            return runProviderKeyGrantLogin(account, provider.?, .{
                 .open_browser = open_browser,
                 .other_device = login_method == .device_code,
             });
@@ -811,7 +832,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
                 std.debug.print("error: --oauth-token-json is for providers that sign in with OAuth\n", .{});
                 return 2;
             }
-            return runProviderKeyLogin(allocator, init.io, state_dir, name, if (sign_ins) |*held| held else null, .{
+            return runProviderKeyLogin(account, name, if (sign_ins) |*held| held else null, .{
                 .key = if (mode == .api_key) value else null,
                 .from_stdin = key_from_stdin,
                 .page = key_page,
@@ -830,7 +851,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
             // recovery need a way in that does not involve a browser or a
             // polling loop, and it is the only path when a token was minted
             // somewhere else entirely.
-            .oauth_json => return storeProviderOAuthToken(allocator, name, value.?, client_id),
+            .oauth_json => return storeProviderOAuthToken(account, name, value.?, client_id),
             .browser => return runProviderOAuthLogin(allocator, name, if (sign_ins) |*held| held else null, .{
                 .method = login_method,
                 .open_browser = open_browser,
@@ -869,7 +890,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
                 std.debug.print("error: the kernel could not read the sign-in status\n", .{});
                 return 1;
             };
-            try printLoginStatus(allocator, state_dir, &held);
+            try printLoginStatus(account, &held);
             return 0;
         },
         .api_key => {
@@ -891,15 +912,15 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
     }
 }
 
-fn printsOnlyHelp(allocator: std.mem.Allocator, init: std.process.Init, leading: usize, cmd: []const u8) bool {
+fn printsOnlyHelp(allocator: std.mem.Allocator, init: std.process.Init, leading: usize, cmd: Command) bool {
     var args = argsIter(init);
     defer args.deinit();
     for (0..2 + leading) |_| _ = args.next();
     var rest: std.ArrayList([]const u8) = .empty;
     while (args.next()) |arg| rest.append(allocator, arg) catch return false;
-    if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").printsOnlyHelp(allocator, rest.items);
-    if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").printsOnlyHelp(rest.items);
-    if (std.mem.eql(u8, cmd, "terminal-setup")) return (@import("app/terminal_setup/cli.zig").parse(allocator, rest.items) catch return false) != .run;
+    if (cmd == .mcp) return @import("app/mcp_cli.zig").printsOnlyHelp(allocator, rest.items);
+    if (cmd == .providers) return @import("app/providers_cli.zig").printsOnlyHelp(rest.items);
+    if (cmd == .@"terminal-setup") return (@import("app/terminal_setup/cli.zig").parse(allocator, rest.items) catch return false) != .run;
     return false;
 }
 
@@ -1263,15 +1284,12 @@ fn runMetaskKeyLogin(allocator: std.mem.Allocator, key: []const u8) u8 {
     return 0;
 }
 
-fn printHostNotices(notices: auth_sdk.AuthHostNotices) void {
-    configuration.printHostNotices(notices.config_warning, notices.shadowed_notice);
-}
-
-fn printLoginStatus(allocator: std.mem.Allocator, state_dir: []const u8, signed: *const SignIns) !void {
+fn printLoginStatus(account: AccountCommand, signed: *const SignIns) !void {
+    const allocator = account.allocator;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const config = try startup.loginConfig(allocator, arena, state_dir);
+    const config = try account.services.login_config(allocator, arena, account.state_dir);
     defer config.close(config.ctx);
     const metask = signed.status.metask;
     const file = metask.auth_file;
@@ -1284,17 +1302,18 @@ fn printLoginStatus(allocator: std.mem.Allocator, state_dir: []const u8, signed:
     });
     const command = invokedCommand(arena);
     try login_status.print(arena, signed.status, &preview, command);
-    printHostNotices(signed.notices);
+    account.printHostNotices(signed.notices);
     const chosen = if (preview.chosen_provider) |name| signed.find(name) else null;
     const sources = app_providers_cli.keySources(arena);
     const shadow = if (chosen) |provider| config.overrides.source(arena, provider.id, sources orelse &.{}) else null;
     login_status.printKeys(arena, chosen, sources, shadow, preview.env_path, command);
 }
 
-fn warnShadowed(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) bool {
+fn warnShadowed(account: AccountCommand, id: []const u8) bool {
+    const gpa = account.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const config = startup.loginConfig(gpa, arena.allocator(), state_dir) catch {
+    const config = account.services.login_config(gpa, arena.allocator(), account.state_dir) catch {
         std.debug.print("warning: Could not check whether an environment variable overrides the stored key.\n", .{});
         return true;
     };
@@ -1305,9 +1324,9 @@ fn warnShadowed(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) b
     return true;
 }
 
-fn readSignIns(gpa: std.mem.Allocator) ?SignIns {
-    const held = sign_in.read(gpa) orelse return null;
-    printHostNotices(held.notices);
+fn readSignIns(account: AccountCommand) ?SignIns {
+    const held = sign_in.read(account.allocator) orelse return null;
+    account.printHostNotices(held.notices);
     return held;
 }
 
@@ -1381,7 +1400,8 @@ const KeyGrantRequest = struct {
 /// of the user's own account (OpenRouter): the browser here, or another
 /// device and a pasted code. The key ends in the provider's key file, as a
 /// pasted one does.
-fn runProviderKeyGrantLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, provider: SignInProvider, request: KeyGrantRequest) u8 {
+fn runProviderKeyGrantLogin(account: AccountCommand, provider: SignInProvider, request: KeyGrantRequest) u8 {
+    const allocator = account.allocator;
     const site = provider.key_grant.?;
     if (provider.key_setup == null) {
         std.debug.print("error: {s} declares no sign-in that creates a key\n", .{provider.label});
@@ -1470,27 +1490,27 @@ fn runProviderKeyGrantLogin(allocator: std.mem.Allocator, io: std.Io, state_dir:
         return 1;
     }
 
-    var after = readSignIns(allocator);
+    var after = readSignIns(account);
     defer if (after) |*value| value.deinit();
     const stored: ?StoredKey = if (after) |*value| (if (value.find(provider.id)) |found| found.key else null) else null;
     const meta: StoredKey = stored orelse .{};
     std.debug.print("Signed in to {s}", .{provider.label});
     var description_buffer: [512]u8 = undefined;
-    var description = std.Io.File.stderr().writerStreaming(io, &description_buffer);
+    var description = std.Io.File.stderr().writerStreaming(account.io, &description_buffer);
     sign_in.writeKeyDescription(&description.interface, meta) catch {};
     description.interface.flush() catch {};
     std.debug.print("\n", .{});
     sign_in.writeAfterSignIn(&description.interface, provider.label, site.origin, meta, previous, meta.manage_url) catch {};
     description.interface.flush() catch {};
     std.debug.print("The key is stored in {s}.\n", .{if (stored) |key| key.path else "the state root"});
-    if (stored != null) reportSignedInModels(allocator, io, state_dir, provider.id);
-    _ = warnShadowed(allocator, state_dir, provider.id);
+    if (stored != null) reportSignedInModels(account, provider.id);
+    _ = warnShadowed(account, provider.id);
     std.debug.print("No secret was printed.\n", .{});
     return 0;
 }
 
-fn reportSignedInModels(allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, provider_id: []const u8) void {
-    const count = configuration.refreshSignedInModels(allocator, io, state_dir, provider_id) catch |err| {
+fn reportSignedInModels(account: AccountCommand, provider_id: []const u8) void {
+    const count = account.services.refresh_signed_in_models(account.allocator, account.io, account.state_dir, provider_id) catch |err| {
         std.debug.print("warning: OpenRouter's model list could not be fetched ({s}); `/providers refresh` fetches it again\n", .{@errorName(err)});
         return;
     } orelse return;
@@ -1514,7 +1534,8 @@ const KeyLoginRequest = struct {
 /// key: the user picks the plan, the page the key is created on opens, the
 /// pasted key is read without echo, checked, and stored in the provider's own
 /// key file.
-fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, name: []const u8, sign_ins: ?*const SignIns, request: KeyLoginRequest) u8 {
+fn runProviderKeyLogin(account: AccountCommand, name: []const u8, sign_ins: ?*const SignIns, request: KeyLoginRequest) u8 {
+    const allocator = account.allocator;
     const known = sign_ins orelse {
         std.debug.print("error: the provider registry is unavailable\n", .{});
         return 1;
@@ -1663,27 +1684,27 @@ fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
     }
     // What a provider whose site creates keys (OpenRouter) said about it.
     if (provider.key_grant) |site| {
-        var after = readSignIns(allocator);
+        var after = readSignIns(account);
         defer if (after) |*value| value.deinit();
         const stored: ?StoredKey = if (after) |*value| (if (value.find(provider.id)) |found| found.key else null) else null;
         if (stored) |meta| {
             if (meta.described) {
                 std.debug.print("Stored the key for {s}", .{provider.label});
                 var description_buffer: [512]u8 = undefined;
-                var description = std.Io.File.stderr().writerStreaming(io, &description_buffer);
+                var description = std.Io.File.stderr().writerStreaming(account.io, &description_buffer);
                 sign_in.writeKeyDescription(&description.interface, meta) catch {};
                 description.interface.flush() catch {};
                 std.debug.print("\n", .{});
                 sign_in.writeAfterSignIn(&description.interface, provider.label, site.origin, meta, null, null) catch {};
                 description.interface.flush() catch {};
             }
-            if (request.check) reportSignedInModels(allocator, io, state_dir, provider.id);
+            if (request.check) reportSignedInModels(account, provider.id);
         }
     }
     // A key variable for this provider in the shell or in `.env` is read
     // before the stored key (`credential.resolve`): say so, by name, rather
     // than promise that new sessions use the key just stored.
-    if (warnShadowed(allocator, state_dir, provider.id)) {
+    if (warnShadowed(account, provider.id)) {
         std.debug.print("No key was printed.\n", .{});
         return 0;
     }
@@ -1700,12 +1721,14 @@ const readLine = terminal_prompt.readLine;
 /// refresh token and all — and a stored default that is Metask's, and say
 /// which were there. A key in `.env` or the shell is not a sign-in: it is
 /// named, never removed.
-fn logoutThroughKernel(allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, provider: []const u8) u8 {
+fn logoutThroughKernel(account: AccountCommand, provider: []const u8) u8 {
+    const allocator = account.allocator;
+    const state_dir = account.state_dir;
     if (std.ascii.eqlIgnoreCase(provider, "metask") and state_dir.len == 0 and std.c.getenv("METACODES_AUTH_FILE") == null and std.c.getenv("METACODES_OAUTH_DIR") == null) {
         std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
         return 1;
     }
-    const gateway_default = startup.prepareLogout(allocator, io, state_dir, provider);
+    const gateway_default = account.services.prepare_logout(allocator, account.io, state_dir, provider);
     var answer = kernel_auth.logout(allocator, provider) catch |err| {
         std.debug.print("Logout failed: {s}\n", .{@errorName(err)});
         return 1;
@@ -1720,15 +1743,15 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
         return 1;
     }
     const result = answer.result.?.value;
-    printHostNotices(result.notices);
+    account.printHostNotices(result.notices);
     return switch (result.outcome) {
         .unknown => @import("app/providers_cli.zig").logoutLeftover(allocator, state_dir, provider),
-        .metask => |value| printMetaskLogout(allocator, state_dir, value, gateway_default),
+        .metask => |value| printMetaskLogout(account, value, gateway_default),
         .provider => |value| printProviderLogout(value),
     };
 }
 
-fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, result: auth_sdk.AuthMetaskLogout, gateway_default: ?[]const u8) u8 {
+fn printMetaskLogout(account: AccountCommand, result: auth_sdk.AuthMetaskLogout, gateway_default: ?[]const u8) u8 {
     if (result.default_error) |why| std.debug.print("warning: the stored default could not be checked ({s})\n", .{why});
     const key_removed = result.removed.key;
     const session_removed = result.removed.session;
@@ -1738,7 +1761,7 @@ fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, result
     if (auth_file_removed) std.debug.print("Removed {s} (an older browser sign-in, a key, or the model choice).\n", .{result.auth_file_path});
     if (key_removed) std.debug.print("Removed the stored key for Metask.\n", .{});
     if (!session_removed and !auth_file_removed and !key_removed) std.debug.print("No Metask sign-in was stored.\n", .{});
-    const remaining = startup.finishMetaskLogout(allocator, state_dir, gateway_default, result.default_cleared);
+    const remaining = account.services.finish_metask_logout(account.allocator, account.state_dir, gateway_default, result.default_cleared);
     if (remaining.default_cleared) std.debug.print("Forgot the default model, which was a Metask one.\n", .{});
     if (remaining.shell_key) std.debug.print("METASK_API_KEY is still set in your shell; a start signs in with it until you unset it.\n", .{});
     if (remaining.local_key_path) |path| std.debug.print("METASK_API_KEY is still set in {s}; remove it there to stay signed out.\n", .{path});
@@ -1827,11 +1850,12 @@ fn readFileArg(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 /// before expiry, performs one exchange no matter how many turns notice at
 /// once, and persists a rotated refresh token atomically.
 fn storeProviderOAuthToken(
-    allocator: std.mem.Allocator,
+    account: AccountCommand,
     provider_name: []const u8,
     path: []const u8,
     explicit_client_id: ?[]const u8,
 ) u8 {
+    const allocator = account.allocator;
     const text = readFileArg(allocator, path) catch |err| {
         std.debug.print("error: could not read {s}: {s}\n", .{ path, @errorName(err) });
         return 2;
@@ -1850,7 +1874,7 @@ fn storeProviderOAuthToken(
         return 2;
     };
     const result = parsed.value;
-    printHostNotices(result.notices);
+    account.printHostNotices(result.notices);
     switch (result.outcome) {
         .stored => |replaced| {
             std.debug.print("Stored an OAuth login for provider '{s}'. No secret was printed.\n", .{result.provider});
@@ -2190,7 +2214,8 @@ test "install names the next step while the state root has neither a sign-in nor
 
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
-    try writeInstallNextStep(&out.writer, root, "metacodes-dev");
+    const installation = startup.commands(std.testing.io).install;
+    try writeInstallNextStep(installation, &out.writer, root, "metacodes-dev");
     const env_path = try std.fs.path.join(a, &.{ root, ".env" });
     defer a.free(env_path);
     const expected = try std.fmt.allocPrint(a,
@@ -2206,7 +2231,7 @@ test "install names the next step while the state root has neither a sign-in nor
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "{}" });
         var quiet: std.Io.Writer.Allocating = .init(a);
         defer quiet.deinit();
-        try writeInstallNextStep(&quiet.writer, root, "metacodes");
+        try writeInstallNextStep(installation, &quiet.writer, root, "metacodes");
         try std.testing.expectEqualStrings("", quiet.written());
         try tmp.dir.deleteFile(std.testing.io, name);
     }
