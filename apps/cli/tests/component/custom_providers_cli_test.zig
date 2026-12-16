@@ -792,15 +792,14 @@ test "logout --provider forgets the key and login left for an id that is no long
     var case: Case = undefined;
     if (!try case.init()) return error.SkipZigTest;
     defer case.deinit();
-    const a = case.arena();
     try case.write("state/keys/relay.json", "{\"schema_version\":1,\"kind\":\"api_key\",\"key\":\"sk-left\",\"stored_at\":1}");
     try case.write("state/oauth/relay.json", "{\"access_token\":\"at-relay\",\"refresh_token\":\"rt-relay\",\"expires_at\":4102444800}");
     try case.write("state/oauth/other.json", "{\"access_token\":\"at-other\",\"refresh_token\":\"rt-other\",\"expires_at\":4102444800}");
 
     const out = try case.run(&.{}, &.{ "logout", "--provider", "relay" });
     try out.expectExit(0);
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "Removed the stored key for relay ({s}/keys/relay.json).", .{case.state}));
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "Removed the stored login for relay ({s}/oauth/relay.json); relay is not defined here, so it was not revoked at the server.", .{case.state}));
+    try testing.expectEqualStrings("Logged out of relay.\nwarning: relay is not defined here, so its login was not revoked at the server.\n", out.stderr);
+    try expectAbsent(out.stderr, case.state);
     try expectAbsent(out.stderr, "unknown provider");
     try testing.expect(!case.exists("state/keys/relay.json"));
     try testing.expect(!case.exists("state/oauth/relay.json"));
@@ -820,7 +819,24 @@ test "logout --provider fails when the login left for an undefined id cannot be 
     const out = try case.run(&.{}, &.{ "logout", "--provider", "relay" });
     try out.expectExit(1);
     try expectContains(out.stderr, "warning: the stored login for relay could not be removed: ");
-    try expectAbsent(out.stderr, "Removed the stored login");
+    try expectAbsent(out.stderr, "Logged out");
+    try expectAbsent(out.stderr, "not defined here");
+    try testing.expect(case.exists("state/oauth/relay.json/held"));
+}
+
+test "logout --provider that removes the key but not the login left for an undefined id says only the warning and exits 1" {
+    var case: Case = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    try case.write("state/keys/relay.json", "{\"schema_version\":1,\"kind\":\"api_key\",\"key\":\"sk-left\",\"stored_at\":1}");
+    try case.write("state/oauth/relay.json/held", "");
+
+    const out = try case.run(&.{}, &.{ "logout", "--provider", "relay" });
+    try out.expectExit(1);
+    try expectContains(out.stderr, "warning: the stored login for relay could not be removed: ");
+    try expectAbsent(out.stderr, "Logged out");
+    try expectAbsent(out.stderr, "not defined here");
+    try testing.expect(!case.exists("state/keys/relay.json"));
     try testing.expect(case.exists("state/oauth/relay.json/held"));
 }
 

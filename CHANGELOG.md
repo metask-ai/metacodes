@@ -57,6 +57,27 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`metacodes logout` prints one line:** a sign-out now says `Logged out of Metask.`
+  (or `Logged out of <provider>.` for `logout --provider <id>`), and `Not signed in to
+  Metask.` when nothing was stored, where it used to print four or five lines with the
+  file paths and the removed default. A line follows only when it needs you: a
+  revocation Metask refused or did not answer (`warning:`, the sign-in stays valid there
+  until it expires), a `METASK_API_KEY` still set in the shell or in `.env` (it still
+  signs a start in), or a stored default that could not be checked. No secret is printed, and
+  an internal path appears only in a warning or error that names a file which could not be
+  removed; what is removed is unchanged. `logout --provider <id>` prints
+  `Logged out of <label>.` only when everything it held was removed. For an id that is not
+  defined here, when something stayed (a key or login the disk would not let it delete) it
+  prints only the `warning:` line for what stayed and exits 1; for a defined provider the same
+  failure is `Logout failed: the stored key could not be removed` (or `Logout failed: the
+  stored sign-in could not be removed`) and exits 1. The warning lines `--provider` can print are:
+  `<label> could not revoke it; it stays valid there until it expires.`,
+  `<label> did not answer the revocation in time; it may stay valid there until it expires.`,
+  `the key still works on <label> until you delete it there: <url>` (a key granted from its
+  key page), `<id> is not defined here, so its login was not revoked at the server.`,
+  `the stored key for <id> could not be removed: <path>`,
+  `the stored login for <id> could not be removed: <path>`, and, for Metask,
+  `the stored default could not be checked (<error>)` ([doc/API.md](doc/API.md)).
 - **A start with no `--permission` runs in `bypassPermissions`, and a settings file can name another default:** the mode is `--permission`, then `permissions.defaultMode` from the settings layers (managed, `--settings`, `settings.local.json`, the project's `settings.json`, `~/.claude/settings.json`; the first that sets it wins), then `bypassPermissions`. A `disableBypassPermissionsMode: true` in any layer starts in `default` instead, and Shift+Tab and `/mode` keep refusing `bypassPermissions`. The AgentCore C ABI and an explicit `--permission default` are unchanged, and the credential-store guard, protected paths and `permissions.deny` and `permissions.ask` rules still apply in every mode ([doc/API.md](doc/API.md#permission-modes-at-startup)).
 
 - **Shift+Tab cycles `default` → `acceptEdits` → `bypassPermissions` → `default`** in the Rust TUI and the Zig interface; `bypassPermissions` is skipped while the settings disable it.
