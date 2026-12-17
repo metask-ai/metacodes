@@ -158,14 +158,36 @@ empty `### Migration`.
 - A Metask model the gateway serves only on Chat Completions (such as
   `GLM-5.3-Flash-Nice`) is sent to `/v1/chat/completions`, not
   `/v1/messages`, after signing in (#1559). A cold `list_offers` for Metask
-  without `metask` answers with the signed-in gateway's list kept on this
+  without `refresh` answers with the signed-in gateway's list kept on this
   machine, so a start finds the model's Chat Completions offer, and the
   sign-in's model list keeps models served on Messages or on Chat
   Completions, so a Chat-only model can be chosen. A model the gateway serves
   on both endpoints is listed as two offers, one for each; the sign-in
-  resolves it to its Messages offer. A Session whose route already sends such
-  a model to Messages is not moved automatically yet; that is planned for
-  0.23.1 (#1571).
+  resolves it to its Messages offer. A Session whose route still sends such a
+  model to Messages moves to Chat Completions on its own (#1571, below).
+
+- A Metask Session whose route still names Messages for a model the gateway
+  now serves only on Chat Completions, for example one bound from a kept
+  model list older than the gateway, no longer fails on it (#1571). When a
+  model request of a Run on the sign-in gateway's Messages route is refused
+  with `unsupported_endpoint`, AgentCore lists the gateway's models once. If
+  the current list offers the model on Chat Completions and not on Messages,
+  the same request is sent once more to `<gateway>/v1/chat/completions` and
+  the rest of the Run goes there; after the Run the Session's route is that
+  Chat Completions route, with the Session's search backend (`web_search`)
+  kept, even when the retry there failed. A `notification` event says the
+  Session now sends the model to Chat Completions, and when the Session
+  offered `WebSearch` through Messages and has no search backend, it adds
+  that `WebSearch` is not available there and that a search backend brings
+  it back. A list the gateway does not give, a list that still offers the
+  model on Messages, or a refused retry ends the Run with the refusal, as
+  before; a Run retries at most once. A credential that is not the stored
+  sign-in token, a sub-agent's model and every other route are never moved.
+  Known gaps, to be handled in 0.23.1: the retry on Chat Completions does not
+  ask the request gate; a Run can in rare cases be reported `aborted`; a
+  search backend on the gateway's origin without its own `model` fails after
+  the move; a refused move is tried again on every Run; and a Skill's Run and
+  compaction requests are not moved.
 
 ### Security
 
@@ -223,6 +245,13 @@ empty `### Migration`.
   that wants those calls to run passes `allow` rules for them, or keeps such
   sub-agents to one at a time.
 
+- The #1571 move does not go through `set_route`, so nothing reports it to
+  the Host except the `notification` event, and a Host's own copy of the
+  route still names Messages. A Host that calls `set_route` with that copy
+  moves the Session back to Messages, and the next refusal moves it again.
+  After the notification, read the route or `list_offers` again, or do not
+  set the old route back.
+
 - A Metask `list_offers` can now return two offers for one model, one on
   Messages and one on Chat Completions (#1559). A Host that picks an offer by
   model name chooses one of them; the Messages offer keeps 0.22.0's behavior.
@@ -236,6 +265,34 @@ empty `### Migration`.
   `media_type` now gets `INVALID_ARGUMENT` for the Run or append (#1452).
   Declare each image's `media_type` from its content. Recognized formats:
   PNG, JPEG, GIF and WebP.
+
+- A checkpoint of a Session with delivered images carries a flag that 0.22.0
+  does not know, and 0.22.0 refuses to restore it with `CHECKPOINT_CORRUPT`
+  (#1453). Exchange checkpoints between processes
+  only after all of them run 0.23.0; after a rollback to 0.22.0, such
+  checkpoints cannot be restored.
+
+- Metask sign-in (#1543): `begin_login` takes `method: "stored_session"`,
+  which lists the models the stored sign-in kept on this machine without
+  OAuth and without a request, and `complete_login` takes
+  `{"action":"choose","model","effort"}`, which writes only `selected_model`
+  and `reasoning_effort` to `auth.json`. `complete_login` with a null `model`
+  on a new sign-in (no Metask session stored before it) also drops
+  `api_key`, `oauth`, `selected_model` and `reasoning_effort` from
+  `auth.json` and forgets a stored `/model` default. A sign-in whose
+  `auth.json` cannot be read, is a dangling link or is not a regular file is
+  refused with step `auth_file_read` before anything is stored. A Metask
+  `logout` whose `auth.json` is not a regular file or a link to one, or whose
+  link target cannot be reached, fails with `CORE_ERROR` (status 7) before
+  anything is revoked or removed.
+
+- Protected paths and path rules (#1558): deny and ask path rules now match
+  both separators and any ASCII case on every platform, so on Linux a deny
+  rule for `Write(secrets/**)` also matches `Secrets/x`.
+  `.docker/config.json` and `.kube/config` are protected for the first time,
+  and a write through a symbolic link into a protected directory, or one
+  whose physical path cannot be worked out, asks. A Host without
+  `on_ui_request` sees these writes refused where they used to succeed.
 
 ## 0.22.0 — 2026-12-13
 
