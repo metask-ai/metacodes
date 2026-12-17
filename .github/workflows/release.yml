@@ -376,6 +376,7 @@ jobs:
           fi
       - name: The installed terminal interface draws its first frame
         if: env.RELEASE_PRODUCT != 'agentcore'
+        timeout-minutes: 20
         shell: bash
         env:
           RUSTUP_TOOLCHAIN: ${{ env.TUI_RUST_TOOLCHAIN }}
@@ -586,6 +587,7 @@ jobs:
           if ($printed -cne "metacodes $version") { Write-Output "::error::$tui --version printed '$printed', expected 'metacodes $version'"; exit 1 }
       - name: The installed terminal interface draws its first frame
         if: env.RELEASE_PRODUCT != 'agentcore'
+        timeout-minutes: 20
         shell: bash
         env:
           RUSTUP_TOOLCHAIN: ${{ env.TUI_RUST_TOOLCHAIN }}

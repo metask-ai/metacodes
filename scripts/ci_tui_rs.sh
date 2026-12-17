@@ -13,7 +13,10 @@ run() {
   local title=$1
   shift
   echo "::group::$title"
-  "$@" || status=1
+  if ! "$@"; then
+    echo "::error::$title failed"
+    status=1
+  fi
   echo "::endgroup::"
 }
 

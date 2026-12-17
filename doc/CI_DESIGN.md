@@ -71,9 +71,10 @@ required, and no result job or `Full PR evidence` waits for it. Like the SDK
 jobs it always starts and reports under its own names, with its steps
 behind `TUI_KERNEL` (below), so it can be required, or added to the gates'
 result jobs, without holding unrelated PRs; that is a maintainer decision
-(#1239). Windows is not in its matrix yet: the Windows job of `TUI (Rust)`
-links no kernel, and a Windows row is one more matrix entry once it does. No
-other job of `ci.yml` builds or runs the Rust TUI: the TTY shards drive
+(#1239). Windows is not in its matrix yet: `TUI (Rust, Windows)` links no
+kernel, and a Windows row is one more matrix entry once it does. No job of
+`ci.yml` other than these and the `TUI (Rust, …)` jobs builds or runs the
+Rust TUI: the TTY shards drive
 `metacodes-debug` with no `metacodes-tui` beside it, and the release leg
 stages none, so a Rust TUI change is classified as §2 describes and `ci.yml`
 runs no Zig suite that tests nothing of it.
@@ -88,7 +89,7 @@ the scope and the switches that control worker allocation.
 | `TTY` | `Change scope` job | `false` for documentation, evaluation-harness, Rust TUI (`apps/cli/tui-rs/**`), non-TTY script-test, or `packages` changes whose affected set excludes both `cli` and `launcher` or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`): GitHub skips the matrix before assigning its 11 runners. Both TTY result jobs validate the scope and the matrix outcome. |
 | `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, evaluation harness, Rust TUI, CLI-only changes, or TTY-only test changes): the SDK steps skip. On Linux and macOS those jobs first run `zig build agentcore:test` in ReleaseSafe (the AgentCore ABI unit tests and the `tests/component/agentcore_abi_test.zig` L2 suite, which `zig build test` does not include); Windows runs it in `agentcore-windows.yml`. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
 | `TUI_KERNEL` | `Change scope` job | `false` when the change reaches nothing the `TUI kernel` job builds (§2, "The Rust TUI"): documentation, the evaluation harness, tests other than its fixtures, and `cli` files outside the hand-over. The steps skip and the macOS row reports from `ubuntu-latest`. |
-| `TUI_RS` | `Change scope` job | `false` when the change reaches nothing the `TUI (Rust, …)` jobs build or read (§2, "The Rust TUI"): the same paths as `TUI_KERNEL` except the packages AgentCore and the launcher's startup are built from, which those jobs take from the locked release. The steps skip and the macOS and Windows rows report from `ubuntu-latest`. |
+| `TUI_RS` | `Change scope` job | `false` when the change reaches nothing the `TUI (Rust, …)` jobs build or read (§2, "The Rust TUI"): the same paths as `TUI_KERNEL` except the packages AgentCore and the launcher's startup are built from, which those jobs take from the locked release. The steps skip and the macOS and Windows rows report from `ubuntu-latest`; they also skip, and report from `ubuntu-latest`, when `FAST_PATH` is `true`. |
 | `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change affects neither `cli` nor `launcher`: the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
 | `DOC_REFERENCES` | `Change scope` job | Runs protocol path/pin validation on the Linux checks leg when a protocol-listed path changes, or the protocol's documentation path list changes. |
 | `RELEASE_DOCS` | `Change scope` job | Runs documents-only release staging, byte/inventory verification and notices checks on the Linux checks leg when a source in `release/documents.json` changes. Only this leg installs Zig for a narrow release-document change; it builds no application or Lean kernel. |

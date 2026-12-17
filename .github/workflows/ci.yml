@@ -1181,7 +1181,7 @@ jobs:
 
   tui-rs-linux:
     name: TUI (Rust, ${{ matrix.os }})
-    needs: scope
+    needs: [release-fast-path, scope]
     if: ${{ !cancelled() }}
     timeout-minutes: 60
     strategy:
@@ -1190,11 +1190,12 @@ jobs:
           - os: Linux
             runner: ubuntu-latest
             target: x86_64-linux-gnu
-    runs-on: ${{ needs.scope.outputs.tui_rs == 'false' && 'ubuntu-latest' || matrix.runner }}
+    runs-on: ${{ (needs.release-fast-path.outputs.fast == 'true' || needs.scope.outputs.tui_rs == 'false') && 'ubuntu-latest' || matrix.runner }}
     defaults:
       run:
         shell: bash
     env:
+      FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       TUI_RS: ${{ needs.scope.outputs.tui_rs }}
       RUST_TOOLCHAIN: 1.98.0
       CARGO_TERM_COLOR: never
@@ -1204,9 +1205,9 @@ jobs:
           REASON: ${{ needs.scope.outputs.reason }}
         run: echo "$REASON"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: env.TUI_RS != 'false'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
       - name: Check out the bundle reader and release ledger
-        if: env.TUI_RS != 'false' && matrix.os != 'Windows'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && matrix.os != 'Windows'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: dcf1a92c1cd2fe815bf3ae9f946f6e16010ee198
@@ -1217,13 +1218,13 @@ jobs:
             /scripts/
             /sdk/agentcore-releases.json
       - name: Rust toolchain
-        if: env.TUI_RS != 'false'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - name: Fetch the locked AgentCore bundle
-        if: env.TUI_RS != 'false' && matrix.os != 'Windows'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && matrix.os != 'Windows'
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
@@ -1231,12 +1232,12 @@ jobs:
           bundle=$(python3 .bundle-tools/scripts/agentcore_release.py fetch-bundle --lock "apps/cli/tui-rs/agentcore-lock/$TARGET.json" --out "$RUNNER_TEMP/sdk")
           echo "METASK_AGENTCORE_BUNDLE_DIR=$bundle" >> "$GITHUB_ENV"
       - name: Rust TUI on its released kernel
-        if: env.TUI_RS != 'false'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
         run: scripts/ci_tui_rs.sh ${{ matrix.target }}
 
   tui-rs:
     name: TUI (Rust, ${{ matrix.os }})
-    needs: scope
+    needs: [release-fast-path, scope]
     if: ${{ !cancelled() }}
     timeout-minutes: 60
     strategy:
@@ -1249,11 +1250,12 @@ jobs:
           - os: Windows
             runner: windows-latest
             target: x86_64-windows-msvc
-    runs-on: ${{ needs.scope.outputs.tui_rs == 'false' && 'ubuntu-latest' || matrix.runner }}
+    runs-on: ${{ (needs.release-fast-path.outputs.fast == 'true' || needs.scope.outputs.tui_rs == 'false') && 'ubuntu-latest' || matrix.runner }}
     defaults:
       run:
         shell: bash
     env:
+      FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       TUI_RS: ${{ needs.scope.outputs.tui_rs }}
       RUST_TOOLCHAIN: 1.98.0
       CARGO_TERM_COLOR: never

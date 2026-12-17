@@ -2521,7 +2521,6 @@ class InstalledTuiStartsWorkflowTest(unittest.TestCase):
         self.check(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], "metacodes-tui.exe")
 
 
-
 class InstalledTuiFirstFrameWorkflowTest(unittest.TestCase):
     STEP = "The installed terminal interface draws its first frame"
     SCRIPT = ROOT / "apps/cli/tui-rs/scripts/first-frame.sh"
@@ -2543,6 +2542,7 @@ class InstalledTuiFirstFrameWorkflowTest(unittest.TestCase):
                 step = steps[at]
                 self.assertEqual(step["if"], "env.RELEASE_PRODUCT != 'agentcore'")
                 self.assertEqual(step["shell"], "bash")
+                self.assertEqual(step["timeout-minutes"], 20)
                 self.assertNotIn("continue-on-error", step)
                 self.assertIn('rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal', step["run"])
                 self.assertEqual(step["env"]["RUSTUP_TOOLCHAIN"], "${{ env.TUI_RUST_TOOLCHAIN }}")
@@ -2589,6 +2589,7 @@ class InstalledTuiFirstFrameWorkflowTest(unittest.TestCase):
                 env.pop("METACODES_TUI_INSTALLED", None)
                 proc = subprocess.run(["bash", str(self.SCRIPT), str(tui)], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode == 0, passes, proc.stdout + proc.stderr)
+
 
 class BasePackageArchiveTest(Tree):
     def test_rewrite_base_zon_vendors_hl_and_rejects_escaping_paths(self) -> None:

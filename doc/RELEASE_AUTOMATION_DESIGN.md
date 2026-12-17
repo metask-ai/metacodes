@@ -653,7 +653,10 @@ Two facts must both hold:
 On the fast path the required `Gates (Linux|macOS|Windows)` and `TTY (Linux)`
 checks still run and report: every step of their legs and shards checks
 `FAST_PATH`, except the checkouts and the version state gate in the POSIX
-`checks` legs, which runs without `--rehearse`. The script never fails its job (an error decides the full
+`checks` legs, which runs without `--rehearse`. `TUI (Rust, Linux)`, `TUI (Rust,
+macOS)` and `TUI (Rust, Windows)` also report from `ubuntu-latest` with
+every step skipped (their steps check `FAST_PATH` as well), so the bump
+does not wait for the Rust TUI's Cargo checks. The script never fails its job (an error decides the full
 path), and the required jobs run in full when the decision job itself fails,
 so a doubt costs time, never coverage. Ordinary pushes to main do not run
 CI. The workflows retain the legacy merge-group handler only to let the

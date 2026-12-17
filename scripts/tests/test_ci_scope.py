@@ -2378,9 +2378,9 @@ class CacheTest(unittest.TestCase):
 
 
 class RustTuiTest(unittest.TestCase):
-    """apps/cli/tui-rs/ is not the Zig cli package: no suite of ci.yml builds
-    it, tui-rs.yml tests it, and the checks leg's lint reads its scripts and
-    that workflow."""
+    """apps/cli/tui-rs/ is not the Zig cli package: no Zig suite of ci.yml
+    builds it, the TUI (Rust, ...) jobs of ci.yml test it, and the checks
+    leg's lint reads its scripts."""
 
     RUST = "apps/cli/tui-rs/src/main.rs"
     ZIG = "apps/cli/src/main.zig"
@@ -2611,6 +2611,7 @@ class TuiRsTest(unittest.TestCase):
     REQUIRED = "tui-rs-linux"
     OTHERS = "tui-rs"
     SWITCH = "env.TUI_RS != 'false'"
+    FAST = "env.FAST_PATH != 'true'"
     REQUIRED_NAME = "TUI (Rust, Linux)"
 
     def setUp(self) -> None:
@@ -2704,19 +2705,33 @@ class TuiRsTest(unittest.TestCase):
         for job_id in (self.REQUIRED, self.OTHERS):
             job = workflow["jobs"][job_id]
             with self.subTest(job=job_id):
-                self.assertEqual(job["needs"], "scope")
+                self.assertEqual(job["needs"], ["release-fast-path", "scope"])
                 self.assertEqual(job["if"], "${{ !cancelled() }}")
                 self.assertEqual(job["name"], "TUI (Rust, ${{ matrix.os }})")
                 self.assertEqual(job["env"]["TUI_RS"], "${{ needs.scope.outputs.tui_rs }}")
+                self.assertEqual(job["env"]["FAST_PATH"], "${{ needs.release-fast-path.outputs.fast }}")
                 self.assertEqual(job["steps"], workflow["jobs"][self.REQUIRED]["steps"])
-                self.assertEqual([step_label(step) for step in job["steps"] if self.SWITCH not in step.get("if", "")],
-                                 ["Change scope"])
+                gated = [step for step in job["steps"] if step_label(step) != "Change scope"]
+                self.assertTrue(gated)
+                for step in gated:
+                    self.assertTrue(step["if"].startswith(f"{self.SWITCH} && {self.FAST}"), step_label(step))
             for row in job["strategy"]["matrix"]["include"]:
                 platforms[(row["os"], row["runner"], row["target"])] = job_id
-                for switch, expected in (("false", "ubuntu-latest"), ("true", row["runner"]), ("", row["runner"])):
-                    with self.subTest(os=row["os"], switch=switch):
-                        values = {"needs.scope.outputs.tui_rs": switch, **{f"matrix.{k}": v for k, v in row.items()}}
+                for fast, switch in itertools.product(("true", "false", ""), ("true", "false", "")):
+                    skipped = fast == "true" or switch == "false"
+                    expected = "ubuntu-latest" if skipped else row["runner"]
+                    with self.subTest(os=row["os"], fast=fast, switch=switch):
+                        values = {"needs.scope.outputs.tui_rs": switch, "needs.release-fast-path.outputs.fast": fast,
+                                  **{f"matrix.{k}": v for k, v in row.items()}}
                         self.assertEqual(runner_selected(job["runs-on"], values), expected)
+                        for step in gated:
+                            runs = gate_step_selected(step, row, row["os"], TUI_RS=switch, FAST_PATH=fast)
+                            if step_label(step) in ("Check out the bundle reader and release ledger",
+                                                    "Fetch the locked AgentCore bundle"):
+                                expected_run = not skipped and row["os"] != "Windows"
+                            else:
+                                expected_run = not skipped
+                            self.assertEqual(runs, expected_run, step_label(step))
         self.assertEqual(platforms, {("Linux", "ubuntu-latest", "x86_64-linux-gnu"): self.REQUIRED,
                                      ("macOS", "macos-latest", "aarch64-macos"): self.OTHERS,
                                      ("Windows", "windows-latest", "x86_64-windows-msvc"): self.OTHERS})
@@ -2748,7 +2763,8 @@ class TuiRsTest(unittest.TestCase):
                         "cargo clippy --locked --all-targets --features kernel -- -D warnings",
                         "cargo test --locked --no-fail-fast", "cargo test --locked --no-fail-fast --features kernel",
                         "cargo clippy --locked --lib --bins -- -D warnings", "--test windows_conhost",
-                        "--manifest-path third_party/crossterm/Cargo.toml", "scripts/first-frame.sh"):
+                        "--manifest-path third_party/crossterm/Cargo.toml", "scripts/first-frame.sh",
+                        'echo "::error::$title failed"'):
             with self.subTest(command=command):
                 self.assertIn(command, script)
         self.assertNotIn("zig build", script)
