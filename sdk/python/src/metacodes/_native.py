@@ -606,7 +606,7 @@ class SessionControlApi(ctypes.Structure):
         ("set_run_policy", SessionJsonRequestFn),
         ("reload_hooks", ctypes.c_void_p),
         ("set_reasoning_effort", ctypes.c_void_p),
-        ("set_route", ctypes.c_void_p),
+        ("set_route", SessionJsonRequestFn),
         ("set_additional_directories", ctypes.c_void_p),
         ("poll_events", SessionPollEventsFn),
         ("append_input", SessionAppendInputFn),

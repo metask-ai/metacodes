@@ -147,6 +147,23 @@ function copyCapabilities(entries) {
   });
 }
 
+function webSearchBackend(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new TypeError('webSearch must be an object');
+  for (const name of Object.keys(value)) {
+    if (!['baseUrl', 'model', 'apiKey', 'authScheme'].includes(name)) throw new TypeError(`webSearch has no option ${name}`);
+  }
+  const { baseUrl, model, apiKey, authScheme } = value;
+  if (typeof baseUrl !== 'string' || baseUrl === '') throw new TypeError('webSearch.baseUrl must be a non-empty string');
+  const backend = { base_url: baseUrl };
+  for (const [name, field, text] of [['model', 'model', model], ['apiKey', 'api_key', apiKey], ['authScheme', 'auth_scheme', authScheme]]) {
+    if (text === undefined) continue;
+    if (typeof text !== 'string' || text === '') throw new TypeError(`webSearch.${name} must be a non-empty string`);
+    backend[field] = text;
+  }
+  return backend;
+}
+
 function toJson(value, what) {
   const text = JSON.stringify(value ?? null);
   if (typeof text !== 'string') throw new TypeError(`${what} is not JSON-serializable`);
@@ -351,10 +368,12 @@ class Session {
       ask = [],
       deny = [],
       modelCapabilities = [],
+      webSearch,
       onEvent,
       onUiRequest,
     } = options;
     const capabilities = copyCapabilities(modelCapabilities);
+    const backend = webSearchBackend(webSearch);
     if (typeof persistTranscript !== 'boolean') {
       throw new TypeError('persistTranscript must be a boolean');
     }
@@ -382,6 +401,7 @@ class Session {
         if (process.env[name]) { key = process.env[name]; break; }
       }
     }
+    if (backend && !key) throw new Error("webSearch needs the Session's apiKey");
     let selected = tools;
     if (!selected) {
       selected = [...runtime.tools, ...runtime.hostTools.map((hostTool) => hostTool.name)];
@@ -422,6 +442,22 @@ class Session {
       },
       (kind, a, b) => this._dispatch(kind, a, b),
     );
+    if (backend) {
+      try {
+        this._native.sessionSetRoute(this._handle, JSON.stringify({
+          provider_kind_code: PROVIDERS[provider],
+          protocol_kind_code: protocol,
+          base_url: baseUrl,
+          api_key: key,
+          model,
+          web_search: backend,
+        }));
+      } catch (error) {
+        this._native.sessionDestroy(this._handle);
+        this._handle = null;
+        throw error;
+      }
+    }
   }
 
   _dispatch(kind, a, b) {
