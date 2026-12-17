@@ -222,6 +222,152 @@ test "L2 AgentDef.overrides: frontmatter reaches child request and preserves par
     try std.testing.expectEqual(@as(f32, 0.8), client.overrides.top_p.?);
 }
 
+const SESSION_OVERRIDES = cc.api_request_overrides.RequestOverrides{ .temperature = 0.7, .top_p = 0.8 };
+const PLAIN_SAMPLED_MD = "---\nname: sampled\ndescription: Fixture agent.\n---\nAnswer briefly.";
+const COOL_SAMPLED_MD = "---\nname: sampled\ndescription: Fixture agent.\ntemperature: 0.25\n---\nAnswer briefly.";
+const FOREGROUND_SAMPLED = "{\"subagent_type\":\"sampled\",\"prompt\":\"go\"}";
+const BACKGROUND_SAMPLED = "{\"subagent_type\":\"sampled\",\"prompt\":\"go\",\"run_in_background\":true}";
+const CATALOG_MODEL = "claude-sonnet-4-20250514";
+const FOREGROUND_GENERAL = "{\"subagent_type\":\"general-purpose\",\"prompt\":\"go\"}";
+const BACKGROUND_GENERAL = "{\"subagent_type\":\"general-purpose\",\"prompt\":\"go\",\"run_in_background\":true}";
+
+fn waitForJobs(jobs: *cc.agent_job_registry.AgentJobRegistry) !void {
+    var attempts: usize = 0;
+    while (jobs.runningCount() != 0) : (attempts += 1) {
+        if (attempts == 1000) return error.BackgroundDidNotFinish;
+        cc.util_time.sleepMs(10);
+    }
+}
+
+fn childRequestWithSessionOverrides(a: std.mem.Allocator, agent_md: []const u8, task_args: []const u8) ![]u8 {
+    var srv = try harness.MockServer.start(OPENAI_END_TURN_SSE, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.api_openai.OpenAIClient.init(a, io_rt.io(), "k", "gpt-4o", url);
+    defer client.deinit();
+    client.overrides = SESSION_OVERRIDES;
+    var agents = cc.agents_set.AgentSet.init(a);
+    defer agents.deinit();
+    try addAgent(a, &agents, agent_md);
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    var jobs = try cc.agent_job_registry.AgentJobRegistry.initForRoute(.{
+        .endpoint = .{ .credential = .{ .fixed = "k" }, .base_url = url, .model = "gpt-4o", .provider_kind = .openai },
+        .request_overrides = SESSION_OVERRIDES,
+    });
+    defer jobs.deinit();
+    const ctx = cc.tool_context.ToolContext{
+        .allocator = a,
+        .provider = client.provider(),
+        .tool_defs = &.{},
+        .permission_ctx = @constCast(&perm),
+        .agents = &agents,
+        .agent_jobs = &jobs,
+        .parent_model = "gpt-4o",
+    };
+
+    const out = try cc.agent_tool.execute(&ctx, task_args);
+    defer a.free(out);
+    try waitForJobs(&jobs);
+    try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+    return a.dupe(u8, (srv.lastRequest() orelse return error.NoRequestCaptured).body());
+}
+
+fn expectSampling(body: []const u8, temperature: []const u8, top_p: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, body, temperature) != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, top_p) != null);
+}
+
+test "L2 #1555 registry: a foreground sub-agent without its own overrides sends the Session's request_overrides" {
+    const a = std.testing.allocator;
+    const body = try childRequestWithSessionOverrides(a, PLAIN_SAMPLED_MD, FOREGROUND_SAMPLED);
+    defer a.free(body);
+    try expectSampling(body, "\"temperature\":0.7", "\"top_p\":0.8");
+}
+
+test "L2 #1555 registry: a background sub-agent without its own overrides sends the Session's request_overrides" {
+    const a = std.testing.allocator;
+    const body = try childRequestWithSessionOverrides(a, PLAIN_SAMPLED_MD, BACKGROUND_SAMPLED);
+    defer a.free(body);
+    try expectSampling(body, "\"temperature\":0.7", "\"top_p\":0.8");
+}
+
+test "L2 #1555 registry: a foreground sub-agent's definition overrides lie on top of the Session's" {
+    const a = std.testing.allocator;
+    const body = try childRequestWithSessionOverrides(a, COOL_SAMPLED_MD, FOREGROUND_SAMPLED);
+    defer a.free(body);
+    try expectSampling(body, "\"temperature\":0.25", "\"top_p\":0.8");
+}
+
+test "L2 #1555 registry: a background sub-agent's definition overrides lie on top of the Session's" {
+    const a = std.testing.allocator;
+    const body = try childRequestWithSessionOverrides(a, COOL_SAMPLED_MD, BACKGROUND_SAMPLED);
+    defer a.free(body);
+    try expectSampling(body, "\"temperature\":0.25", "\"top_p\":0.8");
+}
+
+fn childRequestWithCatalog(a: std.mem.Allocator, task_args: []const u8, host_declares_limit: bool) ![]u8 {
+    var srv = try harness.MockServer.start(END_TURN_SSE, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "k", CATALOG_MODEL, url);
+    defer client.deinit();
+    var catalog = cc.api_catalog.Catalog.init(a);
+    defer catalog.deinit();
+    try catalog.loadFromModelsListJson("{\"data\":[{\"id\":\"" ++ CATALOG_MODEL ++ "\",\"max_tokens\":1234,\"max_input_tokens\":50000}]}");
+    var declarations: cc.image_capability.Declarations = if (host_declares_limit)
+        try cc.image_capability.Declarations.init(a, &.{.{ .model = CATALOG_MODEL, .max_tokens = 1234 }})
+    else
+        .{};
+    defer declarations.deinit();
+    var agents = cc.agents_set.AgentSet.init(a);
+    defer agents.deinit();
+    try agents.loadFromStandardPaths("");
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    var jobs = try cc.agent_job_registry.AgentJobRegistry.initForRoute(.{
+        .endpoint = .{ .credential = .{ .fixed = "k" }, .base_url = url, .model = CATALOG_MODEL, .provider_kind = .anthropic },
+        .limits = .{ .catalog = &catalog },
+        .capability_declarations = declarations,
+    });
+    defer jobs.deinit();
+    var ctx = baseContext(a, &client, &agents, &perm, &.{});
+    ctx.parent_model = CATALOG_MODEL;
+    ctx.agent_jobs = &jobs;
+
+    const out = try cc.agent_tool.execute(&ctx, task_args);
+    defer a.free(out);
+    try waitForJobs(&jobs);
+    try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+    return a.dupe(u8, (srv.lastRequest() orelse return error.NoRequestCaptured).body());
+}
+
+test "L2 #1556 registry: a foreground sub-agent sends the catalog's max_tokens" {
+    const a = std.testing.allocator;
+    const body = try childRequestWithCatalog(a, FOREGROUND_GENERAL, false);
+    defer a.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"max_tokens\":1234,") != null);
+}
+
+test "L2 #1556 registry: a background sub-agent sends the catalog's max_tokens, not the built-in default" {
+    const a = std.testing.allocator;
+    const body = try childRequestWithCatalog(a, BACKGROUND_GENERAL, false);
+    defer a.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"max_tokens\":1234,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"max_tokens\":32000,") == null);
+}
+
+test "L2 #1556 registry: a background sub-agent sends the limit the Host declares for the model" {
+    const a = std.testing.allocator;
+    const body = try childRequestWithCatalog(a, BACKGROUND_GENERAL, true);
+    defer a.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"max_tokens\":1234,") != null);
+}
+
 test "L2 AgentDef.model=haiku: 档位表命中时覆盖真实子请求 model" {
     const a = std.testing.allocator;
     var srv = try harness.MockServer.start(END_TURN_SSE, 0);

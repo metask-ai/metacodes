@@ -4356,6 +4356,8 @@ metacodes-core.agent_job_registry.AgentJobRegistry.dialect: dialect_mod.DialectD
 metacodes-core.agent_job_registry.AgentJobRegistry.dialect_resolver: dialect_mod.Resolver = .builtin()
 metacodes-core.agent_job_registry.AgentJobRegistry.limits: ?@import("model_limits.zig").ModelLimitsSource = null
 metacodes-core.agent_job_registry.AgentJobRegistry.catalog_snapshot: ?@import("catalog.zig").Catalog = null
+metacodes-core.agent_job_registry.AgentJobRegistry.request_overrides: RequestOverrides = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.override_strings: std.heap.ArenaAllocator
 metacodes-core.agent_job_registry.AgentJobRegistry.stream_idle_timeout_ms: ?u64 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.token_renewal: client_mod.TokenRenewal = .{}
@@ -4376,6 +4378,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.Route: struct
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.endpoint: Endpoint
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.dialect_resolver: dialect_mod.Resolver = .builtin()
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.limits: ?@import("model_limits.zig").ModelLimitsSource = null
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.request_overrides: RequestOverrides = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.token_renewal: client_mod.TokenRenewal = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.capability_declarations: image_capability.Declarations = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.ask_host_off_run_thread: bool = true
@@ -4384,6 +4387,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.init: fn init( allocator: std
 metacodes-core.agent_job_registry.AgentJobRegistry.initWithDialectResolver: fn initWithDialectResolver( allocator: std.mem.Allocator, api_key: []const u8, base_url: ?[]const u8, model: []const u8, provider_kind: types_mod.ProviderKind, openai_protocol: types_mod.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, ) !AgentJobRegistry
 metacodes-core.agent_job_registry.AgentJobRegistry.setModel: fn setModel(self: *AgentJobRegistry, model: []const u8) !void
 metacodes-core.agent_job_registry.AgentJobRegistry.setLimits: fn setLimits(self: *AgentJobRegistry, source: @import("model_limits.zig").ModelLimitsSource) !void
+metacodes-core.agent_job_registry.AgentJobRegistry.setRequestOverrides: fn setRequestOverrides(self: *AgentJobRegistry, overrides: RequestOverrides) error{ OutOfMemory, RegistryClosed }!void
 metacodes-core.agent_job_registry.AgentJobRegistry.setApiKey: fn setApiKey(self: *AgentJobRegistry, api_key: []const u8) !void
 metacodes-core.agent_job_registry.AgentJobRegistry.setRoute: fn setRoute(self: *AgentJobRegistry, endpoint: Endpoint) error{ OutOfMemory, RegistryClosed }!void
 metacodes-core.agent_job_registry.AgentJobRegistry.setRenewingRoute: fn setRenewingRoute(self: *AgentJobRegistry, endpoint: Endpoint, token_renewal: client_mod.TokenRenewal) error{ OutOfMemory, RegistryClosed }!void
@@ -10562,7 +10566,9 @@ metacodes-core.permission.ImportedPermissionSource.session_memory
 metacodes-core.permission.PermissionDecisionOverride: struct
 metacodes-core.permission.PermissionDecisionOverride.ctx: *anyopaque
 metacodes-core.permission.PermissionDecisionOverride.decideFn: *const fn ( ctx: *anyopaque, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision
+metacodes-core.permission.PermissionDecisionOverride.decideCallFn: ?*const fn ( ctx: *anyopaque, tool_call_id: []const u8, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision = null
 metacodes-core.permission.PermissionDecisionOverride.decide: fn decide( self: DecisionOverride, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision
+metacodes-core.permission.PermissionDecisionOverride.decideCall: fn decideCall( self: DecisionOverride, tool_call_id: ?[]const u8, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision
 metacodes-core.permission.ToolCategory = metacodes-core.tool_context.ToolCategory
 metacodes-core.permission.RiskLevel: enum
 metacodes-core.permission.RiskLevel.low
@@ -10619,6 +10625,7 @@ metacodes-core.permission.PermissionContext.session_rules: ?*@import("session_ru
 metacodes-core.permission.PermissionContext.inherited: ?*LentPermissions = null
 metacodes-core.permission.PermissionContext.always_allow: AlwaysAllowScope = .session
 metacodes-core.permission.PermissionContext.decision_override: ?PermissionDecisionOverride = null
+metacodes-core.permission.PermissionContext.tool_call_id: ?[]const u8 = null
 metacodes-core.permission.PermissionContext.ui_requester: ?@import("ui_request.zig").UiRequester = null
 metacodes-core.permission.PermissionContext.no_interactive_prompt: bool = false
 metacodes-core.permission.PermissionContext.confirm_gate: ?@import("confirm_gate.zig").ConfirmGate = null
@@ -10658,6 +10665,7 @@ metacodes-core.permission_decision.Context.active_skill: ?*const @import("active
 metacodes-core.permission_decision.Context.settings: ?*const settings_mod.MergedSettings = null
 metacodes-core.permission_decision.Context.session_rules: ?*SessionRules = null
 metacodes-core.permission_decision.Context.decision_override: ?DecisionOverride = null
+metacodes-core.permission_decision.Context.tool_call_id: ?[]const u8 = null
 metacodes-core.permission_decision.Context.match_ctx: rule_spec.MatchContext = .{}
 metacodes-core.permission_decision.Context.sandbox: ?*const sandbox_config.SandboxSettings = null
 metacodes-core.permission_decision.Context.hooks: ?*const hooks_mod.HookSet = null

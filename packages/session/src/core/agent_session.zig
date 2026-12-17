@@ -2227,16 +2227,27 @@ pub const AgentSession = struct {
         return .{ .catalog = model_catalog, .max_tokens_override = wanted.max_tokens, .model_context = model_context };
     }
 
+    fn providerOverrides(wanted: run_policy_mod.RequestOverrides) @import("metacodes-ai").api.request_overrides.RequestOverrides {
+        return .{
+            .temperature = wanted.temperature,
+            .top_p = wanted.top_p,
+            .prompt_cache_key = wanted.prompt_cache_key,
+            .parallel_tool_calls = wanted.parallel_tool_calls,
+            .response_format = if (wanted.response_format) |format| .{ .kind = switch (format) {
+                .json_object => .json_object,
+                .json_schema => .json_schema,
+            }, .schema = null } else null,
+        };
+    }
+
     fn applyOverrides(wanted: run_policy_mod.RequestOverrides, provider: provider_mod.Provider) void {
+        const sent = providerOverrides(wanted);
         var overrides = provider.requestOverrides();
-        overrides.temperature = wanted.temperature;
-        overrides.top_p = wanted.top_p;
-        overrides.prompt_cache_key = wanted.prompt_cache_key;
-        overrides.parallel_tool_calls = wanted.parallel_tool_calls;
-        overrides.response_format = if (wanted.response_format) |format| .{ .kind = switch (format) {
-            .json_object => .json_object,
-            .json_schema => .json_schema,
-        }, .schema = null } else null;
+        overrides.temperature = sent.temperature;
+        overrides.top_p = sent.top_p;
+        overrides.prompt_cache_key = sent.prompt_cache_key;
+        overrides.parallel_tool_calls = sent.parallel_tool_calls;
+        overrides.response_format = sent.response_format;
         provider.setRequestOverrides(overrides) catch {};
     }
 
@@ -2762,6 +2773,7 @@ pub const AgentSession = struct {
             .capability_declarations = self.model_capabilities,
             .ask_host_off_run_thread = false,
             .limits = limitsFor(self.request_overrides, &self.runtime.model_context, if (self.model_catalog) |*catalog| catalog else null),
+            .request_overrides = providerOverrides(self.request_overrides),
             .token_renewal = self.token_renewal,
         };
     }
@@ -3455,9 +3467,10 @@ pub const AgentSession = struct {
         var wanted = next.policy.request_overrides;
         wanted.prompt_cache_key = try self.keepCacheKey(wanted.prompt_cache_key);
         const max_tokens_changed = wanted.max_tokens != self.request_overrides.max_tokens;
+        const overrides_changed = !wanted.eql(self.request_overrides);
         var replacement: ?provider_factory.OwnedProvider = null;
         defer if (replacement) |*unused| unused.deinit();
-        if (!wanted.eql(self.request_overrides)) {
+        if (overrides_changed) {
             replacement = buildProvider(self.allocator, self.currentProviderSpec(), .{
                 .purpose = .session,
                 .overrides = wanted,
@@ -3469,8 +3482,11 @@ pub const AgentSession = struct {
             };
         }
         try self.commitRunPolicy(&next, policy, loaded, reused, wanted, &replacement);
-        if (max_tokens_changed) if (self.agent_jobs) |*registry|
-            registry.setLimits(limitsFor(wanted, &self.runtime.model_context, if (self.model_catalog) |*catalog| catalog else null)) catch {};
+        if (self.agent_jobs) |*registry| {
+            if (max_tokens_changed)
+                registry.setLimits(limitsFor(wanted, &self.runtime.model_context, if (self.model_catalog) |*catalog| catalog else null)) catch {};
+            if (overrides_changed) registry.setRequestOverrides(providerOverrides(wanted)) catch {};
+        }
     }
 
     fn commitRunPolicy(
@@ -5329,6 +5345,7 @@ pub const AgentSession = struct {
             return .unavailable;
         return result catch |err| {
             if (wire.isNoAnswerError(req, err)) return err;
+            if (req.* == .permission and err == error.PermissionCallUnidentified) return err;
             // A Host UI transport/decoding error is infrastructure failure,
             // not a model-visible tool error. Abort the current Run and let
             // finishRunLifecycle poison the Session consistently with event
@@ -5609,10 +5626,12 @@ test "request overrides outlive the run policy that named them, and a Task sub-a
     defer tool_provider.deinit();
     try std.testing.expectEqualStrings("cache-kiwi", tool_provider.provider().requestOverrides().prompt_cache_key.?);
     try std.testing.expectEqual(@as(?u32, 777), session.agent_jobs.?.limits.?.max_tokens_override);
+    try std.testing.expectEqualStrings("cache-kiwi", session.agent_jobs.?.request_overrides.prompt_cache_key.?);
 
     try session.setRunPolicy(.{});
     try std.testing.expect(session.provider.provider().requestOverrides().prompt_cache_key == null);
     try std.testing.expectEqual(@as(?u32, null), session.agent_jobs.?.limits.?.max_tokens_override);
+    try std.testing.expect(session.agent_jobs.?.request_overrides.isEmpty());
 }
 
 test "each provider the Session builds is configured as its path's row says" {
@@ -8015,6 +8034,63 @@ test "a permission prompt nobody answered reaches the gate without poisoning the
     const completion = self.finishRunLifecycle();
     try std.testing.expect(!completion.callback_failed);
     try std.testing.expectEqual(State.idle, self.state);
+}
+
+test "#1548: a permission request that cannot name its call denies that call without poisoning the Run, and only for a permission request" {
+    const Unidentified = struct {
+        fn request(
+            _: *anyopaque,
+            _: SessionId,
+            _: std.mem.Allocator,
+            _: *const ui_request.UiRequest,
+            _: *ui_request.UiResponse,
+        ) anyerror!ui_request.RequestOutcome {
+            return error.PermissionCallUnidentified;
+        }
+    };
+
+    const runtime = try AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer std.testing.allocator.free(cwd);
+    var ui_state: u8 = 0;
+    const self = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = cwd },
+        .allowed_tools = &.{},
+        .ui_requester = .{ .ctx = &ui_state, .requestFn = Unidentified.request },
+    });
+    defer self.destroy() catch unreachable;
+    var sink_probe = SinkProbe{};
+    _ = try self.beginRun(13, sink_probe.sink());
+
+    const permission_request = ui_request.UiRequest{ .permission = .{ .tool = "Read", .args = "{\"file_path\":\"a.txt\"}" } };
+    var response: ui_request.UiResponse = undefined;
+    try std.testing.expectError(error.PermissionCallUnidentified, self.permission_ctx.ui_requester.?.request(
+        self.session_id,
+        std.testing.allocator,
+        &permission_request,
+        &response,
+    ));
+    try std.testing.expect(!self.abort_signal.isAborted());
+    const completion = self.finishRunLifecycle();
+    try std.testing.expect(!completion.callback_failed);
+    try std.testing.expectEqual(State.idle, self.state);
+
+    _ = try self.beginRun(14, sink_probe.sink());
+    const question = ui_request.UiRequest{ .ask_question = &.{} };
+    try std.testing.expectError(error.PermissionCallUnidentified, self.permission_ctx.ui_requester.?.request(
+        self.session_id,
+        std.testing.allocator,
+        &question,
+        &response,
+    ));
+    try std.testing.expect(self.abort_signal.isAborted());
+    const poisoned = self.finishRunLifecycle();
+    try std.testing.expect(poisoned.callback_failed);
+    try std.testing.expectEqual(State.poisoned, self.state);
 }
 
 test "run-aware Host UI adapter snapshots identity and allows callback abort" {

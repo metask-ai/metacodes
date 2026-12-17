@@ -409,7 +409,7 @@ fn run_kernel(args: Args, newline: Option<Newline>) -> ExitCode {
         flag.as_deref(),
         std::env::var_os(metacodes_tui::kernel::STATE_ENV),
         exe.as_deref(),
-        metacodes_tui::kernel::home_dir().map(Into::into),
+        metacodes_tui::kernel::HomeInputs::from_env(),
     ) {
         Ok(dir) => dir,
         Err(err) => {
