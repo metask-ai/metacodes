@@ -49,6 +49,29 @@ const session = runtime.session('my-model', {
 });
 ```
 
+`webSearch` gives the built-in `WebSearch` tool a search backend of its own,
+`{ baseUrl, model, apiKey, authScheme }`: `baseUrl` is the full Anthropic
+Messages endpoint (https, or http on loopback). With it an OpenAI Chat
+Completions, Responses, Gemini or Bedrock Session offers `WebSearch` too, and
+every search goes to the backend; without it only an Anthropic Session offers
+`WebSearch`. On the Session's own origin `model` and `apiKey` may be left out,
+and the search follows the Session's model and credential; on another origin
+both are required. `authScheme` takes the values `set_route`'s `auth_scheme`
+takes; without it an own key is sent as `authorization: Bearer`. The Session
+passes it to AgentCore with `set_route` right after creation, so it needs
+`apiKey`. `describe().web_search` reports it without the key. Sub-agents do
+not use the backend yet: on an Anthropic route they still search on that
+route, and on any other route they have no `WebSearch`; a later release gives
+them the backend.
+
+```js
+const session = runtime.session('gpt-5', {
+  provider: 'openai',
+  apiKey: process.env.OPENAI_API_KEY,
+  webSearch: { baseUrl: 'https://search.example.com/v1/messages', model: 'search-model', apiKey: process.env.SEARCH_API_KEY },
+});
+```
+
 ## Tools written in JavaScript
 
 ```js
@@ -86,8 +109,15 @@ Call `session.pollEvents()` while idle to deliver worker changes in order.
 every event of a Run arrives before its promise settles. `result.text` is the
 final answer rebuilt from the `output_segment_*` events. The event vocabulary
 is listed in [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
-`session.abort()` stops the active run; `session.submit(text)` adds user input
-to it. `session.updateCredential(apiKey)` replaces the provider key in place,
+`session.abort()` stops the active run; a stream's `abort()` stops only the run
+that stream started and does nothing once that run has ended or when the
+session refused to start it. A run starts natively at the next turn of the
+event loop, so an abort in the same synchronous code as `run()` or `stream()`
+ends it `aborted` before it starts: it has no events (no `run_state`), `turns`
+is 0 and `transcriptOutcome` is `none`. An abort that arrives later but before
+the run's first request still ends it `aborted` without a request, after its
+`run_state` `starting` event. `session.submit(text)` adds
+user input to the active run. `session.updateCredential(apiKey)` replaces the provider key in place,
 also during a run and from inside a tool or handler: every request sent
 afterwards (the run's next turn, a retry) carries it, and a request already
 sent keeps the old one. `session.rewindToUserMessage(position)` edits and

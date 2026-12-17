@@ -1014,6 +1014,174 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(box["result"].stop_reason, "aborted")
         self.assertEqual(len(provider.requests), 1)
 
+    def iterate_in_background(self, stream):
+        events = []
+        thread = threading.Thread(target=lambda: events.extend(stream))
+        thread.start()
+        return thread, events
+
+    def expect_never_started(self, stream, events):
+        self.assertEqual(events, [])
+        self.assertEqual(stream.result.stop_reason, "aborted")
+        self.assertEqual(stream.result.turns, 0)
+        self.assertEqual(stream.result.tool_calls, 0)
+        self.assertEqual(stream.result.transcript_outcome, "none")
+        self.assertEqual(stream.result.segments, [])
+
+    def expect_aborted_before_generating(self, events):
+        seen = self.phases(events)
+        self.assertEqual(seen[0], "starting")
+        self.assertEqual(seen[-1], "aborted")
+        self.assertEqual(seen.count("aborted"), 1)
+        self.assertNotIn("generating", seen)
+
+    @staticmethod
+    def phases(events):
+        return [event["run_state"]["phase"] for event in events if "run_state" in event]
+
+    def test_a_finished_stream_handle_does_not_abort_a_later_run(self) -> None:
+        wait, started, release = self.blocking_tool()
+        script = [("text", "earlier"), ("tool", "wait", {}), ("text", "active run finished")]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=(), host_tools=[wait]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                earlier = session.stream("earlier")
+                list(earlier)
+                self.assertEqual(earlier.result.stop_reason, "end_turn")
+                active = session.stream("active")
+                thread, _events = self.iterate_in_background(active)
+                self.assertTrue(started.wait(10))
+                earlier.abort()
+                release.set()
+                thread.join(10)
+        self.assertEqual(active.result.stop_reason, "end_turn")
+        self.assertEqual(active.result.text, "active run finished")
+        self.assertEqual(len(provider.requests), 3)
+
+    def test_a_refused_stream_handle_does_not_abort_the_active_run(self) -> None:
+        wait, started, release = self.blocking_tool()
+        with MockProvider([("tool", "wait", {}), ("text", "active run finished")]) as provider:
+            with metacodes.Runtime(tools=(), host_tools=[wait]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                active = session.stream("active")
+                thread, _events = self.iterate_in_background(active)
+                self.assertTrue(started.wait(10))
+                refused = session.stream("refused")
+                with self.assertRaisesRegex(RuntimeError, "already active"):
+                    list(refused)
+                refused.abort()
+                release.set()
+                thread.join(10)
+        self.assertEqual(active.result.stop_reason, "end_turn")
+        self.assertEqual(len(provider.requests), 2)
+
+    def test_abort_right_after_stream_ends_the_run_before_any_request(self) -> None:
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                for index in range(20):
+                    stream = session.stream("prompt %d" % index)
+                    stream.abort()
+                    self.expect_never_started(stream, list(stream))
+        self.assertEqual(provider.requests, [])
+
+    def test_a_stream_does_not_start_its_run_before_it_is_iterated(self) -> None:
+        with MockProvider([("text", "next")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                stream = session.stream("slow caller")
+                time.sleep(0.2)
+                self.assertEqual(provider.requests, [])
+                stream.abort()
+                self.expect_never_started(stream, list(stream))
+                self.assertEqual(session.run("next").stop_reason, "end_turn")
+        self.assertEqual(len(provider.requests), 1)
+
+    def test_an_abort_before_the_run_thread_checks_for_one_ends_the_run_without_agentcore(self) -> None:
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                stream = session.stream("abort before the check")
+                start = metacodes._client._RunThread.start
+                inputs = []
+                table = session._lib.api.session.contents
+                library = session._lib
+
+                def abort_then_start(run_thread):
+                    stream.abort()
+                    start(run_thread)
+
+                def run_input(*args):
+                    inputs.append(args[1])
+                    return table.run_input(*args)
+
+                session._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check)
+                session._lib.api.session.contents = mock.Mock(wraps=table, run_input=run_input)
+                with mock.patch.object(metacodes._client._RunThread, "start", abort_then_start):
+                    events = list(stream)
+                session._lib = library
+                self.expect_never_started(stream, events)
+                self.assertEqual(inputs, [])
+        self.assertEqual(provider.requests, [])
+
+    def test_an_abort_refused_before_admission_is_sent_again_once_the_run_is_admitted(self) -> None:
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                library = session._lib
+                table = library.api.session.contents
+                statuses = []
+                stream = session.stream("prompt")
+
+                def abort_then_run(*args):
+                    diagnostic = _native.OwnedBytes()
+                    statuses.append(table.abort(args[0], args[1], _native.ABORT_USER_REQUEST, ctypes.byref(diagnostic)))
+                    library.take_diagnostic(diagnostic)
+                    stream.abort()
+                    return table.run_input(*args)
+
+                session._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check)
+                session._lib.api.session.contents = mock.Mock(wraps=table, run_input=abort_then_run)
+                events = list(stream)
+                session._lib = library
+        self.assertEqual([_native.STATUS_NAMES[status] for status in statuses], ["STALE_RUN"])
+        self.assertEqual(stream.result.stop_reason, "aborted")
+        self.assertEqual(stream.result.turns, 0)
+        self.expect_aborted_before_generating(events)
+        self.assertEqual(provider.requests, [])
+
+    def test_repeated_aborts_after_admission_reach_agentcore_once_and_end_the_run_aborted(self) -> None:
+        with MockProvider([("text", "next")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                stream = session.stream("abort after admission")
+                sends = []
+                send_abort = session._send_abort
+                resend_abort = session._resend_abort
+
+                def counted_send(run_id):
+                    status = send_abort(run_id)
+                    sends.append(_native.STATUS_NAMES[status])
+                    return status
+
+                def abort_then_resend(run):
+                    for _ in range(3):
+                        stream.abort()
+                    resend_abort(run)
+
+                session._send_abort = counted_send
+                session._resend_abort = abort_then_resend
+                events = list(stream)
+                stream.abort()
+                session.abort()
+                del session._resend_abort
+                self.assertEqual(session.run("next").stop_reason, "end_turn")
+        self.assertEqual(sends, ["OK"])
+        self.assertEqual(stream.result.stop_reason, "aborted")
+        self.assertEqual(stream.result.turns, 0)
+        self.expect_aborted_before_generating(events)
+        self.assertEqual(len(provider.requests), 1)
+
     # -- Permissions -------------------------------------------------------
 
     def write_script(self, *names):
@@ -1131,6 +1299,84 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.text, "hello over chat completions")
         self.assertEqual(result.stop_reason, "end_turn")
         self.assertIn("say hello", str(provider.requests[0]["messages"]))
+
+    def test_web_search_offers_websearch_on_openai_chat_and_responses_routes(self) -> None:
+        routes = [
+            ("anthropic", {}, lambda provider: provider.base_url, True),
+            ("chat", {"provider": "openai"}, lambda provider: provider.openai_url, False),
+            ("responses", {"provider": "openai", "openai_protocol": "responses"}, lambda provider: provider.responses_url, False),
+        ]
+        with MockProvider([]) as backend:
+            for name, options, url, without in routes:
+                for configured in (False, True):
+                    with self.subTest(route=name, configured=configured):
+                        web_search = (
+                            metacodes.WebSearchBackend(backend.base_url, model="search-model", api_key="search-key")
+                            if configured
+                            else None
+                        )
+                        with MockProvider([("text", "done")]) as provider:
+                            with metacodes.Runtime(tools=["Read", "WebSearch", "WebFetch"]) as runtime:
+                                session = runtime.session(
+                                    "mock-model", base_url=url(provider), api_key="test-key",
+                                    workspace=str(self.root), web_search=web_search, **options,
+                                )
+                                result = session.run("hello", max_turns=1)
+                                described = session.describe()["web_search"]
+                        self.assertEqual(result.stop_reason, "end_turn")
+                        tools = [entry.get("name") or entry.get("function", {}).get("name") for entry in provider.requests[0].get("tools", [])]
+                        self.assertEqual("WebSearch" in tools, configured or without)
+                        self.assertIn("WebFetch", tools)
+                        if configured:
+                            self.assertEqual(
+                                described,
+                                {"base_url": backend.base_url, "model": "search-model", "auth_scheme": None, "credential": "own"},
+                            )
+                        else:
+                            self.assertIsNone(described)
+        self.assertEqual(backend.requests, [])
+
+    def test_a_web_search_backend_answers_websearch_with_its_own_model_and_key(self) -> None:
+        with MockProvider([("tool", "WebSearch", {"query": "zig language"}), ("text", "done")]) as provider:
+            with MockProvider([("text", "Zig is a systems language.")]) as backend:
+                with metacodes.Runtime(tools=["WebSearch"]) as runtime:
+                    session = runtime.session(
+                        "route-model", provider="openai", base_url=provider.openai_url, api_key="route-key",
+                        workspace=str(self.root), permission_mode="full_access",
+                        web_search=metacodes.WebSearchBackend(backend.base_url, model="search-model", api_key="search-key"),
+                    )
+                    result = session.run("search the web for zig", max_turns=4)
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(len(backend.requests), 1)
+        self.assertEqual(backend.requests[0]["model"], "search-model")
+        self.assertEqual(backend.authorizations[0], "Bearer search-key")
+        self.assertTrue(any(entry.get("type") == "web_search_20250305" for entry in backend.requests[0]["tools"]))
+        self.assertTrue(all(value == "Bearer route-key" for value in provider.authorizations))
+        self.assertIn("Zig is a systems language.", json.dumps(provider.requests[1]["messages"]))
+
+    def test_web_search_options_are_checked_and_a_backend_that_needs_a_key_is_refused(self) -> None:
+        base = {"provider": "openai", "base_url": "http://127.0.0.1:9/v1/chat/completions", "api_key": "test-key", "workspace": str(self.root)}
+        with metacodes.Runtime(tools=["WebSearch"]) as runtime:
+            for web_search in (
+                "http://127.0.0.1:9/v1/messages",
+                {"base_url": "http://127.0.0.1:9/v1/messages"},
+                metacodes.WebSearchBackend(""),
+                metacodes.WebSearchBackend("http://127.0.0.1:9/v1/messages", model=7),
+                metacodes.WebSearchBackend("http://127.0.0.1:9/v1/messages", api_key=""),
+            ):
+                with self.assertRaises(TypeError):
+                    runtime.session("mock-model", web_search=web_search, **base)
+            with self.assertRaisesRegex(metacodes.AgentCoreError, "web_search_credential_required"):
+                runtime.session("mock-model", web_search=metacodes.WebSearchBackend("http://127.0.0.1:10/v1/messages", model="search-model"), **base)
+            with self.assertRaisesRegex(ValueError, "api_key"):
+                runtime.session("mock-model", web_search=metacodes.WebSearchBackend("http://127.0.0.1:9/v1/messages"), **{**base, "api_key": ""})
+            session = runtime.session("mock-model", web_search=metacodes.WebSearchBackend("http://127.0.0.1:9/v1/messages", api_key="search-key"), **base)
+            self.assertNotIn("search-key", repr(metacodes.WebSearchBackend("http://127.0.0.1:9/v1/messages", api_key="search-key")))
+            self.assertEqual(
+                session.describe()["web_search"],
+                {"base_url": "http://127.0.0.1:9/v1/messages", "model": None, "auth_scheme": None, "credential": "own"},
+            )
 
     def test_unknown_builtin_tool_is_rejected_before_loading(self) -> None:
         with self.assertRaises(ValueError):

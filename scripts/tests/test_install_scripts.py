@@ -142,7 +142,7 @@ class InstallShTest(unittest.TestCase):
             (directory / name).chmod(0o755)
         return directory
 
-    def install(self, unit, prefix, *options, shell="/bin/sh", host=None, env=None, sdk=False):
+    def install(self, unit, prefix, *options, shell="/bin/sh", host=None, env=None, sdk=False, terminal=False):
         """Runs install.sh; returns (exit code, stderr, the unit's install
         arguments or None when the unit was not asked to install). A `unit` of
         None installs a published release (`options` name the mirror); `host`
@@ -151,6 +151,24 @@ class InstallShTest(unittest.TestCase):
         if argv_file.exists():
             argv_file.unlink()
         path = os.environ.get("PATH", os.defpath)
+        if terminal:
+            import pty
+
+            leader, follower = pty.openpty()
+            chunks = []
+
+            def drain():
+                while True:
+                    try:
+                        chunk = os.read(leader, 4096)
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    chunks.append(chunk)
+
+            reader = threading.Thread(target=drain, daemon=True)
+            reader.start()
         completed = subprocess.run(
             [shell, str(INSTALL_SH), "--no-link", *([] if sdk else ["--no-sdk"]), "--prefix", str(prefix), *options, *([str(unit)] if unit else [])],
             # A user locale whose collation is not ASCII order: the order must
@@ -164,13 +182,18 @@ class InstallShTest(unittest.TestCase):
             },
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=follower if terminal else subprocess.PIPE,
             text=True,
             timeout=60,
             check=False,
         )
         argv = argv_file.read_text(encoding="utf-8").splitlines() if argv_file.exists() else None
-        return completed.returncode, completed.stderr, argv
+        if not terminal:
+            return completed.returncode, completed.stderr, argv
+        os.close(follower)
+        reader.join(10)
+        os.close(leader)
+        return completed.returncode, b"".join(chunks).decode("utf-8", errors="replace"), argv
 
     def test_uninstall_protects_previous_state_after_switch_to_shared_state(self):
         prefix = self.prefix("0.6.0")
@@ -371,6 +394,42 @@ class InstallShTest(unittest.TestCase):
                 self.assertIn(f"no metacodes release is built for {system} {machine}", err)
                 self.assertEqual(mirror.requests, [])
                 self.assertIsNone(argv)
+
+    def test_a_published_release_draws_a_progress_bar_for_its_archive_only_on_a_terminal(self):
+        host = self.host("Linux", "x86_64")
+        calls = self.tmp / "curl-calls"
+        real = shutil.which("curl")
+        (host / "curl").write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            f"with open({str(calls)!r}, 'a') as log:\n"
+            "    log.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            f"os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        (host / "curl").chmod(0o755)
+        with ReleaseMirror(self, "0.8.0", "x86_64-linux-gnu", True) as mirror:
+            for terminal in (False, True):
+                with self.subTest(terminal=terminal):
+                    if calls.exists():
+                        calls.unlink()
+                    code, err, argv = self.install(None, self.prefix(None), "--release-base", mirror.base, "--version", "0.8.0",
+                                                   host=host, terminal=terminal)
+                    self.assertEqual(code, 0, err)
+                    self.assertIsNotNone(argv)
+                    lines = calls.read_text(encoding="utf-8").splitlines()
+                    archive = [line for line in lines if line.endswith("/download/0.8.0/metacodes-0.8.0-x86_64-linux-gnu.tar.gz")]
+                    sums = [line for line in lines if line.endswith("/download/0.8.0/metacodes-0.8.0-SHA256SUMS")]
+                    self.assertEqual((len(archive), len(sums)), (1, 1), lines)
+                    self.assertNotIn("--progress-bar", sums[0])
+                    self.assertIn("-fsSL", sums[0])
+                    if terminal:
+                        self.assertIn("--progress-bar", archive[0])
+                        self.assertNotIn("-fsSL", archive[0])
+                        self.assertIn("100.0%", err)
+                    else:
+                        self.assertNotIn("--progress-bar", archive[0])
+                        self.assertEqual(err.splitlines(), ["install.sh: downloading metacodes 0.8.0..."])
 
     def test_a_release_install_keeps_its_technical_notes_for_verbose(self):
         (self.tmp / "home" / ".metacodes").mkdir()

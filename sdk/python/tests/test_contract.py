@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import ctypes
 import os
 import re
@@ -73,3 +74,18 @@ class ContractTest(unittest.TestCase):
                     self.assertEqual(field, expected, name)
                 self.assertEqual(getattr(value, field).offset, int(offset), name + "." + field)
                 self.assertEqual(ctypes.sizeof(kind), int(width), name + "." + field)
+
+
+class SetRouteFixtureTest(unittest.TestCase):
+    def test_the_web_search_set_route_request_matches_the_fixture(self):
+        from metacodes import _client
+        from metacodes import WebSearchBackend
+
+        fixture = json.loads((ROOT / "sdk/fixtures/agentcore-json-tables-v1.json").read_text())["session_set_route_request"]
+        backend = WebSearchBackend(
+            fixture["web_search"]["base_url"], model=fixture["web_search"]["model"], api_key=fixture["web_search"]["api_key"]
+        )
+        request = _client._route_request(
+            n.PROVIDERS["openai"], n.OPENAI_PROTOCOL_RESPONSES, fixture["base_url"], fixture["api_key"], fixture["model"], backend._request()
+        )
+        self.assertEqual(json.dumps(request), json.dumps(fixture))

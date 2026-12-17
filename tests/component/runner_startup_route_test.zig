@@ -1237,6 +1237,71 @@ test "runner -p #1559: on the Metask key route a chat-only model still goes to /
     try expectAbsent(out.stderr, METASK_KEY);
 }
 
+const UNSUPPORTED_CHAT_BODY = "{\"error\":{\"code\":\"unsupported_endpoint\",\"message\":\"该模型不支持接口 /v1/chat/completions: glm-5.3\",\"type\":\"invalid_request_error\"}}";
+const CHAT_NEXT_STEP = "Send it to Chat Completions";
+
+fn expectChatRefusedWithoutChatNextStep(out: Run, gateway: *harness.MockServer, turns: usize) !void {
+    errdefer {
+        std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+        for (0..gateway.requestCount()) |index| std.debug.print("request {d}: {s}\n", .{ index, requestLine(gateway.requestAt(index).?) });
+    }
+    try testing.expectEqual(@as(i32, 1), out.exit_code);
+    try testing.expectEqual(@as(usize, 0), messagesRequests(gateway));
+    try testing.expectEqual(turns, chatTurns(gateway));
+    try expectContains(out.stderr, "HTTP 400");
+    try expectAbsent(out.stderr, CHAT_NEXT_STEP);
+    try expectAbsent(out.stderr, "--openai-protocol chat_completions");
+}
+
+test "runner -p #1572: an explicit --openai-protocol chat_completions on the Metask key route that the gateway refuses with unsupported_endpoint is not told to send it to Chat Completions" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var refused = try harness.MockServer.startRepeatingStatus(UNSUPPORTED_CHAT_BODY, "HTTP/1.1 400 Bad Request", "");
+    defer refused.stop();
+    const out = try case.run(&.{
+        "METASK_API_KEY=" ++ METASK_KEY,
+        try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}", .{try originOf(a, refused)}),
+    }, &.{ "--provider", "metask", "--openai-protocol", "chat_completions", "--model", "glm-5.3", "-p", "hi" });
+    try expectChatRefusedWithoutChatNextStep(out, refused, 1);
+    try expectAbsent(out.stderr, METASK_KEY);
+}
+
+test "runner -p #1572: an explicit --openai-protocol chat_completions on the Metask session route that the gateway refuses with unsupported_endpoint is not told to send it to Chat Completions, though the chosen offer is the Messages one" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startHttpCassette(
+        &.{ MESSAGES_FALSE, UNSUPPORTED_CHAT_BODY },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request" },
+    );
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    const out = try case.runProbing(&.{}, &.{ "--provider", "metask", "--openai-protocol", "chat_completions", "--model", "glm-5.3", "-p", "hi" });
+    try expectChatRefusedWithoutChatNextStep(out, gateway, 1);
+    try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+}
+
+test "runner -p #1572: a Metask session turn the gateway refuses on /v1/messages with unsupported_endpoint is still told to send it to Chat Completions" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startHttpCassette(
+        &.{ MESSAGES_STALE, UNSUPPORTED_ENDPOINT_BODY },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request" },
+    );
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    const out = try case.runProbing(&.{}, &.{ "--model", GLM_FLASH_NICE, "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 1), out.exit_code);
+    try testing.expectEqual(@as(usize, 1), messagesRequests(gateway));
+    try testing.expect(std.mem.startsWith(u8, lastLine(out.stderr), "Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions"));
+}
+
 const TASK_CALL_SSE =
     "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_task\",\"type\":\"function\",\"function\":{\"name\":\"Task\",\"arguments\":\"{\\\"subagent_type\\\":\\\"general-purpose\\\",\\\"prompt\\\":\\\"say ok\\\",\\\"description\\\":\\\"probe\\\"}\"}}]}}]}\n\n" ++
     "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++

@@ -660,6 +660,174 @@ test('abort stops the active Run', { skip, timeout: TIMEOUT }, async (t) => {
   assert.equal(provider.requests.length, 1);
 });
 
+test('a finished stream handle does not abort a later Run', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'earlier'], ['tool', 'wait', {}], ['text', 'active run finished']]);
+  const { wait, started, release } = blockingTool();
+  const { session } = open(t, { tools: [], hostTools: [wait] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const earlier = session.stream('earlier');
+  assert.equal((await earlier.result).stopReason, 'end_turn');
+  const active = session.stream('active');
+  await started;
+  earlier.abort();
+  release();
+  const result = await active.result;
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(result.text, 'active run finished');
+  assert.equal(provider.requests.length, 3);
+});
+
+test('a refused stream handle does not abort the active Run', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'wait', {}], ['text', 'active run finished']]);
+  const { wait, started, release } = blockingTool();
+  const { session } = open(t, { tools: [], hostTools: [wait] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const active = session.stream('active');
+  await started;
+  const refused = session.stream('refused');
+  await assert.rejects(refused.result, /already active/);
+  refused.abort();
+  release();
+  const result = await active.result;
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 2);
+});
+
+function phases(events) {
+  return events.filter((event) => event.run_state).map((event) => event.run_state.phase);
+}
+
+function expectAbortedBeforeGenerating(events) {
+  const seen = phases(events);
+  assert.equal(seen[0], 'starting');
+  assert.equal(seen.at(-1), 'aborted');
+  assert.equal(seen.filter((phase) => phase === 'aborted').length, 1);
+  assert.equal(seen.includes('generating'), false);
+}
+
+function expectNeverStarted(result, events) {
+  assert.equal(result.stopReason, 'aborted');
+  assert.equal(result.turns, 0);
+  assert.equal(result.toolCalls, 0);
+  assert.equal(result.transcriptOutcome, 'none');
+  assert.deepEqual(result.segments, []);
+  assert.deepEqual(events, []);
+}
+
+test('abort right after run ends the Run before any request', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  for (let i = 0; i < 20; i += 1) {
+    const events = [];
+    const run = session.run(`prompt ${i}`, { onEvent: (event) => events.push(event) });
+    session.abort();
+    expectNeverStarted(await run, events);
+  }
+  for (let i = 0; i < 20; i += 1) {
+    const events = [];
+    const stream = session.stream(`stream ${i}`);
+    stream.abort();
+    for await (const event of stream) events.push(event);
+    expectNeverStarted(await stream.result, events);
+  }
+  assert.equal(provider.requests.length, 0);
+});
+
+function countNativeRuns(session) {
+  const calls = [];
+  const native = session._native;
+  session._native = Object.create(native, {
+    sessionRun: { value: (...args) => { calls.push(args[1]); return native.sessionRun(...args); } },
+  });
+  return calls;
+}
+
+test('a Run does not start before the caller that started it returns', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'next']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const calls = countNativeRuns(session);
+  const events = [];
+  const run = session.run('slow caller', { onEvent: (event) => events.push(event) });
+  const until = Date.now() + 200;
+  while (Date.now() < until) assert.deepEqual(calls, []);
+  session.abort();
+  expectNeverStarted(await run, events);
+  assert.deepEqual(calls, []);
+  assert.equal(provider.requests.length, 0);
+  assert.equal((await session.run('next')).stopReason, 'end_turn');
+  assert.deepEqual(calls, [2]);
+});
+
+test('an abort before the Run thread checks for one ends the Run without AgentCore', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const stages = [];
+  session._runThreadHook = (stage) => { stages.push(stage); if (stage === 1) session.abort(); };
+  const events = [];
+  expectNeverStarted(await session.run('abort before the check', { onEvent: (event) => events.push(event) }), events);
+  assert.deepEqual(stages, [1]);
+  assert.equal(provider.requests.length, 0);
+});
+
+test('an abort refused before admission is sent again once the Run is admitted', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const stages = [];
+  const statuses = [];
+  session._runThreadHook = (stage) => {
+    stages.push(stage);
+    if (stage === 2) {
+      statuses.push(session._native.sessionAbort(session._handle, session._active.runId));
+      session.abort();
+    }
+  };
+  const events = [];
+  const result = await session.run('abort before admission', { onEvent: (event) => events.push(event) });
+  assert.deepEqual(statuses, [4]);
+  assert.deepEqual(stages, [1, 2, 3]);
+  assert.equal(result.stopReason, 'aborted');
+  assert.equal(result.turns, 0);
+  expectAbortedBeforeGenerating(events);
+  assert.equal(provider.requests.length, 0);
+});
+
+test('repeated aborts after admission end the Run aborted without a provider request', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'next']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const stages = [];
+  session._runThreadHook = (stage) => {
+    stages.push(stage);
+    if (stage === 3) for (let i = 0; i < 3; i += 1) session.abort();
+  };
+  const events = [];
+  const stream = session.stream('abort after admission');
+  for await (const event of stream) events.push(event);
+  const result = await stream.result;
+  stream.abort();
+  session.abort();
+  assert.deepEqual(stages, [1, 2, 3]);
+  assert.equal(result.stopReason, 'aborted');
+  assert.equal(result.turns, 0);
+  expectAbortedBeforeGenerating(events);
+  assert.equal(provider.requests.length, 0);
+  delete session._runThreadHook;
+  assert.equal((await session.run('next')).stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 1);
+});
+
+test('close and closeAsync are refused while a Run waits to start', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'first'], ['text', 'second']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const first = session.run('first');
+  assert.throws(() => session.close(), /a Run is active/);
+  assert.equal((await first).stopReason, 'end_turn');
+  const second = session.run('second');
+  await assert.rejects(session.closeAsync(), /a Run is active/);
+  assert.equal((await second).stopReason, 'end_turn');
+  assert.ok(session._handle);
+  await session.closeAsync();
+  assert.equal(session._handle, null);
+  assert.equal(provider.requests.length, 2);
+});
+
 test('close during a Run is refused and keeps the handle', { skip, timeout: TIMEOUT }, async (t) => {
   const provider = await withProvider(t, [['tool', 'wait', {}], ['text', 'done']]);
   const { wait, started, release } = blockingTool();
@@ -771,6 +939,69 @@ test('the openai provider speaks chat completions', { skip, timeout: TIMEOUT }, 
   assert.match(JSON.stringify(provider.requests[0].messages), /say hello/);
 });
 
+
+test('webSearch offers WebSearch on OpenAI Chat and Responses routes, which leave it out without one', { skip, timeout: TIMEOUT }, async (t) => {
+  const backend = await withProvider(t, []);
+  const routes = [
+    { name: 'anthropic', options: {}, url: (provider) => provider.baseUrl, without: true },
+    { name: 'chat', options: { provider: 'openai' }, url: (provider) => provider.openaiUrl, without: false },
+    { name: 'responses', options: { provider: 'openai', openaiProtocol: 'responses' }, url: (provider) => provider.responsesUrl, without: false },
+  ];
+  for (const route of routes) {
+    for (const configured of [false, true]) {
+      const provider = await withProvider(t, [['text', 'done']]);
+      const runtime = new metacodes.Runtime({ tools: ['Read', 'WebSearch', 'WebFetch'] });
+      t.after(() => runtime.close());
+      const webSearch = configured ? { baseUrl: backend.baseUrl, model: 'search-model', apiKey: 'search-key' } : undefined;
+      const session = runtime.session('mock-model', {
+        ...route.options, baseUrl: route.url(provider), apiKey: 'test-key', workspace: workspace(t), webSearch,
+      });
+      const result = await session.run('hello', { maxTurns: 1 });
+      assert.equal(result.stopReason, 'end_turn', route.name);
+      const tools = (provider.requests[0].tools || []).map((entry) => entry.name || (entry.function && entry.function.name));
+      assert.equal(tools.includes('WebSearch'), configured || route.without, `${route.name} configured=${configured}`);
+      assert.ok(tools.includes('WebFetch') && tools.includes('Read'), route.name);
+      const search = session.describe().web_search;
+      if (configured) assert.deepEqual(search, { base_url: backend.baseUrl, model: 'search-model', auth_scheme: null, credential: 'own' });
+      else assert.equal(search, null);
+    }
+  }
+  assert.equal(backend.requests.length, 0);
+});
+
+test('a webSearch backend answers WebSearch with its own model and key', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'WebSearch', { query: 'zig language' }], ['text', 'done']]);
+  const backend = await withProvider(t, [['text', 'Zig is a systems language.']]);
+  const runtime = new metacodes.Runtime({ tools: ['WebSearch'] });
+  t.after(() => runtime.close());
+  const session = runtime.session('route-model', {
+    provider: 'openai', baseUrl: provider.openaiUrl, apiKey: 'route-key', workspace: workspace(t), permissionMode: 'full_access',
+    webSearch: { baseUrl: backend.baseUrl, model: 'search-model', apiKey: 'search-key' },
+  });
+  const result = await session.run('search the web for zig', { maxTurns: 4 });
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 2);
+  assert.equal(backend.requests.length, 1);
+  assert.equal(backend.requests[0].model, 'search-model');
+  assert.equal(backend.authorizations[0], 'Bearer search-key');
+  assert.ok(backend.requests[0].tools.some((entry) => entry.type === 'web_search_20250305'));
+  assert.ok(provider.authorizations.every((value) => value === 'Bearer route-key'));
+  assert.match(JSON.stringify(provider.requests[1].messages), /Zig is a systems language/);
+});
+
+test('webSearch options are checked before the Session is created and the library refuses a backend that needs a key', { skip }, (t) => {
+  const runtime = new metacodes.Runtime({ tools: ['WebSearch'] });
+  t.after(() => runtime.close());
+  const base = { provider: 'openai', baseUrl: 'http://127.0.0.1:9/v1/chat/completions', apiKey: 'test-key', workspace: workspace(t) };
+  for (const webSearch of ['http://127.0.0.1:9/v1/messages', [], { baseUrl: '' }, { baseUrl: 'http://127.0.0.1:9/v1/messages', protocol: 'responses' }, { baseUrl: 'http://127.0.0.1:9/v1/messages', model: 7 }, { baseUrl: 'http://127.0.0.1:9/v1/messages', apiKey: '' }]) {
+    assert.throws(() => runtime.session('mock-model', { ...base, webSearch }), TypeError);
+  }
+  assert.throws(() => runtime.session('mock-model', { ...base, webSearch: { baseUrl: 'http://127.0.0.1:10/v1/messages', model: 'search-model' } }), /web_search_credential_required/);
+  assert.throws(() => runtime.session('mock-model', { ...base, apiKey: '', webSearch: { baseUrl: 'http://127.0.0.1:9/v1/messages' } }), /apiKey/);
+  assert.equal(runtime.sessions.size, 0);
+  const session = runtime.session('mock-model', { ...base, webSearch: { baseUrl: 'http://127.0.0.1:9/v1/messages' } });
+  assert.deepEqual(session.describe().web_search, { base_url: 'http://127.0.0.1:9/v1/messages', model: null, auth_scheme: null, credential: 'route' });
+});
 
 test('run constraints gate rejects before network and restores defaults', { skip }, async (t) => {
   const provider = await withProvider(t, [['text', 'allowed']]);

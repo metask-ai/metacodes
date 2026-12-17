@@ -154,6 +154,22 @@ const RESPONSES_FINAL_SSE =
     "event: response.completed\n" ++
     "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_consumer\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":2}}}\n\n";
 
+const RESPONSES_WEB_SEARCH_CALL_SSE =
+    "event: response.output_item.added\n" ++
+    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_ws\",\"call_id\":\"call_ws\",\"name\":\"WebSearch\",\"arguments\":\"\"}}\n\n" ++
+    "event: response.function_call_arguments.done\n" ++
+    "data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_ws\",\"output_index\":0,\"arguments\":\"{\\\"query\\\":\\\"zig language\\\"}\"}\n\n" ++
+    "event: response.completed\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ws\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":1}}}\n\n";
+
+const SEARCH_BACKEND_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_search\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Zig is a systems language.\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
 const SpinMutex = struct {
     state: std.atomic.Value(u8) = .init(0),
 
@@ -1394,8 +1410,9 @@ pub fn main(init: std.process.Init) !void {
     try credentialRotation(a, init.io, api, runtime, &callbacks, &probe, workspace, &prompt_profile);
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
+    try webSearchBackend(a, init.io, api, workspace);
 
-    std.debug.print("AgentCore source-free consumer: Revision 35 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 35 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, WebSearch backend, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice
@@ -1516,6 +1533,98 @@ fn credentialRotation(
             return error.CredentialRotationHeaderMismatch;
         }
     }
+}
+
+fn acceptSearchEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+    return wire.EVENT_CONTINUE;
+}
+
+fn webSearchBackend(a: std.mem.Allocator, io: std.Io, api: sdk.Api, workspace: []const u8) !void {
+    const route_server = try Server.start(io, &.{ RESPONSES_WEB_SEARCH_CALL_SSE, RESPONSES_FINAL_SSE });
+    defer route_server.destroy();
+    var route_joined = false;
+    defer if (!route_joined) route_server.join();
+    const search_server = try Server.start(io, &.{SEARCH_BACKEND_SSE});
+    defer search_server.destroy();
+    var search_joined = false;
+    defer if (!search_joined) search_server.join();
+    const route_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/responses", .{route_server.port});
+    const search_url = try search_server.url(a);
+
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("WebSearch")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&diagnostic);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try expectStatus(.ok, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic), diagnostic);
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_OPENAI;
+    host.protocol_kind_code = wire.OPENAI_PROTOCOL_RESPONSES;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("zig-route-key");
+    host.base_url = sdk.bytesView(route_url);
+    host.workspace_root = sdk.bytesView(workspace);
+    host.workspace_home = sdk.bytesView(workspace);
+    host.allowed_tools = &builtins;
+    host.allowed_tool_count = builtins.len;
+    host.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+    var create = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create.host = &host;
+    create.model = sdk.bytesView("zig-route-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptSearchEvent;
+    var session: ?*wire.SessionHandle = null;
+    try expectStatus(.ok, api.session().create()(runtime, &create, &callbacks, &session, &diagnostic), diagnostic);
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+
+    const route = try sdk.encodeSetRouteRequest(a, .{
+        .provider_kind_code = wire.PROVIDER_OPENAI,
+        .protocol_kind_code = wire.OPENAI_PROTOCOL_RESPONSES,
+        .base_url = route_url,
+        .api_key = "zig-route-key",
+        .model = "zig-route-model",
+        .web_search = .{ .base_url = search_url, .model = "zig-search-model", .api_key = "zig-search-key" },
+    });
+    var echoed = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&echoed);
+    try expectStatus(.ok, api.sessionControl().setRoute()(session, sdk.bytesView(route), &echoed, &diagnostic), diagnostic);
+    const echoed_bytes = try sdk.borrowedBytes(.{ .ptr = echoed.ptr, .len = echoed.len });
+    if (std.mem.indexOf(u8, echoed_bytes, "zig-search-key") != null) return error.CredentialInRouteResult;
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try expectStatus(.ok, api.session().runText(session, 1, sdk.bytesView("search the web for zig"), &options, &result, &diagnostic), diagnostic);
+    if (try sdk.StopReason.fromCode(result.stop_reason_code) != .end_turn) return error.WebSearchBackendRunFailed;
+
+    try expectStatus(.ok, api.session().destroy()(session, &diagnostic), diagnostic);
+    session = null;
+    try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
+    runtime = null;
+    route_server.join();
+    route_joined = true;
+    search_server.join();
+    search_joined = true;
+    if (route_server.requestCount() != 2 or search_server.requestCount() != 1) return error.WebSearchBackendRequestCount;
+    if (!route_server.offersWebSearch(0) or route_server.searches(0) or route_server.searches(1)) return error.WebSearchNotOffered;
+    if (!search_server.searches(0)) return error.WebSearchNotSentToBackend;
+    if (!std.mem.eql(u8, search_server.authorization(0), "Bearer zig-search-key") or
+        !std.mem.eql(u8, route_server.authorization(0), "Bearer zig-route-key"))
+        return error.WebSearchBackendCredential;
 }
 
 const CatalogIdentities = struct {

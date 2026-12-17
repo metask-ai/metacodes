@@ -50,6 +50,33 @@ session = runtime.session("my-model", model_capabilities=[
 ])
 ```
 
+`web_search=metacodes.WebSearchBackend(base_url, model=None, api_key=None,
+auth_scheme=None)` gives the built-in `WebSearch` tool a search backend of its
+own: `base_url` is the full Anthropic Messages endpoint (https, or http on
+loopback). With it an OpenAI Chat Completions, Responses, Gemini or Bedrock
+Session offers `WebSearch` too, and every search goes to the backend; without
+it only an Anthropic Session offers `WebSearch`. On the Session's own origin
+`model` and `api_key` may be left out, and the search follows the Session's
+model and credential; on another origin both are required. `auth_scheme`
+takes the values `set_route`'s `auth_scheme` takes; without it an own key is
+sent as `authorization: Bearer`. The Session passes it to AgentCore with
+`set_route` right after creation, so it needs `api_key`.
+`describe()["web_search"]` reports it without the key. Sub-agents do not use
+the backend yet: on an Anthropic route they still search on that route, and on
+any other route they have no `WebSearch`; a later release gives them the
+backend.
+
+```python
+session = runtime.session(
+    "gpt-5",
+    provider="openai",
+    api_key=os.environ["OPENAI_API_KEY"],
+    web_search=metacodes.WebSearchBackend(
+        "https://search.example.com/v1/messages", model="search-model", api_key=os.environ["SEARCH_API_KEY"]
+    ),
+)
+```
+
 ## Tools written in Python
 
 ```python
@@ -86,7 +113,16 @@ callback. `RunResult.text` is the final answer rebuilt from the
 event vocabulary is listed in
 [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
 `session.abort()` stops the active run and `session.submit(text)` adds user
-input to it; both may be called from another thread. Each run executes on its
+input to it; both may be called from another thread. A stream's run starts
+when you begin iterating the stream, so a stream that is never iterated never
+runs, and until then `session.abort()` does nothing to it and
+`session.submit()` raises. A stream's `abort()` stops only the run
+that stream started and does nothing once that run has ended or when the
+session refused to start it. Called before iteration, it ends the stream
+`aborted` without starting the run: no events (no `run_state`), `turns` is 0
+and `transcript_outcome` is `none`. An abort that arrives after the run
+started but before its first request still ends it `aborted` without a
+request, after its `run_state` `starting` event. Each run executes on its
 own thread; Ctrl+C while `run()` waits aborts the run and waits for it to stop.
 `session.update_credential(api_key)` replaces the provider key in place, while
 idle or during a run, from any thread or from inside a tool or handler: every

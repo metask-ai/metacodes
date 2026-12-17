@@ -138,27 +138,24 @@ pub fn layout(state: &UiState) -> Areas {
             dialog: Rect::new(0, dialog_y, width, dialog_h),
         };
     }
-    let input_width = input_width(width);
-    let wanted = state
-        .composer
-        .desired_height(input_width)
-        .clamp(1, MAX_INPUT_ROWS);
-    let footer_rows = if state.help_open {
-        shortcut_lines(state.newline.current(), width).len() as u16
-    } else {
-        1 + agents::switcher_lines(state, width).len() as u16
+    let Stack {
+        input_width,
+        input_rows,
+        footer_rows,
+        menu_rows,
+        below,
+        activity_wanted,
+        activity_room,
+    } = stack(state);
+    let held = match &state.phase {
+        Phase::Generating(g) => g
+            .activity_reach
+            .saturating_sub(state.transcript.display_lines(width)),
+        Phase::Input => 0,
     };
-    let fixed = 2 + footer_rows;
-    let input_rows = wanted.min(height.saturating_sub(fixed).max(1));
-    let menu_rows =
-        (menu_lines(state, width).len() as u16).min(height.saturating_sub(fixed + input_rows + 1));
-    let notice_rows = 1u16;
-    let below = input_rows + fixed + menu_rows;
-    let raw_activity = activity_lines(state, width).len() as u16;
-    let activity_gap = u16::from(raw_activity > 0 && state.transcript.content_rows(width) > 0);
-    let activity_wanted = raw_activity + activity_gap + notice_rows;
-    let activity_rows = activity_wanted.min(height.saturating_sub(below + 1));
-    let notice_h = notice_rows.min(activity_rows);
+    let held = u16::try_from(held).unwrap_or(u16::MAX);
+    let activity_rows = activity_wanted.max(held).min(activity_room);
+    let notice_h = NOTICE_ROWS.min(activity_rows);
     let activity_h = activity_rows - notice_h;
     let transcript_h = transcript_rows(state, height.saturating_sub(below + activity_rows));
     let mut y = 0;
@@ -188,6 +185,58 @@ pub fn layout(state: &UiState) -> Areas {
         status,
         dialog: Rect::new(0, height, width, 0),
     }
+}
+
+const NOTICE_ROWS: u16 = 1;
+
+struct Stack {
+    input_width: u16,
+    input_rows: u16,
+    footer_rows: u16,
+    menu_rows: u16,
+    below: u16,
+    activity_wanted: u16,
+    activity_room: u16,
+}
+
+fn stack(state: &UiState) -> Stack {
+    let width = state.width;
+    let height = state.height;
+    let input_width = input_width(width);
+    let wanted = state
+        .composer
+        .desired_height(input_width)
+        .clamp(1, MAX_INPUT_ROWS);
+    let footer_rows = if state.help_open {
+        shortcut_lines(state.newline.current(), width).len() as u16
+    } else {
+        1 + agents::switcher_lines(state, width).len() as u16
+    };
+    let fixed = 2 + footer_rows;
+    let input_rows = wanted.min(height.saturating_sub(fixed).max(1));
+    let menu_rows =
+        (menu_lines(state, width).len() as u16).min(height.saturating_sub(fixed + input_rows + 1));
+    let below = input_rows + fixed + menu_rows;
+    let raw_activity = activity_lines(state, width).len() as u16;
+    let activity_gap = u16::from(raw_activity > 0 && state.transcript.content_rows(width) > 0);
+    Stack {
+        input_width,
+        input_rows,
+        footer_rows,
+        menu_rows,
+        below,
+        activity_wanted: raw_activity + activity_gap + NOTICE_ROWS,
+        activity_room: height.saturating_sub(below + 1),
+    }
+}
+
+pub fn activity_room(state: &UiState) -> u16 {
+    stack(state).activity_room
+}
+
+pub fn activity_rows(state: &UiState) -> u16 {
+    let stack = stack(state);
+    stack.activity_wanted.min(stack.activity_room)
 }
 
 pub fn input_width(width: u16) -> u16 {
@@ -507,15 +556,27 @@ pub fn menu_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     let slash = state.slash_menu();
     if !slash.is_empty() {
         let rows: Vec<&complete::SlashCmd> = slash.iter().collect();
-        return slash_menu_lines(&rows, state.menu_sel, width);
+        let window = state
+            .menu_frame
+            .window(complete::MenuKind::Slash, rows.len(), state.menu_sel);
+        return padded(
+            slash_menu_lines(&rows, state.menu_sel, window, width),
+            window,
+        );
     }
     let at = state.at_menu();
-    let (top, end) = complete::menu_window(at.len(), state.menu_sel, complete::AT_MENU_MAX_ROWS);
-    at[top..end]
+    if at.is_empty() {
+        return Vec::new();
+    }
+    let selected = state.menu_sel.min(at.len() - 1);
+    let window = state
+        .menu_frame
+        .window(complete::MenuKind::At, at.len(), selected);
+    let lines = at[window.top..window.end]
         .iter()
         .enumerate()
         .map(|(offset, cand)| {
-            let style = if top + offset == state.menu_sel {
+            let style = if window.top + offset == selected {
                 theme::accent()
             } else {
                 theme::dim()
@@ -525,20 +586,27 @@ pub fn menu_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
                 Span::styled(format!("+ {cand}"), style),
             ])
         })
-        .collect()
+        .collect();
+    padded(lines, window)
+}
+
+fn padded(mut lines: Vec<Line<'static>>, window: complete::MenuWindow) -> Vec<Line<'static>> {
+    lines.resize(window.rows.max(lines.len()), Line::default());
+    lines
 }
 
 fn slash_menu_lines(
     matches: &[&complete::SlashCmd],
     selected: usize,
+    window: complete::MenuWindow,
     width: u16,
 ) -> Vec<Line<'static>> {
     let total = matches.len();
     let selected = selected.min(total - 1);
-    let (first, last) = complete::menu_window(total, selected, complete::SLASH_MENU_MAX_ROWS);
+    let (first, last) = (window.top, window.end);
     let cols = if width > 4 { width as usize } else { 80 };
     let mut name_col = 14;
-    for cmd in &matches[first..last] {
+    for cmd in matches {
         let hint = if cmd.hint.is_empty() {
             0
         } else {
