@@ -49,7 +49,8 @@ pub fn windowsLauncherBody(arena: std.mem.Allocator, executable: []const u8) ![]
     return std.fmt.allocPrint(
         arena,
         "@echo off\r\n" ++
-            "for /f \"tokens=2 delims=:\" %%a in ('chcp') do set \"METACODES_CODEPAGE=%%a\"\r\n" ++
+            "setlocal\r\n" ++
+            "for /f \"tokens=2 delims=:.\" %%a in ('chcp') do set \"METACODES_CODEPAGE=%%a\"\r\n" ++
             "chcp 65001 >nul\r\n" ++
             "set \"{s}=%~f0\"\r\n" ++
             "@\"{s}\" %*\r\n" ++
@@ -89,7 +90,8 @@ test "W-P0-04 windowsLauncherBody: sets METACODES_LAUNCHER from %~f0, switches t
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const body = try windowsLauncherBody(arena, "C:\\中文\\bin\\metacodes.exe");
-    try std.testing.expect(std.mem.indexOf(u8, body, "for /f \"tokens=2 delims=:\" %%a in ('chcp') do set \"METACODES_CODEPAGE=%%a\"\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "for /f \"tokens=2 delims=:.\" %%a in ('chcp') do set \"METACODES_CODEPAGE=%%a\"\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "setlocal\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "chcp 65001 >nul\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "set \"METACODES_LAUNCHER=%~f0\"\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "@\"C:\\中文\\bin\\metacodes.exe\" %*\r\n") != null);

@@ -1717,7 +1717,7 @@ fn logoutThroughKernel(account: AccountCommand, provider: []const u8) u8 {
     const allocator = account.allocator;
     const state_dir = account.state_dir;
     if (metaskStateRootMissing(provider, state_dir)) {
-        std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
+        std.debug.print("{s}", .{noStateRootMessage(builtin.os.tag == .windows)});
         return 1;
     }
     const gateway_default = account.services.prepare_logout(allocator, account.io, state_dir, provider);
@@ -1727,7 +1727,7 @@ fn logoutThroughKernel(account: AccountCommand, provider: []const u8) u8 {
     };
     defer answer.deinit();
     if (answer.lacksStateRoot()) {
-        std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
+        std.debug.print("{s}", .{noStateRootMessage(builtin.os.tag == .windows)});
         return 1;
     }
     if (!answer.ok()) {
@@ -2274,17 +2274,29 @@ test {
     _ = &@import("daemon/uds.zig"); // U10-B:UDS+NDJSON 绑定
 }
 
+fn noStateRootMessage(comptime windows: bool) []const u8 {
+    return if (windows)
+        "No state root (set HOME or USERPROFILE, or --state-dir); no credentials cleared.\n"
+    else
+        "No state root (set HOME or --state-dir); no credentials cleared.\n";
+}
+
 fn metaskStateRootMissing(provider: []const u8, state_dir: []const u8) bool {
     return std.ascii.eqlIgnoreCase(provider, "metask") and state_dir.len == 0 and !platform_paths.envIsSet("METACODES_AUTH_FILE") and !platform_paths.envIsSet("METACODES_OAUTH_DIR");
 }
 
 test "logout: an empty METACODES_AUTH_FILE or METACODES_OAUTH_DIR is unset, a set one names a credential location" {
     const paths = @import("platform").paths;
-    paths.setEnv("METACODES_AUTH_FILE", "");
-    paths.setEnv("METACODES_OAUTH_DIR", "");
+    try paths.setEnvUtf8("METACODES_AUTH_FILE", "");
+    try paths.setEnvUtf8("METACODES_OAUTH_DIR", "");
     defer paths.unsetEnv("METACODES_AUTH_FILE");
     defer paths.unsetEnv("METACODES_OAUTH_DIR");
     try std.testing.expect(metaskStateRootMissing("metask", ""));
-    paths.setEnv("METACODES_AUTH_FILE", "/custom/auth.json");
+    try paths.setEnvUtf8("METACODES_AUTH_FILE", "/custom/auth.json");
     try std.testing.expect(!metaskStateRootMissing("metask", ""));
+}
+
+test "logout: the no-state-root hint names USERPROFILE on Windows and HOME elsewhere" {
+    try std.testing.expect(std.mem.indexOf(u8, noStateRootMessage(true), "USERPROFILE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, noStateRootMessage(false), "USERPROFILE") == null);
 }

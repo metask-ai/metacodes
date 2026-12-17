@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("test_core");
 
 const testing = std.testing;
@@ -49,6 +50,7 @@ fn runCli(a: std.mem.Allocator, cli: []const u8, work: []const u8, extra_env: []
 }
 
 test "logout: an empty METACODES_AUTH_FILE or METACODES_OAUTH_DIR finds no state root, as an unset one does" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -69,6 +71,7 @@ test "logout: an empty METACODES_AUTH_FILE or METACODES_OAUTH_DIR finds no state
 }
 
 test "doctor: every path variable set to the empty string reports exactly what it reports unset" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();

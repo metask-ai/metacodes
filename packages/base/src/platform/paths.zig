@@ -54,13 +54,19 @@ fn envNonEmptyW(name: [*:0]const u16, out: []u8) ?[]const u8 {
 extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;
 
 pub fn windowsHomeFrom(home: ?[]const u8, userprofile: ?[]const u8, homedrive: ?[]const u8, homepath: ?[]const u8, out: []u8) ?[]const u8 {
-    if (home) |h| {
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var profile_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (home) |raw| {
+        const h = withoutVerbatim(raw, &home_buf);
         if (h.len > 0) {
-            if (isWindowsNativeAbsolute(h)) return h;
+            if (isWindowsNativeAbsolute(h)) return copyInto(h, out);
             if (msysHomeToWindows(h, out)) |converted| return converted;
         }
     }
-    if (userprofile) |u| if (isWindowsNativeAbsolute(u)) return u;
+    if (userprofile) |raw| {
+        const u = withoutVerbatim(raw, &profile_buf);
+        if (u.len > 0 and isWindowsNativeAbsolute(u)) return copyInto(u, out);
+    }
     const drive = homedrive orelse "";
     const path = homepath orelse "";
     if (drive.len == 0 or path.len == 0 or drive.len + path.len > out.len) return null;
@@ -74,14 +80,40 @@ fn isWindowsSeparator(c: u8) bool {
     return c == '/' or c == '\\';
 }
 
+fn withoutVerbatim(path: []const u8, buf: []u8) []const u8 {
+    const unc_prefix = "\\\\?\\UNC\\";
+    if (std.mem.startsWith(u8, path, unc_prefix)) {
+        const rest = path[unc_prefix.len..];
+        if (buf.len < rest.len + 2) return path;
+        buf[0] = '\\';
+        buf[1] = '\\';
+        @memcpy(buf[2 .. 2 + rest.len], rest);
+        return buf[0 .. 2 + rest.len];
+    }
+    if (std.mem.startsWith(u8, path, "\\\\?\\") and path.len >= 6 and path[5] == ':') return path[4..];
+    return path;
+}
+
+fn wideEnvUtf8Len(w: []const u16) ?usize {
+    var it = std.unicode.Utf16LeIterator.init(w);
+    var len: usize = 0;
+    while (it.nextCodepoint() catch return null) |cp| {
+        len += std.unicode.utf8CodepointSequenceLength(cp) catch return null;
+    }
+    return len;
+}
+
 fn isWindowsNativeAbsolute(s: []const u8) bool {
     if (s.len >= 3 and std.ascii.isAlphabetic(s[0]) and s[1] == ':' and isWindowsSeparator(s[2])) return true;
-    if (s.len < 5 or !isWindowsSeparator(s[0]) or s[1] != s[0]) return false;
-    const server_end = std.mem.indexOfAny(u8, s[2..], "/\\") orelse return false;
-    if (server_end == 0) return false;
-    const share = s[2 + server_end + 1 ..];
-    const share_end = std.mem.indexOfAny(u8, share, "/\\") orelse share.len;
-    return share_end > 0;
+    if (s.len < 2 or !isWindowsSeparator(s[0]) or s[1] != s[0]) return false;
+    var parts = std.mem.tokenizeAny(u8, s[2..], "/\\");
+    return parts.next() != null and parts.next() != null;
+}
+
+fn copyInto(src: []const u8, out: []u8) ?[]const u8 {
+    if (src.len > out.len) return null;
+    @memcpy(out[0..src.len], src);
+    return out[0..src.len];
 }
 
 fn msysHomeToWindows(s: []const u8, out: []u8) ?[]const u8 {
@@ -175,6 +207,7 @@ pub fn envOwnedZ(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[
         var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
         const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
         if (n == 0 or n >= wbuf.len) return null;
+        if (wideEnvUtf8Len(wbuf[0..n]) == null) return null;
         const value = std.unicode.utf16LeToUtf8AllocZ(gpa, wbuf[0..n]) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
@@ -201,8 +234,11 @@ pub fn envIsSet(name: []const u8) bool {
         const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return false;
         if (wlen >= wname.len) return false;
         wname[wlen] = 0;
-        var probe: [1]u16 = undefined;
-        return GetEnvironmentVariableW(&wname, &probe, 0) > 1;
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
+        if (n == 0 or n >= wbuf.len) return false;
+        const len = wideEnvUtf8Len(wbuf[0..n]) orelse return false;
+        return len > 0;
     }
     var zname: [256:0]u8 = undefined;
     if (name.len >= zname.len) return false;
@@ -668,13 +704,19 @@ test "W-P1-08 windowsHomeFrom: without USERPROFILE, HOMEDRIVE+HOMEPATH must form
     try std.testing.expect(windowsHomeFrom("", "", "", "", &out) == null);
 }
 
-fn putEnvForTest(name: [:0]const u8, value: ?[]const u8) !void {
+pub fn setEnvUtf8(name: []const u8, value: ?[]const u8) !void {
     if (!is_windows) {
+        var zname: [256:0]u8 = undefined;
+        if (name.len >= zname.len) return error.NameTooLong;
+        @memcpy(zname[0..name.len], name);
+        zname[name.len] = 0;
         if (value) |v| {
-            const vz = try std.testing.allocator.dupeZ(u8, v);
-            defer std.testing.allocator.free(vz);
-            setEnv(name.ptr, vz.ptr);
-        } else unsetEnv(name.ptr);
+            var zvalue: [4096:0]u8 = undefined;
+            if (v.len >= zvalue.len) return error.ValueTooLong;
+            @memcpy(zvalue[0..v.len], v);
+            zvalue[v.len] = 0;
+            setEnv(zname[0..name.len :0].ptr, zvalue[0..v.len :0].ptr);
+        } else unsetEnv(zname[0..name.len :0].ptr);
         return;
     }
     var wname: [256:0]u16 = undefined;
@@ -689,21 +731,41 @@ fn putEnvForTest(name: [:0]const u8, value: ?[]const u8) !void {
 }
 
 test "W-P0-05 envOwnedZ: a set variable comes back as UTF-8, an empty or unset one as null" {
-    try putEnvForTest("METACODES_TEST_ENV_OWNED", "C:\\Users\\张三\\auth.json");
+    try setEnvUtf8("METACODES_TEST_ENV_OWNED", "C:\\Users\\张三\\auth.json");
     const got = (try envOwnedZ(std.testing.allocator, "METACODES_TEST_ENV_OWNED")).?;
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("C:\\Users\\张三\\auth.json", got);
-    try putEnvForTest("METACODES_TEST_ENV_OWNED", "");
+    try setEnvUtf8("METACODES_TEST_ENV_OWNED", "");
     try std.testing.expect((try envOwnedZ(std.testing.allocator, "METACODES_TEST_ENV_OWNED")) == null);
-    try putEnvForTest("METACODES_TEST_ENV_OWNED", null);
+    try setEnvUtf8("METACODES_TEST_ENV_OWNED", null);
     try std.testing.expect((try envOwnedZ(std.testing.allocator, "METACODES_TEST_ENV_OWNED")) == null);
 }
 
 test "envIsSet: an empty variable is unset, a set non-empty one is set" {
-    try putEnvForTest("METACODES_TEST_ENV_SET", "");
+    try setEnvUtf8("METACODES_TEST_ENV_SET", "");
     try std.testing.expect(!envIsSet("METACODES_TEST_ENV_SET"));
-    try putEnvForTest("METACODES_TEST_ENV_SET", "C:\\x.json");
+    try setEnvUtf8("METACODES_TEST_ENV_SET", "C:\\x.json");
     try std.testing.expect(envIsSet("METACODES_TEST_ENV_SET"));
-    try putEnvForTest("METACODES_TEST_ENV_SET", null);
+    try setEnvUtf8("METACODES_TEST_ENV_SET", null);
     try std.testing.expect(!envIsSet("METACODES_TEST_ENV_SET"));
+}
+
+test "W-P1-08 windowsHomeFrom: a verbatim prefix is stripped before the checks, as the TUI does" {
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("\\\\?\\C:\\home\\a", null, null, null, &out).?);
+    try std.testing.expectEqualStrings("\\\\srv\\share\\a", windowsHomeFrom("\\\\?\\UNC\\srv\\share\\a", null, null, null, &out).?);
+    try std.testing.expectEqualStrings("C:\\profile", windowsHomeFrom(null, "\\\\?\\C:\\profile", null, null, &out).?);
+}
+
+test "W-P1-08 windowsHomeFrom: UNC paths with extra or repeated separators are absolute, as in the TUI" {
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("\\\\\\srv\\share\\a", windowsHomeFrom("\\\\\\srv\\share\\a", null, null, null, &out).?);
+    try std.testing.expectEqualStrings("\\\\srv\\\\share", windowsHomeFrom("\\\\srv\\\\share", null, null, null, &out).?);
+    try std.testing.expectEqualStrings("//srv//share", windowsHomeFrom("//srv//share", null, null, null, &out).?);
+}
+
+test "W-P0-05 wideEnvUtf8Len: an empty value is unset and an invalid UTF-16 value is not a value" {
+    try std.testing.expectEqual(@as(?usize, 0), wideEnvUtf8Len(&[_]u16{}));
+    try std.testing.expectEqual(@as(?usize, 1), wideEnvUtf8Len(&[_]u16{'a'}));
+    try std.testing.expect(wideEnvUtf8Len(&[_]u16{0xD800}) == null);
 }
