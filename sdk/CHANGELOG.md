@@ -50,7 +50,12 @@ empty `### Migration`.
   `accept_edits` keeps them too, except for `Write` and `Edit` inside the
   Workspace root. Or pass `ask` rules for those Tools.
 
-- A Host that loads the library from a metacodes install (`~/.local/opt/metacodes/sdk/agentcore`, found by default by the Node and Python SDKs) sets `METACODES_AGENTCORE_LIB` or `METACODES_AGENTCORE_SDK` to an AgentCore bundle of its own, or reinstalls the SDK with `scripts/install.sh --sdk <AgentCore bundle>` and updates with `metacodes update --no-sdk`.
+- A Host that loads the library from a metacodes install
+  (`~/.local/opt/metacodes/sdk/agentcore`, found by default by the Node and
+  Python SDKs) sets `METACODES_AGENTCORE_LIB` or `METACODES_AGENTCORE_SDK` to
+  an AgentCore bundle of its own, or reinstalls the SDK with
+  `scripts/install.sh --sdk <AgentCore bundle>` and updates with
+  `metacodes update --no-sdk`.
 
 ### Changed
 
@@ -68,7 +73,10 @@ empty `### Migration`.
   and MCP Tools
   ([doc/AGENTCORE_BINARY_ABI.md](../doc/AGENTCORE_BINARY_ABI.md)).
 
-- A metacodes install or `metacodes update` without an SDK now removes the AgentCore SDK an earlier install left in `<prefix>/sdk/agentcore`, unless a link or a running process uses it. The Node and Python SDKs' "library not found" error says how to install it again.
+- A metacodes install or `metacodes update` without an SDK now removes the
+  AgentCore SDK an earlier install left in `<prefix>/sdk/agentcore`, unless a
+  link or a running process uses it. The Node and Python SDKs' "library not
+  found" error says how to install it again.
 
 ## 0.22.0 — 2026-12-13
 
