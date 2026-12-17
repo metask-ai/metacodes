@@ -100,7 +100,9 @@ empty `### Migration`.
   longer lost. It used to be answered `STALE_RUN` and dropped when it came
   before AgentCore admitted the Run, and the Run went on and sent its request.
   The Run now ends `aborted` and sends nothing to the provider; the bindings
-  send at most one abort per Run once AgentCore has accepted one (#1553).
+  send at most one abort per Run once AgentCore has accepted one (#1553). For
+  a Python stream that has not been iterated yet, only the stream's own
+  `abort()` applies (see Migration).
 
 - A Run that asks the Host about two identical tool calls in one turn, or
   about a call made from `ExecuteCode`, now asks once per call under that
@@ -228,7 +230,7 @@ empty `### Migration`.
 - The request gate is asked more often (#1554): each `WebSearch` attempt,
   connection retries included, asks it as well as each request of the Run. A
   gate that counts or bills the requests it allows sees more of them than
-  with 0.22.0.
+  with 0.22.0. Allow for these extra requests in such a gate's limits.
 
 - A Host that sends a `RUN_INPUT_PART_IMAGE` whose bytes do not match its
   `media_type` now gets `INVALID_ARGUMENT` for the Run or append (#1452).
