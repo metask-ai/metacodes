@@ -82,8 +82,9 @@ empty `### Migration`.
 
 - Under `auto` (code 3), a `TaskBatch` sub-agent and a foreground `Task`
   sub-agent can call host and MCP Tools, as they can under
-  `bypass_permissions` (code 5, the SDKs' `full_access`). A background `Task` and a teammate still get an `unknown_tool`
-  error when they call a host Tool.
+  `bypass_permissions` (code 5, the SDKs' `full_access`). A background `Task`
+  and a teammate still get an `unknown_tool` error when they call a host
+  Tool.
 
 ### Fixed
 
