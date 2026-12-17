@@ -55,6 +55,7 @@ pub const kg_admin = @import("kg.zig");
 pub const run_controls = @import("run_controls.zig");
 pub const session_route = @import("session_route.zig");
 const metask_renewal = @import("metask_renewal.zig");
+const metask_endpoint = @import("metask_endpoint.zig");
 pub const teamwork_admin = @import("teamwork_admin.zig");
 pub const teamwork_session = @import("teamwork_session.zig");
 
@@ -4474,14 +4475,52 @@ const AbiSession = struct {
         max_turns: u32,
         stream_retry_budget: u8,
     ) anyerror!SkillExecution {
-        return self.runRootWithBoundSkillsUsingProvider(
+        var notice: RunNotice = .{ .facade = self, .run_id = run_id };
+        var fallback = metask_endpoint.ChatFallback.init(self.core_session, self.core_session.provider.provider(), notice.notice());
+        defer fallback.deinit();
+        const execution = self.runRootWithBoundSkillsUsingProvider(
             materializations,
             run_id,
             input,
             max_turns,
             stream_retry_budget,
-            self.core_session.provider.provider(),
+            fallback.provider(),
         );
+        self.adoptMetaskChat(&fallback);
+        return execution;
+    }
+
+    const RunNotice = struct {
+        facade: *AbiSession,
+        run_id: u64,
+
+        fn notice(self: *RunNotice) metask_endpoint.Notice {
+            return .{ .ctx = self, .publish = publish };
+        }
+
+        fn publish(raw: *anyopaque, message: []const u8) void {
+            const self: *RunNotice = @ptrCast(@alignCast(raw));
+            const session = self.facade.core_session;
+            if (!AbiSession.emit(self.facade, session.session_id, self.run_id, .{ .notification = .{ .message = message } }))
+                session.noteCallbackFailure();
+        }
+    };
+
+    fn adoptMetaskChat(self: *AbiSession, fallback: *const metask_endpoint.ChatFallback) void {
+        const url = fallback.movedTo() orelse return;
+        var credential = self.core_session.credential.snapshot(allocator) catch return;
+        defer credential.erase();
+        self.core_session.setRoute(.{
+            .provider_kind = .openai,
+            .openai_protocol = .chat_completions,
+            .auth_scheme = self.core_session.auth_scheme,
+            .dialect = self.core_session.dialect,
+            .api_key = credential.bytes,
+            .model = self.core_session.model,
+            .base_url = url,
+            .token_renewal = metask_renewal.forRoute(url),
+        }) catch return;
+        self.syncMetaskCatalog(true);
     }
 
     /// `runRootWithBoundSkills` over an explicit base Provider: the

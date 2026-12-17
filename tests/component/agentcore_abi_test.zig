@@ -31478,6 +31478,180 @@ test "L2 Metask renewal: a key the Host passed on the Metask gateway that is not
     try std.testing.expect(!try renewalStoreHolds(&fixture, RENEWAL_ACCESS_2));
 }
 
+const STALE_MESSAGES_LISTING = "{\"object\":\"list\",\"data\":[{\"id\":\"GLM-5.3-Flash-Nice\",\"max_input_tokens\":204798,\"max_tokens\":2048,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true},\"chat_completions\":{\"supported\":false}}}}]}";
+const UNSUPPORTED_MESSAGES_BODY = "{\"error\":{\"code\":\"unsupported_endpoint\",\"message\":\"该模型不支持接口 /v1/messages: GLM-5.3-Flash-Nice\",\"type\":\"invalid_request_error\"}}";
+const UNSUPPORTED_CHAT_COMPLETIONS_BODY = "{\"error\":{\"code\":\"unsupported_endpoint\",\"message\":\"该模型不支持接口 /v1/chat/completions: GLM-5.3-Flash-Nice\",\"type\":\"invalid_request_error\"}}";
+const HTTP_OK = "HTTP/1.1 200 OK";
+const HTTP_BAD_REQUEST = "HTTP/1.1 400 Bad Request";
+const HTTP_SERVER_ERROR = "HTTP/1.1 500 Internal Server Error";
+
+const EndpointMoveProbe = struct {
+    notifications: usize = 0,
+    named_chat: bool = false,
+    model_errors: usize = 0,
+    unsupported_endpoint: bool = false,
+
+    fn event(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *EndpointMoveProbe = @ptrCast(@alignCast(ctx.?));
+        const json = if (event_json.ptr) |ptr| ptr[0..event_json.len] else "";
+        if (std.mem.startsWith(u8, json, "{\"model_error\"")) {
+            self.model_errors += 1;
+            if (std.mem.indexOf(u8, json, "unsupported_endpoint") != null) self.unsupported_endpoint = true;
+        }
+        if (std.mem.startsWith(u8, json, "{\"notification\"")) {
+            self.notifications += 1;
+            if (std.mem.indexOf(u8, json, "Chat Completions") != null) self.named_chat = true;
+        }
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+const EndpointMove = struct {
+    fixture: AuthFixture,
+    gateway: *harness.MockServer,
+    site: EnvOverride,
+    probe: EndpointMoveProbe = .{},
+    session: ?*wire.SessionHandle = null,
+
+    fn start(self: *EndpointMove, bodies: []const []const u8, status_lines: []const []const u8, key: []const u8) !void {
+        try self.fixture.init();
+        errdefer self.fixture.deinit();
+        self.gateway = try harness.MockServer.startHttpCassette(bodies, status_lines);
+        errdefer self.gateway.stop();
+        self.probe = .{};
+        self.session = null;
+        const origin = try authOrigin(self.fixture.arena(), self.gateway);
+        self.site = try self.fixture.guard("METASK_SITE_URL", origin);
+        errdefer self.site.restore();
+        try writeRenewalStore(&self.fixture, origin, core.util_time.nowUnix() + 3600);
+
+        const kept = try expectProviderOk(&self.fixture, try tableCall(&self.fixture, self.fixture.api.models().listOffers(), "{\"provider\":\"metask\",\"refresh\":true,\"metask\":{\"via\":\"session\"}}"));
+        const offer = offerOf(kept, "metask", "GLM-5.3-Flash-Nice") orelse return error.KeptModelNotOffered;
+        try std.testing.expectEqualStrings("anthropic_messages", offer.get("protocol").?.string);
+        const endpoint = offer.get("endpoint").?.string;
+        try std.testing.expect(std.mem.endsWith(u8, endpoint, "/v1/messages"));
+
+        const callbacks = eventCallbacks(&self.probe, EndpointMoveProbe.event);
+        try createRenewalSession(&self.fixture, self.fixture.runtime, endpoint, key, &.{}, &callbacks, &self.session);
+        const route = try std.fmt.allocPrint(self.fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"{s}\",\"model\":\"GLM-5.3-Flash-Nice\",\"dialect\":{{\"route\":\"metask\",\"model\":null,\"request_profile\":null}}}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(endpoint, .{}), key });
+        _ = try expectProviderOk(&self.fixture, try sessionJson(&self.fixture, self.fixture.api.sessionControl().setRoute(), self.session, route));
+    }
+
+    fn stop(self: *EndpointMove) void {
+        destroyTranscriptSession(&self.fixture, &self.session);
+        self.site.restore();
+        self.gateway.stop();
+        self.fixture.deinit();
+    }
+
+    fn run(self: *EndpointMove, run_id: u64) !wire.RunResultV1 {
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 3;
+        var result = std.mem.zeroes(wire.RunResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.fixture.api.session().runText(self.session, run_id, sdk.bytesView("hello"), &options, &result, &diagnostic));
+        return result;
+    }
+
+    fn expectRequests(self: *EndpointMove, lines: []const []const u8) !void {
+        errdefer for (0..self.gateway.requestCount()) |index| std.debug.print("request {d}: {s}\n", .{ index, authRequestLine(self.gateway, index) });
+        try std.testing.expectEqual(lines.len, self.gateway.requestCount());
+        for (lines, 0..) |line, index| try std.testing.expect(std.mem.startsWith(u8, authRequestLine(self.gateway, index), line));
+    }
+};
+
+test "L2 Metask #1571: a turn on a kept Messages route that the gateway refuses with unsupported_endpoint lists the gateway once and is sent once more, to /v1/chat/completions, and the session stays there" {
+    var move: EndpointMove = undefined;
+    try move.start(
+        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, OPENAI_FINAL_SSE, OPENAI_FINAL_SSE },
+        &.{ HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK, HTTP_OK },
+        RENEWAL_ACCESS_1,
+    );
+    defer move.stop();
+
+    const first = try move.run(1);
+    try std.testing.expectEqual(wire.STOP_END_TURN, first.stop_reason_code);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " });
+    try std.testing.expectEqualStrings(RENEWAL_ACCESS_1, renewalBearer(move.gateway, 3));
+    try std.testing.expectEqualStrings("\"GLM-5.3-Flash-Nice\"", move.gateway.requestAt(3).?.jsonField("model") orelse "");
+    try std.testing.expectEqual(@as(usize, 0), move.probe.model_errors);
+    try std.testing.expectEqual(@as(usize, 1), move.probe.notifications);
+    try std.testing.expect(move.probe.named_chat);
+
+    const second = try move.run(2);
+    try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions ", "POST /v1/chat/completions " });
+    try std.testing.expectEqual(@as(usize, 1), move.probe.notifications);
+}
+
+test "L2 Metask #1571: when the gateway's current list still offers the model on Messages, the unsupported_endpoint refusal ends the turn after that one listing" {
+    var move: EndpointMove = undefined;
+    try move.start(
+        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, STALE_MESSAGES_LISTING, FINAL_SSE },
+        &.{ HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+        RENEWAL_ACCESS_1,
+    );
+    defer move.stop();
+
+    const result = try move.run(1);
+    try std.testing.expect(result.stop_reason_code != wire.STOP_END_TURN);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models" });
+    try std.testing.expectEqual(@as(usize, 1), move.probe.model_errors);
+    try std.testing.expect(move.probe.unsupported_endpoint);
+    try std.testing.expectEqual(@as(usize, 0), move.probe.notifications);
+}
+
+test "L2 Metask #1571: a Chat Completions retry the gateway refuses too ends the turn with that refusal, after exactly one retry" {
+    var move: EndpointMove = undefined;
+    try move.start(
+        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, UNSUPPORTED_CHAT_COMPLETIONS_BODY, FINAL_SSE },
+        &.{ HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK },
+        RENEWAL_ACCESS_1,
+    );
+    defer move.stop();
+
+    const result = try move.run(1);
+    try std.testing.expect(result.stop_reason_code != wire.STOP_END_TURN);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " });
+    try std.testing.expectEqual(@as(usize, 1), move.probe.model_errors);
+    try std.testing.expect(move.probe.unsupported_endpoint);
+}
+
+test "L2 Metask #1571: a model list the gateway does not give ends the turn with the unsupported_endpoint refusal" {
+    var move: EndpointMove = undefined;
+    try move.start(
+        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, "{\"error\":{\"message\":\"down\"}}", FINAL_SSE },
+        &.{ HTTP_OK, HTTP_BAD_REQUEST, HTTP_SERVER_ERROR, HTTP_OK },
+        RENEWAL_ACCESS_1,
+    );
+    defer move.stop();
+
+    const result = try move.run(1);
+    try std.testing.expect(result.stop_reason_code != wire.STOP_END_TURN);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models" });
+    try std.testing.expectEqual(@as(usize, 1), move.probe.model_errors);
+    try std.testing.expect(move.probe.unsupported_endpoint);
+    try std.testing.expectEqual(@as(usize, 0), move.probe.notifications);
+}
+
+test "L2 Metask #1571: a key the Host passed on the Metask gateway that is not the stored sign-in's token is not moved to Chat Completions" {
+    var move: EndpointMove = undefined;
+    try move.start(
+        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, OPENAI_FINAL_SSE },
+        &.{ HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+        RENEWAL_HOST_KEY,
+    );
+    defer move.stop();
+
+    const result = try move.run(1);
+    try std.testing.expect(result.stop_reason_code != wire.STOP_END_TURN);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages " });
+    try std.testing.expectEqual(@as(usize, 1), move.probe.model_errors);
+    try std.testing.expectEqual(@as(usize, 0), move.probe.notifications);
+}
+
 fn readSavedSessionFixture(arena: std.mem.Allocator, fixture_name: []const u8, file_name: []const u8) ![]u8 {
     const path = try std.fmt.allocPrint(arena, "tests/fixtures/saved_sessions/{s}/{s}", .{ fixture_name, file_name });
     return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, arena, .limited(1024 * 1024));
