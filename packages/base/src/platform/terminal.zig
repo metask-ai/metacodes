@@ -98,6 +98,11 @@ pub fn restoreConsoleCp() void {
     if (g_orig_out_cp != 0) _ = SetConsoleOutputCP(g_orig_out_cp);
 }
 
+pub fn exitProcess(status: u8) noreturn {
+    restoreConsoleCp();
+    std.process.exit(status);
+}
+
 pub fn isatty(fd: c_int) bool {
     if (is_windows) return _isatty(fd) != 0;
     return std.c.isatty(fd) != 0;

@@ -140,7 +140,7 @@ pub const Autostart = struct {
         }
         if (envSet("METACODES_KG_URL") or envSet("METACODES_KG_API_KEY") or envSet("METACODES_KG_EXPECTED_BUILD_ID")) return false;
         const a = self.allocator;
-        const custom_config = std.c.getenv("METACODES_KG_CONFIG") != null;
+        const custom_config = platform.paths.envIsSet("METACODES_KG_CONFIG");
         const config_path = try KgClient.resolveDaemonConfigPath(a, self.state_root);
         defer a.free(config_path);
         const config_dir = std.fs.path.dirname(config_path) orelse return false;
@@ -278,7 +278,7 @@ pub fn wouldStart(kind: @import("client.zig").DegradedKind) bool {
     if (envSet("METACODES_KG_URL") or envSet("METACODES_KG_API_KEY") or envSet("METACODES_KG_EXPECTED_BUILD_ID")) return false;
     return switch (kind) {
         .daemon_unreachable => true,
-        .unconfigured => std.c.getenv("METACODES_KG_CONFIG") == null,
+        .unconfigured => !platform.paths.envIsSet("METACODES_KG_CONFIG"),
         else => false,
     };
 }
@@ -746,4 +746,15 @@ test "kg autostart: a signal during the probe is retried, not taken for silence"
     interrupter.join();
     server.join();
     try testing.expectEqual(Occupant.foreign, verdict);
+}
+
+test "kg autostart: an empty METACODES_KG_CONFIG is unset, so an unconfigured client may start the service" {
+    const paths = @import("platform").paths;
+    const saved = if (std.c.getenv(ENV_DISABLE)) |raw| try testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
+    defer if (saved) |text| testing.allocator.free(text);
+    paths.setEnv(ENV_DISABLE, "1");
+    defer if (saved) |text| paths.setEnv(ENV_DISABLE, text.ptr) else paths.unsetEnv(ENV_DISABLE);
+    paths.setEnv("METACODES_KG_CONFIG", "");
+    defer paths.unsetEnv("METACODES_KG_CONFIG");
+    try std.testing.expect(wouldStart(.unconfigured));
 }

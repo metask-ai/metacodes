@@ -27,6 +27,8 @@ pub const Outputs = struct {
     bench_consumer_contract_test_cmd: *std.Build.Step.Run,
     model_name_test_cmd: *std.Build.Step.Run,
     test_ids_check_cmd: *std.Build.Step.Run,
+    exit_console_restore_test_cmd: *std.Build.Step.Run,
+    windows_path_env_test_cmd: *std.Build.Step.Run,
 };
 
 pub fn add(b: *std.Build, inputs: Inputs) Outputs {
@@ -304,6 +306,36 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const rule_control_test_step = b.step("test:rule-control", "Test the rule-control sensors on fixtures and on the checked-in tree");
     rule_control_test_step.dependOn(&rule_control_test_cmd.step);
     cli_test_step.dependOn(&rule_control_test_cmd.step);
+    const exit_console_restore_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_exit_console_restore_discipline",
+        "-v",
+    });
+    const exit_console_restore_test_step = b.step("test:exit-console-restore", "Test that every exit after the console code page switch restores it first");
+    exit_console_restore_test_step.dependOn(&exit_console_restore_test_cmd.step);
+    units_test_step.dependOn(&exit_console_restore_test_cmd.step);
+    const windows_path_env_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_windows_path_env_discipline",
+        "-v",
+    });
+    const windows_path_env_test_step = b.step("test:windows-path-env", "Test that path environment variables are read through platform.paths");
+    windows_path_env_test_step.dependOn(&windows_path_env_test_cmd.step);
+    units_test_step.dependOn(&windows_path_env_test_cmd.step);
+    const install_ps1_json_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_install_ps1_json_encoding",
+        "-v",
+    });
+    const install_ps1_json_test_step = b.step("test:install-ps1-json", "Test that install.ps1 reads its JSON files as UTF-8");
+    install_ps1_json_test_step.dependOn(&install_ps1_json_test_cmd.step);
+    units_test_step.dependOn(&install_ps1_json_test_cmd.step);
     return .{
         .io_threaded_test_cmd = io_threaded_test_cmd,
         .thread_stack_test_cmd = thread_stack_test_cmd,
@@ -317,6 +349,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .bench_consumer_contract_test_cmd = bench_consumer_contract_test_cmd,
         .model_name_test_cmd = model_name_test_cmd,
         .test_ids_check_cmd = test_ids_check_cmd,
+        .exit_console_restore_test_cmd = exit_console_restore_test_cmd,
+        .windows_path_env_test_cmd = windows_path_env_test_cmd,
     };
 }
 

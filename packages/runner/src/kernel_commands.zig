@@ -10,6 +10,7 @@ const doctor = @import("metacodes-internal").core.doctor;
 const kgd_install = @import("metacodes-internal").kg.kgd.install;
 const kgd_runtime = @import("metacodes-internal").kg.kgd.runtime;
 const version_info = @import("metacodes-internal").version_info;
+const platform_paths = @import("metacodes-internal").platform.paths;
 const build_options = @import("build_info");
 
 const VERSION = @import("metacodes-internal").version.semver;
@@ -78,7 +79,9 @@ pub fn kgDiagnosis(allocator: std.mem.Allocator, kg: ?*@import("metacodes-intern
     // `config` names what the daemon binding was read from: the explicit
     // METACODES_KG_CONFIG file, the METACODES_KG_* triple ("env"), or the
     // default daemon.json (whether or not it exists yet).
-    const env_config_path: ?[]const u8 = if (std.c.getenv("METACODES_KG_CONFIG")) |p| std.mem.span(p) else null;
+    const env_config_path_owned = try platform_paths.envOwnedZ(allocator, "METACODES_KG_CONFIG");
+    defer if (env_config_path_owned) |p| allocator.free(p);
+    const env_config_path: ?[]const u8 = env_config_path_owned;
     const env_triple = std.c.getenv("METACODES_KG_URL") != null or std.c.getenv("METACODES_KG_API_KEY") != null or
         std.c.getenv("METACODES_KG_EXPECTED_BUILD_ID") != null;
     const default_path: ?[]u8 = if (!is_cli and !env_triple and env_config_path == null and state_root.len > 0)
@@ -322,7 +325,7 @@ fn runDoctor(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io:
     else if (human)
         doctor.writeHuman(&out.writer, &report, .{
             .color = std.c.getenv("NO_COLOR") == null and !std.mem.eql(u8, if (std.c.getenv("TERM")) |t| std.mem.span(t) else "", "dumb"),
-            .home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else null,
+            .home = platform_paths.homeDir(),
         })
     else
         doctor.writeText(&out.writer, &report);
