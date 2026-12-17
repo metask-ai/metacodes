@@ -266,6 +266,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         .request_gate = ctx.request_gate,
         .skills_set = ctx.skills,
         .tool_defs_override = sub_tool_defs, // 始终 override(含剥 TaskBatch);spawnAgentSink 内 override 赢
+        .tool_dispatcher = ctx.tool_dispatcher,
+        .host_run = ctx.host_run,
         .execution_policy = child_tool_policy.executionPolicy(),
         .host_services = if (ctx.host_services) |hs| hs.skillOnly() else null,
         .tool_observer = ctx.tool_observer,
