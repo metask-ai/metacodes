@@ -331,6 +331,7 @@ where
             follow_size(&mut state, &mut kernel, &mut pending);
             if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
                 titles.update(&mut terminal, &state)?;
+                state.hold_activity();
                 draw(&mut terminal, &state, pending.clear, &mut marks, &kernel)?;
                 last_frame = Instant::now();
                 pending.dirty = false;

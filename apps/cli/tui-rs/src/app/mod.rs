@@ -210,6 +210,7 @@ pub struct Generating {
     pub waiting: Option<&'static str>,
     pub thinking: Option<Thinking>,
     pub current_tool: Option<String>,
+    pub activity_reach: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -847,7 +848,37 @@ impl UiState {
             waiting: None,
             thinking: None,
             current_tool: None,
+            activity_reach: 0,
         });
+    }
+
+    fn activity_reach_now(&self) -> usize {
+        self.transcript.display_lines(self.width) + usize::from(view::activity_rows(self))
+    }
+
+    pub fn hold_activity(&mut self) {
+        if !self.is_generating() {
+            return;
+        }
+        let reach = self.activity_reach_now();
+        if let Some(g) = self.generating_mut() {
+            g.activity_reach = g.activity_reach.max(reach);
+        }
+    }
+
+    fn release_activity(&mut self) {
+        let reach = self.activity_reach_now();
+        if let Some(g) = self.generating_mut() {
+            g.activity_reach = reach;
+        }
+    }
+
+    fn panels(&self) -> (agents::AgentView, bool, bool) {
+        (
+            self.switcher.view,
+            self.task_list_visible,
+            self.teamwork_board.is_some(),
+        )
     }
 
     fn generating_mut(&mut self) -> Option<&mut Generating> {
@@ -1055,9 +1086,19 @@ fn redraws(fx: &[Effect]) -> bool {
 pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     state.clock = now;
     let before = state.selection_screen_signature();
+    let shown = (state.is_generating()
+        && matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)))
+    .then(|| (state.panels(), view::activity_rows(state)));
     let fx = dispatch_inner(state, event, now);
     state.normalize_shell();
     state.settle_menu();
+    if let Some((panels, rows)) = shown
+        && state.panels() != panels
+        && view::activity_rows(state) < rows
+    {
+        state.release_activity();
+    }
+    state.hold_activity();
     let mut fx = settle_offers_first(state, fx);
     if let Some(before) = before
         && state.selection_screen_signature() != Some(before)
@@ -1215,8 +1256,14 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         }
         Event::Resize(width, height) => {
             state.clear_kept_selection();
+            let content_was = state.transcript.display_lines(state.width);
             state.width = width;
             state.height = height;
+            let room = usize::from(view::activity_room(state));
+            let content = state.transcript.display_lines(width);
+            if let Some(g) = state.generating_mut() {
+                g.activity_reach = content + g.activity_reach.saturating_sub(content_was).min(room);
+            }
             if let Some(viewer) = &mut state.viewer {
                 viewer.resize(width);
             }
