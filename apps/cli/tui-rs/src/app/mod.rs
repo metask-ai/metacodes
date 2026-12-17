@@ -1283,7 +1283,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             fx.extend(mcp::tick(state, now));
             match state.composer.flush_paste_burst_if_due(now) {
                 Flushed::Idle => {}
-                Flushed::Changed => fx.push(Effect::Redraw),
+                Flushed::Changed => {
+                    state.menu_sel = 0;
+                    fx.push(Effect::Redraw);
+                }
                 Flushed::Submitted(text) => fx.extend(submit_composed(state, text)),
             }
             if let Some(p) = state.press
@@ -3110,11 +3113,15 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
 }
 
 fn settle_burst(state: &mut UiState, now: Instant) -> Vec<Effect> {
+    let before = state.composer.text().len();
     let fx = match state.composer.flush_paste_burst_if_due(now) {
         Flushed::Submitted(text) => submit_composed(state, text),
         Flushed::Idle | Flushed::Changed => Vec::new(),
     };
     state.composer.flush_burst(now);
+    if state.composer.text().len() != before {
+        state.menu_sel = 0;
+    }
     fx
 }
 

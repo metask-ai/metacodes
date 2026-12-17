@@ -519,14 +519,15 @@ pub fn menu_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     if at.is_empty() {
         return Vec::new();
     }
+    let selected = state.menu_sel.min(at.len() - 1);
     let window = state
         .menu_frame
-        .window(complete::MenuKind::At, at.len(), state.menu_sel);
+        .window(complete::MenuKind::At, at.len(), selected);
     let lines = at[window.top..window.end]
         .iter()
         .enumerate()
         .map(|(offset, cand)| {
-            let style = if window.top + offset == state.menu_sel {
+            let style = if window.top + offset == selected {
                 theme::accent()
             } else {
                 theme::dim()

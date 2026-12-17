@@ -191,3 +191,64 @@ fn up_after_scrolling_past_a_page_keeps_the_file_menu_window() {
     assert_eq!(menu_texts(&d), window);
     assert_eq!(highlighted_row(&d), Some(8));
 }
+
+fn burst(d: &mut Driver, text: &str) {
+    for ch in text.chars() {
+        d.event(key(KeyCode::Char(ch)));
+        d.state.clock += std::time::Duration::from_micros(100);
+    }
+}
+
+#[test]
+fn a_burst_inserted_on_the_tick_starts_the_highlight_on_the_first_match() {
+    let dir = project();
+    let mut d = Driver::new("", 80, 24, dir.path());
+    typed(&mut d, "/");
+    for _ in 0..15 {
+        d.event(key(KeyCode::Down));
+    }
+    assert_eq!(d.state.menu_sel, 15);
+    burst(&mut d, "mod");
+    d.state.clock += std::time::Duration::from_millis(200);
+    d.event(Event::Tick);
+    assert_eq!(d.state.composer.text(), "/mod");
+    assert_eq!(d.state.menu_sel, 0);
+    assert_eq!(highlighted_row(&d), Some(0));
+}
+
+#[test]
+fn a_burst_inserted_before_an_arrow_key_restarts_the_highlight_first() {
+    let dir = project();
+    let mut d = Driver::new("", 80, 24, dir.path());
+    typed(&mut d, "/");
+    for _ in 0..15 {
+        d.event(key(KeyCode::Down));
+    }
+    burst(&mut d, "mod");
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), "/mod");
+    assert_eq!(d.state.menu_sel, 1);
+    assert_eq!(highlighted_row(&d), Some(1));
+}
+
+#[test]
+fn the_file_menu_highlights_its_last_entry_when_files_vanish_under_the_selection() {
+    let dir = project();
+    let mut d = Driver::new("", 80, 24, dir.path());
+    typed(&mut d, "see @");
+    for _ in 0..11 {
+        d.event(key(KeyCode::Down));
+    }
+    for name in
+        "build.rs cargo.toml data.json docs.md main.rs makefile notes.txt readme.md setup.py"
+            .split(' ')
+    {
+        std::fs::remove_file(dir.path().join(name)).unwrap();
+    }
+    d.event(Event::Tick);
+    assert_eq!(
+        menu_texts(&d)[..3],
+        ["  + alpha.rs", "  + beta.rs", "  + src.rs"]
+    );
+    assert_eq!(highlighted_row(&d), Some(2));
+}
