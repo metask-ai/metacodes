@@ -124,9 +124,11 @@ run from an extracted release unit or one staged from source (`release:verify`):
    files its SDK manifest lists, none of them a symlink or a file with another
    hard link, none open or mapped by another process, and no process may run
    an executable from it (`process_scan.openUnder`, `process_scan.listUnder`).
-   On macOS a file counts as open when `proc_listpidspath` names a process; on
+   On macOS a file counts as open when `proc_listpidspath` names a process
+   (shared libraries are asked first, so an SDK in use is found at once); on
    Linux one pass reads every process's `/proc/<pid>/fd` and
-   `/proc/<pid>/maps`, which cannot show another user's processes; on Windows
+   `/proc/<pid>/maps`, which cannot show another user's processes, and a
+   read error or a file past 64 MiB keeps the SDK; on Windows
    a file that cannot be opened without sharing is held. A project that only
    builds against the SDK (a `path` dependency on its bindings, `-I`/`-L`
    flags, `METACODES_AGENTCORE_SDK`) is not a use: nothing on disk says so, and
@@ -137,8 +139,10 @@ run from an extracted release unit or one staged from source (`release:verify`):
    deepest up, and removes `manifest.json` last. A file that appeared after the
    check stays, and the folder is renamed back with only such files in it. An
    install that finds `.agentcore-removing` from one that was cut short
-   finishes it first. Any error other than running out of memory keeps the
-   SDK, and the install goes on. Under `--verbose` one line says what was
+   finishes it first; one it cannot finish is reported and left, and the
+   removal stages under `.agentcore-removing-2` and so on. An error after the
+   rename names the staged folder, which the next install finishes. Any error
+   other than running out of memory keeps the SDK, and the install goes on. Under `--verbose` one line says what was
    removed and how much space it freed, with how to install the SDK again
    (`scripts/install.sh --sdk <AgentCore bundle>`, `--dev --with-sdk` from a
    checkout, `install.ps1 -Sdk <AgentCore bundle>`), or why the SDK was kept;

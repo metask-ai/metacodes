@@ -209,21 +209,33 @@ fn readProcFile(scratch: std.mem.Allocator, fd: c_int, limit: usize) Error!?[]u8
     var data: std.ArrayList(u8) = .empty;
     errdefer data.deinit(scratch);
     var chunk: [16 * 1024]u8 = undefined;
-    while (data.items.len < limit) {
+    while (true) {
         const n = pfs.read(fd, &chunk);
         if (n < 0) {
+            if (pfs.lastErrnoIs(.INTR)) continue;
+            if (!pfs.lastErrnoIs(.SRCH)) return error.ScanFailed;
             data.deinit(scratch);
             return null;
         }
         if (n == 0) break;
-        try data.appendSlice(scratch, chunk[0..@intCast(n)]);
+        const read: usize = @intCast(n);
+        if (data.items.len + read > limit) return error.ScanFailed;
+        try data.appendSlice(scratch, chunk[0..read]);
     }
     return try data.toOwnedSlice(scratch);
 }
 
 fn librariesFirst(arena: std.mem.Allocator, files: []const [:0]const u8) error{OutOfMemory}![]const [:0]const u8 {
-    _ = arena;
-    return files;
+    var ordered: std.ArrayList([:0]const u8) = try .initCapacity(arena, files.len);
+    for (files) |file| if (isSharedLibrary(file)) ordered.appendAssumeCapacity(file);
+    for (files) |file| if (!isSharedLibrary(file)) ordered.appendAssumeCapacity(file);
+    return ordered.items;
+}
+
+fn isSharedLibrary(path: []const u8) bool {
+    const name = std.fs.path.basename(path);
+    return std.mem.endsWith(u8, name, ".dylib") or std.mem.endsWith(u8, name, ".so") or
+        std.mem.indexOf(u8, name, ".so.") != null or std.ascii.endsWithIgnoreCase(name, ".dll");
 }
 
 fn heldOpenMacos(path: [*:0]const u8) error{ScanFailed}!bool {

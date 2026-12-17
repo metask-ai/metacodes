@@ -832,13 +832,15 @@ pub fn readSdkManifest(arena: std.mem.Allocator, io: std.Io, bundle: []const u8)
 
 fn dropSdk(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, log: *std.Io.Writer) !void {
     const sdk_root = try std.fs.path.join(arena, &.{ prefix, "sdk", "agentcore" });
-    const removal = removeSdk(arena, io, prefix, sdk_root) catch |err| switch (err) {
+    const sdk_parent = try std.fs.path.join(arena, &.{ prefix, "sdk" });
+    for (try finishStagedSdks(arena, io, sdk_parent)) |kept| try log.print("kept the AgentCore SDK in {s}: {s}\n", .{ kept.path, kept.reason });
+    const removal = removeSdk(arena, io, sdk_parent, sdk_root) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => return log.print("kept the AgentCore SDK in {s}: {t}\n", .{ sdk_root, err }),
     };
     switch (removal) {
         .absent => {},
-        .kept => |reason| try log.print("kept the AgentCore SDK in {s}: {s}\n", .{ sdk_root, reason }),
+        .kept => |kept| try log.print("kept the AgentCore SDK in {s}: {s}\n", .{ kept.path, kept.reason }),
         .removed => |removed| {
             const mb = @as(f64, @floatFromInt(removed.bytes)) / (1024 * 1024);
             if (removed.left) |dir|
@@ -849,9 +851,11 @@ fn dropSdk(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, log: *std.I
     }
 }
 
+const SdkKept = struct { path: []const u8, reason: []const u8 };
+
 const SdkRemoval = union(enum) {
     absent,
-    kept: []const u8,
+    kept: SdkKept,
     removed: struct { bytes: u64, left: ?[]const u8 },
 };
 
@@ -862,12 +866,8 @@ const sdk_reinstall_hint = if (is_windows)
 else
     "to install it again, run scripts/install.sh with --sdk <AgentCore bundle>, or --dev --with-sdk from a checkout";
 
-fn removeSdk(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, sdk_root: []const u8) !SdkRemoval {
+fn removeSdk(arena: std.mem.Allocator, io: std.Io, sdk_parent: []const u8, sdk_root: []const u8) !SdkRemoval {
     const cwd = std.Io.Dir.cwd();
-    const sdk_parent = try std.fs.path.join(arena, &.{ prefix, "sdk" });
-    const staged = try std.fs.path.join(arena, &.{ sdk_parent, sdk_removing_name });
-    var bytes: u64 = 0;
-    if (try finishStagedSdk(arena, io, staged)) |reason| return .{ .kept = reason };
     const root_stat = cwd.statFile(io, sdk_root, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => {
             removeIfEmpty(io, sdk_parent);
@@ -875,21 +875,26 @@ fn removeSdk(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, sdk_root:
         },
         else => |e| return e,
     };
-    if (root_stat.kind != .directory) return .{ .kept = "it is a link, not the folder an installer wrote" };
+    if (root_stat.kind != .directory) return .{ .kept = .{ .path = sdk_root, .reason = "it is a link, not the folder an installer wrote" } };
     const manifest = readSdkManifest(arena, io, sdk_root) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => {
-            cwd.deleteDir(io, sdk_root) catch return .{ .kept = "it holds no AgentCore SDK manifest" };
+            cwd.deleteDir(io, sdk_root) catch return .{ .kept = .{ .path = sdk_root, .reason = "it holds no AgentCore SDK manifest" } };
             removeIfEmpty(io, sdk_parent);
             return .absent;
         },
     };
-    bytes = switch (try sdkUse(arena, io, sdk_root, manifest)) {
+    const bytes = switch (try sdkUse(arena, io, sdk_root, manifest)) {
         .unused => |size| size,
-        .in_use => |reason| return .{ .kept = reason },
+        .in_use => |reason| return .{ .kept = .{ .path = sdk_root, .reason = reason } },
     };
+    const staged = (try freeStagingPath(arena, io, sdk_parent)) orelse
+        return .{ .kept = .{ .path = sdk_root, .reason = "earlier removals left too many folders beside it" } };
     try std.Io.Dir.rename(cwd, sdk_root, cwd, staged, io);
-    const left = try deleteSdkFiles(arena, io, staged, manifest);
+    const left = deleteSdkFiles(arena, io, staged, manifest) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => return .{ .kept = .{ .path = staged, .reason = try std.fmt.allocPrint(arena, "{t}; the next install finishes removing it", .{err}) } },
+    };
     if (left) |rel| {
         std.Io.Dir.rename(cwd, staged, cwd, sdk_root, io) catch return .{ .removed = .{ .bytes = bytes, .left = staged } };
         return .{ .removed = .{ .bytes = bytes, .left = try std.fs.path.join(arena, &.{ sdk_root, rel }) } };
@@ -898,22 +903,62 @@ fn removeSdk(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, sdk_root:
     return .{ .removed = .{ .bytes = bytes, .left = null } };
 }
 
+fn freeStagingPath(arena: std.mem.Allocator, io: std.Io, sdk_parent: []const u8) !?[]const u8 {
+    var attempt: usize = 1;
+    while (attempt <= 100) : (attempt += 1) {
+        const name = if (attempt == 1) sdk_removing_name else try std.fmt.allocPrint(arena, "{s}-{d}", .{ sdk_removing_name, attempt });
+        const path = try std.fs.path.join(arena, &.{ sdk_parent, name });
+        std.Io.Dir.cwd().access(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return path,
+            else => |e| return e,
+        };
+    }
+    return null;
+}
+
+fn finishStagedSdks(arena: std.mem.Allocator, io: std.Io, sdk_parent: []const u8) ![]const SdkKept {
+    var names: std.ArrayList([]const u8) = .empty;
+    var kept: std.ArrayList(SdkKept) = .empty;
+    list: {
+        var dir = std.Io.Dir.cwd().openDir(io, sdk_parent, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => break :list,
+            else => {
+                try kept.append(arena, .{ .path = sdk_parent, .reason = try std.fmt.allocPrint(arena, "{t}", .{err}) });
+                break :list;
+            },
+        };
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch |err| {
+            try kept.append(arena, .{ .path = sdk_parent, .reason = try std.fmt.allocPrint(arena, "{t}", .{err}) });
+            break :list;
+        }) |entry| {
+            if (std.mem.startsWith(u8, entry.name, sdk_removing_name)) try names.append(arena, try arena.dupe(u8, entry.name));
+        }
+    }
+    for (names.items) |name| {
+        const staged = try std.fs.path.join(arena, &.{ sdk_parent, name });
+        const reason = finishStagedSdk(arena, io, staged) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => try std.fmt.allocPrint(arena, "{t}", .{err}),
+        };
+        if (reason) |why| try kept.append(arena, .{ .path = staged, .reason = why });
+    }
+    return kept.items;
+}
+
 fn finishStagedSdk(arena: std.mem.Allocator, io: std.Io, staged: []const u8) !?[]const u8 {
     const cwd = std.Io.Dir.cwd();
-    const stat = cwd.statFile(io, staged, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => |e| return e,
-    };
-    if (stat.kind != .directory) return try std.fmt.allocPrint(arena, "{s} is not a folder an installer wrote", .{staged});
+    const stat = try cwd.statFile(io, staged, .{ .follow_symlinks = false });
+    if (stat.kind != .directory) return "it is not a folder an installer wrote";
     const manifest = readSdkManifest(arena, io, staged) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => {
-            cwd.deleteDir(io, staged) catch return try std.fmt.allocPrint(arena, "{s} holds files the SDK did not install", .{staged});
+            cwd.deleteDir(io, staged) catch return "it holds files the SDK did not install";
             return null;
         },
     };
-    if (try deleteSdkFiles(arena, io, staged, manifest)) |_|
-        return try std.fmt.allocPrint(arena, "{s} holds files the SDK did not install", .{staged});
+    if (try deleteSdkFiles(arena, io, staged, manifest)) |_| return "it holds files the SDK did not install";
     return null;
 }
 
