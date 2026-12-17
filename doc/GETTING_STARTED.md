@@ -129,8 +129,9 @@ The 0.17.0 and 0.18.0 install scripts switched such an install to
 `install.ps1` and `metacodes update`), and otherwise the first start, copies
 back what `~/.metacodes` lacks from `<prefix>/state`: the sign-in, settings,
 sessions it does not have, history and the TinyKG store. Nothing in
-`~/.metacodes` is replaced, `<prefix>/state` is left in place, and one line
-says what came back.
+`~/.metacodes` is replaced except a `models.toml` that is byte-for-byte the
+bundled default; an edited `models.toml` is kept. `<prefix>/state` is left in
+place, and one line says what came back.
 See [Local configuration](LOCAL_CONFIG.md#where-the-file-is) for the Windows
 paths.
 
