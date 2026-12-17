@@ -1677,6 +1677,106 @@ test "an install that drops the SDK keeps a folder it cannot read and still inst
     try testing.expectEqualStrings("0.4.0", (try readUnitManifest(arena, testing.io, prefix)).release.version);
 }
 
+test "a removal that fails after the rename names the folder it left, and the next install finishes it" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .sdk = .{ .install = try sdkBundle(&fixture, arena, "bundle") }, .self_check = false }, &log.writer);
+    const lib = try fixture.path(arena, "opt/mc/sdk/agentcore/lib/libagentcore.a");
+    const staged_lib = try fixture.path(arena, "opt/mc/sdk/.agentcore-removing/lib/libagentcore.a");
+    try chflags(arena, "uchg", lib);
+    defer chflags(arena, "nouchg", staged_lib) catch {};
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.4.0", &unit_files), .{ .prefix = prefix, .upgrade = true, .sdk = .drop, .verbose = true, .self_check = false }, &log.writer);
+    try testing.expectEqualStrings("0.4.0", (try readUnitManifest(arena, testing.io, prefix)).release.version);
+    try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(arena, "kept the AgentCore SDK in {s}: ", .{try fixture.path(arena, "opt/mc/sdk/.agentcore-removing")})) != null);
+    try testing.expect(!sdkRemains(&fixture));
+
+    try chflags(arena, "nouchg", staged_lib);
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, try fixture.path(arena, "unit"), .{ .prefix = prefix, .upgrade = true, .sdk = .drop, .verbose = true, .self_check = false }, &log.writer);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk", .{}));
+}
+
+fn chflags(arena: std.mem.Allocator, flag: []const u8, path: []const u8) !void {
+    const result = try std.process.run(arena, testing.io, .{ .argv = &.{ "/usr/bin/chflags", flag, path } });
+    if (result.term != .exited or result.term.exited != 0) return error.ChflagsFailed;
+}
+
+test "a removal an earlier install could not finish does not stop this one from removing the SDK" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .sdk = .{ .install = try sdkBundle(&fixture, arena, "bundle") }, .self_check = false }, &log.writer);
+    try fixture.tmp.dir.createDirPath(testing.io, "opt/mc/sdk/.agentcore-removing");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "opt/mc/sdk/.agentcore-removing/notes.txt", .data = "mine" });
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.4.0", &unit_files), .{ .prefix = prefix, .upgrade = true, .sdk = .drop, .verbose = true, .self_check = false }, &log.writer);
+    try testing.expect(!sdkRemains(&fixture));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk/agentcore", .{}));
+    try fixture.tmp.dir.access(testing.io, "opt/mc/sdk/.agentcore-removing/notes.txt", .{});
+    try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(arena, "kept the AgentCore SDK in {s}: ", .{try fixture.path(arena, "opt/mc/sdk/.agentcore-removing")})) != null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "removed the AgentCore SDK a previous install left in ") != null);
+    var sdk_dir = try fixture.tmp.dir.openDir(testing.io, "opt/mc/sdk", .{ .iterate = true });
+    defer sdk_dir.close(testing.io);
+    var it = sdk_dir.iterate();
+    var entries: usize = 0;
+    while (try it.next(testing.io)) |_| entries += 1;
+    try testing.expectEqual(@as(usize, 1), entries);
+}
+
+test "an install that drops the SDK keeps it while a program from it runs" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    const bundle = try sdkBundle(&fixture, arena, "bundle");
+    const sleep_bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, "/bin/sleep", arena, .limited(16 << 20));
+    try fixture.tmp.dir.createDirPath(testing.io, "bundle/bin");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "bundle/bin/sleep", .data = sleep_bytes, .flags = .{ .permissions = .executable_file } });
+    var manifest = try readSdkManifest(arena, testing.io, bundle);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(sleep_bytes, &digest, .{});
+    var files: std.ArrayList(FileEntry) = .empty;
+    try files.appendSlice(arena, manifest.files);
+    try files.append(arena, .{ .path = "bin/sleep", .sha256 = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) });
+    manifest.files = files.items;
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "bundle/manifest.json", .data = try std.json.Stringify.valueAlloc(arena, .{ .schema_version = 1, .name = sdk_name, .files = manifest.files }, .{}) });
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .sdk = .{ .install = bundle }, .self_check = false }, &log.writer);
+    const program = try fixture.path(arena, "opt/mc/sdk/agentcore/bin/sleep");
+    try std.Io.Dir.cwd().setFilePermissions(testing.io, program, .executable_file, .{});
+    var child = std.process.spawn(testing.io, .{ .argv = &.{ program, "60" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return error.SkipZigTest;
+    defer child.kill(testing.io);
+    const sdk_root = try fixture.path(arena, "opt/mc/sdk/agentcore");
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        if ((try @import("platform").process_scan.listUnder(arena, testing.io, sdk_root)).len > 0) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(10), .awake);
+    }
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.4.0", &unit_files), .{ .prefix = prefix, .upgrade = true, .sdk = .drop, .verbose = true, .self_check = false }, &log.writer);
+    try testing.expect(sdkRemains(&fixture));
+    try fixture.tmp.dir.access(testing.io, "opt/mc/sdk/agentcore/bin/sleep", .{});
+    try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(arena, "kept the AgentCore SDK in {s}: ", .{sdk_root})) != null);
+}
+
 test "an install that drops the SDK leaves a linked SDK folder and its target alone" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

@@ -145,7 +145,7 @@ pub fn openUnder(arena: std.mem.Allocator, io: std.Io, root: []const u8, files: 
     switch (native_os) {
         .linux => return openUnderLinux(arena, io, root),
         .macos, .windows => {
-            for (files) |file| {
+            for (try librariesFirst(arena, files)) |file| {
                 if (try heldOpenByOthers(file)) return .{ .pid = 0, .path = file };
             }
             return null;
@@ -193,22 +193,37 @@ fn linuxMapUnder(arena: std.mem.Allocator, io: std.Io, pid: Pid, root: []const u
     if (fd < 0) return null;
     defer pfs.close(fd);
     const scratch = std.heap.page_allocator;
-    var maps: std.ArrayList(u8) = .empty;
-    defer maps.deinit(scratch);
-    var chunk: [16 * 1024]u8 = undefined;
-    while (maps.items.len < 64 << 20) {
-        const n = std.c.read(fd, &chunk, chunk.len);
-        if (n < 0) return null;
-        if (n == 0) break;
-        try maps.appendSlice(scratch, chunk[0..@intCast(n)]);
-    }
-    var lines = std.mem.splitScalar(u8, maps.items, '\n');
+    const maps = try readProcFile(scratch, fd, 64 << 20) orelse return null;
+    defer scratch.free(maps);
+    var lines = std.mem.splitScalar(u8, maps, '\n');
     while (lines.next()) |line| {
         const slash = std.mem.indexOfScalar(u8, line, '/') orelse continue;
         const named = withoutDeletedSuffix(line[slash..]);
         if (isUnder(root, named)) return try arena.dupe(u8, named);
     }
     return null;
+}
+
+fn readProcFile(scratch: std.mem.Allocator, fd: c_int, limit: usize) Error!?[]u8 {
+    const pfs = @import("fs.zig");
+    var data: std.ArrayList(u8) = .empty;
+    errdefer data.deinit(scratch);
+    var chunk: [16 * 1024]u8 = undefined;
+    while (data.items.len < limit) {
+        const n = pfs.read(fd, &chunk);
+        if (n < 0) {
+            data.deinit(scratch);
+            return null;
+        }
+        if (n == 0) break;
+        try data.appendSlice(scratch, chunk[0..@intCast(n)]);
+    }
+    return try data.toOwnedSlice(scratch);
+}
+
+fn librariesFirst(arena: std.mem.Allocator, files: []const [:0]const u8) error{OutOfMemory}![]const [:0]const u8 {
+    _ = arena;
+    return files;
 }
 
 fn heldOpenMacos(path: [*:0]const u8) error{ScanFailed}!bool {
@@ -536,6 +551,47 @@ test "listUnder finds a child running from a prefix, with its parent, and termin
     try testing.expect(!alive(child_pid));
     _ = try child.wait(testing.io);
     try testing.expect(!alive(child_pid));
+}
+
+test "a procfs read goes to the end of the file; a read error or a file past the limit fails the scan" {
+    if (is_windows) return error.SkipZigTest;
+    const pfs = @import("fs.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "maps", .data = "0123456789" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const maps = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/maps", .{root}, 0);
+    defer testing.allocator.free(maps);
+    const dir = try testing.allocator.dupeZ(u8, root);
+    defer testing.allocator.free(dir);
+
+    const whole = pfs.open(maps.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expect(whole >= 0);
+    const bytes = (try readProcFile(testing.allocator, whole, 64)).?;
+    defer testing.allocator.free(bytes);
+    pfs.close(whole);
+    try testing.expectEqualStrings("0123456789", bytes);
+
+    const long = pfs.open(maps.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expect(long >= 0);
+    defer pfs.close(long);
+    try testing.expectError(error.ScanFailed, readProcFile(testing.allocator, long, 4));
+
+    const unreadable = pfs.open(dir.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expect(unreadable >= 0);
+    defer pfs.close(unreadable);
+    try testing.expectError(error.ScanFailed, readProcFile(testing.allocator, unreadable, 64));
+}
+
+test "the open-file check looks at shared libraries first" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const files = [_][:0]const u8{ "/sdk/include/agentcore.h", "/sdk/lib/libagentcore.a", "/sdk/lib/libagentcore.dylib", "/sdk/bin/rg", "/sdk/lib/libagentcore.so", "/sdk/lib/agentcore.dll" };
+    const ordered = try librariesFirst(arena_state.allocator(), &files);
+    const expected = [_][]const u8{ "/sdk/lib/libagentcore.dylib", "/sdk/lib/libagentcore.so", "/sdk/lib/agentcore.dll", "/sdk/include/agentcore.h", "/sdk/lib/libagentcore.a", "/sdk/bin/rg" };
+    try testing.expectEqual(expected.len, ordered.len);
+    for (expected, ordered) |want, got| try testing.expectEqualStrings(want, got);
 }
 
 test "heldOpenByOthers sees a child holding a file, not this process, and nobody once it exits" {
