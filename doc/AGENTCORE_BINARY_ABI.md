@@ -4809,8 +4809,9 @@ session with no `base_url`, which defaults to it — or a route with a stored
 Metask catalog) binds the `metask` dialect and loads its Metask catalog at
 creation without calling `set_route`. A `set_route` to such a route without
 `dialect` binds it by the same rule, so adding a search backend keeps the
-dialect and the catalog; a `dialect` the Host names is used as given. The
-catalog is refreshed before runs and on `set_route` when its generation
+dialect and the catalog; a `dialect` the Host names is used as given. A Host
+that wants no dialect on such a route passes `"dialect":{}`, which clears the
+`metask` dialect and its catalog. The catalog is refreshed before runs and on `set_route` when its generation
 changes, and cleared when leaving the `metask` dialect.
 
 A route whose `base_url` is the model gateway of the stored Metask sign-in
