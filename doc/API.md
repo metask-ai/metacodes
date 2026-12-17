@@ -1925,7 +1925,7 @@ Rust TUI shows a startup notice that says why; the Zig runtime writes a warning
 to its log, which a default run does not show (the default log level is `err`;
 `--verbose` shows it). The mode is chosen once, when the session
 starts: a settings reload (for example `/add-dir` or a working-root change)
-keeps the mode in force. The AgentCore C ABI is unchanged:
+keeps the mode in force. The AgentCore C ABI's default is unchanged:
 `permission_mode_code` 1 is still `default`, and an explicit `default` (from
 `--permission default`, `/mode default` or the ABI) asks as before.
 

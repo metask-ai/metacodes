@@ -46,8 +46,9 @@ empty `### Migration`.
 
 - A Host that offers `auto` no longer receives permission prompts under it
   after upgrading, for host and MCP Tools or for built-in `Write`, `Edit` and
-  `Bash`. To keep the prompts, use `default` or `accept_edits` instead, or pass
-  `ask` rules for those Tools.
+  `Bash` commands that are not read-only. To keep every prompt, use `default`;
+  `accept_edits` keeps them too, except for `Write` and `Edit` inside the
+  Workspace root. Or pass `ask` rules for those Tools.
 
 ### Changed
 
@@ -57,11 +58,12 @@ empty `### Migration`.
   whatever their size.
 
 - `auto` (code 3) runs every Tool without a prompt: built-in `Write`, `Edit`
-  and `Bash` as well as host and MCP Tools (#1516). Before, `auto` asked for
-  those calls as `default` does, so a Host received a permission prompt for
-  each of them. Deny and ask rules, protected paths, the credential-store guard
-  and the Host's own policy still decide first, and `default` (code 1) and
-  `accept_edits` (code 2) still ask for host and MCP Tools
+  and `Bash` commands that are not read-only as well as host and MCP Tools
+  (#1516). Before, `auto` asked for those calls as `default` does, so a Host
+  received a permission prompt for each of them. Deny and ask rules, protected
+  paths, the credential-store guard and the Host's own policy still decide
+  first, and `default` (code 1) and `accept_edits` (code 2) still ask for host
+  and MCP Tools
   ([doc/AGENTCORE_BINARY_ABI.md](../doc/AGENTCORE_BINARY_ABI.md)).
 
 ## 0.22.0 — 2026-12-13
