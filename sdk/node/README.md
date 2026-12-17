@@ -109,8 +109,15 @@ Call `session.pollEvents()` while idle to deliver worker changes in order.
 every event of a Run arrives before its promise settles. `result.text` is the
 final answer rebuilt from the `output_segment_*` events. The event vocabulary
 is listed in [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
-`session.abort()` stops the active run; `session.submit(text)` adds user input
-to it. `session.updateCredential(apiKey)` replaces the provider key in place,
+`session.abort()` stops the active run; a stream's `abort()` stops only the run
+that stream started and does nothing once that run has ended or when the
+session refused to start it. A run starts natively at the next turn of the
+event loop, so an abort in the same synchronous code as `run()` or `stream()`
+ends it `aborted` before it starts: it has no events (no `run_state`), `turns`
+is 0 and `transcriptOutcome` is `none`. An abort that arrives later but before
+the run's first request still ends it `aborted` without a request, after its
+`run_state` `starting` event. `session.submit(text)` adds
+user input to the active run. `session.updateCredential(apiKey)` replaces the provider key in place,
 also during a run and from inside a tool or handler: every request sent
 afterwards (the run's next turn, a retry) carries it, and a request already
 sent keeps the old one. `session.rewindToUserMessage(position)` edits and
