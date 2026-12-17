@@ -228,6 +228,7 @@ const Host = struct {
     fn create(session: *AgentSession, state: *State) error{OutOfMemory}!*Host {
         const self = try allocator.create(Host);
         self.* = .{ .session = session, .state = state, .permission = session.permission_ctx.scopedDerive(null) };
+        self.permission.match_ctx.additional_dirs = &.{};
         return self;
     }
 
@@ -513,4 +514,47 @@ test "a teamwork seat decides with the Session's own permission override, not th
     try std.testing.expectEqual(@as(usize, 0), run_decider.calls_after_release);
     try std.testing.expectEqual(@as(usize, 1), session_decider.calls);
     try std.testing.expect(view.seat.permission_ctx != &session.permission_ctx);
+}
+
+test "a teamwork Host keeps no Session directory set that set_additional_directories can free after prepare" {
+    const agent_session = @import("metacodes-session").core.agent_session;
+    const permission = @import("metacodes-guard").permission_root;
+    const seats = @import("metacodes-teamwork").drivers.metacodes;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "first");
+    try tmp.dir.createDirPath(std.testing.io, "second");
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const runtime = try agent_session.AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{"Read"} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = root, .shell = .unrestricted },
+        .allowed_tools = &.{"Read"},
+    });
+    defer session.destroy() catch unreachable;
+    const first = try std.fs.path.join(std.testing.allocator, &.{ root, "first" });
+    defer std.testing.allocator.free(first);
+    const second = try std.fs.path.join(std.testing.allocator, &.{ root, "second" });
+    defer std.testing.allocator.free(second);
+    try session.setAdditionalDirectories(&.{first});
+    try std.testing.expectEqual(@as(usize, 1), session.permission_ctx.match_ctx.additional_dirs.len);
+
+    var state: State = .{};
+    defer state.deinit();
+    const host = try Host.create(session, &state);
+    defer host.destroy();
+    try session.setAdditionalDirectories(&.{second});
+
+    const view = host.appHost().view();
+    try std.testing.expectEqual(@as(usize, 0), view.seat.permission_ctx.match_ctx.additional_dirs.len);
+    const seat_dirs = [_][]const u8{root};
+    const sandbox: @import("metacodes-guard").sandbox.config.SandboxSettings = .{};
+    const seat = seats.seatPermission(view.seat.permission_ctx, root, root, &seat_dirs, &sandbox);
+    try std.testing.expectEqual(@as(usize, 1), seat.match_ctx.additional_dirs.len);
+    try std.testing.expectEqualStrings(root, seat.match_ctx.additional_dirs[0]);
+    _ = permission.checkPermission(&seat, "Read", "{\"file_path\":\"a.txt\"}");
 }
