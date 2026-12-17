@@ -143,6 +143,30 @@ fn picker_120x40() {
 }
 
 #[test]
+fn the_key_line_shows_on_short_and_narrow_terminals() {
+    for (w, h) in [(30u16, 24u16), (24, 24), (36, 24), (80, 15), (80, 12)] {
+        let mut d = opened("", w, h);
+        ctrl_o(&mut d);
+        let rendered = screen(&d);
+        assert_screen_width(&rendered, w as usize);
+        assert!(rendered.contains("esc cancel"), "{w}x{h}\n{rendered}");
+        assert!(rendered.contains("4/12"), "{w}x{h}\n{rendered}");
+        assert!(rendered.contains("Search:"), "{w}x{h}\n{rendered}");
+        let overlay = metacodes_tui::view::overlay_lines(&d.state, w).unwrap();
+        assert!(
+            overlay.len() < usize::from(h),
+            "{w}x{h}: {} lines",
+            overlay.len()
+        );
+        for _ in 0..12 {
+            d.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+            let rendered = screen(&d);
+            assert!(rendered.contains("esc cancel"), "{w}x{h}\n{rendered}");
+        }
+    }
+}
+
+#[test]
 fn picker_filtered_k3_80x24() {
     let mut d = opened("", 80, 24);
     ctrl_o(&mut d);

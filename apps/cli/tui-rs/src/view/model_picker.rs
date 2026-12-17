@@ -829,7 +829,7 @@ fn footer_keys(
     picker: &Picker,
     shown: FooterKeys,
     esc: &str,
-    retryable: bool,
+    scope: Scope,
     cols: usize,
     options: Options<'_>,
 ) -> Vec<Vec<Span<'static>>> {
@@ -842,9 +842,6 @@ fn footer_keys(
                 if open { "enter hide" } else { "enter show all" }.to_string(),
                 dim,
             )]);
-            if options.allow_refresh && retryable {
-                keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
-            }
             keys.push(vec![Span::styled(esc.to_string(), dim)]);
         }
         FooterKeys::Offer { slider } => {
@@ -854,14 +851,11 @@ fn footer_keys(
             } else {
                 keys.push(vec![
                     Span::styled("enter ".to_string(), dim),
-                    Span::styled(format!("[{}]", picker.scope.label()), theme::accent()),
+                    Span::styled(format!("[{}]", scope.label()), theme::accent()),
                 ]);
             }
             if options.show_scope {
                 keys.push(vec![Span::styled("tab scope".to_string(), dim)]);
-            }
-            if options.allow_refresh && retryable {
-                keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
             }
             keys.push(vec![Span::styled(esc.to_string(), dim)]);
             if slider {
@@ -874,16 +868,11 @@ fn footer_keys(
             if options.allow_refresh {
                 if picker.status == Status::Failed {
                     keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
-                } else if picker.status == Status::Ready && !picker.filter.is_empty() {
-                    keys.push(vec![Span::styled(
-                        if retryable {
-                            "ctrl+r retry"
-                        } else {
-                            "ctrl+r refresh"
-                        }
-                        .to_string(),
-                        dim,
-                    )]);
+                } else if picker.status == Status::Ready
+                    && !picker.filter.is_empty()
+                    && !picker.shown_list_note().is_some_and(|n| n.retryable())
+                {
+                    keys.push(vec![Span::styled("ctrl+r refresh".to_string(), dim)]);
                 }
             }
             keys.push(vec![Span::styled(esc.to_string(), dim)]);
@@ -947,14 +936,23 @@ fn footer(
     position: Option<(usize, usize)>,
     options: Options<'_>,
 ) -> Vec<Line<'static>> {
-    let retryable = picker.shown_list_note().is_some_and(|n| n.retryable());
-    let keys = footer_keys(picker, shown, esc_label(picker), retryable, cols, options);
+    let keys = footer_keys(
+        picker,
+        shown,
+        esc_label(picker),
+        picker.scope,
+        cols,
+        options,
+    );
     key_lines(keys, cols, position)
 }
 
 fn key_rows(picker: &Picker, cols: usize, total: usize, options: Options<'_>) -> usize {
     let widest = total.max(picker.offers.len()).max(COUNTER_ROOM);
-    let retryable = picker.shown_list_note().is_some_and(|n| n.retryable());
+    let scope = [Scope::Session, Scope::Global, Scope::Once]
+        .into_iter()
+        .max_by_key(|scope| scope.label().width())
+        .unwrap_or_default();
     let mut most = 1;
     for shown in [
         FooterKeys::Empty,
@@ -962,7 +960,7 @@ fn key_rows(picker: &Picker, cols: usize, total: usize, options: Options<'_>) ->
         FooterKeys::Offer { slider: true },
     ] {
         for esc in [ESC_CLEAR, ESC_FOLD, ESC_CANCEL] {
-            let keys = footer_keys(picker, shown, esc, retryable, cols, options);
+            let keys = footer_keys(picker, shown, esc, scope, cols, options);
             most = most.max(key_lines(keys, cols, Some((widest, widest))).len());
         }
     }
@@ -1005,8 +1003,25 @@ fn sticky_line(picker: &Picker, layout: &Layout, heading: &Row, window: &[Row]) 
     Line::from(spans)
 }
 
-pub fn page_rows(height: u16) -> usize {
-    (height as usize).saturating_sub(14).clamp(3, 18)
+const KEPT_ROWS: usize = 6;
+const FEWEST_PAGE_ROWS: usize = 3;
+const MOST_PAGE_ROWS: usize = 18;
+
+fn fixed_rows(picker: &Picker, cols: usize, options: Options<'_>) -> usize {
+    let chrome = if shows_search(picker) { 4 } else { 0 };
+    let keys = key_rows(picker, cols, picker.offers.len(), options);
+    1 + chrome + control_rows(picker, cols) + keys
+}
+
+pub fn page_rows(picker: &Picker, width: u16, height: u16, options: Options<'_>) -> usize {
+    let fixed = fixed_rows(picker, cols_of(width), options);
+    let height = height as usize;
+    let roomy = height.saturating_sub(KEPT_ROWS + fixed);
+    let fits = height.saturating_sub(1 + fixed);
+    roomy
+        .max(FEWEST_PAGE_ROWS)
+        .min(fits)
+        .clamp(1, MOST_PAGE_ROWS)
 }
 
 pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> {
@@ -1534,6 +1549,95 @@ mod tests {
             }
             assert!(seen.iter().all(|(_, ends)| ends.len() == 1), "{seen:?}");
             assert_same(&format!("window column at {width} columns"), &seen);
+        }
+    }
+
+    #[test]
+    fn cycling_the_scope_keeps_the_height_on_narrow_terminals() {
+        for width in 20..=40u16 {
+            let mut picker = ready_picker();
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                seen.push((
+                    picker.scope.label().to_string(),
+                    shape(&picker, width, false).height,
+                ));
+                picker.on_key(Key::CycleScope);
+            }
+            assert_same(&format!("height at {width} columns"), &seen);
+        }
+    }
+
+    #[test]
+    fn the_key_line_leaves_retrying_to_the_note_except_on_a_failed_list() {
+        use crate::app::openrouter::ListNote;
+        use crate::route::openrouter_listing::Failure;
+        let mut picker = ready_picker();
+        picker.list_note = Some(ListNote::Failed(Failure::Stalled));
+        assert!(picker.shown_list_note().is_some_and(|n| n.retryable()));
+        for _ in 0..12 {
+            let rendered: Vec<String> = lines_with(&picker, 120, Options::standard(false, true))
+                .iter()
+                .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
+            assert!(
+                rendered.iter().any(|l| l.contains("ctrl+r retries")),
+                "{rendered:#?}"
+            );
+            assert!(
+                !rendered.iter().any(|l| l.contains("ctrl+r retry ")),
+                "{rendered:#?}"
+            );
+            assert!(
+                !rendered.iter().any(|l| l.ends_with("ctrl+r retry")),
+                "{rendered:#?}"
+            );
+            picker.on_key(Key::Down);
+        }
+        let mut failed = Picker::open(None, None);
+        failed.adopt(Err("offline".into()));
+        let rendered: Vec<String> = lines_with(&failed, 120, Options::standard(false, true))
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("ctrl+r retry · esc cancel")),
+            "{rendered:#?}"
+        );
+    }
+
+    #[test]
+    fn a_catalog_with_a_long_warning_changes_the_height_once_when_it_loads() {
+        for width in [80, 50] {
+            let mut offers: Vec<Offer> = catalog().into_iter().take(6).collect();
+            offers.push(offer(
+                "w1",
+                "openai",
+                "GPT Warned",
+                effort(
+                    &["low", "high"],
+                    None,
+                    Some("high bills every reasoning token at the output rate, can take several minutes per turn and may be throttled during busy hours"),
+                ),
+            ));
+            let mut picker = Picker::open(Some("g1".into()), None);
+            picker.set_page_rows(3);
+            let loading = shape(&picker, width, false).height;
+            picker.adopt(Ok(offers));
+            let ready = shape(&picker, width, false).height;
+            assert!(ready > loading, "{loading} -> {ready}");
+            picker.on_key(Key::Home);
+            let mut seen = vec![("ready".to_string(), ready)];
+            for _ in 0..8 {
+                let name = picker
+                    .focused_offer()
+                    .map_or_else(String::new, |o| o.display_name.clone());
+                seen.push((name, shape(&picker, width, false).height));
+                picker.on_key(Key::Down);
+            }
+            assert_same(&format!("height at {width} columns"), &seen);
         }
     }
 }

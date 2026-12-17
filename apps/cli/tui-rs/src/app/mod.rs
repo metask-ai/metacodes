@@ -1054,6 +1054,7 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
     state.clock = now;
     let before = state.selection_screen_signature();
     let fx = dispatch_inner(state, event, now);
+    fit_page_rows(state);
     state.normalize_shell();
     let mut fx = settle_offers_first(state, fx);
     if let Some(before) = before
@@ -1064,6 +1065,24 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
         fx.push(Effect::Redraw);
     }
     fx
+}
+
+pub fn fit_page_rows(state: &mut UiState) {
+    use crate::view::model_picker::Options;
+    use crate::view::model_picker::page_rows;
+    let (width, height) = (state.width, state.height);
+    if let Some(picker) = &mut state.picker {
+        let rows = page_rows(picker, width, height, Options::standard(false, true));
+        if rows != picker.page_rows {
+            picker.set_page_rows(rows);
+        }
+    }
+    if let Some(dialog) = &mut state.metask_dialog {
+        let rows = page_rows(&dialog.picker, width, height, Options::login("", true));
+        if rows != dialog.picker.page_rows {
+            dialog.set_page_rows(rows);
+        }
+    }
 }
 
 fn waits_for_offers(effect: &Effect) -> bool {
@@ -1220,12 +1239,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             if state.dialog.is_some() {
                 state.gate.close(now);
             }
-            if let Some(dialog) = &mut state.metask_dialog {
-                dialog.set_page_rows(crate::view::model_picker::page_rows(height));
-            }
-            if let Some(picker) = &mut state.picker {
-                picker.set_page_rows(crate::view::model_picker::page_rows(height));
-            }
+            fit_page_rows(state);
             vec![Effect::Redraw]
         }
         Event::KernelReply { ask, result } => {
@@ -2638,11 +2652,11 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
     }
     let mut picker =
         model_picker::Picker::open_with_remembered(state.offer_in_use.clone(), &remembered);
-    picker.set_page_rows(crate::view::model_picker::page_rows(state.height));
     if !filter.is_empty() {
         picker.on_paste(filter);
     }
     state.picker = Some(picker);
+    fit_page_rows(state);
     openrouter::sync(state);
     let fresh = state
         .offers_refreshed_at
@@ -2822,7 +2836,7 @@ fn model_selected(
             match &mut state.picker {
                 Some(picker) => {
                     picker.notice = Some(format!(
-                        "switch failed ({why}); the previous route is still active"
+                        "previous route still active · switch failed: {why}"
                     ));
                 }
                 None => {

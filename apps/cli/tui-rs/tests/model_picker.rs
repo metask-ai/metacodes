@@ -473,10 +473,13 @@ fn slash_model_opens_the_picker_with_its_argument_as_the_filter() {
         .expect("a refused switch keeps the picker open");
     assert_eq!(
         p.notice.as_deref(),
-        Some("switch failed (NoCredential); the previous route is still active")
+        Some("previous route still active · switch failed: NoCredential")
     );
     let overlay = text(&view::overlay_lines(&d.state, 80).unwrap());
-    assert!(overlay[3].starts_with("  switch failed"), "{overlay:#?}");
+    assert_eq!(
+        overlay[3], "  previous route still active · switch failed: NoCredential",
+        "{overlay:#?}"
+    );
 }
 
 #[test]
@@ -1741,7 +1744,7 @@ fn replying_with_active_notice_fits_inside_80x24_without_clipping_footer() {
     assert!(d.state.is_generating());
     d.event(ctrl_o());
     d.state.picker.as_mut().unwrap().notice =
-        Some("switch failed (NoCredential); the previous route is still active".into());
+        Some("previous route still active · switch failed: NoCredential".into());
 
     let overlay = view::overlay_lines(&d.state, 80).unwrap();
     assert!(overlay.len() <= 23, "overlay too tall: {}", overlay.len());
