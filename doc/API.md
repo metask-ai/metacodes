@@ -1870,7 +1870,7 @@ in one of five ways:
 
 | Class | Settings | How it changes |
 |---|---|---|
-| Idle-mutable | model, route (provider kind, OpenAI protocol, endpoint, auth scheme, dialect, credential and model together), permission mode, imported permission rules, prompt profile, reasoning effort, additional directories | `setModel`, `setRoute`, `setPermissionMode`, `updatePermissionRules`, `setPromptProfile`, `setReasoningEffort`, `setAdditionalDirectories`. Only while idle (`error.SessionBusy` otherwise). Input is validated before the Session changes; on error the previous value stays in force. The next Run uses the new value; a Session that inherits this one's permissions (`inheritPermissions`, #445) decides its next tool call with the new rules and directories, and refuses its own `updatePermissionRules`/`setAdditionalDirectories` (`error.PermissionsInherited`). |
+| Idle-mutable | model, route (provider kind, OpenAI protocol, endpoint, auth scheme, dialect, credential, model and `WebSearch`'s search backend together), permission mode, imported permission rules, prompt profile, reasoning effort, additional directories | `setModel`, `setRoute`, `setPermissionMode`, `updatePermissionRules`, `setPromptProfile`, `setReasoningEffort`, `setAdditionalDirectories`. Only while idle (`error.SessionBusy` otherwise). Input is validated before the Session changes; on error the previous value stays in force. The next Run uses the new value; a Session that inherits this one's permissions (`inheritPermissions`, #445) decides its next tool call with the new rules and directories, and refuses its own `updatePermissionRules`/`setAdditionalDirectories` (`error.PermissionsInherited`). |
 | Live-replaceable | API key (the provider credential) | `updateCredential`, idle or during a Run, from any thread or from the Session's own callbacks; never `error.SessionBusy`, and refused only for a poisoned Session or an invalid candidate. Create and restore apply the same rule to `SessionConfig.api_key` (1 to 16 KiB of printable ASCII; `error.InvalidCredentialByte`, `error.EmptyCredential`, `error.CredentialTooLong`). The candidate is validated and copied before anything changes; a refusal keeps the previous credential. A request reads the credential when it is sent (once it holds its connection slot), so every request sent after the call returns uses the new credential, retries, tool providers built earlier and requests still waiting for a connection included; one already sent keeps the old one. See [Credential updates](AGENTCORE_BINARY_ABI.md#credential-updates). |
 | Runtime generation | built-in tool set, static and process plugins, provider dialects | `RuntimeHost.replace`. Sessions created afterwards use the new generation; existing Sessions stay on theirs. To move a Session, persist it and restore it with `createRestoredSession` on the new generation. |
 | Fixed at create | workspace root/home/state root/shell, artifact store, run journal | Create a new Session, restoring the conversation from a checkpoint or transcript. |
@@ -1925,8 +1925,8 @@ Rust TUI shows a startup notice that says why; the Zig runtime writes a warning
 to its log, which a default run does not show (the default log level is `err`;
 `--verbose` shows it). The mode is chosen once, when the session
 starts: a settings reload (for example `/add-dir` or a working-root change)
-keeps the mode in force. The AgentCore C ABI is unchanged:
-`permission_mode_code` 0 is still `default`, and an explicit `default` (from
+keeps the mode in force. The AgentCore C ABI's default is unchanged:
+`permission_mode_code` 1 is still `default`, and an explicit `default` (from
 `--permission default`, `/mode default` or the ABI) asks as before.
 
 Shift+Tab cycles `default` → `acceptEdits` → `bypassPermissions` → `default`
@@ -2340,7 +2340,8 @@ leaving every Host to rebuild them:
   onto a route the Host's provider control plane bound, as the CLI's
   `/model` commit does (`App.bindCommittedSelection`). `Route.binding` is
   what the Session sends with (`AgentSession.Route`: provider kind, OpenAI
-  protocol, auth scheme, dialect, credential, model, base URL); the rest
+  protocol, auth scheme, dialect, credential, model, base URL, and
+  `web_search`, the search backend `WebSearch` uses, #1551); the rest
   says who the route is (`provider_id`, `channel_id`, `protocol`,
   `offer_id`, `credential_ref`, `scope`). `AgentSession.setRoute` swaps
   them together while idle, so no request goes out on a mix of the two
@@ -2349,8 +2350,10 @@ leaving every Host to rebuild them:
   never dropped. An accepted route is journaled as `config_changed`
   `{"model":...}` (the route's model) and then `{"route":{...}}`, as the
   CLI does, before its `command_result`; the credential is in neither. A
-  refused route (an invalid model or credential, a busy or poisoned
-  Session) changes nothing and journals no `config_changed`. Later
+  refused route (an invalid model or credential, a search backend that is
+  invalid or on another origin without its own key and model, a busy or
+  poisoned Session) changes nothing and journals no `config_changed`. The
+  journal never carries the search backend's key either. Later
   `set_model` names resolve for the new provider kind, and a teammate the
   Session spawns afterwards runs on its route (`TeammateSpawn.lead_route`,
   which `InheritLead` applies).

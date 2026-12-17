@@ -554,6 +554,17 @@ pub const ProviderKind = enum { anthropic, openai, gemini, bedrock };
 pub const WebSearchRoute = struct {
     url: []const u8,
     model: []const u8,
+    source: Source = .same_offer,
+
+    pub const Source = union(enum) {
+        same_offer,
+        backend: Backend,
+    };
+
+    pub const Backend = struct {
+        api_key: ?[]const u8 = null,
+        auth_scheme: ?@import("provider/credential.zig").AuthScheme = null,
+    };
 };
 
 pub const OpenAIProtocol = enum {

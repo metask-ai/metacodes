@@ -223,6 +223,12 @@ declaration outranks the built-in model-family table, its limits outrank
 its source and the limits in effect. An image Run for a model nothing covers is refused as
 `IMAGE_INPUT_CAPABILITY_UNKNOWN` (29), distinct from `IMAGE_INPUT_UNSUPPORTED`
 (28).
+`session_control->set_route` takes an optional `web_search` object, the
+search backend the built-in `WebSearch` tool sends its request to (an
+Anthropic Messages endpoint, with its own model and key unless it is on the
+route's origin); with it every provider offers `WebSearch`, and `describe`
+reports it without the key. The Node `webSearch` and Python `web_search`
+Session options and the Zig `SetRouteRequest` write it.
 The `goal` table gives a Session one objective with an optional token budget:
 `get` writes it as JSON, `set` replaces it, `update` changes objective, budget
 and status together or not at all, and `clear` removes it. A

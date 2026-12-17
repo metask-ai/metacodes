@@ -400,6 +400,26 @@ provider 都生效。`Provider.imageInput(model_override)` 返回 `{supported, s
 按不支持拒绝，但与"已知不支持"区分开。`setModel` 重建 provider 时沿用 Session 的
 `auth_scheme` 与这份声明。
 
+### 联网搜索后端
+
+`SessionConfig.web_search` 与 `Route.web_search`（`?agent_session.WebSearchBackend`，
+`{base_url, model, api_key, auth_scheme}`）给内置 `WebSearch` 一个自己的搜索后端（#1551）：
+`base_url` 是完整的 Anthropic Messages 端点，须为 https 或只指向本机的 http。配了后端，任何
+provider 的 Session（OpenAI Chat Completions、Responses、Gemini、Bedrock 以及 Anthropic）都
+提供 `WebSearch`，搜索请求发到后端；没配时 Anthropic Session 在自己的路由上搜索，其他 provider
+的 Session 照旧不提供它。后端与路由同源（scheme 与 host 不区分大小写，写出的默认端口等于不写；
+没有 `base_url` 的路由按它实际使用的端点算）时，`model` 可省略，跟随 Session 当前模型（含
+`setModel`）；`api_key` 可省略，复用路由凭据和路由的 `auth_scheme`，随 `updateCredential` 一起更新。
+不同源时两者都必须给出，否则创建或 `setRoute` 以 `error.WebSearchCredentialRequired` /
+`error.WebSearchModelRequired` 失败，Session 保持原状；其余校验失败是
+`error.InvalidWebSearchEndpoint`、`error.InvalidWebSearchModel`（`model` 为空、不是 UTF-8 或超过 1 MiB，与 C ABI 的 `MAX_METADATA_STRING_BYTES_V1` 相同）、`error.InvalidWebSearchCredential`，
+`checkWebSearchBackend` 可在调用前做同样的检查。`setRoute` 的错误集
+`RouteMutationError` 因此并入了 `WebSearchBackendError`（上面五个错误，只增不减）：对它做穷尽
+`switch` 的嵌入方要为这五个错误补分支，用 `else` 分支的不受影响；C ABI 不变。自带 key 而不写 `auth_scheme` 时，按 Messages
+client 的缺省方式（`authorization: Bearer`）发送。后端随路由一起替换：不带 `web_search` 的
+`setRoute` 会清除它，自带的 key 在替换和销毁时清零；`webSearchBackend()` 返回当前配置（借用）。
+后端不进 checkpoint 和 transcript。子代理暂不使用后端：Anthropic 主路由配了后端时，子代理仍在 Anthropic 路由本身上搜索；其他路由上子代理没有 `WebSearch`。两种情况都在后续一起补上。
+
 ### Session 范围的权限与 transcript 持久化
 
 权限与工作区跟着 Session 走：`SessionConfig` 的 `workspace`（root/home/state_root/

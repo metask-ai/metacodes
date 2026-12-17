@@ -48,6 +48,14 @@ pub const RouteRequest = struct {
     model: []const u8,
     auth_scheme: ?[]const u8 = null,
     dialect: ?Dialect = null,
+    web_search: ?WebSearchRequest = null,
+};
+
+pub const WebSearchRequest = struct {
+    base_url: []const u8,
+    model: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    auth_scheme: ?[]const u8 = null,
 };
 
 const signed_prefix = "signed:";
@@ -64,9 +72,49 @@ pub fn parseRoute(arena: std.mem.Allocator, request_json: []const u8, failure: *
     return provider.parse(RouteRequest, arena, request_json, failure);
 }
 
+pub fn webSearchBackend(
+    request: RouteRequest,
+    kind: types.ProviderKind,
+    openai_protocol: types.OpenAIProtocol,
+    base_url: ?[]const u8,
+    failure: *Failure,
+) Error!?agent_session.WebSearchBackend {
+    const search = request.web_search orelse return null;
+    if (search.api_key) |key| if (key.len > wire.MAX_CREDENTIAL_BYTES_V1)
+        return auth.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the web_search backend's api_key exceeds an AgentCore ABI v1 limit");
+    if (search.model) |model| if (model.len > wire.MAX_METADATA_STRING_BYTES_V1)
+        return auth.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the web_search backend's model exceeds an AgentCore ABI v1 limit");
+    const auth_scheme = if (search.auth_scheme) |scheme_text| parseAuthScheme(scheme_text) orelse
+        return provider.invalid(failure, "invalid_auth_scheme", &.{.{ .key = "auth_scheme", .value = scheme_text }}) else null;
+    const backend = agent_session.WebSearchBackend{
+        .base_url = search.base_url,
+        .model = search.model,
+        .api_key = search.api_key,
+        .auth_scheme = auth_scheme,
+    };
+    agent_session.checkWebSearchBackend(kind, openai_protocol, base_url, backend) catch |err| return webSearchRefusal(failure, err);
+    return backend;
+}
+
+fn webSearchRefusal(failure: *Failure, err: agent_session.WebSearchBackendError) Error {
+    return switch (err) {
+        error.InvalidWebSearchEndpoint => provider.invalid(failure, "invalid_web_search", &.{.{ .key = "field", .value = "base_url" }}),
+        error.InvalidWebSearchModel => provider.invalid(failure, "invalid_web_search", &.{.{ .key = "field", .value = "model" }}),
+        error.InvalidWebSearchCredential => provider.invalid(failure, "invalid_web_search", &.{.{ .key = "field", .value = "api_key" }}),
+        error.WebSearchCredentialRequired => provider.invalid(failure, "web_search_credential_required", &.{}),
+        error.WebSearchModelRequired => provider.invalid(failure, "web_search_model_required", &.{}),
+    };
+}
+
 pub fn applyRoute(session: *AgentSession, route: agent_session.Route, failure: *Failure) Error!void {
     session.setRoute(route) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
+        error.InvalidWebSearchEndpoint,
+        error.InvalidWebSearchModel,
+        error.InvalidWebSearchCredential,
+        error.WebSearchCredentialRequired,
+        error.WebSearchModelRequired,
+        => |search_err| webSearchRefusal(failure, @errorCast(search_err)),
         error.SessionBusy => auth.refuse(failure, wire.STATUS_BUSY, "the route changes only while the session is idle"),
         error.InvalidSessionState => auth.refuse(failure, wire.STATUS_INVALID_STATE, "the session can no longer be used"),
         error.InvalidModel => provider.invalid(failure, "invalid_model", &.{}),
@@ -103,7 +151,32 @@ fn writeRouteFields(out: *Writer, request: RouteRequest) !void {
         try out.optionalString(if (dialect.request_profile) |profile| @tagName(profile) else null);
         try out.raw("}");
     } else try out.raw("null");
+    try out.raw(",\"web_search\":");
+    if (request.web_search) |search| {
+        try writeWebSearch(out, .{ .base_url = search.base_url, .model = search.model, .api_key = search.api_key }, search.auth_scheme);
+    } else try out.raw("null");
     try out.raw("}");
+}
+
+pub fn writeWebSearch(out: *Writer, backend: agent_session.WebSearchBackend, auth_scheme: ?[]const u8) !void {
+    try out.raw("{\"base_url\":");
+    try out.string(backend.base_url);
+    try out.raw(",\"model\":");
+    try out.optionalString(backend.model);
+    try out.raw(",\"auth_scheme\":");
+    try out.optionalString(auth_scheme);
+    try out.raw(",\"credential\":");
+    try out.string(if (backend.api_key == null) "route" else "own");
+    try out.raw("}");
+}
+
+pub fn authSchemeText(arena: std.mem.Allocator, scheme: ?AuthScheme) error{OutOfMemory}!?[]const u8 {
+    return switch (scheme orelse return null) {
+        .bearer => "bearer",
+        .api_key_header => |name| try std.fmt.allocPrint(arena, "header:{s}", .{name}),
+        .custom_header => |custom| try std.fmt.allocPrint(arena, "header:{s}:{s}", .{ custom.name, custom.value_prefix }),
+        .signed_adapter => |name| try std.fmt.allocPrint(arena, "{s}{s}", .{ signed_prefix, name }),
+    };
 }
 
 const DirectoriesRequest = struct {
