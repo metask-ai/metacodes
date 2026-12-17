@@ -629,6 +629,7 @@ fn test_run_options() -> metacodes_tui::app::run::RunOptions {
         add_dirs: Vec::new(),
         newline: None,
         first_choice_allowed: false,
+        recovered: None,
     }
 }
 

@@ -51,6 +51,7 @@ pub struct RunOptions {
     pub add_dirs: Vec<String>,
     pub newline: Option<crate::term::newline::Newline>,
     pub first_choice_allowed: bool,
+    pub recovered: Option<String>,
 }
 
 enum Incoming {
@@ -493,6 +494,9 @@ pub fn prepare_state<K: Kernel>(
         state
             .transcript
             .push(crate::transcript::CellKind::ResultWarn, &notice);
+    }
+    if let Some(text) = options.recovered.as_deref() {
+        super::startup::push_recovered_notice(&mut state, text);
     }
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);

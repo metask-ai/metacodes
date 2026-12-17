@@ -12,7 +12,9 @@ install: its own state root (default <dir>/state), kernels, TinyKG and, with
 --sdk, the AgentCore SDK under <dir>/sdk/agentcore. --link writes a launcher
 into a directory on PATH. Ends with the installed `doctor --strict`.
 A release install prints only its version, how to run it, whether
---shared-state moved earlier state, and on a failed self-check the file
+--shared-state moved earlier state, what it copied back from <dir>/state
+into the home .metacodes directory an earlier script switched to (one line;
+--verbose lists the entries), and on a failed self-check the file
 holding the doctor's report. An install from a
 checkout (--checkout) also prints the files, state root, update source,
 launcher and "doctor: ok"; --verbose prints all of that and the doctor's

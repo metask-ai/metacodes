@@ -30,6 +30,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const is_windows = builtin.os.tag == .windows;
 const state_root = @import("metacodes-base").util.state_root;
+const state_recovery = @import("metacodes-base").app.state_recovery;
 const util_fs = @import("metacodes-base").util.fs;
 const release_source = @import("release_source.zig");
 const launcher_script = @import("metacodes-base").app.launcher;
@@ -315,6 +316,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
 
     if (sdk_manifest) |sdk| outcome.sdk = try installSdk(arena, io, options.sdk.?, sdk, prefix, detail_log);
     if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, detail_log);
+    const recovered = try recoverOrphanedState(arena, io, legacy_root, resolved_root, options.home orelse @import("platform").paths.homeDir());
     if (options.self_check) try selfCheck(arena, io, outcome, log);
     switch (migration) {
         .not_switching, .nothing_to_move => {},
@@ -325,6 +327,11 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .kept_running => try log.print("metacodes is running, so your settings, sign-in and sessions stay in {s} this time; close it and run the installer again to move them\n", .{legacy_root}),
         .kept_split => try log.print("moving your settings, sign-in and sessions from {s} to {s} stopped part way, so each folder holds part of them; run the installer again to finish the move\n", .{ legacy_root, chosen_root }),
     }
+    if (recovered) |report| if (report.worthSaying()) {
+        try report.writeLine(log);
+        try log.writeAll("\n");
+        if (options.verbose) try report.writeDetails(log);
+    };
     if (reused_entries.len > 0 and migration.adoptsHome()) {
         if (detail != .brief) {
             try log.print("using the settings and sign-in already in {s} ({s}), which this install did not write. To start over, move that folder aside and run the installer again. To keep this install's own state instead, run it again with --state-dir {s}\n", .{ chosen_root, try std.mem.join(arena, ", ", reused_entries), legacy_root });
@@ -333,6 +340,16 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         }
     }
     return outcome;
+}
+
+fn recoverOrphanedState(arena: std.mem.Allocator, io: std.Io, legacy_root: []const u8, resolved_root: []const u8, home: ?[]const u8) !?state_recovery.Report {
+    const home_dir = home orelse return null;
+    if (!std.fs.path.isAbsolute(home_dir)) return null;
+    const shared = try state_root.legacyDefault(arena, home_dir);
+    if (!std.mem.eql(u8, shared, resolved_root)) return null;
+    const report = state_recovery.recover(arena, io, legacy_root, shared);
+    if (report.failure == null) state_recovery.markChecked(arena, io, shared, legacy_root);
+    return report;
 }
 
 fn replaceError(err: anyerror) anyerror {
@@ -369,7 +386,7 @@ const Migration = union(enum) {
 
 const migration_marker = ".metacodes-migration";
 
-const disposable_state_entries = [_][]const u8{ ".env.example", "agentcore", "cache", "logs", migration_marker };
+const disposable_state_entries = [_][]const u8{ ".env.example", "agentcore", "cache", "logs", migration_marker, state_recovery.marker_name, state_recovery.recovered_name };
 
 const models_file = "models.toml";
 

@@ -233,6 +233,36 @@ Windows). That split is kept as designed
 ([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
 0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358).
 
+The 0.17.0 and 0.18.0 units switched such an install to `~/.metacodes`
+without moving `<prefix>/state` ([#1615](https://github.com/metask-ai/metacodes/issues/1615)),
+and the move above never runs for a record that already names the shared
+root. The base module `app/state_recovery.zig` copies back what the shared
+root lacks. It runs when the root in use is `<home>/.metacodes`, the install
+record names that root, and `<prefix>/state` is a directory (not a link)
+holding `auth.json`, `config.json`, `oauth/`, `projects/` or `history`. It
+copies a fixed list of user entries the shared root does not have at all;
+`projects/` is filled per project and per session directory, `pastes/` and
+`agentcore/sessions/` per entry, and `kg/` leaves out `daemon.json`, the
+service log and its lock, so the next autostart provisions a configuration
+for the copied store. An entry the shared root has is never replaced or
+merged; for `kg/` and `ledger/` the line names the earlier one, unless
+`.metacodes-recovered` in the shared root shows the copy came from here.
+Each entry is copied into `.metacodes-recovering-<pid>/` in the shared root,
+files 0600 and directories 0700, links and other special files skipped, and
+renamed into place without replacing anything, so a failure leaves whole
+entries or none; that directory is removed when the run ends. `install.zig` calls it after the files are installed, for `install.sh`,
+`install.ps1` and `metacodes update` alike, and prints one line
+(`recovered sign-in, settings and 23 sessions from <prefix>/state (left in
+place)`), the entries under it with `--verbose`; a failure is named in that
+line and never fails the install. The runner calls it once at startup,
+before `--resume` is resolved, and writes `.metacodes-recovery-checked` in
+the shared root after a run without failures, so later starts stat only that
+file; an install whose record names `state` resolves another root and skips
+it without any filesystem access. The line goes to stderr, or, for an
+interactive start that hands over to `metacodes-tui`, through
+`METACODES_RECOVERED_STATE`, which the TUI removes from its environment and
+shows as a notice. `<prefix>/state` is never changed.
+
 For a 0.16 default install (default prefix, record `state_root` `state`, no
 `--state-dir` / `-StateDir`), the two paths end in different places:
 

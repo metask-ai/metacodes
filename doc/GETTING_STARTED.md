@@ -124,6 +124,13 @@ an install upgraded only with it stays on `<prefix>/state`. Pass
 `metacodes --state-dir <prefix>/state` reopens the old root only when nothing
 was moved (once state has moved, `<prefix>/state` is removed and the state now
 lives in `~/.metacodes`, or `%USERPROFILE%\.metacodes` on Windows).
+The 0.17.0 and 0.18.0 install scripts switched such an install to
+`~/.metacodes` without moving anything. The installer (`install.sh`,
+`install.ps1` and `metacodes update`), and otherwise the first start, copies
+back what `~/.metacodes` lacks from `<prefix>/state`: the sign-in, settings,
+sessions it does not have, history and the TinyKG store. Nothing in
+`~/.metacodes` is replaced, `<prefix>/state` is left in place, and one line
+says what came back.
 See [Local configuration](LOCAL_CONFIG.md#where-the-file-is) for the Windows
 paths.
 
