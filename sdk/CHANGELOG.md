@@ -87,7 +87,7 @@ empty `### Migration`.
   needs approval is asked of the Host by a single foreground sub-agent and
   denied in a `TaskBatch` sub-agent or a foreground sub-agent running in
   parallel with other calls. A background `Task` and a teammate cannot call a
-  host Tool: the call fails as `unknown_tool`.
+  host Tool: the call fails as `unknown_tool` (#1626).
 
 ### Fixed
 
