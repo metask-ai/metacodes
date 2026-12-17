@@ -33,6 +33,8 @@ const SessionId = ui_backend.SessionId;
 const agent_loop = @import("metacodes-coding").core.agent_loop;
 const model_switch_mod = @import("metacodes-coding").core.model_switch;
 const secure = @import("metacodes-base").util.secure;
+const url_util = @import("metacodes-base").util.url;
+const custom_admin = @import("metacodes-ai").provider.custom_admin;
 const tool_catalog = @import("metacodes-coding").core.tool_catalog;
 const plugin_contract = @import("metacodes-coding").plugin.contract;
 const plugin_runtime = @import("metacodes-coding").plugin.runtime;
@@ -1038,6 +1040,7 @@ pub const SessionConfig = struct {
     /// are available, and the Session runs with a `host`-scheduled
     /// `SwarmContext` rooted under the workspace state root.
     team: ?TeamConfig = null,
+    web_search: ?WebSearchBackend = null,
 };
 
 /// Issue #277: a Session's team role. The lead creates the team and delegates
@@ -1147,6 +1150,70 @@ pub const Route = struct {
     model: []const u8,
     base_url: ?[]const u8 = null,
     token_renewal: TokenRenewal = .{},
+    web_search: ?WebSearchBackend = null,
+};
+
+pub const WebSearchBackend = struct {
+    base_url: []const u8,
+    model: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    auth_scheme: ?AuthScheme = null,
+};
+
+pub const WebSearchBackendError = error{
+    InvalidWebSearchEndpoint,
+    InvalidWebSearchModel,
+    InvalidWebSearchCredential,
+    WebSearchCredentialRequired,
+    WebSearchModelRequired,
+};
+
+const max_web_search_model_bytes = 1024 * 1024;
+
+pub fn checkWebSearchBackend(
+    provider_kind: types.ProviderKind,
+    openai_protocol: types.OpenAIProtocol,
+    route_base_url: ?[]const u8,
+    backend: WebSearchBackend,
+) WebSearchBackendError!void {
+    if (custom_admin.baseUrlProblem(backend.base_url) != null) return error.InvalidWebSearchEndpoint;
+    if (backend.model) |model| if (model.len == 0 or model.len > max_web_search_model_bytes or !std.unicode.utf8ValidateSlice(model)) return error.InvalidWebSearchModel;
+    if (backend.api_key) |key| credential_cell.validate(key) catch return error.InvalidWebSearchCredential;
+    if (url_util.sameOrigin(backend.base_url, provider_factory.routeEndpoint(provider_kind, openai_protocol, route_base_url))) return;
+    if (backend.api_key == null) return error.WebSearchCredentialRequired;
+    if (backend.model == null) return error.WebSearchModelRequired;
+}
+
+const OwnedWebSearchBackend = struct {
+    base_url: []u8,
+    model: ?[]u8,
+    api_key: ?[]u8,
+    auth_scheme: ?AuthScheme,
+
+    fn copy(allocator: std.mem.Allocator, backend: WebSearchBackend) error{OutOfMemory}!OwnedWebSearchBackend {
+        const base_url = try allocator.dupe(u8, backend.base_url);
+        errdefer allocator.free(base_url);
+        const model: ?[]u8 = if (backend.model) |name| try allocator.dupe(u8, name) else null;
+        errdefer if (model) |name| allocator.free(name);
+        const api_key: ?[]u8 = if (backend.api_key) |key| try allocator.dupe(u8, key) else null;
+        errdefer if (api_key) |key| secure.free(allocator, key);
+        return .{ .base_url = base_url, .model = model, .api_key = api_key, .auth_scheme = try dupeAuthScheme(allocator, backend.auth_scheme) };
+    }
+
+    fn copyOptional(allocator: std.mem.Allocator, backend: ?WebSearchBackend) error{OutOfMemory}!?OwnedWebSearchBackend {
+        return if (backend) |value| try copy(allocator, value) else null;
+    }
+
+    fn deinit(self: OwnedWebSearchBackend, allocator: std.mem.Allocator) void {
+        allocator.free(self.base_url);
+        if (self.model) |name| allocator.free(name);
+        if (self.api_key) |key| secure.free(allocator, key);
+        freeAuthScheme(allocator, self.auth_scheme);
+    }
+
+    fn view(self: *const OwnedWebSearchBackend) WebSearchBackend {
+        return .{ .base_url = self.base_url, .model = self.model, .api_key = self.api_key, .auth_scheme = self.auth_scheme };
+    }
 };
 
 const AuthScheme = @import("metacodes-ai").provider.credential.AuthScheme;
@@ -1186,7 +1253,7 @@ pub const ModelMutationError = error{
 
 /// `setRoute` refusals (issue #16, #445). Each leaves the Session on the
 /// route it had: provider, endpoint, credential, model and effort.
-pub const RouteMutationError = ModelMutationError || credential_cell.ValidationError || error{
+pub const RouteMutationError = ModelMutationError || credential_cell.ValidationError || WebSearchBackendError || error{
     /// The Session has a reasoning effort and the route's provider takes
     /// none. Clearing it first (`setReasoningEffort(null)`) is the Host's
     /// explicit choice; it is never dropped silently.
@@ -1976,6 +2043,7 @@ pub const AgentSession = struct {
     /// Carried with `auth_scheme`: a tool-scoped provider writes the route's
     /// dialect. Declared for `model`; a model switch keeps only the route's part.
     dialect: @import("metacodes-ai").provider.vendor.Declaration = .{},
+    web_search: ?OwnedWebSearchBackend = null,
     /// Owned copy of `SessionConfig.model_capabilities`, handed to every
     /// provider this Session builds.
     model_capabilities: image_capability.Declarations = .{},
@@ -2199,6 +2267,16 @@ pub const AgentSession = struct {
         model_context: ?*const @import("metacodes-ai").api.model_context.ModelContext = null,
         model_catalog: ?*const @import("metacodes-ai").api.catalog.Catalog = null,
         token_renewal: TokenRenewal = .{},
+        web_search: ?WebSearchBackend = null,
+
+        fn webSearchRoute(self: ProviderSpec) ?types.WebSearchRoute {
+            const backend = self.web_search orelse return null;
+            return .{
+                .url = backend.base_url,
+                .model = backend.model orelse self.model,
+                .source = .{ .backend = .{ .api_key = backend.api_key, .auth_scheme = backend.auth_scheme } },
+            };
+        }
     };
 
     const ProviderPurpose = enum {
@@ -2238,7 +2316,12 @@ pub const AgentSession = struct {
             .model_context = &self.runtime.model_context,
             .model_catalog = if (self.model_catalog) |*catalog| catalog else null,
             .token_renewal = self.token_renewal,
+            .web_search = if (self.web_search) |*backend| backend.view() else null,
         };
+    }
+
+    pub fn webSearchBackend(self: *const AgentSession) ?WebSearchBackend {
+        return if (self.web_search) |*backend| backend.view() else null;
     }
 
     fn buildProvider(allocator: std.mem.Allocator, spec: ProviderSpec, settings: ProviderSettings) !provider_factory.OwnedProvider {
@@ -2251,7 +2334,7 @@ pub const AgentSession = struct {
             spec.base_url,
             spec.openai_protocol,
             spec.dialect_resolver,
-            provider_factory.Options{ .auth_scheme = spec.auth_scheme, .dialect = spec.dialect, .limits = limitsFor(settings.overrides, spec.model_context, spec.model_catalog), .capability_declarations = spec.capability_declarations, .token_renewal = spec.token_renewal },
+            provider_factory.Options{ .auth_scheme = spec.auth_scheme, .dialect = spec.dialect, .limits = limitsFor(settings.overrides, spec.model_context, spec.model_catalog), .capability_declarations = spec.capability_declarations, .token_renewal = spec.token_renewal, .web_search = spec.webSearchRoute() },
         };
         var owned = switch (settings.purpose) {
             .session, .tool => try @call(.auto, provider_factory.makeProviderWithOptions, args),
@@ -2361,6 +2444,9 @@ pub const AgentSession = struct {
         errdefer if (base_url) |url| allocator.free(url);
         const auth_scheme = try dupeAuthScheme(allocator, config.auth_scheme);
         errdefer freeAuthScheme(allocator, auth_scheme);
+        if (config.web_search) |backend| try checkWebSearchBackend(config.provider_kind, config.openai_protocol, config.base_url, backend);
+        const web_search = try OwnedWebSearchBackend.copyOptional(allocator, config.web_search);
+        errdefer if (web_search) |backend| backend.deinit(allocator);
         var prompt_profile = try prompt_sections.OwnedProfile.clone(allocator, config.prompt_profile);
         errdefer prompt_profile.deinit();
         var model_capabilities = try image_capability.Declarations.init(allocator, config.model_capabilities);
@@ -2384,6 +2470,7 @@ pub const AgentSession = struct {
             .dialect_resolver = runtime.plugin_snapshot.dialectResolver(),
             .model_context = &runtime.model_context,
             .token_renewal = config.token_renewal,
+            .web_search = if (web_search) |*backend| backend.view() else null,
         }, .{ .purpose = .session, .overrides = .{}, .effort = config.reasoning_effort });
         errdefer owned_provider.deinit();
 
@@ -2451,6 +2538,7 @@ pub const AgentSession = struct {
             .openai_protocol = config.openai_protocol,
             .auth_scheme = auth_scheme,
             .dialect = config.dialect,
+            .web_search = web_search,
             .model_capabilities = model_capabilities,
             .provider = owned_provider,
             .reasoning_effort = config.reasoning_effort,
@@ -2825,6 +2913,7 @@ pub const AgentSession = struct {
         allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);
         freeAuthScheme(allocator, self.auth_scheme);
+        if (self.web_search) |backend| backend.deinit(allocator);
         self.clearPendingModelSwitch();
         allocator.free(self.model);
         // After every provider that read it: `provider` above, and each tool
@@ -4102,6 +4191,7 @@ pub const AgentSession = struct {
             !std.unicode.utf8ValidateSlice(route.model))
             return error.InvalidModel;
         try credential_cell.validate(route.api_key);
+        if (route.web_search) |backend| try checkWebSearchBackend(route.provider_kind, route.openai_protocol, route.base_url, backend);
 
         self.mutex.lock();
         if (self.in_flight_provider_cancels != 0) {
@@ -4134,6 +4224,8 @@ pub const AgentSession = struct {
         errdefer if (base_url) |url| self.allocator.free(url);
         const auth_scheme = try dupeAuthScheme(self.allocator, route.auth_scheme);
         errdefer freeAuthScheme(self.allocator, auth_scheme);
+        const web_search = try OwnedWebSearchBackend.copyOptional(self.allocator, route.web_search);
+        errdefer if (web_search) |backend| backend.deinit(self.allocator);
         var credential = try self.credential.prepare(route.api_key);
         errdefer credential.discard();
         // Reads the cell at each request, so it authenticates with the new
@@ -4151,6 +4243,7 @@ pub const AgentSession = struct {
             .model_context = &self.runtime.model_context,
             .model_catalog = if (self.model_catalog) |*catalog| catalog else null,
             .token_renewal = route.token_renewal,
+            .web_search = if (web_search) |*backend| backend.view() else null,
         }, .{ .purpose = .session, .overrides = self.request_overrides, .effort = effort });
         errdefer provider.deinit();
         var model_switch = try self.planModelSwitch(model, provider.provider().maxInputTokens(), true);
@@ -4169,6 +4262,7 @@ pub const AgentSession = struct {
         const previous_model = self.model;
         const previous_base_url = self.base_url;
         const previous_auth_scheme = self.auth_scheme;
+        const previous_web_search = self.web_search;
         self.provider = provider;
         self.model = model;
         self.base_url = base_url;
@@ -4176,6 +4270,7 @@ pub const AgentSession = struct {
         self.auth_scheme = auth_scheme;
         self.dialect = route.dialect;
         self.token_renewal = route.token_renewal;
+        self.web_search = web_search;
         // Lock order: `mutex`, then the credential's own.
         _ = credential.publish();
         self.mutex.unlock();
@@ -4187,6 +4282,7 @@ pub const AgentSession = struct {
         self.allocator.free(previous_model);
         if (previous_base_url) |url| self.allocator.free(url);
         freeAuthScheme(self.allocator, previous_auth_scheme);
+        if (previous_web_search) |backend| backend.deinit(self.allocator);
 
         self.mutex.lock();
         std.debug.assert(self.state == .mutating);
@@ -4263,6 +4359,7 @@ pub const AgentSession = struct {
         spec.base_url = base_url;
         spec.auth_scheme = auth_scheme;
         spec.dialect = self.dialect.rebind(self.model, model);
+        spec.web_search = null;
         const provider = try buildProvider(self.allocator, spec, .{
             .purpose = .session,
             .overrides = self.request_overrides,
@@ -8528,4 +8625,19 @@ test "AgentSession.inheritPermissions: the lead replaces its rules and directori
     stop.store(true, .release);
     thread.join();
     try std.testing.expectEqual(@as(usize, 2000), denied + allowed);
+}
+
+test "#1551 a search backend's model is at most as long as an AgentCore metadata string" {
+    const a = std.testing.allocator;
+    const at_limit = try a.alloc(u8, 1024 * 1024);
+    defer a.free(at_limit);
+    @memset(at_limit, 'm');
+    const route_url = "http://127.0.0.1:9/v1/chat/completions";
+    const backend_url = "http://127.0.0.1:9/v1/messages";
+    try checkWebSearchBackend(.openai, .chat_completions, route_url, .{ .base_url = backend_url, .model = at_limit });
+    const past_limit = try a.alloc(u8, 1024 * 1024 + 1);
+    defer a.free(past_limit);
+    @memset(past_limit, 'm');
+    try std.testing.expectError(error.InvalidWebSearchModel, checkWebSearchBackend(.openai, .chat_completions, route_url, .{ .base_url = backend_url, .model = past_limit }));
+    try std.testing.expectError(error.InvalidWebSearchModel, checkWebSearchBackend(.openai, .chat_completions, route_url, .{ .base_url = "http://127.0.0.1:10/v1/messages", .model = past_limit, .api_key = "search-key" }));
 }

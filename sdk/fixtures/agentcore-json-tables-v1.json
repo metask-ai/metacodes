@@ -741,6 +741,24 @@
       "route": null,
       "model": "claude",
       "request_profile": null
+    },
+    "web_search": {
+      "base_url": "https://search.example.com/v1/messages",
+      "model": "search-model",
+      "auth_scheme": null,
+      "credential": "own"
+    }
+  },
+  "session_set_route_request": {
+    "provider_kind_code": 2,
+    "protocol_kind_code": 1,
+    "base_url": "https://api.example.com/v1/responses",
+    "api_key": "<route key>",
+    "model": "next-model",
+    "web_search": {
+      "base_url": "https://search.example.com/v1/messages",
+      "model": "search-model",
+      "api_key": "<search key>"
     }
   },
   "session_set_additional_directories": {
@@ -1125,6 +1143,11 @@
     "invalid_auth_scheme": [
       "auth_scheme"
     ],
+    "invalid_web_search": [
+      "field"
+    ],
+    "web_search_credential_required": [],
+    "web_search_model_required": [],
     "invalid_model": [],
     "invalid_credential": [
       "cause"
