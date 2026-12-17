@@ -12,7 +12,9 @@ use crate::app::model_picker::Picker;
 use crate::app::model_picker::Row;
 use crate::app::model_picker::Scope;
 use crate::app::model_picker::Status;
+use crate::app::model_picker::control_slot_index;
 use crate::app::model_picker::control_slots;
+use crate::app::model_picker::declared_default;
 use crate::app::model_picker::first_enumeration;
 use crate::app::model_picker::level_description;
 use crate::app::model_picker::vendor_of;
@@ -485,14 +487,39 @@ fn node_span(i: usize, idx: usize) -> Span<'static> {
     }
 }
 
+struct SliderState {
+    idx: usize,
+    model_default: bool,
+    fallback: Option<String>,
+}
+
+impl SliderState {
+    fn settled(idx: usize) -> Self {
+        Self {
+            idx,
+            model_default: false,
+            fallback: None,
+        }
+    }
+}
+
 fn slider_lines(picker: &Picker, offer: &Offer, spec: &Control, cols: usize) -> Vec<Line<'static>> {
+    let state = SliderState {
+        idx: picker.slot_index(offer, spec),
+        model_default: picker.is_untouched_default(offer, spec),
+        fallback: picker.route_fallback_note(offer, spec),
+    };
+    slider_lines_at(spec, &state, cols)
+}
+
+fn slider_lines_at(spec: &Control, state: &SliderState, cols: usize) -> Vec<Line<'static>> {
     let gutter = gutter_label(spec);
     let slots = control_slots(spec);
     if slots.len() <= 1 {
         return vec![not_adjustable_line(&gutter, cols)];
     }
     let k = slots.len();
-    let idx = picker.slot_index(offer, spec).min(k - 1);
+    let idx = state.idx.min(k - 1);
     let limit = cols.saturating_sub(1);
     let avail = limit.saturating_sub(GUTTER);
     let box_w: Vec<usize> = slots.iter().map(|s| s.label.width() + 2).collect();
@@ -620,7 +647,7 @@ fn slider_lines(picker: &Picker, offer: &Offer, spec: &Control, cols: usize) -> 
     if let Some(desc) = level_description(spec, &slots[idx]) {
         desc_parts.push((desc.to_string(), dim));
     }
-    if picker.is_untouched_default(offer, spec) {
+    if state.model_default {
         let piece = if desc_parts.is_empty() {
             "model default".to_string()
         } else {
@@ -628,9 +655,9 @@ fn slider_lines(picker: &Picker, offer: &Offer, spec: &Control, cols: usize) -> 
         };
         desc_parts.push((piece, dim));
     }
-    if let Some(note) = picker.route_fallback_note(offer, spec) {
+    if let Some(note) = &state.fallback {
         let piece = if desc_parts.is_empty() {
-            note
+            note.clone()
         } else {
             format!(" · {note}")
         };
@@ -664,6 +691,70 @@ fn control_lines(picker: &Picker, cols: usize) -> Vec<Line<'static>> {
     out
 }
 
+fn reachable_states(picker: &Picker, offer: &Offer, spec: &Control) -> Vec<SliderState> {
+    let mut states: Vec<SliderState> = (0..control_slots(spec).len().max(1))
+        .map(SliderState::settled)
+        .collect();
+    if declared_default(spec).is_some() {
+        states.push(SliderState {
+            idx: control_slot_index(spec, None),
+            model_default: true,
+            fallback: None,
+        });
+    }
+    if let Some(note) = picker.route_fallback_note(offer, spec) {
+        states.push(SliderState {
+            idx: picker.slot_index(offer, spec),
+            model_default: false,
+            fallback: Some(note),
+        });
+    }
+    states
+}
+
+fn offer_control_rows(picker: &Picker, offer: &Offer, cols: usize) -> usize {
+    if offer.controls.is_empty() {
+        return 1;
+    }
+    offer
+        .controls
+        .iter()
+        .map(|spec| {
+            reachable_states(picker, offer, spec)
+                .iter()
+                .map(|state| slider_lines_at(spec, state, cols).len())
+                .max()
+                .unwrap_or(1)
+        })
+        .sum()
+}
+
+fn control_rows(picker: &Picker, cols: usize) -> usize {
+    let mut known: Vec<(&[Control], usize)> = Vec::new();
+    let mut most = 0;
+    for offer in &picker.offers {
+        let shared = !offer
+            .controls
+            .iter()
+            .any(|spec| picker.route_fallback_note(offer, spec).is_some());
+        let rows = match known
+            .iter()
+            .find(|(controls, _)| shared && *controls == offer.controls.as_slice())
+        {
+            Some(&(_, rows)) => rows,
+            None => {
+                let rows = offer_control_rows(picker, offer, cols);
+                if shared {
+                    known.push((&offer.controls, rows));
+                }
+                rows
+            }
+        };
+        most = most.max(rows);
+    }
+    most
+}
+
 fn wrapped(text: &str, cols: usize) -> Vec<Line<'static>> {
     let limit = cols.saturating_sub(3).max(10);
     let mut out = Vec::new();
@@ -692,50 +783,56 @@ fn wrapped(text: &str, cols: usize) -> Vec<Line<'static>> {
     out
 }
 
+const ESC_CLEAR: &str = "esc clear";
+const ESC_FOLD: &str = "esc fold";
+const ESC_CANCEL: &str = "esc cancel";
+
 fn esc_label(picker: &Picker) -> &'static str {
     if !picker.filter.is_empty() {
-        "esc clear"
+        ESC_CLEAR
     } else if picker.has_open_more() {
-        "esc fold"
+        ESC_FOLD
     } else {
-        "esc cancel"
+        ESC_CANCEL
     }
 }
 
-fn footer(
+#[derive(Debug, Clone, Copy)]
+enum FooterKeys {
+    Empty,
+    More { open: bool },
+    Offer { slider: bool },
+}
+
+fn has_slider(offer: &Offer) -> bool {
+    first_enumeration(&offer.controls).is_some_and(|spec| control_slots(spec).len() >= 2)
+}
+
+fn footer_keys(
     picker: &Picker,
-    focused: Option<&Row>,
+    shown: FooterKeys,
+    esc: &str,
     cols: usize,
-    position: Option<(usize, usize)>,
     options: Options<'_>,
-) -> Vec<Line<'static>> {
+) -> Vec<Vec<Span<'static>>> {
     let dim = theme::dim();
     let retryable = picker.shown_list_note().is_some_and(|n| n.retryable());
     let mut keys: Vec<Vec<Span<'static>>> = Vec::new();
-    match focused {
-        Some(Row::More { open, .. }) => {
+    match shown {
+        FooterKeys::More { open } => {
             keys.push(vec![Span::styled("↑/↓ navigate".to_string(), dim)]);
             keys.push(vec![Span::styled(
-                if *open {
-                    "enter hide"
-                } else {
-                    "enter show all"
-                }
-                .to_string(),
+                if open { "enter hide" } else { "enter show all" }.to_string(),
                 dim,
             )]);
             if options.allow_refresh && retryable {
                 keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
             }
-            keys.push(vec![Span::styled(esc_label(picker).to_string(), dim)]);
+            keys.push(vec![Span::styled(esc.to_string(), dim)]);
         }
-        Some(_) => {
+        FooterKeys::Offer { slider } => {
             keys.push(vec![Span::styled("↑/↓ navigate".to_string(), dim)]);
-            let has_slider = picker
-                .focused_offer()
-                .and_then(|o| first_enumeration(&o.controls))
-                .is_some_and(|spec| control_slots(spec).len() >= 2);
-            if has_slider {
+            if slider {
                 keys.push(vec![Span::styled("←/→ effort".to_string(), dim)]);
             }
             if !options.show_scope || cols >= 36 {
@@ -752,9 +849,9 @@ fn footer(
             if options.allow_refresh && retryable {
                 keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
             }
-            keys.push(vec![Span::styled(esc_label(picker).to_string(), dim)]);
+            keys.push(vec![Span::styled(esc.to_string(), dim)]);
         }
-        None => {
+        FooterKeys::Empty => {
             if options.allow_refresh {
                 if picker.status == Status::Failed {
                     keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
@@ -770,9 +867,18 @@ fn footer(
                     )]);
                 }
             }
-            keys.push(vec![Span::styled(esc_label(picker).to_string(), dim)]);
+            keys.push(vec![Span::styled(esc.to_string(), dim)]);
         }
     }
+    keys
+}
+
+fn key_lines(
+    keys: Vec<Vec<Span<'static>>>,
+    cols: usize,
+    position: Option<(usize, usize)>,
+) -> Vec<Line<'static>> {
+    let dim = theme::dim();
     let limit = cols.saturating_sub(1);
     let mut out: Vec<Vec<Span<'static>>> = Vec::new();
     let mut line: Vec<Span<'static>> = vec![Span::raw("  ")];
@@ -806,11 +912,46 @@ fn footer(
     } else {
         out.push(line);
     }
-    let mut out: Vec<Line<'static>> = out.into_iter().map(Line::from).collect();
+    out.into_iter().map(Line::from).collect()
+}
+
+fn footer(
+    picker: &Picker,
+    shown: FooterKeys,
+    cols: usize,
+    position: Option<(usize, usize)>,
+    options: Options<'_>,
+) -> Vec<Line<'static>> {
+    let keys = footer_keys(picker, shown, esc_label(picker), cols, options);
+    let mut out = key_lines(keys, cols, position);
     if options.replying {
         out.extend(wrapped(NEXT_TURN, cols));
     }
     out
+}
+
+fn key_rows(picker: &Picker, cols: usize, total: usize, options: Options<'_>) -> usize {
+    let widest = total.max(picker.offers.len());
+    let mut shown = vec![FooterKeys::More { open: false }];
+    if picker.offers.iter().any(has_slider) {
+        shown.push(FooterKeys::Offer { slider: true });
+    }
+    if !picker.offers.iter().all(has_slider) {
+        shown.push(FooterKeys::Offer { slider: false });
+    }
+    shown
+        .into_iter()
+        .flat_map(|keys| [ESC_CLEAR, ESC_FOLD, ESC_CANCEL].map(|esc| (keys, esc)))
+        .map(|(keys, esc)| {
+            let keys = footer_keys(picker, keys, esc, cols, options);
+            key_lines(keys, cols, Some((widest, widest))).len()
+        })
+        .max()
+        .unwrap_or(1)
+}
+
+fn blank_lines(count: usize) -> impl Iterator<Item = Line<'static>> {
+    (0..count).map(|_| Line::default())
 }
 
 fn sticky_heading(visible: &[Row], top: usize) -> Option<&Row> {
@@ -936,7 +1077,7 @@ pub fn lines_with(picker: &Picker, width: u16, options: Options<'_>) -> Vec<Line
         if has_chrome {
             out.push(rule_line(cols));
         }
-        out.extend(footer(picker, None, cols, None, options));
+        out.extend(footer(picker, FooterKeys::Empty, cols, None, options));
         return out;
     }
     let window = picker.page_rows.max(1);
@@ -960,28 +1101,159 @@ pub fn lines_with(picker: &Picker, width: u16, options: Options<'_>) -> Vec<Line
             first + index == picker.cursor,
         ));
     }
-    let mut position = None;
-    {
-        let mut at_row = 0;
-        let mut total = 0;
-        for (index, row) in visible.iter().enumerate() {
-            if !row.focusable() {
-                continue;
-            }
-            total += 1;
-            if index <= picker.cursor {
-                at_row = total;
-            }
+    let mut at_row = 0;
+    let mut total = 0;
+    for (index, row) in visible.iter().enumerate() {
+        if !row.focusable() {
+            continue;
         }
-        if total > 0 {
-            position = Some((at_row, total));
+        total += 1;
+        if index <= picker.cursor {
+            at_row = total;
         }
     }
+    let position = (total > 0).then_some((at_row, total));
     if has_chrome {
         out.push(rule_line(cols));
     }
-    out.extend(control_lines(picker, cols));
-    let focused = &visible[picker.cursor.min(visible.len() - 1)];
-    out.extend(footer(picker, Some(focused), cols, position, options));
+    let controls = control_lines(picker, cols);
+    let control_pad = control_rows(picker, cols).saturating_sub(controls.len());
+    out.extend(controls);
+    out.extend(blank_lines(control_pad));
+    let shown = match &visible[picker.cursor.min(visible.len() - 1)] {
+        Row::More { open, .. } => FooterKeys::More { open: *open },
+        _ => FooterKeys::Offer {
+            slider: picker.focused_offer().is_some_and(has_slider),
+        },
+    };
+    let keys = key_lines(
+        footer_keys(picker, shown, esc_label(picker), cols, options),
+        cols,
+        position,
+    );
+    let key_pad = key_rows(picker, cols, total, options).saturating_sub(keys.len());
+    out.extend(keys);
+    out.extend(blank_lines(key_pad));
+    if options.replying {
+        out.extend(wrapped(NEXT_TURN, cols));
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::model_picker::Key;
+
+    fn effort(values: &[&str], default: Option<&str>, warning: Option<&str>) -> Vec<Control> {
+        vec![Control {
+            id: "reasoning_effort".into(),
+            label: "Reasoning effort".into(),
+            values: values.iter().map(|v| v.to_string()).collect(),
+            default: default.map(str::to_string),
+            warning: warning.map(str::to_string),
+        }]
+    }
+
+    fn offer(id: &str, provider: &str, name: &str, controls: Vec<Control>) -> Offer {
+        Offer {
+            offer_id: id.into(),
+            revision: 1,
+            provider: provider.into(),
+            channel: "default".into(),
+            model: name.to_ascii_lowercase().replace(' ', "-"),
+            display_name: name.into(),
+            protocol: "openai_chat".into(),
+            context_window: Some(200_000),
+            controls,
+            ..Offer::default()
+        }
+    }
+
+    fn mixed_picker() -> Picker {
+        let four = || effort(&["low", "medium", "high", "max"], Some("high"), None);
+        let offers = vec![
+            offer("g1", "glm", "GLM Flash Nice", Vec::new()),
+            offer("g2", "glm", "GLM Flash Plain", Vec::new()),
+            offer("o1", "openai", "GPT Astra", four()),
+            offer(
+                "o2",
+                "openai",
+                "GPT Astra Warned",
+                effort(
+                    &["none", "low", "high", "max"],
+                    None,
+                    Some(
+                        "the highest levels bill reasoning tokens at the output rate and can take minutes per turn",
+                    ),
+                ),
+            ),
+            offer("o3", "openai", "GPT Astra Mini", four()),
+            offer(
+                "o4",
+                "openai",
+                "GPT Single",
+                effort(&["high"], Some("high"), None),
+            ),
+            offer("g3", "glm", "GLM Flash Last", Vec::new()),
+        ];
+        let mut picker = Picker::open(None, None);
+        picker.adopt(Ok(offers));
+        picker.set_page_rows(3);
+        picker
+    }
+
+    fn heights_while_walking(picker: &mut Picker, width: u16) -> Vec<(String, usize)> {
+        let focusable = picker.rows().iter().filter(|r| r.focusable()).count();
+        picker.on_key(Key::Home);
+        let mut seen = Vec::new();
+        for _ in 0..focusable {
+            let name = picker
+                .focused_offer()
+                .map_or_else(|| "-".to_string(), |o| o.display_name.clone());
+            let height = lines_with(picker, width, Options::standard(false, true)).len();
+            seen.push((name, height));
+            picker.on_key(Key::Down);
+        }
+        seen
+    }
+
+    fn assert_steady(seen: &[(String, usize)], width: u16) {
+        let first = seen[0].1;
+        assert!(
+            seen.iter().all(|(_, h)| *h == first),
+            "picker height changed while moving the cursor at {width} columns: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn moving_the_cursor_keeps_the_picker_height() {
+        for width in [120, 80, 60, 44, 32] {
+            let mut picker = mixed_picker();
+            let seen = heights_while_walking(&mut picker, width);
+            assert!(seen.len() >= 6, "{seen:?}");
+            assert_steady(&seen, width);
+        }
+    }
+
+    #[test]
+    fn filtering_the_list_keeps_the_picker_height() {
+        for width in [120, 80, 44] {
+            let mut picker = mixed_picker();
+            let unfiltered = lines_with(&picker, width, Options::standard(false, true)).len();
+            for c in "glm".chars() {
+                picker.on_key(Key::Char(c));
+            }
+            let glm = heights_while_walking(&mut picker, width);
+            picker.on_key(Key::ClearFilter);
+            for c in "gpt".chars() {
+                picker.on_key(Key::Char(c));
+            }
+            let gpt = heights_while_walking(&mut picker, width);
+            let mut all = vec![("unfiltered".to_string(), unfiltered)];
+            all.extend(glm);
+            all.extend(gpt);
+            assert_steady(&all, width);
+        }
+    }
 }
