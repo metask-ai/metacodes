@@ -349,12 +349,84 @@ pub fn common_prefix(candidates: &[String]) -> &str {
     &first[..len]
 }
 
-pub fn menu_window(len: usize, selected: usize, rows: usize) -> (usize, usize) {
+pub fn scroll_top(top: usize, len: usize, selected: usize, rows: usize) -> usize {
     if len == 0 {
-        return (0, 0);
+        return 0;
     }
     let page = rows.max(1);
     let current = selected.min(len - 1);
-    let top = (current + 1).saturating_sub(page);
-    (top, (top + page).min(len))
+    let top = if current < top {
+        current
+    } else if current >= top + page {
+        current + 1 - page
+    } else {
+        top
+    };
+    top.min(len.saturating_sub(page))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    Slash,
+    At,
+}
+
+impl MenuKind {
+    pub const fn max_rows(self) -> usize {
+        match self {
+            Self::Slash => SLASH_MENU_MAX_ROWS,
+            Self::At => AT_MENU_MAX_ROWS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuWindow {
+    pub top: usize,
+    pub end: usize,
+    pub rows: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuFrame {
+    #[default]
+    Closed,
+    Open {
+        kind: MenuKind,
+        rows: usize,
+        top: usize,
+    },
+}
+
+impl MenuFrame {
+    pub fn follow(self, kind: MenuKind, len: usize, selected: usize) -> Self {
+        if len == 0 {
+            return Self::Closed;
+        }
+        let window = self.window(kind, len, selected);
+        Self::Open {
+            kind,
+            rows: window.rows,
+            top: window.top,
+        }
+    }
+
+    pub fn window(self, kind: MenuKind, len: usize, selected: usize) -> MenuWindow {
+        let page = kind.max_rows();
+        let (held, top) = match self {
+            Self::Open {
+                kind: open,
+                rows,
+                top,
+            } if open == kind => (rows, top),
+            _ => (0, 0),
+        };
+        let top = scroll_top(top, len, selected, page);
+        let end = (top + page).min(len);
+        MenuWindow {
+            top,
+            end,
+            rows: held.max(end - top),
+        }
+    }
 }

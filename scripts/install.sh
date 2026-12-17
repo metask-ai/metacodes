@@ -182,10 +182,19 @@ sha256_of() {
   else shasum -a 256 "$1" | awk '{print $1}'; fi
 }
 
-# fetch <url> <file>
+# fetch <url> <file> [progress]
 fetch() {
-  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 3 -o "$2" "$1" </dev/null
-  elif command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1" </dev/null
+  bar=0
+  if [ "${3:-}" = progress ] && [ -t 2 ]; then bar=1; fi
+  if command -v curl >/dev/null 2>&1; then
+    if [ "$bar" = 1 ]; then curl -fL --progress-bar --retry 3 -o "$2" "$1" </dev/null
+    else curl -fsSL --retry 3 -o "$2" "$1" </dev/null; fi
+  elif command -v wget >/dev/null 2>&1; then
+    if [ "$bar" = 1 ] && wget --help 2>&1 </dev/null | grep -q -- --show-progress; then
+      wget -q --show-progress -O "$2" "$1" </dev/null
+    else
+      wget -q -O "$2" "$1" </dev/null
+    fi
   else die "need curl or wget to download a release"; fi
 }
 
@@ -249,7 +258,7 @@ unpack() { # <archive-or-dir> <scratch-subdir>
 download_asset() {
   sum=$(awk -v n="$3" '$2==n {print $1}' "$4")
   [ -n "$sum" ] || die "release $2 lists no $3"
-  fetch "$1/download/$2/$3" "$work/$3" || die "could not download $1/download/$2/$3"
+  fetch "$1/download/$2/$3" "$work/$3" progress || die "could not download $1/download/$2/$3"
   echo "$sum  $3" > "$work/$3.sha256"
   echo "$work/$3"
 }

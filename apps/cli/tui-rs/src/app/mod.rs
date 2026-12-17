@@ -210,6 +210,7 @@ pub struct Generating {
     pub waiting: Option<&'static str>,
     pub thinking: Option<Thinking>,
     pub current_tool: Option<String>,
+    pub activity_reach: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -469,6 +470,7 @@ pub struct UiState {
     pub in_tmux: bool,
     pub hyperlinks: bool,
     pub menu_sel: usize,
+    pub menu_frame: complete::MenuFrame,
     pub menu_dismissed: Option<String>,
     pub paste_hint: bool,
     pub help_open: bool,
@@ -582,6 +584,7 @@ impl UiState {
             in_tmux: false,
             hyperlinks: false,
             menu_sel: 0,
+            menu_frame: complete::MenuFrame::Closed,
             menu_dismissed: None,
             paste_hint: false,
             help_open: false,
@@ -845,7 +848,37 @@ impl UiState {
             waiting: None,
             thinking: None,
             current_tool: None,
+            activity_reach: 0,
         });
+    }
+
+    fn activity_reach_now(&self) -> usize {
+        self.transcript.display_lines(self.width) + usize::from(view::activity_rows(self))
+    }
+
+    pub fn hold_activity(&mut self) {
+        if !self.is_generating() {
+            return;
+        }
+        let reach = self.activity_reach_now();
+        if let Some(g) = self.generating_mut() {
+            g.activity_reach = g.activity_reach.max(reach);
+        }
+    }
+
+    fn release_activity(&mut self) {
+        let reach = self.activity_reach_now();
+        if let Some(g) = self.generating_mut() {
+            g.activity_reach = reach;
+        }
+    }
+
+    fn panels(&self) -> (agents::AgentView, bool, bool) {
+        (
+            self.switcher.view,
+            self.task_list_visible,
+            self.teamwork_board.is_some(),
+        )
     }
 
     fn generating_mut(&mut self) -> Option<&mut Generating> {
@@ -1053,8 +1086,20 @@ fn redraws(fx: &[Effect]) -> bool {
 pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     state.clock = now;
     let before = state.selection_screen_signature();
+    let shown = (state.is_generating()
+        && matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)))
+    .then(|| (state.panels(), view::activity_rows(state)));
     let fx = dispatch_inner(state, event, now);
+    fit_page_rows(state);
     state.normalize_shell();
+    state.settle_menu();
+    if let Some((panels, rows)) = shown
+        && state.panels() != panels
+        && view::activity_rows(state) < rows
+    {
+        state.release_activity();
+    }
+    state.hold_activity();
     let mut fx = settle_offers_first(state, fx);
     if let Some(before) = before
         && state.selection_screen_signature() != Some(before)
@@ -1064,6 +1109,24 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
         fx.push(Effect::Redraw);
     }
     fx
+}
+
+pub fn fit_page_rows(state: &mut UiState) {
+    use crate::view::model_picker::Options;
+    use crate::view::model_picker::page_rows;
+    let (width, height) = (state.width, state.height);
+    if let Some(picker) = &mut state.picker {
+        let rows = page_rows(picker, width, height, Options::standard(false, true));
+        if rows != picker.page_rows {
+            picker.set_page_rows(rows);
+        }
+    }
+    if let Some(dialog) = &mut state.metask_dialog {
+        let rows = page_rows(&dialog.picker, width, height, Options::login("", true));
+        if rows != dialog.picker.page_rows {
+            dialog.set_page_rows(rows);
+        }
+    }
 }
 
 fn waits_for_offers(effect: &Effect) -> bool {
@@ -1212,20 +1275,21 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         }
         Event::Resize(width, height) => {
             state.clear_kept_selection();
+            let content_was = state.transcript.display_lines(state.width);
             state.width = width;
             state.height = height;
+            let room = usize::from(view::activity_room(state));
+            let content = state.transcript.display_lines(width);
+            if let Some(g) = state.generating_mut() {
+                g.activity_reach = content + g.activity_reach.saturating_sub(content_was).min(room);
+            }
             if let Some(viewer) = &mut state.viewer {
                 viewer.resize(width);
             }
             if state.dialog.is_some() {
                 state.gate.close(now);
             }
-            if let Some(dialog) = &mut state.metask_dialog {
-                dialog.set_page_rows(crate::view::model_picker::page_rows(height));
-            }
-            if let Some(picker) = &mut state.picker {
-                picker.set_page_rows(crate::view::model_picker::page_rows(height));
-            }
+            fit_page_rows(state);
             vec![Effect::Redraw]
         }
         Event::KernelReply { ask, result } => {
@@ -1280,7 +1344,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             fx.extend(mcp::tick(state, now));
             match state.composer.flush_paste_burst_if_due(now) {
                 Flushed::Idle => {}
-                Flushed::Changed => fx.push(Effect::Redraw),
+                Flushed::Changed => {
+                    state.menu_sel = 0;
+                    fx.push(Effect::Redraw);
+                }
                 Flushed::Submitted(text) => fx.extend(submit_composed(state, text)),
             }
             if let Some(p) = state.press
@@ -2638,11 +2705,11 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
     }
     let mut picker =
         model_picker::Picker::open_with_remembered(state.offer_in_use.clone(), &remembered);
-    picker.set_page_rows(crate::view::model_picker::page_rows(state.height));
     if !filter.is_empty() {
         picker.on_paste(filter);
     }
     state.picker = Some(picker);
+    fit_page_rows(state);
     openrouter::sync(state);
     let fresh = state
         .offers_refreshed_at
@@ -2822,7 +2889,7 @@ fn model_selected(
             match &mut state.picker {
                 Some(picker) => {
                     picker.notice = Some(format!(
-                        "switch failed ({why}); the previous route is still active"
+                        "previous route still active · switch failed: {why}"
                     ));
                 }
                 None => {
@@ -3107,11 +3174,15 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
 }
 
 fn settle_burst(state: &mut UiState, now: Instant) -> Vec<Effect> {
+    let before = state.composer.text().len();
     let fx = match state.composer.flush_paste_burst_if_due(now) {
         Flushed::Submitted(text) => submit_composed(state, text),
         Flushed::Idle | Flushed::Changed => Vec::new(),
     };
     state.composer.flush_burst(now);
+    if state.composer.text().len() != before {
+        state.menu_sel = 0;
+    }
     fx
 }
 
@@ -3468,6 +3539,16 @@ impl UiState {
             .into_iter()
             .filter(|c| c.enabled(self.preview))
             .collect()
+    }
+
+    fn settle_menu(&mut self) {
+        let slash = self.slash_menu().len();
+        let (kind, len) = if slash > 0 {
+            (complete::MenuKind::Slash, slash)
+        } else {
+            (complete::MenuKind::At, self.at_menu().len())
+        };
+        self.menu_frame = self.menu_frame.follow(kind, len, self.menu_sel);
     }
 
     pub fn at_menu(&self) -> Vec<String> {

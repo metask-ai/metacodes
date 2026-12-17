@@ -660,6 +660,174 @@ test('abort stops the active Run', { skip, timeout: TIMEOUT }, async (t) => {
   assert.equal(provider.requests.length, 1);
 });
 
+test('a finished stream handle does not abort a later Run', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'earlier'], ['tool', 'wait', {}], ['text', 'active run finished']]);
+  const { wait, started, release } = blockingTool();
+  const { session } = open(t, { tools: [], hostTools: [wait] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const earlier = session.stream('earlier');
+  assert.equal((await earlier.result).stopReason, 'end_turn');
+  const active = session.stream('active');
+  await started;
+  earlier.abort();
+  release();
+  const result = await active.result;
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(result.text, 'active run finished');
+  assert.equal(provider.requests.length, 3);
+});
+
+test('a refused stream handle does not abort the active Run', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'wait', {}], ['text', 'active run finished']]);
+  const { wait, started, release } = blockingTool();
+  const { session } = open(t, { tools: [], hostTools: [wait] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const active = session.stream('active');
+  await started;
+  const refused = session.stream('refused');
+  await assert.rejects(refused.result, /already active/);
+  refused.abort();
+  release();
+  const result = await active.result;
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 2);
+});
+
+function phases(events) {
+  return events.filter((event) => event.run_state).map((event) => event.run_state.phase);
+}
+
+function expectAbortedBeforeGenerating(events) {
+  const seen = phases(events);
+  assert.equal(seen[0], 'starting');
+  assert.equal(seen.at(-1), 'aborted');
+  assert.equal(seen.filter((phase) => phase === 'aborted').length, 1);
+  assert.equal(seen.includes('generating'), false);
+}
+
+function expectNeverStarted(result, events) {
+  assert.equal(result.stopReason, 'aborted');
+  assert.equal(result.turns, 0);
+  assert.equal(result.toolCalls, 0);
+  assert.equal(result.transcriptOutcome, 'none');
+  assert.deepEqual(result.segments, []);
+  assert.deepEqual(events, []);
+}
+
+test('abort right after run ends the Run before any request', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  for (let i = 0; i < 20; i += 1) {
+    const events = [];
+    const run = session.run(`prompt ${i}`, { onEvent: (event) => events.push(event) });
+    session.abort();
+    expectNeverStarted(await run, events);
+  }
+  for (let i = 0; i < 20; i += 1) {
+    const events = [];
+    const stream = session.stream(`stream ${i}`);
+    stream.abort();
+    for await (const event of stream) events.push(event);
+    expectNeverStarted(await stream.result, events);
+  }
+  assert.equal(provider.requests.length, 0);
+});
+
+function countNativeRuns(session) {
+  const calls = [];
+  const native = session._native;
+  session._native = Object.create(native, {
+    sessionRun: { value: (...args) => { calls.push(args[1]); return native.sessionRun(...args); } },
+  });
+  return calls;
+}
+
+test('a Run does not start before the caller that started it returns', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'next']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const calls = countNativeRuns(session);
+  const events = [];
+  const run = session.run('slow caller', { onEvent: (event) => events.push(event) });
+  const until = Date.now() + 200;
+  while (Date.now() < until) assert.deepEqual(calls, []);
+  session.abort();
+  expectNeverStarted(await run, events);
+  assert.deepEqual(calls, []);
+  assert.equal(provider.requests.length, 0);
+  assert.equal((await session.run('next')).stopReason, 'end_turn');
+  assert.deepEqual(calls, [2]);
+});
+
+test('an abort before the Run thread checks for one ends the Run without AgentCore', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const stages = [];
+  session._runThreadHook = (stage) => { stages.push(stage); if (stage === 1) session.abort(); };
+  const events = [];
+  expectNeverStarted(await session.run('abort before the check', { onEvent: (event) => events.push(event) }), events);
+  assert.deepEqual(stages, [1]);
+  assert.equal(provider.requests.length, 0);
+});
+
+test('an abort refused before admission is sent again once the Run is admitted', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const stages = [];
+  const statuses = [];
+  session._runThreadHook = (stage) => {
+    stages.push(stage);
+    if (stage === 2) {
+      statuses.push(session._native.sessionAbort(session._handle, session._active.runId));
+      session.abort();
+    }
+  };
+  const events = [];
+  const result = await session.run('abort before admission', { onEvent: (event) => events.push(event) });
+  assert.deepEqual(statuses, [4]);
+  assert.deepEqual(stages, [1, 2, 3]);
+  assert.equal(result.stopReason, 'aborted');
+  assert.equal(result.turns, 0);
+  expectAbortedBeforeGenerating(events);
+  assert.equal(provider.requests.length, 0);
+});
+
+test('repeated aborts after admission end the Run aborted without a provider request', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'next']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const stages = [];
+  session._runThreadHook = (stage) => {
+    stages.push(stage);
+    if (stage === 3) for (let i = 0; i < 3; i += 1) session.abort();
+  };
+  const events = [];
+  const stream = session.stream('abort after admission');
+  for await (const event of stream) events.push(event);
+  const result = await stream.result;
+  stream.abort();
+  session.abort();
+  assert.deepEqual(stages, [1, 2, 3]);
+  assert.equal(result.stopReason, 'aborted');
+  assert.equal(result.turns, 0);
+  expectAbortedBeforeGenerating(events);
+  assert.equal(provider.requests.length, 0);
+  delete session._runThreadHook;
+  assert.equal((await session.run('next')).stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 1);
+});
+
+test('close and closeAsync are refused while a Run waits to start', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'first'], ['text', 'second']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const first = session.run('first');
+  assert.throws(() => session.close(), /a Run is active/);
+  assert.equal((await first).stopReason, 'end_turn');
+  const second = session.run('second');
+  await assert.rejects(session.closeAsync(), /a Run is active/);
+  assert.equal((await second).stopReason, 'end_turn');
+  assert.ok(session._handle);
+  await session.closeAsync();
+  assert.equal(session._handle, null);
+  assert.equal(provider.requests.length, 2);
+});
+
 test('close during a Run is refused and keeps the handle', { skip, timeout: TIMEOUT }, async (t) => {
   const provider = await withProvider(t, [['tool', 'wait', {}], ['text', 'done']]);
   const { wait, started, release } = blockingTool();
@@ -819,6 +987,48 @@ test('a webSearch backend answers WebSearch with its own model and key', { skip,
   assert.ok(backend.requests[0].tools.some((entry) => entry.type === 'web_search_20250305'));
   assert.ok(provider.authorizations.every((value) => value === 'Bearer route-key'));
   assert.match(JSON.stringify(provider.requests[1].messages), /Zig is a systems language/);
+});
+
+test('webSearch keeps the Metask dialect and catalog of a route with a kept Metask listing', { skip, timeout: TIMEOUT }, (t) => {
+  const root = workspace(t);
+  const childScript = [
+    "const assert = require('node:assert/strict');",
+    "const crypto = require('node:crypto');",
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    `const metacodes = require(${JSON.stringify(path.resolve(__dirname, '..'))});`,
+    `const { startMockProvider } = require(${JSON.stringify(path.resolve(__dirname, 'mock_provider.js'))});`,
+    '(async () => {',
+    "  const provider = await startMockProvider([['text', 'one'], ['text', 'two']]);",
+    '  try {',
+    "    const digest = crypto.createHash('sha256').update(`${provider.baseUrl}\\0authorization\\0Bearer test-key`).digest('hex').slice(0, 32);",
+    "    const kept = path.join(process.env.METACODES_HOME, 'cache', 'models', `${digest}.json`);",
+    '    fs.mkdirSync(path.dirname(kept), { recursive: true });',
+    "    const body = JSON.stringify({ data: [{ id: 'mock-model', max_tokens: 1234, max_input_tokens: 50000 }] });",
+    '    fs.writeFileSync(kept, JSON.stringify({ schema_version: 1, fetched_at: Math.floor(Date.now() / 1000), base_url: provider.baseUrl, body }));',
+    "    const runtime = new metacodes.Runtime({ tools: ['WebSearch'] });",
+    '    try {',
+    '      for (const webSearch of [undefined, { baseUrl: provider.baseUrl }]) {',
+    "        const session = runtime.session('mock-model', { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: process.env.TEST_WORKSPACE, webSearch });",
+    '        assert.equal(session.describe().max_tokens, 1234, `webSearch=${JSON.stringify(webSearch)}`);',
+    "        await session.run('hello', { maxTurns: 1 });",
+    '        assert.equal(provider.requests[provider.requests.length - 1].max_tokens, 1234, `webSearch=${JSON.stringify(webSearch)}`);',
+    '        session.close();',
+    '      }',
+    '    } finally {',
+    '      runtime.close();',
+    '    }',
+    '  } finally {',
+    '    await provider.close();',
+    '  }',
+    '})().catch((err) => { console.error(err); process.exit(1); });',
+  ].join('\n');
+  const res = spawnSync(process.execPath, ['-e', childScript], {
+    env: { ...process.env, METACODES_HOME: path.join(root, 'state'), TEST_WORKSPACE: root },
+    encoding: 'utf8',
+    timeout: TIMEOUT,
+  });
+  assert.equal(res.status, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
 });
 
 test('webSearch options are checked before the Session is created and the library refuses a backend that needs a key', { skip }, (t) => {

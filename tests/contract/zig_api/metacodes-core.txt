@@ -935,6 +935,7 @@ metacodes-core.agent_session.AgentSession.last_terminal_compact_id: u64 = 0
 metacodes-core.agent_session.AgentSession.active_shell_id: u64 = 0
 metacodes-core.agent_session.AgentSession.last_admitted_shell_id: u64 = 0
 metacodes-core.agent_session.AgentSession.callback_failed: bool = false
+metacodes-core.agent_session.AgentSession.providerOnEndpoint: fn providerOnEndpoint( self: *AgentSession, kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol, base_url: []const u8, ) !provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.webSearchBackend: fn webSearchBackend(self: *const AgentSession) ?WebSearchBackend
 metacodes-core.agent_session.AgentSession.makeDetachedProvider: fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.create: fn create(runtime: *AgentRuntime, config: SessionConfig) !*AgentSession
@@ -8484,6 +8485,7 @@ metacodes-core.api_model_error.noteSend: fn noteSend(body: []const u8) void
 metacodes-core.api_model_error.sends: fn sends() ?Sends
 metacodes-core.api_model_error.noteHttpFailure: fn noteHttpFailure(status: u16, body: []const u8) void
 metacodes-core.api_model_error.failureRejectsImage: fn failureRejectsImage() bool
+metacodes-core.api_model_error.failureCode: fn failureCode() ?[]const u8
 metacodes-core.api_model_error.rejectedImageMessage: fn rejectedImageMessage() ?[]const u8
 metacodes-core.api_model_error.restateFailureMessage: fn restateFailureMessage(message: []const u8) void
 metacodes-core.api_model_error.noteRetryAfterInBody: fn noteRetryAfterInBody(ms: u64) void

@@ -670,7 +670,9 @@ pub const AgentJobRegistry = struct {
     }
 
     fn installRequestOverrides(self: *AgentJobRegistry, overrides: RequestOverrides) error{OutOfMemory}!void {
-        self.request_overrides = try cloneOverrides(self.override_strings.allocator(), overrides);
+        var inherited = overrides;
+        inherited.response_format = null;
+        self.request_overrides = try cloneOverrides(self.override_strings.allocator(), inherited);
     }
 
     fn providerRouteLocked(self: *const AgentJobRegistry) ProviderRoute {
