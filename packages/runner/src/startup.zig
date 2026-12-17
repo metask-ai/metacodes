@@ -1167,6 +1167,7 @@ fn recoverOrphanedState(arena: std.mem.Allocator, io: std.Io, state_root: []cons
         .exe_path = platform_paths.selfExeRealPath(&exe_buf),
         .home = platform_paths.homeDir(),
         .state_root = state_root,
+        .bundled_models = state_env_mod.bundled_models_toml,
     }) orelse return null;
     if (!report.worthSaying()) return null;
     const text = report.line(arena) catch return null;

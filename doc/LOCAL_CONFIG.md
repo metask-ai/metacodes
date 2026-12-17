@@ -91,18 +91,20 @@ in `<prefix>/state`. When the install records `~/.metacodes` and
 or `history`, the installer (`install.sh`, `install.ps1` and `metacodes
 update`) copies into `~/.metacodes` what it lacks: the sign-in (`auth.json`,
 `oauth/`, `mcp-oauth/`, `sealed-credentials.json`), settings (`config.json`,
-`.env`, `context_caps.json`, `CLAUDE.md`, `AGENTS.md`, `skills/`,
-`sealed-skills/`, `agents/`), each session directory under `projects/` it does
+`.env`, `context_caps.json`, `models.toml`, `CLAUDE.md`, `AGENTS.md`,
+`skills/`, `sealed-skills/`, `agents/`), each session directory under `projects/` it does
 not have, `history`, `pastes/`, `kg/` (without the service's `daemon.json` and
 log), `ledger/`, `agent-memory/`, `memory.md`, `plans/`, `teams/`, `research/`
 and `agentcore/sessions/`. Nothing already in `~/.metacodes` is replaced or
-merged: when both sides hold a TinyKG store or a ledger, the line names where
-the earlier one is. `<prefix>/state` is left in place, links are not followed,
+merged, except a `models.toml` that is exactly the bundled default, which the
+recovered one replaces as in the move above; when both sides hold a TinyKG
+store or a ledger, the line names where the earlier one is. `<prefix>/state` is left in place, links are not followed,
 and the copies are owner-only. The first start of such an install does the
 same once, says what came back in one line (in `metacodes-tui`, as a notice),
 and then leaves `~/.metacodes/.metacodes-recovery-checked` so later starts
-only look for that file. A copy that fails is named in that line, and the next
-installer run or start copies what is still missing.
+only look for that file. A copy that fails, or a folder that cannot be read,
+is named in that line, nothing is marked done, and the next installer run or
+start copies what is still missing.
 
 To resume an old session that was not moved (still in `<prefix>/state`), run
 the following from the session's working directory.

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("platform");
+const pfs = platform.fs;
 const state_root = @import("../util/state_root.zig");
 
 const is_windows = builtin.os.tag == .windows;
@@ -20,6 +21,7 @@ const Entry = struct {
     what: What,
     fill_depth: u2 = 0,
     kept_when_both: bool = false,
+    replaces_bundled: bool = false,
     skipped: []const []const u8 = &.{},
 };
 
@@ -33,6 +35,7 @@ const entries = [_]Entry{
     .{ .name = "config.json", .what = .settings },
     .{ .name = ".env", .what = .settings },
     .{ .name = "context_caps.json", .what = .settings },
+    .{ .name = "models.toml", .what = .settings, .replaces_bundled = true },
     .{ .name = "CLAUDE.md", .what = .settings },
     .{ .name = "AGENTS.md", .what = .settings },
     .{ .name = "skills", .what = .settings },
@@ -144,18 +147,26 @@ fn labelOf(what: What, sessions: usize, buf: []u8) ?[]const u8 {
     };
 }
 
-pub fn holdsUserData(io: std.Io, arena: std.mem.Allocator, legacy: []const u8) bool {
-    if (kindOf(io, legacy) != .directory) return false;
+pub fn holdsUserData(io: std.Io, arena: std.mem.Allocator, legacy: []const u8) !bool {
+    if (try probe(io, legacy) != .directory) return false;
     for (user_data) |name| {
-        const path = std.fs.path.join(arena, &.{ legacy, name }) catch return false;
-        if (kindOf(io, path) != null) return true;
+        if (try probe(io, try std.fs.path.join(arena, &.{ legacy, name })) != .missing) return true;
     }
     return false;
 }
 
-pub fn recover(arena: std.mem.Allocator, io: std.Io, legacy: []const u8, shared: []const u8) Report {
+pub const Options = struct {
+    bundled_models: ?[]const u8 = null,
+    before_place: ?*const fn ([]const u8) void = null,
+};
+
+pub fn recover(arena: std.mem.Allocator, io: std.Io, legacy: []const u8, shared: []const u8, options: Options) Report {
     var report: Report = .{ .legacy = legacy, .shared = shared };
-    if (!holdsUserData(io, arena, legacy)) return report;
+    const holds = holdsUserData(io, arena, legacy) catch |err| {
+        report.fail(legacy, err);
+        return report;
+    };
+    if (!holds) return report;
     Dir.cwd().createDirPath(io, shared) catch |err| {
         report.fail(shared, err);
         return report;
@@ -175,6 +186,7 @@ pub fn recover(arena: std.mem.Allocator, io: std.Io, legacy: []const u8, shared:
         .staging_root = staging_root,
         .shared = shared,
         .earlier = earlierCopies(arena, io, shared),
+        .options = options,
     };
     defer Dir.cwd().deleteTree(io, staging_root) catch {};
     for (entries) |entry| copier.entry(entry, legacy, shared) catch |err| report.fail(shared, err);
@@ -185,6 +197,7 @@ pub const StartupInputs = struct {
     exe_path: ?[]const u8,
     home: ?[]const u8,
     state_root: []const u8,
+    bundled_models: ?[]const u8 = null,
 };
 
 pub fn atStartup(arena: std.mem.Allocator, io: std.Io, inputs: StartupInputs) ?Report {
@@ -193,9 +206,9 @@ pub fn atStartup(arena: std.mem.Allocator, io: std.Io, inputs: StartupInputs) ?R
     const shared = state_root.legacyDefault(arena, home) catch return null;
     if (!samePath(shared, inputs.state_root)) return null;
     const marker = std.fs.path.join(arena, &.{ shared, marker_name }) catch return null;
-    if (kindOf(io, marker) != null) return null;
+    if (probe(io, marker) catch .missing != .missing) return null;
     const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
-    const report = recover(arena, io, legacy, shared);
+    const report = recover(arena, io, legacy, shared, .{ .bundled_models = inputs.bundled_models });
     if (report.failure == null) markChecked(arena, io, shared, legacy);
     return report;
 }
@@ -233,18 +246,26 @@ const dir_permissions: Permissions = if (is_windows) .default_dir else .fromMode
 
 const Kind = enum { file, directory };
 
-fn kindOf(io: std.Io, path: []const u8) ?Kind {
-    const stat = Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return null;
+const Found = enum { missing, file, directory, other };
+
+fn probe(io: std.Io, path: []const u8) !Found {
+    const stat = Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return .missing,
+        else => return err,
+    };
     return switch (stat.kind) {
         .file => .file,
         .directory => .directory,
-        else => null,
+        else => .other,
     };
 }
 
-fn present(io: std.Io, path: []const u8) bool {
-    _ = Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| return err != error.FileNotFound;
-    return true;
+fn copyable(found: Found) ?Kind {
+    return switch (found) {
+        .file => .file,
+        .directory => .directory,
+        .missing, .other => null,
+    };
 }
 
 const Copier = struct {
@@ -255,18 +276,24 @@ const Copier = struct {
     staged: usize = 0,
     shared: []const u8,
     earlier: []const []const u8,
+    options: Options,
 
     fn entry(self: *Copier, item: Entry, legacy: []const u8, shared: []const u8) !void {
+        const rel = if (item.parent) |parent| try std.fs.path.join(self.arena, &.{ parent, item.name }) else item.name;
         const from_parent = if (item.parent) |parent| try std.fs.path.join(self.arena, &.{ legacy, parent }) else legacy;
-        if (item.parent != null and kindOf(self.io, from_parent) != .directory) return;
+        if (item.parent != null) {
+            const found = probe(self.io, from_parent) catch |err| return self.report.fail(rel, err);
+            if (found != .directory) return;
+        }
         const from = try std.fs.path.join(self.arena, &.{ from_parent, item.name });
-        const kind = kindOf(self.io, from) orelse return;
+        const kind = copyable(probe(self.io, from) catch |err| return self.report.fail(rel, err)) orelse return;
+        if (item.replaces_bundled and kind == .file and (self.isBundled(from) catch |err| return self.report.fail(rel, err))) return;
         const to_parent = if (item.parent) |parent| try std.fs.path.join(self.arena, &.{ shared, parent }) else shared;
         const to = try std.fs.path.join(self.arena, &.{ to_parent, item.name });
-        const rel = if (item.parent) |parent| try std.fs.path.join(self.arena, &.{ parent, item.name }) else item.name;
         const depth: ?u8 = if (item.what == .sessions) sessions_depth else null;
-        if (!present(self.io, to)) {
-            if (item.parent != null) Dir.cwd().createDirPath(self.io, to_parent) catch |err| return self.report.fail(to_parent, err);
+        const existing = probe(self.io, to) catch |err| return self.report.fail(rel, err);
+        if (existing == .missing) {
+            if (item.parent != null) Dir.cwd().createDirPath(self.io, to_parent) catch |err| return self.report.fail(rel, err);
             return self.publish(item, from, to, rel, kind, depth, item.skipped);
         }
         if (item.kept_when_both) {
@@ -274,8 +301,36 @@ const Copier = struct {
             self.report.kept.insert(item.what);
             return;
         }
-        if (item.fill_depth > 0 and kind == .directory and kindOf(self.io, to) == .directory)
+        if (item.replaces_bundled and kind == .file and existing == .file and try self.isBundled(to))
+            return self.replaceBundled(item, from, to, rel);
+        if (item.fill_depth > 0 and kind == .directory and existing == .directory)
             try self.fill(item, from, to, rel, item.fill_depth, depth);
+    }
+
+    fn isBundled(self: *Copier, path: []const u8) !bool {
+        const bundled = self.options.bundled_models orelse return false;
+        const bytes = Dir.cwd().readFileAlloc(self.io, path, self.arena, .limited(bundled.len + 1)) catch |err| switch (err) {
+            error.StreamTooLong => return false,
+            else => return err,
+        };
+        return std.mem.eql(u8, bytes, bundled);
+    }
+
+    fn replaceBundled(self: *Copier, item: Entry, from: []const u8, to: []const u8, rel: []const u8) !void {
+        const staging = try self.stagingFor();
+        Dir.cwd().copyFile(from, Dir.cwd(), staging, self.io, .{ .permissions = file_permissions }) catch |err| {
+            Dir.cwd().deleteFile(self.io, staging) catch {};
+            return self.report.fail(rel, err);
+        };
+        if (!(self.isBundled(to) catch false)) {
+            Dir.cwd().deleteFile(self.io, staging) catch {};
+            return;
+        }
+        Dir.cwd().rename(staging, Dir.cwd(), to, self.io) catch |err| {
+            Dir.cwd().deleteFile(self.io, staging) catch {};
+            return self.report.fail(rel, err);
+        };
+        try self.report.add(self.arena, item.what, rel, 0);
     }
 
     fn fill(self: *Copier, item: Entry, from: []const u8, to: []const u8, rel: []const u8, levels: u2, depth: ?u8) !void {
@@ -292,9 +347,13 @@ const Copier = struct {
             const child_to = try std.fs.path.join(self.arena, &.{ to, child.name });
             const child_rel = try std.fs.path.join(self.arena, &.{ rel, child.name });
             const child_depth = below(depth);
-            if (!present(self.io, child_to)) {
+            const existing = probe(self.io, child_to) catch |err| {
+                self.report.fail(child_rel, err);
+                continue;
+            };
+            if (existing == .missing) {
                 try self.publish(item, child_from, child_to, child_rel, kind, child_depth, &.{});
-            } else if (levels > 1 and kind == .directory and kindOf(self.io, child_to) == .directory) {
+            } else if (levels > 1 and kind == .directory and existing == .directory) {
                 try self.fill(item, child_from, child_to, child_rel, levels - 1, child_depth);
             }
         }
@@ -324,7 +383,7 @@ const Copier = struct {
             Dir.cwd().deleteFile(self.io, staging) catch {};
             return err;
         };
-        return if (try self.place(staging, to)) 0 else null;
+        return if (try self.place(staging, to, .file)) 0 else null;
     }
 
     fn publishDir(self: *Copier, from: []const u8, to: []const u8, depth: ?u8, skipped: []const []const u8) !?usize {
@@ -333,7 +392,7 @@ const Copier = struct {
             Dir.cwd().deleteTree(self.io, staging) catch {};
             return err;
         };
-        return if (try self.place(staging, to)) sessions else null;
+        return if (try self.place(staging, to, .directory)) sessions else null;
     }
 
     fn stagingFor(self: *Copier) ![]const u8 {
@@ -345,27 +404,64 @@ const Copier = struct {
         return std.fmt.allocPrint(self.arena, "{s}{c}{d}", .{ self.staging_root, std.fs.path.sep, self.staged });
     }
 
-    fn place(self: *Copier, staging: []const u8, to: []const u8) !bool {
-        const cwd = Dir.cwd();
-        errdefer cwd.deleteTree(self.io, staging) catch {};
-        if (builtin.os.tag == .linux or is_windows) {
-            if (cwd.renamePreserve(staging, cwd, to, self.io)) |_| {
-                return true;
-            } else |err| switch (err) {
-                error.PathAlreadyExists => {
-                    cwd.deleteTree(self.io, staging) catch {};
+    fn place(self: *Copier, staging: []const u8, to: []const u8, kind: Kind) anyerror!bool {
+        if (self.options.before_place) |hook| hook(to);
+        const staging_z = try self.arena.dupeZ(u8, staging);
+        const to_z = try self.arena.dupeZ(u8, to);
+        pfs.renameNoReplace(staging_z, to_z) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                Dir.cwd().deleteTree(self.io, staging) catch {};
+                return false;
+            },
+            error.Unsupported => return self.placeByParts(staging, to, kind),
+            else => {
+                Dir.cwd().deleteTree(self.io, staging) catch {};
+                return err;
+            },
+        };
+        return true;
+    }
+
+    fn placeByParts(self: *Copier, staging: []const u8, to: []const u8, kind: Kind) anyerror!bool {
+        const staging_z = try self.arena.dupeZ(u8, staging);
+        const to_z = try self.arena.dupeZ(u8, to);
+        errdefer Dir.cwd().deleteTree(self.io, staging) catch {};
+        switch (kind) {
+            .file => switch (try pfs.installNoReplace(staging_z, to_z)) {
+                .moved => return true,
+                .linked => {
+                    pfs.unlinkPath(staging_z) catch {};
+                    return true;
+                },
+                .already_exists => {
+                    Dir.cwd().deleteFile(self.io, staging) catch {};
                     return false;
                 },
-                error.OperationUnsupported => {},
-                else => return err,
-            }
+            },
+            .directory => {
+                if (pfs.mkdir(to_z, 0o700) != 0) {
+                    if (!pfs.lastErrnoIs(.EXIST)) return error.PlaceFailed;
+                    Dir.cwd().deleteTree(self.io, staging) catch {};
+                    return false;
+                }
+                errdefer Dir.cwd().deleteTree(self.io, to) catch {};
+                var dir = try Dir.cwd().openDir(self.io, staging, .{ .iterate = true, .follow_symlinks = false });
+                defer dir.close(self.io);
+                var iterator = dir.iterate();
+                while (try iterator.next(self.io)) |child| {
+                    const child_kind: Kind = switch (child.kind) {
+                        .file => .file,
+                        .directory => .directory,
+                        else => continue,
+                    };
+                    const child_staging = try std.fs.path.join(self.arena, &.{ staging, child.name });
+                    const child_to = try std.fs.path.join(self.arena, &.{ to, child.name });
+                    if (!try self.place(child_staging, child_to, child_kind)) return error.PlaceFailed;
+                }
+                Dir.cwd().deleteTree(self.io, staging) catch {};
+                return true;
+            },
         }
-        if (present(self.io, to)) {
-            cwd.deleteTree(self.io, staging) catch {};
-            return false;
-        }
-        try cwd.rename(staging, cwd, to, self.io);
-        return true;
     }
 
     fn copyTree(self: *Copier, from: []const u8, to: []const u8, depth: ?u8, skipped: []const []const u8) !usize {
@@ -436,7 +532,7 @@ const Fixture = struct {
 
     fn absent(self: *Fixture, base: []const u8, rel: []const u8) !void {
         const path = try std.fs.path.join(self.arena(), &.{ base, rel });
-        try testing.expect(!present(testing.io, path));
+        try testing.expectEqual(Found.missing, try probe(testing.io, path));
     }
 
     fn line(self: *Fixture, report: *const Report) ![]const u8 {
@@ -465,7 +561,7 @@ test "an empty shared root gets everything back, private, and the legacy root is
     try fx.init();
     defer fx.deinit();
     try fx.legacyData();
-    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared);
+    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(report.failure == null);
     const want = try std.fmt.allocPrint(fx.arena(), "recovered sign-in, settings, 3 sessions, history, the knowledge graph and the ledger from {s} (left in place)", .{fx.legacy});
     try testing.expectEqualStrings(want, try fx.line(&report));
@@ -504,7 +600,7 @@ test "a shared root signed in again keeps its own sign-in and history and gets o
     try fx.put(fx.shared, "projects/p1/s9/transcript.jsonl", "s9");
     try fx.put(fx.shared, "kg/store.kg.v2/data", "new-kg");
     try fx.put(fx.shared, "ledger/entries.jsonl", "new-ledger");
-    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared);
+    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(report.failure == null);
     const sep = std.fs.path.sep;
     const want = try std.fmt.allocPrint(fx.arena(), "recovered 2 sessions from {s} (left in place); the earlier knowledge graph stays in {s}{c}kg; the earlier ledger stays in {s}{c}ledger", .{ fx.legacy, fx.legacy, sep, fx.legacy, sep });
@@ -524,9 +620,9 @@ test "a second run finds nothing missing and says nothing" {
     try fx.init();
     defer fx.deinit();
     try fx.legacyData();
-    const first = recover(fx.arena(), testing.io, fx.legacy, fx.shared);
+    const first = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(first.recovered());
-    const second = recover(fx.arena(), testing.io, fx.legacy, fx.shared);
+    const second = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(!second.worthSaying());
     try testing.expectEqualStrings("", try fx.line(&second));
 }
@@ -537,7 +633,7 @@ test "a legacy root without sign-in, settings, sessions or history is not recove
     defer fx.deinit();
     try fx.put(fx.legacy, "kg/store.kg.v2/data", "old-kg");
     try fx.put(fx.legacy, ".env.example", "template");
-    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared);
+    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(!report.worthSaying());
     try fx.absent(fx.shared, "kg");
 }
@@ -553,7 +649,7 @@ test "links in the legacy root are never followed or copied" {
     try Dir.cwd().symLink(testing.io, try std.fs.path.join(fx.arena(), &.{ outside, "secret" }), try std.fs.path.join(fx.arena(), &.{ fx.legacy, "config.json" }), .{});
     try Dir.cwd().symLink(testing.io, outside, try std.fs.path.join(fx.arena(), &.{ fx.legacy, "projects", "p1", "s2" }), .{ .is_directory = true });
     try Dir.cwd().symLink(testing.io, outside, try std.fs.path.join(fx.arena(), &.{ fx.legacy, "projects", "p1", "s1", "linked" }), .{ .is_directory = true });
-    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared);
+    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(report.failure == null);
     try testing.expectEqual(@as(usize, 1), report.sessions);
     try fx.absent(fx.shared, "config.json");
@@ -573,7 +669,7 @@ test "an unreadable entry is reported in the one line, the rest is recovered, an
     const oauth_z = try fx.arena().dupeZ(u8, oauth);
     try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(oauth_z.ptr, 0));
     defer _ = platform.fs.chmod(oauth_z.ptr, 0o700);
-    const first = recover(fx.arena(), testing.io, fx.legacy, fx.shared);
+    const first = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(first.failure != null);
     const text = try fx.line(&first);
     try testing.expect(std.mem.startsWith(u8, text, "recovered sign-in, settings, 3 sessions"));
@@ -581,7 +677,7 @@ test "an unreadable entry is reported in the one line, the rest is recovered, an
     try fx.absent(fx.shared, "oauth");
     try testing.expect(std.mem.indexOf(u8, try fx.get(fx.root, "home/.metacodes/auth.json"), "old-auth") != null);
     _ = platform.fs.chmod(oauth_z.ptr, 0o700);
-    const second = recover(fx.arena(), testing.io, fx.legacy, fx.shared);
+    const second = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(second.failure == null);
     const want = try std.fmt.allocPrint(fx.arena(), "recovered sign-in from {s} (left in place)", .{fx.legacy});
     try testing.expectEqualStrings(want, try fx.line(&second));
@@ -650,4 +746,138 @@ test "a failed startup check leaves no marker, so the next start tries again" {
     try testing.expect(second.failure == null);
     try testing.expectEqualStrings("old-ledger", try fx.get(fx.shared, "ledger/entries.jsonl"));
     _ = try fx.get(fx.shared, marker_name);
+}
+
+test "a legacy root whose entries cannot be read is a failure, not an empty root, and the next run recovers it" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.legacyData();
+    const exe = try writeRecord(&fx, fx.shared);
+    const home = std.fs.path.dirname(fx.shared).?;
+    const legacy_z = try fx.arena().dupeZ(u8, fx.legacy);
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(legacy_z.ptr, 0o600));
+    defer _ = platform.fs.chmod(legacy_z.ptr, 0o700);
+    const inputs: StartupInputs = .{ .exe_path = exe, .home = home, .state_root = fx.shared };
+    const first = atStartup(fx.arena(), testing.io, inputs) orelse return error.TestExpectedRecovery;
+    const failure = first.failure orelse return error.TestExpectedFailure;
+    try testing.expectEqual(error.AccessDenied, failure.err);
+    const text = try fx.line(&first);
+    try testing.expect(std.mem.startsWith(u8, text, "could not recover your sign-in, settings and sessions from "));
+    try fx.absent(fx.shared, marker_name);
+    _ = platform.fs.chmod(legacy_z.ptr, 0o700);
+    const second = atStartup(fx.arena(), testing.io, inputs) orelse return error.TestExpectedRecovery;
+    try testing.expect(second.failure == null);
+    try testing.expectEqualStrings("old-auth", try fx.get(fx.shared, "auth.json"));
+    _ = try fx.get(fx.shared, marker_name);
+}
+
+test "an entry of the shared root that cannot be looked at is a failure, never taken as present" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.legacyData();
+    const exe = try writeRecord(&fx, fx.shared);
+    const home = std.fs.path.dirname(fx.shared).?;
+    try fx.put(fx.shared, "projects/p1/s9/transcript.jsonl", "s9");
+    const projects_z = try fx.arena().dupeZ(u8, try std.fs.path.join(fx.arena(), &.{ fx.shared, "projects" }));
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(projects_z.ptr, 0o600));
+    defer _ = platform.fs.chmod(projects_z.ptr, 0o700);
+    const inputs: StartupInputs = .{ .exe_path = exe, .home = home, .state_root = fx.shared };
+    const first = atStartup(fx.arena(), testing.io, inputs) orelse return error.TestExpectedRecovery;
+    const failure = first.failure orelse return error.TestExpectedFailure;
+    try testing.expectEqual(error.AccessDenied, failure.err);
+    try fx.absent(fx.shared, marker_name);
+    _ = platform.fs.chmod(projects_z.ptr, 0o700);
+    const second = atStartup(fx.arena(), testing.io, inputs) orelse return error.TestExpectedRecovery;
+    try testing.expect(second.failure == null);
+    try testing.expectEqualStrings("s2", try fx.get(fx.shared, "projects/p1/s2/transcript.jsonl"));
+    try testing.expectEqualStrings("s3", try fx.get(fx.shared, "projects/p2/s3/transcript.jsonl"));
+    try testing.expectEqualStrings("s9", try fx.get(fx.shared, "projects/p1/s9/transcript.jsonl"));
+}
+
+fn racerTakesTheName(to: []const u8) void {
+    const name = std.fs.path.basename(to);
+    if (std.mem.eql(u8, name, "auth.json")) Dir.cwd().writeFile(testing.io, .{ .sub_path = to, .data = "racer" }) catch {};
+    if (std.mem.eql(u8, name, "oauth")) Dir.cwd().createDir(testing.io, to, .default_dir) catch {};
+    if (std.mem.eql(u8, name, "s2")) Dir.cwd().createDir(testing.io, to, .default_dir) catch {};
+}
+
+test "a file or directory created at the name just before it is published is never replaced" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.legacyData();
+    try fx.put(fx.shared, "projects/p1/s1/transcript.jsonl", "new-s1");
+    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{ .before_place = racerTakesTheName });
+    try testing.expectEqualStrings("racer", try fx.get(fx.shared, "auth.json"));
+    try fx.absent(fx.shared, "oauth/metask.json");
+    try fx.absent(fx.shared, "projects/p1/s2/transcript.jsonl");
+    for (report.copied.items) |rel| {
+        try testing.expect(!std.mem.eql(u8, rel, "auth.json"));
+        try testing.expect(!std.mem.eql(u8, rel, "oauth"));
+    }
+    try testing.expectEqualStrings("old-config", try fx.get(fx.shared, "config.json"));
+    try testing.expectEqualStrings("s3", try fx.get(fx.shared, "projects/p2/s3/transcript.jsonl"));
+}
+
+test "models.toml comes back when the shared root has none or only the bundled default, and an edited one is kept" {
+    const bundled = "bundled-models";
+    const Case = struct { legacy: []const u8 = "edited-models", shared: ?[]const u8, want: []const u8, recovered: bool };
+    const cases = [_]Case{
+        .{ .shared = null, .want = "edited-models", .recovered = true },
+        .{ .shared = bundled, .want = "edited-models", .recovered = true },
+        .{ .shared = "mine", .want = "mine", .recovered = false },
+        .{ .legacy = bundled, .shared = bundled, .want = bundled, .recovered = false },
+        .{ .legacy = bundled, .shared = null, .want = "", .recovered = false },
+    };
+    for (cases) |case| {
+        var fx: Fixture = undefined;
+        try fx.init();
+        defer fx.deinit();
+        try fx.put(fx.legacy, "auth.json", "old-auth");
+        try fx.put(fx.legacy, "models.toml", case.legacy);
+        if (case.shared) |text| try fx.put(fx.shared, "models.toml", text);
+        const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{ .bundled_models = bundled });
+        try testing.expect(report.failure == null);
+        if (case.want.len == 0) try fx.absent(fx.shared, "models.toml") else try testing.expectEqualStrings(case.want, try fx.get(fx.shared, "models.toml"));
+        var listed = false;
+        for (report.copied.items) |rel| listed = listed or std.mem.eql(u8, rel, "models.toml");
+        try testing.expectEqual(case.recovered, listed);
+        try testing.expectEqualStrings(case.legacy, try fx.get(fx.legacy, "models.toml"));
+    }
+}
+
+test "the fallback for a filesystem without a non-replacing rename never replaces either" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var report: Report = .{ .legacy = fx.legacy, .shared = fx.shared };
+    var copier: Copier = .{ .arena = fx.arena(), .io = testing.io, .report = &report, .staging_root = try std.fs.path.join(fx.arena(), &.{ fx.root, "staging" }), .shared = fx.shared, .earlier = &.{}, .options = .{} };
+    try fx.put(fx.root, "staging/file", "staged");
+    try fx.put(fx.root, "staging/tree/session/transcript.jsonl", "staged-tree");
+    try fx.put(fx.shared, "taken", "kept");
+    try Dir.cwd().createDirPath(testing.io, try std.fs.path.join(fx.arena(), &.{ fx.shared, "taken-dir" }));
+    const staging = copier.staging_root;
+    const at = struct {
+        fn path(a: std.mem.Allocator, base: []const u8, name: []const u8) []const u8 {
+            return std.fs.path.join(a, &.{ base, name }) catch unreachable;
+        }
+    };
+    try testing.expect(!try copier.placeByParts(at.path(fx.arena(), staging, "file"), at.path(fx.arena(), fx.shared, "taken"), .file));
+    try testing.expectEqualStrings("kept", try fx.get(fx.shared, "taken"));
+    try fx.put(fx.root, "staging/file", "staged");
+    try testing.expect(try copier.placeByParts(at.path(fx.arena(), staging, "file"), at.path(fx.arena(), fx.shared, "free"), .file));
+    try testing.expectEqualStrings("staged", try fx.get(fx.shared, "free"));
+    try fx.absent(fx.root, "staging/file");
+    try testing.expect(!try copier.placeByParts(at.path(fx.arena(), staging, "tree"), at.path(fx.arena(), fx.shared, "taken-dir"), .directory));
+    try fx.absent(fx.shared, "taken-dir/session");
+    try fx.put(fx.root, "staging/tree/session/transcript.jsonl", "staged-tree");
+    try testing.expect(try copier.placeByParts(at.path(fx.arena(), staging, "tree"), at.path(fx.arena(), fx.shared, "tree"), .directory));
+    try testing.expectEqualStrings("staged-tree", try fx.get(fx.shared, "tree/session/transcript.jsonl"));
+    try fx.absent(fx.root, "staging/tree");
 }

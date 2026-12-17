@@ -2173,3 +2173,103 @@ test "startup: an interactive start hands the recovered line to metacodes-tui, w
     try testing.expect(std.mem.indexOf(u8, first.stderr, "recovered") == null);
     try testing.expectEqualStrings("{\"old\":\"sign-in\"}", try readFile(a, roots.shared, "auth.json"));
 }
+
+test "install: a <prefix>/state whose entries cannot be read is named in one line, the install succeeds, nothing is marked done, and the next run recovers it (#1615)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try orphanedInstall(&env);
+    const legacy_z = try a.dupeZ(u8, roots.legacy);
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(legacy_z.ptr, 0o600));
+    defer _ = platform.fs.chmod(legacy_z.ptr, 0o700);
+
+    const log = try reinstallOver(&env, roots, true, false);
+    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(a, "could not recover your sign-in, settings and sessions from {s}: {s} (AccessDenied); it is tried again next time\n", .{ roots.legacy, roots.legacy })) != null);
+    try expectMissing(a, roots.shared, MARKER);
+    try expectMissing(a, roots.shared, "auth.json");
+
+    _ = platform.fs.chmod(legacy_z.ptr, 0o700);
+    const again = try reinstallOver(&env, roots, true, false);
+    try testing.expect(std.mem.indexOf(u8, again, try std.fmt.allocPrint(a, "recovered sign-in, settings, 3 sessions, history and the knowledge graph from {s} (left in place)\n", .{roots.legacy})) != null);
+    _ = try readFile(a, roots.shared, MARKER);
+}
+
+test "install: an entry of the home root that cannot be looked at is never taken as present: one line, no marker, and the next run fills it (#1615)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try orphanedInstall(&env);
+    try putFile(a, roots.shared, "projects/0123456789abcdef/s-new/transcript.jsonl", "new\n");
+    const projects_z = try a.dupeZ(u8, try std.fs.path.join(a, &.{ roots.shared, "projects" }));
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(projects_z.ptr, 0o600));
+    defer _ = platform.fs.chmod(projects_z.ptr, 0o700);
+
+    const log = try reinstallOver(&env, roots, true, false);
+    try testing.expect(std.mem.indexOf(u8, log, "could not be copied (AccessDenied), the rest is tried again next time") != null);
+    try expectMissing(a, roots.shared, MARKER);
+
+    _ = platform.fs.chmod(projects_z.ptr, 0o700);
+    const again = try reinstallOver(&env, roots, true, false);
+    try testing.expect(std.mem.indexOf(u8, again, try std.fmt.allocPrint(a, "recovered 3 sessions from {s} (left in place)\n", .{roots.legacy})) != null);
+    try testing.expectEqualStrings("three\n", try readFile(a, roots.shared, "projects/fedcba9876543210/s-three/transcript.jsonl"));
+    try testing.expectEqualStrings("new\n", try readFile(a, roots.shared, "projects/0123456789abcdef/s-new/transcript.jsonl"));
+}
+
+test "install: an edited models.toml comes back over the bundled default the 0.17.0 install wrote, and an edited one in the home root is kept (#1615)" {
+    for ([_]bool{ false, true }) |edited_at_home| {
+        var env: Env = undefined;
+        try env.init();
+        defer env.deinit();
+        const a = env.arena();
+        const roots = try orphanedInstall(&env);
+        try putFile(a, roots.legacy, "models.toml", "# edited\n");
+        try putFile(a, roots.shared, "models.toml", if (edited_at_home) "# mine\n" else state_env.bundled_models_toml);
+        const unit = try env.stage(.{ .version = "1.0.0" });
+        var log: std.Io.Writer.Allocating = .init(a);
+        _ = try install.run(a, testing.io, unit.dir, .{
+            .prefix = env.prefix,
+            .upgrade = true,
+            .shared_state = true,
+            .self_check = false,
+            .verbose = true,
+            .home = roots.home,
+            .bundled_models = state_env.bundled_models_toml,
+        }, &log.writer);
+        try testing.expectEqualStrings(if (edited_at_home) "# mine\n" else "# edited\n", try readFile(a, roots.shared, "models.toml"));
+        try testing.expectEqual(!edited_at_home, std.mem.indexOf(u8, log.written(), "  recovered models.toml\n") != null);
+        try testing.expectEqualStrings("# edited\n", try readFile(a, roots.legacy, "models.toml"));
+    }
+}
+
+test "startup: a <prefix>/state that cannot be read leaves the start working, says so, marks nothing, and the next start recovers, models.toml included (#1615)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try installedOrphan(&env);
+    try putFile(a, roots.legacy, "models.toml", "# edited\n");
+    try putFile(a, roots.shared, "models.toml", state_env.bundled_models_toml);
+    const legacy_z = try a.dupeZ(u8, roots.legacy);
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(legacy_z.ptr, 0o600));
+    defer _ = platform.fs.chmod(legacy_z.ptr, 0o700);
+
+    const first = try startInstalled(&env, roots.home, &.{}, &.{"--check-providers"});
+    errdefer std.debug.print("first exit {d}:\n{s}\n", .{ first.code, first.stderr });
+    try testing.expect(std.mem.indexOf(u8, first.stderr, try std.fmt.allocPrint(a, "could not recover your sign-in, settings and sessions from {s}", .{roots.legacy})) != null);
+    try expectMissing(a, roots.shared, MARKER);
+
+    _ = platform.fs.chmod(legacy_z.ptr, 0o700);
+    const second = try startInstalled(&env, roots.home, &.{}, &.{"--check-providers"});
+    errdefer std.debug.print("second exit {d}:\n{s}\n", .{ second.code, second.stderr });
+    try testing.expect(std.mem.indexOf(u8, second.stderr, try std.fmt.allocPrint(a, "recovered sign-in, settings, 3 sessions, history and the knowledge graph from {s} (left in place)\n", .{roots.legacy})) != null);
+    try testing.expectEqualStrings("# edited\n", try readFile(a, roots.shared, "models.toml"));
+    _ = try readFile(a, roots.shared, MARKER);
+}

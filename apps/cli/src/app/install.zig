@@ -316,7 +316,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
 
     if (sdk_manifest) |sdk| outcome.sdk = try installSdk(arena, io, options.sdk.?, sdk, prefix, detail_log);
     if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, detail_log);
-    const recovered = try recoverOrphanedState(arena, io, legacy_root, resolved_root, options.home orelse @import("platform").paths.homeDir());
+    const recovered = try recoverOrphanedState(arena, io, legacy_root, resolved_root, options.home orelse @import("platform").paths.homeDir(), options.bundled_models);
     if (options.self_check) try selfCheck(arena, io, outcome, log);
     switch (migration) {
         .not_switching, .nothing_to_move => {},
@@ -342,12 +342,12 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     return outcome;
 }
 
-fn recoverOrphanedState(arena: std.mem.Allocator, io: std.Io, legacy_root: []const u8, resolved_root: []const u8, home: ?[]const u8) !?state_recovery.Report {
+fn recoverOrphanedState(arena: std.mem.Allocator, io: std.Io, legacy_root: []const u8, resolved_root: []const u8, home: ?[]const u8, bundled_models: ?[]const u8) !?state_recovery.Report {
     const home_dir = home orelse return null;
     if (!std.fs.path.isAbsolute(home_dir)) return null;
     const shared = try state_root.legacyDefault(arena, home_dir);
     if (!std.mem.eql(u8, shared, resolved_root)) return null;
-    const report = state_recovery.recover(arena, io, legacy_root, shared);
+    const report = state_recovery.recover(arena, io, legacy_root, shared, .{ .bundled_models = bundled_models });
     if (report.failure == null) state_recovery.markChecked(arena, io, shared, legacy_root);
     return report;
 }

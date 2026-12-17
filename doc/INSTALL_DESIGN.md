@@ -245,12 +245,23 @@ copies a fixed list of user entries the shared root does not have at all;
 `agentcore/sessions/` per entry, and `kg/` leaves out `daemon.json`, the
 service log and its lock, so the next autostart provisions a configuration
 for the copied store. An entry the shared root has is never replaced or
-merged; for `kg/` and `ledger/` the line names the earlier one, unless
-`.metacodes-recovered` in the shared root shows the copy came from here.
-Each entry is copied into `.metacodes-recovering-<pid>/` in the shared root,
-files 0600 and directories 0700, links and other special files skipped, and
-renamed into place without replacing anything, so a failure leaves whole
-entries or none; that directory is removed when the run ends. `install.zig` calls it after the files are installed, for `install.sh`,
+merged, with one exception taken from the move above: a `models.toml` byte
+for byte the bundled default (the caller passes `model_context.BUNDLED`) is
+replaced by the legacy root's, an edited one is kept, and a legacy one that
+is itself the bundled default is not copied. For `kg/` and
+`ledger/` the line names the earlier one, unless `.metacodes-recovered` in
+the shared root shows the copy came from here. Each entry is copied into
+`.metacodes-recovering-<pid>/` in the shared root, files 0600 and
+directories 0700, links and other special files skipped, and moved into
+place with `platform.fs.renameNoReplace` (`renameat2` with
+`RENAME_NOREPLACE` on Linux, `renamex_np` with `RENAME_EXCL` on macOS,
+`MoveFileExW` without replace on Windows), so a name another process creates
+first is never replaced. Where the filesystem has no such rename, a file is
+hard-linked into place and a directory is created with `mkdir` and filled the
+same way. A failure leaves whole entries or none; the staging directory is
+removed when the run ends. Only a missing name counts as missing: a `stat`
+that fails for any other reason, in either root, is a failure, never "no
+data" or "already there". `install.zig` calls it after the files are installed, for `install.sh`,
 `install.ps1` and `metacodes update` alike, and prints one line
 (`recovered sign-in, settings and 23 sessions from <prefix>/state (left in
 place)`), the entries under it with `--verbose`; a failure is named in that
