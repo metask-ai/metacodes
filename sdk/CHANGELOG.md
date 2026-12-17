@@ -26,6 +26,10 @@ empty `### Migration`.
   `teamwork.abort_interview`. The Session's `jobs.list` snapshot now includes
   the pending proposal and each started teamwork worker's liveness.
 
+### Removed
+
+- The Windows bundle no longer carries `bin/metacodes-fs-helper.exe`; nothing on Windows ever ran it (Windows has no sandbox backend)
+
 ### Fixed
 
 - Provider HTTP 400 rejections naming an image no longer break every following
@@ -49,6 +53,8 @@ empty `### Migration`.
   `Bash` commands that are not read-only. To keep every prompt, use `default`;
   `accept_edits` keeps them too, except for `Write` and `Edit` inside the
   Workspace root. Or pass `ask` rules for those Tools.
+
+- Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`
 
 ### Changed
 
