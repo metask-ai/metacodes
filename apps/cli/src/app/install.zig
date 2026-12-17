@@ -1854,16 +1854,16 @@ test "an install that drops the SDK keeps it while a program from it runs" {
     const waits_on_stdin = builtin.os.tag == .macos;
     const source = if (waits_on_stdin) @import("platform").paths.selfExeRealPath(&exe_buf) orelse return error.SkipZigTest else "/bin/sleep";
     try fixture.tmp.dir.createDirPath(testing.io, "bundle/bin");
-    const copied = try fixture.path(arena, "bundle/bin/runner");
+    const copied = try fixture.path(arena, "bundle/bin/sleep");
     try std.Io.Dir.cwd().copyFile(source, std.Io.Dir.cwd(), copied, testing.io, .{});
     var manifest = try readSdkManifest(arena, testing.io, bundle);
     var files: std.ArrayList(FileEntry) = .empty;
     try files.appendSlice(arena, manifest.files);
-    try files.append(arena, .{ .path = "bin/runner", .sha256 = try arena.dupe(u8, &(try fileDigest(testing.io, copied))) });
+    try files.append(arena, .{ .path = "bin/sleep", .sha256 = try arena.dupe(u8, &(try fileDigest(testing.io, copied))) });
     manifest.files = files.items;
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "bundle/manifest.json", .data = try std.json.Stringify.valueAlloc(arena, .{ .schema_version = 1, .name = sdk_name, .files = manifest.files }, .{}) });
     _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .sdk = .{ .install = bundle }, .self_check = false }, &log.writer);
-    const program = try fixture.path(arena, "opt/mc/sdk/agentcore/bin/runner");
+    const program = try fixture.path(arena, "opt/mc/sdk/agentcore/bin/sleep");
     var child = try std.process.spawn(testing.io, .{ .argv = &.{ program, if (waits_on_stdin) "--listen=-" else "60" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(testing.io);
     const sdk_root = try fixture.path(arena, "opt/mc/sdk/agentcore");
@@ -1874,10 +1874,12 @@ test "an install that drops the SDK keeps it while a program from it runs" {
         if (!running) try std.Io.sleep(testing.io, .fromMilliseconds(10), .awake);
     }
     try testing.expect(running);
+    try std.Io.sleep(testing.io, .fromMilliseconds(300), .awake);
+    try testing.expect((try @import("platform").process_scan.listUnder(arena, testing.io, sdk_root)).len > 0);
     log.clearRetainingCapacity();
     _ = try run(arena, testing.io, try fixture.unit(arena, "0.4.0", &unit_files), .{ .prefix = prefix, .upgrade = true, .sdk = .drop, .verbose = true, .self_check = false }, &log.writer);
     try testing.expect(sdkRemains(&fixture));
-    try fixture.tmp.dir.access(testing.io, "opt/mc/sdk/agentcore/bin/runner", .{});
+    try fixture.tmp.dir.access(testing.io, "opt/mc/sdk/agentcore/bin/sleep", .{});
     try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(arena, "kept the AgentCore SDK in {s}: ", .{sdk_root})) != null);
 }
 
