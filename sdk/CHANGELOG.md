@@ -80,6 +80,11 @@ empty `### Migration`.
   `STALE_RUN` before admission can call it again from that callback, and the
   Run then ends `aborted` without sending a request (#1553).
 
+- Under `auto` (code 3), a `TaskBatch` sub-agent and a foreground `Task`
+  sub-agent can call host and MCP Tools, as they can under
+  `bypass_permissions` (code 5, the SDKs' `full_access`). A background `Task` and a teammate still get an `unknown_tool`
+  error when they call a host Tool.
+
 ### Fixed
 
 - Provider HTTP 400 rejections naming an image no longer break every following
@@ -188,6 +193,25 @@ empty `### Migration`.
   search backend on the gateway's origin without its own `model` fails after
   the move; a refused move is tried again on every Run; and a Skill's Run and
   compaction requests are not moved.
+
+- `session_control->set_route` without `dialect` on a Metask route (the
+  stored sign-in's gateway, the Metask key gateway, or a route with a stored
+  Metask catalog) now binds the `metask` dialect as `create` does, instead of
+  clearing it (#1621). The Node, Python and Zig SDKs' `webSearch` /
+  `web_search` option no longer drops the Session's Metask dialect and
+  catalog, so requests keep the catalog's `max_tokens` and the chosen effort.
+  A `dialect` the Host names is used as given, and `"dialect":{}` clears it.
+
+- With the `teamwork` preview, a teamwork seat whose turn began during a Host
+  Run no longer keeps that Run's permission decider, which the Run frees when
+  it ends; seats now decide through the Session's own decider (#1623). The
+  auditor now uses the permission mode the Session had at `prepare`: a mode
+  the Host sets after `prepare`, such as `bypass_permissions`, no longer
+  applies to the auditor's calls.
+
+- A sub-agent no longer inherits the Session's `response_format`: its
+  requests do not carry the structured output format the Host set for the
+  Session.
 
 ### Security
 
