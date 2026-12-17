@@ -833,6 +833,15 @@ status (`OUT_OF_MEMORY`) the same way. No terminal snapshot is delivered after
 that, and no later Run on that Session can report success. Usage remains authoritative
 in the existing usage event stream.
 
+The first event of every admitted Run, a Text Run and a Skill's Run alike, is
+its `run_state` snapshot with `phase: "starting"` and `transition_seq` 1. It is
+delivered on the Run's thread right after admission and before the Run sends
+any provider request. A Host whose `session_abort` for a Run it has started
+was answered `STALE_RUN` because the Run was not admitted yet can call
+`session_abort` again from that callback: the Run then ends `aborted` and
+sends no request. The Node and Python packages do this for an abort made
+before admission.
+
 Visible assistant output is bracketed by `output_segment_begin` and
 `output_segment_end`. Their `index`, `turn`, and `group` match, at most one
 segment is open in a Run, and `index` increases within that Run. Every

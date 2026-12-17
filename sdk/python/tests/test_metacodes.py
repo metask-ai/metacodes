@@ -1014,6 +1014,174 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(box["result"].stop_reason, "aborted")
         self.assertEqual(len(provider.requests), 1)
 
+    def iterate_in_background(self, stream):
+        events = []
+        thread = threading.Thread(target=lambda: events.extend(stream))
+        thread.start()
+        return thread, events
+
+    def expect_never_started(self, stream, events):
+        self.assertEqual(events, [])
+        self.assertEqual(stream.result.stop_reason, "aborted")
+        self.assertEqual(stream.result.turns, 0)
+        self.assertEqual(stream.result.tool_calls, 0)
+        self.assertEqual(stream.result.transcript_outcome, "none")
+        self.assertEqual(stream.result.segments, [])
+
+    def expect_aborted_before_generating(self, events):
+        seen = self.phases(events)
+        self.assertEqual(seen[0], "starting")
+        self.assertEqual(seen[-1], "aborted")
+        self.assertEqual(seen.count("aborted"), 1)
+        self.assertNotIn("generating", seen)
+
+    @staticmethod
+    def phases(events):
+        return [event["run_state"]["phase"] for event in events if "run_state" in event]
+
+    def test_a_finished_stream_handle_does_not_abort_a_later_run(self) -> None:
+        wait, started, release = self.blocking_tool()
+        script = [("text", "earlier"), ("tool", "wait", {}), ("text", "active run finished")]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=(), host_tools=[wait]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                earlier = session.stream("earlier")
+                list(earlier)
+                self.assertEqual(earlier.result.stop_reason, "end_turn")
+                active = session.stream("active")
+                thread, _events = self.iterate_in_background(active)
+                self.assertTrue(started.wait(10))
+                earlier.abort()
+                release.set()
+                thread.join(10)
+        self.assertEqual(active.result.stop_reason, "end_turn")
+        self.assertEqual(active.result.text, "active run finished")
+        self.assertEqual(len(provider.requests), 3)
+
+    def test_a_refused_stream_handle_does_not_abort_the_active_run(self) -> None:
+        wait, started, release = self.blocking_tool()
+        with MockProvider([("tool", "wait", {}), ("text", "active run finished")]) as provider:
+            with metacodes.Runtime(tools=(), host_tools=[wait]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                active = session.stream("active")
+                thread, _events = self.iterate_in_background(active)
+                self.assertTrue(started.wait(10))
+                refused = session.stream("refused")
+                with self.assertRaisesRegex(RuntimeError, "already active"):
+                    list(refused)
+                refused.abort()
+                release.set()
+                thread.join(10)
+        self.assertEqual(active.result.stop_reason, "end_turn")
+        self.assertEqual(len(provider.requests), 2)
+
+    def test_abort_right_after_stream_ends_the_run_before_any_request(self) -> None:
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                for index in range(20):
+                    stream = session.stream("prompt %d" % index)
+                    stream.abort()
+                    self.expect_never_started(stream, list(stream))
+        self.assertEqual(provider.requests, [])
+
+    def test_a_stream_does_not_start_its_run_before_it_is_iterated(self) -> None:
+        with MockProvider([("text", "next")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                stream = session.stream("slow caller")
+                time.sleep(0.2)
+                self.assertEqual(provider.requests, [])
+                stream.abort()
+                self.expect_never_started(stream, list(stream))
+                self.assertEqual(session.run("next").stop_reason, "end_turn")
+        self.assertEqual(len(provider.requests), 1)
+
+    def test_an_abort_before_the_run_thread_checks_for_one_ends_the_run_without_agentcore(self) -> None:
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                stream = session.stream("abort before the check")
+                start = metacodes._client._RunThread.start
+                inputs = []
+                table = session._lib.api.session.contents
+                library = session._lib
+
+                def abort_then_start(run_thread):
+                    stream.abort()
+                    start(run_thread)
+
+                def run_input(*args):
+                    inputs.append(args[1])
+                    return table.run_input(*args)
+
+                session._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check)
+                session._lib.api.session.contents = mock.Mock(wraps=table, run_input=run_input)
+                with mock.patch.object(metacodes._client._RunThread, "start", abort_then_start):
+                    events = list(stream)
+                session._lib = library
+                self.expect_never_started(stream, events)
+                self.assertEqual(inputs, [])
+        self.assertEqual(provider.requests, [])
+
+    def test_an_abort_refused_before_admission_is_sent_again_once_the_run_is_admitted(self) -> None:
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                library = session._lib
+                table = library.api.session.contents
+                statuses = []
+                stream = session.stream("prompt")
+
+                def abort_then_run(*args):
+                    diagnostic = _native.OwnedBytes()
+                    statuses.append(table.abort(args[0], args[1], _native.ABORT_USER_REQUEST, ctypes.byref(diagnostic)))
+                    library.take_diagnostic(diagnostic)
+                    stream.abort()
+                    return table.run_input(*args)
+
+                session._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check)
+                session._lib.api.session.contents = mock.Mock(wraps=table, run_input=abort_then_run)
+                events = list(stream)
+                session._lib = library
+        self.assertEqual([_native.STATUS_NAMES[status] for status in statuses], ["STALE_RUN"])
+        self.assertEqual(stream.result.stop_reason, "aborted")
+        self.assertEqual(stream.result.turns, 0)
+        self.expect_aborted_before_generating(events)
+        self.assertEqual(provider.requests, [])
+
+    def test_repeated_aborts_after_admission_reach_agentcore_once_and_end_the_run_aborted(self) -> None:
+        with MockProvider([("text", "next")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                stream = session.stream("abort after admission")
+                sends = []
+                send_abort = session._send_abort
+                resend_abort = session._resend_abort
+
+                def counted_send(run_id):
+                    status = send_abort(run_id)
+                    sends.append(_native.STATUS_NAMES[status])
+                    return status
+
+                def abort_then_resend(run):
+                    for _ in range(3):
+                        stream.abort()
+                    resend_abort(run)
+
+                session._send_abort = counted_send
+                session._resend_abort = abort_then_resend
+                events = list(stream)
+                stream.abort()
+                session.abort()
+                del session._resend_abort
+                self.assertEqual(session.run("next").stop_reason, "end_turn")
+        self.assertEqual(sends, ["OK"])
+        self.assertEqual(stream.result.stop_reason, "aborted")
+        self.assertEqual(stream.result.turns, 0)
+        self.expect_aborted_before_generating(events)
+        self.assertEqual(len(provider.requests), 1)
+
     # -- Permissions -------------------------------------------------------
 
     def write_script(self, *names):
