@@ -80,11 +80,14 @@ empty `### Migration`.
   `STALE_RUN` before admission can call it again from that callback, and the
   Run then ends `aborted` without sending a request (#1553).
 
-- Under `auto` (code 3), a `TaskBatch` sub-agent and a foreground `Task`
-  sub-agent can call host and MCP Tools, as they can under
-  `bypass_permissions` (code 5, the SDKs' `full_access`). A background `Task`
-  and a teammate still get an `unknown_tool` error when they call a host
-  Tool.
+- A `TaskBatch` sub-agent and a foreground `Task` sub-agent can call host
+  Tools; before, such a call failed as `unknown_tool` under every mode. They
+  decide as the Run does: under `auto` (code 3) and `bypass_permissions` (code
+  5, the SDKs' `full_access`) a host or MCP Tool call runs, and a call that
+  needs approval is asked of the Host by a single foreground sub-agent and
+  denied in a `TaskBatch` sub-agent or a foreground sub-agent running in
+  parallel with other calls. A background `Task` and a teammate cannot call a
+  host Tool: the call fails as `unknown_tool`.
 
 ### Fixed
 
@@ -142,10 +145,10 @@ empty `### Migration`.
   tool error; the Run continues (#1554).
 
 - A `Task` / `Agent` sub-agent now sends the Session's `request_overrides`
-  (`set_run_policy`), with its agent definition's overrides on top, both in
-  the foreground and with `run_in_background` (#1555). A provider without
-  request-override support (Anthropic Messages) ignores them, as the
-  Session's own does.
+  (`set_run_policy`) except `response_format`, with its agent definition's
+  overrides on top, both in the foreground and with `run_in_background`
+  (#1555). A provider without request-override support (Anthropic Messages)
+  ignores them, as the Session's own does.
 
 - A background sub-agent now uses the model catalog the Session and a
   foreground sub-agent use, so it sends the catalog's `max_tokens` instead of
@@ -203,16 +206,12 @@ empty `### Migration`.
   catalog, so requests keep the catalog's `max_tokens` and the chosen effort.
   A `dialect` the Host names is used as given, and `"dialect":{}` clears it.
 
-- With the `teamwork` preview, a teamwork seat whose turn began during a Host
-  Run no longer keeps that Run's permission decider, which the Run frees when
-  it ends; seats now decide through the Session's own decider (#1623). The
-  auditor now uses the permission mode the Session had at `prepare`: a mode
-  the Host sets after `prepare`, such as `bypass_permissions`, no longer
-  applies to the auditor's calls.
-
-- A sub-agent no longer inherits the Session's `response_format`: its
-  requests do not carry the structured output format the Host set for the
-  Session.
+- With the `teamwork` preview, a teamwork seat or auditor check that started
+  while a Host Run was going no longer keeps that Run's permission decider and
+  uses it after the Run has freed it; seats and the auditor now decide through
+  the Session's own decider (#1623). The auditor now uses the permission mode
+  the Session had at `prepare`: a mode the Host sets after `prepare`, such as
+  `bypass_permissions`, no longer applies to the auditor's calls.
 
 ### Security
 
@@ -261,11 +260,11 @@ empty `### Migration`.
   Run, or `abort()` it and await it, before closing.
 
 - Sub-agents send different request parameters (#1555, #1556): a `Task` or
-  `Agent` sub-agent carries the Session's `request_overrides` with its agent
-  definition's on top, and a background sub-agent sends the catalog's
-  `max_tokens` instead of 32000. A Host that relied on sub-agents leaving
-  these out should review its `set_run_policy` overrides and agent
-  definitions.
+  `Agent` sub-agent carries the Session's `request_overrides` except
+  `response_format`, with its agent definition's on top, and a background
+  sub-agent sends the catalog's `max_tokens` instead of 32000. A Host that
+  relied on sub-agents leaving these out should review its `set_run_policy`
+  overrides and agent definitions.
 
 - A foreground sub-agent that runs in parallel with other tool calls no
   longer asks the Host about a call that needs approval: that call is denied,
@@ -324,6 +323,21 @@ empty `### Migration`.
   resolved, it also asks. On Windows, custom deny and ask path rules currently
   match only the lexical path and do not follow links (#1567). A Host without
   `on_ui_request` sees these writes refused where they used to succeed.
+
+- `session_control->set_route` without `dialect` on a Metask route now binds
+  the `metask` dialect instead of clearing it (#1621). A Host that called it
+  without `dialect` to drop the dialect passes `"dialect":{}` instead.
+
+- A Host Tool can now be called by a `TaskBatch` or foreground `Task`
+  sub-agent, within the Run as the Run's own parallel Host calls are. Such a
+  call appears in no `tool_use` or `tool_result` event of the Run, and a
+  permission request about it carries the sub-agent's own `tool_call_id`, so a
+  Host must not require either to match an event. Under `auto` a sub-agent's
+  host and MCP Tool calls run without a prompt; a Host that wants them asked
+  passes `ask` rules, which a `TaskBatch` sub-agent turns into a deny.
+
+- A Host that changes the permission mode for a prepared teamwork proposal
+  prepares it again.
 
 ## 0.22.0 — 2026-12-13
 
