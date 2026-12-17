@@ -168,3 +168,52 @@ test "L2 CLI sub-agent request overrides: a foreground Task's agent definition t
 test "L2 CLI sub-agent request overrides: a background Task's agent definition temperature lies on top of the CLI's, which keeps its top_p (#1569)" {
     try expectSubAgentSampling("{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"cool\\\",\\\"run_in_background\\\":true}", COOL_SAMPLING);
 }
+
+fn expectSubAgentDropsResponseFormat(comptime task_arguments: []const u8) !void {
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    var server = try harness.MockServer.startCassette(&.{ taskSse(task_arguments), FINAL_SSE }, 0);
+    defer server.stop();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const url = try server.urlOwned(aa);
+    const base_url = try std.fmt.allocPrintSentinel(aa, "{s}/v1/chat/completions", .{url}, 0);
+    var config = runner.startup.parseArgsForTest(&.{ "metacodes", "--permission", "bypassPermissions", "--model", "test-model", "--base-url", base_url.ptr, "--temperature", "0.7", "--response-format", "json_object" }, aa, noHelp);
+    try std.testing.expect(config.parse_error == null);
+    config.provider_kind = .openai;
+    config.openai_protocol = .chat_completions;
+    var io_rt = @import("platform").signal.threadedIo(aa, .{});
+    defer io_rt.deinit();
+    const app = try runner.app_root.App.init(aa, io_rt.io(), config, "test-key");
+    defer app.deinit();
+
+    try std.testing.expectEqual(@as(u8, 0), try runner.headless.run(app, aa, "PARENT delegate", null, false, null));
+    try waitForAgentJobs(app);
+
+    var parents: usize = 0;
+    var children: usize = 0;
+    for (0..server.requestCount()) |index| {
+        const body = (server.requestAt(index) orelse return error.NoRequestCaptured).body();
+        if (std.mem.indexOf(u8, body, "PARENT") != null) {
+            parents += 1;
+            try std.testing.expect(std.mem.indexOf(u8, body, "\"response_format\":{\"type\":\"json_object\"}") != null);
+        } else if (std.mem.indexOf(u8, body, "CHILD") != null) {
+            children += 1;
+            try std.testing.expect(std.mem.indexOf(u8, body, "\"temperature\":0.7") != null);
+            try std.testing.expect(std.mem.indexOf(u8, body, "response_format") == null);
+        }
+    }
+    try std.testing.expect(parents >= 2);
+    try std.testing.expectEqual(@as(usize, 1), children);
+}
+
+test "L2 CLI sub-agent request overrides: a foreground Task keeps --temperature but not the --response-format the CLI was started with" {
+    try expectSubAgentDropsResponseFormat("{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"plain\\\"}");
+}
+
+test "L2 CLI sub-agent request overrides: a background Task keeps --temperature but not the --response-format the CLI was started with" {
+    try expectSubAgentDropsResponseFormat("{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"plain\\\",\\\"run_in_background\\\":true}");
+}
