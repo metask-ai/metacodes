@@ -513,3 +513,102 @@ test "L2: a request gate counts WebSearch's request with that request's bound" {
     try std.testing.expect(gate.bounds[1].max_input_tokens < gate.bounds[0].max_input_tokens);
     try std.testing.expect(std.mem.indexOf(u8, run.lastBody(), "Web search results for query") != null);
 }
+
+const QuietSink = struct {
+    fn emit(_: *anyopaque, _: cc.session_id.SessionId, _: u64, _: cc.ui_event.CoreEvent) bool {
+        return true;
+    }
+};
+
+fn workspaceRoot(tmp: *std.testing.TmpDir, buffer: []u8) ![]const u8 {
+    const len = try tmp.dir.realPath(std.testing.io, buffer);
+    for (buffer[0..len]) |*c| {
+        if (c.* == '\\') c.* = '/';
+    }
+    return buffer[0..len];
+}
+
+test "L2 #1551 a Zig embedder's SessionConfig.web_search sends an OpenAI Session's searches to the backend with the backend's model and key" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try workspaceRoot(&tmp, &root_buffer);
+    var main = try harness.MockServer.startCassette(&[_][]const u8{ CHAT_WEB_SEARCH_CALL_SSE, CHAT_FINAL_SSE }, 0);
+    defer main.stop();
+    var backend = try harness.MockServer.startCassette(&[_][]const u8{WEB_SEARCH_SSE}, 0);
+    defer backend.stop();
+    const main_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/chat/completions", .{main.port});
+    defer a.free(main_url);
+    const backend_url = try backend.urlOwned(a);
+    defer a.free(backend_url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{"WebSearch"} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .openai,
+        .api_key = "route-key",
+        .model = "route-model",
+        .base_url = main_url,
+        .permission_mode = .bypass_permissions,
+        .workspace = .{ .root = root },
+        .allowed_tools = &.{"WebSearch"},
+        .web_search = .{ .base_url = backend_url, .model = "search-model", .api_key = "search-key" },
+    });
+    defer session.destroy() catch unreachable;
+    var quiet: u8 = 0;
+    const result = try session.runText(1, "search the web for zig", 4, .{ .ctx = &quiet, .emit = QuietSink.emit });
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), main.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, main.requestAt(0).?.body(), "\"WebSearch\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), backend.requestCount());
+    const search = backend.requestAt(0).?;
+    try std.testing.expect(std.mem.indexOf(u8, search.body(), "web_search_20250305") != null);
+    try std.testing.expectEqualStrings("\"search-model\"", search.jsonField("model").?);
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(search.raw, "authorization: Bearer search-key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, main.requestAt(1).?.body(), "https://ziglang.org") != null);
+}
+
+test "L2 #1551 AgentSession refuses a backend on another origin without its own key, at creation and through setRoute, and keeps the route it had" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try workspaceRoot(&tmp, &root_buffer);
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{"WebSearch"} });
+    defer runtime.destroy() catch unreachable;
+    const config = cc.agent_session.SessionConfig{
+        .provider_kind = .openai,
+        .api_key = "route-key",
+        .model = "route-model",
+        .base_url = "http://127.0.0.1:9/v1/chat/completions",
+        .permission_mode = .bypass_permissions,
+        .workspace = .{ .root = root },
+        .allowed_tools = &.{"WebSearch"},
+        .web_search = .{ .base_url = "http://127.0.0.1:10/v1/messages", .model = "search-model" },
+    };
+    try std.testing.expectError(error.WebSearchCredentialRequired, runtime.createSession(config));
+    var plain = config;
+    plain.web_search = null;
+    const session = try runtime.createSession(plain);
+    defer session.destroy() catch unreachable;
+    try std.testing.expectError(error.WebSearchModelRequired, session.setRoute(.{
+        .provider_kind = .openai,
+        .api_key = "next-key",
+        .model = "next-model",
+        .base_url = "http://127.0.0.1:9/v1/chat/completions",
+        .web_search = .{ .base_url = "http://127.0.0.1:10/v1/messages", .api_key = "search-key" },
+    }));
+    try std.testing.expectEqualStrings("route-model", session.model);
+    try std.testing.expect(session.webSearchBackend() == null);
+    try session.setRoute(.{
+        .provider_kind = .openai,
+        .api_key = "next-key",
+        .model = "next-model",
+        .base_url = "http://127.0.0.1:9/v1/chat/completions",
+        .web_search = .{ .base_url = "http://127.0.0.1:9/v1/messages" },
+    });
+    const kept = session.webSearchBackend() orelse return error.MissingWebSearch;
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", kept.base_url);
+    try std.testing.expect(kept.api_key == null and kept.model == null);
+}

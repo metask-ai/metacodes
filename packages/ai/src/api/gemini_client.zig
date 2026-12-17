@@ -118,6 +118,7 @@ pub const GeminiClient = struct {
     /// The provider's model catalog, when the caller has one (owned). Its
     /// image_input declarations override the family table (issue #273).
     catalog: ?catalog_mod.Catalog = null,
+    web_search: ?types.WebSearchRoute = null,
     /// Host declarations about models' image input and token limits; they
     /// outrank the catalog and models.toml (issue #273). Owned; empty by
     /// default.
@@ -299,6 +300,7 @@ pub const GeminiClient = struct {
     pub fn supportsForModel(self: *const GeminiClient, cap: provider_mod.Capability, model: []const u8) bool {
         return switch (cap) {
             .image_input => self.dialectFor(model).profileFor(.gemini, model).supports_image_input,
+            .web_search => if (self.web_search) |route| route.source == .backend else false,
             else => capability.supports(.gemini, model, cap),
         };
     }

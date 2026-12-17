@@ -95,6 +95,7 @@ pub const BedrockClient = struct {
     declared_dialect: dialect_mod.DialectDeclaration = .{},
     catalog: ?catalog_mod.Catalog = null,
     host_capabilities: image_capability.Declarations = .{},
+    web_search: ?types.WebSearchRoute = null,
     /// Numbers the last head-phase overflow body carried (cleared on the next
     /// accepted response), for the agent loop's context recovery.
     last_context_window_numbers: error_class.ContextWindowNumbers = .{},
@@ -292,6 +293,7 @@ pub const BedrockClient = struct {
             .image_input => self.dialectFor(model).profileFor(.bedrock, model).supports_image_input,
             .prompt_cache => bedrock_dialect.supportsCachePoints(declared, model),
             .extended_thinking => bedrock_dialect.supportsThinking(declared, model),
+            .web_search => if (self.web_search) |route| route.source == .backend else false,
             else => capability.supports(.bedrock, model, cap),
         };
     }

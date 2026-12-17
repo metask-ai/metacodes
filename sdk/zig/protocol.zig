@@ -912,7 +912,38 @@ pub const SessionDescription = struct {
         /// The latest Run's system prompt; null before the first Run.
         manifest: ?PromptManifest,
     },
+    web_search: ?SessionWebSearch = null,
 };
+
+pub const WebSearchCredential = enum { own, route };
+
+pub const SessionWebSearch = struct {
+    base_url: []const u8,
+    model: ?[]const u8 = null,
+    auth_scheme: ?[]const u8 = null,
+    credential: WebSearchCredential,
+};
+
+pub const WebSearchBackend = struct {
+    base_url: []const u8,
+    model: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    auth_scheme: ?[]const u8 = null,
+};
+
+pub const SetRouteRequest = struct {
+    provider_kind_code: u32,
+    protocol_kind_code: u32 = 0,
+    base_url: ?[]const u8 = null,
+    api_key: []const u8,
+    model: []const u8,
+    auth_scheme: ?[]const u8 = null,
+    web_search: ?WebSearchBackend = null,
+};
+
+pub fn encodeSetRouteRequest(allocator: std.mem.Allocator, request: SetRouteRequest) error{OutOfMemory}![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, request, .{ .emit_null_optional_fields = false }) catch error.OutOfMemory;
+}
 
 pub const SkillRestoreDisposition = enum {
     not_bound,
@@ -2854,4 +2885,23 @@ test "decoder and encoder normalize allocation failure" {
         error.OutOfMemory,
         encodeSkillArguments(arguments_failing.allocator(), &.{"x"}),
     );
+}
+
+test "#1551 a set_route request writes the web_search backend and leaves out what it does not name" {
+    const a = std.testing.allocator;
+    const encoded = try encodeSetRouteRequest(a, .{
+        .provider_kind_code = 2,
+        .protocol_kind_code = 1,
+        .api_key = "route-key",
+        .model = "route-model",
+        .web_search = .{ .base_url = "https://search.example.com/v1/messages", .api_key = "search-key" },
+    });
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings(
+        "{\"provider_kind_code\":2,\"protocol_kind_code\":1,\"api_key\":\"route-key\",\"model\":\"route-model\",\"web_search\":{\"base_url\":\"https://search.example.com/v1/messages\",\"api_key\":\"search-key\"}}",
+        encoded,
+    );
+    const plain = try encodeSetRouteRequest(a, .{ .provider_kind_code = 1, .api_key = "k", .model = "m" });
+    defer a.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "web_search") == null);
 }

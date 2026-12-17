@@ -27,6 +27,7 @@ const credential_mod = @import("metacodes-ai").api.credential_cell;
 const image_capability = @import("metacodes-ai").api.image_capability;
 const dialect_mod = @import("metacodes-ai").api.dialect;
 const types_mod = @import("metacodes-ai").types;
+const RequestOverrides = @import("metacodes-ai").api.request_overrides.RequestOverrides;
 const json_mod = @import("metacodes-ai").json;
 const permission_mod = @import("metacodes-guard").permission_root;
 const subagent = @import("subagent.zig");
@@ -386,6 +387,7 @@ const JobInput = struct {
     parent_model: []u8,
     model_override: ?[]u8,
     reasoning_effort_override: ?@import("metacodes-ai").types.ReasoningEffort,
+    overrides_override: ?RequestOverrides,
     // 值拷贝:
     permission_ctx: permission_mod.PermissionContext,
     perm_override: ?@import("metacodes-ai").types.PermissionMode,
@@ -485,6 +487,8 @@ pub const AgentJobRegistry = struct {
     dialect_resolver: dialect_mod.Resolver = .builtin(),
     limits: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource = null,
     catalog_snapshot: ?@import("metacodes-ai").api.catalog.Catalog = null,
+    request_overrides: RequestOverrides = .{},
+    override_strings: std.heap.ArenaAllocator,
     /// per-job provider 的收头阶段流空闲上限;null = env/默认(见 provider_factory.Options)。测试注入小值。
     stream_idle_timeout_ms: ?u64 = null,
     /// per-job provider 的正文阶段流空闲上限平覆盖;null = env/按 max_tokens 自动。测试注入小值。
@@ -510,9 +514,33 @@ pub const AgentJobRegistry = struct {
         endpoint: Endpoint,
         dialect_resolver: dialect_mod.Resolver = .builtin(),
         limits: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource = null,
+        request_overrides: RequestOverrides = .{},
         token_renewal: client_mod.TokenRenewal = .{},
         capability_declarations: image_capability.Declarations = .{},
         ask_host_off_run_thread: bool = true,
+    };
+
+    const ProviderRoute = struct {
+        provider_kind: types_mod.ProviderKind,
+        credential: credential_mod.Credential,
+        model: []const u8,
+        base_url: ?[]const u8,
+        openai_protocol: types_mod.OpenAIProtocol,
+        dialect_resolver: dialect_mod.Resolver,
+        options: pf.Options,
+        request_overrides: RequestOverrides,
+
+        fn build(self: ProviderRoute, allocator: std.mem.Allocator) !pf.OwnedProvider {
+            var owned = try pf.makeProviderOwningRouteFor(allocator, self.provider_kind, self.credential, self.model, self.base_url, self.openai_protocol, self.dialect_resolver, self.options);
+            errdefer owned.deinit();
+            if (!self.request_overrides.isEmpty()) {
+                const provider = owned.provider();
+                provider.setRequestOverrides(self.request_overrides.merge(provider.requestOverrides())) catch |err| switch (err) {
+                    error.OverridesUnsupportedProvider => {},
+                };
+            }
+            return owned;
+        }
     };
 
     pub fn initForRoute(route: Route) error{OutOfMemory}!AgentJobRegistry {
@@ -520,6 +548,7 @@ pub const AgentJobRegistry = struct {
         var registry = try initWithDialectResolver(std.heap.c_allocator, fixedKey(endpoint.credential), endpoint.base_url, endpoint.model, endpoint.provider_kind, endpoint.openai_protocol, route.dialect_resolver);
         errdefer registry.deinit();
         if (route.limits) |limits| try registry.installLimits(limits);
+        try registry.installRequestOverrides(route.request_overrides);
         if (endpoint.web_search) |search| {
             registry.web_search_url = try registry.allocator.dupe(u8, search.url);
             registry.web_search_model = try registry.allocator.dupe(u8, search.model);
@@ -593,6 +622,7 @@ pub const AgentJobRegistry = struct {
             .provider_kind = provider_kind,
             .openai_protocol = openai_protocol,
             .dialect_resolver = dialect_resolver,
+            .override_strings = .init(allocator),
         };
     }
 
@@ -630,6 +660,32 @@ pub const AgentJobRegistry = struct {
         self.catalog_snapshot = snapshot;
         self.limits = source;
         self.limits.?.catalog = null;
+    }
+
+    pub fn setRequestOverrides(self: *AgentJobRegistry, overrides: RequestOverrides) error{ OutOfMemory, RegistryClosed }!void {
+        self.listLock();
+        defer self.listUnlock();
+        if (self.closing) return error.RegistryClosed;
+        try self.installRequestOverrides(overrides);
+    }
+
+    fn installRequestOverrides(self: *AgentJobRegistry, overrides: RequestOverrides) error{OutOfMemory}!void {
+        self.request_overrides = try cloneOverrides(self.override_strings.allocator(), overrides);
+    }
+
+    fn providerRouteLocked(self: *const AgentJobRegistry) ProviderRoute {
+        var limits = self.limits;
+        if (limits) |*value| value.catalog = if (self.catalog_snapshot) |*catalog| catalog else null;
+        return .{
+            .provider_kind = self.provider_kind,
+            .credential = self.routeCredential(),
+            .model = self.model,
+            .base_url = self.base_url,
+            .openai_protocol = self.openai_protocol,
+            .dialect_resolver = self.dialect_resolver,
+            .options = .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations, .web_search = self.webSearch() },
+            .request_overrides = self.request_overrides,
+        };
     }
 
     /// Update the API key used for subsequently spawned agent jobs.
@@ -883,16 +939,7 @@ pub const AgentJobRegistry = struct {
         // construction so setRoute/setApiKey/setModel cannot free or replace
         // these slices mid-call.
         self.listLock();
-        var owned = pf.makeProviderOwningRouteFor(
-            self.allocator,
-            self.provider_kind,
-            self.routeCredential(),
-            self.model,
-            self.base_url,
-            self.openai_protocol,
-            self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations, .web_search = self.webSearch() },
-        ) catch |err| {
+        var owned = self.providerRouteLocked().build(self.allocator) catch |err| {
             self.listUnlock();
             return err;
         };
@@ -937,6 +984,7 @@ pub const AgentJobRegistry = struct {
         errdefer if (!committed) a.free(pmodel_owned);
         const mover_owned: ?[]u8 = if (p.model_override) |m| try a.dupe(u8, m) else null;
         errdefer if (!committed) if (mover_owned) |m| a.free(m);
+        const overrides_owned: ?RequestOverrides = if (p.overrides_override) |o| try cloneOverrides(schema_arena.allocator(), o) else null;
         var env_owned = try p.env.clone(a);
         errdefer if (!committed) env_owned.deinit(a);
         const memdir_owned = try a.dupe(u8, p.permission_ctx.memdir_abs);
@@ -977,6 +1025,7 @@ pub const AgentJobRegistry = struct {
             .parent_model = pmodel_owned,
             .model_override = mover_owned,
             .reasoning_effort_override = p.reasoning_effort_override,
+            .overrides_override = overrides_owned,
             .permission_ctx = permission_owned,
             .perm_override = p.perm_override,
             .agent_depth = p.agent_depth,
@@ -1456,18 +1505,7 @@ pub const AgentJobRegistry = struct {
         self.listLock();
         defer self.listUnlock();
         if (self.closing) return error.RegistryClosed;
-        var limits = self.limits;
-        if (limits) |*value| value.catalog = if (self.catalog_snapshot) |*catalog| catalog else null;
-        return pf.makeProviderOwningRouteFor(
-            std.heap.c_allocator,
-            self.provider_kind,
-            self.routeCredential(),
-            self.model,
-            self.base_url,
-            self.openai_protocol,
-            self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations, .web_search = self.webSearch() },
-        );
+        return self.providerRouteLocked().build(std.heap.c_allocator);
     }
 
     fn makeProviderForTool(raw: *anyopaque) anyerror!pf.OwnedProvider {
@@ -1736,6 +1774,7 @@ pub const AgentJobRegistry = struct {
         // Release it only after the join barrier, otherwise makeProvider can
         // read a freed catalog through the limits snapshot.
         if (self.catalog_snapshot) |*catalog| catalog.deinit();
+        self.override_strings.deinit();
         self.allocator.free(self.api_key);
         if (self.base_url) |u| self.allocator.free(u);
         if (self.web_search_url) |u| self.allocator.free(u);
@@ -1743,6 +1782,20 @@ pub const AgentJobRegistry = struct {
         self.allocator.free(self.model);
     }
 };
+
+fn cloneOverrides(arena: std.mem.Allocator, overrides: RequestOverrides) error{OutOfMemory}!RequestOverrides {
+    var kept = overrides;
+    if (overrides.prompt_cache_key) |key| kept.prompt_cache_key = try arena.dupe(u8, key);
+    if (overrides.tool_choice) |choice| kept.tool_choice = .{
+        .type = try arena.dupe(u8, choice.type),
+        .name = if (choice.name) |name| try arena.dupe(u8, name) else null,
+    };
+    if (overrides.response_format) |format| kept.response_format = .{
+        .kind = format.kind,
+        .schema = if (format.schema) |schema| try arena.dupe(u8, schema) else null,
+    };
+    return kept;
+}
 
 /// 释放一个 entry 的所有 owned 内存 + destroy。调用前必须确保无线程再碰它
 /// (deinit 已 join;foreground entry thread==null 单线程安全)。
@@ -1792,6 +1845,7 @@ fn jobThreadMain(input: *JobInput) void {
         .permission_mode_override = input.perm_override,
         .model_override = input.model_override,
         .reasoning_effort_override = input.reasoning_effort_override,
+        .overrides_override = input.overrides_override,
         .host_services = input.host_services,
         .project_dir = input.project_dir,
         .agent_jobs = input.registry, // 允许嵌套后台
@@ -1870,6 +1924,7 @@ test "AgentJobRegistry mutators reject a closing registry" {
     try testing.expectError(error.RegistryClosed, reg.setApiKey("new-key"));
     try testing.expectError(error.RegistryClosed, reg.setRoute(.{ .credential = .{ .fixed = "new-key" }, .base_url = null, .model = "new-model", .provider_kind = .anthropic }));
     try testing.expectError(error.RegistryClosed, reg.setLimits(.{}));
+    try testing.expectError(error.RegistryClosed, reg.setRequestOverrides(.{ .temperature = 0.5 }));
     try testing.expectError(error.RegistryClosed, reg.makeProvider());
 }
 
@@ -2246,6 +2301,54 @@ test "AgentJobRegistry provider inherits and defaults its model limits" {
     defer fallback.deinit();
     try std.testing.expectEqual(@as(u32, 32000), fallback.provider().maxTokensFor("GLM-5.2"));
     try std.testing.expectEqual(@as(u32, 200000), fallback.provider().maxInputTokensFor("GLM-5.2"));
+}
+
+test "AgentJobRegistry builds foreground and background providers from one route with the catalog's limits and its own copy of the request overrides" {
+    const a = std.testing.allocator;
+    var catalog = @import("metacodes-ai").api.catalog.Catalog.init(a);
+    defer catalog.deinit();
+    try catalog.loadFromModelsListJson("{\"data\":[{\"id\":\"fixture-model\",\"max_tokens\":1234,\"max_input_tokens\":50000}]}");
+    const key = try a.dupe(u8, "cache-kiwi");
+    var regs = [_]AgentJobRegistry{
+        try AgentJobRegistry.init(a, "test-key", null, "fixture-model", .anthropic),
+        try AgentJobRegistry.init(a, "test-key", null, "fixture-model", .openai),
+    };
+    defer for (&regs) |*reg| reg.deinit();
+    for (&regs) |*reg| {
+        try reg.setLimits(.{ .catalog = &catalog });
+        try reg.setRequestOverrides(.{ .temperature = 0.7, .top_p = 0.8, .prompt_cache_key = key });
+    }
+    @memset(key, 'x');
+    a.free(key);
+
+    for (&regs) |*reg| {
+        var foreground = try reg.makeProvider();
+        defer foreground.deinit();
+        reg.listLock();
+        var background = reg.providerRouteLocked().build(a) catch |err| {
+            reg.listUnlock();
+            return err;
+        };
+        reg.listUnlock();
+        defer background.deinit();
+        for ([_]*pf.OwnedProvider{ &foreground, &background }) |owned| {
+            const provider = owned.provider();
+            if (reg.provider_kind == .anthropic) {
+                try std.testing.expectEqual(@as(u32, 1234), provider.maxTokensFor("fixture-model"));
+                try std.testing.expectEqual(@as(u32, 50000), provider.maxInputTokensFor("fixture-model"));
+                continue;
+            }
+            const overrides = provider.requestOverrides();
+            try std.testing.expectEqual(@as(f32, 0.7), overrides.temperature.?);
+            try std.testing.expectEqual(@as(f32, 0.8), overrides.top_p.?);
+            try std.testing.expectEqualStrings("cache-kiwi", overrides.prompt_cache_key.?);
+        }
+    }
+
+    try regs[1].setRequestOverrides(.{});
+    var cleared = try regs[1].makeProvider();
+    defer cleared.deinit();
+    try std.testing.expect(cleared.provider().requestOverrides().isEmpty());
 }
 
 test "a child provider keeps its route after setRoute and setModel free the registry's copies" {
