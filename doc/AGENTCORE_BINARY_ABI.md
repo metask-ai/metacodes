@@ -4481,12 +4481,20 @@ poisons the Session under the existing callback-failed contract. A background
 failure after its parent returns poisons later operations rather than silently
 allowing another request.
 
-The built-in `WebSearch` tool sends a provider request of its own, and the
-gate is asked before every attempt of it, each connection retry included,
-with that request's bounds. A denied attempt is not sent and does not stop
-the Run with `budget`: the tool call returns an error result that says the
-request gate refused the search, and the model's next request goes through
-the gate as usual.
+The built-in `WebSearch` tool sends a provider request of its own, to the
+search backend `set_route` named when there is one, and the gate is asked
+before every attempt of it, each connection retry included, with that
+request's bounds: the serializer's reservation of the search request and the
+output ceiling of the model it is sent to. A denied attempt is not sent and
+does not stop the Run with `budget`: the tool call returns an error result
+that says the request gate refused the search, and the model's next request
+goes through the gate as usual. The Run's own requests are counted
+differently: the gate is asked once for each of them, and not again before
+its connection retries, so a `WebSearch` request that is retried is asked
+about once per attempt and a Run request once in all (#1568 brings the two
+together). A `WebSearch` request's bounds cover what the request sends and
+the answer it may write; they do not include the search results the server
+adds to the conversation it runs, nor what the provider charges per search.
 
 The callback may run on any core worker, serialized per retained descriptor,
 without holding the Session lifecycle mutex. Blocking re-entry into that
@@ -4712,7 +4720,7 @@ restored policy.
 | Slot | Request | Result |
 |---|---|---|
 | `session_control->set_reasoning_effort(session, request_json, out_result_json, out_error)` | `{"reasoning_effort"}`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or null | `{"reasoning_effort"}` |
-| `session_control->set_route(session, request_json, out_result_json, out_error)` | `{"provider_kind_code","protocol_kind_code","base_url","api_key","model","auth_scheme","dialect"}` | `{"provider_kind_code","protocol_kind_code","base_url","model","auth_scheme","dialect"}` |
+| `session_control->set_route(session, request_json, out_result_json, out_error)` | `{"provider_kind_code","protocol_kind_code","base_url","api_key","model","auth_scheme","dialect","web_search":{"base_url","model","api_key","auth_scheme"}}` | `{"provider_kind_code","protocol_kind_code","base_url","model","auth_scheme","dialect","web_search":{"base_url","model","auth_scheme","credential"}}` |
 | `session_control->set_additional_directories(session, request_json, out_result_json, out_error)` | `{"directories":[…]}` | `{"directories":[…]}` |
 
 Each is a mutation: BUSY while a Run, compact, checkpoint or other mutation is
@@ -4741,11 +4749,51 @@ otherwise); absent keeps the historical `authorization: Bearer` bytes.
 `{"route","model","request_profile"}`; absent declares none. A route without
 either sends the bytes it sent before.
 
-`SessionHostConfigV1` carries neither field. A Host that creates or restores a
-Session on a route that needs a custom `auth_scheme` or another `dialect`
-calls `set_route` with the full route before the Session's first Run; the
-Session is idle then, and the first request already carries the header and
-dialect. A Session whose `base_url` matches the Metask gateway (the stored
+`web_search` gives the built-in `WebSearch` tool a search backend of its own;
+null or absent is none. `base_url` is the full Anthropic Messages endpoint
+(`…/v1/messages`) the search request goes to, https or a loopback http
+address (`invalid_web_search` with `"field":"base_url"` otherwise). With a
+backend every provider offers `WebSearch`, OpenAI Chat Completions and
+Responses, Gemini and Bedrock included, and the search request goes to the
+backend, on an Anthropic route too. Without one an Anthropic Session searches
+on its own route and a Session on any other provider leaves `WebSearch` out of
+its requests, as before. The backend is spoken to as Anthropic Messages with
+the built-in dialect for its model; the route's `dialect` does not apply to it.
+
+A backend on the route's origin may leave out `model` and `api_key`: the
+search then carries the Session's model, following `set_model`, and the
+route's credential with the route's `auth_scheme`, renewed and replaced with
+it by `update_credential`. Origins are compared on scheme, host and port: the
+scheme and host ignoring case, a written default port (443 for https, 80 for
+http) the same as none, and a route without `base_url` at the endpoint it
+then uses. A backend on another origin must name both
+(`web_search_credential_required`, `web_search_model_required`), so the
+route's credential never goes to another origin. A key of its own follows the
+route credential's rules (`invalid_web_search` with `"field":"api_key"`;
+`RESOURCE_LIMIT` past `MAX_CREDENTIAL_BYTES_V1`) and is presented with the
+backend's `auth_scheme`, which takes the values above; without one the key is
+presented as the Messages client presents a key by default,
+`authorization: Bearer`. `model` is not empty (`invalid_web_search` with
+`"field":"model"`) and, like the route's `model`, at most
+`MAX_METADATA_STRING_BYTES_V1` bytes (`RESOURCE_LIMIT`). An unknown field in the object is `INVALID_ARGUMENT`, as
+anywhere in the request, so a library older than `web_search` refuses it
+instead of ignoring it. The backend belongs to the route: a `set_route`
+without it removes it, and a key of its own is erased with the route. The
+result echoes it as `{"base_url","model","auth_scheme","credential"}`, where
+`credential` is `own` or `route` and the key never appears, and `describe`
+reports the same object as `web_search`, null without one. It is not saved in
+checkpoints; after a restore the Host calls `set_route` again. Sub-agents
+(`Task`, `Agent`, `TaskBatch`) do not use the backend yet: on an Anthropic
+route that has one they still search on the Anthropic route itself, with its
+model and credential, and on any other route they go without `WebSearch`. A
+later change gives them the backend in both cases.
+
+`SessionHostConfigV1` carries none of `auth_scheme`, `dialect` and
+`web_search`. A Host that creates or restores a Session on a route that needs
+a custom `auth_scheme`, another `dialect` or a search backend calls
+`set_route` with the full route before the Session's first Run; the Session is
+idle then, and the first request already carries the header, the dialect and
+the tool list. A Session whose `base_url` matches the Metask gateway (the stored
 Metask sign-in's gateway, the Metask key gateway — including an Anthropic
 session with no `base_url`, which defaults to it — or a route with a stored
 Metask catalog) binds the `metask` dialect and loads its Metask catalog at
@@ -4873,8 +4921,10 @@ share this address-based rule, regardless of the provider profile's name;
 a Session that offers `Task`, `Agent` or `TaskBatch` lists the custom agents
 of the workspace, the home and the state directory as the CLI does; file changes are
 the `file_changes` observation; the CLI's `/loop` steering is the Host's next
-Run; `WebSearch` uses the same backend on both paths, the server-side
-`web_search` tool of the Session's own route; and after `set_model` or
+Run; `WebSearch` searches with the server-side `web_search` tool on both
+paths, on an Anthropic Session's own route or at the search backend: the CLI
+derives one for an OpenAI route from its provider catalog, and a Host names
+one with `set_route` `web_search`; and after `set_model` or
 `set_route` moves to a model with a smaller input window, the next Run
 compacts with the previous model before its first request when the context is
 past the new model's automatic threshold, as the CLI does. After `set_route`
@@ -5079,8 +5129,9 @@ adds a tool: a Session whose `allowed_tools` does not name `Read` has no
 result is an `unknown_tool` error, "tool 'Read' is not offered in this
 session", without a permission request. `ApplyPatch` still checks its targets
 against `Write` rules internally; that does not offer `Write` for direct calls.
-`WebSearch` uses the Session's configured internal web
-service/provider; it is an ordinary function tool rather than a
+`WebSearch` uses the Session's search backend (`set_route` `web_search`), or
+else an Anthropic route's own endpoint; a Session with neither does not offer
+it. It is an ordinary function tool rather than a
 provider-specific server-tool descriptor. The Host may select `WebSearch` in
 `builtin_tools`, but does not provide or register an executor callback for it.
 Its internal search request is the only request that carries a server tool, so
@@ -5267,7 +5318,10 @@ Provider credentials are copied into Session-owned storage and must never
 appear in CoreEvent JSON, checkpoints, `describe`, diagnostics, or error
 buffers. `update_credential` replaces that copy: the previous one is erased
 before the call returns, and the current one when the Session is destroyed
-(see "Credential updates"). Prompts, assistant
+(see "Credential updates"). A search backend's own key (`set_route`
+`web_search.api_key`) is kept the same way and appears in none of those
+either; it is erased when a later `set_route` replaces the route and when the
+Session is destroyed. Prompts, assistant
 text, tool inputs/results, and UI payloads are potentially sensitive by
 default; the Host owns storage, logging, retention, and redaction. Diagnostic
 buffers are human-readable, unstable text and must not be parsed as a machine

@@ -713,6 +713,7 @@ metacodes-core.agent_session.SessionConfig.host_identity_ctx: ?*anyopaque = null
 metacodes-core.agent_session.SessionConfig.prompt_profile: prompt_sections.Profile = .{}
 metacodes-core.agent_session.SessionConfig.reasoning_effort: ?types.ReasoningEffort = null
 metacodes-core.agent_session.SessionConfig.team: ?TeamConfig = null
+metacodes-core.agent_session.SessionConfig.web_search: ?WebSearchBackend = null
 metacodes-core.agent_session.TeamConfig: struct
 metacodes-core.agent_session.TeamConfig.role: enum { lead, member }
 metacodes-core.agent_session.TeamConfig.team_name: []const u8
@@ -746,8 +747,16 @@ metacodes-core.agent_session.Route.api_key: []const u8
 metacodes-core.agent_session.Route.model: []const u8
 metacodes-core.agent_session.Route.base_url: ?[]const u8 = null
 metacodes-core.agent_session.Route.token_renewal: TokenRenewal = .{}
+metacodes-core.agent_session.Route.web_search: ?WebSearchBackend = null
+metacodes-core.agent_session.WebSearchBackend: struct
+metacodes-core.agent_session.WebSearchBackend.base_url: []const u8
+metacodes-core.agent_session.WebSearchBackend.model: ?[]const u8 = null
+metacodes-core.agent_session.WebSearchBackend.api_key: ?[]const u8 = null
+metacodes-core.agent_session.WebSearchBackend.auth_scheme: ?AuthScheme = null
+metacodes-core.agent_session.WebSearchBackendError: const = error{ InvalidWebSearchEndpoint, InvalidWebSearchModel, InvalidWebSearchCredential, WebSearchCredentialRequired, WebSearchModelRequired, }
+metacodes-core.agent_session.checkWebSearchBackend: fn checkWebSearchBackend( provider_kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol, route_base_url: ?[]const u8, backend: WebSearchBackend, ) WebSearchBackendError!void
 metacodes-core.agent_session.ModelMutationError: const = error{ SessionBusy, InvalidSessionState, InvalidModel, OutOfMemory, }
-metacodes-core.agent_session.RouteMutationError: const = ModelMutationError || credential_cell.ValidationError || error{ AgentEffortUnsupportedProvider, }
+metacodes-core.agent_session.RouteMutationError: const = ModelMutationError || credential_cell.ValidationError || WebSearchBackendError || error{ AgentEffortUnsupportedProvider, }
 metacodes-core.agent_session.CredentialUpdateError: const = error{InvalidSessionState} || credential_cell.ReplacementError
 metacodes-core.agent_session.PermissionRuleMutationError: const = error{ SessionBusy, InvalidSessionState, OutOfMemory, ResourceLimit, InvalidRule, PermissionsInherited, }
 metacodes-core.agent_session.PermissionModeMutationError: const = error{ SessionBusy, InvalidSessionState, PermissionModeDisabled, }
@@ -832,6 +841,7 @@ metacodes-core.agent_session.AgentSession.base_url: ?[]u8
 metacodes-core.agent_session.AgentSession.openai_protocol: types.OpenAIProtocol
 metacodes-core.agent_session.AgentSession.auth_scheme: ?AuthScheme = null
 metacodes-core.agent_session.AgentSession.dialect: @import("vendor.zig").Declaration = .{}
+metacodes-core.agent_session.AgentSession.web_search: ?OwnedWebSearchBackend = null
 metacodes-core.agent_session.AgentSession.model_capabilities: image_capability.Declarations = .{}
 metacodes-core.agent_session.AgentSession.provider: provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.reasoning_effort: ?types.ReasoningEffort = null
@@ -926,6 +936,7 @@ metacodes-core.agent_session.AgentSession.active_shell_id: u64 = 0
 metacodes-core.agent_session.AgentSession.last_admitted_shell_id: u64 = 0
 metacodes-core.agent_session.AgentSession.callback_failed: bool = false
 metacodes-core.agent_session.AgentSession.providerOnEndpoint: fn providerOnEndpoint( self: *AgentSession, kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol, base_url: []const u8, ) !provider_factory.OwnedProvider
+metacodes-core.agent_session.AgentSession.webSearchBackend: fn webSearchBackend(self: *const AgentSession) ?WebSearchBackend
 metacodes-core.agent_session.AgentSession.makeDetachedProvider: fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.create: fn create(runtime: *AgentRuntime, config: SessionConfig) !*AgentSession
 metacodes-core.agent_session.AgentSession.createRestored: fn createRestored( runtime: *AgentRuntime, config: SessionConfig, restored: RestoredSessionState, ) !*AgentSession
@@ -4346,6 +4357,8 @@ metacodes-core.agent_job_registry.AgentJobRegistry.dialect: dialect_mod.DialectD
 metacodes-core.agent_job_registry.AgentJobRegistry.dialect_resolver: dialect_mod.Resolver = .builtin()
 metacodes-core.agent_job_registry.AgentJobRegistry.limits: ?@import("model_limits.zig").ModelLimitsSource = null
 metacodes-core.agent_job_registry.AgentJobRegistry.catalog_snapshot: ?@import("catalog.zig").Catalog = null
+metacodes-core.agent_job_registry.AgentJobRegistry.request_overrides: RequestOverrides = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.override_strings: std.heap.ArenaAllocator
 metacodes-core.agent_job_registry.AgentJobRegistry.stream_idle_timeout_ms: ?u64 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.token_renewal: client_mod.TokenRenewal = .{}
@@ -4366,6 +4379,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.Route: struct
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.endpoint: Endpoint
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.dialect_resolver: dialect_mod.Resolver = .builtin()
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.limits: ?@import("model_limits.zig").ModelLimitsSource = null
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.request_overrides: RequestOverrides = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.token_renewal: client_mod.TokenRenewal = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.capability_declarations: image_capability.Declarations = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.ask_host_off_run_thread: bool = true
@@ -4374,6 +4388,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.init: fn init( allocator: std
 metacodes-core.agent_job_registry.AgentJobRegistry.initWithDialectResolver: fn initWithDialectResolver( allocator: std.mem.Allocator, api_key: []const u8, base_url: ?[]const u8, model: []const u8, provider_kind: types_mod.ProviderKind, openai_protocol: types_mod.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, ) !AgentJobRegistry
 metacodes-core.agent_job_registry.AgentJobRegistry.setModel: fn setModel(self: *AgentJobRegistry, model: []const u8) !void
 metacodes-core.agent_job_registry.AgentJobRegistry.setLimits: fn setLimits(self: *AgentJobRegistry, source: @import("model_limits.zig").ModelLimitsSource) !void
+metacodes-core.agent_job_registry.AgentJobRegistry.setRequestOverrides: fn setRequestOverrides(self: *AgentJobRegistry, overrides: RequestOverrides) error{ OutOfMemory, RegistryClosed }!void
 metacodes-core.agent_job_registry.AgentJobRegistry.setApiKey: fn setApiKey(self: *AgentJobRegistry, api_key: []const u8) !void
 metacodes-core.agent_job_registry.AgentJobRegistry.setRoute: fn setRoute(self: *AgentJobRegistry, endpoint: Endpoint) error{ OutOfMemory, RegistryClosed }!void
 metacodes-core.agent_job_registry.AgentJobRegistry.setRenewingRoute: fn setRenewingRoute(self: *AgentJobRegistry, endpoint: Endpoint, token_renewal: client_mod.TokenRenewal) error{ OutOfMemory, RegistryClosed }!void
@@ -8550,6 +8565,8 @@ metacodes-core.api_provider_factory.OwnedRoute.model: []u8
 metacodes-core.api_provider_factory.OwnedRoute.base_url: ?[]u8
 metacodes-core.api_provider_factory.OwnedRoute.web_search_url: ?[]u8
 metacodes-core.api_provider_factory.OwnedRoute.web_search_model: ?[]u8
+metacodes-core.api_provider_factory.OwnedRoute.web_search_source: types.WebSearchRoute.Source = .same_offer
+metacodes-core.api_provider_factory.OwnedRoute.web_search_secret: ?[]u8 = null
 metacodes-core.api_provider_factory.OwnedProvider: struct
 metacodes-core.api_provider_factory.OwnedProvider.io: *std.Io.Threaded
 metacodes-core.api_provider_factory.OwnedProvider.allocator: std.mem.Allocator
@@ -8580,6 +8597,7 @@ metacodes-core.api_provider_factory.makeProviderWithDialectResolver: fn makeProv
 metacodes-core.api_provider_factory.makeProviderOwningRoute: fn makeProviderOwningRoute( a: std.mem.Allocator, kind: types.ProviderKind, secret: []const u8, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderOwningRouteFor: fn makeProviderOwningRouteFor( a: std.mem.Allocator, kind: types.ProviderKind, credential: credential_mod.Credential, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderWithOptions: fn makeProviderWithOptions( a: std.mem.Allocator, kind: types.ProviderKind, credential: credential_mod.Credential, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
+metacodes-core.api_provider_factory.routeEndpoint: fn routeEndpoint(kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol, base_url: ?[]const u8) []const u8
 metacodes-core.api_credential_cell: file
 metacodes-core.api_credential_cell.MAX_CREDENTIAL_BYTES: const usize = 16 * 1024
 metacodes-core.api_credential_cell.ValidationError: const = error{ EmptyCredential, InvalidCredentialByte, CredentialTooLong, }
@@ -8958,6 +8976,7 @@ metacodes-core.api_gemini.GeminiClient.overrides: request_overrides.RequestOverr
 metacodes-core.api_gemini.GeminiClient.dialect_resolver: dialect_mod.Resolver = .{}
 metacodes-core.api_gemini.GeminiClient.declared_dialect: dialect_mod.DialectDeclaration = .{}
 metacodes-core.api_gemini.GeminiClient.catalog: ?catalog_mod.Catalog = null
+metacodes-core.api_gemini.GeminiClient.web_search: ?types.WebSearchRoute = null
 metacodes-core.api_gemini.GeminiClient.host_capabilities: image_capability.Declarations = .{}
 metacodes-core.api_gemini.GeminiClient.thought_signatures: gemini_signatures.Store
 metacodes-core.api_gemini.GeminiClient.cache_table: std.ArrayList(CacheEntry) = .empty
@@ -8997,6 +9016,7 @@ metacodes-core.api_bedrock.BedrockClient.dialect_resolver: dialect_mod.Resolver 
 metacodes-core.api_bedrock.BedrockClient.declared_dialect: dialect_mod.DialectDeclaration = .{}
 metacodes-core.api_bedrock.BedrockClient.catalog: ?catalog_mod.Catalog = null
 metacodes-core.api_bedrock.BedrockClient.host_capabilities: image_capability.Declarations = .{}
+metacodes-core.api_bedrock.BedrockClient.web_search: ?types.WebSearchRoute = null
 metacodes-core.api_bedrock.BedrockClient.last_context_window_numbers: error_class.ContextWindowNumbers = .{}
 metacodes-core.api_bedrock.BedrockClient.init: fn init(allocator: std.mem.Allocator, io: std.Io, api_key: []const u8, model: []const u8, base_url: ?[]const u8) BedrockClient
 metacodes-core.api_bedrock.BedrockClient.deinit: fn deinit(self: *BedrockClient) void
@@ -9626,6 +9646,13 @@ metacodes-core.types.ProviderKind.bedrock
 metacodes-core.types.WebSearchRoute: struct
 metacodes-core.types.WebSearchRoute.url: []const u8
 metacodes-core.types.WebSearchRoute.model: []const u8
+metacodes-core.types.WebSearchRoute.source: Source = .same_offer
+metacodes-core.types.WebSearchRoute.Source: union(enum)
+metacodes-core.types.WebSearchRoute.Source.same_offer
+metacodes-core.types.WebSearchRoute.Source.backend: Backend
+metacodes-core.types.WebSearchRoute.Backend: struct
+metacodes-core.types.WebSearchRoute.Backend.api_key: ?[]const u8 = null
+metacodes-core.types.WebSearchRoute.Backend.auth_scheme: ?@import("credential.zig").AuthScheme = null
 metacodes-core.types.OpenAIProtocol: enum
 metacodes-core.types.OpenAIProtocol.chat_completions
 metacodes-core.types.OpenAIProtocol.responses

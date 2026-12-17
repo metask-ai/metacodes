@@ -39,6 +39,8 @@ pub const OwnedRoute = struct {
     base_url: ?[]u8,
     web_search_url: ?[]u8,
     web_search_model: ?[]u8,
+    web_search_source: types.WebSearchRoute.Source = .same_offer,
+    web_search_secret: ?[]u8 = null,
 
     fn copy(a: std.mem.Allocator, secret: []const u8, model: []const u8, base_url: ?[]const u8, web_search: ?types.WebSearchRoute) !OwnedRoute {
         const secret_owned = try a.dupe(u8, secret);
@@ -50,11 +52,38 @@ pub const OwnedRoute = struct {
         const search_url: ?[]u8 = if (web_search) |route| try a.dupe(u8, route.url) else null;
         errdefer if (search_url) |url| a.free(url);
         const search_model: ?[]u8 = if (web_search) |route| try a.dupe(u8, route.model) else null;
-        return .{ .secret = secret_owned, .model = model_owned, .base_url = url_owned, .web_search_url = search_url, .web_search_model = search_model };
+        errdefer if (search_model) |name| a.free(name);
+        const search_secret: ?[]u8 = if (backendKey(web_search)) |bytes| try a.dupe(u8, bytes) else null;
+        errdefer if (search_secret) |bytes| secure.free(a, bytes);
+        const source: types.WebSearchRoute.Source = if (web_search) |route| switch (route.source) {
+            .same_offer => .same_offer,
+            .backend => |backend| .{ .backend = .{ .api_key = search_secret, .auth_scheme = backend.auth_scheme } },
+        } else .same_offer;
+        return .{
+            .secret = secret_owned,
+            .model = model_owned,
+            .base_url = url_owned,
+            .web_search_url = search_url,
+            .web_search_model = search_model,
+            .web_search_source = source,
+            .web_search_secret = search_secret,
+        };
+    }
+
+    fn backendKey(web_search: ?types.WebSearchRoute) ?[]const u8 {
+        const route = web_search orelse return null;
+        return switch (route.source) {
+            .same_offer => null,
+            .backend => |backend| backend.api_key,
+        };
     }
 
     fn webSearch(self: OwnedRoute) ?types.WebSearchRoute {
-        return .{ .url = self.web_search_url orelse return null, .model = self.web_search_model orelse return null };
+        return .{
+            .url = self.web_search_url orelse return null,
+            .model = self.web_search_model orelse return null,
+            .source = self.web_search_source,
+        };
     }
 
     fn deinit(self: OwnedRoute, a: std.mem.Allocator) void {
@@ -63,6 +92,7 @@ pub const OwnedRoute = struct {
         if (self.base_url) |url| a.free(url);
         if (self.web_search_url) |url| a.free(url);
         if (self.web_search_model) |name| a.free(name);
+        if (self.web_search_secret) |bytes| secure.free(a, bytes);
     }
 };
 
@@ -97,9 +127,9 @@ pub const OwnedProvider = struct {
     }
 
     pub fn webSearchClient(self: *OwnedProvider) ?*client_mod.Client {
-        return switch (self.client) {
+        return self.web_search orelse switch (self.client) {
             .anthropic => |c| c,
-            else => self.web_search,
+            else => null,
         };
     }
 
@@ -283,8 +313,8 @@ pub fn makeProviderWithOptions(
     errdefer io_rt.deinit();
     @import("metacodes-base").util.log.info("mp", "Threaded.init done, creating client", .{});
 
-    const web_search: ?*client_mod.Client = if (kind == .openai)
-        if (options.web_search) |route| if (std.mem.eql(u8, route.model, model)) try makeWebSearchClient(a, io_rt.io(), credential, model, route.url, dialect_resolver, options) else null else null
+    const web_search: ?*client_mod.Client = if (servedWebSearch(kind, model, options.web_search)) |route|
+        try makeWebSearchClient(a, io_rt.io(), credential, route, dialect_resolver, options)
     else
         null;
     errdefer if (web_search) |c| {
@@ -351,6 +381,7 @@ pub fn makeProviderWithOptions(
                 c.model_context = limits.model_context;
             }
             c.host_capabilities = try options.capability_declarations.clone(a);
+            c.web_search = options.web_search;
             break :blk .{ .gemini = c };
         },
         .bedrock => blk: {
@@ -370,29 +401,62 @@ pub fn makeProviderWithOptions(
                 c.max_tokens_override = limits.max_tokens_override;
             }
             c.host_capabilities = try options.capability_declarations.clone(a);
+            c.web_search = options.web_search;
             break :blk .{ .bedrock = c };
         },
     };
     return .{ .io = io_rt, .allocator = a, .client = owned, .web_search = web_search };
 }
 
+pub fn routeEndpoint(kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol, base_url: ?[]const u8) []const u8 {
+    if (base_url) |url| if (url.len > 0) return url;
+    return switch (kind) {
+        .anthropic => client_mod.ANTHROPIC_API_URL,
+        .openai => switch (openai_protocol) {
+            .chat_completions => openai_mod.DEFAULT_OPENAI_URL,
+            .responses => openai_mod.DEFAULT_OPENAI_RESPONSES_URL,
+        },
+        .gemini => gemini_mod.DEFAULT_GEMINI_BASE,
+        .bedrock => bedrock_mod.DEFAULT_BEDROCK_BASE,
+    };
+}
+
+fn servedWebSearch(kind: types.ProviderKind, model: []const u8, route: ?types.WebSearchRoute) ?types.WebSearchRoute {
+    const search = route orelse return null;
+    return switch (search.source) {
+        .backend => search,
+        .same_offer => if (kind == .openai and std.mem.eql(u8, search.model, model)) search else null,
+    };
+}
+
 fn makeWebSearchClient(
     a: std.mem.Allocator,
     io: std.Io,
-    credential: credential_mod.Credential,
-    model: []const u8,
-    url: []const u8,
+    route_credential: credential_mod.Credential,
+    route: types.WebSearchRoute,
     dialect_resolver: dialect_mod.Resolver,
     options: Options,
 ) !*client_mod.Client {
     const c = try a.create(client_mod.Client);
     errdefer a.destroy(c);
-    c.* = client_mod.Client.initWithBaseUrl(a, io, "", model, url);
-    c.credential = credential;
+    c.* = client_mod.Client.initWithBaseUrl(a, io, "", route.model, route.url);
     c.dialect_resolver = dialect_resolver;
-    c.declared_dialect = options.dialect;
-    c.auth_scheme = options.auth_scheme;
-    installTokenRenewal(c, options.token_renewal);
+    switch (route.source) {
+        .same_offer => {
+            c.credential = route_credential;
+            c.declared_dialect = options.dialect;
+            c.auth_scheme = options.auth_scheme;
+            installTokenRenewal(c, options.token_renewal);
+        },
+        .backend => |backend| if (backend.api_key) |key| {
+            c.credential = .{ .fixed = key };
+            c.auth_scheme = backend.auth_scheme;
+        } else {
+            c.credential = route_credential;
+            c.auth_scheme = backend.auth_scheme orelse options.auth_scheme;
+            installTokenRenewal(c, options.token_renewal);
+        },
+    }
     if (options.stream_idle_timeout_ms) |idle| c.stream_idle_timeout_ms = idle;
     if (options.stream_body_idle_timeout_ms) |idle| c.stream_body_idle_timeout_ms = idle;
     return c;
@@ -582,4 +646,98 @@ test "the token renewal a provider is built with reaches its Messages and Chat C
             else => unreachable,
         }
     }
+}
+
+test "a search backend builds its own Messages client on every provider kind, with its own model, endpoint and credential" {
+    const a = std.testing.allocator;
+    const backend = types.WebSearchRoute{
+        .url = "http://127.0.0.1:9/v1/messages",
+        .model = "search-model",
+        .source = .{ .backend = .{ .api_key = "sk-search" } },
+    };
+    inline for (.{ types.ProviderKind.anthropic, .openai, .gemini, .bedrock }) |kind| {
+        var owned = try makeProviderWithOptions(a, kind, .{ .fixed = "sk-route" }, "route-model", null, .chat_completions, .builtin(), .{
+            .auth_scheme = .{ .api_key_header = "x-route-key" },
+            .web_search = backend,
+        });
+        defer owned.deinit();
+        const search = owned.webSearchClient() orelse return error.NoSearchClient;
+        try std.testing.expect(search == owned.web_search.?);
+        try std.testing.expectEqualStrings("search-model", search.model);
+        try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", search.base_url);
+        try std.testing.expect(search.auth_scheme == null);
+        const header = try search.credential.header(a, search.auth_scheme);
+        defer a.free(header.value);
+        try std.testing.expectEqualStrings("Bearer sk-search", header.value);
+        try std.testing.expect(owned.provider().supportsForModel(.web_search, "route-model"));
+        try std.testing.expect(owned.provider().supportsForModel(.web_search, "another-model"));
+    }
+}
+
+test "a search backend without a credential of its own reuses the route's credential and, unless it names one, the route's scheme" {
+    const a = std.testing.allocator;
+    var inherited = try makeProviderWithOptions(a, .openai, .{ .fixed = "sk-route" }, "route-model", null, .chat_completions, .builtin(), .{
+        .auth_scheme = .{ .api_key_header = "x-route-key" },
+        .web_search = .{ .url = "http://127.0.0.1:9/v1/messages", .model = "route-model", .source = .{ .backend = .{} } },
+    });
+    defer inherited.deinit();
+    const reused = inherited.webSearchClient().?;
+    const header = try reused.credential.header(a, reused.auth_scheme);
+    defer a.free(header.value);
+    try std.testing.expectEqualStrings("x-route-key", header.name);
+    try std.testing.expectEqualStrings("sk-route", header.value);
+
+    var named = try makeProviderWithOptions(a, .openai, .{ .fixed = "sk-route" }, "route-model", null, .chat_completions, .builtin(), .{
+        .auth_scheme = .{ .api_key_header = "x-route-key" },
+        .web_search = .{ .url = "http://127.0.0.1:9/v1/messages", .model = "route-model", .source = .{ .backend = .{ .auth_scheme = .bearer } } },
+    });
+    defer named.deinit();
+    const bearer = try named.webSearchClient().?.credential.header(a, named.webSearchClient().?.auth_scheme);
+    defer a.free(bearer.value);
+    try std.testing.expectEqualStrings("Bearer sk-route", bearer.value);
+}
+
+test "a same-offer search route still serves only an OpenAI route whose model it names" {
+    const a = std.testing.allocator;
+    const same_offer = types.WebSearchRoute{ .url = "http://127.0.0.1:9/v1/messages", .model = "route-model" };
+    inline for (.{ types.ProviderKind.gemini, .bedrock }) |kind| {
+        var owned = try makeProviderWithOptions(a, kind, .{ .fixed = "sk-route" }, "route-model", null, .chat_completions, .builtin(), .{ .web_search = same_offer });
+        defer owned.deinit();
+        try std.testing.expect(owned.webSearchClient() == null);
+        try std.testing.expect(!owned.provider().supportsForModel(.web_search, "route-model"));
+    }
+    var other = try makeProviderWithOptions(a, .openai, .{ .fixed = "sk-route" }, "other-model", null, .chat_completions, .builtin(), .{ .web_search = same_offer });
+    defer other.deinit();
+    try std.testing.expect(other.webSearchClient() == null);
+    var anthropic = try makeProviderWithOptions(a, .anthropic, .{ .fixed = "sk-route" }, "route-model", null, .chat_completions, .builtin(), .{ .web_search = same_offer });
+    defer anthropic.deinit();
+    try std.testing.expect(anthropic.webSearchClient().? == anthropic.anthropicClient().?);
+}
+
+test "a provider owning its route keeps its own copy of the search backend's key" {
+    const a = std.testing.allocator;
+    const key = try a.dupe(u8, "sk-search-owned");
+    const url = try a.dupe(u8, "http://127.0.0.1:9/v1/messages");
+    var owned = try makeProviderOwningRoute(a, .openai, "sk-route", "route-model", null, .chat_completions, .builtin(), .{
+        .web_search = .{ .url = url, .model = "search-model", .source = .{ .backend = .{ .api_key = key } } },
+    });
+    defer owned.deinit();
+    @memset(key, 'x');
+    a.free(key);
+    @memset(url, 'x');
+    a.free(url);
+    const search = owned.webSearchClient().?;
+    const header = try search.credential.header(a, search.auth_scheme);
+    defer a.free(header.value);
+    try std.testing.expectEqualStrings("Bearer sk-search-owned", header.value);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", search.base_url);
+}
+
+test "a search backend's origin is compared with the route's base URL, or with its protocol's default endpoint" {
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", routeEndpoint(.openai, .responses, "http://127.0.0.1:9/v1"));
+    try std.testing.expectEqualStrings(openai_mod.DEFAULT_OPENAI_RESPONSES_URL, routeEndpoint(.openai, .responses, null));
+    try std.testing.expectEqualStrings(openai_mod.DEFAULT_OPENAI_URL, routeEndpoint(.openai, .chat_completions, ""));
+    try std.testing.expectEqualStrings(client_mod.ANTHROPIC_API_URL, routeEndpoint(.anthropic, .chat_completions, null));
+    try std.testing.expectEqualStrings(gemini_mod.DEFAULT_GEMINI_BASE, routeEndpoint(.gemini, .chat_completions, null));
+    try std.testing.expectEqualStrings(bedrock_mod.DEFAULT_BEDROCK_BASE, routeEndpoint(.bedrock, .chat_completions, null));
 }

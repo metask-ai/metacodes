@@ -221,6 +221,13 @@ pub const TranscriptDescription = struct {
     last_outcome: TranscriptPersistOutcome = .none,
 };
 
+pub const WebSearchDescription = struct {
+    base_url: []const u8,
+    model: ?[]const u8,
+    auth_scheme: ?[]const u8,
+    own_credential: bool,
+};
+
 pub const SessionDescription = struct {
     arena: std.heap.ArenaAllocator,
     session_id: core.session_id.SessionId,
@@ -261,6 +268,7 @@ pub const SessionDescription = struct {
     run_control: core.agent_session.RunControlConfig = .{},
     abandoned_run_notice: ?[]const u8 = null,
     transcript: TranscriptDescription = .{},
+    web_search: ?WebSearchDescription = null,
 
     pub fn deinit(self: *SessionDescription) void {
         self.arena.deinit();
