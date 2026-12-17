@@ -1851,10 +1851,11 @@ test "an install that drops the SDK keeps it while a program from it runs" {
     const prefix = try fixture.path(arena, "opt/mc");
     const bundle = try sdkBundle(&fixture, arena, "bundle");
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const self_exe = @import("platform").paths.selfExeRealPath(&exe_buf) orelse return error.SkipZigTest;
+    const waits_on_stdin = builtin.os.tag == .macos;
+    const source = if (waits_on_stdin) @import("platform").paths.selfExeRealPath(&exe_buf) orelse return error.SkipZigTest else "/bin/sleep";
     try fixture.tmp.dir.createDirPath(testing.io, "bundle/bin");
     const copied = try fixture.path(arena, "bundle/bin/runner");
-    try std.Io.Dir.cwd().copyFile(self_exe, std.Io.Dir.cwd(), copied, testing.io, .{});
+    try std.Io.Dir.cwd().copyFile(source, std.Io.Dir.cwd(), copied, testing.io, .{});
     var manifest = try readSdkManifest(arena, testing.io, bundle);
     var files: std.ArrayList(FileEntry) = .empty;
     try files.appendSlice(arena, manifest.files);
@@ -1863,7 +1864,7 @@ test "an install that drops the SDK keeps it while a program from it runs" {
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "bundle/manifest.json", .data = try std.json.Stringify.valueAlloc(arena, .{ .schema_version = 1, .name = sdk_name, .files = manifest.files }, .{}) });
     _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .sdk = .{ .install = bundle }, .self_check = false }, &log.writer);
     const program = try fixture.path(arena, "opt/mc/sdk/agentcore/bin/runner");
-    var child = try std.process.spawn(testing.io, .{ .argv = &.{ program, "--listen=-" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    var child = try std.process.spawn(testing.io, .{ .argv = &.{ program, if (waits_on_stdin) "--listen=-" else "60" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(testing.io);
     const sdk_root = try fixture.path(arena, "opt/mc/sdk/agentcore");
     var running = false;
