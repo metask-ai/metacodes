@@ -38,8 +38,7 @@ pub fn mode(mode: &str) -> Style {
 pub fn mode_for(mode: &str, cap: ColorCapability) -> Style {
     match mode {
         "accept_edits" => Style::default().fg(accept_edits_color(cap)),
-        "auto" => warn(),
-        "full_access" | "dont_ask" => danger(),
+        "full_access" | "dont_ask" | "auto" => Style::default().fg(accent_color(cap)),
         _ => dim(),
     }
 }
