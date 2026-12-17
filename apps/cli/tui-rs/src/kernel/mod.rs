@@ -628,6 +628,10 @@ pub enum StateRootError {
 
 impl StateRootError {
     pub fn message(self) -> String {
+        self.message_in(cfg!(windows))
+    }
+
+    pub fn message_in(self, windows: bool) -> String {
         match self {
             StateRootError::NotAbsolute => {
                 format!(
@@ -640,6 +644,9 @@ impl StateRootError {
             StateRootError::ManifestInvalid => format!(
                 "error: this install's {INSTALL_MANIFEST} is invalid; fix it, or override with --state-dir / {STATE_ENV}"
             ),
+            StateRootError::NoStateRoot if windows => format!(
+                "metacodes-tui: --state-dir, {STATE_ENV}, HOME or USERPROFILE is required; a HOME that is not a Windows absolute path (drive, UNC or MSYS form) is not used"
+            ),
             StateRootError::NoStateRoot => {
                 format!("metacodes-tui: --state-dir, {STATE_ENV} or HOME is required")
             }
@@ -651,7 +658,7 @@ pub fn resolve_state_root(
     flag: Option<&std::path::Path>,
     env: Option<std::ffi::OsString>,
     exe: Option<&std::path::Path>,
-    home: Option<std::ffi::OsString>,
+    home: HomeInputs,
 ) -> Result<std::path::PathBuf, StateRootError> {
     let given = |v: Option<std::ffi::OsString>| v.filter(|d| !d.is_empty());
     let root = if let Some(dir) = flag.filter(|d| !d.as_os_str().is_empty()) {
@@ -674,8 +681,8 @@ pub fn resolve_state_root(
     {
         root
     } else {
-        let home = given(home).ok_or(StateRootError::NoStateRoot)?;
-        std::path::Path::new(&home).join(DEFAULT_STATE_DIR)
+        let home = home_from_in(home, cfg!(windows)).ok_or(StateRootError::NoStateRoot)?;
+        home.join(DEFAULT_STATE_DIR)
     };
     Ok(trim_trailing_separators(without_verbatim(root)))
 }
@@ -764,11 +771,118 @@ fn trim_trailing_separators(path: std::path::PathBuf) -> std::path::PathBuf {
     std::path::PathBuf::from(&text[..end])
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HomeInputs {
+    pub home: Option<std::ffi::OsString>,
+    pub profile: Option<std::ffi::OsString>,
+    pub drive_path: Option<std::ffi::OsString>,
+}
+
+impl HomeInputs {
+    pub fn from_env() -> Self {
+        let windows = cfg!(windows);
+        HomeInputs {
+            home: std::env::var_os("HOME"),
+            profile: if windows {
+                std::env::var_os("USERPROFILE")
+            } else {
+                None
+            },
+            drive_path: if windows {
+                home_drive_path(std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+            } else {
+                None
+            },
+        }
+    }
+}
+
+pub fn home_drive_path(
+    drive: Option<std::ffi::OsString>,
+    path: Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    let mut joined = drive.filter(|d| !d.is_empty())?;
+    joined.push(path.filter(|p| !p.is_empty())?);
+    Some(joined)
+}
+
 pub fn home_from(
     home: Option<std::ffi::OsString>,
     profile: Option<std::ffi::OsString>,
 ) -> Option<std::path::PathBuf> {
-    env_path(home).or_else(|| env_path(profile))
+    home_from_in(
+        HomeInputs {
+            home,
+            profile,
+            drive_path: None,
+        },
+        cfg!(windows),
+    )
+}
+
+pub fn home_from_in(inputs: HomeInputs, windows: bool) -> Option<std::path::PathBuf> {
+    if !windows {
+        return env_path(inputs.home).or_else(|| env_path(inputs.profile));
+    }
+    if let Some(native) = env_path(inputs.home.clone())
+        .as_deref()
+        .and_then(std::path::Path::to_str)
+        .and_then(windows_home_text)
+    {
+        return Some(std::path::PathBuf::from(native));
+    }
+    if let Some(profile) =
+        env_path(inputs.profile).filter(|profile| profile.to_str().is_some_and(is_windows_absolute))
+    {
+        return Some(profile);
+    }
+    inputs
+        .drive_path
+        .and_then(|path| path.into_string().ok())
+        .filter(|path| is_windows_absolute(path))
+        .map(std::path::PathBuf::from)
+}
+
+fn windows_home_text(home: &str) -> Option<String> {
+    if is_windows_absolute(home) {
+        return Some(home.to_string());
+    }
+    msys_drive_home(home)
+}
+
+fn is_windows_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    let unc = path.strip_prefix(r"\\").or_else(|| path.strip_prefix("//"));
+    unc.is_some_and(|rest| {
+        let mut parts = rest.split(['\\', '/']).filter(|part| !part.is_empty());
+        parts.next().is_some() && parts.next().is_some()
+    })
+}
+
+fn msys_drive_home(path: &str) -> Option<String> {
+    let rest = path
+        .strip_prefix("/cygdrive/")
+        .or_else(|| path.strip_prefix('/'))?;
+    let mut chars = rest.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    let tail = chars.as_str();
+    let tail = match tail.strip_prefix('/') {
+        Some(tail) => tail,
+        None if tail.is_empty() => "",
+        None => return None,
+    };
+    Some(format!(
+        "{}:\\{}",
+        letter.to_ascii_uppercase(),
+        tail.replace('/', "\\")
+    ))
 }
 
 pub fn env_path(value: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
@@ -778,12 +892,7 @@ pub fn env_path(value: Option<std::ffi::OsString>) -> Option<std::path::PathBuf>
 }
 
 pub fn home_dir() -> Option<std::path::PathBuf> {
-    let profile = if cfg!(windows) {
-        std::env::var_os("USERPROFILE")
-    } else {
-        None
-    };
-    home_from(std::env::var_os("HOME"), profile)
+    home_from_in(HomeInputs::from_env(), cfg!(windows))
 }
 
 pub fn install_dir() -> Option<std::path::PathBuf> {

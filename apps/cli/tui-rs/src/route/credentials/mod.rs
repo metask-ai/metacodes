@@ -152,9 +152,16 @@ impl Drop for KeyBuffer {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Env {
     vars: BTreeMap<String, Secret>,
+    fold_keys: bool,
+}
+
+impl Default for Env {
+    fn default() -> Self {
+        Env::from_pairs(std::iter::empty::<(String, String)>())
+    }
 }
 
 impl std::fmt::Debug for Env {
@@ -177,28 +184,81 @@ impl Env {
         K: Into<String>,
         V: Into<String>,
     {
-        Env {
-            vars: pairs
-                .into_iter()
-                .map(|(k, v)| (k.into(), Secret::new(v)))
-                .collect(),
+        Env::from_pairs_in(pairs, cfg!(windows))
+    }
+
+    fn from_pairs_in<I, K, V>(pairs: I, fold_keys: bool) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut env = Env {
+            vars: BTreeMap::new(),
+            fold_keys,
+        };
+        for (k, v) in pairs {
+            env.vars.insert(env.key(&k.into()), Secret::new(v));
+        }
+        env
+    }
+
+    fn key(&self, name: &str) -> String {
+        if self.fold_keys {
+            name.to_ascii_uppercase()
+        } else {
+            name.to_string()
         }
     }
 
     pub fn without(mut self, name: &str) -> Self {
-        self.vars.remove(name);
+        self.vars.remove(&self.key(name));
         self
     }
 
     pub fn is_set(&self, name: &str) -> bool {
-        self.vars.contains_key(name)
+        self.vars.contains_key(&self.key(name))
     }
 
     pub fn non_empty(&self, name: &str) -> Option<&str> {
         self.vars
-            .get(name)
+            .get(&self.key(name))
             .map(Secret::expose)
             .filter(|v| !v.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Env;
+
+    #[test]
+    fn a_mixed_case_windows_key_is_found_by_its_upper_case_name() {
+        let env = Env::from_pairs_in([("metask_api_key", "sk-test")], true);
+        assert_eq!(env.non_empty("METASK_API_KEY"), Some("sk-test"));
+        assert!(env.is_set("Metask_Api_Key"));
+        assert!(
+            env.clone()
+                .without("metask_API_key")
+                .non_empty("METASK_API_KEY")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn posix_keys_stay_case_sensitive() {
+        let env = Env::from_pairs_in([("metask_api_key", "sk-test")], false);
+        assert_eq!(env.non_empty("metask_api_key"), Some("sk-test"));
+        assert_eq!(env.non_empty("METASK_API_KEY"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_process_environment_is_folded_on_windows() {
+        unsafe {
+            std::env::set_var("metacodes_fold_probe", "1");
+        }
+        assert!(Env::process().is_set("METACODES_FOLD_PROBE"));
     }
 }
 
