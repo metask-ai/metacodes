@@ -4755,8 +4755,9 @@ An unknown provider or protocol is `unknown_provider` or `unknown_protocol`.
 `header:<name>:<prefix>` or `signed:<adapter>` (`invalid_auth_scheme`
 otherwise); absent keeps the historical `authorization: Bearer` bytes.
 `dialect` is the vendor declaration of the route and its model,
-`{"route","model","request_profile"}`; absent declares none. A route without
-either sends the bytes it sent before.
+`{"route","model","request_profile"}`; absent declares none, except on a
+Metask route, which binds the `metask` dialect as at creation (below). A route
+without either sends the bytes it sent before.
 
 `web_search` gives the built-in `WebSearch` tool a search backend of its own;
 null or absent is none. `base_url` is the full Anthropic Messages endpoint
@@ -4806,9 +4807,12 @@ the tool list. A Session whose `base_url` matches the Metask gateway (the stored
 Metask sign-in's gateway, the Metask key gateway — including an Anthropic
 session with no `base_url`, which defaults to it — or a route with a stored
 Metask catalog) binds the `metask` dialect and loads its Metask catalog at
-creation without calling `set_route`; the catalog is refreshed before runs and
-on `set_route` when its generation changes, and cleared when leaving the
-`metask` dialect.
+creation without calling `set_route`. A `set_route` to such a route without
+`dialect` binds it by the same rule, so adding a search backend keeps the
+dialect and the catalog; a `dialect` the Host names is used as given. A Host
+that wants no dialect on such a route passes `"dialect":{}`, which clears the
+`metask` dialect and its catalog. The catalog is refreshed before runs and on `set_route` when its generation
+changes, and cleared when leaving the `metask` dialect.
 
 A route whose `base_url` is the model gateway of the stored Metask sign-in
 (`<state root>/oauth/metask.json`), given at `create` or by `set_route`, keeps
