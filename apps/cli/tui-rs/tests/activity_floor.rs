@@ -47,7 +47,7 @@ fn frame(d: &Driver) -> Frame {
         input_y: areas.top_rule.y,
         activity: areas.activity.height + areas.notice.height,
         unheld: view::activity_rows(&d.state),
-        content: d.state.transcript.content_rows(d.state.width),
+        content: d.state.transcript.display_lines(d.state.width),
     }
 }
 
@@ -293,4 +293,71 @@ fn a_resize_clamps_the_held_rows_to_the_room_left() {
         back.activity < tall.activity,
         "the rows held before the resize came back: {tall:?} -> {back:?}"
     );
+}
+
+fn ctrl(c: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+#[test]
+fn the_new_content_hint_does_not_leave_a_blank_row_after_scrolling_back_down() {
+    let script = format!(
+        "{}user q\nassistant first\nassistant second\nassistant third\nend\n",
+        history(12)
+    );
+    let mut d = Driver::new(&script, 80, 24, Path::new("/work/project"));
+    d.advance(HISTORY_STEPS + 2);
+    assert!(d.state.is_generating());
+    d.event(key(KeyCode::PageUp));
+    assert!(!d.state.transcript.is_following());
+    d.advance(2);
+    assert!(d.state.is_generating());
+    for _ in 0..10 {
+        if d.state.transcript.is_following() {
+            break;
+        }
+        d.event(key(KeyCode::PageDown));
+    }
+    assert!(d.state.transcript.is_following());
+    let back = frame(&d);
+    assert_eq!(back.blank(), 0, "{back:?}");
+}
+
+const AGENTS: &str = r#"event {"agent_lifecycle":{"spawned":{"id":"a1","agent_type":"Explore","desc":"Find the config","foreground":true}}}
+event {"agent_lifecycle":{"spawned":{"id":"a2","agent_type":"Plan","desc":"Read the docs","foreground":true}}}"#;
+
+#[test]
+fn closing_the_agent_viewer_gives_its_rows_back_at_once() {
+    let script = format!("user go\n{AGENTS}\nassistant working\nend\n");
+    let mut d = Driver::new(&script, 80, 30, Path::new("/work/project"));
+    d.advance(3);
+    assert!(d.state.is_generating());
+    let output: Vec<String> = (1..=60).map(|i| format!("out {i}")).collect();
+    d.kernel
+        .agent_outputs
+        .insert("a1".into(), output.join("\n"));
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Enter));
+    let viewing = frame(&d);
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.is_generating());
+    let closed = frame(&d);
+    assert!(
+        closed.unheld < viewing.activity,
+        "{viewing:?} -> {closed:?}"
+    );
+    assert_eq!(closed.blank(), 0, "{viewing:?} -> {closed:?}");
+}
+
+#[test]
+fn hiding_the_task_list_gives_its_rows_back_at_once() {
+    let script = "user q\ntasks {\"tasks\":[{\"id\":\"1\",\"subject\":\"Write tests\",\"status\":\"in_progress\",\"claim_seq\":1},{\"id\":\"2\",\"subject\":\"Ship it\",\"status\":\"pending\"}]}\nassistant a\nend\n";
+    let mut d = Driver::new(script, 80, 24, Path::new("/work/project"));
+    d.advance(2);
+    assert!(d.state.is_generating());
+    let shown = frame(&d);
+    d.event(ctrl('t'));
+    let hidden = frame(&d);
+    assert!(hidden.unheld < shown.activity, "{shown:?} -> {hidden:?}");
+    assert_eq!(hidden.blank(), 0, "{shown:?} -> {hidden:?}");
 }

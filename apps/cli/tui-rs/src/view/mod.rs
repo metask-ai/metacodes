@@ -150,7 +150,7 @@ pub fn layout(state: &UiState) -> Areas {
     let held = match &state.phase {
         Phase::Generating(g) => g
             .activity_reach
-            .saturating_sub(state.transcript.content_rows(width)),
+            .saturating_sub(state.transcript.display_lines(width)),
         Phase::Input => 0,
     };
     let held = u16::try_from(held).unwrap_or(u16::MAX);
