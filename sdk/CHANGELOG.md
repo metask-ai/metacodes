@@ -44,12 +44,25 @@ empty `### Migration`.
   object on changed listings. Wait for the interview to return before
   destroying the Session.
 
+- A Host that offers `auto` no longer receives permission prompts under it
+  after upgrading, for host and MCP Tools or for built-in `Write`, `Edit` and
+  `Bash`. To keep the prompts, use `default` or `accept_edits` instead, or pass
+  `ask` rules for those Tools.
+
 ### Changed
 
 - `defer_mcp_tools` decides residency by size: the selected MCP tools stay in
   the request when their serialized schemas come to at most 27,500 estimated
   tokens, and are all deferred otherwise. It used to be at most 30 tools,
   whatever their size.
+
+- `auto` (code 3) runs every Tool without a prompt: built-in `Write`, `Edit`
+  and `Bash` as well as host and MCP Tools (#1516). Before, `auto` asked for
+  those calls as `default` does, so a Host received a permission prompt for
+  each of them. Deny and ask rules, protected paths, the credential-store guard
+  and the Host's own policy still decide first, and `default` (code 1) and
+  `accept_edits` (code 2) still ask for host and MCP Tools
+  ([doc/AGENTCORE_BINARY_ABI.md](../doc/AGENTCORE_BINARY_ABI.md)).
 
 ## 0.22.0 — 2026-12-13
 
