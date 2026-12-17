@@ -253,14 +253,15 @@ unpack() { # <archive-or-dir> <scratch-subdir>
   mkdir -p "$work/$2"
   archive=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
   case "$archive" in
-    *.tar.gz|*.tgz) tar -xzf "$archive" -C "$work/$2" ;;
+    *.tar.gz|*.tgz)
+      tar -xzf "$archive" -C "$work/$2" || die "$1: tar could not unpack it; the file is damaged or incomplete, download it again" ;;
     *.tar.xz|*.txz)
       if command -v xz >/dev/null 2>&1; then
-        xz -dc "$archive" > "$work/$2.tar"
-        tar -xf "$work/$2.tar" -C "$work/$2"
+        xz -dc "$archive" > "$work/$2.tar" || die "$1: xz could not decompress it; the file is damaged or incomplete, download it again"
+        tar -xf "$work/$2.tar" -C "$work/$2" || die "$1: tar could not unpack it; the file is damaged or incomplete, download it again"
         rm -f "$work/$2.tar"
       elif tar_has_xz; then
-        tar -xJf "$archive" -C "$work/$2"
+        tar -xJf "$archive" -C "$work/$2" || die "$1: tar could not unpack it; the file is damaged or incomplete, download it again"
       else
         die "$1: this host cannot unpack .tar.xz (no xz command, and tar has no xz support); use the .tar.gz release archive"
       fi ;;

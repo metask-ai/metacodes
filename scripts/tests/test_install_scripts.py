@@ -435,6 +435,47 @@ class InstallShTest(unittest.TestCase):
         self.assertIn("cannot unpack .tar.xz", err)
         self.assertIsNone(argv)
 
+    def failing_after(self, tool, real_argv_prefix):
+        host = Path(tempfile.mkdtemp(dir=self.tmp, prefix="failing-"))
+        real = shutil.which(tool)
+        (host / tool).write_text(
+            f'#!/bin/sh\nif [ "$1" = {real_argv_prefix} ]; then {real} "$@"; exit 1; fi\nexec {real} "$@"\n',
+            encoding="utf-8",
+        )
+        (host / tool).chmod(0o755)
+        return host
+
+    def shells_with_bash(self):
+        shells = posix_shells()
+        if not any(os.path.basename(os.path.realpath(shell)) == "bash" for shell in shells) and shutil.which("bash"):
+            shells.append(shutil.which("bash"))
+        return shells
+
+    def test_an_xz_that_fails_stops_the_install_in_every_shell(self):
+        if not shutil.which("xz"):
+            self.skipTest("no xz command on this host")
+        unit = self.unit("0.8.0", True, sources=True)
+        archive = self.tmp / "metacodes-0.8.0-x86_64-linux-gnu.tar.xz"
+        with tarfile.open(archive, "w:xz") as tar:
+            tar.add(unit, arcname="metacodes-0.8.0-x86_64-linux-gnu")
+        host = self.failing_after("xz", "-dc")
+        for shell in self.shells_with_bash():
+            with self.subTest(shell=shell):
+                code, err, argv = self.install(archive, self.prefix(None), shell=shell, host=host)
+                self.assertNotEqual(code, 0)
+                self.assertIn("could not decompress it", err)
+                self.assertIsNone(argv)
+
+    def test_a_tar_that_fails_on_a_tar_gz_stops_the_install_in_every_shell(self):
+        archive = self.archive(self.unit("0.8.0", True, sources=True), "metacodes-0.8.0-x86_64-linux-gnu")
+        host = self.failing_after("tar", "-xzf")
+        for shell in self.shells_with_bash():
+            with self.subTest(shell=shell):
+                code, err, argv = self.install(archive, self.prefix(None), shell=shell, host=host)
+                self.assertNotEqual(code, 0)
+                self.assertIn("could not unpack it", err)
+                self.assertIsNone(argv)
+
     def test_a_host_without_a_release_is_refused_before_any_download(self):
         for system, machine in (("Linux", "riscv64"), ("Linux", "armv7l"), ("FreeBSD", "amd64")):
             with self.subTest(system=system, machine=machine), \

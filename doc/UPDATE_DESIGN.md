@@ -246,7 +246,12 @@ member, `update_source`, and only a development install writes it:
      `std.compress.xz` unpacks it), else `metacodes-<tag>-<target.id>.tar.gz`
      (`.zip` on Windows). The choice is made from the sums, before anything is
      downloaded; a release keeps its `.tar.gz` for installed versions that
-     read only that one;
+     read only that one. Unpacking the `.tar.xz` peaks at about twice the
+     unpacked size in memory, because std's decoder reads a whole xz block
+     into memory (about 122 MiB for the 0.18.2 aarch64-macos unit), while
+     the `.tar.gz` is decoded as a stream in nearly constant memory. If the
+     units keep growing, give xz a size threshold or move it to a streaming
+     decoder;
    - the SDK asset, only if `<prefix>/sdk/agentcore/manifest.json` exists and
      `--no-sdk` is absent: exactly one `metask-agentcore-*-<target.id>.<ext>`
      entry. If there is none, warn and keep the installed SDK (the installer
