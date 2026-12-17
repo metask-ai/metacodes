@@ -507,15 +507,26 @@ pub fn menu_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     let slash = state.slash_menu();
     if !slash.is_empty() {
         let rows: Vec<&complete::SlashCmd> = slash.iter().collect();
-        return slash_menu_lines(&rows, state.menu_sel, width);
+        let window = state
+            .menu_frame
+            .window(complete::MenuKind::Slash, rows.len(), state.menu_sel);
+        return padded(
+            slash_menu_lines(&rows, state.menu_sel, window, width),
+            window,
+        );
     }
     let at = state.at_menu();
-    let (top, end) = complete::menu_window(at.len(), state.menu_sel, complete::AT_MENU_MAX_ROWS);
-    at[top..end]
+    if at.is_empty() {
+        return Vec::new();
+    }
+    let window = state
+        .menu_frame
+        .window(complete::MenuKind::At, at.len(), state.menu_sel);
+    let lines = at[window.top..window.end]
         .iter()
         .enumerate()
         .map(|(offset, cand)| {
-            let style = if top + offset == state.menu_sel {
+            let style = if window.top + offset == state.menu_sel {
                 theme::accent()
             } else {
                 theme::dim()
@@ -525,20 +536,27 @@ pub fn menu_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
                 Span::styled(format!("+ {cand}"), style),
             ])
         })
-        .collect()
+        .collect();
+    padded(lines, window)
+}
+
+fn padded(mut lines: Vec<Line<'static>>, window: complete::MenuWindow) -> Vec<Line<'static>> {
+    lines.resize(window.rows.max(lines.len()), Line::default());
+    lines
 }
 
 fn slash_menu_lines(
     matches: &[&complete::SlashCmd],
     selected: usize,
+    window: complete::MenuWindow,
     width: u16,
 ) -> Vec<Line<'static>> {
     let total = matches.len();
     let selected = selected.min(total - 1);
-    let (first, last) = complete::menu_window(total, selected, complete::SLASH_MENU_MAX_ROWS);
+    let (first, last) = (window.top, window.end);
     let cols = if width > 4 { width as usize } else { 80 };
     let mut name_col = 14;
-    for cmd in &matches[first..last] {
+    for cmd in matches {
         let hint = if cmd.hint.is_empty() {
             0
         } else {
