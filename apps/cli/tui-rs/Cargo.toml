@@ -43,4 +43,7 @@ vt100 = "0.16"
 crossterm = { path = "third_party/crossterm" }
 
 [profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = "z"
 strip = true
