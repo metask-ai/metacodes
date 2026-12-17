@@ -506,7 +506,11 @@ test "the resolved root has one spelling: no trailing separator" {
     try std.testing.expectEqualStrings("/x", (try resolveFrom(.{ .flag = "/x/" }, &buf)).path);
     try std.testing.expectEqualStrings("/x", (try resolveFrom(.{ .env = "/x//" }, &buf)).path);
     try std.testing.expectEqualStrings("/", (try resolveFrom(.{ .env = "/" }, &buf)).path);
-    try std.testing.expectEqualStrings("/home/u/.metacodes", (try resolveFrom(.{ .home = "/home/u/" }, &buf)).path);
+    if (is_windows) {
+        try std.testing.expectEqualStrings("C:\\home\\u\\.metacodes", (try resolveFrom(.{ .home = "C:\\home\\u\\" }, &buf)).path);
+    } else {
+        try std.testing.expectEqualStrings("/home/u/.metacodes", (try resolveFrom(.{ .home = "/home/u/" }, &buf)).path);
+    }
 }
 
 test "a verbatim --state-dir or METACODES_HOME resolves to its plain spelling; one without a plain spelling is refused" {
