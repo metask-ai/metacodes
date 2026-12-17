@@ -10,14 +10,33 @@ pub const Server = struct {
     /// Revision 25: the authorization header value each of the first
     /// `MAX_RECORDED` requests carried. Read only after `join` has waited for
     /// the serving thread.
-    authorizations: [MAX_RECORDED][128]u8 = undefined,
-    authorization_lens: [MAX_RECORDED]usize = [_]usize{0} ** MAX_RECORDED,
+    records: [MAX_RECORDED]Record = [_]Record{.{}} ** MAX_RECORDED,
+    served: std.atomic.Value(usize) = .init(0),
 
     pub const MAX_RECORDED = 8;
 
+    pub const Record = struct {
+        authorization: [128]u8 = undefined,
+        authorization_len: usize = 0,
+        offers_web_search: bool = false,
+        searches: bool = false,
+    };
+
     /// The authorization header value request `index` carried ("" when none).
     pub fn authorization(self: *const Server, index: usize) []const u8 {
-        return self.authorizations[index][0..self.authorization_lens[index]];
+        return self.records[index].authorization[0..self.records[index].authorization_len];
+    }
+
+    pub fn offersWebSearch(self: *const Server, index: usize) bool {
+        return self.records[index].offers_web_search;
+    }
+
+    pub fn searches(self: *const Server, index: usize) bool {
+        return self.records[index].searches;
+    }
+
+    pub fn requestCount(self: *const Server) usize {
+        return self.served.load(.acquire);
     }
 
     pub fn start(_: std.Io, bodies: []const []const u8) !*Server {
@@ -67,21 +86,21 @@ pub const Server = struct {
                 net.closeSocket(conn);
                 return;
             }
-            const record: ?*[128]u8 = if (index < MAX_RECORDED) &self.authorizations[index] else null;
-            const record_len: ?*usize = if (index < MAX_RECORDED) &self.authorization_lens[index] else null;
-            serveResponse(conn, body, record, record_len);
+            const record: ?*Record = if (index < MAX_RECORDED) &self.records[index] else null;
+            serveResponse(conn, body, record);
             net.closeSocket(conn);
+            _ = self.served.fetchAdd(1, .acq_rel);
         }
     }
 };
 
-fn serveResponse(conn: net.Socket, body: []const u8, authorization: ?*[128]u8, authorization_len: ?*usize) void {
+fn serveResponse(conn: net.Socket, body: []const u8, record: ?*Server.Record) void {
     // Winsock resets a connection that is closed while request bytes remain
     // unread.  The reset can discard an already-sent response, so consume the
     // complete fixed-length provider request before returning the SSE body.
     net.setRecvTimeoutMs(conn, 10_000);
     net.setSendTimeoutMs(conn, 10_000);
-    if (!drainRequest(conn, authorization, authorization_len)) return;
+    if (!drainRequest(conn, record)) return;
 
     var header: [256]u8 = undefined;
     const header_bytes = std.fmt.bufPrint(
@@ -93,7 +112,7 @@ fn serveResponse(conn: net.Socket, body: []const u8, authorization: ?*[128]u8, a
     sendAll(conn, body);
 }
 
-fn drainRequest(conn: net.Socket, authorization: ?*[128]u8, authorization_len: ?*usize) bool {
+fn drainRequest(conn: net.Socket, record: ?*Server.Record) bool {
     var header: [16 * 1024]u8 = undefined;
     var total: usize = 0;
     var header_end: ?usize = null;
@@ -105,25 +124,29 @@ fn drainRequest(conn: net.Socket, authorization: ?*[128]u8, authorization_len: ?
         if (std.mem.indexOf(u8, header[0..total], "\r\n\r\n")) |index| {
             header_end = index + 4;
             content_length = parseContentLength(header[0..index]) orelse 0;
-            if (authorization) |out| {
+            if (record) |out| {
                 const value = headerValue(header[0..index], "authorization") orelse "";
-                const len = @min(value.len, out.len);
-                @memcpy(out[0..len], value[0..len]);
-                authorization_len.?.* = len;
+                const len = @min(value.len, out.authorization.len);
+                @memcpy(out.authorization[0..len], value[0..len]);
+                out.authorization_len = len;
             }
         }
     }
 
     const body_start = header_end orelse return false;
-    const buffered_body = total - body_start;
-    if (buffered_body >= content_length) return true;
-
-    var remaining = content_length - buffered_body;
-    var discard: [16 * 1024]u8 = undefined;
-    while (remaining > 0) {
-        const received = net.recv(conn, discard[0..@min(remaining, discard.len)]);
+    const buffered_body = @min(total - body_start, content_length);
+    const request_body = std.heap.page_allocator.alloc(u8, content_length) catch return false;
+    defer std.heap.page_allocator.free(request_body);
+    @memcpy(request_body[0..buffered_body], header[body_start..][0..buffered_body]);
+    var filled = buffered_body;
+    while (filled < content_length) {
+        const received = net.recv(conn, request_body[filled..]);
         if (received <= 0) return false;
-        remaining -= @intCast(received);
+        filled += @intCast(received);
+    }
+    if (record) |out| {
+        out.offers_web_search = std.mem.indexOf(u8, request_body, "\"WebSearch\"") != null;
+        out.searches = std.mem.indexOf(u8, request_body, "web_search_20250305") != null;
     }
     return true;
 }

@@ -108,6 +108,13 @@ export interface ModelCapability {
   maxTokens?: number;
 }
 
+export interface WebSearchBackend {
+  baseUrl: string;
+  model?: string;
+  apiKey?: string;
+  authScheme?: string;
+}
+
 export interface SessionOptions {
   provider?: 'anthropic' | 'openai' | 'gemini' | 'bedrock';
   apiKey?: string;
@@ -129,6 +136,7 @@ export interface SessionOptions {
   ask?: string[];
   deny?: string[];
   modelCapabilities?: readonly ModelCapability[];
+  webSearch?: WebSearchBackend;
   onEvent?: (event: AgentEvent) => void;
   onUiRequest?: (request: UiRequest) => object | null | undefined | Promise<object | null | undefined>;
 }

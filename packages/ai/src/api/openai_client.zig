@@ -287,7 +287,10 @@ pub const OpenAIClient = struct {
     pub fn supportsForModel(self: *const OpenAIClient, cap: provider_mod.Capability, model: []const u8) bool {
         return switch (cap) {
             .image_input => self.dialectFor(model).profileFor(.openai, model).supports_image_input,
-            .web_search => if (self.web_search) |route| std.mem.eql(u8, route.model, model) else false,
+            .web_search => if (self.web_search) |route| switch (route.source) {
+                .backend => true,
+                .same_offer => std.mem.eql(u8, route.model, model),
+            } else false,
             else => capability.supports(.openai, model, cap),
         };
     }
