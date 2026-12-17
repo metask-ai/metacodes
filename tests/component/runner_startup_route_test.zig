@@ -1334,14 +1334,29 @@ fn expectKeyRoutePaths(binary: KeyRouteBinary) !void {
             try testing.expectEqualStrings(expected, requestLine(gateway.lastRequest().?));
             try expectAbsent(out.stderr, METASK_KEY);
         }
+        var alias_gateway = try harness.MockServer.startRepeatingStatus(UNSUPPORTED_ENDPOINT_BODY, "HTTP/1.1 400 Bad Request", "");
+        defer alias_gateway.stop();
+        const alias_env = [_][]const u8{"METASK_API_KEY=" ++ METASK_KEY};
+        const alias_args = [_][]const u8{ "--provider", "anthropic", "--base-url", try std.fmt.allocPrint(a, "{s}{s}", .{ try originOf(a, alias_gateway), suffix }), "--model", "glm-5.3", "-p", "hi" };
+        const alias_out = switch (binary) {
+            .runner => try case.run(&alias_env, &alias_args),
+            .cli => try case.runCli(&alias_env, &alias_args, true),
+        };
+        errdefer {
+            std.debug.print("{s} --provider anthropic --base-url <origin>{s}: exit {d}; stderr:\n{s}\n", .{ @tagName(binary), suffix, alias_out.exit_code, alias_out.stderr });
+            for (0..alias_gateway.requestCount()) |index| std.debug.print("request {d}: {s}\n", .{ index, requestLine(alias_gateway.requestAt(index).?) });
+        }
+        try testing.expectEqual(@as(usize, 1), alias_gateway.requestCount());
+        try testing.expectEqualStrings("POST /v1/messages HTTP/1.1", requestLine(alias_gateway.lastRequest().?));
+        try expectAbsent(alias_out.stderr, METASK_KEY);
     }
 }
 
-test "runner -p #1605: metacodes-runner --provider metask with METACODES_BASE_URL at the origin or the Messages URL sends to /v1/messages, and with --openai-protocol chat_completions to /v1/chat/completions" {
+test "runner -p #1605: metacodes-runner --provider metask or its alias anthropic with the base URL at the origin or the Messages URL sends to /v1/messages, and metask with --openai-protocol chat_completions to /v1/chat/completions" {
     try expectKeyRoutePaths(.runner);
 }
 
-test "runner -p #1605: metacodes --provider metask with METACODES_BASE_URL at the origin or the Messages URL sends to /v1/messages, and with --openai-protocol chat_completions to /v1/chat/completions" {
+test "runner -p #1605: metacodes --provider metask or its alias anthropic with the base URL at the origin or the Messages URL sends to /v1/messages, and metask with --openai-protocol chat_completions to /v1/chat/completions" {
     try expectKeyRoutePaths(.cli);
 }
 

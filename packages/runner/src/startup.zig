@@ -420,7 +420,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         const session = try loadStartupMetask(&startup_metask, init.gpa, config.state_root);
         config.base_url = if (try startupMetaskGateway(allocator, session)) |gateway| try allocator.dupe(u8, gateway) else null;
     } else if (requested_base_url) |url| {
-        const base = routing.providerBaseUrl(config.provider_profile, url);
+        const base = routing.providerBaseUrl(allocator, config.provider_profile, url);
         if (base.len != url.len) config.base_url = try allocator.dupe(u8, base);
     }
     // Whether level 4 decided the route: a stored Metask default then also

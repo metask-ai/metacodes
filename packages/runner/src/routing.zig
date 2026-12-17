@@ -651,13 +651,18 @@ pub fn baseUrlFollowsFlag(final: ?[]const u8, flag: ?[]const u8) bool {
     return url.len == base.len or url[base.len] == '/';
 }
 
-test "providerBaseUrl: a Metask base URL loses its endpoint suffix, another provider's is kept" {
-    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl("metask", "http://127.0.0.1:9/v1/messages"));
-    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl("Metask", "http://127.0.0.1:9/v1/messages/"));
-    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl("metask", "http://127.0.0.1:9/v1/chat/completions"));
-    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl("metask", "http://127.0.0.1:9"));
-    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", providerBaseUrl("deepseek", "http://127.0.0.1:9/v1/chat/completions"));
-    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", providerBaseUrl(null, "http://127.0.0.1:9/v1/messages"));
+test "providerBaseUrl: a Metask base URL, named by id or by its alias anthropic, loses its endpoint suffix, another provider's is kept" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/messages"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "Metask", "http://127.0.0.1:9/v1/messages/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/chat/completions"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", providerBaseUrl(a, "deepseek", "http://127.0.0.1:9/v1/chat/completions"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", providerBaseUrl(a, null, "http://127.0.0.1:9/v1/messages"));
 }
 
 test "baseUrlFollowsFlag: an endpoint built from --base-url follows it, another provider's endpoint does not" {
@@ -902,8 +907,9 @@ pub fn loadStartupMetask(slot: *?provider_oauth_mod.Session, allocator: std.mem.
     return &slot.*.?;
 }
 
-pub fn providerBaseUrl(profile_name: ?[]const u8, base_url: []const u8) []const u8 {
-    if (!std.ascii.eqlIgnoreCase(profile_name orelse "", "metask")) return base_url;
+pub fn providerBaseUrl(allocator: std.mem.Allocator, profile_name: ?[]const u8, base_url: []const u8) []const u8 {
+    const name = profile_name orelse return base_url;
+    if (!std.ascii.eqlIgnoreCase(name, "metask") and !providerIsMetask(allocator, name)) return base_url;
     return metaskEndpointBase(base_url);
 }
 
