@@ -4508,7 +4508,10 @@ const AbiSession = struct {
 
     fn adoptMetaskChat(self: *AbiSession, fallback: *const metask_endpoint.ChatFallback) void {
         const url = fallback.movedTo() orelse return;
-        var credential = self.core_session.credential.snapshot(allocator) catch return;
+        var credential = self.core_session.credential.snapshot(allocator) catch |err| {
+            core.util_log.warn("metask", "the Session stays on Messages: its credential could not be read to move it to Chat Completions: {s}", .{@errorName(err)});
+            return;
+        };
         defer credential.erase();
         self.core_session.setRoute(.{
             .provider_kind = .openai,
@@ -4519,7 +4522,10 @@ const AbiSession = struct {
             .model = self.core_session.model,
             .base_url = url,
             .token_renewal = metask_renewal.forRoute(url),
-        }) catch return;
+        }) catch |err| {
+            core.util_log.warn("metask", "the Session stays on Messages: moving it to Chat Completions at {s} failed: {s}", .{ url, @errorName(err) });
+            return;
+        };
         self.syncMetaskCatalog(true);
     }
 

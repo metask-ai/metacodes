@@ -31584,6 +31584,12 @@ test "L2 Metask #1571: a turn on a kept Messages route that the gateway refuses 
     try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
     try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions ", "POST /v1/chat/completions " });
     try std.testing.expectEqual(@as(usize, 1), move.probe.notifications);
+
+    const kept = try expectProviderOk(&move.fixture, try tableCall(&move.fixture, move.fixture.api.models().listOffers(), "{\"provider\":\"metask\"}"));
+    const offer = offerOf(kept, "metask", "GLM-5.3-Flash-Nice") orelse return error.MovedModelNotOffered;
+    try std.testing.expectEqualStrings("openai_chat", offer.get("protocol").?.string);
+    try std.testing.expect(std.mem.endsWith(u8, offer.get("endpoint").?.string, "/v1/chat/completions"));
+    try std.testing.expectEqual(@as(usize, 5), move.gateway.requestCount());
 }
 
 test "L2 Metask #1571: when the gateway's current list still offers the model on Messages, the unsupported_endpoint refusal ends the turn after that one listing" {
@@ -31603,10 +31609,10 @@ test "L2 Metask #1571: when the gateway's current list still offers the model on
     try std.testing.expectEqual(@as(usize, 0), move.probe.notifications);
 }
 
-test "L2 Metask #1571: a Chat Completions retry the gateway refuses too ends the turn with that refusal, after exactly one retry" {
+test "L2 Metask #1571: a Chat Completions retry the gateway refuses too ends the turn with that refusal after exactly one retry, and the next turn still goes to Chat Completions" {
     var move: EndpointMove = undefined;
     try move.start(
-        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, UNSUPPORTED_CHAT_COMPLETIONS_BODY, FINAL_SSE },
+        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, UNSUPPORTED_CHAT_COMPLETIONS_BODY, OPENAI_FINAL_SSE },
         &.{ HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK },
         RENEWAL_ACCESS_1,
     );
@@ -31617,6 +31623,11 @@ test "L2 Metask #1571: a Chat Completions retry the gateway refuses too ends the
     try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " });
     try std.testing.expectEqual(@as(usize, 1), move.probe.model_errors);
     try std.testing.expect(move.probe.unsupported_endpoint);
+
+    const next = try move.run(2);
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions ", "POST /v1/chat/completions " });
+    try std.testing.expectEqual(@as(usize, 1), move.probe.model_errors);
 }
 
 test "L2 Metask #1571: a model list the gateway does not give ends the turn with the unsupported_endpoint refusal" {

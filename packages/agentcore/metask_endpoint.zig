@@ -23,7 +23,7 @@ pub const ChatFallback = struct {
     session: *AgentSession,
     base: Provider,
     notice: Notice,
-    armed: bool,
+    armed: std.atomic.Value(bool),
     chat: ?provider_factory.OwnedProvider = null,
     chat_url: ?[]u8 = null,
     switched: std.atomic.Value(bool) = .init(false),
@@ -33,7 +33,7 @@ pub const ChatFallback = struct {
             .session = session,
             .base = base,
             .notice = notice,
-            .armed = session.metask_ledger and session.provider.kind() == .anthropic,
+            .armed = .init(session.metask_ledger and session.provider.kind() == .anthropic),
         };
     }
 
@@ -80,10 +80,10 @@ pub const ChatFallback = struct {
     }
 
     fn reroute(self: *ChatFallback, model_override: ?[]const u8, abort: ?*const AbortSignal) bool {
-        if (!self.armed or model_override != null) return false;
+        if (model_override != null) return false;
         const code = core.api_model_error.failureCode() orelse return false;
         if (!std.mem.eql(u8, code, UNSUPPORTED_ENDPOINT)) return false;
-        self.armed = false;
+        if (self.armed.cmpxchgStrong(true, false, .acq_rel, .acquire) != null) return false;
         if (abort) |signal| if (signal.isAborted()) return false;
         var failure: auth.Failure = .{ .status = 0, .message = "" };
         const root = auth.resolvedRoot(&failure) catch return false;

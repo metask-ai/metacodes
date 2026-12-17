@@ -4775,11 +4775,17 @@ list offers the model on Chat Completions and not on Messages, the request is
 sent once more to the model's `<gateway>/v1/chat/completions`, the Run carries
 on there, a `notification` event says the session now sends the model to Chat
 Completions, and after the Run the Session's route is that Chat Completions
-route, as if `set_route` had chosen it. A list the gateway does not give, a
-list that still offers the model on Messages, or a retry that fails ends the
-Run with the refusal it got, as before; a Run retries at most once. A credential
-that is not the stored access token, a subagent's model, and every other route
-are never moved.
+route. The Session moves to it even when the retry on Chat Completions fails;
+the Run then ends with that retry's refusal. The move is made inside AgentCore,
+not through `set_route`: nothing reports it to the Host except the
+`notification`, the durable-size and transcript records that `set_route`
+updates are not touched, and a Host that keeps its own copy of the route still
+holds the Messages one. A Host that calls `set_route` with that copy moves the
+Session back to Messages, and the next refusal moves it again. A list the
+gateway does not give, or a list that still offers the model on Messages, ends
+the Run with the refusal it got, as before; a Run retries at most once. A
+credential that is not the stored access token, a subagent's model, and every
+other route are never moved.
 
 `set_additional_directories` replaces the directories beside the workspace
 root that the Session may edit without asking (the CLI's `--add-dir` and
