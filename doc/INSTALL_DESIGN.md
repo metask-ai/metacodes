@@ -248,7 +248,12 @@ for the copied store. An entry the shared root has is never replaced or
 merged, with one exception taken from the move above: a `models.toml` byte
 for byte the bundled default (the caller passes `model_context.BUNDLED`) is
 replaced by the legacy root's, an edited one is kept, and a legacy one that
-is itself the bundled default is not copied. For `kg/` and
+is itself the bundled default is not copied. The replacement first moves the
+shared root's file aside with `renameNoReplace` and checks the moved copy:
+only when it is still the default does the legacy file go in, again without
+replacing, so a file someone writes there meanwhile stays; a copy that
+changed, or cannot be read, is moved back (under `models.toml.kept-<pid>`
+when the name is taken by then), and an unreadable one is a failure. For `kg/` and
 `ledger/` the line names the earlier one, unless `.metacodes-recovered` in
 the shared root shows the copy came from here. Each entry is copied into
 `.metacodes-recovering-<pid>/` in the shared root, files 0600 and
@@ -258,10 +263,11 @@ place with `platform.fs.renameNoReplace` (`renameat2` with
 `MoveFileExW` without replace on Windows), so a name another process creates
 first is never replaced. Where the filesystem has no such rename, a file is
 hard-linked into place and a directory is created with `mkdir` and filled the
-same way. A failure leaves whole entries or none; the staging directory is
+same way; a name another process creates inside it meanwhile stays theirs,
+and on an error only an empty directory is removed. A failure leaves whole entries or none; the staging directory is
 removed when the run ends. Only a missing name counts as missing: a `stat`
-that fails for any other reason, in either root, is a failure, never "no
-data" or "already there". `install.zig` calls it after the files are installed, for `install.sh`,
+that fails for any other reason, in either root or on the startup marker, is
+a failure, never "no data", "already there" or "already checked". `install.zig` calls it after the files are installed, for `install.sh`,
 `install.ps1` and `metacodes update` alike, and prints one line
 (`recovered sign-in, settings and 23 sessions from <prefix>/state (left in
 place)`), the entries under it with `--verbose`; a failure is named in that

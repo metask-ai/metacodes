@@ -155,9 +155,12 @@ pub fn holdsUserData(io: std.Io, arena: std.mem.Allocator, legacy: []const u8) !
     return false;
 }
 
+pub const ModelsPhase = enum { before_recheck, after_recheck };
+
 pub const Options = struct {
     bundled_models: ?[]const u8 = null,
     before_place: ?*const fn ([]const u8) void = null,
+    models_hook: ?*const fn (ModelsPhase, []const u8) void = null,
 };
 
 pub fn recover(arena: std.mem.Allocator, io: std.Io, legacy: []const u8, shared: []const u8, options: Options) Report {
@@ -188,8 +191,8 @@ pub fn recover(arena: std.mem.Allocator, io: std.Io, legacy: []const u8, shared:
         .earlier = earlierCopies(arena, io, shared),
         .options = options,
     };
-    defer Dir.cwd().deleteTree(io, staging_root) catch {};
     for (entries) |entry| copier.entry(entry, legacy, shared) catch |err| report.fail(shared, err);
+    if (!copier.keep_staging) Dir.cwd().deleteTree(io, staging_root) catch {};
     return report;
 }
 
@@ -206,7 +209,13 @@ pub fn atStartup(arena: std.mem.Allocator, io: std.Io, inputs: StartupInputs) ?R
     const shared = state_root.legacyDefault(arena, home) catch return null;
     if (!samePath(shared, inputs.state_root)) return null;
     const marker = std.fs.path.join(arena, &.{ shared, marker_name }) catch return null;
-    if (probe(io, marker) catch .missing != .missing) return null;
+    const checked = probe(io, marker) catch |err| {
+        const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
+        var report: Report = .{ .legacy = legacy, .shared = shared };
+        report.fail(marker, err);
+        return report;
+    };
+    if (checked != .missing) return null;
     const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
     const report = recover(arena, io, legacy, shared, .{ .bundled_models = inputs.bundled_models });
     if (report.failure == null) markChecked(arena, io, shared, legacy);
@@ -277,6 +286,7 @@ const Copier = struct {
     shared: []const u8,
     earlier: []const []const u8,
     options: Options,
+    keep_staging: bool = false,
 
     fn entry(self: *Copier, item: Entry, legacy: []const u8, shared: []const u8) !void {
         const rel = if (item.parent) |parent| try std.fs.path.join(self.arena, &.{ parent, item.name }) else item.name;
@@ -317,20 +327,45 @@ const Copier = struct {
     }
 
     fn replaceBundled(self: *Copier, item: Entry, from: []const u8, to: []const u8, rel: []const u8) !void {
-        const staging = try self.stagingFor();
-        Dir.cwd().copyFile(from, Dir.cwd(), staging, self.io, .{ .permissions = file_permissions }) catch |err| {
-            Dir.cwd().deleteFile(self.io, staging) catch {};
+        const staged = try self.stagingFor();
+        Dir.cwd().copyFile(from, Dir.cwd(), staged, self.io, .{ .permissions = file_permissions }) catch |err| {
+            Dir.cwd().deleteFile(self.io, staged) catch {};
             return self.report.fail(rel, err);
         };
-        if (!(self.isBundled(to) catch false)) {
-            Dir.cwd().deleteFile(self.io, staging) catch {};
-            return;
-        }
-        Dir.cwd().rename(staging, Dir.cwd(), to, self.io) catch |err| {
-            Dir.cwd().deleteFile(self.io, staging) catch {};
+        defer Dir.cwd().deleteFile(self.io, staged) catch {};
+        const aside = try self.stagingFor();
+        pfs.renameNoReplace(try self.arena.dupeZ(u8, to), try self.arena.dupeZ(u8, aside)) catch |err| switch (err) {
+            error.Unsupported => return,
+            else => return self.report.fail(rel, err),
+        };
+        if (self.options.models_hook) |hook| hook(.before_recheck, aside);
+        const still_bundled = self.isBundled(aside) catch |err| {
+            self.restoreAside(aside, to);
             return self.report.fail(rel, err);
         };
-        try self.report.add(self.arena, item.what, rel, 0);
+        if (self.options.models_hook) |hook| hook(.after_recheck, aside);
+        if (!still_bundled) return self.restoreAside(aside, to);
+        const placed = self.place(staged, to, .file) catch |err| {
+            self.restoreAside(aside, to);
+            return self.report.fail(rel, err);
+        };
+        Dir.cwd().deleteFile(self.io, aside) catch {};
+        if (placed) try self.report.add(self.arena, item.what, rel, 0);
+    }
+
+    fn restoreAside(self: *Copier, aside: []const u8, to: []const u8) void {
+        const aside_z = self.arena.dupeZ(u8, aside) catch return self.holdStaging(aside, error.OutOfMemory);
+        const to_z = self.arena.dupeZ(u8, to) catch return self.holdStaging(aside, error.OutOfMemory);
+        pfs.renameNoReplace(aside_z, to_z) catch |err| {
+            const kept = std.fmt.allocPrintSentinel(self.arena, "{s}.kept-{d}", .{ to, platform.process.currentPid() }, 0) catch return self.holdStaging(aside, err);
+            pfs.renameNoReplace(aside_z, kept) catch return self.holdStaging(aside, err);
+            self.report.fail(kept, err);
+        };
+    }
+
+    fn holdStaging(self: *Copier, aside: []const u8, err: anyerror) void {
+        self.keep_staging = true;
+        self.report.fail(aside, err);
     }
 
     fn fill(self: *Copier, item: Entry, from: []const u8, to: []const u8, rel: []const u8, levels: u2, depth: ?u8) !void {
@@ -444,7 +479,7 @@ const Copier = struct {
                     Dir.cwd().deleteTree(self.io, staging) catch {};
                     return false;
                 }
-                errdefer Dir.cwd().deleteTree(self.io, to) catch {};
+                errdefer _ = pfs.rmdir(to_z);
                 var dir = try Dir.cwd().openDir(self.io, staging, .{ .iterate = true, .follow_symlinks = false });
                 defer dir.close(self.io);
                 var iterator = dir.iterate();
@@ -456,7 +491,7 @@ const Copier = struct {
                     };
                     const child_staging = try std.fs.path.join(self.arena, &.{ staging, child.name });
                     const child_to = try std.fs.path.join(self.arena, &.{ to, child.name });
-                    if (!try self.place(child_staging, child_to, child_kind)) return error.PlaceFailed;
+                    _ = try self.place(child_staging, child_to, child_kind);
                 }
                 Dir.cwd().deleteTree(self.io, staging) catch {};
                 return true;
@@ -880,4 +915,104 @@ test "the fallback for a filesystem without a non-replacing rename never replace
     try testing.expect(try copier.placeByParts(at.path(fx.arena(), staging, "tree"), at.path(fx.arena(), fx.shared, "tree"), .directory));
     try testing.expectEqualStrings("staged-tree", try fx.get(fx.shared, "tree/session/transcript.jsonl"));
     try fx.absent(fx.root, "staging/tree");
+}
+
+fn userEditsAfterTheCheck(phase: ModelsPhase, path: []const u8) void {
+    if (phase != .after_recheck) return;
+    const dir = std.fs.path.dirname(path) orelse return;
+    const models = std.fs.path.join(testing.allocator, &.{ dir, "models.toml" }) catch return;
+    defer testing.allocator.free(models);
+    if (!std.mem.endsWith(u8, dir, ".metacodes")) {
+        const shared = std.fs.path.dirname(dir) orelse return;
+        const target = std.fs.path.join(testing.allocator, &.{ shared, "models.toml" }) catch return;
+        defer testing.allocator.free(target);
+        Dir.cwd().writeFile(testing.io, .{ .sub_path = target, .data = "user-edit" }) catch {};
+        return;
+    }
+    Dir.cwd().writeFile(testing.io, .{ .sub_path = models, .data = "user-edit" }) catch {};
+}
+
+fn secondReadFails(phase: ModelsPhase, path: []const u8) void {
+    if (phase != .before_recheck) return;
+    const path_z = testing.allocator.dupeZ(u8, path) catch return;
+    defer testing.allocator.free(path_z);
+    _ = platform.fs.chmod(path_z.ptr, 0);
+}
+
+test "an edit to models.toml made after the bundled check is never overwritten" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.put(fx.legacy, "auth.json", "old-auth");
+    try fx.put(fx.legacy, "models.toml", "edited-models");
+    try fx.put(fx.shared, "models.toml", "bundled-models");
+    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{ .bundled_models = "bundled-models", .models_hook = userEditsAfterTheCheck });
+    try testing.expectEqualStrings("user-edit", try fx.get(fx.shared, "models.toml"));
+    for (report.copied.items) |rel| try testing.expect(!std.mem.eql(u8, rel, "models.toml"));
+}
+
+test "a models.toml that cannot be read the second time is a failure, and the file stays where it was" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.put(fx.legacy, "auth.json", "old-auth");
+    try fx.put(fx.legacy, "models.toml", "edited-models");
+    try fx.put(fx.shared, "models.toml", "bundled-models");
+    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{ .bundled_models = "bundled-models", .models_hook = secondReadFails });
+    const failure = report.failure orelse return error.TestExpectedFailure;
+    try testing.expectEqual(error.AccessDenied, failure.err);
+    try testing.expectEqualStrings("models.toml", failure.path);
+    const models_z = try fx.arena().dupeZ(u8, try std.fs.path.join(fx.arena(), &.{ fx.shared, "models.toml" }));
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(models_z.ptr, 0o600));
+    try testing.expectEqualStrings("bundled-models", try fx.get(fx.shared, "models.toml"));
+}
+
+test "a marker that cannot be looked at is a failure naming it, and nothing is written" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.legacyData();
+    const exe = try writeRecord(&fx, fx.shared);
+    const home = std.fs.path.dirname(fx.shared).?;
+    try Dir.cwd().createDirPath(testing.io, fx.shared);
+    const shared_z = try fx.arena().dupeZ(u8, fx.shared);
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(shared_z.ptr, 0o600));
+    defer _ = platform.fs.chmod(shared_z.ptr, 0o700);
+    const report = atStartup(fx.arena(), testing.io, .{ .exe_path = exe, .home = home, .state_root = fx.shared }) orelse return error.TestExpectedRecovery;
+    const failure = report.failure orelse return error.TestExpectedFailure;
+    try testing.expectEqual(error.AccessDenied, failure.err);
+    try testing.expectEqualStrings(try std.fs.path.join(fx.arena(), &.{ fx.shared, marker_name }), failure.path);
+    try testing.expect(!report.recovered());
+    _ = platform.fs.chmod(shared_z.ptr, 0o700);
+    try fx.absent(fx.shared, marker_name);
+    try fx.absent(fx.shared, "auth.json");
+}
+
+fn foreignWriterAndConflict(to: []const u8) void {
+    if (!std.mem.eql(u8, std.fs.path.basename(to), "a")) return;
+    const dir = std.fs.path.dirname(to) orelse return;
+    const foreign = std.fs.path.join(testing.allocator, &.{ dir, "foreign" }) catch return;
+    defer testing.allocator.free(foreign);
+    Dir.cwd().writeFile(testing.io, .{ .sub_path = foreign, .data = "theirs" }) catch {};
+    Dir.cwd().writeFile(testing.io, .{ .sub_path = to, .data = "their-a" }) catch {};
+}
+
+test "the directory fallback keeps what another process writes into the new directory, and a clashing name stays theirs" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var report: Report = .{ .legacy = fx.legacy, .shared = fx.shared };
+    var copier: Copier = .{ .arena = fx.arena(), .io = testing.io, .report = &report, .staging_root = try std.fs.path.join(fx.arena(), &.{ fx.root, "staging" }), .shared = fx.shared, .earlier = &.{}, .options = .{ .before_place = foreignWriterAndConflict } };
+    try fx.put(fx.root, "staging/tree/a", "ours-a");
+    try fx.put(fx.root, "staging/tree/b", "ours-b");
+    try Dir.cwd().createDirPath(testing.io, fx.shared);
+    const staging = try std.fs.path.join(fx.arena(), &.{ copier.staging_root, "tree" });
+    _ = copier.placeByParts(staging, try std.fs.path.join(fx.arena(), &.{ fx.shared, "tree" }), .directory) catch {};
+    try testing.expectEqualStrings("theirs", try fx.get(fx.shared, "tree/foreign"));
+    try testing.expectEqualStrings("their-a", try fx.get(fx.shared, "tree/a"));
+    try testing.expectEqualStrings("ours-b", try fx.get(fx.shared, "tree/b"));
 }
