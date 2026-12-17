@@ -14702,6 +14702,116 @@ test "L2 issue #1024: a permission request the Host cancels denies the call and 
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 }
 
+const TASK_BATCH_ONE_WORKER = "{\\\"prompt_template\\\":\\\"Echo {name}\\\",\\\"items\\\":[{\\\"name\\\":\\\"one\\\"}]}";
+
+const DetachedHostCall = struct {
+    host_calls: u32,
+    ui_calls: u32,
+    worker_result: []u8,
+};
+
+fn subAgentCallsHostTool(a: std.mem.Allocator, comptime spawn_tool: []const u8, comptime spawn_input: []const u8, permission_mode_code: u32) !DetachedHostCall {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ teamToolSse("s1", spawn_tool, spawn_input), HOST_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var probe = RunInputProbe{ .api = try runInputApi() };
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer probe.api.bufferRelease()(&diagnostic);
+    var tool = std.mem.zeroes(wire.HostToolV1);
+    tool.struct_size = @sizeOf(wire.HostToolV1);
+    tool.ctx = &probe;
+    tool.name = sdk.bytesView("HostEcho");
+    tool.description = sdk.bytesView("Echo a value through the Host");
+    tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}");
+    tool.execute = RunInputProbe.host;
+    tool.release_result = RunInputProbe.releaseHost;
+    const host_tools = [_]wire.HostToolV1{tool};
+    const builtin = [_]wire.BytesViewV1{sdk.bytesView(spawn_tool)};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.host_tools = &host_tools;
+    runtime_config.host_tool_count = host_tools.len;
+    runtime_config.builtin_tools = &builtin;
+    runtime_config.builtin_tool_count = builtin.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, probe.api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer _ = probe.api.runtime().destroy()(runtime, &diagnostic);
+
+    const allowed = [_]wire.BytesViewV1{ sdk.bytesView(spawn_tool), sdk.bytesView("HostEcho") };
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = permission_mode_code;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &allowed;
+    host.allowed_tool_count = allowed.len;
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = RunInputProbe.event;
+    callbacks.on_ui_request = RunInputProbe.ui;
+    callbacks.release_response = RunInputProbe.releaseUi;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, probe.api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic));
+    defer _ = probe.api.session().destroy()(session, &diagnostic);
+    probe.session = session;
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, probe.api.session().runText(session, 1, sdk.bytesView("Fan out one worker"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    return .{
+        .host_calls = probe.host_calls,
+        .ui_calls = probe.ui_calls,
+        .worker_result = try a.dupe(u8, try requestBody(server, 2)),
+    };
+}
+
+test "L2 a TaskBatch worker under auto or full_access runs a Host tool, and under default the detached call is refused without asking the Host" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]u32{ wire.PERMISSION_AUTO, wire.PERMISSION_FULL_ACCESS }) |mode| {
+        const allowed = try subAgentCallsHostTool(a, "TaskBatch", TASK_BATCH_ONE_WORKER, mode);
+        defer a.free(allowed.worker_result);
+        try std.testing.expectEqual(@as(u32, 1), allowed.host_calls);
+        try std.testing.expectEqual(@as(u32, 0), allowed.ui_calls);
+        try std.testing.expect(std.mem.indexOf(u8, allowed.worker_result, "host-ok") != null);
+    }
+
+    const default = try subAgentCallsHostTool(a, "TaskBatch", TASK_BATCH_ONE_WORKER, wire.PERMISSION_DEFAULT);
+    defer a.free(default.worker_result);
+    try std.testing.expectEqual(@as(u32, 0), default.host_calls);
+    try std.testing.expectEqual(@as(u32, 0), default.ui_calls);
+    try std.testing.expect(std.mem.indexOf(u8, default.worker_result, "host-ok") == null);
+    try std.testing.expect(std.mem.indexOf(u8, default.worker_result, "permission") != null);
+}
+
+test "L2 a foreground Task sub-agent under auto or full_access runs a Host tool" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]u32{ wire.PERMISSION_AUTO, wire.PERMISSION_FULL_ACCESS }) |mode| {
+        const allowed = try subAgentCallsHostTool(a, "Task", "{\\\"description\\\":\\\"echo\\\",\\\"prompt\\\":\\\"Echo one\\\"}", mode);
+        defer a.free(allowed.worker_result);
+        try std.testing.expectEqual(@as(u32, 1), allowed.host_calls);
+        try std.testing.expectEqual(@as(u32, 0), allowed.ui_calls);
+        try std.testing.expect(std.mem.indexOf(u8, allowed.worker_result, "host-ok") != null);
+    }
+}
+
 test "L2 Revision 20 input submitted during the stream and during a Permission wait joins the next request in order (#270)" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -28387,6 +28497,46 @@ test "L2 run policy: a Task sub-agent sends the Session's request_overrides with
     }
 }
 
+test "L2 run policy: a Task sub-agent keeps the Session's temperature but not its response_format, in the foreground and in the background" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        openaiToolSse("call_1", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\"}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+        openaiToolSse("call_2", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"run_in_background\\\":true}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Task")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, host.runtime.?, wire.PROVIDER_OPENAI, url, fixture.settings.root, &tools, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
+    defer destroyTranscriptSession(&fixture, &session);
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), session, "{\"request_overrides\":{\"temperature\":0.7,\"response_format\":\"json_object\"}}"));
+
+    for (0..2) |index| {
+        try runControlText(&fixture, session, index + 1, "PARENT delegate");
+        try awaitProviderRequests(server, 3 * (index + 1));
+        const parent = try requestBody(server, 3 * index);
+        try std.testing.expect(std.mem.indexOf(u8, parent, "\"response_format\":{\"type\":\"json_object\"}") != null);
+        const child = try subAgentBody(server, 3 * index + 1, 2);
+        try std.testing.expect(std.mem.indexOf(u8, child, "CHILD") != null);
+        try std.testing.expect(std.mem.indexOf(u8, child, "\"temperature\":0.7") != null);
+        try std.testing.expect(std.mem.indexOf(u8, child, "response_format") == null);
+    }
+}
+
 test "L2 models: a Task sub-agent sends the max_tokens of the kept listing the Session uses, in the foreground and in the background (#1556)" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -28427,6 +28577,94 @@ test "L2 models: a Task sub-agent sends the max_tokens of the kept listing the S
         const child = try subAgentBody(server, 3 * index + 1, 2);
         try std.testing.expect(std.mem.indexOf(u8, child, "CHILD") != null);
         try std.testing.expect(std.mem.indexOf(u8, child, "\"max_tokens\":1234,") != null);
+    }
+}
+
+fn keepMetaskListing(fixture: *AuthFixture, url: []const u8) !void {
+    const kept_path = try keptListingPath(fixture, url, "authorization", "Bearer test-key");
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, std.fs.path.dirname(kept_path).?);
+    const envelope = try std.json.Stringify.valueAlloc(fixture.arena(), .{
+        .schema_version = @as(u32, 1),
+        .fetched_at = core.util_time.nowUnix(),
+        .base_url = url,
+        .body = "{\"data\":[{\"id\":\"test-model\",\"max_tokens\":1234,\"max_input_tokens\":50000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true}},\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"high\",\"xhigh\"],\"default_effort\":\"high\",\"disable\":{\"supported\":true}}}}]}",
+    }, .{});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = kept_path, .data = envelope });
+}
+
+fn expectMetaskListingRequest(host: *SessionHost, server: *harness.MockServer, index: usize, catalog: bool) !void {
+    _ = try host.run("hello");
+    try awaitProviderRequests(server, index + 1);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try requestBody(server, index), .{});
+    defer parsed.deinit();
+    const body = parsed.value.object;
+    const described = (try host.describe()).get("max_tokens").?;
+    if (catalog) {
+        try std.testing.expectEqual(@as(i64, 1234), body.get("max_tokens").?.integer);
+        try std.testing.expectEqualStrings("xhigh", body.get("output_config").?.object.get("effort").?.string);
+        try std.testing.expectEqual(@as(i64, 1234), described.integer);
+    } else {
+        try std.testing.expect(body.get("max_tokens").?.integer != 1234);
+        try std.testing.expect(described != .integer or described.integer != 1234);
+    }
+}
+
+test "L2 set_route without a dialect keeps the Metask dialect and listing the route binds, with or without a web_search backend" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&([_][]const u8{FINAL_SSE} ** 3), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    try keepMetaskListing(&fixture, url);
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+    defer host.deinit();
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), host.session, "{\"reasoning_effort\":\"xhigh\"}"));
+    try expectMetaskListingRequest(&host, server, 0, true);
+
+    const with_search = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":{d},\"protocol_kind_code\":0,\"base_url\":{f},\"api_key\":\"test-key\",\"model\":\"test-model\",\"web_search\":{{\"base_url\":{f},\"model\":\"search-model\",\"api_key\":\"search-key\"}}}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(url, .{}), std.json.fmt(url, .{}) });
+    const echoed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), host.session, with_search));
+    try std.testing.expect(echoed.get("dialect").? == .null);
+    try std.testing.expectEqualStrings("search-model", (try host.describe()).get("web_search").?.object.get("model").?.string);
+    try expectMetaskListingRequest(&host, server, 1, true);
+
+    const bare = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"test-key\",\"model\":\"test-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(url, .{}) });
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), host.session, bare));
+    try expectMetaskListingRequest(&host, server, 2, true);
+}
+
+test "L2 set_route's explicit dialect wins over the Metask listing, and a route without a listing binds none" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&([_][]const u8{FINAL_SSE} ** 4), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    try keepMetaskListing(&fixture, url);
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+    defer host.deinit();
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), host.session, "{\"reasoning_effort\":\"xhigh\"}"));
+
+    const rows = [_]struct { key: []const u8, dialect: []const u8, catalog: bool }{
+        .{ .key = "test-key", .dialect = ",\"dialect\":{\"route\":\"claude\"}", .catalog = false },
+        .{ .key = "test-key", .dialect = ",\"dialect\":{\"route\":\"metask\"}", .catalog = true },
+        .{ .key = "other-key", .dialect = "", .catalog = false },
+        .{ .key = "test-key", .dialect = "", .catalog = true },
+    };
+    for (rows, 0..) |row, index| {
+        const request = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"{s}\",\"model\":\"test-model\"{s}}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(url, .{}), row.key, row.dialect });
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), host.session, request));
+        try expectMetaskListingRequest(&host, server, index, row.catalog);
     }
 }
 

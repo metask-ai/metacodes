@@ -7,6 +7,7 @@ expression: all_120
 │  Model                                                                apply to  [this session]  from now on  this turn │
 │  Search:                                                                                                               │
 │          ────────────────────────                                                                                      │
+│                                                                                                                        │
 │  openrouter                                                                                                            │
 │  >* DeepSeek V4.1 Flash        1M                                                                                      │
 │     Claude Sonnet 4.6        200K                                                                                      │
@@ -16,11 +17,12 @@ expression: all_120
 │     通义千问 Qwen 3.5 Max      1M                                                                                      │
 │     MiMo V2.6 Pro            262K                                                                                      │
 │     Gemini 3.8 Flash           1M                                                                                      │
+│                                                                                                                        │
 │  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
 │  Effort    ◀   ●━━━━━━━━━━●━━━━━━━━━━━●━━━━━━━━━━◉   ▶                                                                 │
 │               off        low        high       [max]                                                                   │
 │            Maximum reasoning depth; slowest, highest cost · max costs more                                             │
-│  ↑/↓ navigate · ←/→ effort · enter select · tab scope · esc cancel                                                 1/7 │
+│  ↑/↓ navigate · enter select · tab scope · esc cancel · ←/→ effort                                                 1/7 │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
 === 4.1 8-Slot Stress (120 cols) ===
@@ -28,6 +30,7 @@ expression: all_120
 │  Model                                                                apply to  [this session]  from now on  this turn │
 │  Search:                                                                                                               │
 │          ────────────────────────                                                                                      │
+│                                                                                                                        │
 │  metask                                                                                                                │
 │     HY-4 Flash               200K                                                                                      │
 │  >* 通义千问 Qwen 3.5 Max      1M                                                                                      │
@@ -36,11 +39,13 @@ expression: all_120
 │  openrouter                                                                                                            │
 │     DeepSeek V4.1 Flash        1M                                                                                      │
 │     Claude Sonnet 4.6        200K                                                                                      │
+│                                                                                                                        │
+│                                                                                                                        │
 │  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
 │  Effort    ◀     ●━━━━━━━━━━●━━━━━━━━━━●━━━━━━━━━━◉──────────○──────────○─────────○─────────○   ▶                      │
 │               default      off      minimal     [low]     medium      high      xhigh      max                         │
 │            Light reasoning for everyday questions                                                                      │
-│  ↑/↓ navigate · ←/→ effort · enter select · tab scope · esc cancel                                                 2/6 │
+│  ↑/↓ navigate · enter select · tab scope · esc cancel · ←/→ effort                                                 2/6 │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
 === 4.2 Off/On Switch Default Off (120 cols) ===
@@ -48,6 +53,7 @@ expression: all_120
 │  Model                                                                apply to  [this session]  from now on  this turn │
 │  Search:                                                                                                               │
 │          ────────────────────────                                                                                      │
+│                                                                                                                        │
 │  metask                                                                                                                │
 │     HY-4 Flash               200K                                                                                      │
 │     通义千问 Qwen 3.5 Max      1M                                                                                      │
@@ -56,11 +62,13 @@ expression: all_120
 │  openrouter                                                                                                            │
 │     DeepSeek V4.1 Flash        1M                                                                                      │
 │     Claude Sonnet 4.6        200K                                                                                      │
+│                                                                                                                        │
+│                                                                                                                        │
 │  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
 │  Thinking  ◀   ◉──────────────○  ▶                                                                                     │
 │              [off]           on                                                                                        │
 │            No reasoning; fastest replies, lowest cost · model default                                                  │
-│  ↑/↓ navigate · ←/→ effort · enter select · tab scope · esc cancel                                                 3/6 │
+│  ↑/↓ navigate · enter select · tab scope · esc cancel · ←/→ effort                                                 3/6 │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
 === 4.3 No Options Idle (120 cols) ===
@@ -68,10 +76,21 @@ expression: all_120
 │  Model                                                                apply to  this session  [from now on]  this turn │
 │  Search: gemini                                                                                                1 match │
 │          ────────────────────────                                                                                      │
+│                                                                                                                        │
 │  metask                                                                                                                │
-│  >* Gemini 3.8 Flash      1M                                                                                           │
+│  >* Gemini 3.8 Flash           1M                                                                                      │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
 │  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
 │  Effort    not adjustable                                                                                              │
+│                                                                                                                        │
+│                                                                                                                        │
 │  ↑/↓ navigate · enter select · tab scope · esc clear                                                               1/1 │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
@@ -80,8 +99,21 @@ expression: all_120
 │  Model                                                                apply to  [this session]  from now on  this turn │
 │  Search: qwen-99                                                                                             0 matches │
 │          ────────────────────────                                                                                      │
+│                                                                                                                        │
 │  no model matches the filter                                                                                           │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
 │  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
 │  ctrl+r refresh · esc clear                                                                                            │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
@@ -90,8 +122,21 @@ expression: all_120
 │  Model (loading)                                                                                                       │
 │  Search:                                                                                                               │
 │          ────────────────────────                                                                                      │
+│                                                                                                                        │
 │  loading models…                                                                                                       │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
 │  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+│                                                                                                                        │
+│                                                                                                                        │
+│                                                                                                                        │
 │  esc cancel                                                                                                            │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
@@ -108,6 +153,7 @@ expression: all_120
 │  Model                                                                apply to  [this session]  from now on  this turn │
 │  Search:                                                                                                               │
 │          ------------------------                                                                                      │
+│                                                                                                                        │
 │  metask                                                                                                                │
 │  >* HY-4 Flash               200K                                                                                      │
 │   *   + cn                                                                                                             │
@@ -122,5 +168,5 @@ expression: all_120
 │  Effort    <   *==========*===========@   >                                                                            │
 │               off        low       [high]                                                                              │
 │            Deep reasoning for multi-step problems | model default                                                      │
-│  ^/v navigate | </> effort | enter select | tab scope | esc cancel                                                 1/9 │
+│  ^/v navigate | enter select | tab scope | esc cancel | </> effort                                                 1/9 │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

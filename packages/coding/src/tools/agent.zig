@@ -522,6 +522,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .request_gate = ctx.request_gate,
             .tool_defs_override = if (filtered_owned != null or ceiling_owned != null) effective_tool_defs else null,
             .skills_set = ctx.skills,
+            .tool_dispatcher = ctx.tool_dispatcher,
+            .host_run = ctx.host_run,
             .execution_policy = child_execution_policy,
             .tool_observer = ctx.tool_observer,
             .execution_boundary = ctx.execution_boundary,
