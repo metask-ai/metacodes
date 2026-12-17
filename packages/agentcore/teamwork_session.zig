@@ -8,6 +8,7 @@ const Mutex = @import("platform").sync.Mutex;
 const interview = @import("metacodes-teamwork").interview;
 const types = @import("metacodes-teamwork").types;
 const AgentSession = @import("metacodes-session").core.agent_session.AgentSession;
+const PermissionContext = @FieldType(AgentSession, "permission_ctx");
 
 const allocator = std.heap.c_allocator;
 const Failure = auth.Failure;
@@ -85,8 +86,7 @@ test "teamwork progress queue reports overflow and releases undelivered observat
 }
 
 pub const State = struct {
-    host: ?Host = null,
-    proposal: ?*command.Proposal = null,
+    proposal: ?Pending = null,
     mutex: Mutex = .{},
     active_interview: ?*command.Background = null,
     interviewed: std.ArrayList(types.RunId) = .empty,
@@ -99,7 +99,9 @@ pub const State = struct {
     pending: ProgressQueue = .{},
     observation_status: u32 = wire.STATUS_OK,
 
-    const Run = struct { id: types.RunId, worker: ?*command.Background };
+    const Pending = struct { proposal: *command.Proposal, host: *Host };
+    const Worker = struct { job: *command.Background, host: *Host };
+    const Run = struct { id: types.RunId, worker: ?Worker };
 
     pub fn deinit(self: *State) void {
         self.stopBackground();
@@ -111,11 +113,11 @@ pub const State = struct {
 
     pub fn stopBackground(self: *State) void {
         self.abort.abort(.user_ctrl_c);
-        if (self.proposal) |proposal| proposal.deps.observer = null;
+        if (self.proposal) |pending| pending.proposal.deps.observer = null;
         self.discardProposal();
         for (self.runs.items) |*record| {
-            const job = record.worker orelse continue;
-            job.stopWorker();
+            const worker = record.worker orelse continue;
+            worker.job.stopWorker();
             self.releaseFinished(record);
         }
         self.abort = types.AbortSignal.init();
@@ -129,39 +131,41 @@ pub const State = struct {
     pub fn holdsSession(self: *const State) bool {
         if (self.proposal != null) return true;
         for (self.runs.items) |record| {
-            if (record.worker) |job| if (!job.finished()) return true;
+            if (record.worker) |worker| if (!worker.job.finished()) return true;
         }
         return false;
     }
 
     fn discardProposal(self: *State) void {
-        const proposal = self.proposal orelse return;
+        const pending = self.proposal orelse return;
         self.mutex.lock();
         self.proposal = null;
         self.mutex.unlock();
-        proposal.destroy();
+        pending.proposal.destroy();
+        pending.host.destroy();
     }
 
-    fn pendingProposal(self: *State, run_id: []const u8, failure: *Failure) Error!*command.Proposal {
-        const proposal = self.proposal orelse
+    fn pendingProposal(self: *State, run_id: []const u8, failure: *Failure) Error!Pending {
+        const pending = self.proposal orelse
             return provider.reject(failure, wire.STATUS_INVALID_STATE, "no teamwork proposal is pending on this Session", "no_proposal", &.{});
-        if (!std.mem.eql(u8, proposal.id.slice(), run_id))
+        if (!std.mem.eql(u8, pending.proposal.id.slice(), run_id))
             return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the pending teamwork proposal has another run id", "run_id_mismatch", &.{.{ .key = "run_id", .value = run_id }});
-        return proposal;
+        return pending;
     }
 
     fn releaseFinished(self: *State, record: *Run) void {
         const worker = record.worker.?;
-        std.debug.assert(worker.finished());
+        std.debug.assert(worker.job.finished());
         self.mutex.lock();
         record.worker = null;
         self.mutex.unlock();
-        worker.stop();
+        worker.job.stop();
+        worker.host.destroy();
     }
 
     fn reserveRun(self: *State) !void {
         for (self.runs.items) |*record| {
-            if (record.worker) |job| if (job.finished()) self.releaseFinished(record);
+            if (record.worker) |worker| if (worker.job.finished()) self.releaseFinished(record);
         }
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -172,14 +176,14 @@ pub const State = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         try out.raw("{\"pending_run_id\":");
-        try out.optionalString(if (self.proposal) |proposal| proposal.id.slice() else null);
+        try out.optionalString(if (self.proposal) |pending| pending.proposal.id.slice() else null);
         try out.raw(",\"runs\":[");
         for (self.runs.items, 0..) |record, i| {
             if (i > 0) try out.raw(",");
             try out.raw("{\"run_id\":");
             try out.string(record.id.slice());
             try out.raw(",\"running\":");
-            try out.boolean(if (record.worker) |job| !job.finished() else false);
+            try out.boolean(if (record.worker) |worker| !worker.job.finished() else false);
             try out.raw("}");
         }
         try out.raw("]}");
@@ -219,6 +223,18 @@ pub const State = struct {
 const Host = struct {
     session: *AgentSession,
     state: *State,
+    permission: PermissionContext,
+
+    fn create(session: *AgentSession, state: *State) error{OutOfMemory}!*Host {
+        const self = try allocator.create(Host);
+        self.* = .{ .session = session, .state = state, .permission = session.permission_ctx.scopedDerive(null) };
+        self.permission.match_ctx.additional_dirs = &.{};
+        return self;
+    }
+
+    fn destroy(self: *Host) void {
+        allocator.destroy(self);
+    }
 
     fn appHost(self: *Host) command.AppHost {
         return .{ .ctx = self, .vtable = &vtable };
@@ -247,7 +263,7 @@ const Host = struct {
                 .provider = session.provider.provider(),
                 .anthropic_client = session.provider.anthropicClient(),
                 .tool_defs = session.tools.definitions,
-                .permission_ctx = &session.permission_ctx,
+                .permission_ctx = &self.permission,
                 .host_sandbox = session.workspace.sandbox(),
                 .home_dir = session.workspace.home,
                 .state_root = self.state.state_root,
@@ -300,12 +316,14 @@ pub fn prepare(session: *AgentSession, state: *State, request_json: []const u8, 
     state.state_root = try auth.resolvedRoot(failure);
     state.discardProposal();
     try state.checkObservation(failure);
-    if (state.host == null) state.host = .{ .session = session, .state = state };
+    const host = Host.create(session, state) catch return auth.outOfMemory(failure);
     const observer = if (state.observers) |*observers| observers.interview.changes() else null;
-    const proposal = command.Proposal.create(state.host.?.appHost(), session.workspace.root, request.request, observer) catch |err|
+    const proposal = command.Proposal.create(host.appHost(), session.workspace.root, request.request, observer) catch |err| {
+        host.destroy();
         return refused(failure, err);
+    };
     state.mutex.lock();
-    state.proposal = proposal;
+    state.proposal = .{ .proposal = proposal, .host = host };
     state.mutex.unlock();
     var out = Writer.init();
     defer out.deinit();
@@ -317,7 +335,7 @@ pub fn interviewProposal(state: *State, request_json: []const u8, failure: *Fail
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const request = try provider.parse(RunRequest, arena_state.allocator(), request_json, failure);
-    const proposal = try state.pendingProposal(request.run_id, failure);
+    const proposal = (try state.pendingProposal(request.run_id, failure)).proposal;
     const drafted = state.runInterview(proposal) catch |err| {
         state.discardProposal();
         try state.checkObservation(failure);
@@ -350,7 +368,8 @@ pub fn start(state: *State, request_json: []const u8, failure: *Failure) Error![
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const request = try provider.parse(StartRequest, arena_state.allocator(), request_json, failure);
-    const proposal = try state.pendingProposal(request.run_id, failure);
+    const pending = try state.pendingProposal(request.run_id, failure);
+    const proposal = pending.proposal;
     const draft = proposal.draft orelse
         return provider.reject(failure, wire.STATUS_INVALID_STATE, "the teamwork proposal has not been interviewed", "not_interviewed", &.{});
     const id = proposal.id;
@@ -372,7 +391,7 @@ pub fn start(state: *State, request_json: []const u8, failure: *Failure) Error![
     };
     state.reserveRun() catch return auth.outOfMemory(failure);
     if (proposal.cfg.candidates.len != 0) {
-        if (state.host.?.session.kg) |kg| kg.prepareWorkerClients();
+        if (pending.host.session.kg) |kg| kg.prepareWorkerClients();
     }
     const sink = if (state.observers) |*observers| &observers.background else null;
     const job = proposal.startObserved(approved, sink) catch |err| {
@@ -382,7 +401,7 @@ pub fn start(state: *State, request_json: []const u8, failure: *Failure) Error![
         return refused(failure, err);
     };
     state.mutex.lock();
-    state.runs.appendAssumeCapacity(.{ .id = id, .worker = job });
+    state.runs.appendAssumeCapacity(.{ .id = id, .worker = .{ .job = job, .host = pending.host } });
     state.proposal = null;
     state.mutex.unlock();
     proposal.destroy();
@@ -441,4 +460,101 @@ fn refused(failure: *Failure, err: anyerror) Error {
         error.UnsupportedPlatform, error.SandboxUnavailable => provider.reject(failure, wire.STATUS_INVALID_STATE, "teamwork cannot run on this host", "teamwork_unavailable", &.{.{ .key = "cause", .value = @errorName(err) }}),
         else => provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the teamwork request was refused", "teamwork_refused", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };
+}
+
+test "a teamwork seat decides with the Session's own permission override, not the one a Host Run installs and then frees" {
+    const agent_session = @import("metacodes-session").core.agent_session;
+    const permission = @import("metacodes-guard").permission_root;
+    const seats = @import("metacodes-teamwork").drivers.metacodes;
+    const Probe = struct {
+        released: bool = false,
+        calls: usize = 0,
+        calls_after_release: usize = 0,
+
+        fn decide(raw: *anyopaque, _: []const u8, _: []const u8, _: permission.ImportedPermissionDecision) ?permission.PermissionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.released) self.calls_after_release += 1;
+            return .allow;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const runtime = try agent_session.AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{"Read"} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = root, .shell = .unrestricted },
+        .allowed_tools = &.{"Read"},
+    });
+    defer session.destroy() catch unreachable;
+    var session_decider: Probe = .{};
+    var run_decider: Probe = .{};
+    const session_override: permission.PermissionDecisionOverride = .{ .ctx = &session_decider, .decideFn = Probe.decide };
+    session.permission_ctx.decision_override = session_override;
+
+    var state: State = .{};
+    defer state.deinit();
+    const host = try Host.create(session, &state);
+    defer host.destroy();
+    const app = host.appHost();
+
+    session.permission_ctx.decision_override = .{ .ctx = &run_decider, .decideFn = Probe.decide };
+    const view = app.view();
+    const sandbox: @import("metacodes-guard").sandbox.config.SandboxSettings = .{};
+    const seat = seats.seatPermission(view.seat.permission_ctx, root, root, &.{}, &sandbox);
+    session.permission_ctx.decision_override = session_override;
+    run_decider.released = true;
+
+    _ = permission.checkPermission(&seat, "Read", "{\"file_path\":\"a.txt\"}");
+    try std.testing.expectEqual(@as(usize, 0), run_decider.calls_after_release);
+    try std.testing.expectEqual(@as(usize, 1), session_decider.calls);
+    try std.testing.expect(view.seat.permission_ctx != &session.permission_ctx);
+}
+
+test "a teamwork Host keeps no Session directory set that set_additional_directories can free after prepare" {
+    const agent_session = @import("metacodes-session").core.agent_session;
+    const permission = @import("metacodes-guard").permission_root;
+    const seats = @import("metacodes-teamwork").drivers.metacodes;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "first");
+    try tmp.dir.createDirPath(std.testing.io, "second");
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const runtime = try agent_session.AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{"Read"} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = root, .shell = .unrestricted },
+        .allowed_tools = &.{"Read"},
+    });
+    defer session.destroy() catch unreachable;
+    const first = try std.fs.path.join(std.testing.allocator, &.{ root, "first" });
+    defer std.testing.allocator.free(first);
+    const second = try std.fs.path.join(std.testing.allocator, &.{ root, "second" });
+    defer std.testing.allocator.free(second);
+    try session.setAdditionalDirectories(&.{first});
+    try std.testing.expectEqual(@as(usize, 1), session.permission_ctx.match_ctx.additional_dirs.len);
+
+    var state: State = .{};
+    defer state.deinit();
+    const host = try Host.create(session, &state);
+    defer host.destroy();
+    try session.setAdditionalDirectories(&.{second});
+
+    const view = host.appHost().view();
+    try std.testing.expectEqual(@as(usize, 0), view.seat.permission_ctx.match_ctx.additional_dirs.len);
+    const seat_dirs = [_][]const u8{root};
+    const sandbox: @import("metacodes-guard").sandbox.config.SandboxSettings = .{};
+    const seat = seats.seatPermission(view.seat.permission_ctx, root, root, &seat_dirs, &sandbox);
+    try std.testing.expectEqual(@as(usize, 1), seat.match_ctx.additional_dirs.len);
+    try std.testing.expectEqualStrings(root, seat.match_ctx.additional_dirs[0]);
+    _ = permission.checkPermission(&seat, "Read", "{\"file_path\":\"a.txt\"}");
 }

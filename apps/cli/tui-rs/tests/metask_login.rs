@@ -154,7 +154,7 @@ fn browser_sign_in_lists_models_then_levels_and_completes_with_the_choice() {
     has(&rows, "[default]");
     has(
         &rows,
-        "↑/↓ navigate · ←/→ effort · enter select · esc cancel",
+        "↑/↓ navigate · enter select · esc cancel · ←/→ effort",
     );
     assert!(!rows.contains("apply to"), "{rows}");
     assert!(!rows.contains("tab scope"), "{rows}");
