@@ -4823,7 +4823,10 @@ list offers the model on Chat Completions and not on Messages, the request is
 sent once more to the model's `<gateway>/v1/chat/completions`, the Run carries
 on there, a `notification` event says the session now sends the model to Chat
 Completions, and after the Run the Session's route is that Chat Completions
-route. The Session moves to it even when the retry on Chat Completions fails;
+route, with the Session's search backend (`web_search`) kept. A Session that
+offered WebSearch through Messages and has no search backend has no WebSearch
+there; the `notification` then says so and that a search backend brings it
+back. The Session moves to it even when the retry on Chat Completions fails;
 the Run then ends with that retry's refusal. The move is made inside AgentCore,
 not through `set_route`: nothing reports it to the Host except the
 `notification`, the durable-size and transcript records that `set_route`

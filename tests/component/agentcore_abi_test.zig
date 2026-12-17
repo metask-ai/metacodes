@@ -31615,6 +31615,7 @@ const HTTP_SERVER_ERROR = "HTTP/1.1 500 Internal Server Error";
 const EndpointMoveProbe = struct {
     notifications: usize = 0,
     named_chat: bool = false,
+    named_web_search: bool = false,
     model_errors: usize = 0,
     unsupported_endpoint: bool = false,
 
@@ -31628,6 +31629,7 @@ const EndpointMoveProbe = struct {
         if (std.mem.startsWith(u8, json, "{\"notification\"")) {
             self.notifications += 1;
             if (std.mem.indexOf(u8, json, "Chat Completions") != null) self.named_chat = true;
+            if (std.mem.indexOf(u8, json, "WebSearch") != null) self.named_web_search = true;
         }
         return wire.EVENT_CONTINUE;
     }
@@ -31639,14 +31641,27 @@ const EndpointMove = struct {
     site: EnvOverride,
     probe: EndpointMoveProbe = .{},
     session: ?*wire.SessionHandle = null,
+    runtime: ?*wire.RuntimeHandle = null,
+    builtins: [1]wire.BytesViewV1 = undefined,
+
+    const Options = struct {
+        web_search_tool: bool = false,
+        web_search: ?[]const u8 = null,
+    };
 
     fn start(self: *EndpointMove, bodies: []const []const u8, status_lines: []const []const u8, key: []const u8) !void {
+        return self.startWith(bodies, status_lines, key, .{});
+    }
+
+    fn startWith(self: *EndpointMove, bodies: []const []const u8, status_lines: []const []const u8, key: []const u8, options: Options) !void {
         try self.fixture.init();
         errdefer self.fixture.deinit();
         self.gateway = try harness.MockServer.startHttpCassette(bodies, status_lines);
         errdefer self.gateway.stop();
         self.probe = .{};
         self.session = null;
+        self.runtime = null;
+        self.builtins = .{sdk.bytesView("WebSearch")};
         const origin = try authOrigin(self.fixture.arena(), self.gateway);
         self.site = try self.fixture.guard("METASK_SITE_URL", origin);
         errdefer self.site.restore();
@@ -31659,13 +31674,42 @@ const EndpointMove = struct {
         try std.testing.expect(std.mem.endsWith(u8, endpoint, "/v1/messages"));
 
         const callbacks = eventCallbacks(&self.probe, EndpointMoveProbe.event);
-        try createRenewalSession(&self.fixture, self.fixture.runtime, endpoint, key, &.{}, &callbacks, &self.session);
-        const route = try std.fmt.allocPrint(self.fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"{s}\",\"model\":\"GLM-5.3-Flash-Nice\",\"dialect\":{{\"route\":\"metask\",\"model\":null,\"request_profile\":null}}}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(endpoint, .{}), key });
+        if (options.web_search_tool) {
+            var settings = runtimeSettings();
+            settings.state_dir = sdk.bytesView(self.fixture.settings.root);
+            var config = std.mem.zeroes(wire.RuntimeConfigV1);
+            config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+            config.settings = &settings;
+            config.builtin_tools = &self.builtins;
+            config.builtin_tool_count = self.builtins.len;
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, self.fixture.api.runtime().create()(&config, null, &self.runtime, &diagnostic));
+        }
+        const tools: []const wire.BytesViewV1 = if (options.web_search_tool) &self.builtins else &.{};
+        try createRenewalSession(&self.fixture, self.runtime orelse self.fixture.runtime, endpoint, key, tools, &callbacks, &self.session);
+        const route = try std.fmt.allocPrint(self.fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"{s}\",\"model\":\"GLM-5.3-Flash-Nice\",\"dialect\":{{\"route\":\"metask\",\"model\":null,\"request_profile\":null}}{s}{s}}}", .{
+            wire.PROVIDER_ANTHROPIC,
+            std.json.fmt(endpoint, .{}),
+            key,
+            if (options.web_search == null) "" else ",\"web_search\":",
+            options.web_search orelse "",
+        });
         _ = try expectProviderOk(&self.fixture, try sessionJson(&self.fixture, self.fixture.api.sessionControl().setRoute(), self.session, route));
+    }
+
+    fn describedWebSearch(self: *EndpointMove) !std.json.Value {
+        var description = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.fixture.api.sessionControl().describe()(self.session, &description, &diagnostic));
+        const described = try self.fixture.object(try self.fixture.take(&description));
+        return described.get("web_search") orelse error.MissingWebSearchField;
     }
 
     fn stop(self: *EndpointMove) void {
         destroyTranscriptSession(&self.fixture, &self.session);
+        if (self.runtime) |runtime| destroyRenewalRuntime(&self.fixture, runtime);
         self.site.restore();
         self.gateway.stop();
         self.fixture.deinit();
@@ -31706,6 +31750,7 @@ test "L2 Metask #1571: a turn on a kept Messages route that the gateway refuses 
     try std.testing.expectEqual(@as(usize, 0), move.probe.model_errors);
     try std.testing.expectEqual(@as(usize, 1), move.probe.notifications);
     try std.testing.expect(move.probe.named_chat);
+    try std.testing.expect(!move.probe.named_web_search);
 
     const second = try move.run(2);
     try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
@@ -31788,6 +31833,58 @@ test "L2 Metask #1571: a key the Host passed on the Metask gateway that is not t
     try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages " });
     try std.testing.expectEqual(@as(usize, 1), move.probe.model_errors);
     try std.testing.expectEqual(@as(usize, 0), move.probe.notifications);
+}
+
+test "L2 Metask #1571: the Session's search backend moves with it to Chat Completions, and the next turn's WebSearch goes to that backend" {
+    var search = try harness.MockServer.startCassette(&.{SEARCH_BACKEND_SSE}, 0);
+    defer search.stop();
+    var move: EndpointMove = undefined;
+    const backend_url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/v1/messages", .{search.port});
+    defer std.testing.allocator.free(backend_url);
+    const backend = try std.fmt.allocPrint(std.testing.allocator, "{{\"base_url\":{f},\"model\":\"{s}\",\"api_key\":\"{s}\"}}", .{ std.json.fmt(backend_url, .{}), SEARCH_BACKEND_MODEL, SEARCH_BACKEND_KEY });
+    defer std.testing.allocator.free(backend);
+    try move.startWith(
+        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, OPENAI_FINAL_SSE, SEARCH_CHAT_CALL_SSE, SEARCH_CHAT_FINAL_SSE },
+        &.{ HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK },
+        RENEWAL_ACCESS_1,
+        .{ .web_search_tool = true, .web_search = backend },
+    );
+    defer move.stop();
+    try std.testing.expect(try move.describedWebSearch() == .object);
+
+    const first = try move.run(1);
+    try std.testing.expectEqual(wire.STOP_END_TURN, first.stop_reason_code);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " });
+    try std.testing.expect(move.probe.named_chat);
+    try std.testing.expect(!move.probe.named_web_search);
+    try std.testing.expect(try move.describedWebSearch() == .object);
+
+    const second = try move.run(2);
+    try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions ", "POST /v1/chat/completions ", "POST /v1/chat/completions " });
+    try std.testing.expect(std.mem.indexOf(u8, move.gateway.requestAt(4).?.body(), "WebSearch") != null);
+    try std.testing.expectEqual(@as(usize, 1), search.requestCount());
+    try std.testing.expectEqualStrings("\"" ++ SEARCH_BACKEND_MODEL ++ "\"", search.requestAt(0).?.jsonField("model").?);
+}
+
+test "L2 Metask #1571: a Session that searched through Messages and has no search backend is told WebSearch is not available on Chat Completions" {
+    var move: EndpointMove = undefined;
+    try move.startWith(
+        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, OPENAI_FINAL_SSE },
+        &.{ HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+        RENEWAL_ACCESS_1,
+        .{ .web_search_tool = true },
+    );
+    defer move.stop();
+    try std.testing.expect(try move.describedWebSearch() == .null);
+
+    const result = try move.run(1);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " });
+    try std.testing.expect(std.mem.indexOf(u8, move.gateway.requestAt(1).?.body(), "WebSearch") != null);
+    try std.testing.expectEqual(@as(usize, 1), move.probe.notifications);
+    try std.testing.expect(move.probe.named_chat);
+    try std.testing.expect(move.probe.named_web_search);
 }
 
 fn readSavedSessionFixture(arena: std.mem.Allocator, fixture_name: []const u8, file_name: []const u8) ![]u8 {

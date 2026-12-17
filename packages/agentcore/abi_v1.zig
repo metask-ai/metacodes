@@ -4528,6 +4528,7 @@ const AbiSession = struct {
             .model = self.core_session.model,
             .base_url = url,
             .token_renewal = metask_renewal.forRoute(url),
+            .web_search = self.core_session.webSearchBackend(),
         }) catch |err| {
             core.util_log.warn("metask", "the Session stays on Messages: moving it to Chat Completions at {s} failed: {s}", .{ url, @errorName(err) });
             return;

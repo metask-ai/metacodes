@@ -13,6 +13,7 @@ const AgentSession = core.agent_session.AgentSession;
 const AbortSignal = core.util_abort.AbortSignal;
 
 pub const UNSUPPORTED_ENDPOINT = "unsupported_endpoint";
+const WEB_SEARCH_LOST = " WebSearch is not available there without a search backend; give the session one to search again.";
 
 pub const Notice = struct {
     ctx: *anyopaque,
@@ -95,9 +96,14 @@ pub const ChatFallback = struct {
         };
         self.chat_url = url;
         self.switched.store(true, .release);
-        var message_buffer: [512]u8 = undefined;
-        const message = std.fmt.bufPrint(&message_buffer, "Metask serves {s} on Chat Completions, not Messages: this session now sends it to Chat Completions.", .{self.session.model}) catch
-            "Metask serves this model on Chat Completions, not Messages: this session now sends it to Chat Completions.";
+        const lost_web_search = self.base.supports(.web_search) and !self.current().supports(.web_search) and offersTool(self.session, "WebSearch");
+        const web_search_note = if (lost_web_search) WEB_SEARCH_LOST else "";
+        var message_buffer: [768]u8 = undefined;
+        const message = std.fmt.bufPrint(&message_buffer, "Metask serves {s} on Chat Completions, not Messages: this session now sends it to Chat Completions.{s}", .{ self.session.model, web_search_note }) catch
+            if (lost_web_search)
+                "Metask serves this model on Chat Completions, not Messages: this session now sends it to Chat Completions." ++ WEB_SEARCH_LOST
+            else
+                "Metask serves this model on Chat Completions, not Messages: this session now sends it to Chat Completions.";
         self.notice.publish(self.notice.ctx, message);
         return true;
     }
@@ -229,6 +235,13 @@ pub const ChatFallback = struct {
         return cast(raw).current().endpointId();
     }
 };
+
+fn offersTool(session: *const AgentSession, name: []const u8) bool {
+    for (session.tools.definitions) |definition| {
+        if (std.mem.eql(u8, definition.name, name)) return true;
+    }
+    return false;
+}
 
 fn chatEndpoint(root: []const u8, model_id: []const u8) ?[]u8 {
     var failure: auth.Failure = .{ .status = 0, .message = "" };
