@@ -945,7 +945,7 @@ fn wrap_words(line: &str, first: usize, rest: usize) -> Vec<Range<usize>> {
 fn mode_title(mode: &str) -> &'static str {
     match mode {
         "accept_edits" => "accept edits",
-        "full_access" => "bypass permissions",
+        "full_access" => "full access",
         "dont_ask" => "don't ask",
         "auto" => "auto mode",
         _ => "",
