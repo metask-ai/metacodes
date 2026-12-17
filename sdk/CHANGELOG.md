@@ -42,7 +42,9 @@ empty `### Migration`.
   `describe` report `web_search` as
   `{"base_url","model","auth_scheme","credential":"own"|"route"}` without the
   key; it is not checkpointed, so a Host calls `set_route` again after a
-  restore. The request gate is asked before every attempt of the backend's
+  restore. Every `set_route` replaces it: a `set_route` without `web_search`
+  removes the backend, so a Host that changes the route passes `web_search`
+  again. The request gate is asked before every attempt of the backend's
   request with that request's bounds. No layout or revision change: a library
   without the field refuses it as an unknown field (`INVALID_ARGUMENT`).
   Node: `SessionOptions.webSearch`; Python:
@@ -54,6 +56,29 @@ empty `### Migration`.
   `InvalidWebSearchModel`. Sub-agents do not use the backend yet: on an
   Anthropic route they still search on the Anthropic route itself, and on any
   other route they have no `WebSearch`; a later release gives them the backend.
+
+### Changed
+
+- `defer_mcp_tools` decides residency by size: the selected MCP tools stay in
+  the request when their serialized schemas come to at most 27,500 estimated
+  tokens, and are all deferred otherwise. It used to be at most 30 tools,
+  whatever their size.
+
+- `auto` (code 3) runs every Tool without a prompt: built-in `Write`, `Edit`
+  and `Bash` commands that are not read-only as well as host and MCP Tools
+  (#1516). Before, `auto` asked for those calls as `default` does, so a Host
+  received a permission prompt for each of them. Deny and ask rules, protected
+  paths, the credential-store guard and the Host's own policy still decide
+  first, and `default` (code 1) and `accept_edits` (code 2) still ask for host
+  and MCP Tools
+  ([doc/AGENTCORE_BINARY_ABI.md](../doc/AGENTCORE_BINARY_ABI.md)).
+
+- `doc/AGENTCORE_BINARY_ABI.md` states that the first event of every admitted
+  Run, a Text Run and a Skill's Run alike, is its `run_state` snapshot with
+  `phase: "starting"` and `transition_seq` 1, delivered right after admission
+  and before any provider request. A Host whose `session_abort` was answered
+  `STALE_RUN` before admission can call it again from that callback, and the
+  Run then ends `aborted` without sending a request (#1553).
 
 ### Fixed
 
@@ -82,7 +107,9 @@ empty `### Migration`.
   call's own `tool_call_id`, instead of ending `CALLBACK_FAILED` or
   `INTERNAL_ERROR` and leaving the Session unusable (#1548). If a permission
   request still cannot be tied to one call, only that call is denied, as its
-  tool result, and the Run and Session keep working.
+  tool result, and the Run and Session keep working. A call whose
+  `tool_call_id` is empty or longer than 1024 bytes still ends the Run with
+  `INTERNAL_ERROR` and leaves the Session unusable; that is tracked in #1585.
 
 - A `Task`, `Agent` or `TaskBatch` sub-agent's tool call, including one from a
   sub-agent started inside an active Skill, no longer leaves a permission
@@ -94,18 +121,23 @@ empty `### Migration`.
   Run's permissions, as they already did when the Run had MCP servers, a
   Skill binding or constraints. A foreground sub-agent running in parallel
   with other tool calls denies a call that needs approval instead of asking
-  the Host; a single foreground sub-agent still asks.
+  the Host; a single foreground sub-agent still asks. A foreground `Task`
+  started by a sub-agent that a forked Skill runs can still leave such a
+  receipt; that is tracked in #1598.
 
 - The built-in `WebSearch` tool now asks the Run's request gate (`on_request`
   / `requestGate` / `request_gate`) before every attempt of its own provider
   request, connection retries included, with that request's bounds. Before,
-  none of them asked, so a Host that allowed one request saw two reach the
-  provider. A refused search is not sent and comes back to the model as a
+  none of them asked, so the search's provider request reached the provider
+  without the gate's approval, and connection retries of it were never
+  counted. A refused search is not sent and comes back to the model as a
   tool error; the Run continues (#1554).
 
 - A `Task` / `Agent` sub-agent now sends the Session's `request_overrides`
   (`set_run_policy`), with its agent definition's overrides on top, both in
-  the foreground and with `run_in_background` (#1555).
+  the foreground and with `run_in_background` (#1555). A provider without
+  request-override support (Anthropic Messages) ignores them, as the
+  Session's own does.
 
 - A background sub-agent now uses the model catalog the Session and a
   foreground sub-agent use, so it sends the catalog's `max_tokens` instead of
@@ -128,9 +160,10 @@ empty `### Migration`.
   machine, so a start finds the model's Chat Completions offer, and the
   sign-in's model list keeps models served on Messages or on Chat
   Completions, so a Chat-only model can be chosen. A model the gateway serves
-  on both stays on Messages. A Session whose route already sends such a model
-  to Messages is not moved automatically yet; that is planned for 0.23.1
-  (#1571).
+  on both endpoints is listed as two offers, one for each; the sign-in
+  resolves it to its Messages offer. A Session whose route already sends such
+  a model to Messages is not moved automatically yet; that is planned for
+  0.23.1 (#1571).
 
 ### Security
 
@@ -172,13 +205,25 @@ empty `### Migration`.
 - Node: `run()` and `stream()` start the native Run on the next microtask
   (#1553). An `abort()` in the same synchronous code ends the Run `aborted`
   before it starts: no events, `turns` 0, `transcriptOutcome` `none`.
-  `close()` and `closeAsync()` refuse while a Run waits to start.
+  `close()` and `closeAsync()` refuse while a Run waits to start: await the
+  Run, or `abort()` it and await it, before closing.
 
 - Sub-agents send different request parameters (#1555, #1556): a `Task` or
   `Agent` sub-agent carries the Session's `request_overrides` with its agent
   definition's on top, and a background sub-agent sends the catalog's
   `max_tokens` instead of 32000. A Host that relied on sub-agents leaving
-  these out checks its `set_run_policy` overrides and agent definitions.
+  these out should review its `set_run_policy` overrides and agent
+  definitions.
+
+- A foreground sub-agent that runs in parallel with other tool calls no
+  longer asks the Host about a call that needs approval: that call is denied,
+  as its tool result (#1557). A single foreground sub-agent still asks. A Host
+  that wants those calls to run passes `allow` rules for them, or keeps such
+  sub-agents to one at a time.
+
+- A Metask `list_offers` can now return two offers for one model, one on
+  Messages and one on Chat Completions (#1559). A Host that picks an offer by
+  model name chooses one of them; the Messages offer keeps 0.22.0's behavior.
 
 - The request gate is asked more often (#1554): each `WebSearch` attempt,
   connection retries included, asks it as well as each request of the Run. A
@@ -187,41 +232,8 @@ empty `### Migration`.
 
 - A Host that sends a `RUN_INPUT_PART_IMAGE` whose bytes do not match its
   `media_type` now gets `INVALID_ARGUMENT` for the Run or append (#1452).
-  Declare each image's `media_type` from its content.
-
-### Changed
-
-- `defer_mcp_tools` decides residency by size: the selected MCP tools stay in
-  the request when their serialized schemas come to at most 27,500 estimated
-  tokens, and are all deferred otherwise. It used to be at most 30 tools,
-  whatever their size.
-
-- `auto` (code 3) runs every Tool without a prompt: built-in `Write`, `Edit`
-  and `Bash` commands that are not read-only as well as host and MCP Tools
-  (#1516). Before, `auto` asked for those calls as `default` does, so a Host
-  received a permission prompt for each of them. Deny and ask rules, protected
-  paths, the credential-store guard and the Host's own policy still decide
-  first, and `default` (code 1) and `accept_edits` (code 2) still ask for host
-  and MCP Tools
-  ([doc/AGENTCORE_BINARY_ABI.md](../doc/AGENTCORE_BINARY_ABI.md)).
-
-- A Run's request gate now sees `WebSearch`'s own provider requests: it is
-  asked once per search attempt, connection retries included, while the Run's
-  own requests still ask once per request (#1554;
-  [doc/AGENTCORE_BINARY_ABI.md](../doc/AGENTCORE_BINARY_ABI.md)).
-
-- Every sub-agent's provider (`Task`, `Agent`, `TaskBatch`, foreground or
-  background) is built from one route with the model catalog and the
-  Session's request overrides. A provider without request-override support
-  (Anthropic Messages) ignores them, as the Session's own does (#1555,
-  #1556).
-
-- `doc/AGENTCORE_BINARY_ABI.md` states that the first event of every admitted
-  Run, a Text Run and a Skill's Run alike, is its `run_state` snapshot with
-  `phase: "starting"` and `transition_seq` 1, delivered right after admission
-  and before any provider request. A Host whose `session_abort` was answered
-  `STALE_RUN` before admission can call it again from that callback, and the
-  Run then ends `aborted` without sending a request (#1553).
+  Declare each image's `media_type` from its content. Recognized formats:
+  PNG, JPEG, GIF and WebP.
 
 ## 0.22.0 — 2026-12-13
 
