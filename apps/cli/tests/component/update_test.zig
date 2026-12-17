@@ -426,6 +426,23 @@ const Env = struct {
         std.Io.Dir.cwd().deleteFile(testing.io, self.log_path) catch {};
     }
 
+    fn leaveSdk(self: *Env) !void {
+        const a = self.arena();
+        const lib = try std.fs.path.join(a, &.{ self.prefix, "sdk", "agentcore", "lib", "libagentcore.a" });
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(lib).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = lib, .data = "library" });
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("library", &digest, .{});
+        const manifest = try std.fmt.allocPrint(a, "{{\"name\": \"agentcore\", \"files\": [{{\"path\": \"lib/libagentcore.a\", \"sha256\": \"{s}\"}}]}}\n", .{&std.fmt.bytesToHex(digest, .lower)});
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ self.prefix, "sdk", "agentcore", "manifest.json" }), .data = manifest });
+    }
+
+    fn sdkLeft(self: *Env) bool {
+        const manifest = std.fs.path.join(self.arena(), &.{ self.prefix, "sdk", "agentcore", "manifest.json" }) catch return true;
+        std.Io.Dir.cwd().access(testing.io, manifest, .{}) catch return false;
+        return true;
+    }
+
     fn noStaging(self: *Env) !void {
         var dir = std.Io.Dir.cwd().openDir(testing.io, try std.fs.path.join(self.arena(), &.{ self.prefix, ".update" }), .{ .iterate = true }) catch return;
         defer dir.close(testing.io);
@@ -1403,12 +1420,67 @@ test "install: --shared-state after install --help moves the legacy state, also 
     }
 }
 
+test "update: a release without an SDK removes the SDK an earlier install left once nothing uses it" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    try env.leaveSdk();
+    env.clearProbeLog();
+    _ = try env.run(.{ .no_sdk = true });
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
+    try testing.expect(env.sdkLeft());
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    platform.paths.setEnv(HELP_ENV, "usage: metacodes install --prefix <dir> [--sdk <agentcore-bundle-dir>] [--upgrade]\n");
+    env.clearProbeLog();
+    _ = try env.run(.{});
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
+    try testing.expect(env.sdkLeft());
+    platform.paths.unsetEnv(HELP_ENV);
+
+    if (!is_windows) {
+        try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+        const held = try std.fs.path.join(env.arena(), &.{ env.prefix, "sdk", "agentcore", "lib", "libagentcore.a" });
+        var child = try std.process.spawn(testing.io, .{
+            .argv = &.{ "/bin/sh", "-c", "exec 3<\"$0\"; exec sleep 60", held },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var tries: usize = 0;
+        while (tries < 200) : (tries += 1) {
+            if (try platform.process_scan.heldOpenByOthers(try env.arena().dupeZ(u8, held))) break;
+            try std.Io.sleep(testing.io, .fromMilliseconds(10), .awake);
+        }
+        env.clearProbeLog();
+        const kept = env.run(.{});
+        child.kill(testing.io);
+        try testing.expectEqual(update.Action.upgrade, (try kept).action);
+        try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--no-sdk" });
+        try testing.expect(env.sdkLeft());
+    }
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    env.clearProbeLog();
+    const removed = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, removed.action);
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--no-sdk" });
+    try testing.expect(!env.sdkLeft());
+    const measured = try install.measure(env.arena(), testing.io, env.prefix);
+    try testing.expect(measured.intact());
+    try testing.expect(measured.sdk == null);
+}
+
 test "update: the real installer names every option update passes to a release unit" {
     const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);
     const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ cli, "install", "--help" } });
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
-    for ([_][]const u8{ "--prefix", "--upgrade", "--sdk", "--allow-downgrade", "--release-base", "--checkout" }) |flag| {
+    for ([_][]const u8{ "--prefix", "--upgrade", "--sdk", "--no-sdk", "--allow-downgrade", "--release-base", "--checkout" }) |flag| {
         if (std.mem.indexOf(u8, result.stdout, flag) == null) {
             std.debug.print("`metacodes install --help` no longer names {s}:\n{s}\n", .{ flag, result.stdout });
             return error.TestExpectedEqual;

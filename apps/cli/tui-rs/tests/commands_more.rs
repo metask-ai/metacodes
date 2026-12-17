@@ -119,22 +119,22 @@ fn mode_shows_and_sets_the_permission_mode() {
         (CellKind::CommandResult, "permission mode: default".into())
     );
     send(&mut d, "/mode accept-edits");
-    assert_eq!(last(&d).1, "permission mode → acceptEdits");
+    assert_eq!(last(&d).1, "permission mode → accept edits");
     assert_eq!(d.kernel.modes, vec!["acceptEdits".to_string()]);
     assert_eq!(d.state.info.permission_mode, "accept_edits");
     send(&mut d, "/mode");
-    assert_eq!(last(&d).1, "permission mode: acceptEdits");
+    assert_eq!(last(&d).1, "permission mode: accept edits");
     send(&mut d, "/mode yolo");
     assert_eq!(
         last(&d).1,
-        "unknown mode (try: default, acceptEdits, auto, dontAsk, bypassPermissions)"
+        "unknown mode (try: default, accept edits, full access, auto, allow rules only)"
     );
     d.kernel.json.insert(
         Slot::Describe,
         Ok(r#"{"permission_mode":"dont_ask"}"#.into()),
     );
     send(&mut d, "/mode");
-    assert_eq!(last(&d).1, "permission mode: dontAsk");
+    assert_eq!(last(&d).1, "permission mode: allow rules only");
 }
 
 #[test]
@@ -403,7 +403,7 @@ fn status_and_config_show_the_session_status() {
     );
     send(&mut d, "/status");
     let expected = format!(
-        "Status\n  Model:       claude-x\n  Provider:    metask\n  Route:       default · anthropic_messages\n  Credential:  unknown\n  Context:     about 50.0K of 200.0K tokens (25%)\n  Permissions: acceptEdits\n  Skills:      0\n  MCP servers: 2\n  Config file: {} (not created yet)",
+        "Status\n  Model:       claude-x\n  Provider:    metask\n  Route:       default · anthropic_messages\n  Credential:  unknown\n  Context:     about 50.0K of 200.0K tokens (25%)\n  Permissions: accept edits\n  Skills:      0\n  MCP servers: 2\n  Config file: {} (not created yet)",
         dir.path().join("config.json").display()
     );
     assert_eq!(last(&d).1, expected);

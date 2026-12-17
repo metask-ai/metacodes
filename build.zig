@@ -327,6 +327,7 @@ pub fn addTestRunArtifact(
     // steps regardless, but state the doctrine here so a future caching change
     // cannot silently turn cached test binaries into stale green evidence.
     run.has_side_effects = true;
+    run.setEnvironmentVariable("METACODES_KG_AUTOSTART", "0");
     if (sourcePath(b, artifact.root_module)) |root| {
         run.setEnvironmentVariable("METACODES_TEST_ROOT", std.fs.path.dirnamePosix(root) orelse "");
     }
@@ -662,6 +663,28 @@ fn stageQuickJsSources(b: *std.Build) std.Build.LazyPath {
     for (pinned.files) |item| stage.addFileInput(b.path(b.fmt("vendor/quickjs/{s}", .{item.path})));
     for (pinned.patches) |item| stage.addFileInput(b.path(b.fmt("vendor/quickjs/{s}", .{item.path})));
     return out;
+}
+
+fn versionSection(allocator: std.mem.Allocator, text: []const u8, version: []const u8) ?[]const u8 {
+    const unreleased = std.mem.endsWith(u8, version, "-dev");
+    const heading = if (unreleased) "## Unreleased" else std.fmt.allocPrint(allocator, "## {s} \u{2014} ", .{version}) catch @panic("OOM");
+    var start: ?usize = null;
+    var offset: usize = 0;
+    while (offset <= text.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, text, offset, '\n') orelse text.len;
+        const line = text[offset..line_end];
+        if (start) |first| {
+            if (std.mem.startsWith(u8, line, "## ")) return sectionBytes(allocator, text[first..offset]);
+        } else if (if (unreleased) std.mem.eql(u8, std.mem.trimEnd(u8, line, " \t\r"), heading) else std.mem.startsWith(u8, line, heading)) {
+            start = offset;
+        }
+        offset = line_end + 1;
+    }
+    return sectionBytes(allocator, text[start orelse return null ..]);
+}
+
+fn sectionBytes(allocator: std.mem.Allocator, section: []const u8) []const u8 {
+    return std.mem.concat(allocator, u8, &.{ std.mem.trimEnd(u8, section, " \t\r\n"), "\n" }) catch @panic("OOM");
 }
 
 fn parseJsonFile(b: *std.Build, comptime T: type, path: []const u8) T {
@@ -1638,14 +1661,25 @@ pub fn build(b: *std.Build) void {
     // documents, without depending on install, executables or Lean kernels.
     const release_documents = parseJsonFile(b, struct {
         schema: []const u8,
-        files: []const struct { source: []const u8, destination: []const u8 },
+        files: []const struct { source: []const u8, destination: []const u8, section: ?[]const u8 = null },
     }, "release/documents.json");
     if (!std.mem.eql(u8, release_documents.schema, "metacodes.release-documents/v1"))
         @panic("unsupported release documents manifest");
     const release_docs_step = b.step("release:docs", "Stage only release documents and licences, without compiling the product");
+    const release_document_sections = b.addWriteFiles();
     for (release_documents.files) |document| {
         const destination = std.mem.replaceOwned(u8, b.allocator, document.destination, "{version}", manifest.version) catch @panic("OOM");
-        const install_document = b.addInstallFileWithDir(b.path(document.source), .prefix, destination);
+        const source: std.Build.LazyPath = if (document.section) |section| selected: {
+            if (!std.mem.eql(u8, section, "version")) @panic("unsupported release document section");
+            const text = b.build_root.handle.readFileAlloc(b.graph.io, document.source, b.allocator, .limited(64 * 1024 * 1024)) catch |err|
+                std.debug.panic("cannot read {s}: {t}", .{ document.source, err });
+            const bytes = versionSection(b.allocator, text, manifest.version) orelse {
+                release_docs_step.dependOn(&b.addFail(b.fmt("{s} has no section for {s}", .{ document.source, manifest.version })).step);
+                continue;
+            };
+            break :selected release_document_sections.add(std.fs.path.basename(destination), bytes);
+        } else b.path(document.source);
+        const install_document = b.addInstallFileWithDir(source, .prefix, destination);
         release_docs_step.dependOn(&install_document.step);
     }
     release_stage_step.dependOn(release_docs_step);

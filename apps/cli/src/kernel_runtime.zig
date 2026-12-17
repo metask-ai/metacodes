@@ -25,6 +25,11 @@ pub const Input = struct {
 
 pub const StartError = error{ UnsupportedAbi, RuntimeRefused };
 
+pub fn ownServiceExecutable(buf: []u8) []const u8 {
+    const own = @import("platform").paths.selfExeRealPath(buf) orelse return "";
+    return if (@import("metacodes-base").util.product_executable.isProductExecutable(own)) own else "";
+}
+
 const max_builtin_tools = 128;
 
 var g_api: ?sdk.Api = null;

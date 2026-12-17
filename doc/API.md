@@ -1900,7 +1900,7 @@ With no `--permission`, a product start (the Rust TUI, the Zig interface, `-p`,
    `settings.json`, then `~/.claude/settings.json`. The first layer that sets
    it wins. A value that is not a string, or a name that is not a mode, starts
    in `default`.
-3. `bypassPermissions`.
+3. `bypassPermissions` (full access in the Rust TUI).
 
 The managed file is `/Library/Application Support/ClaudeCode/managed-settings.json`
 on macOS and `/etc/claude-code/managed-settings.json` on Linux. Windows has no
@@ -1935,10 +1935,23 @@ settings disable it. The built-in Zig interface (`--zig-tui`) keeps its
 two-state Shift+Tab (`default` ↔ `acceptEdits`) for now: it is frozen and is
 being retired, and it does not reach `bypassPermissions` by Shift+Tab.
 
+The Rust TUI names the modes `default`, `accept edits`, `full access`
+(`bypassPermissions`), `auto` and `allow rules only` (`dontAsk`) in its
+footer, `/status`, `/permissions`, `/mode` and the startup notices; the names
+the settings, `--permission` and the ABI take do not change.
+
 `auto` runs Write, Edit, Bash, built-in tools, host tools and MCP tools without
 asking. The protected paths, the `permissions.deny` and `permissions.ask`
 rules, the credential-store guard and `disableAutoMode` still apply in every
-mode. The Rust TUI's `/mode ` lists the five modes with a short description.
+mode. The Rust TUI's `/mode ` lists the five modes: the three Shift+Tab cycles
+through, in that order, then `auto` and `allow rules only`, each with what sets
+it apart. `/mode <name>` takes those names and every spelling it took before
+(`acceptEdits`, `accept_edits`, `accept-edits`, `dontAsk`, `bypassPermissions`,
+`prompt`, `bypass`, ...), in any case, with a space, `-`, `_` or nothing
+between the words (`full access`, `Full-Access`, `full_access`, `fullaccess`),
+and sends the session the canonical name; any other name is answered with the
+five names and changes nothing. `--permission` and `permissions.defaultMode`
+keep their stricter names.
 
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare ASCII case-insensitively, so `.ENV`,
@@ -2126,8 +2139,8 @@ three fields with the same checks (replies `{"ok":true}` or
 - `model` and `permission_mode` are optional and hold for this message's turn
   and the turns after it. Absent or `null` keeps what is in force; nothing is
   ever reset.
-- `permission_mode` takes the names `/mode` takes: `default`, `acceptEdits`,
-  `auto`, `dontAsk`, `bypassPermissions`, their underscore and hyphen
+- `permission_mode` takes `default`, `acceptEdits`, `auto`, `dontAsk`,
+  `bypassPermissions`, their underscore and hyphen
   spellings (`accept_edits`, `accept-edits`) and the historical
   `prompt`/`bypass`. Any other value, an empty string or a non-string is
   answered `400 {"error":"invalid permission_mode (...)"}`, a `model` that is

@@ -163,7 +163,7 @@ fn startKernel(input: process_startup.KernelStart) void {
         .enable_teams = if (input.session) |session| session.enable_teams else false,
         .progress_updates = if (input.session) |session| session.progress_updates else false,
         .telemetry_on = uses_session,
-        .kg_service_executable = if (uses_session) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
+        .kg_service_executable = if (uses_session) kernel_runtime.ownServiceExecutable(&exe_buf) else "",
     }) catch std.process.exit(2);
 }
 
@@ -193,15 +193,17 @@ fn metaskUsesDeviceFlow(mode: LoginMode) bool {
 /// too, so every later argument was already ignored.
 const install_usage =
     \\usage: metacodes install --prefix <dir> [--state-dir <dir>] [--shared-state]
-    \\                         [--sdk <agentcore-bundle-dir>]
+    \\                         [--sdk <agentcore-bundle-dir> | --no-sdk]
     \\                         [--link <bin-dir> [--link-name <name>]] [--upgrade]
     \\                         [--allow-downgrade] [--force]
     \\                         [--release-base <url> | --checkout <dir>] [--verbose]
     \\
     \\Installs the release unit this executable belongs to at <dir> as one isolated
     \\install: its own state root (default <dir>/state), kernels, TinyKG and, with
-    \\--sdk, the AgentCore SDK under <dir>/sdk/agentcore. --link writes a launcher
-    \\into a directory on PATH. Ends with the installed `doctor --strict`.
+    \\--sdk, the AgentCore SDK under <dir>/sdk/agentcore. --no-sdk removes the SDK
+    \\a previous install left there, unless a link or a running process uses it.
+    \\--link writes a launcher into a directory on PATH. Ends with the installed
+    \\`doctor --strict`.
     \\A release install prints only its version, how to run it, whether
     \\--shared-state moved earlier state, and on a failed self-check the file
     \\holding the doctor's report. An install from a
@@ -241,8 +243,15 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
             options.state_dir = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
         } else if (std.mem.eql(u8, arg, "--shared-state")) {
             options.shared_state = true;
-        } else if (std.mem.eql(u8, arg, "--sdk")) {
-            options.sdk = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
+        } else if (std.mem.eql(u8, arg, "--sdk") or std.mem.eql(u8, arg, "--no-sdk")) {
+            if (options.sdk != .keep) {
+                std.debug.print("error: give --sdk or --no-sdk once\n{s}", .{install_usage});
+                return 2;
+            }
+            options.sdk = if (std.mem.eql(u8, arg, "--no-sdk"))
+                .drop
+            else
+                .{ .install = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2 };
         } else if (std.mem.eql(u8, arg, "--link")) {
             options.link_dir = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
         } else if (std.mem.eql(u8, arg, "--link-name")) {
