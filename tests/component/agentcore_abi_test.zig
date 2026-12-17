@@ -14702,6 +14702,116 @@ test "L2 issue #1024: a permission request the Host cancels denies the call and 
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 }
 
+const TASK_BATCH_ONE_WORKER = "{\\\"prompt_template\\\":\\\"Echo {name}\\\",\\\"items\\\":[{\\\"name\\\":\\\"one\\\"}]}";
+
+const DetachedHostCall = struct {
+    host_calls: u32,
+    ui_calls: u32,
+    worker_result: []u8,
+};
+
+fn subAgentCallsHostTool(a: std.mem.Allocator, comptime spawn_tool: []const u8, comptime spawn_input: []const u8, permission_mode_code: u32) !DetachedHostCall {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ teamToolSse("s1", spawn_tool, spawn_input), HOST_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var probe = RunInputProbe{ .api = try runInputApi() };
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer probe.api.bufferRelease()(&diagnostic);
+    var tool = std.mem.zeroes(wire.HostToolV1);
+    tool.struct_size = @sizeOf(wire.HostToolV1);
+    tool.ctx = &probe;
+    tool.name = sdk.bytesView("HostEcho");
+    tool.description = sdk.bytesView("Echo a value through the Host");
+    tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}");
+    tool.execute = RunInputProbe.host;
+    tool.release_result = RunInputProbe.releaseHost;
+    const host_tools = [_]wire.HostToolV1{tool};
+    const builtin = [_]wire.BytesViewV1{sdk.bytesView(spawn_tool)};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.host_tools = &host_tools;
+    runtime_config.host_tool_count = host_tools.len;
+    runtime_config.builtin_tools = &builtin;
+    runtime_config.builtin_tool_count = builtin.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, probe.api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer _ = probe.api.runtime().destroy()(runtime, &diagnostic);
+
+    const allowed = [_]wire.BytesViewV1{ sdk.bytesView(spawn_tool), sdk.bytesView("HostEcho") };
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = permission_mode_code;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &allowed;
+    host.allowed_tool_count = allowed.len;
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = RunInputProbe.event;
+    callbacks.on_ui_request = RunInputProbe.ui;
+    callbacks.release_response = RunInputProbe.releaseUi;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, probe.api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic));
+    defer _ = probe.api.session().destroy()(session, &diagnostic);
+    probe.session = session;
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, probe.api.session().runText(session, 1, sdk.bytesView("Fan out one worker"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    return .{
+        .host_calls = probe.host_calls,
+        .ui_calls = probe.ui_calls,
+        .worker_result = try a.dupe(u8, try requestBody(server, 2)),
+    };
+}
+
+test "L2 a TaskBatch worker under auto or full_access runs a Host tool, and under default the detached call is refused without asking the Host" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]u32{ wire.PERMISSION_AUTO, wire.PERMISSION_FULL_ACCESS }) |mode| {
+        const allowed = try subAgentCallsHostTool(a, "TaskBatch", TASK_BATCH_ONE_WORKER, mode);
+        defer a.free(allowed.worker_result);
+        try std.testing.expectEqual(@as(u32, 1), allowed.host_calls);
+        try std.testing.expectEqual(@as(u32, 0), allowed.ui_calls);
+        try std.testing.expect(std.mem.indexOf(u8, allowed.worker_result, "host-ok") != null);
+    }
+
+    const default = try subAgentCallsHostTool(a, "TaskBatch", TASK_BATCH_ONE_WORKER, wire.PERMISSION_DEFAULT);
+    defer a.free(default.worker_result);
+    try std.testing.expectEqual(@as(u32, 0), default.host_calls);
+    try std.testing.expectEqual(@as(u32, 0), default.ui_calls);
+    try std.testing.expect(std.mem.indexOf(u8, default.worker_result, "host-ok") == null);
+    try std.testing.expect(std.mem.indexOf(u8, default.worker_result, "permission") != null);
+}
+
+test "L2 a foreground Task sub-agent under auto or full_access runs a Host tool" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]u32{ wire.PERMISSION_AUTO, wire.PERMISSION_FULL_ACCESS }) |mode| {
+        const allowed = try subAgentCallsHostTool(a, "Task", "{\\\"description\\\":\\\"echo\\\",\\\"prompt\\\":\\\"Echo one\\\"}", mode);
+        defer a.free(allowed.worker_result);
+        try std.testing.expectEqual(@as(u32, 1), allowed.host_calls);
+        try std.testing.expectEqual(@as(u32, 0), allowed.ui_calls);
+        try std.testing.expect(std.mem.indexOf(u8, allowed.worker_result, "host-ok") != null);
+    }
+}
+
 test "L2 Revision 20 input submitted during the stream and during a Permission wait joins the next request in order (#270)" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -28384,6 +28494,46 @@ test "L2 run policy: a Task sub-agent sends the Session's request_overrides with
         try std.testing.expect(std.mem.indexOf(u8, child, "CHILD") != null);
         try std.testing.expect(std.mem.indexOf(u8, child, row.temperature) != null);
         try std.testing.expect(std.mem.indexOf(u8, child, "\"top_p\":0.8") != null);
+    }
+}
+
+test "L2 run policy: a Task sub-agent keeps the Session's temperature but not its response_format, in the foreground and in the background" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        openaiToolSse("call_1", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\"}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+        openaiToolSse("call_2", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"run_in_background\\\":true}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Task")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, host.runtime.?, wire.PROVIDER_OPENAI, url, fixture.settings.root, &tools, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
+    defer destroyTranscriptSession(&fixture, &session);
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), session, "{\"request_overrides\":{\"temperature\":0.7,\"response_format\":\"json_object\"}}"));
+
+    for (0..2) |index| {
+        try runControlText(&fixture, session, index + 1, "PARENT delegate");
+        try awaitProviderRequests(server, 3 * (index + 1));
+        const parent = try requestBody(server, 3 * index);
+        try std.testing.expect(std.mem.indexOf(u8, parent, "\"response_format\":{\"type\":\"json_object\"}") != null);
+        const child = try subAgentBody(server, 3 * index + 1, 2);
+        try std.testing.expect(std.mem.indexOf(u8, child, "CHILD") != null);
+        try std.testing.expect(std.mem.indexOf(u8, child, "\"temperature\":0.7") != null);
+        try std.testing.expect(std.mem.indexOf(u8, child, "response_format") == null);
     }
 }
 

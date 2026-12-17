@@ -3204,6 +3204,13 @@ decision and the tool all read the arguments in one canonical spelling;
 whitespace around a colon or a different escape does not change what any
 of them sees.
 
+A Permission callback request names the call it asks about in `tool_call_id`.
+A foreground sub-agent that runs on the Run's thread asks through the same
+callback, and then `tool_call_id` is the sub-agent's own call: it appears in
+no `tool_use`, `tool_result` or `permission_provenance` event the Host sees,
+so a Host must not require it to match one. The Run's call that started the
+sub-agent is the `Task` or `Agent` call still running.
+
 A Permission callback request carries a `candidate`
 (`{"rule_id","scope","target"}`, or null) whenever a Session answer can take
 part in later decisions; `deny_session`/`allow_session` echo its `rule_id`.
@@ -3253,9 +3260,13 @@ A `deny_tool` is a ceiling like an explicit deny, under every mode. An
 (protected paths, credential stores, hooks), active Skill narrowing and
 explicit ask still decide first. The kernel writes no settings file; keeping
 an answer beyond the Session is the Host's. Every
-final decision carries its canonical source, matching rule when present,
-logical Session/Run/tool identity, canonical argument digest, policy
-generation, and typed callback outcome in a `permission_provenance` event.
+final decision about a call of the Run's own carries its canonical source,
+matching rule when present, logical Session/Run/tool identity, canonical
+argument digest, policy generation, and typed callback outcome in a
+`permission_provenance` event. A sub-agent's calls are the exception: the
+decisions inside a `Task`, `Agent`, `TaskBatch` or background sub-agent emit
+no `permission_provenance`, since the sub-agent's tool calls are not events
+of the Run.
 The exact source vocabulary is `core_safety`, `active_skill`, `explicit_deny`,
 `session_deny`, `explicit_ask`, `explicit_allow`, `session_allow`,
 `builtin_classification`, `mode_fallback`, and `callback`. Explicit settings
@@ -4359,7 +4370,16 @@ A background sub-agent is a `jobs` entry of kind `agent`. Neither it nor a
 `TaskBatch` sub-agent reaches the Host's `on_ui_request`: that callback belongs
 to the Run's own path, and these sub-agents run on threads of their own (a
 background one outlives the Run that started it), so a tool call they would
-have to ask about is denied. While one runs, `set_model`, changing
+have to ask about is denied. A foreground `Task` or `Agent` sub-agent that
+runs in parallel with other calls of the same model turn runs on a thread of
+its own as well, so a call it would have to ask about is likewise denied
+without asking the Host. These sub-agents decide under the Session's mode,
+rules and Core safety exactly as the Run does, and only an ask becomes a
+deny: under `auto` or `full_access` a `TaskBatch` or foreground sub-agent's
+Host Tool call runs, under `default` a `TaskBatch` sub-agent's is denied. A
+background sub-agent or a teammate cannot call a Host Tool at all, because it
+can outlive the Run that started it: such a call fails as an unknown tool.
+While one runs, `set_model`, changing
 the route, `update_permission_rules` and `reload_hooks` are BUSY, since the
 sub-agent runs on that model and route and decides with those rules and
 hooks; stop it with `jobs->cancel` or wait for it. A finished sub-agent stays
@@ -4942,7 +4962,7 @@ These user-visible differences are retained for this migration:
 
 | Behavior | ABI behavior | Reason and Host action |
 |---|---|---|
-| Approval in a background or `TaskBatch` sub-agent | a call requiring approval is denied; already allowed calls still run | `on_ui_request` belongs to the synchronous Run stack; there is no asynchronous approval protocol. The Host can stop background jobs with `jobs->cancel`. |
+| Approval in a background, `TaskBatch` or parallel foreground sub-agent | a call requiring approval is denied without asking the Host; already allowed calls still run, and under `auto` a Host or MCP Tool call is allowed (a background sub-agent calls no Host Tool) | `on_ui_request` belongs to the synchronous Run stack; there is no asynchronous approval protocol. The Host can stop background jobs with `jobs->cancel`. |
 | Stateful configuration MCP servers | Sessions in one Runtime share connections | connection ownership belongs to the Runtime. A Host needing isolation uses one Runtime per isolated state boundary. |
 
 ### Teamwork

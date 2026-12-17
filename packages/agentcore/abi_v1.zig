@@ -840,11 +840,7 @@ const RunResources = struct {
             .resolve_relative = true,
         }) catch return .deny;
         defer if (target) |*value| value.deinit(allocator);
-        const fallback: session_permission.Decision = if (identity.namespace == .builtin) .ask else switch (permission.effectiveMode()) {
-            .bypass_permissions, .bypass => .allow,
-            .dont_ask => .deny,
-            .default, .accept_edits, .auto, .prompt => .ask,
-        };
+        const fallback: session_permission.Decision = if (identity.namespace == .builtin) .ask else externalModeFallback(permission.effectiveMode());
         const result = self.facade.permission_state.decide(identity, .{ .arguments_digest = digest, .file_target = if (target) |value| value.digest else null }, explicit, .{ .decision = fallback, .source = .mode_fallback }) catch return .deny;
         if (identity.namespace == .builtin and result.source == .mode_fallback) return null;
         return switch (result.decision) {
