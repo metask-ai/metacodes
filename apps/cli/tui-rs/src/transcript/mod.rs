@@ -182,7 +182,7 @@ impl Transcript {
             .sum()
     }
 
-    fn display_lines(&self, width: u16) -> usize {
+    pub fn display_lines(&self, width: u16) -> usize {
         self.total_lines(width).saturating_sub(1)
     }
 
