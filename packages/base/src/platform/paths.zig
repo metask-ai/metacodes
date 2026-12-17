@@ -60,7 +60,7 @@ pub fn windowsHomeFrom(home: ?[]const u8, userprofile: ?[]const u8, homedrive: ?
             if (msysHomeToWindows(h, out)) |converted| return converted;
         }
     }
-    if (userprofile) |u| if (u.len > 0) return u;
+    if (userprofile) |u| if (isWindowsNativeAbsolute(u)) return u;
     const drive = homedrive orelse "";
     const path = homepath orelse "";
     if (drive.len == 0 or path.len == 0 or drive.len + path.len > out.len) return null;
@@ -650,6 +650,14 @@ test "W-P1-08 windowsHomeFrom: a relative HOME without USERPROFILE is an error u
     var out: [std.fs.max_path_bytes]u8 = undefined;
     try std.testing.expect(windowsHomeFrom("relative\\path", null, null, null, &out) == null);
     try std.testing.expectEqualStrings("C:\\Users\\u", windowsHomeFrom("relative\\path", "", "C:", "\\Users\\u", &out).?);
+}
+
+test "W-P1-08 windowsHomeFrom: a relative USERPROFILE is not used; HOMEDRIVE+HOMEPATH or null" {
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("C:\\Users\\u", windowsHomeFrom(null, "relative\\profile", "C:", "\\Users\\u", &out).?);
+    try std.testing.expect(windowsHomeFrom(null, "relative\\profile", null, null, &out) == null);
+    try std.testing.expect(windowsHomeFrom("relative\\home", "relative\\profile", null, null, &out) == null);
+    try std.testing.expectEqualStrings("C:\\profile\\u", windowsHomeFrom(null, "C:\\profile\\u", null, null, &out).?);
 }
 
 test "W-P1-08 windowsHomeFrom: without USERPROFILE, HOMEDRIVE+HOMEPATH must form a native path, else null" {
