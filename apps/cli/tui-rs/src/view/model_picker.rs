@@ -1661,4 +1661,28 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn an_unread_metask_list_keeps_ctrl_r_on_screen_when_the_note_is_clipped() {
+        use crate::app::gateway_list::Fallback;
+        use crate::app::gateway_list::Shown;
+        for fallback in [Fallback::Nothing, Fallback::LastList, Fallback::KeyList] {
+            let mut picker = ready_picker();
+            picker.gateway = Shown::Unread {
+                reason: "CoreError: the gateway closed the connection".into(),
+                fallback,
+            };
+            for width in [40, 60, 79] {
+                let rendered: Vec<String> =
+                    lines_with(&picker, width, Options::standard(false, true))
+                        .iter()
+                        .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+                        .collect();
+                assert!(
+                    rendered.iter().any(|l| l.contains("ctrl+r")),
+                    "{fallback:?} at {width} columns: {rendered:#?}"
+                );
+            }
+        }
+    }
 }

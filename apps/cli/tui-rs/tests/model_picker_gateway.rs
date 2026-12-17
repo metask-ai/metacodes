@@ -232,7 +232,7 @@ fn a_refresh_the_kernel_cannot_start_is_said_too() {
     assert!(failed.contains("DeepSeek Flash"), "{failed}");
     assert!(
         failed.contains(
-            "Metask's model list could not be read (CoreError: offline) · ctrl+r retries"
+            "ctrl+r retries · Metask's model list could not be read (CoreError: offline)"
         ),
         "{failed}"
     );
@@ -254,7 +254,7 @@ fn with_a_metask_key_beside_the_sign_in_a_failed_listing_falls_back_to_the_keys_
     assert_eq!(status(&d), Status::Ready);
     assert!(failed.contains("Claude Opus 4.6"), "{failed}");
     assert!(
-        failed.contains("Metask's model list could not be read (no connection); the built-in one is shown · ctrl+r retries"),
+        failed.contains("ctrl+r retries · Metask's model list could not be read (no connection); the built-in one is shown"),
         "{failed}"
     );
 }
@@ -277,7 +277,7 @@ fn a_refresh_that_fails_later_keeps_the_last_gateway_list_and_says_so() {
     assert_eq!(status(&d), Status::Ready);
     assert!(stale.contains("glm-5.3"), "{stale}");
     assert!(
-        stale.contains("Metask's model list did not refresh (rate limited); the last one is shown · ctrl+r retries"),
+        stale.contains("ctrl+r retries · Metask's model list did not refresh (rate limited); the last one is shown"),
         "{stale}"
     );
     let again = until_the_gateway_answers(&mut d, ctrl('r'));
@@ -416,7 +416,7 @@ fn a_sign_in_the_kernel_answers_not_signed_in_for_is_said_instead_of_the_built_i
     let said = unread.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         said.contains(&format!(
-            "Metask's model list could not be read ({NOT_SIGNED_IN}) · ctrl+r retries"
+            "ctrl+r retries · Metask's model list could not be read ({NOT_SIGNED_IN})"
         )),
         "{unread}"
     );
@@ -453,7 +453,7 @@ fn not_signed_in_beside_a_metask_key_lists_the_keys_models_and_says_so() {
     let said = unread.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         said.contains(&format!(
-            "Metask's model list could not be read ({NOT_SIGNED_IN}); the built-in one is shown · ctrl+r retries"
+            "ctrl+r retries · Metask's model list could not be read ({NOT_SIGNED_IN}); the built-in one is shown"
         )),
         "{unread}"
     );
