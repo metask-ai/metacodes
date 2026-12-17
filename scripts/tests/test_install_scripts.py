@@ -226,6 +226,79 @@ class InstallShTest(unittest.TestCase):
         self.assertFalse(prefix.exists())
         self.assertTrue(shared_session.is_file())
 
+    def spawn_detached(self, script, *args):
+        pid_file = Path(tempfile.mkdtemp(dir=self.tmp, prefix="pid-")) / "pid"
+        launcher = '"$@" </dev/null >/dev/null 2>&1 & echo $! > "$PID_FILE"'
+        subprocess.run(
+            ["bash", "-c", launcher, "bash", "bash", "-c", script, *args],
+            env={**os.environ, "PID_FILE": str(pid_file)},
+            check=True,
+            timeout=30,
+        )
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        self.addCleanup(self.kill_quietly, pid)
+        return pid
+
+    @staticmethod
+    def kill_quietly(pid):
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def wait_for_child(self, parent):
+        for _ in range(100):
+            listed = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True, check=True).stdout
+            for line in listed.splitlines():
+                pid, ppid = line.split()
+                if int(ppid) == parent:
+                    return int(pid)
+            threading.Event().wait(0.1)
+        self.fail(f"process {parent} started no child")
+
+    def tinykg_service(self, prefix):
+        phys = prefix.resolve()
+        script = (
+            'exec -a "$1/bin/metacodes-runner --state-dir $1/state kgd" bash -c '
+            '\'(exec -a "$0/vendor/tinykg/tinykgd --store $0/state/kg/store.kg.v2" sleep 300) & '
+            'child=$!; trap "kill $child; exit 0" TERM; wait\' "$1"'
+        )
+        host = self.spawn_detached(script, "service", str(phys))
+        daemon = self.wait_for_child(host)
+        self.addCleanup(self.kill_quietly, daemon)
+        return host, daemon
+
+    def test_uninstall_stops_the_installs_tinykg_service_and_removes_the_install(self):
+        prefix = self.prefix("0.6.0")
+        host, daemon = self.tinykg_service(prefix)
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertEqual(code, 0, err)
+        self.assertIn("stopped this install's TinyKG service", err)
+        self.assertFalse(self.alive(host))
+        self.assertFalse(self.alive(daemon))
+        self.assertFalse(prefix.exists())
+
+    def test_uninstall_refuses_while_a_session_runs_and_leaves_the_service_alone(self):
+        prefix = self.prefix("0.6.0")
+        host, daemon = self.tinykg_service(prefix)
+        session = self.spawn_detached('exec -a "$1/bin/metacodes" sleep 300', "session", str(prefix.resolve()))
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertIn(f"pids: {session}", err)
+        self.assertTrue(self.alive(host))
+        self.assertTrue(self.alive(daemon))
+        self.assertTrue(prefix.exists())
+
     def test_only_standard_releases_with_support_receive_shared_state(self):
         home = self.tmp / "home"
         prefix = home / ".local" / "opt" / "metacodes"

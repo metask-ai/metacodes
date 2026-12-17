@@ -258,8 +258,8 @@ fn full_access_footer_says_full_access_in_the_accent_on_dark_and_light() {
     for (variant, look) in [(Variant::Dark, Look::Dark), (Variant::Light, Look::Light)] {
         for (mode, title) in [
             ("full_access", "full access"),
-            ("dont_ask", "don't ask"),
-            ("auto", "auto mode"),
+            ("dont_ask", "allow rules only"),
+            ("auto", "auto"),
         ] {
             let mut d = with_theme(variant, ColorCapability::Truecolor);
             d.state.info.permission_mode = mode.into();

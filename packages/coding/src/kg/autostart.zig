@@ -41,10 +41,12 @@
 //! URL, a `METACODES_KG_CONFIG` file that does not exist (that one fails
 //! closed in the client), and `METACODES_KG_AUTOSTART=0`.
 //!
-//! The started service stays up until the machine restarts or someone stops
-//! it. It does not exit when idle: a write that met a service which had just
-//! exited would have to be treated as possibly committed, and the transport
-//! deliberately fences every later write after such an outcome.
+//! The started service does not exit when idle: a write that met a service
+//! which had just exited would have to be treated as possibly committed, and
+//! the transport deliberately fences every later write after such an outcome.
+//! It exits when its configuration, its store or one of its executables is
+//! gone or replaced (`kgd/server.zig` `Watch`), and otherwise runs until the
+//! machine restarts or someone stops it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -69,6 +71,7 @@ pub const Autostart = struct {
     allocator: std.mem.Allocator,
     state_root: []u8,
     executable: []u8,
+    origin: Origin = .host,
     mutex: platform.sync.Mutex = .{},
     /// How the service is brought up; null spawns `<executable> kgd` as a
     /// background process. Component tests run the same service in-process so
@@ -76,6 +79,8 @@ pub const Autostart = struct {
     launcher: ?Launcher = null,
 
     pub const StartReason = KgClient.StartReason;
+
+    pub const Origin = enum { own_executable, host };
 
     pub const Launcher = struct {
         ctx: *anyopaque,
@@ -87,7 +92,9 @@ pub const Autostart = struct {
     pub fn create(allocator: std.mem.Allocator, state_root: []const u8) ?*Autostart {
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         const exe = platform.paths.selfExeRealPath(&exe_buf) orelse return null;
-        return createWithExecutable(allocator, state_root, exe);
+        const self = createWithExecutable(allocator, state_root, exe) orelse return null;
+        self.origin = .own_executable;
+        return self;
     }
 
     pub fn createWithExecutable(allocator: std.mem.Allocator, state_root: []const u8, exe: []const u8) ?*Autostart {
@@ -127,6 +134,10 @@ pub const Autostart = struct {
 
     fn start(self: *Autostart, reason: StartReason) !bool {
         if (!enabled()) return false;
+        if (self.launcher == null and self.origin == .own_executable and !productExecutable(self.executable)) {
+            log.warn("kg", "TinyKG service autostart refused: {s} is not a metacodes executable", .{self.executable});
+            return false;
+        }
         if (envSet("METACODES_KG_URL") or envSet("METACODES_KG_API_KEY") or envSet("METACODES_KG_EXPECTED_BUILD_ID")) return false;
         const a = self.allocator;
         const custom_config = platform.paths.envIsSet("METACODES_KG_CONFIG");
@@ -270,6 +281,10 @@ pub fn wouldStart(kind: @import("client.zig").DegradedKind) bool {
         .unconfigured => !platform.paths.envIsSet("METACODES_KG_CONFIG"),
         else => false,
     };
+}
+
+pub fn productExecutable(path: []const u8) bool {
+    return @import("metacodes-base").util.product_executable.isProductExecutable(path);
 }
 
 fn enabled() bool {
@@ -491,6 +506,66 @@ const testing = std.testing;
 test "kg autostart: METACODES_KG_AUTOSTART=0/false/off disables, anything else does not" {
     for ([_][]const u8{ "0", "false", "OFF", "Off" }) |value| try testing.expect(disables(value));
     for ([_][]const u8{ "1", "", "true", "on", "yes" }) |value| try testing.expect(!disables(value));
+}
+
+const StarterKind = enum { own_executable, host_wrapper };
+
+fn startAttempted(kind: StarterKind) !bool {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var saved: [5]?[]u8 = undefined;
+    const names = [_][*:0]const u8{ ENV_DISABLE, "METACODES_KG_URL", "METACODES_KG_API_KEY", "METACODES_KG_EXPECTED_BUILD_ID", "METACODES_KG_CONFIG" };
+    const values = [_]?[*:0]const u8{ "1", "", "", "", null };
+    for (names, values, &saved) |name, value, *slot| {
+        slot.* = if (std.c.getenv(name)) |raw| try a.dupe(u8, std.mem.span(raw)) else null;
+        if (value) |text| platform.paths.setEnv(name, text) else if (slot.* != null) platform.paths.unsetEnv(name);
+    }
+    defer for (names, values, saved) |name, value, previous| {
+        if (previous) |text| {
+            defer a.free(text);
+            if (a.dupeZ(u8, text)) |z| {
+                defer a.free(z);
+                platform.paths.setEnv(name, z.ptr);
+            } else |_| {}
+        } else if (value != null) platform.paths.unsetEnv(name);
+    };
+
+    const unused = try net.listenLoopback(0, 1);
+    const port = unused.port;
+    net.closeSocket(unused.sock);
+    try tmp.dir.createDirPath(testing.io, "kg");
+    var body_buf: [512]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "{{\"url\":\"http://127.0.0.1:{d}\",\"api_key\":\"{s}\",\"expected_build_id\":\"sha256:{s}\"}}\n", .{ port, "k" ** 64, "0" ** 64 });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "kg/daemon.json", .data = body });
+    const config = try std.fs.path.joinZ(a, &.{ root, "kg", "daemon.json" });
+    defer a.free(config);
+    _ = pfs.chmod(config.ptr, 0o600);
+
+    const wrapper = try std.fs.path.join(a, &.{ root, "missing", "host-wrapper" });
+    defer a.free(wrapper);
+    const starter = switch (kind) {
+        .own_executable => Autostart.create(a, root),
+        .host_wrapper => Autostart.createWithExecutable(a, root, wrapper),
+    } orelse return error.SkipZigTest;
+    defer starter.destroy();
+    try testing.expect(!productExecutable(starter.executable));
+    const hook = starter.hook();
+    try testing.expect(!hook.start(hook.ctx, .not_running));
+    const service_log = try std.fs.path.join(a, &.{ root, "kg", "kgd.log" });
+    defer a.free(service_log);
+    return fileExists(a, service_log);
+}
+
+test "kg autostart: a binary that is not metacodes starts nothing for a configured state root" {
+    try testing.expect(!try startAttempted(.own_executable));
+}
+
+test "kg autostart: a host's own wrapper executable is started whatever its name" {
+    try testing.expect(try startAttempted(.host_wrapper));
 }
 
 test "kg autostart: readiness costs no refused connect and hands the service no empty connection" {

@@ -676,3 +676,229 @@ test "Kgd: a client given its service explicitly keeps it when the pin is stale"
     try std.testing.expect(kg.retryReadyNow() == false);
     try std.testing.expectEqual(core.kg_client.DegradedKind.pin_mismatch, kg.degradedKind().?);
 }
+
+const WatchedService = struct {
+    tmp: std.testing.TmpDir,
+    allocator: std.mem.Allocator,
+    cli: []u8,
+    daemon: []u8,
+    store: []u8,
+    staging: []u8,
+    config: []u8,
+    executable: []u8,
+    guarded: [:0]u8,
+    required_paths: [][]const u8,
+    executables: [][]const u8,
+    supervisor: *Supervisor,
+    daemon_pid: if (@import("builtin").os.tag == .windows) void else std.c.pid_t,
+    thread: std.Thread,
+    finished: *std.atomic.Value(bool),
+    torn_down: bool = false,
+
+    fn serve(supervisor: *Supervisor, finished: *std.atomic.Value(bool)) void {
+        supervisor.serveForever();
+        finished.store(true, .release);
+    }
+
+    fn start(allocator: std.mem.Allocator, interval_ms: u32, guarded_at_start: bool) !?*WatchedService {
+        const cli = tinykg_binary.find(allocator) orelse return null;
+        errdefer allocator.free(cli);
+        const daemon = daemonPath(allocator) orelse {
+            allocator.free(cli);
+            return null;
+        };
+        errdefer allocator.free(daemon);
+
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+        const store = try std.fmt.allocPrint(allocator, "{s}/store.kg.v2", .{root});
+        errdefer allocator.free(store);
+        try initStore(allocator, cli, store);
+        const staging = try std.fmt.allocPrint(allocator, "{s}/kg/import", .{root});
+        errdefer allocator.free(staging);
+        try tmp.dir.createDirPath(std.testing.io, "guarded");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "guarded/daemon.json", .data = "{}\n" });
+        const config = try std.fmt.allocPrint(allocator, "{s}/guarded/daemon.json", .{root});
+        errdefer allocator.free(config);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "guarded/service-exe", .data = "first build\n" });
+        const executable = try std.fmt.allocPrint(allocator, "{s}/guarded/service-exe", .{root});
+        errdefer allocator.free(executable);
+        const guarded = try std.fmt.allocPrintSentinel(allocator, "{s}/guarded", .{root}, 0);
+        errdefer allocator.free(guarded);
+        if (guarded_at_start) _ = pfs.chmod(guarded.ptr, 0);
+        errdefer _ = pfs.chmod(guarded.ptr, 0o700);
+
+        const required_paths = try allocator.alloc([]const u8, 2);
+        errdefer allocator.free(required_paths);
+        required_paths[0] = config;
+        required_paths[1] = store;
+        const executables = try allocator.alloc([]const u8, 1);
+        errdefer allocator.free(executables);
+        executables[0] = executable;
+        const finished = try allocator.create(std.atomic.Value(bool));
+        errdefer allocator.destroy(finished);
+        finished.* = std.atomic.Value(bool).init(false);
+
+        const supervisor = try Supervisor.start(allocator, .{
+            .store_path = store,
+            .cli_path = cli,
+            .daemon_path = daemon,
+            .api_key = TEST_KEY,
+            .port = 0,
+            .staging_dir = staging,
+            .watch = .{ .required_paths = required_paths, .executables = executables, .interval_ms = interval_ms },
+        });
+        errdefer supervisor.deinit();
+        const thread = try std.Thread.spawn(.{}, serve, .{ supervisor, finished });
+        const self = try allocator.create(WatchedService);
+        self.* = .{
+            .tmp = tmp,
+            .allocator = allocator,
+            .cli = cli,
+            .daemon = daemon,
+            .store = store,
+            .staging = staging,
+            .config = config,
+            .executable = executable,
+            .guarded = guarded,
+            .required_paths = required_paths,
+            .executables = executables,
+            .supervisor = supervisor,
+            .daemon_pid = if (@import("builtin").os.tag == .windows) {} else supervisor.bridge.transport.child.proc,
+            .thread = thread,
+            .finished = finished,
+        };
+        return self;
+    }
+
+    fn exitedWithin(self: *WatchedService, limit_ms: i64) bool {
+        const deadline = core.util_time.nowMs() + limit_ms;
+        while (core.util_time.nowMs() < deadline) {
+            if (self.finished.load(.acquire)) return true;
+            platform.sync.sleepMs(20);
+        }
+        return self.finished.load(.acquire);
+    }
+
+    fn tearDown(self: *WatchedService) void {
+        if (self.torn_down) return;
+        self.supervisor.stop();
+        self.thread.join();
+        self.supervisor.deinit();
+        self.torn_down = true;
+    }
+
+    fn daemonGone(self: *const WatchedService) bool {
+        if (@import("builtin").os.tag == .windows) return true;
+        return !platform.process_scan.alive(@intCast(self.daemon_pid));
+    }
+
+    fn setGuarded(self: *WatchedService, readable: bool) !void {
+        if (pfs.chmod(self.guarded.ptr, if (readable) 0o700 else 0) != 0) return error.ChmodFailed;
+    }
+
+    fn deinit(self: *WatchedService) void {
+        self.tearDown();
+        _ = pfs.chmod(self.guarded.ptr, 0o700);
+        const allocator = self.allocator;
+        allocator.free(self.guarded);
+        allocator.destroy(self.finished);
+        allocator.free(self.executables);
+        allocator.free(self.required_paths);
+        allocator.free(self.executable);
+        allocator.free(self.config);
+        allocator.free(self.staging);
+        allocator.free(self.store);
+        allocator.free(self.daemon);
+        allocator.free(self.cli);
+        self.tmp.cleanup();
+        allocator.destroy(self);
+    }
+};
+
+const WATCH_TEST_INTERVAL_MS: u32 = 100;
+const WATCH_TEST_LIMIT_MS: i64 = 5_000;
+
+fn expectWorldChange(service: *WatchedService, expected: core.kgd_server.WorldChange) !void {
+    if (!service.exitedWithin(WATCH_TEST_LIMIT_MS)) return error.TestExpectedServiceExit;
+    try std.testing.expectEqual(@as(?core.kgd_server.WorldChange, expected), service.supervisor.worldChanged());
+    try std.testing.expect(!service.supervisor.daemonWedged());
+    service.tearDown();
+    try std.testing.expect(service.daemonGone());
+}
+
+test "Kgd: the service exits within its check interval once its configuration is gone, and takes tinykgd with it" {
+    const service = (try WatchedService.start(std.testing.allocator, WATCH_TEST_INTERVAL_MS, false)) orelse return error.SkipZigTest;
+    defer service.deinit();
+    try service.tmp.dir.deleteFile(std.testing.io, "guarded/daemon.json");
+    try expectWorldChange(service, .path_gone);
+}
+
+test "Kgd: the service exits within its check interval once its store is gone" {
+    const service = (try WatchedService.start(std.testing.allocator, WATCH_TEST_INTERVAL_MS, false)) orelse return error.SkipZigTest;
+    defer service.deinit();
+    service.tmp.dir.deleteTree(std.testing.io, "store.kg.v2") catch |err| {
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        return err;
+    };
+    try expectWorldChange(service, .path_gone);
+}
+
+test "Kgd: the service exits within its check interval once its executable is replaced" {
+    const service = (try WatchedService.start(std.testing.allocator, WATCH_TEST_INTERVAL_MS, false)) orelse return error.SkipZigTest;
+    defer service.deinit();
+    try service.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "guarded/service-exe.next", .data = "second build\n" });
+    try service.tmp.dir.rename("guarded/service-exe.next", service.tmp.dir, "guarded/service-exe", std.testing.io);
+    try expectWorldChange(service, .executable_changed);
+}
+
+test "Kgd: the service exits within its check interval once its executable is deleted" {
+    const service = (try WatchedService.start(std.testing.allocator, WATCH_TEST_INTERVAL_MS, false)) orelse return error.SkipZigTest;
+    defer service.deinit();
+    try service.tmp.dir.deleteFile(std.testing.io, "guarded/service-exe");
+    try expectWorldChange(service, .executable_changed);
+}
+
+test "Kgd: a service whose files stay in place keeps serving across many checks" {
+    const a = std.testing.allocator;
+    const service = (try WatchedService.start(a, 20, false)) orelse return error.SkipZigTest;
+    defer service.deinit();
+    try std.testing.expect(!service.exitedWithin(1_000));
+
+    var io_runtime = platform.signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    const endpoint = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{service.supervisor.port()});
+    defer a.free(endpoint);
+    var transport = try WebTransport.init(a, .{
+        .io = io_runtime.io(),
+        .url = endpoint,
+        .api_key = TEST_KEY,
+        .expected_build_id = service.supervisor.identity.buildId(),
+        .expected_schema_digest = "",
+    });
+    defer transport.deinit();
+    const created = try transport.run("ensure-node", &.{ "observation", "watched service probe" }, true);
+    defer created.deinit(a);
+    try std.testing.expectEqual(@as(i32, 0), created.exit_code);
+    try std.testing.expect(!service.finished.load(.acquire));
+}
+
+test "Kgd: a service that cannot look at its files keeps serving, and notices a replaced executable once it can again" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const service = (try WatchedService.start(std.testing.allocator, WATCH_TEST_INTERVAL_MS, true)) orelse return error.SkipZigTest;
+    defer service.deinit();
+    try std.testing.expect(!service.exitedWithin(10 * WATCH_TEST_INTERVAL_MS));
+
+    try service.setGuarded(true);
+    try std.testing.expect(!service.exitedWithin(5 * WATCH_TEST_INTERVAL_MS));
+    try service.setGuarded(false);
+    try std.testing.expect(!service.exitedWithin(5 * WATCH_TEST_INTERVAL_MS));
+    try service.setGuarded(true);
+
+    try service.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "guarded/service-exe.next", .data = "second build\n" });
+    try service.tmp.dir.rename("guarded/service-exe.next", service.tmp.dir, "guarded/service-exe", std.testing.io);
+    try expectWorldChange(service, .executable_changed);
+}

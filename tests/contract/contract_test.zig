@@ -1266,9 +1266,12 @@ const kg_scenario = "kg_injection";
 
 fn stopKgDaemon(scratch: *Scratch) void {
     const a = scratch.arena();
-    const store = std.fs.path.join(a, &.{ scratch.state, "kg" }) catch return;
-    const argv = [_]?[*:0]const u8{ "/usr/bin/env", "pkill", "-TERM", "-f", (a.dupeZ(u8, store) catch return).ptr, null };
-    _ = cc.tools_common.spawnCaptureWithStderrTimed(&argv, a, null, 10_000, null, 0, null) catch {};
+    const service = std.fmt.allocPrintSentinel(a, "state-dir {s} kgd", .{scratch.state}, 0) catch return;
+    const store = std.fs.path.joinZ(a, &.{ scratch.state, "kg" }) catch return;
+    for ([_][:0]const u8{ service, store }) |pattern| {
+        const argv = [_]?[*:0]const u8{ "/usr/bin/env", "pkill", "-TERM", "-f", pattern.ptr, null };
+        _ = cc.tools_common.spawnCaptureWithStderrTimed(&argv, a, null, 10_000, null, 0, null) catch {};
+    }
 }
 
 fn runKgStep(env: Env, checker: *Checker, scratch: *Scratch, step: []const u8, args: []const []const u8) !void {

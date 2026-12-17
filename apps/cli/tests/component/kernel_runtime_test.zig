@@ -127,3 +127,37 @@ test "L2 the CLI destroys its kernel Runtime on exit, leaving no private root in
         return error.PrivateRootLeftBehind;
     }
 }
+
+test "L2 the CLI hands the kernel its own executable for the TinyKG service only when it is metacodes or metacodes-runner" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const state_dir = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+
+    const log_before = log.snapshotForTest();
+    defer log.restoreForTest(log_before);
+    state_root.resetForTest();
+    defer state_root.resetForTest();
+    toolchain.resetLayoutForTest();
+    defer toolchain.resetLayoutForTest();
+    defer internal.core.context_caps.configureStateRoot("");
+    defer abi.runtime_settings.resetForTest();
+    defer process.stopSharingSpawnLockForTest();
+
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const own = paths.selfExeRealPath(&exe_buf) orelse return error.SkipZigTest;
+    try std.testing.expect(!@import("metacodes-base").util.product_executable.isProductExecutable(own));
+    var service_buf: [std.fs.max_path_bytes]u8 = undefined;
+    {
+        defer cc.kernel_runtime.stop();
+        try cc.kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = false, .quiet_stderr = true, .kg_service_executable = cc.kernel_runtime.ownServiceExecutable(&service_buf) });
+        try std.testing.expectEqualStrings("", abi.runtime_settings.kgServiceExecutable());
+    }
+    abi.runtime_settings.resetForTest();
+    const host_wrapper = if (builtin.os.tag == .windows) "C:\\Host\\bin\\host-wrapper.exe" else "/opt/host/bin/host-wrapper";
+    {
+        defer cc.kernel_runtime.stop();
+        try cc.kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = false, .quiet_stderr = true, .kg_service_executable = host_wrapper });
+        try std.testing.expectEqualStrings(host_wrapper, abi.runtime_settings.kgServiceExecutable());
+    }
+}
