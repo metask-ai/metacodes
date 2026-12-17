@@ -652,6 +652,20 @@ pub fn baseUrlFollowsFlag(final: ?[]const u8, flag: ?[]const u8) bool {
     return url.len == base.len or url[base.len] == '/';
 }
 
+test "providerBaseUrl: a Metask base URL, named by id or by its alias anthropic, loses its endpoint suffix, another provider's is kept" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/messages"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "Metask", "http://127.0.0.1:9/v1/messages/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/chat/completions"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", providerBaseUrl(a, "deepseek", "http://127.0.0.1:9/v1/chat/completions"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", providerBaseUrl(a, null, "http://127.0.0.1:9/v1/messages"));
+}
+
 test "baseUrlFollowsFlag: an endpoint built from --base-url follows it, another provider's endpoint does not" {
     try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1", "https://relay.example/v1"));
     try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1/messages", "https://relay.example/v1/"));
@@ -892,6 +906,12 @@ pub fn loadStartupMetask(slot: *?provider_oauth_mod.Session, allocator: std.mem.
         slot.* = session;
     }
     return &slot.*.?;
+}
+
+pub fn providerBaseUrl(allocator: std.mem.Allocator, profile_name: ?[]const u8, base_url: []const u8) []const u8 {
+    const name = profile_name orelse return base_url;
+    if (!std.ascii.eqlIgnoreCase(name, "metask") and !providerIsMetask(allocator, name)) return base_url;
+    return metaskEndpointBase(base_url);
 }
 
 pub fn metaskEndpointBase(endpoint: []const u8) []const u8 {
