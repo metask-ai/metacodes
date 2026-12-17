@@ -5038,7 +5038,9 @@ existing field allowlist.
 
 The seats run on the Session's model, route and credential, its permission
 rules, hooks and sandbox, and are offered their role's tools among the
-Session's built-ins. The Session owns the started run: `snapshot` reads its
+Session's built-ins. Their permission decisions go through the Session's own
+decider: a Run the host starts while the team works does not lend them its
+per-Run one. The Session owns the started run: `snapshot` reads its
 progress, and destroying the Session stops it, as leaving the CLI does
 (`metacodes --preview teamwork resume <run id> --approve` continues it). While a
 proposal is pending or a run is going, `update_permission_rules` and
