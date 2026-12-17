@@ -989,6 +989,48 @@ test('a webSearch backend answers WebSearch with its own model and key', { skip,
   assert.match(JSON.stringify(provider.requests[1].messages), /Zig is a systems language/);
 });
 
+test('webSearch keeps the Metask dialect and catalog of a route with a kept Metask listing', { skip, timeout: TIMEOUT }, (t) => {
+  const root = workspace(t);
+  const childScript = [
+    "const assert = require('node:assert/strict');",
+    "const crypto = require('node:crypto');",
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    `const metacodes = require(${JSON.stringify(path.resolve(__dirname, '..'))});`,
+    `const { startMockProvider } = require(${JSON.stringify(path.resolve(__dirname, 'mock_provider.js'))});`,
+    '(async () => {',
+    "  const provider = await startMockProvider([['text', 'one'], ['text', 'two']]);",
+    '  try {',
+    "    const digest = crypto.createHash('sha256').update(`${provider.baseUrl}\\0authorization\\0Bearer test-key`).digest('hex').slice(0, 32);",
+    "    const kept = path.join(process.env.METACODES_HOME, 'cache', 'models', `${digest}.json`);",
+    '    fs.mkdirSync(path.dirname(kept), { recursive: true });',
+    "    const body = JSON.stringify({ data: [{ id: 'mock-model', max_tokens: 1234, max_input_tokens: 50000 }] });",
+    '    fs.writeFileSync(kept, JSON.stringify({ schema_version: 1, fetched_at: Math.floor(Date.now() / 1000), base_url: provider.baseUrl, body }));',
+    "    const runtime = new metacodes.Runtime({ tools: ['WebSearch'] });",
+    '    try {',
+    '      for (const webSearch of [undefined, { baseUrl: provider.baseUrl }]) {',
+    "        const session = runtime.session('mock-model', { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: process.env.TEST_WORKSPACE, webSearch });",
+    '        assert.equal(session.describe().max_tokens, 1234, `webSearch=${JSON.stringify(webSearch)}`);',
+    "        await session.run('hello', { maxTurns: 1 });",
+    '        assert.equal(provider.requests[provider.requests.length - 1].max_tokens, 1234, `webSearch=${JSON.stringify(webSearch)}`);',
+    '        session.close();',
+    '      }',
+    '    } finally {',
+    '      runtime.close();',
+    '    }',
+    '  } finally {',
+    '    await provider.close();',
+    '  }',
+    '})().catch((err) => { console.error(err); process.exit(1); });',
+  ].join('\n');
+  const res = spawnSync(process.execPath, ['-e', childScript], {
+    env: { ...process.env, METACODES_HOME: path.join(root, 'state'), TEST_WORKSPACE: root },
+    encoding: 'utf8',
+    timeout: TIMEOUT,
+  });
+  assert.equal(res.status, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+});
+
 test('webSearch options are checked before the Session is created and the library refuses a backend that needs a key', { skip }, (t) => {
   const runtime = new metacodes.Runtime({ tools: ['WebSearch'] });
   t.after(() => runtime.close());

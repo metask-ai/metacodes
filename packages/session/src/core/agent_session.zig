@@ -2320,6 +2320,24 @@ pub const AgentSession = struct {
         };
     }
 
+    pub fn providerOnEndpoint(
+        self: *AgentSession,
+        kind: types.ProviderKind,
+        openai_protocol: types.OpenAIProtocol,
+        base_url: []const u8,
+    ) !provider_factory.OwnedProvider {
+        var spec = self.currentProviderSpec();
+        spec.kind = kind;
+        spec.openai_protocol = openai_protocol;
+        spec.base_url = base_url;
+        return buildProvider(self.allocator, spec, .{
+            .purpose = .session,
+            .overrides = self.request_overrides,
+            .effort = self.reasoning_effort,
+            .unsupported_effort = .ignore,
+        });
+    }
+
     pub fn webSearchBackend(self: *const AgentSession) ?WebSearchBackend {
         return if (self.web_search) |*backend| backend.view() else null;
     }

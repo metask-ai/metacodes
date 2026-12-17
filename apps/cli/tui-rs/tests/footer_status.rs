@@ -1097,8 +1097,8 @@ fn replying_mode_drops_cycle_hint_before_truncating() {
         ),
         (
             "full_access",
-            " ⏵⏵ bypass permissions on · esc to interrupt",
-            45u16,
+            " ⏵⏵ full access on · esc to interrupt",
+            38u16,
         ),
         ("dont_ask", " ⏵⏵ don't ask on · esc to interrupt", 36u16),
     ] {
