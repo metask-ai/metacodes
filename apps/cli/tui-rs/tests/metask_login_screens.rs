@@ -314,7 +314,7 @@ fn login_choice_monochrome_nocolor_cjk_and_narrow_widths() {
     assert!(mono_80.contains("Search:"), "{mono_80}");
     assert!(mono_80.contains("Effort    <"), "{mono_80}");
     assert!(
-        mono_80.contains("^/v navigate | </> effort | enter select | esc cancel"),
+        mono_80.contains("^/v navigate | enter select | esc cancel | </> effort"),
         "{mono_80}"
     );
 }

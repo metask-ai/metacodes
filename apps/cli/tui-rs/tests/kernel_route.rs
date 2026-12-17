@@ -2000,7 +2000,7 @@ fn a_session_file_the_kernel_answers_not_signed_in_for_is_said_instead_of_the_bu
         let said = unread.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             said.contains(&format!(
-                "Metask's model list could not be read ({NOT_SIGNED_IN}) · ctrl+r retries"
+                "ctrl+r retries · Metask's model list could not be read ({NOT_SIGNED_IN})"
             )),
             "{unread}"
         );
