@@ -469,6 +469,7 @@ pub struct UiState {
     pub in_tmux: bool,
     pub hyperlinks: bool,
     pub menu_sel: usize,
+    pub menu_frame: complete::MenuFrame,
     pub menu_dismissed: Option<String>,
     pub paste_hint: bool,
     pub help_open: bool,
@@ -582,6 +583,7 @@ impl UiState {
             in_tmux: false,
             hyperlinks: false,
             menu_sel: 0,
+            menu_frame: complete::MenuFrame::Closed,
             menu_dismissed: None,
             paste_hint: false,
             help_open: false,
@@ -1055,6 +1057,7 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
     let before = state.selection_screen_signature();
     let fx = dispatch_inner(state, event, now);
     state.normalize_shell();
+    state.settle_menu();
     let mut fx = settle_offers_first(state, fx);
     if let Some(before) = before
         && state.selection_screen_signature() != Some(before)
@@ -1280,7 +1283,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             fx.extend(mcp::tick(state, now));
             match state.composer.flush_paste_burst_if_due(now) {
                 Flushed::Idle => {}
-                Flushed::Changed => fx.push(Effect::Redraw),
+                Flushed::Changed => {
+                    state.menu_sel = 0;
+                    fx.push(Effect::Redraw);
+                }
                 Flushed::Submitted(text) => fx.extend(submit_composed(state, text)),
             }
             if let Some(p) = state.press
@@ -3107,11 +3113,15 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
 }
 
 fn settle_burst(state: &mut UiState, now: Instant) -> Vec<Effect> {
+    let before = state.composer.text().len();
     let fx = match state.composer.flush_paste_burst_if_due(now) {
         Flushed::Submitted(text) => submit_composed(state, text),
         Flushed::Idle | Flushed::Changed => Vec::new(),
     };
     state.composer.flush_burst(now);
+    if state.composer.text().len() != before {
+        state.menu_sel = 0;
+    }
     fx
 }
 
@@ -3468,6 +3478,16 @@ impl UiState {
             .into_iter()
             .filter(|c| c.enabled(self.preview))
             .collect()
+    }
+
+    fn settle_menu(&mut self) {
+        let slash = self.slash_menu().len();
+        let (kind, len) = if slash > 0 {
+            (complete::MenuKind::Slash, slash)
+        } else {
+            (complete::MenuKind::At, self.at_menu().len())
+        };
+        self.menu_frame = self.menu_frame.follow(kind, len, self.menu_sel);
     }
 
     pub fn at_menu(&self) -> Vec<String> {
