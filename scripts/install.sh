@@ -53,6 +53,8 @@ Where it goes:
                       from the main checkout, metacodes-dev-<dir> from a worktree)
   --no-link           do not write a launcher
   --sdk ARCHIVE|DIR   use this AgentCore SDK instead of the matching one
+  --with-sdk          install the AgentCore SDK: a published release does by
+                      default, --dev only with this option (it builds the SDK)
   --no-sdk            do not install the AgentCore SDK
   --allow-downgrade   let a rerun replace a newer install with an older version
                       (without it that is refused: by the unit itself, or by
@@ -83,6 +85,10 @@ has another set, such as an older development build's). Pass --state-dir
 `metacodes --state-dir <prefix>/state` reopens it only when nothing was moved
 (once moved, <prefix>/state is removed and the state lives in ~/.metacodes).
 Other installs keep their state root.
+
+An install without an SDK removes the one an earlier install left in
+<prefix>/sdk/agentcore, unless a link or a running process still uses it
+(--verbose says so); --sdk ARCHIVE|DIR installs one again.
 
 Once installed, `metacodes update` brings the install up to date from CloudBase
 (doc/UPDATE_DESIGN.md) and keeps the recorded state root, whatever it was
@@ -489,7 +495,7 @@ main() {
   link_name=""
   state_dir=""
   sdk=""
-  want_sdk=1
+  want_sdk=""
   force=""
   allow_downgrade=""
   unit=""
@@ -506,6 +512,7 @@ main() {
       --prefix) [ $# -ge 2 ] || die "--prefix needs a directory"; prefix=$2; shift 2 ;;
       --state-dir) [ $# -ge 2 ] || die "--state-dir needs a directory"; state_dir=$2; shift 2 ;;
       --sdk) [ $# -ge 2 ] || die "--sdk needs an archive or directory"; sdk=$2; shift 2 ;;
+      --with-sdk) want_sdk=1; shift ;;
       --no-sdk) want_sdk=0; shift ;;
       --link) [ $# -ge 2 ] || die "--link needs a directory"; link=$2; shift 2 ;;
       --link-name) [ $# -ge 2 ] || die "--link-name needs a name"; link_name=$2; shift 2 ;;
@@ -526,6 +533,9 @@ main() {
   [ "$dev" = 0 ] || [ -z "$unit$version" ] || die "--dev builds from source; it takes no archive and no --version"
   [ -z "$unit" ] || [ -z "$version" ] || die "name an archive or a --version, not both"
   [ "$uninstall" = 0 ] || [ -z "$unit$version$sdk" ] || die "--uninstall takes no archive, --version or --sdk"
+  if [ -z "$want_sdk" ]; then
+    if [ "$dev" = 1 ] && [ -z "$sdk" ]; then want_sdk=0; else want_sdk=1; fi
+  fi
   if [ "$dev" = 1 ]; then
     if [ -z "$source_dir" ]; then
       case "$0" in
@@ -637,7 +647,11 @@ main() {
   elif [ "$dev" = 0 ] && [ "$link_name" = metacodes ] && [ "$prefix" = "$HOME/.local/opt/metacodes" ]; then
     case "$unit_help" in *--shared-state*) set -- "$@" --shared-state ;; esac
   fi
-  [ -n "$sdk_root" ] && set -- "$@" --sdk "$sdk_root"
+  if [ -n "$sdk_root" ]; then
+    set -- "$@" --sdk "$sdk_root"
+  else
+    case "$unit_help" in *--no-sdk*) set -- "$@" --no-sdk ;; esac
+  fi
   if [ -n "$link" ]; then
     set -- "$@" --link "$link" --link-name "$link_name"
   fi

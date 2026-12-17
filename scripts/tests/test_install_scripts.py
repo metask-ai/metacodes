@@ -70,7 +70,7 @@ def posix_shells():
 # check) and records the arguments of the install it is asked to do.
 STUB = """#!/bin/sh
 if [ "$1" = install ] && [ "$2" = --help ]; then
-  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}{shared_option}{verbose_option}" >&2
+  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}{shared_option}{verbose_option}{sdk_option}" >&2
   exit 0
 fi
 printf '%s\\n' "$@" > "$STUB_ARGV"
@@ -87,7 +87,7 @@ class InstallShTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def unit(self, version, guards, sources=False, parent=None, shared_state=False, verbose=False):
+    def unit(self, version, guards, sources=False, parent=None, shared_state=False, verbose=False, drops_sdk=False):
         """A release unit of `version`; `guards`: its install refuses
         downgrades; `sources`: it can record where it came from."""
         unit = Path(tempfile.mkdtemp(dir=parent or self.tmp, prefix="unit-"))
@@ -103,7 +103,7 @@ class InstallShTest(unittest.TestCase):
                 "{source_options}", " [--release-base <url> | --checkout <dir>]" if sources else ""
             ).replace("{shared_option}", " [--shared-state]" if shared_state else "").replace(
                 "{verbose_option}", " [--verbose]" if verbose else ""
-            ),
+            ).replace("{sdk_option}", " [--sdk <agentcore-bundle-dir> | --no-sdk]" if drops_sdk else ""),
             encoding="utf-8",
         )
         exe.chmod(0o755)
@@ -609,6 +609,53 @@ class InstallShTest(unittest.TestCase):
         recorded = {entry.name: entry.read_text(encoding="utf-8").splitlines() for entry in record.iterdir()}
         return code, err, argv, checkout, recorded
 
+    def sdk_bundle(self):
+        bundle = Path(tempfile.mkdtemp(dir=self.tmp, prefix="sdk-"))
+        (bundle / "manifest.json").write_text('{"name": "agentcore", "files": []}\n', encoding="utf-8")
+        return bundle
+
+    def test_an_install_without_an_sdk_asks_a_unit_that_knows_how_to_drop_the_one_left_behind(self):
+        prefix = self.prefix("0.6.0")
+        for shell in posix_shells():
+            with self.subTest(shell=shell):
+                code, err, argv = self.install(self.unit("0.7.0", True, drops_sdk=True), prefix, shell=shell)
+                self.assertEqual(code, 0, err)
+                self.assertIn("--no-sdk", argv)
+                self.assertNotIn("--sdk", argv)
+        code, err, argv = self.install(self.unit("0.7.0", True), prefix)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("--no-sdk", argv)
+        bundle = self.sdk_bundle()
+        code, err, argv = self.install(self.unit("0.7.0", True, drops_sdk=True), prefix, "--sdk", str(bundle), sdk=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(argv[argv.index("--sdk") + 1], str(bundle))
+        self.assertNotIn("--no-sdk", argv)
+
+    def test_a_dev_build_installs_the_sdk_only_when_asked(self):
+        code, err, argv, _, recorded = self.dev_build(sdk=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("zig-agentcore:archive", recorded)
+        self.assertNotIn("--sdk", argv)
+        code, err, argv, _, recorded = self.dev_build("--with-sdk", sdk=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("zig-agentcore:archive", recorded)
+        self.assertIn("--sdk", argv)
+        code, err, argv, _, recorded = self.dev_build("--with-sdk", "--no-sdk", sdk=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("zig-agentcore:archive", recorded)
+        self.assertNotIn("--sdk", argv)
+        bundle = self.sdk_bundle()
+        code, err, argv, _, recorded = self.dev_build("--sdk", str(bundle), sdk=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("zig-agentcore:archive", recorded)
+        self.assertEqual(argv[argv.index("--sdk") + 1], str(bundle))
+
+    def test_help_names_the_sdk_options(self):
+        completed = subprocess.run(["/bin/sh", str(INSTALL_SH), "--help"], capture_output=True, text=True, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        for option in ("--sdk ARCHIVE|DIR", "--with-sdk", "--no-sdk"):
+            self.assertIn(option, completed.stdout)
+
     def test_a_dev_build_writes_its_output_to_a_log_and_prints_one_line_a_step(self):
         for shell in posix_shells():
             with self.subTest(shell=shell):
@@ -878,7 +925,7 @@ class InstallShTest(unittest.TestCase):
         for cargo in (False, True):
             with self.subTest(cargo=cargo):
                 fixture, outside, stage, keep = self.staged_elsewhere("the stage is a symlink", cargo=cargo)
-                code, err, argv, _, recorded = self.dev_build(tui=True, cargo=cargo, fixture=fixture, sdk=True)
+                code, err, argv, _, recorded = self.dev_build("--with-sdk", tui=True, cargo=cargo, fixture=fixture, sdk=True)
                 self.assertEqual(code, 0, err)
                 self.assertEqual(keep.read_text(encoding="utf-8"), "kept\n")
                 self.assertEqual(sorted(str(path.relative_to(outside)) for path in outside.rglob("*")), ["sdk", "sdk/keep"])

@@ -76,6 +76,15 @@ class ContractTest(unittest.TestCase):
                 self.assertEqual(ctypes.sizeof(kind), int(width), name + "." + field)
 
 
+class MissingLibraryTest(unittest.TestCase):
+    def test_a_missing_library_names_how_to_install_the_sdk_again(self):
+        with self.assertRaises(FileNotFoundError) as caught:
+            n.load(str(ROOT / "missing" / "libmetask_agentcore.so"))
+        message = str(caught.exception)
+        for hint in ("METACODES_AGENTCORE_LIB", "scripts/install.sh --sdk <AgentCore bundle>", "--dev --with-sdk", "install.ps1 -Sdk <AgentCore bundle>"):
+            self.assertIn(hint, message)
+
+
 class SetRouteFixtureTest(unittest.TestCase):
     def test_the_web_search_set_route_request_matches_the_fixture(self):
         from metacodes import _client

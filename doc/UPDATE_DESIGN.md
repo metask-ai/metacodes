@@ -18,8 +18,9 @@ Goals:
     it was installed from. A development install is replaced by that release;
     `scripts/install.sh --dev` brings the development build back. `--release-base`
     names another base for one run and records nothing (§3, §15).
-- The prefix, the state root, the launcher and the SDK, if one is installed,
-  all stay as they are.
+- The prefix, the state root and the launcher stay as they are. An installed
+  SDK is refreshed when the release carries one; when it carries none, the
+  SDK is removed unless something still uses it (step 8).
 - Nothing new is trusted, and no install logic is written a second time. A
   release is checked the way `install.sh` checks it, and a checkout is built
   by `install.sh --dev`. Both are installed by the same `metacodes install`
@@ -63,7 +64,7 @@ metacodes [--state-dir DIR] update [--check] [--version X.Y.Z]
 | `--release-base URL` | a releases base for this run only: `https://github.com/metask-ai/metacodes/releases` (the same `latest` and `download/<tag>/<asset>` layout), or CloudBase's `latest.txt` layout (§4.2 step 2, §14, §15). Nothing is recorded: the next update reads CloudBase again. `scripts/install.sh --release-base` downloads only from the releases-page layout |
 | `--pull` | refused (exit 2): a checkout is rebuilt by its own `sh <checkout>/scripts/install.sh --dev` (§4.3) |
 | `--allow-downgrade` | let `--version` name an older release than the one installed (a development install is replaced without it, §4.3) |
-| `--no-sdk` | do not refresh the AgentCore SDK even though the install has one; the installed SDK stays |
+| `--no-sdk` | do not refresh or remove the AgentCore SDK even though the install has one; the installed SDK stays |
 | `--ignore-running` | update while sessions run from this install (§6). Refused on Windows |
 | `--verbose` | show the details. A release update otherwise prints only `metacodes <from> → <to>`, then `metacodes <to> is updated.` and `run: <command>` (and sessions left running); with `--verbose` it also prints the release base it checks, each download and its digest check, the TinyKG service it stops and repins, the installer's own output and the path of the changelog. A development install is replaced by the release and the update says so, with how to go back (§4.3). Passed on as `--verbose` only to an installer whose `--help` names it |
 | `--json` | one result document on stdout: `{action, source, from, to, prefix, origin, sdk, checked_only, stopped_services[], running_sessions[], sessions[], services[], notes[]}`; a failure prints `{action: "refused", error}`. `stopped_services` and `running_sessions` are what a real run did: the service pids it stopped and the sessions it left running (`--ignore-running`); they are always empty under `--check`. `sessions` and `services` are what `--check` found: the session pids that would refuse the update and the service pids a real run would stop; they are always empty without `--check` |
@@ -245,8 +246,11 @@ member, `update_source`, and only a development install writes it:
      which is required;
    - the SDK asset, only if `<prefix>/sdk/agentcore/manifest.json` exists and
      `--no-sdk` is absent: exactly one `metask-agentcore-*-<target.id>.<ext>`
-     entry. If there is none, warn and keep the installed SDK (the installer
-     replaces the SDK only when it is given `--sdk`). More than one is
+     entry. If there is none, the release carries no SDK: say so under
+     `--verbose`, and pass `--no-sdk` in step 8 when the staged unit's
+     `install --help` names it, so the installer removes the installed SDK
+     unless something still uses it ([INSTALL_DESIGN.md](INSTALL_DESIGN.md)
+     §4 step 4). A unit that does not name it keeps the SDK. More than one is
      refused as ambiguous.
 5. **Download** each asset into the run's staging directory. Hash it with
    SHA-256 while it streams. Bytes and time are capped (§5). On a mismatch,
@@ -267,12 +271,18 @@ member, `update_source`, and only a development install writes it:
    at the destination. The SDK bundle is checked the same way against its
    own manifest.
 8. **Delegate** to the staged unit's installer:
-   `<unit>/bin/metacodes install --prefix <prefix> --upgrade [--sdk <bundle>]
+   `<unit>/bin/metacodes install --prefix <prefix> --upgrade [--sdk <bundle> | --no-sdk]
    [--release-base <base>] [--allow-downgrade] [--verbose]`, with stdin
    closed and the environment inherited. Its output is captured and shown
    only when it fails, because the update prints its own two lines;
    `--verbose` relays it as it runs. `--verbose` is passed only with
    update's `--verbose` and only when the unit's `install --help` names it.
+   - **The SDK is removed one update late.** The installed version runs the
+     update and builds this command line, so a version that predates
+     `--no-sdk` never passes it: the update to the first version that knows
+     the option keeps the SDK, and the update after it removes it. An
+     install that is replaced with `scripts/install.sh` or `install.ps1`
+     removes it at once.
    - **No `--state-dir` and no `--shared-state`:** the installer keeps the
      recorded root (`install.zig` `previousStateRoot`), including the
      relative `state` that `scripts/install.sh` and `install.ps1` would
@@ -330,7 +340,7 @@ Zig.
 The cost is a cross-version contract. Every future release must accept
 `install --prefix --upgrade --sdk --allow-downgrade --release-base
 --checkout` with today's meaning, and every future `install.sh` must accept
-`--dev --source --prefix --no-link --no-sdk --allow-downgrade`.
+`--dev --source --prefix --no-link --no-sdk --with-sdk --allow-downgrade`.
 `apps/cli/tests/component/update_test.zig` asserts the first list against
 `install --help`, and `scripts/tests/test_install_scripts.py` asserts the
 second. The installer documentation names the contract, so removing a flag
