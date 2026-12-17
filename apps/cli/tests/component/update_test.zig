@@ -1374,34 +1374,53 @@ test "update: the real installer names every option update passes to a release u
     try testing.expect(std.mem.indexOf(u8, help.stdout, "  update") != null);
 }
 
-fn reuseInstall(env: *Env, home: []const u8, prefix: []const u8) ![]const u8 {
+fn reuseInstall(env: *Env, home: []const u8, prefix: []const u8, verbose: bool) ![]const u8 {
     const a = env.arena();
     const unit = try env.stage(.{ .version = "1.0.0" });
+    var first: std.Io.Writer.Allocating = .init(a);
+    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = prefix, .self_check = false, .home = home }, &first.writer);
     var log: std.Io.Writer.Allocating = .init(a);
-    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = prefix, .self_check = false, .home = home }, &log.writer);
-    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = prefix, .shared_state = true, .self_check = false, .home = home }, &log.writer);
+    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = prefix, .shared_state = true, .self_check = false, .home = home, .verbose = verbose }, &log.writer);
     return log.written();
 }
 
-test "install: a home state root with a sign-in and settings from earlier is named as reused when the install takes it over" {
-    var env: Env = undefined;
-    try env.init();
-    defer env.deinit();
+fn reuseNotices(log: []const u8) usize {
+    return std.mem.count(u8, log, "using the settings and sign-in already in ");
+}
+
+fn sharedRootWithSignIn(env: *Env) !struct { home: []const u8, shared: []const u8 } {
     const a = env.arena();
     const home = try std.fs.path.join(a, &.{ env.root, "home" });
     const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
     try std.Io.Dir.cwd().createDirPath(testing.io, shared);
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "auth.json" }), .data = "{}\n" });
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "config.json" }), .data = "{}\n" });
+    return .{ .home = home, .shared = shared };
+}
 
-    const log = try reuseInstall(&env, home, env.prefix);
-    try testing.expect(std.mem.indexOf(u8, log, "using the settings and sign-in already in ") != null);
-    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(a, "already in {s} (", .{shared})) != null);
-    try testing.expect(std.mem.indexOf(u8, log, "auth.json") != null);
-    try testing.expect(std.mem.indexOf(u8, log, "config.json") != null);
-    try testing.expect(std.mem.indexOf(u8, log, "which this install did not write") != null);
-    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(a, "--state-dir {s}\n", .{try std.fs.path.join(a, &.{ env.prefix, "state" })})) != null);
-    try testing.expectEqualStrings(shared, (try install.readRecord(a, testing.io, env.prefix)).state_root);
+test "install: a home state root with a sign-in and settings from earlier is named as reused in one line when the install takes it over" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try sharedRootWithSignIn(&env);
+
+    const log = try reuseInstall(&env, roots.home, env.prefix, false);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "using the settings and sign-in already in {s}\n", .{roots.shared}), log);
+    try testing.expectEqualStrings(roots.shared, (try install.readRecord(a, testing.io, env.prefix)).state_root);
+}
+
+test "install: a verbose install that takes over a home state root names the reused files and how to start over or keep its own state" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try sharedRootWithSignIn(&env);
+
+    const log = try reuseInstall(&env, roots.home, env.prefix, true);
+    try testing.expectEqual(@as(usize, 1), reuseNotices(log));
+    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(a, "using the settings and sign-in already in {s} (auth.json, config.json), which this install did not write. To start over, move that folder aside and run the installer again. To keep this install's own state instead, run it again with --state-dir {s}\n", .{ roots.shared, try std.fs.path.join(a, &.{ env.prefix, "state" }) })) != null);
+    try testing.expectEqualStrings(roots.shared, (try install.readRecord(a, testing.io, env.prefix)).state_root);
 }
 
 test "install: a clean home state root is taken over without a reuse notice" {
@@ -1412,7 +1431,7 @@ test "install: a clean home state root is taken over without a reuse notice" {
     const home = try std.fs.path.join(a, &.{ env.root, "home" });
     const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
 
-    const log = try reuseInstall(&env, home, env.prefix);
+    const log = try reuseInstall(&env, home, env.prefix, true);
     try testing.expect(std.mem.indexOf(u8, log, "already in ") == null);
     try testing.expect(std.mem.indexOf(u8, log, "--state-dir") == null);
     try testing.expectEqualStrings(shared, (try install.readRecord(a, testing.io, env.prefix)).state_root);
@@ -1435,8 +1454,9 @@ test "install: a rerun that finds an interrupted move's files in the shared root
     var first: std.Io.Writer.Allocating = .init(a);
     _ = try install.run(a, testing.io, unit.dir, .{ .prefix = env.prefix, .self_check = false, .home = home }, &first.writer);
     var log: std.Io.Writer.Allocating = .init(a);
-    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = env.prefix, .shared_state = true, .self_check = false, .home = home }, &log.writer);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "using the settings and sign-in already in {s} (auth.json), which this install did not write. To start over, move that folder aside and run the installer again. To keep this install's own state instead, run it again with --state-dir {s}\n", .{ shared, legacy }), log.written());
+    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = env.prefix, .shared_state = true, .self_check = false, .home = home, .verbose = true }, &log.writer);
+    try testing.expectEqual(@as(usize, 1), reuseNotices(log.written()));
+    try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(a, "using the settings and sign-in already in {s} (auth.json), which this install did not write. To start over, move that folder aside and run the installer again. To keep this install's own state instead, run it again with --state-dir {s}\n", .{ shared, legacy })) != null);
     try testing.expectEqualStrings(shared, (try install.readRecord(a, testing.io, env.prefix)).state_root);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ shared, ".metacodes-migration" }), .{}));
 }

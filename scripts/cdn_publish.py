@@ -707,17 +707,25 @@ def upload_downloads(version: str, bundle_root: Path, work: Path) -> None:
     fetched = work / "fetched"
     fetched.mkdir()
     for name in bundle_files(version):
-        url = f"{DOWNLOADS_BASE}/v{version}/{name}"
-        target = fetched / name
+        check_uploaded(f"{DOWNLOADS_BASE}/v{version}/{name}", fetched / name, sha256_file(vdir / name))
+
+
+def check_uploaded(url: str, target: Path, expected: str) -> None:
+    failure = f"{url} was not checked"
+    for attempt in range(VERIFY_ATTEMPTS):
+        if attempt:
+            time.sleep(VERIFY_DELAY_S)
         try:
             fetch(url, dest=target)
         except PublishError as error:
-            raise PublishError(f"phase 1 check failed: {error}; latest.txt was not changed") from None
+            failure = f"phase 1 check failed: {error}"
+            continue
+        if sha256_file(target) == expected:
+            return
         with target.open("rb") as handle:
-            if handle.read(1) == b"<":
-                raise PublishError(f"{url} answered with an HTML page; latest.txt was not changed")
-        if sha256_file(target) != sha256_file(vdir / name):
-            raise PublishError(f"{url} serves different bytes than the bundle; latest.txt was not changed")
+            html = handle.read(1) == b"<"
+        failure = f"{url} answered with an HTML page, not the uploaded file" if html else f"{url} serves different bytes than the bundle"
+    raise PublishError(f"{failure}, after {VERIFY_ATTEMPTS} tries; latest.txt was not changed")
 
 
 def verify_site(version: str, latest_text: str) -> None:
