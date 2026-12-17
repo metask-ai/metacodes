@@ -422,6 +422,10 @@ pub fn shipsBusybox(os: []const u8) bool {
     return std.mem.eql(u8, os, "linux") or std.mem.eql(u8, os, "windows");
 }
 
+pub fn shipsSandboxHelper(os: []const u8) bool {
+    return std.mem.eql(u8, os, "linux") or std.mem.eql(u8, os, "macos");
+}
+
 /// The whitelist for a target, sorted by path. `changelog_name` is
 /// `share/doc/CHANGELOG-<version>.md`, formatted by the caller into memory it
 /// owns; `include_license` is false only on the pre channel when the prefix
@@ -444,7 +448,6 @@ pub fn expectedFiles(
     var count: usize = 0;
     const fixed = [_][]const u8{
         if (is_windows) "bin/metacodes.exe" else "bin/metacodes",
-        if (is_windows) "bin/metacodes-fs-helper.exe" else "bin/metacodes-fs-helper",
         if (is_windows) "bin/metacodes-runner.exe" else "bin/metacodes-runner",
         if (is_windows) "bin/rg.exe" else "bin/rg",
         formal,
@@ -470,6 +473,10 @@ pub fn expectedFiles(
     }
     for (lean_runtime_licenses) |path| {
         buffer[count] = path;
+        count += 1;
+    }
+    if (shipsSandboxHelper(os)) {
+        buffer[count] = "bin/metacodes-fs-helper";
         count += 1;
     }
     if (shipsBusybox(os)) {
@@ -675,13 +682,16 @@ test "a valid stable manifest passes every validator" {
     try validateManifest(validManifest(&components, &linux_files), expectedStable(), linuxExpectedPaths(&buffer, &storage));
 }
 
-test "a valid Windows manifest names the .exe files and their sidecars" {
-    var files: [linux_files.len]FileEntry = undefined;
-    for (linux_files, 0..) |file, index| {
+test "a valid Windows manifest names the .exe files and their sidecars and no sandbox helper" {
+    var files: [linux_files.len - 1]FileEntry = undefined;
+    var count: usize = 0;
+    for (linux_files) |file| {
+        if (std.mem.eql(u8, file.path, "bin/metacodes-fs-helper")) continue;
+        const index = count;
+        count += 1;
         files[index] = file;
         const renames = [_][2][]const u8{
             .{ "bin/metacodes", "bin/metacodes.exe" },
-            .{ "bin/metacodes-fs-helper", "bin/metacodes-fs-helper.exe" },
             .{ "bin/metacodes-runner", "bin/metacodes-runner.exe" },
             .{ "bin/rg", "bin/rg.exe" },
             .{ "bin/busybox", "bin/busybox.exe" },
@@ -721,6 +731,16 @@ test "a valid Windows manifest names the .exe files and their sidecars" {
     var buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var storage: PathStorage = undefined;
     try validateManifest(manifest, expected, expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, false, &buffer, &storage));
+    var with_helper: [linux_files.len]FileEntry = undefined;
+    @memcpy(with_helper[0..files.len], &files);
+    with_helper[files.len] = .{ .path = "bin/metacodes-fs-helper.exe", .sha256 = digest_a };
+    std.mem.sort(FileEntry, &with_helper, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+    manifest.files = &with_helper;
+    try testing.expectError(error.UnexpectedFile, validateManifest(manifest, expected, expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, false, &buffer, &storage)));
 }
 
 test "a valid pre manifest carries the commit as build metadata and no tag" {
@@ -1022,12 +1042,13 @@ test "the expected file list is sorted and target-specific" {
     var windows_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var windows_storage: PathStorage = undefined;
     const windows = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, false, &windows_buffer, &windows_storage);
+    try testing.expectEqual(MAX_EXPECTED_FILES - tui_files.len - 1, windows.len);
     try testing.expectEqualStrings("bin/busybox.exe", windows[0]);
-    try testing.expectEqualStrings("bin/metacodes-fs-helper.exe", windows[1]);
-    try testing.expectEqualStrings("bin/metacodes-runner.exe", windows[2]);
-    try testing.expectEqualStrings("bin/metacodes.exe", windows[3]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe", windows[5]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json", windows[6]);
+    try testing.expectEqualStrings("bin/metacodes-runner.exe", windows[1]);
+    try testing.expectEqualStrings("bin/metacodes.exe", windows[2]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe", windows[4]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json", windows[5]);
+    for (windows) |path| try testing.expect(std.mem.indexOf(u8, path, "fs-helper") == null);
     try testing.expectEqualStrings("vendor/tinykg/tinykgd.exe", windows[windows.len - 2]);
     var macos_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var macos_storage: PathStorage = undefined;

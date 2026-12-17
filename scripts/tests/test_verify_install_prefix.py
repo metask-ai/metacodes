@@ -1,5 +1,6 @@
 """The default install carries the CLI, filesystem helper and pinned tools;
 `verify_install_prefix.py` checks the complete prefix in CI."""
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -52,6 +53,32 @@ def release_report(root, **overrides):
     return {"checks": checks}
 
 
+def elf_image(section_names):
+    names = [".shstrtab", *section_names]
+    table = b"\0"
+    name_offsets = []
+    for name in names:
+        name_offsets.append(len(table))
+        table += name.encode() + b"\0"
+    table += b"\0" * (-len(table) % 8)
+    section_offset = 64 + len(table)
+    header = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + struct.pack(
+        "<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, section_offset, 0, 64, 0, 0, 64, len(names) + 1, 1)
+    sections = b"\0" * 64 + struct.pack("<IIQQQQIIQQ", name_offsets[0], 3, 0, 0, 64, len(table), 0, 0, 1, 0)
+    for offset in name_offsets[1:]:
+        sections += struct.pack("<IIQQQQIIQQ", offset, 1, 0, 0, 0, 0, 0, 0, 1, 0)
+    return header + table + sections
+
+
+def macho_image(symbol_types):
+    symtab_offset = 32 + 24
+    symbols = b"".join(struct.pack("<IBBHQ", 1, kind, 1, 0, 0) for kind in symbol_types)
+    strings = b"\0_s\0"
+    header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+    command = struct.pack("<IIIIII", 2, 24, symtab_offset, len(symbol_types), symtab_offset + len(symbols), len(strings))
+    return header + command + symbols + strings
+
+
 class VerifyInstallPrefixTest(unittest.TestCase):
     def _make(self, names):
         directory = tempfile.TemporaryDirectory()
@@ -72,6 +99,26 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         (root / "bin/metacodes-fs-helper").unlink()
         self.assertEqual(check(root), ["missing: bin/metacodes-fs-helper"])
 
+    def test_an_elf_sandbox_helper_with_debug_sections_or_a_symbol_table_is_named(self):
+        root = self._make(DEFAULT_FILES)
+        helper = root / "bin/metacodes-fs-helper"
+        helper.write_bytes(elf_image((".text", ".rodata")))
+        self.assertEqual(check(root), [])
+        helper.write_bytes(elf_image((".text", ".debug_info", ".debug_line")))
+        self.assertEqual(check(root), ["unstripped: bin/metacodes-fs-helper"])
+        helper.write_bytes(elf_image((".text", ".symtab", ".strtab")))
+        self.assertEqual(check(root), ["unstripped: bin/metacodes-fs-helper"])
+
+    def test_a_mach_o_sandbox_helper_with_debugging_symbols_is_named(self):
+        root = self._make(DEFAULT_FILES)
+        helper = root / "bin/metacodes-fs-helper"
+        helper.write_bytes(macho_image((0x0F, 0x0E, 0x01)))
+        self.assertEqual(check(root), [])
+        helper.write_bytes(macho_image((0x64, 0x0E, 0x0F)))
+        self.assertEqual(check(root), ["unstripped: bin/metacodes-fs-helper"])
+        helper.write_bytes(macho_image((0x0F, 0x24)))
+        self.assertEqual(check(root), ["unstripped: bin/metacodes-fs-helper"])
+
     def test_prefix_without_vendored_ripgrep_is_accepted_only_when_asked(self):
         root = self._make(("bin/metacodes", "bin/metacodes-fs-helper", "bin/metacodes-runner", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.provenance.json"))
         self.assertIn("missing: bin/rg", check(root))
@@ -88,7 +135,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertEqual(check(root), ["unexpected: bin/busybox", "unexpected: share/licenses/busybox-LICENSE"])
 
     def test_a_windows_unit_ships_busybox_exe(self):
-        root = self._make(("bin/metacodes.exe", "bin/metacodes-fs-helper.exe", "bin/metacodes-runner.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
+        root = self._make(("bin/metacodes.exe", "bin/metacodes-runner.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
         self.assertEqual(check(root), ["missing: bin/busybox.exe", "missing: share/licenses/busybox-LICENSE"])
 
     def _make_in(self, root, names):
@@ -103,11 +150,14 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertIn("missing: vendor/tinykg/tinykg.provenance.json", findings)
         self.assertIn("unexpected: extra.txt", findings)
 
-    def test_windows_names(self):
-        root = self._make(("bin/metacodes.exe", "bin/metacodes-fs-helper.exe", "bin/metacodes-runner.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "bin/busybox.exe", "share/licenses/busybox-LICENSE", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
+    def test_windows_names_and_ships_no_sandbox_helper(self):
+        root = self._make(("bin/metacodes.exe", "bin/metacodes-runner.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "bin/busybox.exe", "share/licenses/busybox-LICENSE", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
         self.assertEqual(check(root), [])
+        self._make_in(root, ("bin/metacodes-fs-helper.exe",))
+        self.assertEqual(check(root), ["unexpected: bin/metacodes-fs-helper.exe"])
         (root / "bin/metacodes-fs-helper.exe").unlink()
-        self.assertEqual(check(root), ["missing: bin/metacodes-fs-helper.exe"])
+        self._make_in(root, ("bin/metacodes-fs-helper",))
+        self.assertEqual(check(root), ["unexpected: bin/metacodes-fs-helper"])
 
     def test_a_missing_ripgrep_is_named(self):
         root = self._make(DEFAULT_FILES)
@@ -183,12 +233,13 @@ class VerifyInstallPrefixTest(unittest.TestCase):
     def test_windows_release_prefix_names_exe_kernels_and_their_sidecars(self):
         renames = {
             "bin/metacodes": "bin/metacodes.exe", "bin/rg": "bin/rg.exe", "vendor/tinykg/tinykg": "vendor/tinykg/tinykg.exe",
-            "bin/metacodes-fs-helper": "bin/metacodes-fs-helper.exe",
             "bin/metacodes-runner": "bin/metacodes-runner.exe",
             "vendor/tinykg/tinykgd": "vendor/tinykg/tinykgd.exe",
         }
         files = []
         for name in RELEASE_FILES:
+            if name == "bin/metacodes-fs-helper":
+                continue
             name = renames.get(name, name)
             for stem in ("metacodes-formal-kernel", "metacodes-project-kernel"):
                 name = name.replace(f"libexec/metacodes/{stem}", f"libexec/metacodes/{stem}.exe")

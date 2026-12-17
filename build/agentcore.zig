@@ -20,7 +20,7 @@ pub const Inputs = struct {
     agentcore_strip: bool,
     core_mod: *std.Build.Module,
     test_harness_mod: *std.Build.Module,
-    sandbox_helper_exe: *std.Build.Step.Compile,
+    sandbox_helper_exe: ?*std.Build.Step.Compile,
     runner_exe: *std.Build.Step.Compile,
     http_status_gate_step: *std.Build.Step,
     tinykg: ?root.StagedTinyKg,
@@ -325,10 +325,10 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .implib_dir = .disabled,
         .dylib_symlinks = false,
     });
-    const install_agentcore_sandbox_helper = b.addInstallArtifact(sandbox_helper_exe, .{
+    const install_agentcore_sandbox_helper: ?*std.Build.Step.InstallArtifact = if (sandbox_helper_exe) |helper| b.addInstallArtifact(helper, .{
         .dest_dir = .{ .override = .{ .custom = b.fmt("{s}/bin", .{agentcore_bundle_rel}) } },
         .pdb_dir = .disabled,
-    });
+    }) else null;
     const install_agentcore_runner = b.addInstallArtifact(inputs.runner_exe, .{
         .dest_dir = .{ .override = .{ .custom = b.fmt("{s}/bin", .{agentcore_bundle_rel}) } },
         .pdb_dir = .disabled,
@@ -460,7 +460,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     manifest_cmd.step.dependOn(&agentcore_shared_gate_cmd.step);
     manifest_cmd.step.dependOn(installed_agentcore_lib_ready);
     manifest_cmd.step.dependOn(&install_agentcore_shared.step);
-    manifest_cmd.step.dependOn(&install_agentcore_sandbox_helper.step);
+    if (install_agentcore_sandbox_helper) |install| manifest_cmd.step.dependOn(&install.step);
     manifest_cmd.step.dependOn(&install_agentcore_runner.step);
     manifest_cmd.step.dependOn(runner_runtime_step);
     manifest_cmd.step.dependOn(&stage_agentcore_ripgrep.step);
