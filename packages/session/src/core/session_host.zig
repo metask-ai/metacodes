@@ -144,6 +144,7 @@ const idempotency_ledger = @import("metacodes-coding").core.idempotency_ledger;
 const permission_settings = @import("metacodes-guard").permission.settings;
 const model_tiers = @import("metacodes-ai").api.model_tiers;
 const model_availability = @import("metacodes-ai").api.model_availability;
+const AuthScheme = @import("metacodes-ai").provider.credential.AuthScheme;
 const model_name = @import("metacodes-base").api.model_name;
 const permission_mode = @import("metacodes-guard").permission.mode;
 const util_time = @import("metacodes-base").util.time;
@@ -1836,7 +1837,7 @@ pub const HostedSession = struct {
         switch (work.item) {
             // The copy `copyCommand` made in the arena: erased, not just freed.
             .command => |cmd| switch (cmd) {
-                .set_route => |route| secure.zero(@constCast(route.binding.api_key)),
+                .set_route => |route| eraseRoute(route.binding),
                 else => {},
             },
             else => {},
@@ -3189,7 +3190,7 @@ const HeldRoute = struct {
 
     fn deinit(self: *HeldRoute) void {
         // Allocated by `copyRoute`, so writable.
-        secure.zero(@constCast(self.route.api_key));
+        eraseRoute(self.route);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -3201,7 +3202,18 @@ fn copyRoute(a: std.mem.Allocator, route: agent_session.Route) error{OutOfMemory
     copy.api_key = try a.dupe(u8, route.api_key);
     copy.model = try a.dupe(u8, route.model);
     copy.base_url = if (route.base_url) |url| try a.dupe(u8, url) else null;
-    copy.auth_scheme = if (route.auth_scheme) |scheme| switch (scheme) {
+    copy.auth_scheme = try copyAuthScheme(a, route.auth_scheme);
+    copy.web_search = if (route.web_search) |backend| .{
+        .base_url = try a.dupe(u8, backend.base_url),
+        .model = if (backend.model) |name| try a.dupe(u8, name) else null,
+        .api_key = if (backend.api_key) |key| try a.dupe(u8, key) else null,
+        .auth_scheme = try copyAuthScheme(a, backend.auth_scheme),
+    } else null;
+    return copy;
+}
+
+fn copyAuthScheme(a: std.mem.Allocator, scheme: ?AuthScheme) error{OutOfMemory}!?AuthScheme {
+    return switch (scheme orelse return null) {
         .bearer => .bearer,
         .api_key_header => |name| .{ .api_key_header = try a.dupe(u8, name) },
         .signed_adapter => |name| .{ .signed_adapter = try a.dupe(u8, name) },
@@ -3209,8 +3221,12 @@ fn copyRoute(a: std.mem.Allocator, route: agent_session.Route) error{OutOfMemory
             .name = try a.dupe(u8, custom.name),
             .value_prefix = try a.dupe(u8, custom.value_prefix),
         } },
-    } else null;
-    return copy;
+    };
+}
+
+fn eraseRoute(route: agent_session.Route) void {
+    secure.zero(@constCast(route.api_key));
+    if (route.web_search) |backend| if (backend.api_key) |key| secure.zero(@constCast(key));
 }
 
 fn copyCommand(a: std.mem.Allocator, cmd: Command) error{OutOfMemory}!Command {

@@ -38,6 +38,10 @@ pub const SkillSourceProjection = protocol.SkillSourceProjection;
 pub const SkillSourceScope = protocol.SkillSourceScope;
 pub const McpCatalog = protocol.McpCatalog;
 pub const SessionDescription = protocol.SessionDescription;
+pub const SessionWebSearch = protocol.SessionWebSearch;
+pub const WebSearchCredential = protocol.WebSearchCredential;
+pub const WebSearchBackend = protocol.WebSearchBackend;
+pub const SetRouteRequest = protocol.SetRouteRequest;
 pub const PromptManifest = protocol.PromptManifest;
 pub const PromptManifestSection = protocol.PromptManifestSection;
 pub const PromptProfileSection = protocol.PromptProfileSection;
@@ -81,6 +85,7 @@ pub const decodeAuthImportResult = protocol.decodeAuthImportResult;
 pub const decodeGoalDocument = protocol.decodeGoalDocument;
 pub const encodeUiResponse = protocol.encodeUiResponse;
 pub const encodeSkillArguments = protocol.encodeSkillArguments;
+pub const encodeSetRouteRequest = protocol.encodeSetRouteRequest;
 
 comptime {
     if (protocol.MAX_SKILL_CATALOG_SKILLS_V1 != types.MAX_SKILL_CATALOG_SKILLS_V1 or

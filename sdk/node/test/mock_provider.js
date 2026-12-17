@@ -70,6 +70,22 @@ function openaiTextResponse(text) {
   return `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('')}data: [DONE]\n\n`;
 }
 
+function openaiToolResponse(name, input) {
+  const chunks = [
+    { choices: [{ index: 0, delta: { role: 'assistant', content: null, tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name, arguments: '' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: JSON.stringify(input) } }] } }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+  ];
+  return `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('')}data: [DONE]\n\n`;
+}
+
+function responsesTextResponse(text) {
+  return sse([
+    ['response.output_text.delta', { type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, delta: text }],
+    ['response.completed', { type: 'response.completed', response: { id: 'resp_1', status: 'completed', usage: { input_tokens: 11, output_tokens: 7 } } }],
+  ]);
+}
+
 function lastToolResult(body) {
   for (const message of [...(body.messages || [])].reverse()) {
     if (!Array.isArray(message.content)) continue;
@@ -103,7 +119,9 @@ async function startMockProvider(script) {
         return;
       }
       let payload;
-      if (request.url.endsWith('/chat/completions')) payload = openaiTextResponse(step[0] === 'text' ? step[1] : 'unsupported step');
+      if (request.url.endsWith('/chat/completions')) {
+        payload = step[0] === 'tool' ? openaiToolResponse(step[1], step[2]) : openaiTextResponse(step[0] === 'text' ? step[1] : 'unsupported step');
+      } else if (request.url.endsWith('/responses')) payload = responsesTextResponse(step[0] === 'text' ? step[1] : 'unsupported step');
       else if (step[0] === 'tool') payload = toolResponse(index, step[1], step[2]);
       else if (step[0] === 'echo') payload = textResponse(index, `saw: ${lastToolResult(body)}`);
       else if (step[0] === 'thinking_cut') payload = thinkingCutResponse(index, step[1]);
@@ -118,6 +136,7 @@ async function startMockProvider(script) {
     authorizations,
     baseUrl: `http://127.0.0.1:${server.address().port}/v1/messages`,
     openaiUrl: `http://127.0.0.1:${server.address().port}/v1/chat/completions`,
+    responsesUrl: `http://127.0.0.1:${server.address().port}/v1/responses`,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
