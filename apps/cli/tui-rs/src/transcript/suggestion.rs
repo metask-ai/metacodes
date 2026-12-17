@@ -3,6 +3,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::cell::Logical;
 use super::cell::Wrap;
+use crate::path_style::PathStyle;
 use crate::text::truncate_to_width;
 use crate::view::theme;
 
@@ -37,7 +38,7 @@ fn row(file: &str, cols: usize) -> Option<String> {
 }
 
 fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    PathStyle::HOST.file_name(path)
 }
 
 fn whole_escapes(quoted: &str, end: usize) -> usize {

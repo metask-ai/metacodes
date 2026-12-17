@@ -2,6 +2,7 @@ pub mod app;
 pub mod commands;
 pub mod composer;
 pub mod kernel;
+pub mod path_style;
 pub mod route;
 pub mod term;
 pub mod text;

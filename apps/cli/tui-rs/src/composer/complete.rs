@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use crate::path_style::PathStyle;
+
 pub use super::catalog::TABLE;
 
 pub const SLASH_MENU_MAX_ROWS: usize = 10;
@@ -277,7 +279,7 @@ fn path_candidates(cwd: &Path, raw: &str, path_start: usize) -> Completion {
     } else {
         inner
     };
-    let (dir, base) = match inner.rfind('/') {
+    let (dir, base) = match PathStyle::HOST.last_separator(inner) {
         Some(s) => (&inner[..=s], &inner[s + 1..]),
         None => ("", inner),
     };

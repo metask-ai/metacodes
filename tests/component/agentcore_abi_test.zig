@@ -29055,6 +29055,87 @@ test "L2 task tools: a finished background sub-agent stays in jobs.list across s
     try std.testing.expect(kept);
 }
 
+const Issue1557Outcome = struct {
+    first_status: u32,
+    first_stop: u32,
+    next_status: u32,
+    next_stop: u32,
+};
+
+fn runIssue1557(fixture: *AuthFixture, server: *harness.MockServer) !Issue1557Outcome {
+    const a = std.testing.allocator;
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const b_path = try std.fs.path.join(a, &.{ fixture.settings.root, "b.txt" });
+    defer a.free(b_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = b_path, .data = "beta" });
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("TaskOutput"), sdk.bytesView("TaskBatch"), sdk.bytesView("Read") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 6;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var result = std.mem.zeroes(wire.RunResultV1);
+    const first_status = fixture.api.session().runText(host.session, 1, sdk.bytesView("PARENT"), &options, &result, &diagnostic);
+    if (first_status != wire.STATUS_OK) std.debug.print("first run ({d}): {s}\n", .{ first_status, sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }) catch "" });
+    const first_stop = result.stop_reason_code;
+    result = std.mem.zeroes(wire.RunResultV1);
+    const next_status = fixture.api.session().runText(host.session, 2, sdk.bytesView("again"), &options, &result, &diagnostic);
+    return .{ .first_status = first_status, .first_stop = first_stop, .next_status = next_status, .next_stop = result.stop_reason_code };
+}
+
+test "L2 issue #1557: a foreground Task whose sub-agent calls Read leaves nothing staged, so the parent's next unknown tool is refused and the Session stays usable" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("toolu_sub", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\"}"),
+        teamToolSse("toolu_child_read", "Read", "{\\\"file_path\\\":\\\"b.txt\\\"}"),
+        FINAL_SSE,
+        teamToolSse("toolu_unknown", "NoSuchTool", "{}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const outcome = try runIssue1557(&fixture, server);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "not offered in this session") != null);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+}
+
+test "L2 issue #1557: a TaskBatch whose sub-agent calls Read leaves nothing staged, so the parent's next unknown tool is refused and the Session stays usable" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("toolu_sub", "TaskBatch", "{\\\"prompt_template\\\":\\\"CHILD {x}\\\",\\\"items\\\":[{\\\"x\\\":\\\"one\\\"}]}"),
+        teamToolSse("toolu_child_read", "Read", "{\\\"file_path\\\":\\\"b.txt\\\"}"),
+        FINAL_SSE,
+        teamToolSse("toolu_unknown", "NoSuchTool", "{}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const outcome = try runIssue1557(&fixture, server);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "not offered in this session") != null);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+}
+
 const BackgroundAskProbe = struct {
     server: *harness.MockServer,
     ui_calls: std.atomic.Value(u32) = .init(0),

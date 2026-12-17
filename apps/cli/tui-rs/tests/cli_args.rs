@@ -237,6 +237,7 @@ fn an_installed_binary_keeps_its_state_where_install_json_says() {
 
 #[test]
 fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_home() {
+    use metacodes_tui::kernel::HomeInputs;
     use metacodes_tui::kernel::StateRootError;
     use metacodes_tui::kernel::resolve_state_root;
     use std::path::Path;
@@ -246,7 +247,15 @@ fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_ho
     let exe = prefix.path().join("bin").join("metacodes-tui");
     let manifest = prefix.path().join("etc/metacodes/install.json");
     let resolve = |flag: Option<&str>, env, home| {
-        resolve_state_root(flag.map(Path::new), env, Some(&exe), home)
+        resolve_state_root(
+            flag.map(Path::new),
+            env,
+            Some(&exe),
+            HomeInputs {
+                home,
+                ..Default::default()
+            },
+        )
     };
     assert_eq!(
         resolve(Some("/f//"), some("/e"), some("/h")).map(PathBuf::into_os_string),
