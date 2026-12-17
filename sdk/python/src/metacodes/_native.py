@@ -888,7 +888,11 @@ def load(library: Optional[str] = None) -> Library:
         tried.append(str(path))
     raise FileNotFoundError(
         "AgentCore shared library not found. Install a wheel that bundles it, "
-        "install metacodes with its SDK, or set METACODES_AGENTCORE_LIB. Tried: "
+        "or set METACODES_AGENTCORE_LIB, or METACODES_AGENTCORE_SDK to an AgentCore bundle. "
+        "A metacodes install keeps the SDK under <prefix>/sdk/agentcore only when it is installed with one, "
+        "and an install or update without one removes it: install it again with "
+        "scripts/install.sh --sdk <AgentCore bundle> (or --dev --with-sdk from a checkout), "
+        "or install.ps1 -Sdk <AgentCore bundle> on Windows. Tried: "
         + ", ".join(tried)
     )
 

@@ -115,8 +115,11 @@ function loadNative(explicit) {
     tried.push(candidate);
   }
   const error = new Error(
-    'metacodes: AgentCore shared library not found. Set METACODES_AGENTCORE_LIB or install ' +
-      `metacodes with its SDK. Tried: ${tried.join(', ')}`,
+    'metacodes: AgentCore shared library not found. Set METACODES_AGENTCORE_LIB, or ' +
+      'METACODES_AGENTCORE_SDK to an AgentCore bundle. A metacodes install keeps the SDK under ' +
+      '<prefix>/sdk/agentcore only when it is installed with one, and an install or update without one ' +
+      'removes it: install it again with scripts/install.sh --sdk <AgentCore bundle> (or --dev --with-sdk ' +
+      `from a checkout), or install.ps1 -Sdk <AgentCore bundle> on Windows. Tried: ${tried.join(', ')}`,
   );
   error.code = 'LIBRARY_NOT_FOUND';
   throw error;

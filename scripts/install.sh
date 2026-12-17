@@ -86,7 +86,8 @@ has another set, such as an older development build's). Pass --state-dir
 Other installs keep their state root.
 
 An install without an SDK removes the one an earlier install left in
-<prefix>/sdk/agentcore, unless a link or a running process still uses it.
+<prefix>/sdk/agentcore, unless a link or a running process still uses it
+(--verbose says so); --sdk ARCHIVE|DIR installs one again.
 
 Once installed, `metacodes update` brings the install up to date from CloudBase
 (doc/UPDATE_DESIGN.md) and keeps the recorded state root, whatever it was

@@ -136,6 +136,81 @@ pub fn heldOpenByOthers(path: [*:0]const u8) error{ Unsupported, ScanFailed }!bo
     };
 }
 
+pub const Holder = struct {
+    pid: Pid,
+    path: []const u8,
+};
+
+pub fn openUnder(arena: std.mem.Allocator, io: std.Io, root: []const u8, files: []const [:0]const u8) Error!?Holder {
+    switch (native_os) {
+        .linux => return openUnderLinux(arena, io, root),
+        .macos, .windows => {
+            for (files) |file| {
+                if (try heldOpenByOthers(file)) return .{ .pid = 0, .path = file };
+            }
+            return null;
+        },
+        else => return error.Unsupported,
+    }
+}
+
+fn openUnderLinux(arena: std.mem.Allocator, io: std.Io, root: []const u8) Error!?Holder {
+    if (native_os != .linux) return error.ScanFailed;
+    const own: Pid = @intCast(std.c.getpid());
+    var proc = std.Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return error.ScanFailed;
+    defer proc.close(io);
+    var it = proc.iterate();
+    while (it.next(io) catch return error.ScanFailed) |entry| {
+        const pid = std.fmt.parseInt(Pid, entry.name, 10) catch continue;
+        if (pid == own) continue;
+        if (try linuxFdUnder(arena, io, pid, root)) |path| return .{ .pid = pid, .path = path };
+        if (try linuxMapUnder(arena, io, pid, root)) |path| return .{ .pid = pid, .path = path };
+    }
+    return null;
+}
+
+fn linuxFdUnder(arena: std.mem.Allocator, io: std.Io, pid: Pid, root: []const u8) Error!?[]const u8 {
+    var name_buf: [64]u8 = undefined;
+    const fd_path = std.fmt.bufPrint(&name_buf, "/proc/{d}/fd", .{pid}) catch return null;
+    var fds = std.Io.Dir.cwd().openDir(io, fd_path, .{ .iterate = true }) catch return null;
+    defer fds.close(io);
+    var it = fds.iterate();
+    while (it.next(io) catch return null) |fd| {
+        var target_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = fds.readLink(io, fd.name, &target_buf) catch continue;
+        const named = withoutDeletedSuffix(target_buf[0..n]);
+        if (isUnder(root, named)) return try arena.dupe(u8, named);
+    }
+    return null;
+}
+
+fn linuxMapUnder(arena: std.mem.Allocator, io: std.Io, pid: Pid, root: []const u8) Error!?[]const u8 {
+    _ = io;
+    var name_buf: [64]u8 = undefined;
+    const maps_path = std.fmt.bufPrintZ(&name_buf, "/proc/{d}/maps", .{pid}) catch return null;
+    const pfs = @import("fs.zig");
+    const fd = pfs.open(maps_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (fd < 0) return null;
+    defer pfs.close(fd);
+    const scratch = std.heap.page_allocator;
+    var maps: std.ArrayList(u8) = .empty;
+    defer maps.deinit(scratch);
+    var chunk: [16 * 1024]u8 = undefined;
+    while (maps.items.len < 64 << 20) {
+        const n = std.c.read(fd, &chunk, chunk.len);
+        if (n < 0) return null;
+        if (n == 0) break;
+        try maps.appendSlice(scratch, chunk[0..@intCast(n)]);
+    }
+    var lines = std.mem.splitScalar(u8, maps.items, '\n');
+    while (lines.next()) |line| {
+        const slash = std.mem.indexOfScalar(u8, line, '/') orelse continue;
+        const named = withoutDeletedSuffix(line[slash..]);
+        if (isUnder(root, named)) return try arena.dupe(u8, named);
+    }
+    return null;
+}
+
 fn heldOpenMacos(path: [*:0]const u8) error{ScanFailed}!bool {
     if (native_os != .macos) return error.ScanFailed;
     const own: c_int = std.c.getpid();

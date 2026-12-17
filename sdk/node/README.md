@@ -163,7 +163,10 @@ const session = runtime.session('…', {
 AgentCore library and ripgrep, which the `Grep` and `Glob` tools use even when
 another is on `PATH`, unless `RG_BIN` names a different one. The library is otherwise looked up through the
 `library` option, `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`,
-and the SDK of a metacodes install under `~/.local/opt/metacodes`.
+and the SDK of a metacodes install under `~/.local/opt/metacodes` or
+`metacodes-dev`, which holds one only when it was installed with
+`scripts/install.sh --sdk <AgentCore bundle>` or `--dev --with-sdk`; an install
+or update without one removes it.
 
 ## Building and testing
 

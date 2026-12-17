@@ -57,6 +57,19 @@ test('permission mode names map to their Revision 35 codes', () => {
   }
 });
 
+test('a missing library names how to install the SDK again', { skip }, () => {
+  const missing = path.join(os.tmpdir(), 'metacodes-missing', 'libmetask_agentcore.so');
+  const script = 'try { new (require(process.argv[1]).Runtime)({ library: process.argv[2] }); }'
+    + ' catch (error) { process.stdout.write(JSON.stringify({ code: error.code, message: error.message })); }';
+  const child = spawnSync(process.execPath, ['-e', script, path.join(__dirname, '..'), missing], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+  const error = JSON.parse(child.stdout);
+  assert.equal(error.code, 'LIBRARY_NOT_FOUND');
+  for (const hint of ['METACODES_AGENTCORE_LIB', 'scripts/install.sh --sdk <AgentCore bundle>', '--dev --with-sdk', 'install.ps1 -Sdk <AgentCore bundle>']) {
+    assert.ok(error.message.includes(hint), error.message);
+  }
+});
+
 test('shared permission names reach session creation and control', { skip }, (t) => {
   const root = workspace(t);
   const runtime = new metacodes.Runtime({ tools: [] });

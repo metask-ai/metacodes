@@ -698,13 +698,25 @@ jobs:
         run: |
           set -euo pipefail
           sdk="$RELEASE_WORK_DIR/installed/sdk/agentcore"
+          log="$RELEASE_WORK_DIR/drop-sdk.log"
           mkdir -p "$sdk/lib"
           printf library > "$sdk/lib/libagentcore.a"
           sum=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$sdk/lib/libagentcore.a")
           printf '{"name": "agentcore", "files": [{"path": "lib/libagentcore.a", "sha256": "%s"}]}\n' "$sum" > "$sdk/manifest.json"
-          sh scripts/install.sh --no-link --prefix "$RELEASE_WORK_DIR/installed" "$RELEASE_WORK_DIR/release-prefix" > "$RELEASE_WORK_DIR/drop-sdk.log" 2>&1 || { cat "$RELEASE_WORK_DIR/drop-sdk.log"; exit 1; }
-          cat "$RELEASE_WORK_DIR/drop-sdk.log"
-          grep -qF "removed the AgentCore SDK a previous install left in" "$RELEASE_WORK_DIR/drop-sdk.log"
+          reinstall() {
+            sh scripts/install.sh --no-link --verbose --prefix "$RELEASE_WORK_DIR/installed" "$RELEASE_WORK_DIR/release-prefix" > "$log" 2>&1 || { cat "$log"; exit 1; }
+            cat "$log"
+          }
+          python3 -c 'import mmap, sys, time; f = open(sys.argv[1], "rb"); m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ); f.close(); print("mapped", flush=True); time.sleep(300)' "$sdk/lib/libagentcore.a" > "$RELEASE_WORK_DIR/mapped.out" &
+          holder=$!
+          for _ in $(seq 100); do grep -q mapped "$RELEASE_WORK_DIR/mapped.out" && break; sleep 0.1; done
+          reinstall
+          kill "$holder"
+          wait "$holder" || true
+          grep -qF "kept the AgentCore SDK in" "$log"
+          test -f "$sdk/manifest.json"
+          reinstall
+          grep -qF "removed the AgentCore SDK a previous install left in" "$log"
           test ! -e "$RELEASE_WORK_DIR/installed/sdk"
       - name: Release bundle verifier self-test
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
@@ -1521,10 +1533,18 @@ jobs:
           [IO.File]::WriteAllText($lib, 'library')
           $sum = (Get-FileHash -Algorithm SHA256 -LiteralPath $lib).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText((Join-Path $sdk 'manifest.json'), "{`"name`": `"agentcore`", `"files`": [{`"path`": `"lib/libagentcore.a`", `"sha256`": `"$sum`"}]}")
-          $output = powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 (Join-Path $env:RELEASE_WORK_DIR 'release-prefix') -Prefix $prefix -NoPath 2>&1 | Out-String
-          $code = $LASTEXITCODE
-          Write-Output $output
-          if ($code -ne 0) { exit $code }
+          function Invoke-Reinstall {
+            $output = powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 (Join-Path $env:RELEASE_WORK_DIR 'release-prefix') -Prefix $prefix -NoPath -Verbose 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            Write-Host $output
+            if ($code -ne 0) { exit $code }
+            return $output
+          }
+          $held = [IO.File]::Open($lib, 'Open', 'Read', 'None')
+          try { $output = Invoke-Reinstall } finally { $held.Close() }
+          if ($output -notmatch 'kept the AgentCore SDK in') { throw 'the installer did not keep the SDK a process holds' }
+          if (-not (Test-Path -LiteralPath (Join-Path $sdk 'manifest.json'))) { throw 'the SDK a process holds was removed' }
+          $output = Invoke-Reinstall
           if ($output -notmatch 'removed the AgentCore SDK a previous install left in') { throw 'the installer did not report removing the SDK' }
           if (Test-Path -LiteralPath (Join-Path $prefix 'sdk')) { throw "$prefix\sdk is still there" }
       - name: Verify the shared state root of a standard Windows install

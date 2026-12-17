@@ -27,7 +27,8 @@ script to keep the install on the old root; afterwards
 %USERPROFILE%\.metacodes, or %HOME%\.metacodes when HOME is set). Other
 installs keep their state root.
 Without -Sdk, the SDK an earlier install left in <Prefix>\sdk\agentcore is
-removed, unless a link or a running process still uses it.
+removed, unless a link or a running process still uses it (-Verbose says so);
+-Sdk installs one again.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 metacodes-<version>-x86_64-windows-gnu.zip

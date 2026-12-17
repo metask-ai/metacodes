@@ -27,7 +27,7 @@ const root = @import("install_root");
 const install = root.install;
 
 const contract_help =
-    \\usage: metacodes install --prefix <dir> [--state-dir <dir>] [--sdk <agentcore-bundle-dir>]
+    \\usage: metacodes install --prefix <dir> [--state-dir <dir>] [--sdk <agentcore-bundle-dir> | --no-sdk]
     \\                         [--upgrade] [--allow-downgrade] [--force]
     \\                         [--release-base <url> | --checkout <dir>]
     \\
@@ -106,6 +106,8 @@ pub fn main(init: std.process.Init) !u8 {
             options.allow_downgrade = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
             options.verbose = true;
+        } else if (std.mem.eql(u8, arg, "--no-sdk")) {
+            options.sdk = .drop;
         } else if (i + 1 < a.len and std.mem.eql(u8, arg, "--prefix")) {
             i += 1;
             options.prefix = a[i];

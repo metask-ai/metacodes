@@ -119,14 +119,31 @@ run from an extracted release unit or one staged from source (`release:verify`):
    does not. The state root is never touched;
 4. with `--sdk`, replaces `<prefix>/sdk/agentcore/` with the AgentCore bundle,
    each file verified against that bundle's manifest. With `--no-sdk` it
-   removes the `<prefix>/sdk/agentcore/` an earlier install left and says so in
-   one line with the space freed, but only when nothing uses it: the folder
-   must be a real directory holding only the files its SDK manifest lists, none
-   of them a symlink or a file with another hard link, none open in another
-   process (`process_scan.heldOpenByOthers`), and no process may run an
-   executable from it (`process_scan.listUnder`). Otherwise it keeps the folder
-   and names the reason in one line. Without either option the SDK folder is
-   left as it is, which is how `metacodes update` keeps an installed SDK;
+   removes the `<prefix>/sdk/agentcore/` an earlier install left, but only
+   when nothing uses it: the folder must be a real directory holding only the
+   files its SDK manifest lists, none of them a symlink or a file with another
+   hard link, none open or mapped by another process, and no process may run
+   an executable from it (`process_scan.openUnder`, `process_scan.listUnder`).
+   On macOS a file counts as open when `proc_listpidspath` names a process; on
+   Linux one pass reads every process's `/proc/<pid>/fd` and
+   `/proc/<pid>/maps`, which cannot show another user's processes; on Windows
+   a file that cannot be opened without sharing is held. A project that only
+   builds against the SDK (a `path` dependency on its bindings, `-I`/`-L`
+   flags, `METACODES_AGENTCORE_SDK`) is not a use: nothing on disk says so, and
+   it fails at its next build. The removal first renames the folder to
+   `<prefix>/sdk/.agentcore-removing`, so `metacodes update` never sees half an
+   SDK; it unlinks the listed files that are still regular files with no other
+   hard link, never following a symlink, removes the emptied folders from the
+   deepest up, and removes `manifest.json` last. A file that appeared after the
+   check stays, and the folder is renamed back with only such files in it. An
+   install that finds `.agentcore-removing` from one that was cut short
+   finishes it first. Any error other than running out of memory keeps the
+   SDK, and the install goes on. Under `--verbose` one line says what was
+   removed and how much space it freed, with how to install the SDK again
+   (`scripts/install.sh --sdk <AgentCore bundle>`, `--dev --with-sdk` from a
+   checkout, `install.ps1 -Sdk <AgentCore bundle>`), or why the SDK was kept;
+   without `--verbose` nothing is printed. Without either option the SDK
+   folder is left as it is;
 5. with `--link`, writes a launcher script (POSIX `sh`, Windows `.cmd`) that
    `exec`s the installed executable. The name must be free or hold this
    install's own launcher (in any form `metacodes install` wrote); a symlink
