@@ -306,6 +306,13 @@ pub enum Key {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    Shown,
+    Resting,
+    Unfolded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Match {
     Whole,
     Scattered,
@@ -506,9 +513,34 @@ impl Picker {
     }
 
     pub fn rows(&self) -> Vec<Row> {
+        self.list(Listing::Shown)
+    }
+
+    pub fn resting_rows(&self) -> Vec<Row> {
+        self.list(Listing::Resting)
+    }
+
+    pub fn tallest_list(&self) -> usize {
+        let mut sites: BTreeMap<(&str, &str), Vec<Option<&str>>> = BTreeMap::new();
+        for offer in &self.offers {
+            let seen = sites.entry((&offer.provider, offer.key())).or_default();
+            if !seen.contains(&offer.region.as_deref()) {
+                seen.push(offer.region.as_deref());
+            }
+        }
+        let routes = sites
+            .values()
+            .map(Vec::len)
+            .filter(|&n| n >= 2)
+            .max()
+            .unwrap_or(0);
+        self.list(Listing::Unfolded).len() + routes
+    }
+
+    fn list(&self, listing: Listing) -> Vec<Row> {
         let mut out = Vec::new();
         let providers = self.providers();
-        if self.filter.is_empty() {
+        if listing != Listing::Shown || self.filter.is_empty() {
             for first in providers {
                 let start = out.len();
                 let provider = &self.offers[first].provider;
@@ -516,7 +548,7 @@ impl Picker {
                 if heading > 0 {
                     out.push(Row::Heading { offer: first });
                 }
-                self.model_rows(&mut out, provider, None);
+                self.model_rows(&mut out, provider, None, listing);
                 if out.len() == start + heading {
                     out.truncate(start);
                 }
@@ -534,8 +566,8 @@ impl Picker {
                 if heading > 0 {
                     out.push(Row::Heading { offer: first });
                 }
-                self.model_rows(&mut out, provider, Some(Match::Whole));
-                self.model_rows(&mut out, provider, Some(Match::Scattered));
+                self.model_rows(&mut out, provider, Some(Match::Whole), listing);
+                self.model_rows(&mut out, provider, Some(Match::Scattered), listing);
                 if out.len() == start + heading {
                     out.truncate(start);
                 }
@@ -566,10 +598,18 @@ impl Picker {
         out
     }
 
-    fn model_rows(&self, out: &mut Vec<Row>, provider: &str, tier: Option<Match>) {
+    fn model_rows(
+        &self,
+        out: &mut Vec<Row>,
+        provider: &str,
+        tier: Option<Match>,
+        listing: Listing,
+    ) {
         let start = out.len();
         for (index, offer) in self.offers.iter().enumerate() {
-            if offer.provider != provider || !self.matches_offer(offer) {
+            if offer.provider != provider
+                || (listing == Listing::Shown && !self.matches_offer(offer))
+            {
                 continue;
             }
             let key = offer.key();
@@ -600,8 +640,11 @@ impl Picker {
                 current,
             });
         }
-        if tier.is_none() && self.filter.is_empty() {
-            self.fold_long_list(out, start);
+        if tier.is_none() && (listing != Listing::Shown || self.filter.is_empty()) {
+            self.fold_long_list(out, start, listing);
+        }
+        if listing != Listing::Shown {
+            return;
         }
         let Some((exp_provider, exp_key)) = &self.expanded else {
             return;
@@ -657,7 +700,7 @@ impl Picker {
         }
     }
 
-    fn fold_long_list(&self, out: &mut Vec<Row>, start: usize) {
+    fn fold_long_list(&self, out: &mut Vec<Row>, start: usize, listing: Listing) {
         let models: Vec<Row> = out[start..].to_vec();
         if models.len() <= LONG_LIST {
             return;
@@ -687,7 +730,11 @@ impl Picker {
         }
         let first = offer_of(&models[0]);
         let provider = &self.offers[first].provider;
-        let open = self.open_more.as_deref() == Some(provider.as_str());
+        let open = match listing {
+            Listing::Shown => self.open_more.as_deref() == Some(provider.as_str()),
+            Listing::Resting => false,
+            Listing::Unfolded => true,
+        };
         out.truncate(start);
         out.extend(shown);
         out.push(Row::More {
