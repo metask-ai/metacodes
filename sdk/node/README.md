@@ -135,6 +135,19 @@ another is on `PATH`, unless `RG_BIN` names a different one. The library is othe
 `library` option, `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`,
 and the SDK of a metacodes install under `~/.local/opt/metacodes`.
 
+## Linking AgentCore from C, Zig or Rust
+
+A packaged build also carries `prebuilds/<platform>-<arch>/agentcore/`, laid out
+as the AgentCore bundle: its `manifest.json`, the static library in `lib/`, the C
+header in `include/`, and the Zig and Rust bindings in `bindings/`. On npm it is
+in the platform package, such as `@metask-labs/agentcore-linux-x64`. A C host
+compiles with `-I agentcore/include` and links `agentcore/lib/libmetask_agentcore.a`
+(`metask_agentcore.lib` on Windows), the system libraries the manifest's `link`
+names, and the C runtime, which on glibc includes `-lm`. A Zig host depends on
+`agentcore/bindings/zig` by path, a Rust host on `agentcore/bindings/rust`; both
+find the rest of `agentcore/` themselves. The manifest describes the whole
+bundle, so it also lists files this package leaves out.
+
 ## Building and testing
 
 ```sh
@@ -144,9 +157,9 @@ node --test sdk/node/test/metacodes.test.js
 ```
 
 `scripts/build.js` compiles the addon with `zig cc` against the running Node's
-own headers (`NODE_INCLUDE_DIR` overrides) and copies the bundle's library and
-ripgrep beside it. The tests drive the real library against a scripted local
-mock provider; no network, no API key.
+own headers (`NODE_INCLUDE_DIR` overrides), copies the bundle's library and
+ripgrep beside it, and stages `agentcore/`. The tests drive the real library
+against a scripted local mock provider; no network, no API key.
 
 ## Status
 
