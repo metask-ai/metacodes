@@ -195,14 +195,17 @@ empty `### Migration`.
   (#1558). A Write, Edit or NotebookEdit of `.ENV`, `.git\config`,
   `.GIT/config`, `sub\.git\HEAD`, `.SSH\id_rsa`, `.env.`, `.env `,
   `.env::$DATA` or `C:.env` asks, as `.env` and `.git/config` do;
-  `.docker/config.json` and `.kube/config` are protected for the first time; a
-  write through a symbolic link, a junction or a Windows short name into a
-  protected directory asks; and a write whose physical path cannot be worked
-  out asks too. The check reads the tool's own path argument after the tool's
-  own trimming and resolution, and `accept_edits` no longer treats
-  `" /etc/x"` as a file in the working directory. Deny and ask path rules
-  match both separators and any ASCII case on every platform; allow rules
-  still compare exactly outside Windows, so a differently spelled path asks.
+  `.docker/config.json` and `.kube/config` are protected for the first time.
+  Protected built-ins are checked against the tool's normalized argument and
+  the longest existing physical prefix. A write to a built-in protected target
+  through a symbolic link, junction or Windows short name asks; when the
+  physical path cannot be resolved, it also asks. On Windows, custom deny and
+  ask path rules currently match only the lexical path and do not follow links
+  (#1567). The check reads the tool's own path argument after the tool's own
+  trimming and resolution, and `accept_edits` no longer treats `" /etc/x"` as a
+  file in the working directory. Deny and ask path rules match both separators
+  and any ASCII case on every platform; allow rules still compare exactly
+  outside Windows, so a differently spelled path asks.
 
 ### Migration
 
@@ -287,11 +290,14 @@ empty `### Migration`.
   anything is revoked or removed.
 
 - Protected paths and path rules (#1558): deny and ask path rules now match
-  both separators and any ASCII case on every platform, so on Linux a deny
-  rule for `Write(secrets/**)` also matches `Secrets/x`.
-  `.docker/config.json` and `.kube/config` are protected for the first time,
-  and a write through a symbolic link into a protected directory, or one
-  whose physical path cannot be worked out, asks. A Host without
+  both separators and any ASCII case on every platform, so on Linux a deny rule
+  for `Write(secrets/**)` also matches `Secrets/x`. `.docker/config.json` and
+  `.kube/config` are protected for the first time. Protected built-ins are
+  checked against the tool's normalized argument and the longest existing
+  physical prefix. A write to a built-in protected target through a symbolic
+  link, junction or Windows short name asks; when the physical path cannot be
+  resolved, it also asks. On Windows, custom deny and ask path rules currently
+  match only the lexical path and do not follow links (#1567). A Host without
   `on_ui_request` sees these writes refused where they used to succeed.
 
 ## 0.22.0 — 2026-12-13
