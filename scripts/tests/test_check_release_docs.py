@@ -105,7 +105,7 @@ class ReleaseDocumentsTest(unittest.TestCase):
 
     def use_changelog_sections(self, version):
         (self.root / "build.zig.zon").write_text(f'.{{ .version = "{version}" }}\n', encoding="utf-8")
-        (self.root / "CHANGELOG.md").write_text(CHANGELOG, encoding="utf-8")
+        (self.root / "CHANGELOG.md").write_bytes(CHANGELOG.encode("utf-8"))
         self.manifest["files"][1]["section"] = "version"
         self.write_manifest()
         for stale in (self.prefix / "share/doc").glob("CHANGELOG-*"):
@@ -114,17 +114,17 @@ class ReleaseDocumentsTest(unittest.TestCase):
 
     def test_a_development_version_ships_only_the_unreleased_section(self):
         installed = self.use_changelog_sections("1.3.0-dev")
-        installed.write_text(UNRELEASED, encoding="utf-8")
+        installed.write_bytes(UNRELEASED.encode("utf-8"))
         self.assertEqual(checker.check(self.root, self.prefix), [])
-        installed.write_text(CHANGELOG, encoding="utf-8")
+        installed.write_bytes(CHANGELOG.encode("utf-8"))
         self.assertIn("installed document differs from CHANGELOG.md: share/doc/CHANGELOG-1.3.0-dev.md",
                       checker.check(self.root, self.prefix))
 
     def test_a_release_ships_only_its_own_section(self):
         installed = self.use_changelog_sections("1.2.3")
-        installed.write_text(RELEASED, encoding="utf-8")
+        installed.write_bytes(RELEASED.encode("utf-8"))
         self.assertEqual(checker.check(self.root, self.prefix), [])
-        installed.write_text(RELEASED + OLDER, encoding="utf-8")
+        installed.write_bytes((RELEASED + OLDER).encode("utf-8"))
         self.assertTrue(any("differs" in finding for finding in checker.check(self.root, self.prefix)))
 
     def test_a_version_without_its_section_is_refused(self):
@@ -132,7 +132,7 @@ class ReleaseDocumentsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CHANGELOG.md has no section for 1.2.4"):
             checker.check(self.root)
         self.use_changelog_sections("1.2.4-dev")
-        (self.root / "CHANGELOG.md").write_text(CHANGELOG.replace("## Unreleased\n", ""), encoding="utf-8")
+        (self.root / "CHANGELOG.md").write_bytes(CHANGELOG.replace("## Unreleased\n", "").encode("utf-8"))
         with self.assertRaisesRegex(ValueError, "CHANGELOG.md has no section for 1.2.4-dev"):
             checker.check(self.root)
 
