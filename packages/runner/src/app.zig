@@ -1459,6 +1459,7 @@ pub const App = struct {
             },
             .dialect_resolver = app_dialect_resolver,
             .limits = model_limits,
+            .request_overrides = buildOverridesFromConfig(config),
             .token_renewal = app.childTokenRenewal(),
         }) catch |err| blk: {
             @import("metacodes-internal").util.log.warn("agent", "agent_jobs registry init failed: {s}", .{@errorName(err)});
