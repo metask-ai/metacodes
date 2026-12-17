@@ -276,7 +276,9 @@ fn optional_arg_commands_add_a_space_on_tab_and_run_bare_on_enter() {
     typed(&mut d, "/mo");
     d.event(key(KeyCode::Tab));
     assert_eq!(d.state.composer.text(), "/mode ");
-    assert_eq!(menu_rows(&d).len(), 5, "{:?}", menu_rows(&d));
+    let rows = menu_rows(&d);
+    assert_eq!(rows.len(), 10, "{rows:?}");
+    assert_eq!(rows.iter().filter(|r| !r.is_empty()).count(), 5, "{rows:?}");
     assert!(texts(&d, CellKind::User).is_empty());
 
     d.state.composer.set_text("");
@@ -341,12 +343,12 @@ fn at_opens_the_file_menu_and_enter_inserts_the_selected_path() {
     let dir = project();
     let mut d = Driver::new("", 80, 24, dir.path());
     typed(&mut d, "look at @Car");
-    assert_eq!(menu_rows(&d), vec!["  + Cargo.lock", "  + Cargo.toml"]);
+    assert_eq!(menu_rows(&d), vec!["  + Cargo.lock", "  + Cargo.toml", ""]);
     d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Enter));
     assert_eq!(d.state.composer.text(), "look at @Cargo.toml");
     assert!(texts(&d, CellKind::User).is_empty());
-    assert!(menu_rows(&d).is_empty() || menu_rows(&d) == vec!["  + Cargo.toml"]);
+    assert_eq!(menu_rows(&d), vec!["  + Cargo.toml", "", ""]);
 }
 
 #[test]
