@@ -1355,6 +1355,47 @@ class PythonSdkTest(unittest.TestCase):
         self.assertTrue(all(value == "Bearer route-key" for value in provider.authorizations))
         self.assertIn("Zig is a systems language.", json.dumps(provider.requests[1]["messages"]))
 
+    def test_web_search_keeps_the_metask_dialect_and_catalog_of_a_route_with_a_kept_listing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="metacodes-py-metask-") as raw_tmp:
+            tmp = Path(raw_tmp).resolve()
+            script = "\n".join([
+                "import hashlib, json, os, sys, time",
+                "from pathlib import Path",
+                "if os.environ.get('METACODES_PY_SDK_TEST_INSTALLED') != '1':",
+                f"    sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})",
+                f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
+                "import metacodes",
+                "from mock_provider import MockProvider",
+                "with MockProvider([('text', 'one'), ('text', 'two')]) as provider:",
+                "    digest = hashlib.sha256(f'{provider.base_url}\\0authorization\\0Bearer test-key'.encode()).hexdigest()[:32]",
+                "    kept = Path(os.environ['METACODES_HOME']) / 'cache' / 'models' / f'{digest}.json'",
+                "    kept.parent.mkdir(parents=True)",
+                "    body = json.dumps({'data': [{'id': 'mock-model', 'max_tokens': 1234, 'max_input_tokens': 50000}]})",
+                "    kept.write_text(json.dumps({'schema_version': 1, 'fetched_at': int(time.time()), 'base_url': provider.base_url, 'body': body}))",
+                "    with metacodes.Runtime(tools=['WebSearch']) as runtime:",
+                "        for web_search in (None, metacodes.WebSearchBackend(provider.base_url)):",
+                "            session = runtime.session(",
+                "                'mock-model', base_url=provider.base_url, api_key='test-key',",
+                "                workspace=os.environ['TEST_WORKSPACE'], web_search=web_search,",
+                "            )",
+                "            assert session.describe()['max_tokens'] == 1234, web_search",
+                "            session.run('hello', max_turns=1)",
+                "            assert provider.requests[-1]['max_tokens'] == 1234, web_search",
+                "            session.close()",
+            ])
+            env = os.environ.copy()
+            env["METACODES_HOME"] = str(tmp / "state")
+            env["TEST_WORKSPACE"] = str(tmp)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+
     def test_web_search_options_are_checked_and_a_backend_that_needs_a_key_is_refused(self) -> None:
         base = {"provider": "openai", "base_url": "http://127.0.0.1:9/v1/chat/completions", "api_key": "test-key", "workspace": str(self.root)}
         with metacodes.Runtime(tools=["WebSearch"]) as runtime:

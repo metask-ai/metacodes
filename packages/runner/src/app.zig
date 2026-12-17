@@ -1939,7 +1939,12 @@ pub const App = struct {
             .env_path = (try app.credentialGuide(arena)).path,
             .metask_site_url = @import("metacodes-internal").core.auth.METASK_SITE_URL,
             .metask_signed_in = app.config.metask_oauth_selected,
+            .metask_sent_to_messages = app.sendsToMessages(),
         }, surface);
+    }
+
+    pub fn sendsToMessages(app: *const App) bool {
+        return app.config.provider_kind == .anthropic;
     }
 
     pub const CredentialGuide = struct {

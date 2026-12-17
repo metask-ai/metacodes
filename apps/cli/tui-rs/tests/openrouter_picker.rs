@@ -83,7 +83,7 @@ fn a_failed_download_at_start_is_noted_in_model_and_ctrl_r_fetches_it_again() {
     send(&mut d, "/model");
     let shown = screen(&d);
     assert!(
-        shown.contains("OpenRouter's model list did not download (no connection) · ctrl+r retries"),
+        shown.contains("ctrl+r retries · OpenRouter's model list did not download (no connection)"),
         "{shown}"
     );
     assert!(!shown.contains("Probe Alpha"), "{shown}");

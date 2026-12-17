@@ -715,7 +715,7 @@ fn shift_tab_cycles_default_accept_edits_and_bypass_during_a_reply_too() {
     assert_eq!(d.kernel.modes.last().unwrap(), "full_access");
     assert_eq!(
         d.rows().last().unwrap().split("  ").next().unwrap(),
-        " ⏵⏵ bypass permissions on (shift+tab to cycle)"
+        " ⏵⏵ full access on (shift+tab to cycle)"
     );
     d.event(key(KeyCode::BackTab));
     assert_eq!(d.state.info.permission_mode, "default");
@@ -858,7 +858,7 @@ fn shift_tab_pending_from_a_mode_shows_both_and_a_refusal_is_said() {
     d.event(key(KeyCode::BackTab));
     assert_eq!(
         d.rows().last().unwrap().split("  ").next().unwrap(),
-        " ⏵⏵ accept edits → bypass permissions once this turn ends · esc to interrupt"
+        " ⏵⏵ accept edits → full access once this turn ends · esc to interrupt"
     );
     d.kernel.refuse_mode = Some("InvalidArgument: unknown permission mode".into());
     d.event(key(KeyCode::BackTab));

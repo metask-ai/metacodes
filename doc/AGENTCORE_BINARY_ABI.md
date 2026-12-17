@@ -4775,8 +4775,9 @@ An unknown provider or protocol is `unknown_provider` or `unknown_protocol`.
 `header:<name>:<prefix>` or `signed:<adapter>` (`invalid_auth_scheme`
 otherwise); absent keeps the historical `authorization: Bearer` bytes.
 `dialect` is the vendor declaration of the route and its model,
-`{"route","model","request_profile"}`; absent declares none. A route without
-either sends the bytes it sent before.
+`{"route","model","request_profile"}`; absent declares none, except on a
+Metask route, which binds the `metask` dialect as at creation (below). A route
+without either sends the bytes it sent before.
 
 `web_search` gives the built-in `WebSearch` tool a search backend of its own;
 null or absent is none. `base_url` is the full Anthropic Messages endpoint
@@ -4826,9 +4827,12 @@ the tool list. A Session whose `base_url` matches the Metask gateway (the stored
 Metask sign-in's gateway, the Metask key gateway — including an Anthropic
 session with no `base_url`, which defaults to it — or a route with a stored
 Metask catalog) binds the `metask` dialect and loads its Metask catalog at
-creation without calling `set_route`; the catalog is refreshed before runs and
-on `set_route` when its generation changes, and cleared when leaving the
-`metask` dialect.
+creation without calling `set_route`. A `set_route` to such a route without
+`dialect` binds it by the same rule, so adding a search backend keeps the
+dialect and the catalog; a `dialect` the Host names is used as given. A Host
+that wants no dialect on such a route passes `"dialect":{}`, which clears the
+`metask` dialect and its catalog. The catalog is refreshed before runs and on `set_route` when its generation
+changes, and cleared when leaving the `metask` dialect.
 
 A route whose `base_url` is the model gateway of the stored Metask sign-in
 (`<state root>/oauth/metask.json`), given at `create` or by `set_route`, keeps
@@ -4841,6 +4845,31 @@ replays the request. The renewed pair is saved to the store. Only the
 sign-in's own token is replaced: a credential the Host passed that is not
 the stored access token is sent as it is, and a route on any other endpoint
 renews nothing.
+
+The same sign-in route on the Messages wire follows the gateway when a model
+moves off Messages (#1571). A Host may bind the route from the list kept on
+this machine (`list_offers` without `refresh`), so the list can be older than
+the gateway. When a model request of a Run is refused with the error code
+`unsupported_endpoint`, AgentCore asks the gateway for its current model list
+once (`GET <gateway>/v1/models`, kept as a `refresh` would keep it). If that
+list offers the model on Chat Completions and not on Messages, the request is
+sent once more to the model's `<gateway>/v1/chat/completions`, the Run carries
+on there, a `notification` event says the session now sends the model to Chat
+Completions, and after the Run the Session's route is that Chat Completions
+route, with the Session's search backend (`web_search`) kept. A Session that
+offered WebSearch through Messages and has no search backend has no WebSearch
+there; the `notification` then says so and that a search backend brings it
+back. The Session moves to it even when the retry on Chat Completions fails;
+the Run then ends with that retry's refusal. The move is made inside AgentCore,
+not through `set_route`: nothing reports it to the Host except the
+`notification`, the durable-size and transcript records that `set_route`
+updates are not touched, and a Host that keeps its own copy of the route still
+holds the Messages one. A Host that calls `set_route` with that copy moves the
+Session back to Messages, and the next refusal moves it again. A list the
+gateway does not give, or a list that still offers the model on Messages, ends
+the Run with the refusal it got, as before; a Run retries at most once. A
+credential that is not the stored access token, a subagent's model, and every
+other route are never moved.
 
 `set_additional_directories` replaces the directories beside the workspace
 root that the Session may edit without asking (the CLI's `--add-dir` and
@@ -5029,7 +5058,9 @@ existing field allowlist.
 
 The seats run on the Session's model, route and credential, its permission
 rules, hooks and sandbox, and are offered their role's tools among the
-Session's built-ins. The Session owns the started run: `snapshot` reads its
+Session's built-ins. Their permission decisions go through the Session's own
+decider: a Run the host starts while the team works does not lend them its
+per-Run one. The Session owns the started run: `snapshot` reads its
 progress, and destroying the Session stops it, as leaving the CLI does
 (`metacodes --preview teamwork resume <run id> --approve` continues it). While a
 proposal is pending or a run is going, `update_permission_rules` and
