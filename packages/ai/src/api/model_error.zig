@@ -331,6 +331,12 @@ pub fn failureRejectsImage() bool {
     return error_class.isImageRejected(capture.failure.message.slice());
 }
 
+pub fn failureCode() ?[]const u8 {
+    const capture = active orelse return null;
+    if (!capture.has_failure) return null;
+    return capture.failure.code.optional();
+}
+
 pub fn rejectedImageMessage() ?[]const u8 {
     const capture = active orelse return null;
     if (!capture.has_failure or !capture.image_rejected) return null;
@@ -1110,6 +1116,19 @@ test "failureRejectsImage: only a 400 whose message is about an image" {
     noteResponseHead(500, null, null, "");
     noteHttpFailure(500, "{\"error\":{\"message\":\"image service down\"}}");
     try testing.expect(!failureRejectsImage());
+}
+
+test "failureCode: the upstream code of the failure in force, none outside a Run or after acceptance" {
+    try testing.expectEqual(@as(?[]const u8, null), failureCode());
+    var capture = Capture{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    try testing.expectEqual(@as(?[]const u8, null), failureCode());
+    noteResponseHead(400, null, null, "");
+    noteHttpFailure(400, "{\"error\":{\"code\":\"unsupported_endpoint\",\"message\":\"not served on /v1/messages\",\"type\":\"invalid_request_error\"}}");
+    try testing.expectEqualStrings("unsupported_endpoint", failureCode().?);
+    clearFailure();
+    try testing.expectEqual(@as(?[]const u8, null), failureCode());
 }
 
 test "a business code on a retryable status leaves retry guidance unknown" {
