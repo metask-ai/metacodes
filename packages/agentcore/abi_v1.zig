@@ -841,11 +841,7 @@ const RunResources = struct {
             .resolve_relative = true,
         }) catch return .deny;
         defer if (target) |*value| value.deinit(allocator);
-        const fallback: session_permission.Decision = if (identity.namespace == .builtin) .ask else switch (permission.effectiveMode()) {
-            .bypass_permissions, .bypass => .allow,
-            .dont_ask => .deny,
-            .default, .accept_edits, .auto, .prompt => .ask,
-        };
+        const fallback: session_permission.Decision = if (identity.namespace == .builtin) .ask else externalModeFallback(permission.effectiveMode());
         const result = self.facade.permission_state.decide(identity, .{ .arguments_digest = digest, .file_target = if (target) |value| value.digest else null }, explicit, .{ .decision = fallback, .source = .mode_fallback }) catch return .deny;
         if (identity.namespace == .builtin and result.source == .mode_fallback) return null;
         return switch (result.decision) {
@@ -8049,20 +8045,21 @@ fn loadMetaskCatalogForSession(
     return null;
 }
 
-fn bindsMetaskDialect(
+fn routeDialect(
     workspace_state_root: []const u8,
     provider_kind: core.types.ProviderKind,
     base_url: ?[]const u8,
     api_key: []const u8,
     oauth_gateway: bool,
-) bool {
-    if (oauth_gateway) return true;
+) session_route.Dialect {
+    const metask: session_route.Dialect = .{ .route = .metask };
+    if (oauth_gateway) return metask;
     const effective_base_url: ?[]const u8 = base_url orelse if (provider_kind == .anthropic) @import("metacodes-ai").provider.profiles.metask.BASE_URL else null;
-    if (@import("metacodes-ai").api.metask_listing.matchesKeyGateway(effective_base_url)) return true;
-    const route_base = effective_base_url orelse return false;
-    var loaded = loadMetaskCatalogForSession(workspace_state_root, route_base, api_key) orelse return false;
+    if (@import("metacodes-ai").api.metask_listing.matchesKeyGateway(effective_base_url)) return metask;
+    const route_base = effective_base_url orelse return .{};
+    var loaded = loadMetaskCatalogForSession(workspace_state_root, route_base, api_key) orelse return .{};
     loaded.deinit();
-    return true;
+    return metask;
 }
 
 fn sessionStateRoot(state_dir: []const u8) core.state_root.Error![]const u8 {
@@ -8232,14 +8229,13 @@ fn buildAbiSession(
     var workspace = config.workspace;
     if (workspace.state_root.len == 0) workspace.state_root = try sessionStateRoot(runtime_settings.stateDirectoryOverride());
     const oauth_gateway = usesMetaskGateway(workspace.state_root, config.base_url);
-    const metask_dialect = bindsMetaskDialect(workspace.state_root, config.provider_kind, config.base_url, config.api_key, oauth_gateway);
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
         .openai_protocol = openai_protocol,
         .api_key = config.api_key,
         .model = config.model,
         .base_url = config.base_url,
-        .dialect = if (metask_dialect) .{ .route = .metask } else .{},
+        .dialect = routeDialect(workspace.state_root, config.provider_kind, config.base_url, config.api_key, oauth_gateway),
         .token_renewal = metask_renewal.forRoute(config.base_url),
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
@@ -11164,20 +11160,21 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         return auth_login.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the route exceeds an AgentCore ABI v1 limit");
     const base_url = if (route.base_url) |url| (if (url.len == 0) null else url) else null;
     const web_search = try session_route.webSearchBackend(route, kind, protocol, base_url, failure);
+    const oauth_gateway = usesMetaskGateway(self.core_session.workspace.state_root, base_url);
     const projected = self.admitDurableReplacement(self.core_session.model.len, route.model.len) catch |err|
         return auth_login.refuse(failure, sessionMutationStatus(err), @errorName(err));
     try session_route.applyRoute(self.core_session, .{
         .provider_kind = kind,
         .openai_protocol = protocol,
         .auth_scheme = auth_scheme,
-        .dialect = route.dialect orelse .{},
+        .dialect = route.dialect orelse routeDialect(self.core_session.workspace.state_root, kind, base_url, route.api_key, oauth_gateway),
         .api_key = route.api_key,
         .model = route.model,
         .base_url = base_url,
         .token_renewal = metask_renewal.forRoute(base_url),
         .web_search = web_search,
     }, failure);
-    self.core_session.metask_ledger = usesMetaskGateway(self.core_session.workspace.state_root, base_url);
+    self.core_session.metask_ledger = oauth_gateway;
     self.syncMetaskCatalog(true);
     self.commitDurableReplacement(projected);
     self.setTranscriptModel(route.model);

@@ -287,11 +287,12 @@ fn the_picker_draws_rows_controls_and_keys() {
     );
     assert_eq!(lines[1], "  Search: ");
     assert_eq!(lines[2], format!("{}{}", " ".repeat(10), "─".repeat(24)));
-    assert_eq!(lines[3], "  metask");
-    assert!(lines[4].starts_with("  >* GLM-5"), "{lines:#?}");
-    assert!(lines[4].ends_with("  200K"), "{lines:#?}");
-    assert_eq!(lines[5], "   *   ├ cn");
-    assert_eq!(lines[6], "       └ global");
+    assert_eq!(lines[3], "");
+    assert_eq!(lines[4], "  metask");
+    assert!(lines[5].starts_with("  >* GLM-5"), "{lines:#?}");
+    assert!(lines[5].ends_with("  200K"), "{lines:#?}");
+    assert_eq!(lines[6], "   *   ├ cn");
+    assert_eq!(lines[7], "       └ global");
     let controls = lines
         .iter()
         .position(|l| l.starts_with("  Effort    ◀"))
@@ -321,17 +322,14 @@ fn the_picker_draws_rows_controls_and_keys() {
     assert_eq!(
         lines.last().unwrap(),
         &format!(
-            "  ↑/↓ navigate · ←/→ effort · enter select · tab scope · esc cancel{}1/6",
+            "  ↑/↓ navigate · enter select · tab scope · esc cancel · ←/→ effort{}1/6",
             " ".repeat(9)
         )
     );
     assert_eq!(lines.last().unwrap().width(), 79);
     let replying = text(&view::model_picker::lines(&p, 80, true));
-    assert_eq!(replying.len(), lines.len() + 1);
-    assert_eq!(
-        replying.last().unwrap(),
-        "  a change takes effect on the next turn"
-    );
+    assert_eq!(replying.len(), lines.len());
+    assert_eq!(replying[3], "  a change takes effect on the next turn");
     for _ in 0..4 {
         p.on_key(Key::Down);
     }
@@ -408,8 +406,8 @@ fn routes_open_only_where_the_site_differs_and_a_site_shows_its_route_in_use() {
         "one route per site, the one in use where there is one"
     );
     let lines = text(&view::model_picker::lines(&p, 80, false));
-    assert_eq!(lines[5], "   *   ├ cn");
-    assert_eq!(lines[6], "       └ global");
+    assert_eq!(lines[6], "   *   ├ cn");
+    assert_eq!(lines[7], "       └ global");
 }
 
 #[test]
@@ -475,10 +473,13 @@ fn slash_model_opens_the_picker_with_its_argument_as_the_filter() {
         .expect("a refused switch keeps the picker open");
     assert_eq!(
         p.notice.as_deref(),
-        Some("switch failed (NoCredential); the previous route is still active")
+        Some("previous route still active · switch failed: NoCredential")
     );
     let overlay = text(&view::overlay_lines(&d.state, 80).unwrap());
-    assert!(overlay[3].starts_with("  switch failed"), "{overlay:#?}");
+    assert_eq!(
+        overlay[3], "  previous route still active · switch failed: NoCredential",
+        "{overlay:#?}"
+    );
 }
 
 #[test]
@@ -571,7 +572,7 @@ fn a_scrolled_window_keeps_its_provider_heading_on_top() {
     assert_eq!(p.on_key(Key::Enter), Outcome::Redraw);
     p.on_key(Key::End);
     let lines = text(&view::model_picker::lines(&p, 80, false));
-    assert_eq!(lines[3], "  openrouter", "{lines:#?}");
+    assert_eq!(lines[4], "  openrouter", "{lines:#?}");
 }
 
 fn labels_long(p: &Picker) -> Vec<String> {
@@ -1618,7 +1619,7 @@ fn monochrome_and_no_color_render_without_color_dependency() {
                 assert!(screen.contains("Search:"), "{screen}");
                 assert!(
                     screen.contains(
-                        "^/v navigate | </> effort | enter select | tab scope | esc cancel"
+                        "^/v navigate | enter select | tab scope | esc cancel | </> effort"
                     ),
                     "{screen}"
                 );
@@ -1743,7 +1744,7 @@ fn replying_with_active_notice_fits_inside_80x24_without_clipping_footer() {
     assert!(d.state.is_generating());
     d.event(ctrl_o());
     d.state.picker.as_mut().unwrap().notice =
-        Some("switch failed (NoCredential); the previous route is still active".into());
+        Some("previous route still active · switch failed: NoCredential".into());
 
     let overlay = view::overlay_lines(&d.state, 80).unwrap();
     assert!(overlay.len() <= 23, "overlay too tall: {}", overlay.len());
@@ -1761,9 +1762,21 @@ fn replying_with_active_notice_fits_inside_80x24_without_clipping_footer() {
     assert!(screen.contains("↑/↓ navigate"), "{screen}");
     assert!(screen.contains("1/6"), "{screen}");
     assert!(
+        !screen.contains("a change takes effect on the next turn"),
+        "{screen}"
+    );
+
+    d.state.picker.as_mut().unwrap().notice = None;
+    let overlay = view::overlay_lines(&d.state, 80).unwrap();
+    assert!(overlay.len() <= 23, "overlay too tall: {}", overlay.len());
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| view::render(&d.state, f)).unwrap();
+    let screen = format!("{}", term.backend());
+    assert!(
         screen.contains("a change takes effect on the next turn"),
         "{screen}"
     );
+    assert!(screen.contains("1/6"), "{screen}");
 }
 
 fn mouse(kind: MouseEventKind, row: u16) -> Event {

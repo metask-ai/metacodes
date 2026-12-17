@@ -28,7 +28,7 @@ impl ListNote {
                 format!("{DISPLAY_NAME} refused the key · /login {PROVIDER}")
             }
             ListNote::Failed(failure) => format!(
-                "{DISPLAY_NAME}'s model list did not download ({}) · ctrl+r retries",
+                "ctrl+r retries · {DISPLAY_NAME}'s model list did not download ({})",
                 failure.text()
             ),
         }
