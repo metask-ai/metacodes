@@ -16,19 +16,19 @@ const UNKNOWN: &str =
 const MENU: [(&str, &str); 5] = [
     (
         "/mode default",
-        "Reads and read-only commands run; anything else asks first",
+        "Ordinary reads and read-only commands run; other calls normally ask; deny rules refuse",
     ),
     (
         "/mode accept edits",
-        "As default, plus edits inside the working directories run without asking",
+        "As default, plus ordinary edits inside the working directories run without asking",
     ),
     (
         "/mode full access",
-        "Runs everything; ask rules, protected files and keychain reads still ask",
+        "Runs without asking; deny rules refuse; ask rules, protected files and keychain reads still ask",
     ),
     (
         "/mode auto",
-        "As full access, but background sub-agents refuse MCP and host tools",
+        "As full access, except background sub-agents' MCP and host tool calls are refused; deny rules refuse; ask rules, protected files and keychain reads still ask",
     ),
     (
         "/mode allow rules only",
