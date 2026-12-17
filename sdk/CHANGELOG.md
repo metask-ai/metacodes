@@ -17,6 +17,13 @@ empty `### Migration`.
 
 ### Added
 
+- The Node package for each platform (`metacodes-node-*.tgz`, npm
+  `@metask-labs/agentcore-<platform>-<arch>`) also carries
+  `prebuilds/<platform>-<arch>/agentcore/`: the bundle's `manifest.json`, the
+  static library under `lib/`, `include/` and `bindings/`, laid out as in the
+  `metask-agentcore-*` bundle, so C, Zig and Rust hosts can link AgentCore from
+  the npm package. The package grows by about 6 MB compressed per platform.
+
 - With `defer_mcp_tools`, a compaction opens a new tool window: the deferred
   tools that `ToolSearch` returned or `CallTool` called before it are in the
   request's tools from the first request after it, within the 27,500-token

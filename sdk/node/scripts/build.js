@@ -97,7 +97,6 @@ if (bundle) {
   const manifest = JSON.parse(fs.readFileSync(path.join(bundle, 'manifest.json'), 'utf8'));
   const library = path.join(bundle, manifest.shared_library.path);
   fs.copyFileSync(library, path.join(out, path.basename(library)));
-  // agentcore/ is the bundle's layout for C, Zig and Rust hosts that link AgentCore in.
   const archive = `lib/${manifest.target.os === 'windows' ? 'metask_agentcore.lib' : 'libmetask_agentcore.a'}`;
   const native = manifest.files.map((file) => file.path).filter((rel) => /^(include|bindings)\//.test(rel));
   for (const rel of ['manifest.json', archive, ...native]) {
