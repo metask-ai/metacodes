@@ -129,7 +129,9 @@ paths.
 
 `--sdk` adds the
 AgentCore SDK under `<prefix>/sdk/agentcore/` (`include/metask/agentcore.h`,
-`lib/`, Zig and Rust bindings).
+`lib/`, Zig and Rust bindings). `install.sh --dev` builds and installs it only
+with `--with-sdk`. An install without an SDK removes the one an earlier install
+left there, unless a link or a running process still uses it.
 
 The scripts only unpack (and refuse a downgrade for a release up to 0.5.0,
 whose own install does not); the install is `bin/metacodes install` (`--help`

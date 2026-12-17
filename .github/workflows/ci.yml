@@ -692,6 +692,20 @@ jobs:
       - name: Install the release unit with scripts/install.sh
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         run: sh scripts/install.sh --no-link --prefix "$RELEASE_WORK_DIR/installed" "$RELEASE_WORK_DIR/release-prefix" && "$RELEASE_WORK_DIR/installed/bin/metacodes" doctor --strict
+      - name: An install without an SDK removes the SDK an earlier install left
+        if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RELEASE_WORK_DIR/installed/sdk/agentcore"
+          mkdir -p "$sdk/lib"
+          printf library > "$sdk/lib/libagentcore.a"
+          sum=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$sdk/lib/libagentcore.a")
+          printf '{"name": "agentcore", "files": [{"path": "lib/libagentcore.a", "sha256": "%s"}]}\n' "$sum" > "$sdk/manifest.json"
+          sh scripts/install.sh --no-link --prefix "$RELEASE_WORK_DIR/installed" "$RELEASE_WORK_DIR/release-prefix" > "$RELEASE_WORK_DIR/drop-sdk.log" 2>&1 || { cat "$RELEASE_WORK_DIR/drop-sdk.log"; exit 1; }
+          cat "$RELEASE_WORK_DIR/drop-sdk.log"
+          grep -qF "removed the AgentCore SDK a previous install left in" "$RELEASE_WORK_DIR/drop-sdk.log"
+          test ! -e "$RELEASE_WORK_DIR/installed/sdk"
       - name: Release bundle verifier self-test
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         run: python3 scripts/verify_release_bundle.py --self-test
@@ -1496,6 +1510,23 @@ jobs:
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 "%RELEASE_WORK_DIR%\release-prefix" -Prefix "%RELEASE_WORK_DIR%\installed" -NoPath && "%RELEASE_WORK_DIR%\installed\bin\metacodes.exe" doctor --strict
+      - name: An install without an SDK removes the SDK an earlier install left
+        if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RELEASE_WORK_DIR 'installed'
+          $sdk = Join-Path $prefix 'sdk\agentcore'
+          New-Item -ItemType Directory -Force -Path (Join-Path $sdk 'lib') | Out-Null
+          $lib = Join-Path $sdk 'lib\libagentcore.a'
+          [IO.File]::WriteAllText($lib, 'library')
+          $sum = (Get-FileHash -Algorithm SHA256 -LiteralPath $lib).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $sdk 'manifest.json'), "{`"name`": `"agentcore`", `"files`": [{`"path`": `"lib/libagentcore.a`", `"sha256`": `"$sum`"}]}")
+          $output = powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 (Join-Path $env:RELEASE_WORK_DIR 'release-prefix') -Prefix $prefix -NoPath 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Output $output
+          if ($code -ne 0) { exit $code }
+          if ($output -notmatch 'removed the AgentCore SDK a previous install left in') { throw 'the installer did not report removing the SDK' }
+          if (Test-Path -LiteralPath (Join-Path $prefix 'sdk')) { throw "$prefix\sdk is still there" }
       - name: Verify the shared state root of a standard Windows install
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: pwsh

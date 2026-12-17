@@ -330,7 +330,7 @@ Zig.
 The cost is a cross-version contract. Every future release must accept
 `install --prefix --upgrade --sdk --allow-downgrade --release-base
 --checkout` with today's meaning, and every future `install.sh` must accept
-`--dev --source --prefix --no-link --no-sdk --allow-downgrade`.
+`--dev --source --prefix --no-link --no-sdk --with-sdk --allow-downgrade`.
 `apps/cli/tests/component/update_test.zig` asserts the first list against
 `install --help`, and `scripts/tests/test_install_scripts.py` asserts the
 second. The installer documentation names the contract, so removing a flag

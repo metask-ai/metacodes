@@ -84,7 +84,7 @@ process-global resolution.
 
 ## 4. Installer
 
-`bin/metacodes install --prefix <dir> [--state-dir <dir>] [--sdk <bundle>]
+`bin/metacodes install --prefix <dir> [--state-dir <dir>] [--sdk <bundle> | --no-sdk]
 [--link <dir> [--link-name <name>]] [--upgrade] [--allow-downgrade] [--force]
 [--release-base <url> | --checkout <dir>]` (apps/cli/src/app/install.zig),
 run from an extracted release unit or one staged from source (`release:verify`):
@@ -118,7 +118,15 @@ run from an extracted release unit or one staged from source (`release:verify`):
    another version, removes the files the old manifest listed and the new one
    does not. The state root is never touched;
 4. with `--sdk`, replaces `<prefix>/sdk/agentcore/` with the AgentCore bundle,
-   each file verified against that bundle's manifest;
+   each file verified against that bundle's manifest. With `--no-sdk` it
+   removes the `<prefix>/sdk/agentcore/` an earlier install left and says so in
+   one line with the space freed, but only when nothing uses it: the folder
+   must be a real directory holding only the files its SDK manifest lists, none
+   of them a symlink or a file with another hard link, none open in another
+   process (`process_scan.heldOpenByOthers`), and no process may run an
+   executable from it (`process_scan.listUnder`). Otherwise it keeps the folder
+   and names the reason in one line. Without either option the SDK folder is
+   left as it is, which is how `metacodes update` keeps an installed SDK;
 5. with `--link`, writes a launcher script (POSIX `sh`, Windows `.cmd`) that
    `exec`s the installed executable. The name must be free or hold this
    install's own launcher (in any form `metacodes install` wrote); a symlink
@@ -292,14 +300,18 @@ existing authenticated home state directory.
   checked against the release's `metacodes-<tag>-SHA256SUMS`. AgentCore is
   released under its own `agentcore-vX.Y.Z` tags, so a release since then has
   no SDK and the install goes without one; `--sdk <archive>` installs one from
-  an AgentCore release. `--release-base` names a mirror with the same
+  an AgentCore release. An install that gets no SDK, from either script and
+  however the unit was obtained, passes `--no-sdk` to a unit whose
+  `install --help` names it, so the SDK an earlier install left is removed
+  (step 4). `--release-base` names a mirror with the same
   `download/<tag>/<asset>` layout. A unit whose manifest is not schema 2 (a
   release before the installer) is refused rather than executed: its
   executable would read `install` as a prompt;
 - **a checkout** (`--dev`, or `--source <dir>` when piped): kernels,
   `kernel_pins.py`, `agentcore:archive`, the Rust interface and
   `release:verify`, ReleaseSafe as release.yml builds them, into
-  `<checkout>/zig-out/dev-unit`. The Rust interface is built when `cargo` is
+  `<checkout>/zig-out/dev-unit`. The AgentCore SDK is installed with `--dev`
+  only when `--with-sdk` (or `--sdk <archive>`) asks for it. The Rust interface is built when `cargo` is
   on `PATH`: `apps/cli/tui-rs/scripts/release-build.sh` for the host's
   release target, against the AgentCore bundle just staged, into
   `<checkout>/zig-out/dev-unit-tui`, and `release:verify` takes it with

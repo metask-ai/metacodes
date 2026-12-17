@@ -111,7 +111,7 @@ pub fn main(init: std.process.Init) !u8 {
             options.prefix = a[i];
         } else if (i + 1 < a.len and std.mem.eql(u8, arg, "--sdk")) {
             i += 1;
-            options.sdk = a[i];
+            options.sdk = .{ .install = a[i] };
         } else if (i + 1 < a.len and std.mem.eql(u8, arg, "--release-base")) {
             i += 1;
             options.update_source = .{ .set = try root.release_source.parseBase(arena, a[i]) };

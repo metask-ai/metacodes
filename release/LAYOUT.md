@@ -48,7 +48,7 @@ metacodes-<version>-<target-id>/
 │   └── THIRD_PARTY_NOTICES.md          rendered by scripts/gen_third_party_notices.py
 ├── share/doc/
 │   ├── README.md                       the repository README
-│   └── CHANGELOG-<version>.md          the repository CHANGELOG at this version
+│   └── CHANGELOG-<version>.md          this version's section of the repository CHANGELOG
 └── manifest.json                       release/manifest.schema.json; not listed in its own files[]
 ```
 
