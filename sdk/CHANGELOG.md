@@ -15,6 +15,8 @@ empty `### Migration`.
 
 ## Unreleased
 
+## 0.23.0 — 2026-12-17
+
 ### Added
 
 - With `defer_mcp_tools`, a compaction opens a new tool window: the deferred
