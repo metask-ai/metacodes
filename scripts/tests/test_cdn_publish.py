@@ -777,6 +777,33 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(self.server.stale[f"downloads/metacodes/v{VERSION}/install.ps1"], 0)
         self.assertIn(f"version={VERSION}\n", self.live_latest())
 
+    def test_a_site_installer_that_starts_with_a_powershell_help_block_passes_live_verification(self) -> None:
+        (self.site / "metacodes" / "install.ps1").write_bytes(INSTALLERS["install.ps1"])
+        git(self.site, "commit", "-q", "-am", "site installer with a help block")
+        git(self.site, "push", "-q", "origin", "main")
+        self.seed_live_site()
+        code, _, err = self.publish()
+        self.assertEqual(code, 0, err)
+        self.assertEqual((self.fake_root / "site" / "metacodes" / "install.ps1").read_bytes()[:2], b"<#")
+        self.assertIn(f"version={VERSION}\n", self.live_latest())
+
+    def test_a_live_installer_that_stays_an_html_page_fails_live_verification(self) -> None:
+        original_deploy = cdn.deploy_site
+
+        def deploy_then_serve_a_page(site: Path) -> None:
+            original_deploy(site)
+            self.server.stale["site/metacodes/install.ps1"] = cdn.VERIFY_ATTEMPTS
+
+        with mock.patch.object(cdn, "deploy_site", deploy_then_serve_a_page):
+            code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn(
+            f"deployed, but live verification failed after {cdn.VERIFY_ATTEMPTS} tries: "
+            f"{cdn.LIVE_BASE}/install.ps1 answered with an HTML page, not the site checkout's metacodes/install.ps1",
+            err,
+        )
+        self.assertEqual(self.server.stale["site/metacodes/install.ps1"], 0)
+
     def test_dirty_site_is_refused_before_anything_is_uploaded(self) -> None:
         (self.site / "scratch.txt").write_text("left over\n", encoding="utf-8")
         code, _, err = self.publish()

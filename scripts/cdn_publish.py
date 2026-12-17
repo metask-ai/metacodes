@@ -728,7 +728,7 @@ def check_uploaded(url: str, target: Path, expected: str) -> None:
     raise PublishError(f"{failure}, after {VERIFY_ATTEMPTS} tries; latest.txt was not changed")
 
 
-def verify_site(version: str, latest_text: str) -> None:
+def verify_site(version: str, latest_text: str, site: Path) -> None:
     failure: Optional[PublishError] = None
     for attempt in range(VERIFY_ATTEMPTS):
         if attempt:
@@ -741,9 +741,11 @@ def verify_site(version: str, latest_text: str) -> None:
             if f'data-release="version">{version}<' not in index:
                 raise PublishError(f"the live homepage does not show {version}")
             for name in INSTALLERS:
-                body = fetch(f"{LIVE_BASE}/{name}")
-                if not body or body[:1] == b"<":
-                    raise PublishError(f"{LIVE_BASE}/{name} is not a script")
+                url = f"{LIVE_BASE}/{name}"
+                body = fetch(url)
+                if body != (site / "metacodes" / name).read_bytes():
+                    served = "answered with an HTML page" if body[:1] == b"<" else "serves different bytes"
+                    raise PublishError(f"{url} {served}, not the site checkout's metacodes/{name}")
             return
         except PublishError as error:
             failure = error
@@ -795,7 +797,7 @@ def publish(args: argparse.Namespace) -> int:
         check_monotonic(version, live_version(args.bootstrap), args.allow_rollback)
         commit_sha = apply_site(plan, version)
         deploy_site(site)
-        verify_site(version, latest_text)
+        verify_site(version, latest_text, site)
     print(f"published {version}: {DOWNLOADS_BASE}/v{version} verified; {LIVE_BASE}/latest.txt names {version}")
     if plan.changed or plan.resumed_branch:
         if plan.changed:

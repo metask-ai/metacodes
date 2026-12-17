@@ -326,7 +326,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .kept_split => try log.print("moving your settings, sign-in and sessions from {s} to {s} stopped part way, so each folder holds part of them; run the installer again to finish the move\n", .{ legacy_root, chosen_root }),
     }
     if (reused_entries.len > 0 and migration.adoptsHome()) {
-        if (detail == .verbose) {
+        if (detail != .brief) {
             try log.print("using the settings and sign-in already in {s} ({s}), which this install did not write. To start over, move that folder aside and run the installer again. To keep this install's own state instead, run it again with --state-dir {s}\n", .{ chosen_root, try std.mem.join(arena, ", ", reused_entries), legacy_root });
         } else {
             try log.print("using the settings and sign-in already in {s}\n", .{chosen_root});

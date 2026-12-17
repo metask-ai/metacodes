@@ -183,10 +183,10 @@ edited `models.toml`, is left alone and the install keeps `state`. When the
 install takes over a shared root that already holds a sign-in or settings
 this install did not write (an empty `<prefix>/state` is moved nowhere, so
 this is the usual case), the installer says in one line that it uses the
-settings and sign-in already in that root; with `--verbose` that line also
-names the files it will use, how to start over (move that folder aside and
-rerun), and the `--state-dir <prefix>/state` that keeps this install's own
-state instead.
+settings and sign-in already in that root; with `--verbose`, or for an
+install from a checkout, that line also names the files it will use, how
+to start over (move that folder aside and rerun), and the `--state-dir
+<prefix>/state` that keeps this install's own state instead.
 A failed rename undoes the renames before it, a replaced default
 `models.toml` included, and keeps `state` too, and so does an entry that
 could not be moved: when the merge leaves anything but disposable entries in
