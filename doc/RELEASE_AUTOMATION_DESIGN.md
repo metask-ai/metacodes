@@ -475,10 +475,11 @@ Add `on: push: tags: ["[0-9]+.[0-9]+.[0-9]+", "agentcore-v[0-9]+.[0-9]+.[0-9]+"]
 `doc/RELEASE_RUNNER.md` "Enabling the tag trigger") for tags a maintainer
 pushes by hand; stage B reaches the same workflow through `workflow_dispatch`.
 The matrix, the seven-point `release:verify`, the double-archive comparison and
-the `publish` job stay. `share/doc/CHANGELOG-<version>.md` is the whole
-`CHANGELOG.md` copied at stage time (`build.zig` release extras), so the cut's
-changelog rewrite imposes no parser contract on the bundle. Two changes to
-`publish`:
+the `publish` job stay. `share/doc/CHANGELOG-<version>.md` is the
+`## <version> — <date>` section of `CHANGELOG.md` (`## Unreleased` for an
+`X.Y.Z-dev` build), cut at stage time (`build.zig` release extras, selected by
+`"section": "version"` in `release/documents.json`), the same heading
+`scripts/release_notes.py` reads. Two changes to `publish`:
 
 - one event-aware pair of values replaces every `inputs.tag` use (today it
   appears in the concurrency group, both checkouts and the publish job, and is

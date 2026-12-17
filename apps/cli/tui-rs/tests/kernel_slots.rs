@@ -83,10 +83,21 @@ fn slot_commands_against_the_real_kernel() {
         );
         assert!(text.contains("\n  Permissions: default\n"), "{text}");
 
-        let (_, text) = run(&mut state, &mut kernel, "/mode acceptEdits");
-        assert_eq!(text, "permission mode → acceptEdits");
+        let (_, text) = run(&mut state, &mut kernel, "/mode Accept-Edits");
+        assert_eq!(text, "permission mode → accept edits");
+        assert_eq!(kernel.session_info().permission_mode, "accept_edits");
         let (_, text) = run(&mut state, &mut kernel, "/mode");
-        assert_eq!(text, "permission mode: acceptEdits");
+        assert_eq!(text, "permission mode: accept edits");
+        let (_, text) = run(&mut state, &mut kernel, "/mode allow rules only");
+        assert_eq!(text, "permission mode → allow rules only");
+        assert_eq!(kernel.session_info().permission_mode, "dont_ask");
+        let (_, text) = run(&mut state, &mut kernel, "/mode full access");
+        assert_eq!(text, "permission mode → full access");
+        assert_eq!(kernel.session_info().permission_mode, "full_access");
+        let (_, text) = run(&mut state, &mut kernel, "/status");
+        assert!(text.contains("\n  Permissions: full access\n"), "{text}");
+        let (_, text) = run(&mut state, &mut kernel, "/mode acceptEdits");
+        assert_eq!(text, "permission mode → accept edits");
 
         let (_, text) = run(&mut state, &mut kernel, "/effort high");
         assert_eq!(text, "reasoning effort set to high");

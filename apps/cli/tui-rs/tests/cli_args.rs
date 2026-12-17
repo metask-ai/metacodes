@@ -430,6 +430,25 @@ fn version_prints_the_zig_first_line_and_needs_no_state_root() {
 }
 
 #[test]
+fn the_permission_flag_does_not_take_the_mode_display_names() {
+    for name in [
+        "full-access",
+        "full_access",
+        "allow rules only",
+        "accept edits",
+    ] {
+        let (code, _, err) = run(&["--permission", name]);
+        assert_eq!(code, 2, "{name}");
+        assert_eq!(
+            err,
+            format!(
+                "error: invalid permission mode '{name}' (use --help to list supported flags)\n"
+            )
+        );
+    }
+}
+
+#[test]
 fn the_zig_name_for_the_permission_flag_is_accepted() {
     let (code, _, err) = run(&["--permission", "yolo"]);
     assert_eq!(code, 2);

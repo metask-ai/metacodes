@@ -585,17 +585,14 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                     .unwrap_or_else(|| state.info.permission_mode.clone()),
                 _ => state.info.permission_mode.clone(),
             };
-            let text = format!("permission mode: {}", super::reports::canonical_mode(&mode));
+            let text = format!("permission mode: {}", crate::permission_mode::title(&mode));
             result(state, CellKind::CommandResult, &text)
         }
         Ask::Mode(Some(mode)) => match outcome {
             Ok(_) => {
                 state.info.permission_mode = super::reports::internal_mode(&mode).to_string();
                 state.pending_mode = None;
-                let text = format!(
-                    "permission mode → {}",
-                    super::reports::canonical_mode(&mode)
-                );
+                let text = format!("permission mode → {}", crate::permission_mode::title(&mode));
                 result(state, CellKind::CommandResult, &text)
             }
             Err(err) => result(state, CellKind::ResultDanger, &err),

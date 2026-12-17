@@ -196,8 +196,10 @@ the `Grep` and `Glob` tools use that ripgrep, even when another is on `PATH`,
 unless `RG_BIN` names a different one.
 Otherwise the package looks, in order, at `Runtime(library=...)`,
 `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`, and the SDK of a
-metacodes install under `~/.local/opt/metacodes` (`scripts/install.sh`
-installs it). `metacodes.candidate_library_paths()` prints the list. The
+metacodes install under `~/.local/opt/metacodes` or `metacodes-dev`, which
+holds one only when it was installed with `scripts/install.sh --sdk <AgentCore
+bundle>` or `--dev --with-sdk`; an install or update without one removes it.
+`metacodes.candidate_library_paths()` prints the list. The
 package refuses any library whose ABI revision differs from the one it was
 written for (`metacodes.ABI_REVISION`).
 

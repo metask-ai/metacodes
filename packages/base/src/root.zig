@@ -54,6 +54,7 @@ pub const util = struct {
     pub const model = @import("util/model.zig");
     pub const path = @import("util/path.zig");
     pub const pricing = @import("util/pricing.zig");
+    pub const product_executable = @import("util/product_executable.zig");
     pub const permission_mode = @import("util/permission_mode.zig");
     pub const reasoning_effort = @import("util/reasoning_effort.zig");
     pub const secure = @import("util/secure.zig");

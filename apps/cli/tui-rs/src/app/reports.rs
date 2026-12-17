@@ -997,7 +997,10 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
             m.to_string()
         }
     };
-    out.plain(&format!("  Permissions: {}", canonical_mode(&mode)));
+    out.plain(&format!(
+        "  Permissions: {}",
+        crate::permission_mode::title(&mode)
+    ));
     out.plain(&format!(
         "  Skills:      {}",
         state.skill_count.unwrap_or(0)

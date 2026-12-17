@@ -942,20 +942,10 @@ fn wrap_words(line: &str, first: usize, rest: usize) -> Vec<Range<usize>> {
     rows
 }
 
-fn mode_title(mode: &str) -> &'static str {
-    match mode {
-        "accept_edits" => "accept edits",
-        "full_access" => "full access",
-        "dont_ask" => "don't ask",
-        "auto" => "auto mode",
+fn mode_title(mode: &str) -> &str {
+    match crate::permission_mode::find(mode) {
+        Some(found) if found.canonical != "default" => found.title(),
         _ => "",
-    }
-}
-
-fn mode_title_or_default(mode: &str) -> &'static str {
-    match mode_title(mode) {
-        "" => "default",
-        title => title,
     }
 }
 
@@ -1156,8 +1146,8 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
             let symbol = if title.is_empty() { "" } else { "⏵⏵ " };
             format!(
                 " {symbol}{} → {} once this turn ends",
-                mode_title_or_default(mode),
-                mode_title_or_default(next)
+                crate::permission_mode::title(mode),
+                crate::permission_mode::title(next)
             )
         }
         None => {

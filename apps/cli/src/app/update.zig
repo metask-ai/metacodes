@@ -391,7 +391,6 @@ fn runRelease(
     const target_id = if (measurement.manifest) |manifest| (if (manifest.target.id.len > 0) manifest.target.id else hostTargetId()) else hostTargetId();
     const want_sdk = measurement.sdk != null and !options.no_sdk;
     const assets = try release_fetch.selectAssets(arena, sums, plan.tag, target_id, want_sdk);
-    if (assets.sdk_missing) log.detail("release {s} carries no AgentCore SDK for {s}; the installed SDK stays", .{ plan.tag, target_id });
 
     const staging = try stagingDir(arena, io, update_dir);
     defer std.Io.Dir.cwd().deleteTree(io, staging) catch {};
@@ -410,9 +409,16 @@ fn runRelease(
     const exe_name = if (is_windows) "metacodes.exe" else "metacodes";
     const unit_exe = try std.fs.path.join(arena, &.{ unit_root, "bin", exe_name });
     const help = try commandHelp(arena, unit_exe, &.{ "install", "--help" });
+    const drops_sdk = assets.sdk_missing and std.mem.indexOf(u8, help, "--no-sdk") != null;
+    if (assets.sdk_missing) log.detail("release {s} carries no AgentCore SDK for {s}; {s}", .{
+        plan.tag,
+        target_id,
+        if (drops_sdk) "the installed SDK is removed unless something still uses it" else "the installed SDK stays",
+    });
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ unit_exe, "install", "--prefix", prefix, "--upgrade" });
     if (sdk_root) |root| try argv.appendSlice(arena, &.{ "--sdk", root });
+    if (drops_sdk) try argv.append(arena, "--no-sdk");
     if (install.isOlder(plan.tag, first_unrecorded_base_release) and std.mem.indexOf(u8, help, "--release-base") != null)
         try argv.appendSlice(arena, &.{ "--release-base", release_source.cloudbase_release_base });
     const older_than_installed = install.isOlder(plan.tag, installed);
