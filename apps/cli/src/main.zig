@@ -163,7 +163,7 @@ fn startKernel(input: process_startup.KernelStart) void {
         .enable_teams = if (input.session) |session| session.enable_teams else false,
         .progress_updates = if (input.session) |session| session.progress_updates else false,
         .telemetry_on = uses_session,
-        .kg_service_executable = if (uses_session) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
+        .kg_service_executable = if (uses_session) kernel_runtime.ownServiceExecutable(&exe_buf) else "",
     }) catch std.process.exit(2);
 }
 
