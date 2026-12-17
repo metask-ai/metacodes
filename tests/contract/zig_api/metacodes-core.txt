@@ -7464,7 +7464,7 @@ metacodes-core.kgd_server.Supervisor.response_deadline_ms: i64 = 0
 metacodes-core.kgd_server.Supervisor.stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false)
 metacodes-core.kgd_server.Supervisor.text_stale: bool = false
 metacodes-core.kgd_server.Supervisor.world_change: ?WorldChange = null
-metacodes-core.kgd_server.Supervisor.executable_marks: []FileMark = &.{}
+metacodes-core.kgd_server.Supervisor.executables: []WatchedExecutable = &.{}
 metacodes-core.kgd_server.Supervisor.port: fn port(self: *const Supervisor) u16
 metacodes-core.kgd_server.Supervisor.start: fn start(allocator: std.mem.Allocator, options: Options) Error!*Supervisor
 metacodes-core.kgd_server.Supervisor.deinit: fn deinit(self: *Supervisor) void

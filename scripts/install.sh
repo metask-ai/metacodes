@@ -390,7 +390,7 @@ existing_launcher() { # <prefix> <dir>
   echo "$found"
 }
 
-prefix_processes() { # <physical prefix>
+prefix_processes() {
   P="$1/"; export P
   ps -A -o pid= -o ppid= -o command= 2>/dev/null | awk '
     {
@@ -407,7 +407,7 @@ prefix_processes() { # <physical prefix>
     }'
 }
 
-stop_tinykg_service() { # <physical prefix> <prefix_processes output>
+stop_tinykg_service() {
   roots=$(printf '%s\n' "$2" | awk '$1 == "root" {print $2}' | tr '\n' ' ')
   service=$(printf '%s\n' "$2" | awk '$1 == "root" || $1 == "child" {print $2}' | tr '\n' ' ')
   [ -n "$service" ] || return 0

@@ -82,7 +82,6 @@ pub const WorldChange = enum {
 };
 
 const FileMark = struct {
-    path: []const u8,
     identity: pfs.FileIdentity,
     size: u64,
     modified_wall_ns: i128,
@@ -93,11 +92,14 @@ const FileMark = struct {
         @memcpy(buffer[0..path.len], path);
         buffer[path.len] = 0;
         const fd = pfs.openReadShared(&buffer);
-        if (fd < 0) return if (pfs.exists(&buffer)) error.Unreadable else error.Missing;
+        if (fd < 0) return switch (pfs.presence(&buffer)) {
+            .absent => error.Missing,
+            .present, .unknown => error.Unreadable,
+        };
         defer pfs.close(fd);
         const info = pfs.fileInfo(fd) catch return error.Unreadable;
         const identity = (pfs.regularFileIdentity(fd) catch return error.Unreadable) orelse return error.Missing;
-        return .{ .path = path, .identity = identity, .size = info.size, .modified_wall_ns = info.modified_wall_ns };
+        return .{ .identity = identity, .size = info.size, .modified_wall_ns = info.modified_wall_ns };
     }
 
     fn sameFile(self: FileMark, other: FileMark) bool {
@@ -108,12 +110,17 @@ const FileMark = struct {
     }
 };
 
-fn pathExists(path: []const u8) bool {
+const WatchedExecutable = struct {
+    path: []const u8,
+    mark: union(enum) { pending, taken: FileMark },
+};
+
+fn pathPresence(path: []const u8) pfs.Presence {
     var buffer: [std.fs.max_path_bytes:0]u8 = undefined;
-    if (path.len >= buffer.len) return false;
+    if (path.len >= buffer.len) return .unknown;
     @memcpy(buffer[0..path.len], path);
     buffer[path.len] = 0;
-    return pfs.exists(&buffer);
+    return pfs.presence(&buffer);
 }
 
 pub const Supervisor = struct {
@@ -142,7 +149,7 @@ pub const Supervisor = struct {
     /// and the accept loop is single-threaded.
     text_stale: bool = false,
     world_change: ?WorldChange = null,
-    executable_marks: []FileMark = &.{},
+    executables: []WatchedExecutable = &.{},
 
     pub fn port(self: *const Supervisor) u16 {
         return self.listener.port;
@@ -188,8 +195,8 @@ pub const Supervisor = struct {
         // A store that was never indexed (an upgraded or imported one) gets its
         // index before the first client can ask for it.
         if (self.text_stale) self.refreshTextIndex();
-        try self.markExecutables();
-        errdefer allocator.free(self.executable_marks);
+        try self.watchExecutables();
+        errdefer allocator.free(self.executables);
 
         self.listener = net.listenLoopback(options.port, 16) catch return Error.ListenFailed;
         log.info("kgd", "serving http://127.0.0.1:{d} store={s} build={s}", .{
@@ -203,7 +210,7 @@ pub const Supervisor = struct {
     pub fn deinit(self: *Supervisor) void {
         net.closeSocket(self.listener.sock);
         self.bridge.stop();
-        self.allocator.free(self.executable_marks);
+        self.allocator.free(self.executables);
         self.allocator.free(self.capabilities);
         self.identity.deinit();
         self.allocator.destroy(self);
@@ -254,38 +261,44 @@ pub const Supervisor = struct {
         }
     }
 
-    fn markExecutables(self: *Supervisor) Error!void {
-        const executables = self.options.watch.executables;
-        var marks: std.ArrayList(FileMark) = .empty;
-        errdefer marks.deinit(self.allocator);
-        for (executables) |path| {
-            const mark = FileMark.take(path) catch {
-                log.warn("kgd", "cannot read {s}; the service will not notice it being replaced", .{path});
-                continue;
-            };
-            marks.append(self.allocator, mark) catch return Error.OutOfMemory;
-        }
-        self.executable_marks = marks.toOwnedSlice(self.allocator) catch return Error.OutOfMemory;
-    }
-
-    fn observeWorld(self: *const Supervisor) ?WorldChange {
-        for (self.options.watch.required_paths) |path| {
-            if (!pathExists(path)) {
-                log.info("kgd", "{s} is gone; the service stops", .{path});
-                return .path_gone;
+    fn watchExecutables(self: *Supervisor) Error!void {
+        const paths = self.options.watch.executables;
+        const watched = self.allocator.alloc(WatchedExecutable, paths.len) catch return Error.OutOfMemory;
+        for (paths, watched) |path, *slot| {
+            slot.* = .{ .path = path, .mark = .pending };
+            if (FileMark.take(path)) |mark| {
+                slot.mark = .{ .taken = mark };
+            } else |_| {
+                log.warn("kgd", "cannot read {s} yet; it is marked at a later check", .{path});
             }
         }
-        for (self.executable_marks) |mark| {
-            const now = FileMark.take(mark.path) catch |err| switch (err) {
+        self.executables = watched;
+    }
+
+    fn observeWorld(self: *Supervisor) ?WorldChange {
+        for (self.options.watch.required_paths) |path| {
+            switch (pathPresence(path)) {
+                .present, .unknown => {},
+                .absent => {
+                    log.info("kgd", "{s} is gone; the service stops", .{path});
+                    return .path_gone;
+                },
+            }
+        }
+        for (self.executables) |*watched| {
+            const now = FileMark.take(watched.path) catch |err| switch (err) {
                 error.Unreadable => continue,
                 error.Missing => {
-                    log.info("kgd", "{s} was removed; the service stops", .{mark.path});
+                    log.info("kgd", "{s} was removed; the service stops", .{watched.path});
                     return .executable_changed;
                 },
             };
-            if (!mark.sameFile(now)) {
-                log.info("kgd", "{s} was replaced; the service stops", .{mark.path});
-                return .executable_changed;
+            switch (watched.mark) {
+                .pending => watched.mark = .{ .taken = now },
+                .taken => |mark| if (!mark.sameFile(now)) {
+                    log.info("kgd", "{s} was replaced; the service stops", .{watched.path});
+                    return .executable_changed;
+                },
             }
         }
         return null;

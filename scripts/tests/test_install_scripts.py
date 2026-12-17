@@ -204,9 +204,6 @@ class InstallShTest(unittest.TestCase):
         self.assertTrue(shared_session.is_file())
 
     def spawn_detached(self, script, *args):
-        """Starts `script` under bash in a process whose parent has already
-        exited, as a session's background service is, so nothing here leaves
-        it a zombie that still answers `kill -0`. Returns its pid."""
         pid_file = Path(tempfile.mkdtemp(dir=self.tmp, prefix="pid-")) / "pid"
         launcher = '"$@" </dev/null >/dev/null 2>&1 & echo $! > "$PID_FILE"'
         subprocess.run(
@@ -245,9 +242,6 @@ class InstallShTest(unittest.TestCase):
         self.fail(f"process {parent} started no child")
 
     def tinykg_service(self, prefix):
-        """A stand-in for this install's TinyKG service as `ps` shows it: the
-        `kgd` the prefix's executable runs, and the tinykgd it owns, which it
-        takes down when it gets TERM."""
         phys = prefix.resolve()
         script = (
             'exec -a "$1/bin/metacodes-runner --state-dir $1/state kgd" bash -c '

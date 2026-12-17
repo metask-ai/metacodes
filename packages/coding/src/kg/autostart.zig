@@ -284,12 +284,7 @@ pub fn wouldStart(kind: @import("client.zig").DegradedKind) bool {
 }
 
 pub fn productExecutable(path: []const u8) bool {
-    const base = if (builtin.os.tag == .windows) std.fs.path.basenameWindows(path) else std.fs.path.basenamePosix(path);
-    const stem = if (builtin.os.tag == .windows and base.len > 4 and std.ascii.eqlIgnoreCase(base[base.len - 4 ..], ".exe")) base[0 .. base.len - 4] else base;
-    for ([_][]const u8{ "metacodes", "metacodes-runner" }) |name| {
-        if (if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(stem, name) else std.mem.eql(u8, stem, name)) return true;
-    }
-    return false;
+    return @import("metacodes-base").util.product_executable.isProductExecutable(path);
 }
 
 fn enabled() bool {
@@ -513,19 +508,9 @@ test "kg autostart: METACODES_KG_AUTOSTART=0/false/off disables, anything else d
     for ([_][]const u8{ "1", "", "true", "on", "yes" }) |value| try testing.expect(!disables(value));
 }
 
-test "kg autostart: only metacodes and metacodes-runner are this product's executables" {
-    try testing.expect(productExecutable("/opt/metacodes/bin/metacodes"));
-    try testing.expect(productExecutable("/opt/metacodes/bin/metacodes-runner"));
-    try testing.expect(!productExecutable("/work/.zig-cache/o/0123/cc-test"));
-    try testing.expect(!productExecutable("/opt/metacodes/bin/metacodes-runner.old"));
-    try testing.expect(!productExecutable("/opt/metacodes/bin/metacodes-debug"));
-    if (builtin.os.tag == .windows) {
-        try testing.expect(productExecutable("C:\\Programs\\metacodes\\bin\\METACODES-RUNNER.EXE"));
-        try testing.expect(!productExecutable("C:\\work\\cc-test.exe"));
-    }
-}
+const StarterKind = enum { own_executable, host_wrapper };
 
-test "kg autostart: a binary that is not metacodes starts nothing for a configured state root" {
+fn startAttempted(kind: StarterKind) !bool {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -560,14 +545,27 @@ test "kg autostart: a binary that is not metacodes starts nothing for a configur
     defer a.free(config);
     _ = pfs.chmod(config.ptr, 0o600);
 
-    const starter = Autostart.create(a, root) orelse return error.SkipZigTest;
+    const wrapper = try std.fs.path.join(a, &.{ root, "missing", "host-wrapper" });
+    defer a.free(wrapper);
+    const starter = switch (kind) {
+        .own_executable => Autostart.create(a, root),
+        .host_wrapper => Autostart.createWithExecutable(a, root, wrapper),
+    } orelse return error.SkipZigTest;
     defer starter.destroy();
     try testing.expect(!productExecutable(starter.executable));
     const hook = starter.hook();
     try testing.expect(!hook.start(hook.ctx, .not_running));
     const service_log = try std.fs.path.join(a, &.{ root, "kg", "kgd.log" });
     defer a.free(service_log);
-    try testing.expect(!fileExists(a, service_log));
+    return fileExists(a, service_log);
+}
+
+test "kg autostart: a binary that is not metacodes starts nothing for a configured state root" {
+    try testing.expect(!try startAttempted(.own_executable));
+}
+
+test "kg autostart: a host's own wrapper executable is started whatever its name" {
+    try testing.expect(try startAttempted(.host_wrapper));
 }
 
 test "kg autostart: readiness costs no refused connect and hands the service no empty connection" {
