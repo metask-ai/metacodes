@@ -41,6 +41,7 @@ pub const SOCKET_POLL_SLICE_MS: u32 = 250;
 /// How long the accept loop waits for a connection before re-reading the stop
 /// flag. It bounds shutdown latency, nothing else.
 pub const ACCEPT_POLL_SLICE_MS: u32 = 200;
+pub const WATCH_INTERVAL_MS: u32 = 60_000;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 
 pub const Error = error{
@@ -66,7 +67,54 @@ pub const Options = struct {
     /// service passes a directory under the user's own home, and every
     /// component of it is validated to the filesystem root before use.
     staging_dir: []const u8,
+    watch: Watch = .{},
 };
+
+pub const Watch = struct {
+    required_paths: []const []const u8 = &.{},
+    executables: []const []const u8 = &.{},
+    interval_ms: u32 = WATCH_INTERVAL_MS,
+};
+
+pub const WorldChange = enum {
+    path_gone,
+    executable_changed,
+};
+
+const FileMark = struct {
+    path: []const u8,
+    identity: pfs.FileIdentity,
+    size: u64,
+    modified_wall_ns: i128,
+
+    fn take(path: []const u8) error{ Missing, Unreadable }!FileMark {
+        var buffer: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (path.len >= buffer.len) return error.Unreadable;
+        @memcpy(buffer[0..path.len], path);
+        buffer[path.len] = 0;
+        const fd = pfs.openReadShared(&buffer);
+        if (fd < 0) return if (pfs.exists(&buffer)) error.Unreadable else error.Missing;
+        defer pfs.close(fd);
+        const info = pfs.fileInfo(fd) catch return error.Unreadable;
+        const identity = (pfs.regularFileIdentity(fd) catch return error.Unreadable) orelse return error.Missing;
+        return .{ .path = path, .identity = identity, .size = info.size, .modified_wall_ns = info.modified_wall_ns };
+    }
+
+    fn sameFile(self: FileMark, other: FileMark) bool {
+        return self.identity.volume == other.identity.volume and
+            std.mem.eql(u8, &self.identity.id, &other.identity.id) and
+            self.size == other.size and
+            self.modified_wall_ns == other.modified_wall_ns;
+    }
+};
+
+fn pathExists(path: []const u8) bool {
+    var buffer: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (path.len >= buffer.len) return false;
+    @memcpy(buffer[0..path.len], path);
+    buffer[path.len] = 0;
+    return pfs.exists(&buffer);
+}
 
 pub const Supervisor = struct {
     allocator: std.mem.Allocator,
@@ -93,6 +141,8 @@ pub const Supervisor = struct {
     /// write fail. Read from `store-info` at start; only `handle*` touches it,
     /// and the accept loop is single-threaded.
     text_stale: bool = false,
+    world_change: ?WorldChange = null,
+    executable_marks: []FileMark = &.{},
 
     pub fn port(self: *const Supervisor) u16 {
         return self.listener.port;
@@ -138,6 +188,8 @@ pub const Supervisor = struct {
         // A store that was never indexed (an upgraded or imported one) gets its
         // index before the first client can ask for it.
         if (self.text_stale) self.refreshTextIndex();
+        try self.markExecutables();
+        errdefer allocator.free(self.executable_marks);
 
         self.listener = net.listenLoopback(options.port, 16) catch return Error.ListenFailed;
         log.info("kgd", "serving http://127.0.0.1:{d} store={s} build={s}", .{
@@ -151,6 +203,7 @@ pub const Supervisor = struct {
     pub fn deinit(self: *Supervisor) void {
         net.closeSocket(self.listener.sock);
         self.bridge.stop();
+        self.allocator.free(self.executable_marks);
         self.allocator.free(self.capabilities);
         self.identity.deinit();
         self.allocator.destroy(self);
@@ -168,8 +221,21 @@ pub const Supervisor = struct {
         return self.daemon_wedged;
     }
 
+    pub fn worldChanged(self: *const Supervisor) ?WorldChange {
+        return self.world_change;
+    }
+
     pub fn serveForever(self: *Supervisor) void {
+        const interval_ms: i64 = self.options.watch.interval_ms;
+        var next_watch_ms = time.nowMs() +| interval_ms;
         while (!self.stopping.load(.acquire)) {
+            if (time.nowMs() >= next_watch_ms) {
+                if (self.observeWorld()) |change| {
+                    self.world_change = change;
+                    return;
+                }
+                next_watch_ms = time.nowMs() +| interval_ms;
+            }
             // Bounded wait so `stop` is observed without a second wakeup
             // mechanism, and so a signal that interrupts the poll just
             // re-checks the flag.
@@ -186,6 +252,43 @@ pub const Supervisor = struct {
             net.setSendTimeoutMs(conn, SOCKET_TIMEOUT_MS);
             self.handle(conn);
         }
+    }
+
+    fn markExecutables(self: *Supervisor) Error!void {
+        const executables = self.options.watch.executables;
+        var marks: std.ArrayList(FileMark) = .empty;
+        errdefer marks.deinit(self.allocator);
+        for (executables) |path| {
+            const mark = FileMark.take(path) catch {
+                log.warn("kgd", "cannot read {s}; the service will not notice it being replaced", .{path});
+                continue;
+            };
+            marks.append(self.allocator, mark) catch return Error.OutOfMemory;
+        }
+        self.executable_marks = marks.toOwnedSlice(self.allocator) catch return Error.OutOfMemory;
+    }
+
+    fn observeWorld(self: *const Supervisor) ?WorldChange {
+        for (self.options.watch.required_paths) |path| {
+            if (!pathExists(path)) {
+                log.info("kgd", "{s} is gone; the service stops", .{path});
+                return .path_gone;
+            }
+        }
+        for (self.executable_marks) |mark| {
+            const now = FileMark.take(mark.path) catch |err| switch (err) {
+                error.Unreadable => continue,
+                error.Missing => {
+                    log.info("kgd", "{s} was removed; the service stops", .{mark.path});
+                    return .executable_changed;
+                },
+            };
+            if (!mark.sameFile(now)) {
+                log.info("kgd", "{s} was replaced; the service stops", .{mark.path});
+                return .executable_changed;
+            }
+        }
+        return null;
     }
 
     fn readStoreContract(self: *Supervisor) Error![64]u8 {

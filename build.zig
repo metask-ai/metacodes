@@ -327,6 +327,7 @@ pub fn addTestRunArtifact(
     // steps regardless, but state the doctrine here so a future caching change
     // cannot silently turn cached test binaries into stale green evidence.
     run.has_side_effects = true;
+    run.setEnvironmentVariable("METACODES_KG_AUTOSTART", "0");
     if (sourcePath(b, artifact.root_module)) |root| {
         run.setEnvironmentVariable("METACODES_TEST_ROOT", std.fs.path.dirnamePosix(root) orelse "");
     }

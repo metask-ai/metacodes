@@ -37,8 +37,9 @@ Where the release unit comes from (one of):
 
 What to do:
   (default)           install, or upgrade the install at the prefix in place
-  --uninstall         remove the install at the prefix (with the state root inside
-                      it) and its launcher; an outside --state-dir root is kept
+  --uninstall         stop the install's TinyKG service, then remove the install at
+                      the prefix (with the state root inside it) and its launcher;
+                      an outside --state-dir root is kept
   ARCHIVE|UNIT-DIR    a downloaded release archive (.tar.gz) or an unpacked unit
 
 Where it goes:
@@ -389,6 +390,43 @@ existing_launcher() { # <prefix> <dir>
   echo "$found"
 }
 
+prefix_processes() { # <physical prefix>
+  P="$1/"; export P
+  ps -A -o pid= -o ppid= -o command= 2>/dev/null | awk '
+    {
+      command = $0
+      sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", command)
+      if (index(command, ENVIRON["P"] "bin/metacodes") == 1 && command ~ /[ \t]kgd([ \t]|$)/) host[$1] = 1
+      else if (index(command, ENVIRON["P"] "vendor/tinykg/tinykgd") == 1) daemon[$1] = $2
+      else if (index(command, ENVIRON["P"])) session[$1] = 1
+    }
+    END {
+      for (pid in session) print "session", pid
+      for (pid in host) print "root", pid
+      for (pid in daemon) print ((daemon[pid] in host) ? "child" : "root"), pid
+    }'
+}
+
+stop_tinykg_service() { # <physical prefix> <prefix_processes output>
+  roots=$(printf '%s\n' "$2" | awk '$1 == "root" {print $2}' | tr '\n' ' ')
+  service=$(printf '%s\n' "$2" | awk '$1 == "root" || $1 == "child" {print $2}' | tr '\n' ' ')
+  [ -n "$service" ] || return 0
+  # shellcheck disable=SC2086
+  kill -TERM $roots 2>/dev/null || true
+  waited=0
+  while :; do
+    alive=""
+    for pid in $service; do
+      if kill -0 "$pid" 2>/dev/null; then alive="$alive $pid"; fi
+    done
+    [ -n "$alive" ] || break
+    [ "$waited" -lt 10 ] || die "this install's TinyKG service did not stop within 10 s (pids:$alive)"
+    sleep 1
+    waited=$((waited + 1))
+  done
+  note "stopped this install's TinyKG service (pids: $service)"
+}
+
 # Remove the install at $prefix: only one that carries this product's install
 # record, never while a process runs from it, and only a launcher this
 # install wrote. A state root outside the prefix (--state-dir) is left alone.
@@ -398,11 +436,15 @@ uninstall() {
   grep -q '"schema_version": *"metacodes-install-v1"' "$record" 2>/dev/null ||
     die "$prefix holds no metacodes install record ($record); not removing it"
   phys=$(cd "$prefix" && pwd -P)
+  processes=$(prefix_processes "$phys")
+  sessions=$(printf '%s\n' "$processes" | awk '$1 == "session" {print $2}' | tr '\n' ' ')
+  [ -z "$sessions" ] || die "processes still run from $phys (pids: $sessions); stop them first (open sessions)"
+  stop_tinykg_service "$phys" "$processes"
   # The path goes to awk through its environment (exported in the
   # substitution's subshell), so awk's own command line cannot match it.
   running=$(P="$phys/"; export P; ps -A -o pid= -o command= 2>/dev/null |
     awk 'ENVIRON["P"] != "" && index($0, ENVIRON["P"]) {print $1}' | tr '\n' ' ')
-  [ -z "$running" ] || die "processes still run from $phys (pids: $running); stop them first (its \`kgd\`, open sessions)"
+  [ -z "$running" ] || die "processes still run from $phys (pids: $running); stop them first (open sessions)"
   recorded=$(sed -n 's/.*"state_root": *"\([^"]*\)".*/\1/p' "$record" | head -n 1)
   outside_state=0
   case "$recorded" in

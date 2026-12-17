@@ -1,6 +1,6 @@
 //! Wiring for `metacodes kgd`: read the configuration the sessions read,
-//! resolve the staged executables, serve until interrupted, then take the
-//! daemon down with us.
+//! resolve the staged executables, serve until interrupted or until the files
+//! it serves are gone or replaced, then take the daemon down with us.
 //!
 //! Everything the service and its clients must agree on lives in one file that
 //! both sides read through the same strict loader: the port, the key, and the
@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const platform_signal = @import("platform").signal;
+const platform_paths = @import("platform").paths;
 const log = @import("metacodes-base").util.log;
 const server_mod = @import("server.zig");
 const install_mod = @import("install.zig");
@@ -137,6 +138,33 @@ pub fn stagingDir(allocator: std.mem.Allocator, state_root: []const u8) Error![]
     return std.fmt.allocPrint(allocator, "{s}/kg/import", .{state_root}) catch Error.OutOfMemory;
 }
 
+pub const ServiceWatch = struct {
+    required_paths: [2][]const u8,
+    executables: [3][]const u8,
+    executable_count: usize,
+
+    pub fn watch(self: *const ServiceWatch, interval_ms: u32) server_mod.Watch {
+        return .{
+            .required_paths = &self.required_paths,
+            .executables = self.executables[0..self.executable_count],
+            .interval_ms = interval_ms,
+        };
+    }
+};
+
+pub fn watchOf(config: *const Config, service_executable: ?[]const u8) ServiceWatch {
+    var watched: ServiceWatch = .{
+        .required_paths = .{ config.config_path, config.store_path },
+        .executables = .{ config.cli_path, config.daemon_path, "" },
+        .executable_count = 2,
+    };
+    if (service_executable) |path| {
+        watched.executables[2] = path;
+        watched.executable_count = 3;
+    }
+    return watched;
+}
+
 /// The interrupt handler needs a way to reach the running supervisor, and a
 /// signal handler cannot take arguments. One process runs one supervisor.
 var active: ?*server_mod.Supervisor = null;
@@ -157,6 +185,8 @@ pub fn serve(allocator: std.mem.Allocator, config: Config) u8 {
         return 1;
     };
     defer allocator.free(staging);
+    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const watched = watchOf(&config, platform_paths.selfExeRealPath(&exe_buffer));
     const supervisor = server_mod.Supervisor.start(allocator, .{
         .store_path = config.store_path,
         .cli_path = config.cli_path,
@@ -164,6 +194,7 @@ pub fn serve(allocator: std.mem.Allocator, config: Config) u8 {
         .api_key = config.api_key,
         .port = config.port,
         .staging_dir = staging,
+        .watch = watched.watch(server_mod.WATCH_INTERVAL_MS),
     }) catch |err| {
         std.debug.print("error: cannot start the TinyKG service ({s}){s}\n", .{ @errorName(err), hint(err) });
         return 1;
@@ -191,8 +222,20 @@ pub fn serve(allocator: std.mem.Allocator, config: Config) u8 {
         std.debug.print("error: tinykgd stopped answering; the service exited. Start it again with `metacodes kgd`.\n", .{});
         return 1;
     }
+    if (supervisor.worldChanged()) |change| {
+        std.debug.print("TinyKG service stopped: {s}\n", .{worldChangeText(change)});
+        log.info("kgd", "stopped: {s}", .{@tagName(change)});
+        return 0;
+    }
     log.info("kgd", "stopped", .{});
     return 0;
+}
+
+fn worldChangeText(change: server_mod.WorldChange) []const u8 {
+    return switch (change) {
+        .path_gone => "its configuration or store is gone",
+        .executable_changed => "its executable or the TinyKG binaries were removed or replaced; the next session starts the installed one",
+    };
 }
 
 fn hint(err: anyerror) []const u8 {

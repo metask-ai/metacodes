@@ -380,10 +380,24 @@ recovers without restarting. `metacodes update` repins as well when it changes
 the TinyKG binaries (doc/UPDATE_DESIGN.md §6.3); both rewrites write the same
 value.
 
-The started service stays up until it is stopped or the machine restarts;
-there is no idle exit. A write that met a service which had just exited would
-have to be treated as possibly committed, and the transport fences every later
-write of the session after such an outcome.
+The started service has no idle exit. A write that met a service which had
+just exited would have to be treated as possibly committed, and the transport
+fences every later write of the session after such an outcome. It stays up
+until it is stopped, the machine restarts, or what it serves is gone: once a
+minute, between two requests and never during one, it checks that its
+`daemon.json` and its store still exist and that its own executable and the
+TinyKG binaries it runs are still the files it started from. When one was
+deleted or replaced (an install directory removed, a reinstall or an update
+that replaced a binary), it exits and takes its `tinykgd` with it, and the
+next session starts the installed service. `metacodes update`,
+`metacodes uninstall` and `install.sh --uninstall` stop it outright.
+
+The CLI starts the service with its own executable only when that executable
+is named `metacodes` or `metacodes-runner` (`.exe` on Windows): a test binary
+that reaches autostart with the user's real state root starts nothing (an SDK
+host's `kg_service_executable` is used as the host names it). The test
+harness also runs every test binary with `METACODES_KG_AUTOSTART=0`; a test of
+autostart itself unsets it and uses a temporary state root.
 
 Known limitation: only a readiness probe starts the service. If it goes away
 under a session that already used it, that session reports it unreachable and

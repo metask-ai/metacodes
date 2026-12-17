@@ -359,8 +359,10 @@ install up to date from CloudBase, whatever it was installed from
 selection) remains available when selecting another install from the checkout.
 Both remove only a prefix holding this product's install record, never while a
 session runs from it, together with the launcher only when it is this install's
-own. `metacodes uninstall` stops this install's TinyKG service first, as
-`metacodes update` does, and removes only what the installer put there: the
+own. Both stop this install's TinyKG service first, as `metacodes update`
+does: `install.sh --uninstall` sends TERM to the `kgd` the prefix's executable
+runs (and to a `tinykgd` from the prefix whose `kgd` is gone) and waits up to
+10 s for them to exit. `metacodes uninstall` removes only what the installer put there: the
 files `manifest.json` and an installed SDK manifest list, the install record,
 `.update/`, a state root inside the prefix and the folders that end up empty.
 Anything else is named and kept, and so is the prefix folder that holds it. A state root inside the prefix goes with it when it is still the active
