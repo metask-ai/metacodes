@@ -26,6 +26,35 @@ empty `### Migration`.
   `teamwork.abort_interview`. The Session's `jobs.list` snapshot now includes
   the pending proposal and each started teamwork worker's liveness.
 
+- `session_control->set_route` takes an optional `web_search` object,
+  `{"base_url","model","api_key","auth_scheme"}`: the Anthropic Messages
+  endpoint the built-in `WebSearch` tool sends its search request to (#1551).
+  With it a Session on any provider (OpenAI Chat Completions and Responses,
+  Gemini, Bedrock, Anthropic) offers `WebSearch`; without it a non-Anthropic
+  Session leaves `WebSearch` out, as before. On the route's origin `model` and
+  `api_key` may be omitted and follow the Session's model and credential
+  (through `set_model` and `update_credential`); on another origin both are
+  required (`web_search_credential_required`, `web_search_model_required`).
+  Other refusals: `invalid_web_search` with `field` (`base_url`, `model`,
+  `api_key`), `invalid_auth_scheme`, and `RESOURCE_LIMIT` for an `api_key`
+  past `MAX_CREDENTIAL_BYTES_V1` or a `model` past
+  `MAX_METADATA_STRING_BYTES_V1`, the route `model`'s limit. The result and
+  `describe` report `web_search` as
+  `{"base_url","model","auth_scheme","credential":"own"|"route"}` without the
+  key; it is not checkpointed, so a Host calls `set_route` again after a
+  restore. The request gate is asked before every attempt of the backend's
+  request with that request's bounds. No layout or revision change: a library
+  without the field refuses it as an unknown field (`INVALID_ARGUMENT`).
+  Node: `SessionOptions.webSearch`; Python:
+  `web_search=metacodes.WebSearchBackend(...)`; Zig: `SetRouteRequest`,
+  `WebSearchBackend`, `encodeSetRouteRequest`,
+  `SessionDescription.web_search`. Zig embedders:
+  `AgentSession.RouteMutationError` now includes `WebSearchBackendError`, and
+  `checkWebSearchBackend` reports a model past 1 MiB as
+  `InvalidWebSearchModel`. Sub-agents do not use the backend yet: on an
+  Anthropic route they still search on the Anthropic route itself, and on any
+  other route they have no `WebSearch`; a later release gives them the backend.
+
 ### Fixed
 
 - Provider HTTP 400 rejections naming an image no longer break every following
@@ -36,6 +65,87 @@ empty `### Migration`.
   stay intact, persisted in both transcripts and marker-11 checkpoints
   (`ext_flag_delivered_images`), and reserved in Run durable-budget accounting
   (#1453).
+
+- Node and Python: a stream's `abort()` stops only the Run that stream
+  started; once that Run has ended, or when the Session refused to start it,
+  `abort()` does nothing, so an old handle never stops a later Run of the
+  Session (#1552).
+
+- Node and Python: an `abort()` made right after `run()` or `stream()` is no
+  longer lost. It used to be answered `STALE_RUN` and dropped when it came
+  before AgentCore admitted the Run, and the Run went on and sent its request.
+  The Run now ends `aborted` and sends nothing to the provider; the bindings
+  send at most one abort per Run once AgentCore has accepted one (#1553).
+
+- A Run that asks the Host about two identical tool calls in one turn, or
+  about a call made from `ExecuteCode`, now asks once per call under that
+  call's own `tool_call_id`, instead of ending `CALLBACK_FAILED` or
+  `INTERNAL_ERROR` and leaving the Session unusable (#1548). If a permission
+  request still cannot be tied to one call, only that call is denied, as its
+  tool result, and the Run and Session keep working.
+
+- A `Task`, `Agent` or `TaskBatch` sub-agent's tool call, including one from a
+  sub-agent started inside an active Skill, no longer leaves a permission
+  receipt staged in the parent Session. The parent's next refusal of a tool
+  the Session does not offer no longer ends the Run with `INTERNAL_ERROR` and
+  poisons the Session, and the parent's own call never carries the
+  sub-agent's permission provenance (#1557). Background `Task` and
+  `TaskBatch` sub-agents now always decide against a detached snapshot of the
+  Run's permissions, as they already did when the Run had MCP servers, a
+  Skill binding or constraints. A foreground sub-agent running in parallel
+  with other tool calls denies a call that needs approval instead of asking
+  the Host; a single foreground sub-agent still asks.
+
+- The built-in `WebSearch` tool now asks the Run's request gate (`on_request`
+  / `requestGate` / `request_gate`) before every attempt of its own provider
+  request, connection retries included, with that request's bounds. Before,
+  none of them asked, so a Host that allowed one request saw two reach the
+  provider. A refused search is not sent and comes back to the model as a
+  tool error; the Run continues (#1554).
+
+- A `Task` / `Agent` sub-agent now sends the Session's `request_overrides`
+  (`set_run_policy`), with its agent definition's overrides on top, both in
+  the foreground and with `run_in_background` (#1555).
+
+- A background sub-agent now uses the model catalog the Session and a
+  foreground sub-agent use, so it sends the catalog's `max_tokens` instead of
+  the built-in 32000 and keeps the catalog's context window (#1556).
+
+- `RUN_INPUT_PART_IMAGE` parts are checked by content: `session_run_input` and
+  `session_append_input` decode the start of every image part and require its
+  bytes to match the declared `media_type`. A mismatched or non-image payload,
+  such as plain text declared `image/png`, is refused with
+  `INVALID_ARGUMENT` and a diagnostic naming the part index, instead of
+  reaching the provider and failing the request (#1452). The built-in `Read`
+  tool likewise sends an image by its bytes, relabels one whose extension
+  disagrees, and refuses a non-image file instead of sending it as an image.
+  No new status code or ABI revision.
+
+- A Metask model the gateway serves only on Chat Completions (such as
+  `GLM-5.3-Flash-Nice`) is sent to `/v1/chat/completions`, not
+  `/v1/messages`, after signing in (#1559). A cold `list_offers` for Metask
+  without `metask` answers with the signed-in gateway's list kept on this
+  machine, so a start finds the model's Chat Completions offer, and the
+  sign-in's model list keeps models served on Messages or on Chat
+  Completions, so a Chat-only model can be chosen. A model the gateway serves
+  on both stays on Messages. A Session whose route already sends such a model
+  to Messages is not moved automatically yet; that is planned for 0.23.1
+  (#1571).
+
+### Security
+
+- Protected paths can no longer be written by spelling them differently
+  (#1558). A Write, Edit or NotebookEdit of `.ENV`, `.git\config`,
+  `.GIT/config`, `sub\.git\HEAD`, `.SSH\id_rsa`, `.env.`, `.env `,
+  `.env::$DATA` or `C:.env` asks, as `.env` and `.git/config` do;
+  `.docker/config.json` and `.kube/config` are protected for the first time; a
+  write through a symbolic link, a junction or a Windows short name into a
+  protected directory asks; and a write whose physical path cannot be worked
+  out asks too. The check reads the tool's own path argument after the tool's
+  own trimming and resolution, and `accept_edits` no longer treats
+  `" /etc/x"` as a file in the working directory. Deny and ask path rules
+  match both separators and any ASCII case on every platform; allow rules
+  still compare exactly outside Windows, so a differently spelled path asks.
 
 ### Migration
 
@@ -49,6 +159,35 @@ empty `### Migration`.
   `Bash` commands that are not read-only. To keep every prompt, use `default`;
   `accept_edits` keeps them too, except for `Write` and `Edit` inside the
   Workspace root. Or pass `ask` rules for those Tools.
+
+- Python: `Session.stream()` now starts its Run when the stream is first
+  iterated, that is when `iter(stream)` is called, which a `for` loop does as
+  it begins (#1553). Until then, `session.abort()` has no effect on it and
+  `session.submit()` raises; a stream that is created but never iterated
+  never runs. Between `stream()` and its first iteration the Session is idle,
+  so another Run can start first, and it is then the stream that raises "a
+  Run is already active on this session" when it begins iterating. To stop a
+  particular stream, call `stream.abort()`: it works at any time.
+
+- Node: `run()` and `stream()` start the native Run on the next microtask
+  (#1553). An `abort()` in the same synchronous code ends the Run `aborted`
+  before it starts: no events, `turns` 0, `transcriptOutcome` `none`.
+  `close()` and `closeAsync()` refuse while a Run waits to start.
+
+- Sub-agents send different request parameters (#1555, #1556): a `Task` or
+  `Agent` sub-agent carries the Session's `request_overrides` with its agent
+  definition's on top, and a background sub-agent sends the catalog's
+  `max_tokens` instead of 32000. A Host that relied on sub-agents leaving
+  these out checks its `set_run_policy` overrides and agent definitions.
+
+- The request gate is asked more often (#1554): each `WebSearch` attempt,
+  connection retries included, asks it as well as each request of the Run. A
+  gate that counts or bills the requests it allows sees more of them than
+  with 0.22.0.
+
+- A Host that sends a `RUN_INPUT_PART_IMAGE` whose bytes do not match its
+  `media_type` now gets `INVALID_ARGUMENT` for the Run or append (#1452).
+  Declare each image's `media_type` from its content.
 
 ### Changed
 
@@ -65,6 +204,24 @@ empty `### Migration`.
   first, and `default` (code 1) and `accept_edits` (code 2) still ask for host
   and MCP Tools
   ([doc/AGENTCORE_BINARY_ABI.md](../doc/AGENTCORE_BINARY_ABI.md)).
+
+- A Run's request gate now sees `WebSearch`'s own provider requests: it is
+  asked once per search attempt, connection retries included, while the Run's
+  own requests still ask once per request (#1554;
+  [doc/AGENTCORE_BINARY_ABI.md](../doc/AGENTCORE_BINARY_ABI.md)).
+
+- Every sub-agent's provider (`Task`, `Agent`, `TaskBatch`, foreground or
+  background) is built from one route with the model catalog and the
+  Session's request overrides. A provider without request-override support
+  (Anthropic Messages) ignores them, as the Session's own does (#1555,
+  #1556).
+
+- `doc/AGENTCORE_BINARY_ABI.md` states that the first event of every admitted
+  Run, a Text Run and a Skill's Run alike, is its `run_state` snapshot with
+  `phase: "starting"` and `transition_seq` 1, delivered right after admission
+  and before any provider request. A Host whose `session_abort` was answered
+  `STALE_RUN` before admission can call it again from that callback, and the
+  Run then ends `aborted` without sending a request (#1553).
 
 ## 0.22.0 — 2026-12-13
 
