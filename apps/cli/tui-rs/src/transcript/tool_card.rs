@@ -5,6 +5,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::cell::Logical;
 use super::cell::Wrap;
+use crate::path_style::PathStyle;
 use crate::text::markdown::HlState;
 use crate::text::markdown::Spans;
 use crate::text::markdown::highlight_code_line;
@@ -317,7 +318,7 @@ fn first_line(s: &str) -> &str {
 }
 
 fn basename(p: &str) -> &str {
-    p.rsplit('/').next().unwrap_or(p)
+    PathStyle::HOST.file_name(p)
 }
 
 pub fn truncate(s: &str, max: usize, ellipsis: &str) -> String {

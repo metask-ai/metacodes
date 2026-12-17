@@ -738,7 +738,7 @@ const RunResources = struct {
         session.setConfiguredMcp(self.servers);
         session.run_skills = self.skills_view;
         session.run_resources_lease = self.lease();
-        session.permission_ctx.decision_override = .{ .ctx = self, .decideFn = decide };
+        session.permission_ctx.decision_override = .{ .ctx = self, .decideFn = decide, .decideCallFn = decideCall };
         return scope;
     }
 
@@ -855,7 +855,12 @@ const RunResources = struct {
 
     fn decide(raw: *anyopaque, name: []const u8, arguments: []const u8, imported: core.permission.ImportedPermissionDecision) ?core.permission.PermissionResult {
         const self: *RunResources = @ptrCast(@alignCast(raw));
-        return self.facade.permissionDecisionFor(name, arguments, imported, self.servers);
+        return self.facade.permissionDecisionFor(null, name, arguments, imported, self.servers);
+    }
+
+    fn decideCall(raw: *anyopaque, tool_call_id: []const u8, name: []const u8, arguments: []const u8, imported: core.permission.ImportedPermissionDecision) ?core.permission.PermissionResult {
+        const self: *RunResources = @ptrCast(@alignCast(raw));
+        return self.facade.permissionDecisionFor(tool_call_id, name, arguments, imported, self.servers);
     }
 };
 
@@ -1127,9 +1132,16 @@ const AbiSession = struct {
         binding: [32]u8,
         arguments_digest: session_permission.ArgumentsDigest,
         source: session_permission.DecisionSource,
+        tool_call_id_bytes: [session_permission.MAX_TOOL_CALL_ID_BYTES]u8 = undefined,
+        tool_call_id_len: usize = 0,
+
+        fn toolCallId(self: *const PendingPermission) ?[]const u8 {
+            if (self.tool_call_id_len == 0) return null;
+            return self.tool_call_id_bytes[0..self.tool_call_id_len];
+        }
 
         fn matches(
-            self: PendingPermission,
+            self: *const PendingPermission,
             tool: session_permission.ToolIdentity,
             digest: session_permission.ArgumentsDigest,
         ) bool {
@@ -1190,15 +1202,27 @@ const AbiSession = struct {
         imported: core.permission.ImportedPermissionDecision,
     ) ?core.permission.PermissionResult {
         const self: *AbiSession = @ptrCast(@alignCast(raw));
-        return self.permissionDecisionFor(tool_name, arguments_json, imported, null);
+        return self.permissionDecisionFor(null, tool_name, arguments_json, imported, null);
     }
 
-    fn permissionDecisionFor(self: *AbiSession, tool_name: []const u8, arguments_json: []const u8, imported: core.permission.ImportedPermissionDecision, configured: ?*const core.mcp_configured.Servers) ?core.permission.PermissionResult {
+    fn permissionCallDecisionOverride(
+        raw: *anyopaque,
+        tool_call_id: []const u8,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        imported: core.permission.ImportedPermissionDecision,
+    ) ?core.permission.PermissionResult {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        return self.permissionDecisionFor(tool_call_id, tool_name, arguments_json, imported, null);
+    }
+
+    fn permissionDecisionFor(self: *AbiSession, tool_call_id: ?[]const u8, tool_name: []const u8, arguments_json: []const u8, imported: core.permission.ImportedPermissionDecision, configured: ?*const core.mcp_configured.Servers) ?core.permission.PermissionResult {
         self.publishModeChangedDuringRun() catch |err| {
             self.recordCallbackStatus(if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_RESOURCE_LIMIT);
             return .deny;
         };
-        self.pending_permission = null;
+        const stages = self.ownsPermissionStaging();
+        if (stages) self.pending_permission = null;
         const mcp_entry = if (self.active_mcp_environment) |mcp_bound|
             mcp_bound.findModelTool(tool_name)
         else
@@ -1225,23 +1249,23 @@ const AbiSession = struct {
             switch (validation) {
                 .valid => {},
                 .invalid => |issue| {
-                    self.stagePermissionDecision(tool_name, tool, digest, .{
+                    if (stages) self.stagePermissionDecision(tool_call_id, tool_name, tool, digest, .{
                         .decision = .deny,
                         .source = .core_safety,
                     });
                     if (issue == .resource_limit) {
                         self.recordCallbackStatus(wire.STATUS_RESOURCE_LIMIT);
-                        self.staged_permission_failure = wire.STATUS_RESOURCE_LIMIT;
+                        if (stages) self.staged_permission_failure = wire.STATUS_RESOURCE_LIMIT;
                     }
                     return .deny;
                 },
                 .out_of_memory => {
-                    self.stagePermissionDecision(tool_name, tool, digest, .{
+                    if (stages) self.stagePermissionDecision(tool_call_id, tool_name, tool, digest, .{
                         .decision = .deny,
                         .source = .core_safety,
                     });
                     self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
-                    self.staged_permission_failure = wire.STATUS_OUT_OF_MEMORY;
+                    if (stages) self.staged_permission_failure = wire.STATUS_OUT_OF_MEMORY;
                     return .deny;
                 },
             }
@@ -1319,17 +1343,25 @@ const AbiSession = struct {
         const suppress_prompt = permission_mode == .dont_ask and
             result.decision == .ask;
         if (suppress_prompt) result.decision = .deny;
-        if (result.decision == .ask) self.pending_permission = .{
-            .tool_namespace = tool.namespace,
-            .tool_name = tool.name,
-            .binding = tool.binding,
-            .arguments_digest = digest,
-            .source = result.source,
-        };
+        if (stages and result.decision == .ask) {
+            self.pending_permission = .{
+                .tool_namespace = tool.namespace,
+                .tool_name = tool.name,
+                .binding = tool.binding,
+                .arguments_digest = digest,
+                .source = result.source,
+            };
+            if (tool_call_id) |id| if (id.len <= session_permission.MAX_TOOL_CALL_ID_BYTES) {
+                const pending = &self.pending_permission.?;
+                @memcpy(pending.tool_call_id_bytes[0..id.len], id);
+                pending.tool_call_id_len = id.len;
+            };
+        }
         const delegates_builtin_classification = !suppress_prompt and
             result.source == .mode_fallback and
             tool.namespace == .builtin;
-        self.stagePermissionDecision(
+        if (stages) self.stagePermissionDecision(
+            tool_call_id,
             tool_name,
             tool,
             digest,
@@ -1484,8 +1516,33 @@ const AbiSession = struct {
         self.pending_permission = null;
     }
 
+    fn isRunToolCall(self: *AbiSession, tool_call_id: []const u8) bool {
+        if (self.active_permission_trace != null) return true;
+        self.core_session.conversation.lockSnapshot();
+        defer self.core_session.conversation.unlockSnapshot();
+        const messages = self.core_session.conversation.messages.items;
+        if (messages.len == 0) return false;
+        for (messages[messages.len - 1].blocks) |block| switch (block) {
+            .tool_use => |tool_use| {
+                if (std.mem.eql(u8, tool_use.id, tool_call_id)) return true;
+                if (std.mem.startsWith(u8, tool_call_id, tool_use.id) and
+                    std.mem.startsWith(u8, tool_call_id[tool_use.id.len..], "/js/")) return true;
+            },
+            else => {},
+        };
+        return false;
+    }
+
+    fn ownsPermissionStaging(self: *AbiSession) bool {
+        self.call_mutex.lock();
+        defer self.call_mutex.unlock();
+        const run_thread = self.run_thread orelse return true;
+        return run_thread == std.Thread.getCurrentId();
+    }
+
     fn stagePermissionDecision(
         self: *AbiSession,
+        tool_call_id: ?[]const u8,
         model_tool_name: []const u8,
         tool: session_permission.ToolIdentity,
         digest: session_permission.ArgumentsDigest,
@@ -1499,7 +1556,16 @@ const AbiSession = struct {
         if (run_id == 0) {
             return;
         }
+        const owned_call_id: ?[]u8 = if (tool_call_id) |id| if (id.len != 0 and id.len <= session_permission.MAX_TOOL_CALL_ID_BYTES)
+            allocator.dupe(u8, id) catch {
+                self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+                self.staged_permission_failure = wire.STATUS_OUT_OF_MEMORY;
+                return;
+            }
+        else
+            null else null;
         self.staged_permission_provenance = .{
+            .tool_call_id = owned_call_id,
             .model_tool_name = model_tool_name,
             .source = result.source,
             .matched_rule_id = result.matched_rule_id,
@@ -1522,6 +1588,7 @@ const AbiSession = struct {
             .policy_decision => |value| value,
             else => return true,
         };
+        self.pending_permission = null;
         if (self.staged_permission_failure != wire.STATUS_OK) {
             self.staged_permission_failure = wire.STATUS_OK;
             return false;
@@ -1531,6 +1598,15 @@ const AbiSession = struct {
         defer if (staged.tool_call_id) |owned| allocator.free(owned);
         defer if (staged.prepared_audit) |*prepared| {
             if (self.permission_audit) |*audit| audit.discard(prepared);
+        };
+        if (staged.tool_call_id) |staged_id| if (!std.mem.eql(u8, staged_id, policy.id) and !self.isRunToolCall(staged_id)) {
+            if (staged.prepared_audit) |*prepared| {
+                if (self.permission_audit) |*audit| {
+                    audit.commit(prepared);
+                    staged.prepared_audit = null;
+                }
+            }
+            return true;
         };
         if (!std.mem.eql(u8, staged.session_id.asSlice(), session_id.asSlice()) or
             staged.run_id != run_id or
@@ -2079,6 +2155,7 @@ const AbiSession = struct {
             self.recordCallbackStatus(if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_RESOURCE_LIMIT);
             return err;
         };
+        if (!self.ownsPermissionStaging()) return error.PermissionCallUnidentified;
         const tool_name = req.permission.tool;
         const arguments_json = req.permission.args;
         const tool = self.permissionToolIdentity(tool_name) catch |err| {
@@ -2096,24 +2173,34 @@ const AbiSession = struct {
                 wire.STATUS_CALLBACK_FAILED);
             return err;
         };
-        if (self.pending_permission) |pending| {
+        if (self.pending_permission) |*pending| {
             if (!pending.matches(tool, digest)) {
                 self.pending_permission = null;
                 self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
                 return error.HostUiFailed;
             }
         }
-        const tool_call_id = self.copyPermissionToolCallId(
-            response_allocator,
-            tool_name,
-            arguments_json,
-        ) catch |err| {
-            self.recordCallbackStatus(if (err == error.OutOfMemory)
-                wire.STATUS_OUT_OF_MEMORY
-            else
-                wire.STATUS_CALLBACK_FAILED);
-            return err;
-        };
+        const pending_call_id = if (self.pending_permission) |*pending| pending.toolCallId() else null;
+        const tool_call_id = if (pending_call_id) |id|
+            response_allocator.dupe(u8, id) catch |err| {
+                self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+                return err;
+            }
+        else
+            self.copyPermissionToolCallId(
+                response_allocator,
+                tool_name,
+                arguments_json,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+                    return err;
+                },
+                else => {
+                    self.pending_permission = null;
+                    return error.PermissionCallUnidentified;
+                },
+            };
         defer response_allocator.free(tool_call_id);
 
         if (self.permission_request_sequence == std.math.maxInt(u64)) {
@@ -3511,6 +3598,12 @@ const AbiSession = struct {
                 .persisting = self.transcript_writer != null,
                 .last_outcome = self.last_transcript_outcome,
             },
+            .web_search = if (self.core_session.webSearchBackend()) |backend| .{
+                .base_url = try a.dupe(u8, backend.base_url),
+                .model = if (backend.model) |name| try a.dupe(u8, name) else null,
+                .auth_scheme = try session_route.authSchemeText(a, backend.auth_scheme),
+                .own_credential = backend.api_key != null,
+            } else null,
         };
     }
 
@@ -4512,7 +4605,7 @@ const AbiSession = struct {
         defer if (configured_surface) |*value| value.deinit();
         self.active_configured_surface = if (configured_surface) |*value| value else null;
         defer self.active_configured_surface = null;
-        const resources = if (configured_servers != null or binding != null or self.active_constraints != null) try RunResources.create(self, configured_servers, binding, self.active_constraints) else null;
+        const resources: ?*RunResources = try RunResources.create(self, configured_servers, binding, self.active_constraints);
         defer if (resources) |value| value.release();
         var resource_scope: ?RunResources.Scope = if (resources) |value| value.enter() else null;
         defer if (resource_scope) |*scope| scope.deinit();
@@ -4701,10 +4794,10 @@ const AbiSession = struct {
         };
         defer if (configured_servers) |servers| servers.release();
         const binding = if (self.skill_binding) |*value| value else null;
-        const resources = if (configured_servers != null or binding != null or self.active_constraints != null) RunResources.create(self, configured_servers, binding, self.active_constraints) catch |err| {
+        const resources: ?*RunResources = RunResources.create(self, configured_servers, binding, self.active_constraints) catch |err| {
             _ = try admitted.finishWithoutConversation();
             return err;
-        } else null;
+        };
         var keep_resources = false;
         defer if (!keep_resources) if (resources) |value| value.release();
         var activation = skill_activation.activate(allocator, plan, .{
@@ -8199,6 +8292,7 @@ fn buildAbiSession(
     self.core_session.permission_ctx.decision_override = .{
         .ctx = self,
         .decideFn = AbiSession.permissionDecisionOverride,
+        .decideCallFn = AbiSession.permissionCallDecisionOverride,
     };
 
     self.policy_root = try policy_frame.PolicyFrame.createRoot(
@@ -8755,6 +8849,12 @@ const SessionDescriptionJson = struct {
         last_outcome: []const u8,
         last_error: ?[]const u8,
     },
+    web_search: ?struct {
+        base_url: []const u8,
+        model: ?[]const u8,
+        auth_scheme: ?[]const u8,
+        credential: []const u8,
+    },
 };
 
 const RestoreReportJson = struct {
@@ -8918,6 +9018,12 @@ fn encodeSessionDescription(
                 .failed => |err| @tagName(err),
             },
         },
+        .web_search = if (description.web_search) |search| .{
+            .base_url = search.base_url,
+            .model = search.model,
+            .auth_scheme = search.auth_scheme,
+            .credential = if (search.own_credential) "own" else "route",
+        } else null,
     };
     const encoded = stringifyJson(output_allocator, dto) catch
         return error.OutOfMemory;
@@ -11010,9 +11116,10 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         return provider_config.invalid(failure, "invalid_auth_scheme", &.{.{ .key = "auth_scheme", .value = scheme_text }}) else null;
     if (route.model.len > wire.MAX_METADATA_STRING_BYTES_V1 or route.api_key.len > wire.MAX_CREDENTIAL_BYTES_V1)
         return auth_login.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the route exceeds an AgentCore ABI v1 limit");
+    const base_url = if (route.base_url) |url| (if (url.len == 0) null else url) else null;
+    const web_search = try session_route.webSearchBackend(route, kind, protocol, base_url, failure);
     const projected = self.admitDurableReplacement(self.core_session.model.len, route.model.len) catch |err|
         return auth_login.refuse(failure, sessionMutationStatus(err), @errorName(err));
-    const base_url = if (route.base_url) |url| (if (url.len == 0) null else url) else null;
     try session_route.applyRoute(self.core_session, .{
         .provider_kind = kind,
         .openai_protocol = protocol,
@@ -11022,6 +11129,7 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .model = route.model,
         .base_url = base_url,
         .token_renewal = metask_renewal.forRoute(base_url),
+        .web_search = web_search,
     }, failure);
     self.core_session.metask_ledger = usesMetaskGateway(self.core_session.workspace.state_root, base_url);
     self.syncMetaskCatalog(true);
@@ -13215,6 +13323,456 @@ test "Revision 6 AgentCore Permission callback binds grants and preserves typed 
         error.FileNotFound,
         std.Io.Dir.cwd().access(std.testing.io, claude_path, .{}),
     );
+}
+
+test "issue #1548: a permission request with no call id and two identical calls fails without asking the Host or recording a callback status" {
+    const Probe = struct {
+        var calls: usize = 0;
+        var last_request: [4096]u8 = undefined;
+        var last_request_len: usize = 0;
+        var response_buffer: [512]u8 = undefined;
+
+        fn request(_: ?*anyopaque, _: ?*const wire.RunContextV1, request_view: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            calls += 1;
+            const result = out orelse return wire.UI_FATAL;
+            const request_len = std.math.cast(usize, request_view.len) orelse return wire.UI_FATAL;
+            const request_bytes = (request_view.ptr orelse return wire.UI_FATAL)[0..request_len];
+            if (request_bytes.len > last_request.len) return wire.UI_FATAL;
+            @memcpy(last_request[0..request_bytes.len], request_bytes);
+            last_request_len = request_bytes.len;
+            var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, request_bytes, .{}) catch return wire.UI_FATAL;
+            defer parsed.deinit();
+            const root = switch (parsed.value) {
+                .object => |object| object,
+                else => return wire.UI_FATAL,
+            };
+            const request_id = switch (root.get("request_id") orelse return wire.UI_FATAL) {
+                .string => |value| value,
+                else => return wire.UI_FATAL,
+            };
+            const generation = switch (root.get("policy_generation") orelse return wire.UI_FATAL) {
+                .integer => |value| value,
+                else => return wire.UI_FATAL,
+            };
+            const encoded = std.fmt.bufPrint(
+                &response_buffer,
+                "{{\"permission\":\"allow_once\",\"request_id\":\"{s}\",\"policy_generation\":{d}}}",
+                .{ request_id, generation },
+            ) catch return wire.UI_FATAL;
+            result.* = .{ .ptr = encoded.ptr, .len = encoded.len };
+            return wire.UI_ANSWERED;
+        }
+
+        fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const native_runtime = try core.agent_session.AgentRuntime.create(
+        std.testing.allocator,
+        .{ .builtin_tools = &.{"Bash"} },
+    );
+    defer native_runtime.destroy() catch unreachable;
+    const native_session = try native_runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{
+            .root = root_buffer[0..root_len],
+            .shell = .unrestricted,
+        },
+        .allowed_tools = &.{"Bash"},
+    });
+    defer native_session.destroy() catch unreachable;
+    {
+        const a = native_session.allocator;
+        const blocks = try a.alloc(core.message.Block, 2);
+        var filled: usize = 0;
+        errdefer {
+            for (blocks[0..filled]) |block| {
+                a.free(block.tool_use.id);
+                a.free(block.tool_use.name);
+                a.free(block.tool_use.input);
+            }
+            a.free(blocks);
+        }
+        for (blocks, [_][]const u8{ "call-a", "call-b" }) |*block, id| {
+            const id_owned = try a.dupe(u8, id);
+            errdefer a.free(id_owned);
+            const name_owned = try a.dupe(u8, "Bash");
+            errdefer a.free(name_owned);
+            const input_owned = try a.dupe(u8, "{}");
+            block.* = .{ .tool_use = .{ .id = id_owned, .name = name_owned, .input = input_owned } };
+            filled += 1;
+        }
+        try native_session.conversation.append(.{ .role = .assistant, .blocks = blocks });
+    }
+    var fake = AbiSession{
+        .callbacks = .{
+            .struct_size = @sizeOf(wire.SessionCallbacksV1),
+            .reserved0 = 0,
+            .ctx = null,
+            .on_event = null,
+            .on_ui_request = Probe.request,
+            .release_response = Probe.release,
+            .reserved = [_]u64{0} ** 4,
+        },
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = native_session,
+    };
+    defer fake.permission_state.deinit();
+    const request = ui_request.UiRequest{ .permission = .{ .tool = "Bash", .args = "{}" } };
+    var response: ui_request.UiResponse = undefined;
+    const identity = core.agent_session.RunIdentity{ .session_id = native_session.session_id, .run_id = 1 };
+    Probe.calls = 0;
+
+    _ = AbiSession.permissionDecisionOverride(&fake, "Bash", "{}", .undecided);
+    try std.testing.expect(fake.pending_permission != null);
+    try std.testing.expectError(
+        error.PermissionCallUnidentified,
+        AbiSession.requestUi(&fake, identity, std.testing.allocator, &request, &response),
+    );
+    try std.testing.expectEqual(@as(usize, 0), Probe.calls);
+    try std.testing.expectEqual(wire.STATUS_OK, fake.callback_status.load(.acquire));
+    try std.testing.expect(fake.pending_permission == null);
+
+    _ = AbiSession.permissionCallDecisionOverride(&fake, "call-b", "Bash", "{}", .undecided);
+    try std.testing.expectEqual(
+        ui_request.RequestOutcome.answered,
+        try AbiSession.requestUi(&fake, identity, std.testing.allocator, &request, &response),
+    );
+    try std.testing.expect(response == .permission and response.permission == .allow_once);
+    try std.testing.expectEqual(@as(usize, 1), Probe.calls);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        Probe.last_request[0..Probe.last_request_len],
+        "\"tool_call_id\":\"call-b\"",
+    ) != null);
+    try std.testing.expectEqual(wire.STATUS_OK, fake.callback_status.load(.acquire));
+    _ = AbiSession.permissionCallDecisionOverride(&fake, "call-a", "Bash", "{}", .undecided);
+    try std.testing.expect(fake.pending_permission != null);
+    try std.testing.expect(fake.publishStagedPermission(native_session.session_id, 1, .{ .policy_decision = .{
+        .trace_id = [_]u8{0} ** 12,
+        .depth = 0,
+        .id = "call-a",
+        .tool = "Bash",
+        .decision = "allow",
+        .source = "permission_chain",
+        .allowed = true,
+    } }));
+    try std.testing.expect(fake.pending_permission == null);
+}
+
+test "issue #1557: a Host-answered receipt for a call outside the Run is dropped at the Run's next policy event, keeping its audit record and the Session" {
+    const Probe = struct {
+        var calls: usize = 0;
+        var response_buffer: [512]u8 = undefined;
+
+        fn request(_: ?*anyopaque, _: ?*const wire.RunContextV1, request_view: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            calls += 1;
+            const result = out orelse return wire.UI_FATAL;
+            const request_len = std.math.cast(usize, request_view.len) orelse return wire.UI_FATAL;
+            const request_bytes = (request_view.ptr orelse return wire.UI_FATAL)[0..request_len];
+            var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, request_bytes, .{}) catch return wire.UI_FATAL;
+            defer parsed.deinit();
+            const root = switch (parsed.value) {
+                .object => |object| object,
+                else => return wire.UI_FATAL,
+            };
+            const request_id = switch (root.get("request_id") orelse return wire.UI_FATAL) {
+                .string => |value| value,
+                else => return wire.UI_FATAL,
+            };
+            const generation = switch (root.get("policy_generation") orelse return wire.UI_FATAL) {
+                .integer => |value| value,
+                else => return wire.UI_FATAL,
+            };
+            const encoded = std.fmt.bufPrint(
+                &response_buffer,
+                "{{\"permission\":\"allow_once\",\"request_id\":\"{s}\",\"policy_generation\":{d}}}",
+                .{ request_id, generation },
+            ) catch return wire.UI_FATAL;
+            result.* = .{ .ptr = encoded.ptr, .len = encoded.len };
+            return wire.UI_ANSWERED;
+        }
+
+        fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const native_runtime = try core.agent_session.AgentRuntime.create(
+        std.testing.allocator,
+        .{ .builtin_tools = &.{"Bash"} },
+    );
+    defer native_runtime.destroy() catch unreachable;
+    const native_session = try native_runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{
+            .root = root_buffer[0..root_len],
+            .shell = .unrestricted,
+        },
+        .allowed_tools = &.{"Bash"},
+    });
+    defer native_session.destroy() catch unreachable;
+    {
+        const a = native_session.allocator;
+        const blocks = try a.alloc(core.message.Block, 1);
+        errdefer a.free(blocks);
+        const id_owned = try a.dupe(u8, "call-parent");
+        errdefer a.free(id_owned);
+        const name_owned = try a.dupe(u8, "Bash");
+        errdefer a.free(name_owned);
+        const input_owned = try a.dupe(u8, "{}");
+        errdefer a.free(input_owned);
+        blocks[0] = .{ .tool_use = .{ .id = id_owned, .name = name_owned, .input = input_owned } };
+        try native_session.conversation.append(.{ .role = .assistant, .blocks = blocks });
+    }
+    var fake = AbiSession{
+        .callbacks = .{
+            .struct_size = @sizeOf(wire.SessionCallbacksV1),
+            .reserved0 = 0,
+            .ctx = null,
+            .on_event = null,
+            .on_ui_request = Probe.request,
+            .release_response = Probe.release,
+            .reserved = [_]u64{0} ** 4,
+        },
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = native_session,
+    };
+    defer fake.permission_state.deinit();
+    fake.permission_audit = try session_permission.AuditTrail.init(std.testing.allocator);
+    defer if (fake.permission_audit) |*audit| audit.deinit();
+    const request = ui_request.UiRequest{ .permission = .{ .tool = "Bash", .args = "{}" } };
+    var response: ui_request.UiResponse = undefined;
+    const identity = core.agent_session.RunIdentity{ .session_id = native_session.session_id, .run_id = 3 };
+    const Policy = struct {
+        fn event(id: []const u8, tool: []const u8) core.protocol.ui_event.CoreEvent {
+            return .{ .policy_decision = .{
+                .trace_id = [_]u8{0} ** 12,
+                .depth = 0,
+                .id = id,
+                .tool = tool,
+                .decision = "deny",
+                .source = "permission_chain",
+                .allowed = false,
+            } };
+        }
+    };
+    Probe.calls = 0;
+
+    _ = AbiSession.permissionCallDecisionOverride(&fake, "call-child", "Bash", "{}", .undecided);
+    try std.testing.expectEqual(
+        ui_request.RequestOutcome.answered,
+        try AbiSession.requestUi(&fake, identity, std.testing.allocator, &request, &response),
+    );
+    try std.testing.expectEqual(@as(usize, 1), Probe.calls);
+    try std.testing.expect(fake.staged_permission_provenance != null);
+    try std.testing.expect(fake.publishStagedPermission(native_session.session_id, 3, Policy.event("call-unknown", "NoSuchTool")));
+    try std.testing.expectEqual(wire.STATUS_OK, fake.callback_status.load(.acquire));
+    try std.testing.expect(fake.staged_permission_provenance == null);
+    try std.testing.expectEqual(@as(usize, 1), fake.permission_audit.?.count());
+    var kept = (try fake.permission_audit.?.cloneLast(std.testing.allocator)).?;
+    defer kept.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("call-child", kept.tool_call_id);
+
+    _ = AbiSession.permissionCallDecisionOverride(&fake, "call-parent", "Bash", "{}", .undecided);
+    try std.testing.expectEqual(
+        ui_request.RequestOutcome.answered,
+        try AbiSession.requestUi(&fake, identity, std.testing.allocator, &request, &response),
+    );
+    try std.testing.expect(!fake.publishStagedPermission(native_session.session_id, 3, Policy.event("call-unknown", "NoSuchTool")));
+    try std.testing.expectEqual(wire.STATUS_INTERNAL_ERROR, fake.callback_status.load(.acquire));
+}
+
+test "issue #1557: a decision or a permission prompt off the Run's thread leaves the Session's pending request and staged receipt alone and never reaches the Host" {
+    const Probe = struct {
+        var calls: usize = 0;
+
+        fn request(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            calls += 1;
+            if (out) |result| result.* = .{ .ptr = null, .len = 0 };
+            return wire.UI_FATAL;
+        }
+
+        fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const native_runtime = try core.agent_session.AgentRuntime.create(
+        std.testing.allocator,
+        .{ .builtin_tools = &.{"Bash"} },
+    );
+    defer native_runtime.destroy() catch unreachable;
+    const native_session = try native_runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{
+            .root = root_buffer[0..root_len],
+            .shell = .unrestricted,
+        },
+        .allowed_tools = &.{"Bash"},
+    });
+    defer native_session.destroy() catch unreachable;
+    var fake = AbiSession{
+        .callbacks = .{
+            .struct_size = @sizeOf(wire.SessionCallbacksV1),
+            .reserved0 = 0,
+            .ctx = null,
+            .on_event = null,
+            .on_ui_request = Probe.request,
+            .release_response = Probe.release,
+            .reserved = [_]u64{0} ** 4,
+        },
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = native_session,
+    };
+    defer fake.permission_state.deinit();
+    Probe.calls = 0;
+    fake.run_thread = std.Thread.getCurrentId();
+    defer fake.run_thread = null;
+
+    const Worker = struct {
+        decided_pending: bool = true,
+        prompt_error: ?anyerror = null,
+
+        fn run(self: *@This(), session: *AbiSession) void {
+            _ = AbiSession.permissionCallDecisionOverride(session, "call-worker", "Bash", "{}", .undecided);
+            self.decided_pending = session.pending_permission != null;
+            const request = ui_request.UiRequest{ .permission = .{ .tool = "Bash", .args = "{}" } };
+            var response: ui_request.UiResponse = undefined;
+            _ = AbiSession.requestUi(session, .{ .session_id = session.core_session.session_id, .run_id = 1 }, std.testing.allocator, &request, &response) catch |err| {
+                self.prompt_error = err;
+            };
+        }
+    };
+    var worker = Worker{};
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &worker, &fake });
+    thread.join();
+    try std.testing.expect(!worker.decided_pending);
+    try std.testing.expectEqual(@as(?anyerror, error.PermissionCallUnidentified), worker.prompt_error);
+    try std.testing.expectEqual(@as(usize, 0), Probe.calls);
+    try std.testing.expect(fake.pending_permission == null);
+    try std.testing.expect(fake.staged_permission_provenance == null);
+    try std.testing.expectEqual(wire.STATUS_OK, fake.callback_status.load(.acquire));
+
+    _ = AbiSession.permissionCallDecisionOverride(&fake, "call-run-thread", "Bash", "{}", .undecided);
+    try std.testing.expect(fake.pending_permission != null);
+}
+
+const Issue1557Fixture = struct {
+    tmp: std.testing.TmpDir,
+    native_runtime: *core.agent_session.AgentRuntime,
+    native_session: *core.agent_session.AgentSession,
+    fake: AbiSession,
+    event_ctx: u8 = 0,
+    run: core.agent_session.AdmittedRun,
+
+    fn init(self: *Issue1557Fixture, parent_call: []const u8, parent_tool: []const u8) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const root_len = try self.tmp.dir.realPath(std.testing.io, &root_buffer);
+        self.native_runtime = try core.agent_session.AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{"Read"} });
+        errdefer self.native_runtime.destroy() catch unreachable;
+        self.native_session = try self.native_runtime.createSession(.{
+            .provider_kind = .anthropic,
+            .api_key = "test-key",
+            .model = "test-model",
+            .workspace = .{ .root = root_buffer[0..root_len], .shell = .unrestricted },
+            .allowed_tools = &.{"Read"},
+        });
+        errdefer self.native_session.destroy() catch unreachable;
+        const a = self.native_session.allocator;
+        const blocks = try a.alloc(core.message.Block, 1);
+        errdefer a.free(blocks);
+        const id_owned = try a.dupe(u8, parent_call);
+        errdefer a.free(id_owned);
+        const name_owned = try a.dupe(u8, parent_tool);
+        errdefer a.free(name_owned);
+        const input_owned = try a.dupe(u8, "{}");
+        errdefer a.free(input_owned);
+        blocks[0] = .{ .tool_use = .{ .id = id_owned, .name = name_owned, .input = input_owned } };
+        try self.native_session.conversation.append(.{ .role = .assistant, .blocks = blocks });
+        self.fake = AbiSession{
+            .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
+            .callback_status = .init(wire.STATUS_OK),
+            .facade_poisoned = .init(false),
+            .core_session = self.native_session,
+        };
+        self.fake.permission_audit = try session_permission.AuditTrail.init(std.testing.allocator);
+        self.event_ctx = 0;
+        self.run = try self.native_session.admitRun(1, TestEventSink.sink(&self.event_ctx));
+    }
+
+    fn deinit(self: *Issue1557Fixture) void {
+        _ = self.run.finishWithoutConversation() catch {};
+        self.fake.clearStagedPermission();
+        if (self.fake.permission_audit) |*audit| audit.deinit();
+        self.fake.permission_state.deinit();
+        self.native_session.destroy() catch unreachable;
+        self.native_runtime.destroy() catch unreachable;
+        self.tmp.cleanup();
+    }
+
+    fn publish(self: *Issue1557Fixture, id: []const u8, tool: []const u8, allowed: bool) bool {
+        return self.fake.publishStagedPermission(self.native_session.session_id, 1, .{ .policy_decision = .{
+            .trace_id = [_]u8{0} ** 12,
+            .depth = 0,
+            .id = id,
+            .tool = tool,
+            .decision = if (allowed) "allow" else "deny",
+            .source = "permission_chain",
+            .allowed = allowed,
+        } });
+    }
+};
+
+test "issue #1557: a foreground sub-agent's decision inside a Skill frame does not poison the Run at the parent's next unknown-tool refusal" {
+    var fixture: Issue1557Fixture = undefined;
+    try fixture.init("toolu_unknown", "NoSuchTool");
+    defer fixture.deinit();
+    const tools = [_][]const u8{"Read"};
+    const frame = try policy_frame.PolicyFrame.createRoot(std.testing.allocator, &tools, .unrestricted, .default, .{ .alloc = std.testing.allocator });
+    defer frame.release();
+    const run_resources = try RunResources.create(&fixture.fake, null, null, null);
+    defer run_resources.release();
+    var sub_agent_permission = fixture.native_session.permission_ctx.scopedDerive(null);
+    sub_agent_permission.decision_override = .{ .ctx = run_resources, .decideFn = RunResources.decide, .decideCallFn = RunResources.decideCall };
+    const skill_resources = try @import("child_tool_policy.zig").Resources.capture(run_resources.lease(), frame, null, &.{}, &sub_agent_permission);
+    defer skill_resources.release();
+    sub_agent_permission.tool_call_id = "toolu_child_read";
+    _ = core.permission.checkPermission(&sub_agent_permission, "Read", "{\"file_path\":\"b.txt\"}");
+    try std.testing.expect(fixture.fake.staged_permission_provenance != null);
+
+    try std.testing.expect(fixture.publish("toolu_unknown", "NoSuchTool", false));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.fake.callback_status.load(.acquire));
+    try std.testing.expect(fixture.fake.staged_permission_provenance == null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.fake.permission_audit.?.count());
+}
+
+test "issue #1557: a sub-agent's staged Read is dropped at the parent's own Read event under another call id, so the parent's call carries none of the sub-agent's provenance" {
+    var fixture: Issue1557Fixture = undefined;
+    try fixture.init("toolu_parent_read", "Read");
+    defer fixture.deinit();
+    _ = AbiSession.permissionCallDecisionOverride(&fixture.fake, "toolu_child_read", "Read", "{\"file_path\":\"child.txt\"}", .undecided);
+    try std.testing.expect(fixture.fake.staged_permission_provenance != null);
+
+    try std.testing.expect(fixture.publish("toolu_parent_read", "Read", true));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.fake.callback_status.load(.acquire));
+    try std.testing.expect(fixture.fake.staged_permission_provenance == null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.fake.permission_audit.?.count());
 }
 
 test "Revision 31 AgentCore allow_tool and deny_tool are kept for the whole Tool at once, below the Core safety ceiling and across modes" {
@@ -19112,4 +19670,27 @@ test "external tools fall back to the mode: auto and bypass run them, default an
     for (expected) |case| {
         try std.testing.expectEqual(case.want, externalModeFallback(case.mode));
     }
+}
+
+test "#1551 set_route refuses a search backend model past MAX_METADATA_STRING_BYTES_V1 with RESOURCE_LIMIT" {
+    const a = std.testing.allocator;
+    const limit: usize = @intCast(wire.MAX_METADATA_STRING_BYTES_V1);
+    const past_limit = try a.alloc(u8, limit + 1);
+    defer a.free(past_limit);
+    @memset(past_limit, 'm');
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const request = session_route.RouteRequest{
+        .provider_kind_code = wire.PROVIDER_OPENAI,
+        .api_key = "route-key",
+        .model = "route-model",
+        .web_search = .{ .base_url = "http://127.0.0.1:10/v1/messages", .model = past_limit, .api_key = "search-key" },
+    };
+    try std.testing.expectError(error.Refused, session_route.webSearchBackend(request, .openai, .chat_completions, "http://127.0.0.1:9/v1/chat/completions", &failure));
+    try std.testing.expectEqual(wire.STATUS_RESOURCE_LIMIT, failure.status);
+    try std.testing.expect(failure.result == null);
+
+    var at_limit_request = request;
+    at_limit_request.web_search.?.model = past_limit[0..limit];
+    const accepted = try session_route.webSearchBackend(at_limit_request, .openai, .chat_completions, "http://127.0.0.1:9/v1/chat/completions", &failure);
+    try std.testing.expectEqual(limit, accepted.?.model.?.len);
 }

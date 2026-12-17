@@ -1374,6 +1374,21 @@ static napi_value session_set_run_policy(napi_env env, napi_callback_info info) 
     return json_output(env, "session.set_run_policy", status, &output, &diagnostic);
 }
 
+static napi_value session_set_route(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "session and route are required"); return NULL; }
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
+    uint32_t status = g_api->session_control->set_route(session->handle, view_of(&request), &output, &diagnostic);
+    erase_and_free(&request);
+    return json_output(env, "session.set_route", status, &output, &diagnostic);
+}
+
 static napi_value session_describe(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -1775,6 +1790,7 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionUpdateCredential", session_update_credential);
     EXPORT("sessionDescribe", session_describe);
     EXPORT("sessionSetRunPolicy", session_set_run_policy);
+    EXPORT("sessionSetRoute", session_set_route);
     EXPORT("sessionAbortTeamworkInterview", session_abort_teamwork_interview);
     EXPORT("sessionListJobs", session_list_jobs);
     EXPORT("sessionListTasks", session_list_tasks);

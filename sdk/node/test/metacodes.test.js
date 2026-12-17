@@ -940,6 +940,69 @@ test('the openai provider speaks chat completions', { skip, timeout: TIMEOUT }, 
 });
 
 
+test('webSearch offers WebSearch on OpenAI Chat and Responses routes, which leave it out without one', { skip, timeout: TIMEOUT }, async (t) => {
+  const backend = await withProvider(t, []);
+  const routes = [
+    { name: 'anthropic', options: {}, url: (provider) => provider.baseUrl, without: true },
+    { name: 'chat', options: { provider: 'openai' }, url: (provider) => provider.openaiUrl, without: false },
+    { name: 'responses', options: { provider: 'openai', openaiProtocol: 'responses' }, url: (provider) => provider.responsesUrl, without: false },
+  ];
+  for (const route of routes) {
+    for (const configured of [false, true]) {
+      const provider = await withProvider(t, [['text', 'done']]);
+      const runtime = new metacodes.Runtime({ tools: ['Read', 'WebSearch', 'WebFetch'] });
+      t.after(() => runtime.close());
+      const webSearch = configured ? { baseUrl: backend.baseUrl, model: 'search-model', apiKey: 'search-key' } : undefined;
+      const session = runtime.session('mock-model', {
+        ...route.options, baseUrl: route.url(provider), apiKey: 'test-key', workspace: workspace(t), webSearch,
+      });
+      const result = await session.run('hello', { maxTurns: 1 });
+      assert.equal(result.stopReason, 'end_turn', route.name);
+      const tools = (provider.requests[0].tools || []).map((entry) => entry.name || (entry.function && entry.function.name));
+      assert.equal(tools.includes('WebSearch'), configured || route.without, `${route.name} configured=${configured}`);
+      assert.ok(tools.includes('WebFetch') && tools.includes('Read'), route.name);
+      const search = session.describe().web_search;
+      if (configured) assert.deepEqual(search, { base_url: backend.baseUrl, model: 'search-model', auth_scheme: null, credential: 'own' });
+      else assert.equal(search, null);
+    }
+  }
+  assert.equal(backend.requests.length, 0);
+});
+
+test('a webSearch backend answers WebSearch with its own model and key', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'WebSearch', { query: 'zig language' }], ['text', 'done']]);
+  const backend = await withProvider(t, [['text', 'Zig is a systems language.']]);
+  const runtime = new metacodes.Runtime({ tools: ['WebSearch'] });
+  t.after(() => runtime.close());
+  const session = runtime.session('route-model', {
+    provider: 'openai', baseUrl: provider.openaiUrl, apiKey: 'route-key', workspace: workspace(t), permissionMode: 'full_access',
+    webSearch: { baseUrl: backend.baseUrl, model: 'search-model', apiKey: 'search-key' },
+  });
+  const result = await session.run('search the web for zig', { maxTurns: 4 });
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 2);
+  assert.equal(backend.requests.length, 1);
+  assert.equal(backend.requests[0].model, 'search-model');
+  assert.equal(backend.authorizations[0], 'Bearer search-key');
+  assert.ok(backend.requests[0].tools.some((entry) => entry.type === 'web_search_20250305'));
+  assert.ok(provider.authorizations.every((value) => value === 'Bearer route-key'));
+  assert.match(JSON.stringify(provider.requests[1].messages), /Zig is a systems language/);
+});
+
+test('webSearch options are checked before the Session is created and the library refuses a backend that needs a key', { skip }, (t) => {
+  const runtime = new metacodes.Runtime({ tools: ['WebSearch'] });
+  t.after(() => runtime.close());
+  const base = { provider: 'openai', baseUrl: 'http://127.0.0.1:9/v1/chat/completions', apiKey: 'test-key', workspace: workspace(t) };
+  for (const webSearch of ['http://127.0.0.1:9/v1/messages', [], { baseUrl: '' }, { baseUrl: 'http://127.0.0.1:9/v1/messages', protocol: 'responses' }, { baseUrl: 'http://127.0.0.1:9/v1/messages', model: 7 }, { baseUrl: 'http://127.0.0.1:9/v1/messages', apiKey: '' }]) {
+    assert.throws(() => runtime.session('mock-model', { ...base, webSearch }), TypeError);
+  }
+  assert.throws(() => runtime.session('mock-model', { ...base, webSearch: { baseUrl: 'http://127.0.0.1:10/v1/messages', model: 'search-model' } }), /web_search_credential_required/);
+  assert.throws(() => runtime.session('mock-model', { ...base, apiKey: '', webSearch: { baseUrl: 'http://127.0.0.1:9/v1/messages' } }), /apiKey/);
+  assert.equal(runtime.sessions.size, 0);
+  const session = runtime.session('mock-model', { ...base, webSearch: { baseUrl: 'http://127.0.0.1:9/v1/messages' } });
+  assert.deepEqual(session.describe().web_search, { base_url: 'http://127.0.0.1:9/v1/messages', model: null, auth_scheme: null, credential: 'route' });
+});
+
 test('run constraints gate rejects before network and restores defaults', { skip }, async (t) => {
   const provider = await withProvider(t, [['text', 'allowed']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));

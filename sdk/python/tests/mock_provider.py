@@ -132,6 +132,24 @@ def openai_text_response(text: str) -> bytes:
     return ("".join("data: %s\n\n" % json.dumps(chunk) for chunk in chunks) + "data: [DONE]\n\n").encode("utf-8")
 
 
+def openai_tool_response(name: str, arguments: dict) -> bytes:
+    chunks = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": None, "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": name, "arguments": ""}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": json.dumps(arguments)}}]}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+    return ("".join("data: %s\n\n" % json.dumps(chunk) for chunk in chunks) + "data: [DONE]\n\n").encode("utf-8")
+
+
+def responses_text_response(text: str) -> bytes:
+    return _sse(
+        [
+            ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "delta": text}),
+            ("response.completed", {"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "usage": {"input_tokens": 11, "output_tokens": 7}}}),
+        ]
+    )
+
+
 def last_tool_result(body: dict) -> str:
     for message in reversed(body.get("messages", [])):
         content = message.get("content")
@@ -177,8 +195,12 @@ class MockProvider:
                     self.wfile.write(failure)
                     return
                 if self.path.endswith("/chat/completions"):
-                    # OpenAI protocol: text steps only.
-                    payload = openai_text_response(step[1] if step[0] == "text" else "unsupported step")
+                    if step[0] == "tool":
+                        payload = openai_tool_response(step[1], step[2])
+                    else:
+                        payload = openai_text_response(step[1] if step[0] == "text" else "unsupported step")
+                elif self.path.endswith("/responses"):
+                    payload = responses_text_response(step[1] if step[0] == "text" else "unsupported step")
                 elif step[0] == "tool":
                     payload = tool_response(index, step[1], step[2])
                 elif step[0] == "echo":
@@ -205,6 +227,10 @@ class MockProvider:
     @property
     def openai_url(self) -> str:
         return "http://127.0.0.1:%d/v1/chat/completions" % self._server.server_port
+
+    @property
+    def responses_url(self) -> str:
+        return "http://127.0.0.1:%d/v1/responses" % self._server.server_port
 
     def __enter__(self) -> "MockProvider":
         self._thread.start()

@@ -80,7 +80,7 @@ pub const Resources = struct {
             .disallowed = try copyStrings(arena, rule.disallowed),
         };
         self.restrictions = copies;
-        permission.decision_override = .{ .ctx = self, .decideFn = decide };
+        permission.decision_override = .{ .ctx = self, .decideFn = decide, .decideCallFn = decideCall };
         return self;
     }
 
@@ -120,13 +120,22 @@ pub const Resources = struct {
         return child.lease();
     }
 
+    fn allows(self: *const Resources, name: []const u8, arguments: []const u8) bool {
+        if (self.servers) |servers| {
+            if (servers.registry.find(name) != null) return configured.Surface.allowsSkillRestrictions(servers, name, self.restrictions);
+        }
+        return self.frame.executionPolicy().allowsInvocation(name, arguments);
+    }
+
     fn decide(raw: *anyopaque, name: []const u8, arguments: []const u8, imported: core.permission.ImportedPermissionDecision) ?core.permission.PermissionResult {
         const self: *Resources = @ptrCast(@alignCast(raw));
-        const allowed = if (self.servers) |servers| mcp: {
-            if (servers.registry.find(name) != null) break :mcp configured.Surface.allowsSkillRestrictions(servers, name, self.restrictions);
-            break :mcp self.frame.executionPolicy().allowsInvocation(name, arguments);
-        } else self.frame.executionPolicy().allowsInvocation(name, arguments);
-        if (!allowed) return .deny;
+        if (!self.allows(name, arguments)) return .deny;
         return if (self.delegate) |delegate| delegate.decide(name, arguments, imported) else null;
+    }
+
+    fn decideCall(raw: *anyopaque, tool_call_id: []const u8, name: []const u8, arguments: []const u8, imported: core.permission.ImportedPermissionDecision) ?core.permission.PermissionResult {
+        const self: *Resources = @ptrCast(@alignCast(raw));
+        if (!self.allows(name, arguments)) return .deny;
+        return if (self.delegate) |delegate| delegate.decideCall(tool_call_id, name, arguments, imported) else null;
     }
 };

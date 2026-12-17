@@ -101,10 +101,13 @@ jobs:
         working-directory: apps/cli/tui-rs
         run: |
           cargo clippy --locked --lib --bins -- -D warnings
-          cargo clippy --locked --profile test --lib --bins --test windows_paths --test windows_home --test windows_newline -- -D warnings
+          cargo clippy --locked --profile test --lib --bins --test windows_paths --test windows_home --test windows_newline --test windows_conhost -- -D warnings
       - name: Tests
         working-directory: apps/cli/tui-rs
-        run: cargo test --locked --no-fail-fast --lib --bins --test windows_paths --test windows_home --test windows_newline
+        run: cargo test --locked --no-fail-fast --lib --bins --test windows_paths --test windows_home --test windows_newline --test windows_conhost
       - name: Tests (crossterm console input)
         working-directory: apps/cli/tui-rs
         run: cargo test --locked --manifest-path third_party/crossterm/Cargo.toml --lib unknown_input_record
+      - name: Tests (crossterm key parser)
+        working-directory: apps/cli/tui-rs
+        run: cargo test --locked --manifest-path third_party/crossterm/Cargo.toml --lib surrogate

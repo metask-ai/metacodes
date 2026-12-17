@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::path::PathBuf;
 
 use super::Command;
 use crate::app::Effect;
@@ -6,6 +7,7 @@ use crate::app::UiState;
 use crate::app::reports;
 use crate::app::reports::Purpose;
 use crate::kernel::Slot;
+use crate::path_style::PathStyle;
 
 pub const COMMAND: Command = Command {
     name: "add-dir",
@@ -15,14 +17,19 @@ pub const COMMAND: Command = Command {
     during_reply: super::now_without_args,
 };
 
+pub fn expand_home(dir: &str, home: Option<&Path>, style: PathStyle) -> PathBuf {
+    let rest = dir
+        .strip_prefix("~/")
+        .or_else(|| style.windows_tilde_rest(dir));
+    match (rest, home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => Path::new(dir).to_path_buf(),
+    }
+}
+
 pub fn resolve(cwd: &str, dir: &str) -> String {
-    let expanded = match dir.strip_prefix("~/") {
-        Some(rest) => match crate::kernel::home_dir() {
-            Some(home) => Path::new(&home).join(rest),
-            None => Path::new(dir).to_path_buf(),
-        },
-        None => Path::new(dir).to_path_buf(),
-    };
+    let home = crate::kernel::home_dir();
+    let expanded = expand_home(dir, home.as_deref(), PathStyle::HOST);
     let absolute = if expanded.is_absolute() {
         expanded
     } else {

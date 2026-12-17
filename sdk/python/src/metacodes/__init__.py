@@ -22,6 +22,7 @@ from ._client import (
     Session,
     Tool,
     UiRequest,
+    WebSearchBackend,
     tool,
 )
 from ._native import ABI_REVISION, BUILTIN_TOOLS, AgentCoreError, candidate_library_paths, permission_mode_code
@@ -41,6 +42,7 @@ __all__ = [
     "Session",
     "Tool",
     "UiRequest",
+    "WebSearchBackend",
     "candidate_library_paths",
     "permission_mode_code",
     "tool",

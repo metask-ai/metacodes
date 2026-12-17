@@ -1300,6 +1300,84 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.stop_reason, "end_turn")
         self.assertIn("say hello", str(provider.requests[0]["messages"]))
 
+    def test_web_search_offers_websearch_on_openai_chat_and_responses_routes(self) -> None:
+        routes = [
+            ("anthropic", {}, lambda provider: provider.base_url, True),
+            ("chat", {"provider": "openai"}, lambda provider: provider.openai_url, False),
+            ("responses", {"provider": "openai", "openai_protocol": "responses"}, lambda provider: provider.responses_url, False),
+        ]
+        with MockProvider([]) as backend:
+            for name, options, url, without in routes:
+                for configured in (False, True):
+                    with self.subTest(route=name, configured=configured):
+                        web_search = (
+                            metacodes.WebSearchBackend(backend.base_url, model="search-model", api_key="search-key")
+                            if configured
+                            else None
+                        )
+                        with MockProvider([("text", "done")]) as provider:
+                            with metacodes.Runtime(tools=["Read", "WebSearch", "WebFetch"]) as runtime:
+                                session = runtime.session(
+                                    "mock-model", base_url=url(provider), api_key="test-key",
+                                    workspace=str(self.root), web_search=web_search, **options,
+                                )
+                                result = session.run("hello", max_turns=1)
+                                described = session.describe()["web_search"]
+                        self.assertEqual(result.stop_reason, "end_turn")
+                        tools = [entry.get("name") or entry.get("function", {}).get("name") for entry in provider.requests[0].get("tools", [])]
+                        self.assertEqual("WebSearch" in tools, configured or without)
+                        self.assertIn("WebFetch", tools)
+                        if configured:
+                            self.assertEqual(
+                                described,
+                                {"base_url": backend.base_url, "model": "search-model", "auth_scheme": None, "credential": "own"},
+                            )
+                        else:
+                            self.assertIsNone(described)
+        self.assertEqual(backend.requests, [])
+
+    def test_a_web_search_backend_answers_websearch_with_its_own_model_and_key(self) -> None:
+        with MockProvider([("tool", "WebSearch", {"query": "zig language"}), ("text", "done")]) as provider:
+            with MockProvider([("text", "Zig is a systems language.")]) as backend:
+                with metacodes.Runtime(tools=["WebSearch"]) as runtime:
+                    session = runtime.session(
+                        "route-model", provider="openai", base_url=provider.openai_url, api_key="route-key",
+                        workspace=str(self.root), permission_mode="full_access",
+                        web_search=metacodes.WebSearchBackend(backend.base_url, model="search-model", api_key="search-key"),
+                    )
+                    result = session.run("search the web for zig", max_turns=4)
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(len(backend.requests), 1)
+        self.assertEqual(backend.requests[0]["model"], "search-model")
+        self.assertEqual(backend.authorizations[0], "Bearer search-key")
+        self.assertTrue(any(entry.get("type") == "web_search_20250305" for entry in backend.requests[0]["tools"]))
+        self.assertTrue(all(value == "Bearer route-key" for value in provider.authorizations))
+        self.assertIn("Zig is a systems language.", json.dumps(provider.requests[1]["messages"]))
+
+    def test_web_search_options_are_checked_and_a_backend_that_needs_a_key_is_refused(self) -> None:
+        base = {"provider": "openai", "base_url": "http://127.0.0.1:9/v1/chat/completions", "api_key": "test-key", "workspace": str(self.root)}
+        with metacodes.Runtime(tools=["WebSearch"]) as runtime:
+            for web_search in (
+                "http://127.0.0.1:9/v1/messages",
+                {"base_url": "http://127.0.0.1:9/v1/messages"},
+                metacodes.WebSearchBackend(""),
+                metacodes.WebSearchBackend("http://127.0.0.1:9/v1/messages", model=7),
+                metacodes.WebSearchBackend("http://127.0.0.1:9/v1/messages", api_key=""),
+            ):
+                with self.assertRaises(TypeError):
+                    runtime.session("mock-model", web_search=web_search, **base)
+            with self.assertRaisesRegex(metacodes.AgentCoreError, "web_search_credential_required"):
+                runtime.session("mock-model", web_search=metacodes.WebSearchBackend("http://127.0.0.1:10/v1/messages", model="search-model"), **base)
+            with self.assertRaisesRegex(ValueError, "api_key"):
+                runtime.session("mock-model", web_search=metacodes.WebSearchBackend("http://127.0.0.1:9/v1/messages"), **{**base, "api_key": ""})
+            session = runtime.session("mock-model", web_search=metacodes.WebSearchBackend("http://127.0.0.1:9/v1/messages", api_key="search-key"), **base)
+            self.assertNotIn("search-key", repr(metacodes.WebSearchBackend("http://127.0.0.1:9/v1/messages", api_key="search-key")))
+            self.assertEqual(
+                session.describe()["web_search"],
+                {"base_url": "http://127.0.0.1:9/v1/messages", "model": None, "auth_scheme": None, "credential": "own"},
+            )
+
     def test_unknown_builtin_tool_is_rejected_before_loading(self) -> None:
         with self.assertRaises(ValueError):
             metacodes.Runtime(tools=["Telepathy"])

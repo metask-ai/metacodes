@@ -19067,6 +19067,363 @@ test "L2 issue #494: a Write whose arguments are spaced like json.dumps goes thr
     try std.testing.expectEqualStrings("second", try tmp.dir.readFile(std.testing.io, "spaced.txt", &read_buf));
 }
 
+const Issue1548Probe = struct {
+    asked: [8][32]u8 = undefined,
+    asked_len: [8]usize = undefined,
+    ui_calls: usize = 0,
+    started: [8][32]u8 = undefined,
+    started_len: [8]usize = undefined,
+    tool_starts: usize = 0,
+    saw_other_request: bool = false,
+
+    fn askedId(self: *const @This(), index: usize) []const u8 {
+        return self.asked[index][0..self.asked_len[index]];
+    }
+
+    fn startedId(self: *const @This(), index: usize) []const u8 {
+        return self.started[index][0..self.started_len[index]];
+    }
+
+    fn record(slots: *[8][32]u8, lens: *[8]usize, count: *usize, id: []const u8) bool {
+        if (count.* >= slots.len or id.len > slots[0].len) return false;
+        @memcpy(slots[count.*][0..id.len], id);
+        lens[count.*] = id.len;
+        count.* += 1;
+        return true;
+    }
+
+    fn ui(
+        raw: ?*anyopaque,
+        _: ?*const wire.RunContextV1,
+        request_json: wire.BytesViewV1,
+        out_response: ?*wire.OwnedBytesV1,
+    ) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.UI_FATAL));
+        const encoded = sdk.borrowedBytes(request_json) catch return wire.UI_FATAL;
+        const parsed = sdk.decodeUiRequest(std.heap.c_allocator, encoded) catch return wire.UI_FATAL;
+        defer parsed.deinit();
+        const request = switch (parsed.value) {
+            .permission => |value| value,
+            else => {
+                self.saw_other_request = true;
+                return wire.UI_FATAL;
+            },
+        };
+        if (!std.mem.eql(u8, request.tool.name, "Read")) {
+            self.saw_other_request = true;
+            return wire.UI_FATAL;
+        }
+        if (!record(&self.asked, &self.asked_len, &self.ui_calls, request.tool_call_id)) return wire.UI_FATAL;
+        const response_json = sdk.encodeUiResponse(
+            std.heap.c_allocator,
+            parsed.value,
+            .{ .permission = .{
+                .permission = .allow_once,
+                .request_id = request.request_id,
+                .policy_generation = request.policy_generation,
+            } },
+        ) catch return wire.UI_FATAL;
+        const out = out_response orelse {
+            std.heap.c_allocator.free(response_json);
+            return wire.UI_FATAL;
+        };
+        out.* = .{ .ptr = response_json.ptr, .len = response_json.len };
+        return wire.UI_ANSWERED;
+    }
+
+    fn releaseUi(_: ?*anyopaque, response: ?*wire.OwnedBytesV1) callconv(.c) void {
+        const out = response orelse return;
+        if (out.ptr) |ptr| {
+            const len = std.math.cast(usize, out.len) orelse return;
+            std.heap.c_allocator.free(ptr[0..len]);
+        }
+        out.* = .{ .ptr = null, .len = 0 };
+    }
+
+    fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const bytes = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, bytes) catch return wire.EVENT_FATAL;
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .known => |known_event| switch (known_event) {
+                .tool_start => |start| if (!record(&self.started, &self.started_len, &self.tool_starts, start.id))
+                    return wire.EVENT_FATAL,
+                else => {},
+            },
+            .unknown => {},
+        }
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+const Issue1548Options = struct {
+    ask_read: bool = true,
+    execute_code: bool = false,
+};
+
+const Issue1548Outcome = struct {
+    first_status: u32,
+    first_stop: u32,
+    next_status: u32,
+    next_stop: u32,
+    requests_before_next: usize,
+    requests: usize,
+};
+
+fn runIssue1548(
+    tmp: *std.testing.TmpDir,
+    server: *harness.MockServer,
+    setup: Issue1548Options,
+    probe: *Issue1548Probe,
+) !Issue1548Outcome {
+    const a = std.testing.allocator;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(tmp, &root_buf);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "alpha" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.txt", .data = "beta" });
+
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
+        return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    const all_builtins = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("ExecuteCode") };
+    const builtins = all_builtins[0..if (setup.execute_code) 2 else 1];
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = builtins.ptr;
+    runtime_config.builtin_tool_count = builtins.len;
+    if (setup.execute_code) runtime_config.preview = wire.PREVIEW_EXECUTE_CODE;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    host_config.allowed_tools = builtins.ptr;
+    host_config.allowed_tool_count = builtins.len;
+    var config = sessionCreateConfig(&host_config, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = probe;
+    callbacks.on_event = Issue1548Probe.event;
+    callbacks.on_ui_request = Issue1548Probe.ui;
+    callbacks.release_response = Issue1548Probe.releaseUi;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &config, &callbacks, &session, &diagnostic),
+    );
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+    if (setup.ask_read or setup.execute_code) {
+        const ask_rules = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+        const allow_rules = [_]wire.BytesViewV1{sdk.bytesView("ExecuteCode")};
+        var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+        rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+        if (setup.ask_read) {
+            rules.ask = &ask_rules;
+            rules.ask_count = ask_rules.len;
+        }
+        if (setup.execute_code) {
+            rules.allow = &allow_rules;
+            rules.allow_count = allow_rules.len;
+        }
+        try std.testing.expectEqual(wire.STATUS_OK, api.sessionControl().updatePermissionRules()(session, &rules, &diagnostic));
+    }
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    errdefer if (diagnostic.ptr) |ptr| std.debug.print("diagnostic: {s} ui_calls={d}\n", .{ ptr[0..@intCast(diagnostic.len)], probe.ui_calls });
+    const first_status = api.session().runText(session, 1, sdk.bytesView("read the files"), &options, &result, &diagnostic);
+    const first_stop = result.stop_reason_code;
+    const requests_before_next = server.requestCount();
+    result = std.mem.zeroes(wire.RunResultV1);
+    const next_status = api.session().runText(session, 2, sdk.bytesView("again"), &options, &result, &diagnostic);
+    return .{
+        .first_status = first_status,
+        .first_stop = first_stop,
+        .next_status = next_status,
+        .next_stop = result.stop_reason_code,
+        .requests_before_next = requests_before_next,
+        .requests = server.requestCount(),
+    };
+}
+
+fn expectIssue1548ReadResult(server: *harness.MockServer, request_index: usize, tool_use_id: []const u8, want: []const u8) !void {
+    const a = std.testing.allocator;
+    const body = try requestBody(server, request_index);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{ .duplicate_field_behavior = .use_last });
+    defer parsed.deinit();
+    for (parsed.value.object.get("messages").?.array.items) |message| {
+        const content = message.object.get("content") orelse continue;
+        if (content != .array) continue;
+        for (content.array.items) |block| {
+            const kind = block.object.get("type") orelse continue;
+            if (kind != .string or !std.mem.eql(u8, kind.string, "tool_result")) continue;
+            if (!std.mem.eql(u8, block.object.get("tool_use_id").?.string, tool_use_id)) continue;
+            if (block.object.get("is_error")) |is_error| try std.testing.expect(is_error != .bool or !is_error.bool);
+            const text = try issue494ToolResult(a, body, tool_use_id);
+            defer a.free(text);
+            errdefer std.debug.print("tool result {s}: {s}\n", .{ tool_use_id, text });
+            try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
+            return;
+        }
+    }
+    return error.MissingToolResult;
+}
+
+test "L2 issue #1548: two Reads of the same file in one turn under ask: [\"Read\"] each ask the Host under their own call id, both run, and the next Run works" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_1_0", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+        .{ .id = "toolu_1_1", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+    });
+    defer a.free(turn);
+    var probe = Issue1548Probe{};
+    var server = try harness.MockServer.startCassette(&.{ turn, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const outcome = try runIssue1548(&tmp, server, .{}, &probe);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expectEqual(@as(usize, 2), probe.ui_calls);
+    try std.testing.expectEqualStrings("toolu_1_0", probe.askedId(0));
+    try std.testing.expectEqualStrings("toolu_1_1", probe.askedId(1));
+    try std.testing.expectEqual(@as(usize, 2), probe.tool_starts);
+    try std.testing.expect(!probe.saw_other_request);
+    try std.testing.expectEqual(@as(usize, 2), outcome.requests_before_next);
+    try expectIssue1548ReadResult(server, 1, "toolu_1_0", "alpha");
+    try expectIssue1548ReadResult(server, 1, "toolu_1_1", "alpha");
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 3), outcome.requests);
+}
+
+test "L2 issue #1548: two Reads of different files in one turn under ask: [\"Read\"] each ask the Host, both run, and the next Run works" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_1_0", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+        .{ .id = "toolu_1_1", .name = "Read", .args = "{\"file_path\":\"b.txt\"}" },
+    });
+    defer a.free(turn);
+    var probe = Issue1548Probe{};
+    var server = try harness.MockServer.startCassette(&.{ turn, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const outcome = try runIssue1548(&tmp, server, .{}, &probe);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expectEqual(@as(usize, 2), probe.ui_calls);
+    try std.testing.expectEqualStrings("toolu_1_0", probe.askedId(0));
+    try std.testing.expectEqualStrings("toolu_1_1", probe.askedId(1));
+    try std.testing.expectEqual(@as(usize, 2), probe.tool_starts);
+    try expectIssue1548ReadResult(server, 1, "toolu_1_0", "alpha");
+    try expectIssue1548ReadResult(server, 1, "toolu_1_1", "beta");
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 3), outcome.requests);
+}
+
+test "L2 issue #1548: the same Read in two turns under ask: [\"Read\"] asks the Host once per turn, both run, and the next Run works" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const first_turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_1_0", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+    });
+    defer a.free(first_turn);
+    const second_turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_2_0", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+    });
+    defer a.free(second_turn);
+    var probe = Issue1548Probe{};
+    var server = try harness.MockServer.startCassette(&.{ first_turn, second_turn, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const outcome = try runIssue1548(&tmp, server, .{}, &probe);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expectEqual(@as(usize, 2), probe.ui_calls);
+    try std.testing.expectEqualStrings("toolu_1_0", probe.askedId(0));
+    try std.testing.expectEqualStrings("toolu_2_0", probe.askedId(1));
+    try std.testing.expectEqual(@as(usize, 2), probe.tool_starts);
+    try std.testing.expectEqual(@as(usize, 3), outcome.requests_before_next);
+    try expectIssue1548ReadResult(server, 1, "toolu_1_0", "alpha");
+    try expectIssue1548ReadResult(server, 2, "toolu_2_0", "alpha");
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 4), outcome.requests);
+}
+
+test "L2 issue #1548: two Reads of the same file in one turn without an ask rule run without asking, and the next Run works" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_1_0", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+        .{ .id = "toolu_1_1", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+    });
+    defer a.free(turn);
+    var probe = Issue1548Probe{};
+    var server = try harness.MockServer.startCassette(&.{ turn, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const outcome = try runIssue1548(&tmp, server, .{ .ask_read = false }, &probe);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expectEqual(@as(usize, 0), probe.ui_calls);
+    try std.testing.expectEqual(@as(usize, 2), probe.tool_starts);
+    try expectIssue1548ReadResult(server, 1, "toolu_1_0", "alpha");
+    try expectIssue1548ReadResult(server, 1, "toolu_1_1", "alpha");
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 3), outcome.requests);
+}
+
+test "L2 issue #1548: a Read and the same Read made from ExecuteCode in one turn under ask: [\"Read\"] each ask the Host under their own call id, both run, and the next Run works" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_read", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+        .{ .id = "toolu_code", .name = "ExecuteCode", .args = "{\"code\":\"await tools.Read({file_path:'a.txt'})\"}" },
+    });
+    defer a.free(turn);
+    var probe = Issue1548Probe{};
+    var server = try harness.MockServer.startCassette(&.{ turn, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const outcome = try runIssue1548(&tmp, server, .{ .execute_code = true }, &probe);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expectEqual(@as(usize, 2), probe.ui_calls);
+    try std.testing.expectEqualStrings("toolu_read", probe.askedId(0));
+    try std.testing.expectEqualStrings("toolu_code/js/0", probe.askedId(1));
+    try std.testing.expect(!probe.saw_other_request);
+    try expectIssue1548ReadResult(server, 1, "toolu_read", "alpha");
+    try expectIssue1548ReadResult(server, 1, "toolu_code", "alpha");
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 3), outcome.requests);
+}
+
 /// Threads and private commit of this process, where this test can ask (#503).
 const ProcessCost = struct {
     threads: ?usize,
@@ -27946,6 +28303,133 @@ test "L2 run policy: request_overrides set temperature, top_p, max_tokens, promp
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, set_policy, gpt, "{\"request_overrides\":{\"temperature\":3}}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
 }
 
+fn openaiToolSse(comptime id: []const u8, comptime name: []const u8, comptime arguments: []const u8) []const u8 {
+    return "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"" ++ id ++ "\",\"type\":\"function\",\"function\":{\"name\":\"" ++ name ++ "\",\"arguments\":\"" ++ arguments ++ "\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+}
+
+fn awaitProviderRequests(server: *harness.MockServer, count: usize) !void {
+    var waited: u32 = 0;
+    while (server.requestCount() < count) : (waited += 1) {
+        if (waited == 1000) return error.SubAgentRequestMissing;
+        core.util_time.sleepMs(10);
+    }
+}
+
+fn subAgentBody(server: *harness.MockServer, first: usize, count: usize) ![]const u8 {
+    var found: ?[]const u8 = null;
+    for (first..first + count) |index| {
+        const body = try requestBody(server, index);
+        if (std.mem.indexOf(u8, body, "PARENT") != null) continue;
+        if (found != null) return error.TwoSubAgentRequests;
+        found = body;
+    }
+    return found orelse error.SubAgentRequestMissing;
+}
+
+test "L2 run policy: a Task sub-agent sends the Session's request_overrides with its agent definition's on top, in the foreground and in the background (#1555)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const workspace = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "workspace-1555" });
+    const agents_dir = try std.fs.path.join(fixture.arena(), &.{ workspace, ".claude", "agents" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agents_dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(fixture.arena(), &.{ agents_dir, "plain.md" }),
+        .data = "---\nname: plain\ndescription: Fixture agent.\n---\nAnswer briefly.\n",
+    });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(fixture.arena(), &.{ agents_dir, "cool.md" }),
+        .data = "---\nname: cool\ndescription: Fixture agent.\ntemperature: 0.25\n---\nAnswer briefly.\n",
+    });
+    const bodies = [_][]const u8{
+        openaiToolSse("call_1", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"plain\\\"}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+        openaiToolSse("call_2", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"plain\\\",\\\"run_in_background\\\":true}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+        openaiToolSse("call_3", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"cool\\\"}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+        openaiToolSse("call_4", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"cool\\\",\\\"run_in_background\\\":true}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Task")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, workspace, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, host.runtime.?, wire.PROVIDER_OPENAI, url, workspace, &tools, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
+    defer destroyTranscriptSession(&fixture, &session);
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), session, "{\"request_overrides\":{\"temperature\":0.7,\"top_p\":0.8}}"));
+
+    const expected = [_]struct { temperature: []const u8 }{ .{ .temperature = "\"temperature\":0.7" }, .{ .temperature = "\"temperature\":0.7" }, .{ .temperature = "\"temperature\":0.25" }, .{ .temperature = "\"temperature\":0.25" } };
+    for (expected, 0..) |row, index| {
+        try runControlText(&fixture, session, index + 1, "PARENT delegate");
+        try awaitProviderRequests(server, 3 * (index + 1));
+        const parent = try requestBody(server, 3 * index);
+        try std.testing.expect(std.mem.indexOf(u8, parent, "\"temperature\":0.7") != null);
+        try std.testing.expect(std.mem.indexOf(u8, parent, "\"top_p\":0.8") != null);
+        const child = try subAgentBody(server, 3 * index + 1, 2);
+        try std.testing.expect(std.mem.indexOf(u8, child, "CHILD") != null);
+        try std.testing.expect(std.mem.indexOf(u8, child, row.temperature) != null);
+        try std.testing.expect(std.mem.indexOf(u8, child, "\"top_p\":0.8") != null);
+    }
+}
+
+test "L2 models: a Task sub-agent sends the max_tokens of the kept listing the Session uses, in the foreground and in the background (#1556)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("t1", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+        teamToolSse("t2", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"run_in_background\\\":true}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const kept_path = try keptListingPath(&fixture, url, "authorization", "Bearer test-key");
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, std.fs.path.dirname(kept_path).?);
+    const envelope = try std.json.Stringify.valueAlloc(fixture.arena(), .{
+        .schema_version = @as(u32, 1),
+        .fetched_at = core.util_time.nowUnix(),
+        .base_url = url,
+        .body = "{\"data\":[{\"id\":\"test-model\",\"max_tokens\":1234,\"max_input_tokens\":50000}]}",
+    }, .{});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = kept_path, .data = envelope });
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Task")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    for (0..2) |index| {
+        _ = try host.run("PARENT delegate");
+        try awaitProviderRequests(server, 3 * (index + 1));
+        try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 3 * index), "\"max_tokens\":1234,") != null);
+        const child = try subAgentBody(server, 3 * index + 1, 2);
+        try std.testing.expect(std.mem.indexOf(u8, child, "CHILD") != null);
+        try std.testing.expect(std.mem.indexOf(u8, child, "\"max_tokens\":1234,") != null);
+    }
+}
+
 fn continueHistory(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64) !void {
     var input = std.mem.zeroes(wire.RunInputV1);
     input.struct_size = @sizeOf(wire.RunInputV1);
@@ -28683,6 +29167,87 @@ test "L2 task tools: a finished background sub-agent stays in jobs.list across s
         if (std.mem.eql(u8, agent.object.get("id").?.string, before_id)) break true;
     } else false;
     try std.testing.expect(kept);
+}
+
+const Issue1557Outcome = struct {
+    first_status: u32,
+    first_stop: u32,
+    next_status: u32,
+    next_stop: u32,
+};
+
+fn runIssue1557(fixture: *AuthFixture, server: *harness.MockServer) !Issue1557Outcome {
+    const a = std.testing.allocator;
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const b_path = try std.fs.path.join(a, &.{ fixture.settings.root, "b.txt" });
+    defer a.free(b_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = b_path, .data = "beta" });
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("TaskOutput"), sdk.bytesView("TaskBatch"), sdk.bytesView("Read") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 6;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var result = std.mem.zeroes(wire.RunResultV1);
+    const first_status = fixture.api.session().runText(host.session, 1, sdk.bytesView("PARENT"), &options, &result, &diagnostic);
+    if (first_status != wire.STATUS_OK) std.debug.print("first run ({d}): {s}\n", .{ first_status, sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }) catch "" });
+    const first_stop = result.stop_reason_code;
+    result = std.mem.zeroes(wire.RunResultV1);
+    const next_status = fixture.api.session().runText(host.session, 2, sdk.bytesView("again"), &options, &result, &diagnostic);
+    return .{ .first_status = first_status, .first_stop = first_stop, .next_status = next_status, .next_stop = result.stop_reason_code };
+}
+
+test "L2 issue #1557: a foreground Task whose sub-agent calls Read leaves nothing staged, so the parent's next unknown tool is refused and the Session stays usable" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("toolu_sub", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\"}"),
+        teamToolSse("toolu_child_read", "Read", "{\\\"file_path\\\":\\\"b.txt\\\"}"),
+        FINAL_SSE,
+        teamToolSse("toolu_unknown", "NoSuchTool", "{}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const outcome = try runIssue1557(&fixture, server);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "not offered in this session") != null);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+}
+
+test "L2 issue #1557: a TaskBatch whose sub-agent calls Read leaves nothing staged, so the parent's next unknown tool is refused and the Session stays usable" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("toolu_sub", "TaskBatch", "{\\\"prompt_template\\\":\\\"CHILD {x}\\\",\\\"items\\\":[{\\\"x\\\":\\\"one\\\"}]}"),
+        teamToolSse("toolu_child_read", "Read", "{\\\"file_path\\\":\\\"b.txt\\\"}"),
+        FINAL_SSE,
+        teamToolSse("toolu_unknown", "NoSuchTool", "{}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const outcome = try runIssue1557(&fixture, server);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "not offered in this session") != null);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
 }
 
 const BackgroundAskProbe = struct {
@@ -33239,4 +33804,638 @@ test "L2 models: a cold Metask list with no sign-in in memory is the list kept o
     try std.testing.expectEqualStrings("openai_chat", chat.get("protocol").?.string);
     try std.testing.expect(std.mem.endsWith(u8, chat.get("endpoint").?.string, "/v1/chat/completions"));
     try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
+}
+
+const SEARCH_ROUTE_KEY = "route-key-1551";
+const SEARCH_BACKEND_KEY = "backend-key-1551";
+const SEARCH_BACKEND_MODEL = "search-model-1551";
+
+const SEARCH_ANTHROPIC_CALL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ws\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_ws\",\"name\":\"WebSearch\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"zig language\\\"}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const SEARCH_CHAT_CALL_SSE =
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_ws\",\"type\":\"function\",\"function\":{\"name\":\"WebSearch\",\"arguments\":\"\"}}]}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"query\\\":\\\"zig language\\\"}\"}}]}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+const SEARCH_CHAT_FINAL_SSE =
+    "data: {\"choices\":[{\"delta\":{\"content\":\"See the Zig site.\"}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+const SEARCH_RESPONSES_CALL_SSE =
+    "event: response.output_item.added\n" ++
+    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_ws\",\"call_id\":\"call_ws\",\"name\":\"WebSearch\",\"arguments\":\"\"}}\n\n" ++
+    "event: response.function_call_arguments.done\n" ++
+    "data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_ws\",\"output_index\":0,\"arguments\":\"{\\\"query\\\":\\\"zig language\\\"}\"}\n\n" ++
+    "event: response.completed\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ws\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":1}}}\n\n";
+
+const SEARCH_RESPONSES_FINAL_SSE =
+    "event: response.output_text.delta\n" ++
+    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"See the Zig site.\"}\n\n" ++
+    "event: response.completed\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_final\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":1}}}\n\n";
+
+const SEARCH_GEMINI_CALL_SSE =
+    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"WebSearch\",\"args\":{\"query\":\"zig language\"}}}]},\"finishReason\":\"STOP\"}]}\n\n";
+
+const SEARCH_BACKEND_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srv_1\",\"name\":\"web_search\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srv_1\",\"content\":[{\"type\":\"web_search_result\",\"title\":\"Zig Lang\",\"url\":\"https://ziglang.org\"}]}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Zig is a systems language.\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+fn bedrockToolUse(allocator: std.mem.Allocator) ![]u8 {
+    const es = core.api_aws_event_stream;
+    const events = [_][2][]const u8{
+        .{ "messageStart", "{\"role\":\"assistant\"}" },
+        .{ "contentBlockStart", "{\"contentBlockIndex\":0,\"start\":{\"toolUse\":{\"toolUseId\":\"tu_ws\",\"name\":\"WebSearch\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"toolUse\":{\"input\":\"{\\\"query\\\":\\\"zig language\\\"}\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+        .{ "messageStop", "{\"stopReason\":\"tool_use\"}" },
+        .{ "metadata", "{\"usage\":{\"inputTokens\":3,\"outputTokens\":1}}" },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (events) |event| {
+        const frame = try es.encodeEvent(allocator, event[0], event[1]);
+        defer allocator.free(frame);
+        try out.appendSlice(allocator, frame);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+const SearchRoute = struct {
+    provider: u32,
+    protocol: u32 = wire.PROTOCOL_DEFAULT,
+    model: []const u8 = "route-model",
+    path: []const u8,
+    call: []const u8,
+    final: []const u8,
+};
+
+fn searchRoutes(arena: std.mem.Allocator) ![5]SearchRoute {
+    return .{
+        .{ .provider = wire.PROVIDER_OPENAI, .path = "/v1/chat/completions", .call = SEARCH_CHAT_CALL_SSE, .final = SEARCH_CHAT_FINAL_SSE },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .path = "/v1/responses", .call = SEARCH_RESPONSES_CALL_SSE, .final = SEARCH_RESPONSES_FINAL_SSE },
+        .{ .provider = wire.PROVIDER_GEMINI, .model = "gemini-route-model", .path = "", .call = SEARCH_GEMINI_CALL_SSE, .final = GEMINI_FINAL_SSE },
+        .{ .provider = wire.PROVIDER_BEDROCK, .model = "us.anthropic.claude-sonnet-4-6", .path = "", .call = try bedrockToolUse(arena), .final = try bedrockEndTurn(arena, "bedrock done") },
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .path = "/v1/messages", .call = SEARCH_ANTHROPIC_CALL_SSE, .final = FINAL_SSE },
+    };
+}
+
+const SearchEvents = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *SearchEvents = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const encoded = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        self.bytes.appendSlice(std.heap.c_allocator, encoded) catch return wire.EVENT_FATAL;
+        self.bytes.append(std.heap.c_allocator, '\n') catch return wire.EVENT_FATAL;
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+const SearchGate = struct {
+    answers: []const bool,
+    asked: usize = 0,
+    bounds: [8]wire.RequestBoundV1 = undefined,
+
+    fn request(raw: ?*anyopaque, _: ?*const wire.RunContextV1, bound: ?*const wire.RequestBoundV1) callconv(.c) u32 {
+        const self: *SearchGate = @ptrCast(@alignCast(raw.?));
+        if (self.asked < self.bounds.len) self.bounds[self.asked] = bound.?.*;
+        const allowed = self.asked < self.answers.len and self.answers[self.asked];
+        self.asked += 1;
+        return if (allowed) wire.REQUEST_GATE_ALLOW else wire.REQUEST_GATE_DENY;
+    }
+
+    fn retain(_: ?*anyopaque) callconv(.c) u32 {
+        return wire.STATUS_OK;
+    }
+
+    fn release(_: ?*anyopaque) callconv(.c) void {}
+
+    fn descriptor(self: *SearchGate) wire.RunConstraintsV1 {
+        var result = std.mem.zeroes(wire.RunConstraintsV1);
+        result.struct_size = @sizeOf(wire.RunConstraintsV1);
+        result.ctx = self;
+        result.on_request = request;
+        result.retain = retain;
+        result.release = release;
+        return result;
+    }
+};
+
+const SearchFixture = struct {
+    auth: AuthFixture,
+    runtime: ?*wire.RuntimeHandle = null,
+    session: ?*wire.SessionHandle = null,
+    events: SearchEvents = .{},
+    diagnostics: std.ArrayList(u8) = .empty,
+    builtins: [1]wire.BytesViewV1 = .{sdk.bytesView("WebSearch")},
+
+    fn init(self: *SearchFixture) !void {
+        self.* = .{ .auth = undefined };
+        try self.auth.init();
+        errdefer self.auth.deinit();
+        var settings = runtimeSettings();
+        settings.state_dir = sdk.bytesView(self.auth.settings.root);
+        var config = std.mem.zeroes(wire.RuntimeConfigV1);
+        config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        config.settings = &settings;
+        config.builtin_tools = &self.builtins;
+        config.builtin_tool_count = self.builtins.len;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.auth.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.auth.api.runtime().create()(&config, null, &self.runtime, &diagnostic));
+    }
+
+    fn open(self: *SearchFixture, route: SearchRoute, base_url: []const u8) !void {
+        var host = std.mem.zeroes(wire.SessionHostConfigV1);
+        host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host.provider_kind_code = route.provider;
+        host.protocol_kind_code = route.protocol;
+        host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host.shell_policy_code = wire.SHELL_DISABLED;
+        host.api_key = sdk.bytesView(SEARCH_ROUTE_KEY);
+        host.base_url = sdk.bytesView(base_url);
+        host.workspace_root = sdk.bytesView(self.auth.settings.root);
+        host.workspace_home = sdk.bytesView(self.auth.settings.root);
+        host.allowed_tools = &self.builtins;
+        host.allowed_tool_count = self.builtins.len;
+        host.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+        var config = sessionCreateConfig(&host, route.model);
+        const callbacks = eventCallbacks(&self.events, SearchEvents.event);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.auth.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.auth.api.session().create()(self.runtime, &config, &callbacks, &self.session, &diagnostic));
+    }
+
+    fn close(self: *SearchFixture) void {
+        if (self.session) |handle| {
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            _ = self.auth.api.session().destroy()(handle, &diagnostic);
+            self.auth.api.bufferRelease()(&diagnostic);
+        }
+        self.session = null;
+    }
+
+    fn deinit(self: *SearchFixture) void {
+        self.close();
+        if (self.runtime) |handle| {
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            _ = self.auth.api.runtime().destroy()(handle, &diagnostic);
+            self.auth.api.bufferRelease()(&diagnostic);
+        }
+        self.events.bytes.deinit(std.heap.c_allocator);
+        self.diagnostics.deinit(std.heap.c_allocator);
+        self.auth.deinit();
+    }
+
+    fn setRoute(self: *SearchFixture, request: []const u8) !ProviderAnswer {
+        const answer = try sessionJson(&self.auth, self.auth.api.sessionControl().setRoute(), self.session, request);
+        try self.diagnostics.appendSlice(std.heap.c_allocator, answer.diagnostic);
+        return answer;
+    }
+
+    fn routeRequest(self: *SearchFixture, route: SearchRoute, base_url: []const u8, web_search: ?[]const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.auth.arena(), "{{\"provider_kind_code\":{d},\"protocol_kind_code\":{d},\"base_url\":{f},\"api_key\":\"{s}\",\"model\":\"{s}\"{s}{s}}}", .{
+            route.provider,
+            route.protocol,
+            std.json.fmt(base_url, .{}),
+            SEARCH_ROUTE_KEY,
+            route.model,
+            if (web_search == null) "" else ",\"web_search\":",
+            web_search orelse "",
+        });
+    }
+
+    fn backend(self: *SearchFixture, base_url: []const u8, model: ?[]const u8, api_key: ?[]const u8) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(self.auth.arena());
+        try out.writer.print("{{\"base_url\":{f}", .{std.json.fmt(base_url, .{})});
+        if (model) |name| try out.writer.print(",\"model\":{f}", .{std.json.fmt(name, .{})});
+        if (api_key) |key| try out.writer.print(",\"api_key\":{f}", .{std.json.fmt(key, .{})});
+        try out.writer.writeAll("}");
+        return out.written();
+    }
+
+    fn run(self: *SearchFixture, id: u64, gate: ?*SearchGate) !u32 {
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_TEXT;
+        input.text = sdk.bytesView("search the web for zig and cite sources");
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 4;
+        var result = std.mem.zeroes(wire.RunResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.auth.api.bufferRelease()(&diagnostic);
+        const constraints: ?wire.RunConstraintsV1 = if (gate) |g| g.descriptor() else null;
+        const call = self.auth.api.session().runInputConstrained() orelse return error.MissingApi;
+        const status = call(self.session, id, &input, &options, if (constraints) |*c| c else null, &result, &diagnostic);
+        try self.diagnostics.appendSlice(std.heap.c_allocator, sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }) catch "");
+        try std.testing.expectEqual(wire.STATUS_OK, status);
+        return result.stop_reason_code;
+    }
+
+    fn describeJson(self: *SearchFixture) !std.json.ObjectMap {
+        var description = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.auth.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.auth.api.sessionControl().describe()(self.session, &description, &diagnostic));
+        return self.auth.object(try self.auth.take(&description));
+    }
+};
+
+fn describedWebSearchIsNull(fixture: *SearchFixture) !bool {
+    return ((try fixture.describeJson()).get("web_search") orelse return error.MissingWebSearchField) == .null;
+}
+
+fn searchRequestsIn(server: *harness.MockServer) usize {
+    var count: usize = 0;
+    for (0..server.requestCount()) |index| {
+        if (std.mem.indexOf(u8, server.requestAt(index).?.body(), "web_search_20250305") != null) count += 1;
+    }
+    return count;
+}
+
+fn offersWebSearch(server: *harness.MockServer, index: usize) !bool {
+    return std.mem.indexOf(u8, try requestBody(server, index), "WebSearch") != null;
+}
+
+fn routeUrl(arena: std.mem.Allocator, server: *harness.MockServer, path: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "http://127.0.0.1:{d}{s}", .{ server.port, path });
+}
+
+test "L2 #1551 WebSearch backend: OpenAI Chat, OpenAI Responses, Gemini, Bedrock and Anthropic routes offer WebSearch and search through the backend with its own model and key" {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    for (try searchRoutes(arena)) |route| {
+        var main = try harness.MockServer.startCassette(&.{ route.call, route.final }, 0);
+        defer main.stop();
+        var backend = try harness.MockServer.startCassette(&.{SEARCH_BACKEND_SSE}, 0);
+        defer backend.stop();
+        const main_url = try routeUrl(arena, main, route.path);
+        const backend_url = try routeUrl(arena, backend, "/v1/messages");
+        try fixture.open(route, main_url);
+        defer fixture.close();
+        const echoed = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(backend_url, SEARCH_BACKEND_MODEL, SEARCH_BACKEND_KEY))));
+        try std.testing.expectEqualStrings("own", echoed.get("web_search").?.object.get("credential").?.string);
+
+        try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(1, null));
+        try std.testing.expectEqual(@as(usize, 2), main.requestCount());
+        try std.testing.expect(try offersWebSearch(main, 0));
+        try std.testing.expectEqual(@as(usize, 0), searchRequestsIn(main));
+        try std.testing.expectEqual(@as(usize, 1), backend.requestCount());
+        const search = backend.requestAt(0).?;
+        try std.testing.expect(std.mem.startsWith(u8, requestLineOf(search), "POST /v1/messages "));
+        try std.testing.expectEqualStrings("\"" ++ SEARCH_BACKEND_MODEL ++ "\"", search.jsonField("model").?);
+        try expectBearer(backend, 0, SEARCH_BACKEND_KEY);
+        try std.testing.expect(std.mem.indexOf(u8, search.body(), "web_search_20250305") != null);
+        try std.testing.expect(std.mem.indexOf(u8, search.body(), "\"tool_choice\":{\"type\":\"tool\",\"name\":\"web_search\"}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, search.body(), "zig language") != null);
+        try std.testing.expect(std.mem.indexOf(u8, search.raw, SEARCH_ROUTE_KEY) == null);
+        const answered = try requestBody(main, 1);
+        try std.testing.expect(std.mem.indexOf(u8, answered, "https://ziglang.org") != null);
+        try std.testing.expect(std.mem.indexOf(u8, answered, "Zig is a systems language.") != null);
+    }
+}
+
+test "L2 #1551 an OpenAI route without a search backend keeps WebSearch out of its requests" {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    const routes = try searchRoutes(arena);
+    for (routes[0..2]) |route| {
+        var main = try harness.MockServer.startCassette(&.{route.final}, 0);
+        defer main.stop();
+        try fixture.open(route, try routeUrl(arena, main, route.path));
+        defer fixture.close();
+        try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(1, null));
+        try std.testing.expect(!try offersWebSearch(main, 0));
+        try std.testing.expect(try describedWebSearchIsNull(&fixture));
+    }
+}
+
+test "L2 #1551 a backend on the route's origin without model or key follows the Session's model through set_model and its credential through update_credential" {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    const route = (try searchRoutes(arena))[0];
+    var server = try harness.MockServer.startCassette(&.{ route.call, SEARCH_BACKEND_SSE, route.final, route.call, SEARCH_BACKEND_SSE, route.final }, 0);
+    defer server.stop();
+    const main_url = try routeUrl(arena, server, route.path);
+    try fixture.open(route, main_url);
+    defer fixture.close();
+    const echoed = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(try routeUrl(arena, server, "/v1/messages"), null, null))));
+    const echoed_search = echoed.get("web_search").?.object;
+    try std.testing.expectEqualStrings("route", echoed_search.get("credential").?.string);
+    try std.testing.expect(echoed_search.get("model").? == .null);
+
+    try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(1, null));
+    try std.testing.expect(try offersWebSearch(server, 0));
+    const first = server.requestAt(1).?;
+    try std.testing.expect(std.mem.startsWith(u8, requestLineOf(first), "POST /v1/messages "));
+    try std.testing.expectEqualStrings("\"route-model\"", first.jsonField("model").?);
+    try expectBearer(server, 1, SEARCH_ROUTE_KEY);
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.auth.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.auth.api.sessionControl().setModel()(fixture.session, sdk.bytesView("next-route-model"), &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.auth.api.session().updateCredential()(fixture.session, sdk.bytesView("rotated-route-key-1551"), &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(2, null));
+    const second = server.requestAt(4).?;
+    try std.testing.expect(std.mem.indexOf(u8, second.body(), "web_search_20250305") != null);
+    try std.testing.expectEqualStrings("\"next-route-model\"", second.jsonField("model").?);
+    try expectBearer(server, 4, "rotated-route-key-1551");
+}
+
+test "L2 #1551 a backend on another origin needs its own key and model, and a refused set_route keeps the route, the model and the tool list" {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    const route = (try searchRoutes(arena))[0];
+    var main = try harness.MockServer.startCassette(&.{route.final}, 0);
+    defer main.stop();
+    var backend = try harness.MockServer.startCassette(&.{SEARCH_BACKEND_SSE}, 0);
+    defer backend.stop();
+    const main_url = try routeUrl(arena, main, route.path);
+    const backend_url = try routeUrl(arena, backend, "/v1/messages");
+    try fixture.open(route, main_url);
+    defer fixture.close();
+    var moved = route;
+    moved.model = "moved-model";
+    _ = try expectProviderRefusal(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(moved, main_url, try fixture.backend(backend_url, SEARCH_BACKEND_MODEL, null))), wire.STATUS_INVALID_ARGUMENT, "web_search_credential_required");
+    _ = try expectProviderRefusal(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(moved, main_url, try fixture.backend(backend_url, null, SEARCH_BACKEND_KEY))), wire.STATUS_INVALID_ARGUMENT, "web_search_model_required");
+    const described = try fixture.describeJson();
+    try std.testing.expectEqualStrings("route-model", described.get("model").?.string);
+    try std.testing.expect((described.get("web_search") orelse return error.MissingWebSearchField) == .null);
+    try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(1, null));
+    try std.testing.expect(!try offersWebSearch(main, 0));
+    try std.testing.expectEqualStrings("\"route-model\"", main.requestAt(0).?.jsonField("model").?);
+    try std.testing.expectEqual(@as(usize, 0), backend.requestCount());
+}
+
+test "L2 #1551 set_route without web_search clears the backend: WebSearch leaves the tool list and the old backend gets no request" {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    const route = (try searchRoutes(arena))[1];
+    var main = try harness.MockServer.startCassette(&.{route.final}, 0);
+    defer main.stop();
+    var backend = try harness.MockServer.startCassette(&.{SEARCH_BACKEND_SSE}, 0);
+    defer backend.stop();
+    const main_url = try routeUrl(arena, main, route.path);
+    try fixture.open(route, main_url);
+    defer fixture.close();
+    _ = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(try routeUrl(arena, backend, "/v1/messages"), SEARCH_BACKEND_MODEL, SEARCH_BACKEND_KEY))));
+    try std.testing.expect((try fixture.describeJson()).get("web_search").? == .object);
+    const cleared = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, null)));
+    try std.testing.expect((cleared.get("web_search") orelse return error.MissingWebSearchField) == .null);
+    try std.testing.expect(try describedWebSearchIsNull(&fixture));
+    try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(1, null));
+    try std.testing.expect(!try offersWebSearch(main, 0));
+    try std.testing.expectEqual(@as(usize, 0), backend.requestCount());
+}
+
+fn gatedBackendRun(fixture: *SearchFixture, backend: *harness.MockServer, main: *harness.MockServer, gate: *SearchGate) !u32 {
+    const arena = fixture.auth.arena();
+    const route = (try searchRoutes(arena))[0];
+    const main_url = try routeUrl(arena, main, route.path);
+    try fixture.open(route, main_url);
+    _ = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(try routeUrl(arena, backend, "/v1/messages"), SEARCH_BACKEND_MODEL, SEARCH_BACKEND_KEY))));
+    return fixture.run(1, gate);
+}
+
+test "L2 #1551 the Run's request gate refusing the backend's request keeps it off the wire and the tool reports the refusal" {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const route = (try searchRoutes(fixture.auth.arena()))[0];
+    var main = try harness.MockServer.startCassette(&.{ route.call, route.final }, 0);
+    defer main.stop();
+    var backend = try harness.MockServer.startCassette(&.{SEARCH_BACKEND_SSE}, 0);
+    defer backend.stop();
+    var gate = SearchGate{ .answers = &.{ true, false, true } };
+    defer fixture.close();
+    try std.testing.expectEqual(wire.STOP_END_TURN, try gatedBackendRun(&fixture, backend, main, &gate));
+    try std.testing.expectEqual(@as(usize, 3), gate.asked);
+    try std.testing.expectEqual(@as(usize, 0), backend.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(main, 1), "request gate refused") != null);
+}
+
+test "L2 #1551 the request gate is asked before the backend's retry, a refused retry is not sent, and the bound is the backend request's own" {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const route = (try searchRoutes(fixture.auth.arena()))[0];
+    {
+        var main = try harness.MockServer.startCassette(&.{ route.call, route.final }, 0);
+        defer main.stop();
+        var backend = try harness.MockServer.startHttpCassette(&.{ SERVICE_UNAVAILABLE_BODY, SEARCH_BACKEND_SSE }, &.{ STATUS_503, STATUS_200 });
+        defer backend.stop();
+        var gate = SearchGate{ .answers = &.{ true, true, false, true } };
+        defer fixture.close();
+        try std.testing.expectEqual(wire.STOP_END_TURN, try gatedBackendRun(&fixture, backend, main, &gate));
+        try std.testing.expectEqual(@as(usize, 4), gate.asked);
+        try std.testing.expectEqual(@as(usize, 1), backend.requestCount());
+        try std.testing.expect(std.mem.indexOf(u8, try requestBody(main, 1), "request gate refused") != null);
+    }
+    {
+        var main = try harness.MockServer.startCassette(&.{ route.call, route.final }, 0);
+        defer main.stop();
+        var backend = try harness.MockServer.startCassette(&.{SEARCH_BACKEND_SSE}, 0);
+        defer backend.stop();
+        var gate = SearchGate{ .answers = &.{ true, true, true } };
+        defer fixture.close();
+        try std.testing.expectEqual(wire.STOP_END_TURN, try gatedBackendRun(&fixture, backend, main, &gate));
+        try std.testing.expectEqual(@as(usize, 3), gate.asked);
+        try std.testing.expectEqual(@as(usize, 1), backend.requestCount());
+        const sent = try std.fmt.parseInt(u64, backend.requestAt(0).?.jsonField("max_tokens") orelse return error.MaxTokensMissing, 10);
+        try std.testing.expectEqual(sent, gate.bounds[1].max_output_tokens);
+        try std.testing.expect(gate.bounds[1].max_output_tokens != gate.bounds[0].max_output_tokens);
+        try std.testing.expect(gate.bounds[1].max_input_tokens > 0);
+        try std.testing.expect(gate.bounds[1].max_input_tokens < gate.bounds[0].max_input_tokens);
+    }
+}
+
+test "L2 #1551 a backend that answers 401 leaves WebSearch offered, the tool reports the failure with a detail, and the Run goes on" {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    const route = (try searchRoutes(arena))[0];
+    var main = try harness.MockServer.startCassette(&.{ route.call, route.final }, 0);
+    defer main.stop();
+    var backend = try harness.MockServer.startHttpCassette(&.{"{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}"}, &.{"HTTP/1.1 401 Unauthorized"});
+    defer backend.stop();
+    const main_url = try routeUrl(arena, main, route.path);
+    try fixture.open(route, main_url);
+    defer fixture.close();
+    _ = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(try routeUrl(arena, backend, "/v1/messages"), SEARCH_BACKEND_MODEL, SEARCH_BACKEND_KEY))));
+    try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(1, null));
+    try std.testing.expect(try offersWebSearch(main, 0));
+    try std.testing.expectEqual(@as(usize, 1), backend.requestCount());
+    const answered = try requestBody(main, 1);
+    try std.testing.expect(std.mem.indexOf(u8, answered, "web search request failed: Unauthorized") != null);
+}
+
+test "L2 #1551 the backend's key appears in no set_route answer, description, event, diagnostic or checkpoint" {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    const route = (try searchRoutes(arena))[0];
+    var main = try harness.MockServer.startCassette(&.{ route.call, route.final }, 0);
+    defer main.stop();
+    var backend = try harness.MockServer.startCassette(&.{SEARCH_BACKEND_SSE}, 0);
+    defer backend.stop();
+    const main_url = try routeUrl(arena, main, route.path);
+    const backend_url = try routeUrl(arena, backend, "/v1/messages");
+    try fixture.open(route, main_url);
+    defer fixture.close();
+    const answer = try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(backend_url, SEARCH_BACKEND_MODEL, SEARCH_BACKEND_KEY)));
+    try std.testing.expectEqual(wire.STATUS_OK, answer.code);
+    const refused = try fixture.setRoute(try fixture.routeRequest(route, main_url, try std.fmt.allocPrint(arena, "{{\"base_url\":\"http://relay.example.test/v1/messages\",\"model\":\"m\",\"api_key\":\"{s}\"}}", .{SEARCH_BACKEND_KEY})));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, refused.code);
+    try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(1, null));
+    try std.testing.expectEqual(@as(usize, 1), backend.requestCount());
+    var description = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.auth.api.sessionControl().describe()(fixture.session, &description, &diagnostic));
+    const described = try fixture.auth.take(&description);
+    try fixture.diagnostics.appendSlice(std.heap.c_allocator, try fixture.auth.take(&diagnostic));
+    var checkpoint: PublicCheckpointBuffer = .{};
+    defer checkpoint.deinit();
+    try exportInitializationCheckpoint(&fixture.auth, fixture.session, &checkpoint);
+    try std.testing.expect(checkpoint.bytes.items.len > 0);
+    for ([_][]const u8{ answer.json, answer.diagnostic, refused.json, refused.diagnostic, described, fixture.events.bytes.items, fixture.diagnostics.items, checkpoint.bytes.items }) |bytes| {
+        try expectNoSecret(bytes, &.{SEARCH_BACKEND_KEY});
+    }
+    try std.testing.expect(std.mem.indexOf(u8, described, backend_url) != null);
+    try std.testing.expect(fixture.events.bytes.items.len > 0);
+}
+
+test "L2 #1551 set_route's web_search object: unknown fields, oversized values and bad addresses are refused, and the answer and description match the fixture" {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    const route = (try searchRoutes(arena))[0];
+    const main_url = "http://127.0.0.1:9/v1/chat/completions";
+    try fixture.open(route, main_url);
+    defer fixture.close();
+    const backend_url = "http://127.0.0.1:10/v1/messages";
+
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.setRoute(try fixture.routeRequest(route, main_url, "{\"base_url\":\"http://127.0.0.1:10/v1/messages\",\"model\":\"m\",\"api_key\":\"k\",\"protocol\":\"responses\"}"))).code);
+    const top_level = try std.fmt.allocPrint(arena, "{{\"provider_kind_code\":{d},\"api_key\":\"k\",\"model\":\"m\",\"web_searches\":null}}", .{wire.PROVIDER_OPENAI});
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.setRoute(top_level)).code);
+
+    const long_key = try arena.alloc(u8, @as(usize, @intCast(wire.MAX_CREDENTIAL_BYTES_V1)) + 1);
+    @memset(long_key, 'k');
+    try std.testing.expectEqual(wire.STATUS_RESOURCE_LIMIT, (try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(backend_url, "m", long_key)))).code);
+
+    for ([_][]const u8{ "http://relay.example.test/v1/messages", "relay.example.test/v1/messages", "https://user:pw@relay.example.test/v1/messages", "" }) |bad| {
+        const refusal = try expectProviderRefusal(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(bad, "m", "k"))), wire.STATUS_INVALID_ARGUMENT, "invalid_web_search");
+        try std.testing.expectEqualStrings("base_url", refusal.get("field").?.string);
+    }
+    const empty_model = try expectProviderRefusal(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(backend_url, "", "k"))), wire.STATUS_INVALID_ARGUMENT, "invalid_web_search");
+    try std.testing.expectEqualStrings("model", empty_model.get("field").?.string);
+    const bad_key = try expectProviderRefusal(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(backend_url, "m", "bad key"))), wire.STATUS_INVALID_ARGUMENT, "invalid_web_search");
+    try std.testing.expectEqualStrings("api_key", bad_key.get("field").?.string);
+    _ = try expectProviderRefusal(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, "{\"base_url\":\"http://127.0.0.1:10/v1/messages\",\"model\":\"m\",\"api_key\":\"k\",\"auth_scheme\":\"cookie\"}")), wire.STATUS_INVALID_ARGUMENT, "invalid_auth_scheme");
+    try std.testing.expect(try describedWebSearchIsNull(&fixture));
+
+    const echoed = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, "{\"base_url\":\"http://127.0.0.1:10/v1/messages\",\"model\":\"search-model\",\"api_key\":\"search-key\",\"auth_scheme\":\"header:x-api-key\"}")));
+    try expectFixtureShape(&fixture.auth, echoed, "session_set_route");
+    const search = echoed.get("web_search").?.object;
+    try std.testing.expectEqualStrings(backend_url, search.get("base_url").?.string);
+    try std.testing.expectEqualStrings("search-model", search.get("model").?.string);
+    try std.testing.expectEqualStrings("header:x-api-key", search.get("auth_scheme").?.string);
+    try std.testing.expectEqualStrings("own", search.get("credential").?.string);
+    try std.testing.expect(search.get("api_key") == null);
+    const described = (try fixture.describeJson()).get("web_search").?.object;
+    try std.testing.expectEqual(search.count(), described.count());
+    try std.testing.expectEqualStrings(backend_url, described.get("base_url").?.string);
+    try std.testing.expectEqualStrings("own", described.get("credential").?.string);
+}
+
+fn expectSameOriginBackend(route_base_url: []const u8, backend_url: []const u8) !void {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const route = (try searchRoutes(fixture.auth.arena()))[0];
+    try fixture.open(route, route_base_url);
+    defer fixture.close();
+    const echoed = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, route_base_url, try fixture.backend(backend_url, null, null))));
+    try std.testing.expectEqualStrings("route", echoed.get("web_search").?.object.get("credential").?.string);
+    _ = try expectProviderRefusal(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, route_base_url, try fixture.backend("https://other.example.test/v1/messages", null, null))), wire.STATUS_INVALID_ARGUMENT, "web_search_credential_required");
+}
+
+test "L2 #1551 the origin check ignores the case of the scheme" {
+    try expectSameOriginBackend("HTTPS://api.example.test/v1/chat/completions", "https://api.example.test/v1/messages");
+}
+
+test "L2 #1551 the origin check ignores the case of the host" {
+    try expectSameOriginBackend("https://API.Example.TEST/v1/chat/completions", "https://api.example.test/v1/messages");
+}
+
+test "L2 #1551 the origin check takes an explicit 443 on https for the default port" {
+    try expectSameOriginBackend("https://api.example.test/v1/chat/completions", "https://api.example.test:443/v1/messages");
+}
+
+test "L2 #1551 the origin check takes an explicit 80 on http for the default port" {
+    try expectSameOriginBackend("http://127.0.0.1/v1/chat/completions", "http://127.0.0.1:80/v1/messages");
+}
+
+test "L2 #1551 the Zig SDK writes the fixture's set_route request byte for byte, and the library takes it" {
+    var fixture: SearchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    const wanted = (try providerFixture(&fixture.auth)).get("session_set_route_request") orelse return error.ResultNotInFixture;
+    const request = sdk.SetRouteRequest{
+        .provider_kind_code = wire.PROVIDER_OPENAI,
+        .protocol_kind_code = wire.OPENAI_PROTOCOL_RESPONSES,
+        .base_url = "https://api.example.com/v1/responses",
+        .api_key = "<route key>",
+        .model = "next-model",
+        .web_search = .{ .base_url = "https://search.example.com/v1/messages", .model = "search-model", .api_key = "<search key>" },
+    };
+    const encoded = try sdk.encodeSetRouteRequest(arena, request);
+    try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(arena, wanted, .{}), encoded);
+
+    const route = (try searchRoutes(arena))[1];
+    try fixture.open(route, "https://api.example.com/v1/responses");
+    defer fixture.close();
+    var live = request;
+    live.api_key = SEARCH_ROUTE_KEY;
+    live.web_search.?.api_key = SEARCH_BACKEND_KEY;
+    const echoed = try expectProviderOk(&fixture.auth, try fixture.setRoute(try sdk.encodeSetRouteRequest(arena, live)));
+    try expectFixtureShape(&fixture.auth, echoed, "session_set_route");
+    var described = try decodeDescription(fixture.auth.api, fixture.session);
+    defer described.deinit();
+    const search = described.value.web_search orelse return error.MissingWebSearch;
+    try std.testing.expectEqualStrings("https://search.example.com/v1/messages", search.base_url);
+    try std.testing.expectEqualStrings("search-model", search.model.?);
+    try std.testing.expectEqual(sdk.WebSearchCredential.own, search.credential);
 }

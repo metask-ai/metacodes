@@ -205,6 +205,40 @@ def tool(
     return wrap
 
 
+@dataclass(frozen=True)
+class WebSearchBackend:
+    base_url: str
+    model: Optional[str] = None
+    api_key: Optional[str] = field(default=None, repr=False)
+    auth_scheme: Optional[str] = None
+
+    def _request(self) -> Dict[str, str]:
+        if not isinstance(self.base_url, str) or not self.base_url:
+            raise TypeError("web_search.base_url must be a non-empty string")
+        request = {"base_url": self.base_url}
+        for name in ("model", "api_key", "auth_scheme"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                raise TypeError("web_search.%s must be a non-empty string" % name)
+            request[name] = value
+        return request
+
+
+def _route_request(
+    provider_code: int, protocol: int, base_url: str, api_key: str, model: str, web_search: Dict[str, str]
+) -> Dict[str, Any]:
+    return {
+        "provider_kind_code": provider_code,
+        "protocol_kind_code": protocol,
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": model,
+        "web_search": web_search,
+    }
+
+
 @dataclass
 class UiRequest:
     """A request the agent needs answered: a permission or a question."""
@@ -625,6 +659,7 @@ class Session:
         ask: Sequence[str] = (),
         deny: Sequence[str] = (),
         model_capabilities: Sequence[ModelCapability] = (),
+        web_search: Optional[WebSearchBackend] = None,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_ui_request: Optional[Callable[[UiRequest], Optional[Dict[str, Any]]]] = None,
     ) -> None:
@@ -648,11 +683,16 @@ class Session:
             if provider != "openai":
                 raise ValueError("openai_protocol applies to provider='openai' only")
             protocol = n.OPENAI_PROTOCOL_RESPONSES
+        if web_search is not None and not isinstance(web_search, WebSearchBackend):
+            raise TypeError("web_search must be a WebSearchBackend")
+        search_request = web_search._request() if web_search is not None else None
         if api_key is None:
             for name in _API_KEY_ENV[provider] + ("METACODES_API_KEY",):
                 if os.environ.get(name):
                     api_key = os.environ[name]
                     break
+        if search_request is not None and not api_key:
+            raise ValueError("web_search needs the Session's api_key")
         if tools is None:
             tools = list(runtime.tools) + [host_tool.name for host_tool in runtime.host_tools]
             if shell == "disabled":
@@ -743,6 +783,26 @@ class Session:
             )
         self._lib.check("session.create", status, diagnostic)
         self._handle = handle
+        if search_request is not None:
+            try:
+                self._set_route(_route_request(n.PROVIDERS[provider], protocol, base_url or "", api_key, model, search_request))
+            except BaseException:
+                destroyed = n.OwnedBytes()
+                self._lib.api.session.contents.destroy(self._handle, ctypes.byref(destroyed))
+                self._lib.take_diagnostic(destroyed)
+                self._handle = ctypes.c_void_p()
+                raise
+
+    def _set_route(self, route: Dict[str, Any]) -> Dict[str, Any]:
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.session_control.contents.set_route(
+            self._handle, arena.view(json.dumps(route)), ctypes.byref(output), ctypes.byref(diagnostic)
+        )
+        data = self._lib.take_bytes(output)
+        self._lib.check("session.set_route", status, diagnostic)
+        return json.loads(data.decode("utf-8"))
 
     # Callbacks run on AgentCore threads; ctypes takes the GIL for them.
 

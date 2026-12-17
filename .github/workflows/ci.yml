@@ -1037,7 +1037,7 @@ jobs:
     # With nothing to run, `sdk-bindings-macos` reports from Linux.
     needs: scope
     if: ${{ !cancelled() }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -1100,7 +1100,7 @@ jobs:
     name: SDK bindings (macOS) / hosted
     needs: [scope, runner-plan, gates-macos-watch]
     if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' || needs.gates-macos-watch.outputs.fallback == 'true') }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
