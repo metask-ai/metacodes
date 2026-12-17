@@ -34,7 +34,7 @@ pub const MODES: [Mode; 5] = [
         canonical: "default",
         row: row(
             "/mode default",
-            "Ordinary reads and read-only commands run; other calls normally ask; deny rules refuse",
+            "Ordinary read-only calls run; others normally ask; deny rules refuse",
         ),
         disabled_by: None,
         spellings: &["default", "prompt"],
@@ -43,7 +43,7 @@ pub const MODES: [Mode; 5] = [
         canonical: "acceptEdits",
         row: row(
             "/mode accept edits",
-            "As default, plus ordinary edits inside the working directories run without asking",
+            "As default, plus ordinary working-directory edits run without asking",
         ),
         disabled_by: None,
         spellings: &["acceptedits"],
@@ -52,7 +52,7 @@ pub const MODES: [Mode; 5] = [
         canonical: "bypassPermissions",
         row: row(
             "/mode full access",
-            "Runs without asking; deny rules refuse; ask rules, protected files and keychain reads still ask",
+            "Runs unless denied; ask rules, protected files and keychain reads ask",
         ),
         disabled_by: Some("disableBypassPermissionsMode"),
         spellings: &["bypasspermissions", "bypass", "fullaccess"],
@@ -61,7 +61,7 @@ pub const MODES: [Mode; 5] = [
         canonical: "auto",
         row: row(
             "/mode auto",
-            "As full access, except background sub-agents' MCP and host tool calls are refused; deny rules refuse; ask rules, protected files and keychain reads still ask",
+            "As full access, but background sub-agents refuse MCP and host tools",
         ),
         disabled_by: Some("disableAutoMode"),
         spellings: &["auto"],

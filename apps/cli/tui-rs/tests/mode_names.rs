@@ -16,19 +16,19 @@ const UNKNOWN: &str =
 const MENU: [(&str, &str); 5] = [
     (
         "/mode default",
-        "Ordinary reads and read-only commands run; other calls normally ask; deny rules refuse",
+        "Ordinary read-only calls run; others normally ask; deny rules refuse",
     ),
     (
         "/mode accept edits",
-        "As default, plus ordinary edits inside the working directories run without asking",
+        "As default, plus ordinary working-directory edits run without asking",
     ),
     (
         "/mode full access",
-        "Runs without asking; deny rules refuse; ask rules, protected files and keychain reads still ask",
+        "Runs unless denied; ask rules, protected files and keychain reads ask",
     ),
     (
         "/mode auto",
-        "As full access, except background sub-agents' MCP and host tool calls are refused; deny rules refuse; ask rules, protected files and keychain reads still ask",
+        "As full access, but background sub-agents refuse MCP and host tools",
     ),
     (
         "/mode allow rules only",
@@ -321,4 +321,19 @@ fn the_pending_shift_tab_footer_uses_the_display_names() {
         d.rows().last().unwrap().split("  ").next().unwrap(),
         " ⏵⏵ allow rules only → default once this turn ends · esc to interrupt"
     );
+}
+
+#[test]
+fn every_mode_description_shows_whole_in_a_100_column_menu() {
+    let mut d = driver();
+    typed(&mut d, "/mode ");
+    let rows = d.rows();
+    for (name, desc) in MENU {
+        let row = rows
+            .iter()
+            .find(|r| r.trim_start().starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name} not on screen:\n{}", rows.join("\n")));
+        assert!(row.trim_end().ends_with(desc), "{row:?}");
+        assert!(!row.contains('…'), "{row:?}");
+    }
 }
