@@ -8,6 +8,7 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
+use metacodes_tui::app::Phase;
 use metacodes_tui::view;
 
 const REPLY: &str = "user q
@@ -360,4 +361,78 @@ fn hiding_the_task_list_gives_its_rows_back_at_once() {
     let hidden = frame(&d);
     assert!(hidden.unheld < shown.activity, "{shown:?} -> {hidden:?}");
     assert_eq!(hidden.blank(), 0, "{shown:?} -> {hidden:?}");
+}
+
+fn typed(d: &mut Driver, text: &str) {
+    for ch in text.chars() {
+        d.event(key(KeyCode::Char(ch)));
+        d.state.clock += Duration::from_millis(40);
+        d.event(Event::Tick);
+    }
+}
+
+fn reach(d: &Driver) -> usize {
+    match &d.state.phase {
+        Phase::Generating(g) => g.activity_reach,
+        Phase::Input => panic!("the reply ended"),
+    }
+}
+
+fn has_room(d: &Driver) -> bool {
+    let held = reach(d) - d.state.transcript.display_lines(d.state.width);
+    held <= usize::from(view::activity_room(&d.state))
+}
+
+fn filter_the_slash_menu_during_a_reply(prefix: &str, rows: u16, steps: usize) {
+    let script = format!(
+        "{prefix}user q\nthink a\\nb\\nc\nevent {{\"thinking_discarded\":{{\"index\":0,\"turn\":1,\"group\":0,\"bytes\":5}}}}\nassistant x\nend\n"
+    );
+    let mut d = Driver::new(&script, 80, rows, Path::new("/work/project"));
+    d.advance(steps);
+    assert!(d.state.is_generating());
+    let closed = frame(&d);
+    let held = reach(&d);
+    assert!(closed.blank() > 0, "80x{rows}: nothing held: {closed:?}");
+    typed(&mut d, "/");
+    for ch in ["", "c", "o"] {
+        typed(&mut d, ch);
+        assert!(
+            !d.state.slash_menu().is_empty(),
+            "80x{rows}: {:?}",
+            d.state.composer.text()
+        );
+        let now = frame(&d);
+        assert!(
+            reach(&d) >= held,
+            "80x{rows} {:?}: the held rows were released: {closed:?} -> {now:?}",
+            d.state.composer.text()
+        );
+        if has_room(&d) {
+            assert_eq!(
+                now.blank(),
+                closed.blank(),
+                "80x{rows} {:?}: {closed:?} -> {now:?}",
+                d.state.composer.text()
+            );
+        }
+    }
+    for _ in 0..3 {
+        d.event(key(KeyCode::Backspace));
+    }
+    assert!(d.state.composer.text().is_empty());
+    assert!(d.state.slash_menu().is_empty());
+    assert!(d.state.is_generating());
+    assert_eq!(
+        frame(&d),
+        closed,
+        "80x{rows}: the frame changed across the menu"
+    );
+}
+
+#[test]
+fn the_slash_menu_during_a_reply_keeps_the_held_rows_and_leaves_the_frame_as_it_was() {
+    filter_the_slash_menu_during_a_reply("", 30, 3);
+    filter_the_slash_menu_during_a_reply(&history(12), 30, HISTORY_STEPS + 3);
+    filter_the_slash_menu_during_a_reply(&history(12), 16, HISTORY_STEPS + 3);
+    filter_the_slash_menu_during_a_reply(&history(12), 12, HISTORY_STEPS + 3);
 }
