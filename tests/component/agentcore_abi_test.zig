@@ -28430,6 +28430,94 @@ test "L2 models: a Task sub-agent sends the max_tokens of the kept listing the S
     }
 }
 
+fn keepMetaskListing(fixture: *AuthFixture, url: []const u8) !void {
+    const kept_path = try keptListingPath(fixture, url, "authorization", "Bearer test-key");
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, std.fs.path.dirname(kept_path).?);
+    const envelope = try std.json.Stringify.valueAlloc(fixture.arena(), .{
+        .schema_version = @as(u32, 1),
+        .fetched_at = core.util_time.nowUnix(),
+        .base_url = url,
+        .body = "{\"data\":[{\"id\":\"test-model\",\"max_tokens\":1234,\"max_input_tokens\":50000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true}},\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"high\",\"xhigh\"],\"default_effort\":\"high\",\"disable\":{\"supported\":true}}}}]}",
+    }, .{});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = kept_path, .data = envelope });
+}
+
+fn expectMetaskListingRequest(host: *SessionHost, server: *harness.MockServer, index: usize, catalog: bool) !void {
+    _ = try host.run("hello");
+    try awaitProviderRequests(server, index + 1);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try requestBody(server, index), .{});
+    defer parsed.deinit();
+    const body = parsed.value.object;
+    const described = (try host.describe()).get("max_tokens").?;
+    if (catalog) {
+        try std.testing.expectEqual(@as(i64, 1234), body.get("max_tokens").?.integer);
+        try std.testing.expectEqualStrings("xhigh", body.get("output_config").?.object.get("effort").?.string);
+        try std.testing.expectEqual(@as(i64, 1234), described.integer);
+    } else {
+        try std.testing.expect(body.get("max_tokens").?.integer != 1234);
+        try std.testing.expect(described != .integer or described.integer != 1234);
+    }
+}
+
+test "L2 set_route without a dialect keeps the Metask dialect and listing the route binds, with or without a web_search backend" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&([_][]const u8{FINAL_SSE} ** 3), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    try keepMetaskListing(&fixture, url);
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+    defer host.deinit();
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), host.session, "{\"reasoning_effort\":\"xhigh\"}"));
+    try expectMetaskListingRequest(&host, server, 0, true);
+
+    const with_search = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":{d},\"protocol_kind_code\":0,\"base_url\":{f},\"api_key\":\"test-key\",\"model\":\"test-model\",\"web_search\":{{\"base_url\":{f},\"model\":\"search-model\",\"api_key\":\"search-key\"}}}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(url, .{}), std.json.fmt(url, .{}) });
+    const echoed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), host.session, with_search));
+    try std.testing.expect(echoed.get("dialect").? == .null);
+    try std.testing.expectEqualStrings("search-model", (try host.describe()).get("web_search").?.object.get("model").?.string);
+    try expectMetaskListingRequest(&host, server, 1, true);
+
+    const bare = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"test-key\",\"model\":\"test-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(url, .{}) });
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), host.session, bare));
+    try expectMetaskListingRequest(&host, server, 2, true);
+}
+
+test "L2 set_route's explicit dialect wins over the Metask listing, and a route without a listing binds none" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&([_][]const u8{FINAL_SSE} ** 4), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    try keepMetaskListing(&fixture, url);
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+    defer host.deinit();
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), host.session, "{\"reasoning_effort\":\"xhigh\"}"));
+
+    const rows = [_]struct { key: []const u8, dialect: []const u8, catalog: bool }{
+        .{ .key = "test-key", .dialect = ",\"dialect\":{\"route\":\"claude\"}", .catalog = false },
+        .{ .key = "test-key", .dialect = ",\"dialect\":{\"route\":\"metask\"}", .catalog = true },
+        .{ .key = "other-key", .dialect = "", .catalog = false },
+        .{ .key = "test-key", .dialect = "", .catalog = true },
+    };
+    for (rows, 0..) |row, index| {
+        const request = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"{s}\",\"model\":\"test-model\"{s}}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(url, .{}), row.key, row.dialect });
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), host.session, request));
+        try expectMetaskListingRequest(&host, server, index, row.catalog);
+    }
+}
+
 fn continueHistory(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64) !void {
     var input = std.mem.zeroes(wire.RunInputV1);
     input.struct_size = @sizeOf(wire.RunInputV1);
