@@ -128,7 +128,10 @@ fn a_metask_sign_in_shows_loading_until_the_gateway_answers_and_never_the_built_
     let rule = format!("  {}", "─".repeat(97));
     let underline = format!("{}{}", " ".repeat(10), "─".repeat(24));
     assert_eq!(
-        waiting.lines().collect::<Vec<_>>(),
+        waiting
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect::<Vec<_>>(),
         vec![
             "  Model (loading)",
             "  Search: ",
@@ -139,6 +142,10 @@ fn a_metask_sign_in_shows_loading_until_the_gateway_answers_and_never_the_built_
         ]
     );
     let listed = gateway_answers(&mut d);
+    assert!(
+        listed.lines().count() <= waiting.lines().count(),
+        "{waiting}\n{listed}"
+    );
     assert_eq!(d.kernel.refreshes, 1);
     assert_eq!(status(&d), Status::Ready);
     assert!(listed.contains("glm-5.3"), "{listed}");

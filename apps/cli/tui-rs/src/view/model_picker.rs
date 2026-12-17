@@ -729,9 +729,23 @@ fn offer_control_rows(picker: &Picker, offer: &Offer, cols: usize) -> usize {
         .sum()
 }
 
+fn usual_control_rows(cols: usize) -> usize {
+    let usual = Control {
+        id: "reasoning_effort".into(),
+        label: "Reasoning effort".into(),
+        values: ["low", "medium", "high"].map(String::from).to_vec(),
+        default: None,
+        warning: None,
+    };
+    (0..control_slots(&usual).len())
+        .map(|idx| slider_lines_at(&usual, &SliderState::settled(idx), cols).len())
+        .max()
+        .unwrap_or(1)
+}
+
 fn control_rows(picker: &Picker, cols: usize) -> usize {
     let mut known: Vec<(&[Control], usize)> = Vec::new();
-    let mut most = 0;
+    let mut most = usual_control_rows(cols);
     for offer in &picker.offers {
         let shared = !offer
             .controls
@@ -804,6 +818,9 @@ enum FooterKeys {
     Offer { slider: bool },
 }
 
+const EFFORT_KEY: &str = "←/→ effort";
+const COUNTER_ROOM: usize = 999;
+
 fn has_slider(offer: &Offer) -> bool {
     first_enumeration(&offer.controls).is_some_and(|spec| control_slots(spec).len() >= 2)
 }
@@ -812,11 +829,11 @@ fn footer_keys(
     picker: &Picker,
     shown: FooterKeys,
     esc: &str,
+    retryable: bool,
     cols: usize,
     options: Options<'_>,
 ) -> Vec<Vec<Span<'static>>> {
     let dim = theme::dim();
-    let retryable = picker.shown_list_note().is_some_and(|n| n.retryable());
     let mut keys: Vec<Vec<Span<'static>>> = Vec::new();
     match shown {
         FooterKeys::More { open } => {
@@ -832,9 +849,6 @@ fn footer_keys(
         }
         FooterKeys::Offer { slider } => {
             keys.push(vec![Span::styled("↑/↓ navigate".to_string(), dim)]);
-            if slider {
-                keys.push(vec![Span::styled("←/→ effort".to_string(), dim)]);
-            }
             if !options.show_scope || cols >= 36 {
                 keys.push(vec![Span::styled("enter select".to_string(), dim)]);
             } else {
@@ -850,6 +864,11 @@ fn footer_keys(
                 keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
             }
             keys.push(vec![Span::styled(esc.to_string(), dim)]);
+            if slider {
+                keys.push(vec![Span::styled(EFFORT_KEY.to_string(), dim)]);
+            } else {
+                keys.push(vec![Span::raw(" ".repeat(EFFORT_KEY.width()))]);
+            }
         }
         FooterKeys::Empty => {
             if options.allow_refresh {
@@ -885,14 +904,20 @@ fn key_lines(
     let mut at = 2;
     for (index, key) in keys.into_iter().enumerate() {
         let width: usize = key.iter().map(|s| s.content.width()).sum();
+        let blank = key.iter().all(|s| s.content.trim().is_empty());
+        let (joint, lead) = if blank {
+            (Span::raw("   "), Span::raw("    "))
+        } else {
+            (
+                Span::styled(" · ".to_string(), dim),
+                Span::styled("  · ".to_string(), dim),
+            )
+        };
         if index > 0 && at + 3 + width <= limit {
-            line.push(Span::styled(" · ".to_string(), dim));
+            line.push(joint);
             at += 3;
         } else if index > 0 {
-            out.push(std::mem::replace(
-                &mut line,
-                vec![Span::styled("  · ".to_string(), dim)],
-            ));
+            out.push(std::mem::replace(&mut line, vec![lead]));
             at = 4;
         }
         line.extend(key);
@@ -922,32 +947,26 @@ fn footer(
     position: Option<(usize, usize)>,
     options: Options<'_>,
 ) -> Vec<Line<'static>> {
-    let keys = footer_keys(picker, shown, esc_label(picker), cols, options);
-    let mut out = key_lines(keys, cols, position);
-    if options.replying {
-        out.extend(wrapped(NEXT_TURN, cols));
-    }
-    out
+    let retryable = picker.shown_list_note().is_some_and(|n| n.retryable());
+    let keys = footer_keys(picker, shown, esc_label(picker), retryable, cols, options);
+    key_lines(keys, cols, position)
 }
 
 fn key_rows(picker: &Picker, cols: usize, total: usize, options: Options<'_>) -> usize {
-    let widest = total.max(picker.offers.len());
-    let mut shown = vec![FooterKeys::More { open: false }];
-    if picker.offers.iter().any(has_slider) {
-        shown.push(FooterKeys::Offer { slider: true });
+    let widest = total.max(picker.offers.len()).max(COUNTER_ROOM);
+    let retryable = picker.shown_list_note().is_some_and(|n| n.retryable());
+    let mut most = 1;
+    for shown in [
+        FooterKeys::Empty,
+        FooterKeys::More { open: false },
+        FooterKeys::Offer { slider: true },
+    ] {
+        for esc in [ESC_CLEAR, ESC_FOLD, ESC_CANCEL] {
+            let keys = footer_keys(picker, shown, esc, retryable, cols, options);
+            most = most.max(key_lines(keys, cols, Some((widest, widest))).len());
+        }
     }
-    if !picker.offers.iter().all(has_slider) {
-        shown.push(FooterKeys::Offer { slider: false });
-    }
-    shown
-        .into_iter()
-        .flat_map(|keys| [ESC_CLEAR, ESC_FOLD, ESC_CANCEL].map(|esc| (keys, esc)))
-        .map(|(keys, esc)| {
-            let keys = footer_keys(picker, keys, esc, cols, options);
-            key_lines(keys, cols, Some((widest, widest))).len()
-        })
-        .max()
-        .unwrap_or(1)
+    most
 }
 
 fn blank_lines(count: usize) -> impl Iterator<Item = Line<'static>> {
@@ -998,89 +1017,123 @@ pub fn lines_for(picker: &Picker, width: u16, replying: bool, unicode: bool) -> 
     lines_with(picker, width, Options::standard(replying, unicode))
 }
 
+fn note_line(picker: &Picker, cols: usize, options: Options<'_>) -> Option<Line<'static>> {
+    let list_note = picker.shown_list_note().map(|note| {
+        let style = if note == crate::app::openrouter::ListNote::Downloading {
+            theme::dim()
+        } else {
+            theme::warn()
+        };
+        (note.text(), style)
+    });
+    let gateway_note = picker
+        .gateway
+        .note()
+        .filter(|_| picker.status == Status::Ready)
+        .map(|note| {
+            let style = if picker.gateway.asked() {
+                theme::dim()
+            } else {
+                theme::warn()
+            };
+            (note, style)
+        });
+    let note = picker
+        .notice
+        .clone()
+        .map(|notice| (notice, theme::warn()))
+        .or(list_note)
+        .or(gateway_note)
+        .or_else(|| {
+            options
+                .replying
+                .then(|| (NEXT_TURN.to_string(), theme::dim()))
+        });
+    let (text, style) = note?;
+    let room = cols.saturating_sub(3);
+    let shown = if text.width() <= room {
+        text
+    } else {
+        let ellipsis = if options.unicode { "…" } else { "..." };
+        format!(
+            "{}{ellipsis}",
+            clip(&text, room.saturating_sub(ellipsis.width()))
+        )
+    };
+    Some(Line::from(vec![Span::raw("  "), Span::raw(shown)]).style(style))
+}
+
+fn empty_text(picker: &Picker, unicode: bool) -> String {
+    match picker.status {
+        Status::Loading => if unicode {
+            "loading models…"
+        } else {
+            "loading models..."
+        }
+        .to_string(),
+        Status::Failed => "the model list could not be read".to_string(),
+        Status::Ready if picker.filter.is_empty() && picker.none_configured() => format!(
+            "no providers configured — /login, or configure {}",
+            picker.local_config.as_deref().unwrap_or(".env")
+        ),
+        Status::Ready if picker.filter.is_empty() => "no models configured".to_string(),
+        Status::Ready
+            if picker.shown_list_note() == Some(crate::app::openrouter::ListNote::Downloading) =>
+        {
+            crate::app::openrouter::still_downloading_text()
+        }
+        Status::Ready if picker.gateway.asked() => crate::app::gateway_list::still_asking_text(),
+        Status::Ready => "no model matches the filter".to_string(),
+    }
+}
+
 pub fn lines_with(picker: &Picker, width: u16, options: Options<'_>) -> Vec<Line<'static>> {
     let cols = cols_of(width);
     let mut out = vec![header(picker, cols, options)];
     let (search, _) = search_lines(picker, cols, options.unicode);
     let has_chrome = !search.is_empty();
     out.extend(search);
-    if let Some(notice) = &picker.notice {
-        out.extend(
-            wrapped(notice, cols)
-                .into_iter()
-                .map(|l| l.style(theme::warn())),
-        );
-    }
-    match picker.shown_list_note() {
-        Some(note @ crate::app::openrouter::ListNote::Downloading) => out.extend(
-            wrapped(&note.text(), cols)
-                .into_iter()
-                .map(|l| l.style(theme::dim())),
-        ),
-        Some(note) => out.extend(
-            wrapped(&note.text(), cols)
-                .into_iter()
-                .map(|l| l.style(theme::warn())),
-        ),
+    match note_line(picker, cols, options) {
+        Some(note) => out.push(note),
+        None if has_chrome => out.push(Line::default()),
         None => {}
     }
-    if let Some(note) = picker
-        .gateway
-        .note()
-        .filter(|_| picker.status == Status::Ready)
-    {
-        let style = if picker.gateway.asked() {
-            theme::dim()
-        } else {
-            theme::warn()
-        };
-        out.extend(wrapped(&note, cols).into_iter().map(|l| l.style(style)));
-    }
+    let window = picker.page_rows.max(1);
+    let list_rows = if picker.status == Status::Loading {
+        window
+    } else {
+        window.min(picker.tallest_list().max(1))
+    };
     let visible = picker.rows();
     if visible.is_empty() {
-        let empty = match picker.status {
-            Status::Loading => if options.unicode {
-                "loading models…"
-            } else {
-                "loading models..."
-            }
-            .to_string(),
-            Status::Failed => "the model list could not be read".to_string(),
-            Status::Ready if picker.filter.is_empty() && picker.none_configured() => format!(
-                "no providers configured — /login, or configure {}",
-                picker.local_config.as_deref().unwrap_or(".env")
-            ),
-            Status::Ready if picker.filter.is_empty() => "no models configured".to_string(),
-            Status::Ready
-                if picker.shown_list_note()
-                    == Some(crate::app::openrouter::ListNote::Downloading) =>
-            {
-                crate::app::openrouter::still_downloading_text()
-            }
-            Status::Ready if picker.gateway.asked() => {
-                crate::app::gateway_list::still_asking_text()
-            }
-            Status::Ready => "no model matches the filter".to_string(),
-        };
-        out.extend(wrapped(&empty, cols));
+        let mut list = wrapped(&empty_text(picker, options.unicode), cols);
         if let Some(reason) = picker
             .failure
             .as_ref()
             .filter(|_| picker.status == Status::Failed)
         {
-            out.extend(
+            list.extend(
                 wrapped(reason, cols)
                     .into_iter()
                     .map(|l| l.style(theme::danger())),
             );
         }
-        if has_chrome {
-            out.push(rule_line(cols));
+        if !has_chrome {
+            out.extend(list);
+            out.extend(footer(picker, FooterKeys::Empty, cols, None, options));
+            return out;
         }
-        out.extend(footer(picker, FooterKeys::Empty, cols, None, options));
+        let list_pad = list_rows.saturating_sub(list.len());
+        out.extend(list);
+        out.extend(blank_lines(list_pad));
+        out.push(rule_line(cols));
+        out.extend(blank_lines(control_rows(picker, cols)));
+        let keys = footer(picker, FooterKeys::Empty, cols, None, options);
+        let key_pad = key_rows(picker, cols, 0, options).saturating_sub(keys.len());
+        out.extend(keys);
+        out.extend(blank_lines(key_pad));
         return out;
     }
-    let window = picker.page_rows.max(1);
     let top = picker.window_top.min(visible.len() - 1);
     let end = (top + window).min(visible.len());
     let sticky = if picker.cursor == top {
@@ -1089,7 +1142,7 @@ pub fn lines_with(picker: &Picker, width: u16, options: Options<'_>) -> Vec<Line
         sticky_heading(&visible, top)
     };
     let first = if sticky.is_some() { top + 1 } else { top };
-    let layout = Layout::of(&picker.offers, &visible, cols);
+    let layout = Layout::of(&picker.offers, &picker.resting_rows(), cols);
     if let Some(heading) = sticky {
         out.push(sticky_line(picker, &layout, heading, &visible[top..end]));
     }
@@ -1101,6 +1154,7 @@ pub fn lines_with(picker: &Picker, width: u16, options: Options<'_>) -> Vec<Line
             first + index == picker.cursor,
         ));
     }
+    out.extend(blank_lines(list_rows.saturating_sub(end - top)));
     let mut at_row = 0;
     let mut total = 0;
     for (index, row) in visible.iter().enumerate() {
@@ -1126,17 +1180,10 @@ pub fn lines_with(picker: &Picker, width: u16, options: Options<'_>) -> Vec<Line
             slider: picker.focused_offer().is_some_and(has_slider),
         },
     };
-    let keys = key_lines(
-        footer_keys(picker, shown, esc_label(picker), cols, options),
-        cols,
-        position,
-    );
+    let keys = footer(picker, shown, cols, position, options);
     let key_pad = key_rows(picker, cols, total, options).saturating_sub(keys.len());
     out.extend(keys);
     out.extend(blank_lines(key_pad));
-    if options.replying {
-        out.extend(wrapped(NEXT_TURN, cols));
-    }
     out
 }
 
@@ -1254,6 +1301,239 @@ mod tests {
             all.extend(glm);
             all.extend(gpt);
             assert_steady(&all, width);
+        }
+    }
+
+    fn routed(id: &str, region: &str, name: &str, controls: Vec<Control>) -> Offer {
+        Offer {
+            channel: region.into(),
+            region: Some(region.into()),
+            ..offer(id, "kimi-code", name, controls)
+        }
+    }
+
+    fn catalog() -> Vec<Offer> {
+        let three = || effort(&["low", "medium", "high"], None, None);
+        let mut offers = vec![
+            offer("g1", "glm", "GLM-5.3-Flash-Nice", Vec::new()),
+            offer("g2", "glm", "GLM-5.3", Vec::new()),
+            offer("a1", "openai", "GPT-6.3 Astra", three()),
+            offer(
+                "a2",
+                "openai",
+                "GPT-6.3 Astra Long Context Preview Edition",
+                three(),
+            ),
+            routed("k1", "cn", "Kimi K3.1 Pro", three()),
+            routed("k2", "global", "Kimi K3.1 Pro", three()),
+        ];
+        let mut latest = offer("r0", "router", "Router Latest", Vec::new());
+        latest.model = "~router-latest".into();
+        offers.push(latest);
+        for n in 1..=42 {
+            let name = if n == 7 {
+                "Folded Vendor: An Extremely Long Folded Model Name That Must Stay Hidden"
+                    .to_string()
+            } else {
+                format!("Folded {n}")
+            };
+            offers.push(offer(&format!("r{n}"), "router", &name, Vec::new()));
+        }
+        offers
+    }
+
+    fn ready_picker() -> Picker {
+        let mut picker = Picker::open(Some("g1".into()), None);
+        picker.set_page_rows(8);
+        picker.adopt(Ok(catalog()));
+        picker
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Shape {
+        height: usize,
+        window_ends: Vec<usize>,
+        counter_row: Option<usize>,
+        select_at: Option<(usize, usize)>,
+    }
+
+    fn shape(picker: &Picker, width: u16, replying: bool) -> Shape {
+        let rendered: Vec<String> = lines_with(picker, width, Options::standard(replying, true))
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let mut window_ends: Vec<usize> = rendered
+            .iter()
+            .filter_map(|line| {
+                let line = line.trim_end();
+                let mut tail = line.chars().rev();
+                let unit = tail.next()?;
+                let digit = tail.next()?;
+                ((unit == 'K' || unit == 'M') && digit.is_ascii_digit()).then(|| line.width())
+            })
+            .collect();
+        window_ends.sort_unstable();
+        window_ends.dedup();
+        let counter_row = rendered.iter().position(|line| {
+            line.trim_end().rsplit(' ').next().is_some_and(|w| {
+                w.contains('/') && w.chars().all(|c| c.is_ascii_digit() || c == '/')
+            })
+        });
+        let select_at = rendered.iter().enumerate().find_map(|(row, line)| {
+            line.find("enter select")
+                .map(|at| (row, line[..at].width()))
+        });
+        Shape {
+            height: rendered.len(),
+            window_ends,
+            counter_row,
+            select_at,
+        }
+    }
+
+    fn assert_same<T: std::fmt::Debug + PartialEq>(label: &str, seen: &[(String, T)]) {
+        let first = &seen[0].1;
+        assert!(
+            seen.iter().all(|(_, v)| v == first),
+            "{label} changed: {seen:#?}"
+        );
+    }
+
+    #[test]
+    fn the_list_area_keeps_its_height_while_the_filter_narrows_it_to_nothing() {
+        for width in [120, 80, 50] {
+            let mut picker = ready_picker();
+            let mut seen = vec![("".to_string(), shape(&picker, width, false).height)];
+            for c in "glm-5.3-flash-nice-zzz".chars() {
+                picker.on_key(Key::Char(c));
+                seen.push((picker.filter.clone(), shape(&picker, width, false).height));
+            }
+            assert!(picker.rows().is_empty(), "{:?}", picker.rows());
+            while !picker.filter.is_empty() {
+                picker.on_key(Key::Backspace);
+                seen.push((picker.filter.clone(), shape(&picker, width, false).height));
+            }
+            assert_same(&format!("height at {width} columns"), &seen);
+        }
+    }
+
+    #[test]
+    fn the_key_hints_stay_in_place_on_models_with_and_without_a_slider() {
+        for width in 40..=130u16 {
+            let mut picker = ready_picker();
+            let mut seen = Vec::new();
+            for _ in 0..6 {
+                let name = picker
+                    .focused_offer()
+                    .map_or_else(String::new, |o| o.display_name.clone());
+                let s = shape(&picker, width, false);
+                seen.push((name, (s.height, s.counter_row, s.select_at)));
+                picker.on_key(Key::Down);
+            }
+            assert_same(&format!("key hints at {width} columns"), &seen);
+        }
+    }
+
+    #[test]
+    fn loading_notes_and_a_running_reply_do_not_change_the_height() {
+        use crate::app::openrouter::ListNote;
+        for width in [120, 80, 50] {
+            let mut picker = Picker::open(Some("g1".into()), None);
+            picker.set_page_rows(8);
+            let mut seen = vec![("loading".to_string(), shape(&picker, width, false).height)];
+            picker.adopt(Ok(catalog()));
+            seen.push(("ready".into(), shape(&picker, width, false).height));
+            seen.push(("replying".into(), shape(&picker, width, true).height));
+            picker.list_note = Some(ListNote::Downloading);
+            seen.push(("downloading".into(), shape(&picker, width, false).height));
+            picker.notice = Some(
+                "switch failed (the gateway closed the connection before it answered); the previous route is still active".into(),
+            );
+            seen.push(("notice".into(), shape(&picker, width, true).height));
+            picker.list_note = None;
+            picker.notice = None;
+            seen.push(("cleared".into(), shape(&picker, width, false).height));
+            assert_same(&format!("height at {width} columns"), &seen);
+        }
+    }
+
+    #[test]
+    fn a_short_catalog_shrinks_once_when_it_loads_and_then_holds_its_height() {
+        for width in [120, 80, 50] {
+            let mut picker = Picker::open(Some("g1".into()), None);
+            picker.set_page_rows(18);
+            let loading = shape(&picker, width, false).height;
+            picker.adopt(Ok(catalog().into_iter().take(6).collect()));
+            let ready = shape(&picker, width, false).height;
+            assert!(ready < loading, "{ready} {loading}");
+            assert_eq!(loading - ready, 18 - picker.tallest_list());
+            let mut seen = vec![("ready".to_string(), ready)];
+            picker.on_key(Key::Home);
+            for _ in 0..8 {
+                let rows = picker.rows();
+                seen.push((
+                    format!("{:?}", rows[picker.cursor]),
+                    shape(&picker, width, false).height,
+                ));
+                picker.on_key(Key::Down);
+            }
+            for c in "glmzz".chars() {
+                picker.on_key(Key::Char(c));
+                seen.push((picker.filter.clone(), shape(&picker, width, false).height));
+            }
+            picker.on_key(Key::ClearFilter);
+            seen.push(("cleared".into(), shape(&picker, width, false).height));
+            assert_same(&format!("height at {width} columns"), &seen);
+        }
+    }
+
+    #[test]
+    fn the_all_models_row_and_route_rows_keep_the_height() {
+        for width in [120, 80, 50] {
+            let mut picker = ready_picker();
+            picker.set_page_rows(18);
+            picker.on_key(Key::Home);
+            let mut seen = Vec::new();
+            let mut met_more = false;
+            let mut met_route = false;
+            for _ in 0..12 {
+                let rows = picker.rows();
+                let row = &rows[picker.cursor];
+                met_more |= matches!(row, Row::More { .. });
+                met_route |= rows.iter().any(|r| matches!(r, Row::Route { .. }));
+                seen.push((format!("{row:?}"), shape(&picker, width, false).height));
+                picker.on_key(Key::Down);
+            }
+            assert!(met_more && met_route, "{seen:?}");
+            assert_same(&format!("height at {width} columns"), &seen);
+        }
+    }
+
+    #[test]
+    fn the_window_column_stays_put_while_filtering_and_unfolding() {
+        for width in [120, 80] {
+            let mut picker = ready_picker();
+            let mut seen = vec![("".to_string(), shape(&picker, width, false).window_ends)];
+            for c in "glm".chars() {
+                picker.on_key(Key::Char(c));
+                seen.push((
+                    picker.filter.clone(),
+                    shape(&picker, width, false).window_ends,
+                ));
+            }
+            picker.on_key(Key::ClearFilter);
+            picker.on_key(Key::End);
+            while !matches!(picker.rows()[picker.cursor], Row::More { .. }) {
+                picker.on_key(Key::Up);
+            }
+            picker.on_key(Key::Enter);
+            assert!(picker.has_open_more());
+            for _ in 0..12 {
+                picker.on_key(Key::Down);
+                seen.push(("open".into(), shape(&picker, width, false).window_ends));
+            }
+            assert!(seen.iter().all(|(_, ends)| ends.len() == 1), "{seen:?}");
+            assert_same(&format!("window column at {width} columns"), &seen);
         }
     }
 }

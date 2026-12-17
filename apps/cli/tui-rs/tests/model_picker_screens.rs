@@ -435,7 +435,7 @@ fn section_4_mockups_render_cleanly_at_80_and_120_columns() {
         assert!(rendered.contains("@   >"), "{name}:\n{rendered}");
         assert!(rendered.contains("[high]"), "{name}:\n{rendered}");
         assert!(
-            rendered.contains("^/v navigate | </> effort | enter select | tab scope | esc cancel"),
+            rendered.contains("^/v navigate | enter select | tab scope | esc cancel | </> effort"),
             "{name}:\n{rendered}"
         );
         assert!(
