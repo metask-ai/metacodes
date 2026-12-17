@@ -750,6 +750,10 @@ test "kg autostart: a signal during the probe is retried, not taken for silence"
 
 test "kg autostart: an empty METACODES_KG_CONFIG is unset, so an unconfigured client may start the service" {
     const paths = @import("platform").paths;
+    const saved = if (std.c.getenv(ENV_DISABLE)) |raw| try testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
+    defer if (saved) |text| testing.allocator.free(text);
+    paths.setEnv(ENV_DISABLE, "1");
+    defer if (saved) |text| paths.setEnv(ENV_DISABLE, text.ptr) else paths.unsetEnv(ENV_DISABLE);
     paths.setEnv("METACODES_KG_CONFIG", "");
     defer paths.unsetEnv("METACODES_KG_CONFIG");
     try std.testing.expect(wouldStart(.unconfigured));
