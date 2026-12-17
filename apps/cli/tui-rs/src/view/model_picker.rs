@@ -1640,4 +1640,25 @@ mod tests {
             assert_same(&format!("height at {width} columns"), &seen);
         }
     }
+
+    #[test]
+    fn a_failed_download_keeps_ctrl_r_on_screen_when_the_note_is_clipped() {
+        use crate::app::openrouter::ListNote;
+        use crate::route::openrouter_listing::Failure;
+        for failure in [Failure::Connection, Failure::Stalled, Failure::ServerError] {
+            let mut picker = ready_picker();
+            picker.list_note = Some(ListNote::Failed(failure));
+            for width in [40, 60, 79] {
+                let rendered: Vec<String> =
+                    lines_with(&picker, width, Options::standard(false, true))
+                        .iter()
+                        .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+                        .collect();
+                assert!(
+                    rendered.iter().any(|l| l.contains("ctrl+r")),
+                    "{failure:?} at {width} columns: {rendered:#?}"
+                );
+            }
+        }
+    }
 }
