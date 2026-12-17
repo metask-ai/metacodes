@@ -1120,6 +1120,31 @@ class MainDoorTest(Tree):
         self.make_unit(revision=25)
         self.assertIn("states ABI revision 25", self.findings())
 
+    def test_a_tar_xz_holds_the_files_of_the_tar_gz_beside_it(self) -> None:
+        xz = self.dist / f"metacodes-0.10.0-{TARGET}.tar.xz"
+        gz = self.dist / f"metacodes-0.10.0-{TARGET}.tar.gz"
+        self.assertTrue(xz.is_file() and gz.is_file())
+        with tarfile.open(gz, "r:gz") as source, tarfile.open(xz, "w:xz") as rewritten:
+            for member in source.getmembers():
+                data = source.extractfile(member).read() if member.isfile() else None
+                if data is not None and member.name.endswith("/bin/metacodes"):
+                    data += b"changed"
+                    member.size = len(data)
+                rewritten.addfile(member, io.BytesIO(data) if data is not None else None)
+        self.assertIn(f"{xz.name} does not hold the files of {gz.name}", self.findings())
+        gz.unlink()
+        self.assertIn(f"{xz.name} has no {gz.name} beside it", self.findings())
+
+    def test_a_tar_xz_of_another_abi_is_refused(self) -> None:
+        xz = self.dist / f"metacodes-0.10.0-{TARGET}.tar.xz"
+        coordinate = f"metacodes-0.10.0-{TARGET}"
+        manifest = json.dumps({"contract": {"binary_abi_revision": 25}}).encode("utf-8")
+        with tarfile.open(xz, "w:xz") as rewritten:
+            info = tarfile.TarInfo(f"{coordinate}/manifest.json")
+            info.size = len(manifest)
+            rewritten.addfile(info, io.BytesIO(manifest))
+        self.assertIn(f"{xz.name} states ABI revision 25", self.findings())
+
     def test_no_unit_is_refused(self) -> None:
         for path in self.dist.glob("metacodes-0.10.0-*"):
             path.unlink()
@@ -2156,6 +2181,8 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
                 dist.mkdir()
                 env = dict(os.environ, RUNNER_TEMP=tmp, RELEASE_REF=ref, RELEASE_PRODUCT=product)
                 archives = [dist / f"{prefix}-{target}" for target in targets]
+                if product == "metacodes":
+                    archives += [dist / f"{prefix}-{target[: -len('.tar.gz')]}.tar.xz" for target in targets]
                 abi = "msvc" if product == "agentcore" else "gnu"
                 archives.append(dist / f"{prefix}-x86_64-windows-{abi}.zip")
                 if product == "agentcore":

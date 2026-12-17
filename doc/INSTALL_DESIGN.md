@@ -289,7 +289,10 @@ existing authenticated home state directory.
   the latest tag (the `/releases/latest` redirect, no API call) or
   `--version`, the host's archive (`aarch64-macos`, `x86_64-linux-gnu`) and,
   when the release carries one, the matching AgentCore SDK archive, each
-  checked against the release's `metacodes-<tag>-SHA256SUMS`. AgentCore is
+  checked against the release's `metacodes-<tag>-SHA256SUMS`. The host's
+  archive is the `.tar.xz` when the sums list one and the machine can unpack
+  it (an `xz` command, or a `tar` built with liblzma, as macOS's is), and the
+  `.tar.gz` otherwise; the choice is made before the download. AgentCore is
   released under its own `agentcore-vX.Y.Z` tags, so a release since then has
   no SDK and the install goes without one; `--sdk <archive>` installs one from
   an AgentCore release. `--release-base` names a mirror with the same
