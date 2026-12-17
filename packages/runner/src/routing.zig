@@ -651,6 +651,15 @@ pub fn baseUrlFollowsFlag(final: ?[]const u8, flag: ?[]const u8) bool {
     return url.len == base.len or url[base.len] == '/';
 }
 
+test "providerBaseUrl: a Metask base URL loses its endpoint suffix, another provider's is kept" {
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl("metask", "http://127.0.0.1:9/v1/messages"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl("Metask", "http://127.0.0.1:9/v1/messages/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl("metask", "http://127.0.0.1:9/v1/chat/completions"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl("metask", "http://127.0.0.1:9"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", providerBaseUrl("deepseek", "http://127.0.0.1:9/v1/chat/completions"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", providerBaseUrl(null, "http://127.0.0.1:9/v1/messages"));
+}
+
 test "baseUrlFollowsFlag: an endpoint built from --base-url follows it, another provider's endpoint does not" {
     try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1", "https://relay.example/v1"));
     try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1/messages", "https://relay.example/v1/"));
@@ -891,6 +900,11 @@ pub fn loadStartupMetask(slot: *?provider_oauth_mod.Session, allocator: std.mem.
         slot.* = session;
     }
     return &slot.*.?;
+}
+
+pub fn providerBaseUrl(profile_name: ?[]const u8, base_url: []const u8) []const u8 {
+    if (!std.ascii.eqlIgnoreCase(profile_name orelse "", "metask")) return base_url;
+    return metaskEndpointBase(base_url);
 }
 
 pub fn metaskEndpointBase(endpoint: []const u8) []const u8 {

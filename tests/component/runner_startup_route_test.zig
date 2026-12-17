@@ -1302,6 +1302,49 @@ test "runner -p #1572: a Metask session turn the gateway refuses on /v1/messages
     try testing.expect(std.mem.startsWith(u8, lastLine(out.stderr), "Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions"));
 }
 
+const KeyRouteBinary = enum { runner, cli };
+
+fn expectKeyRoutePaths(binary: KeyRouteBinary) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    for ([_][]const u8{ "", "/v1/messages", "/v1/messages/" }) |suffix| {
+        for ([_]bool{ false, true }) |chat| {
+            var gateway = try harness.MockServer.startRepeatingStatus(UNSUPPORTED_ENDPOINT_BODY, "HTTP/1.1 400 Bad Request", "");
+            defer gateway.stop();
+            const env = [_][]const u8{
+                "METASK_API_KEY=" ++ METASK_KEY,
+                try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}{s}", .{ try originOf(a, gateway), suffix }),
+            };
+            const args: []const []const u8 = if (chat)
+                &.{ "--provider", "metask", "--openai-protocol", "chat_completions", "--model", "glm-5.3", "-p", "hi" }
+            else
+                &.{ "--provider", "metask", "--model", "glm-5.3", "-p", "hi" };
+            const out = switch (binary) {
+                .runner => try case.run(&env, args),
+                .cli => try case.runCli(&env, args, true),
+            };
+            const expected = if (chat) "POST /v1/chat/completions HTTP/1.1" else "POST /v1/messages HTTP/1.1";
+            errdefer {
+                std.debug.print("{s} METACODES_BASE_URL=<origin>{s} chat={}: exit {d}; stderr:\n{s}\n", .{ @tagName(binary), suffix, chat, out.exit_code, out.stderr });
+                for (0..gateway.requestCount()) |index| std.debug.print("request {d}: {s}\n", .{ index, requestLine(gateway.requestAt(index).?) });
+            }
+            try testing.expectEqual(@as(usize, 1), gateway.requestCount());
+            try testing.expectEqualStrings(expected, requestLine(gateway.lastRequest().?));
+            try expectAbsent(out.stderr, METASK_KEY);
+        }
+    }
+}
+
+test "runner -p #1605: metacodes-runner --provider metask with METACODES_BASE_URL at the origin or the Messages URL sends to /v1/messages, and with --openai-protocol chat_completions to /v1/chat/completions" {
+    try expectKeyRoutePaths(.runner);
+}
+
+test "runner -p #1605: metacodes --provider metask with METACODES_BASE_URL at the origin or the Messages URL sends to /v1/messages, and with --openai-protocol chat_completions to /v1/chat/completions" {
+    try expectKeyRoutePaths(.cli);
+}
+
 const TASK_CALL_SSE =
     "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_task\",\"type\":\"function\",\"function\":{\"name\":\"Task\",\"arguments\":\"{\\\"subagent_type\\\":\\\"general-purpose\\\",\\\"prompt\\\":\\\"say ok\\\",\\\"description\\\":\\\"probe\\\"}\"}}]}}]}\n\n" ++
     "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++

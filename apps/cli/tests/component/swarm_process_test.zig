@@ -299,7 +299,7 @@ const AppLead = struct {
             .provider = config.provider_profile,
             .channel = config.provider_channel,
             .model = config.model,
-            .base_url = config.base_url,
+            .base_url = if (config.base_url) |url| routing.providerBaseUrl(config.provider_profile, url) else null,
         });
         if (outcome == .failure) return error.LeadRouteNotResolved;
         routing.applyStartupOutcome(&config, arena, outcome);
