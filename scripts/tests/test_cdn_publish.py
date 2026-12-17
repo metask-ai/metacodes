@@ -50,7 +50,7 @@ GIT_ENV = {
     "GIT_COMMITTER_NAME": "cdn test",
     "GIT_COMMITTER_EMAIL": "cdn-test@example.invalid",
 }
-INSTALLERS = {"install.sh": b"#!/bin/sh\necho install\n", "install.ps1": b"Write-Output install\n"}
+INSTALLERS = {"install.sh": b"#!/bin/sh\necho install\n", "install.ps1": b"<#\n.SYNOPSIS\nInstall metacodes.\n#>\nWrite-Output install\n"}
 INDEX_HTML = (
     '<p class="eyebrow">METACODES <span data-release="version">0.18.1</span> 已发布</p>\n'
     '<span class="release-tag">v<span data-release="version">0.18.1</span> 正式版</span>\n'
@@ -533,6 +533,7 @@ class PublishTests(unittest.TestCase):
         self.server.root = self.fake_root
         self.server.fallback = False
         self.server.forced = {}
+        self.server.stale = {}
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -753,9 +754,55 @@ class PublishTests(unittest.TestCase):
         self.server.fallback = True
         code, _, err = self.publish()
         self.assertEqual(code, 1)
-        self.assertIn("HTML", err)
+        first = cdn.bundle_files(VERSION)[0]
+        self.assertIn(
+            f"{cdn.DOWNLOADS_BASE}/v{VERSION}/{first} answered with an HTML page, not the uploaded file, "
+            f"after {cdn.VERIFY_ATTEMPTS} tries; latest.txt was not changed",
+            err,
+        )
         self.assertEqual(self.tcb_kinds(), ["hosting"])
         self.assertEqual(self.live_latest(), PREVIOUS_LATEST)
+
+    def test_an_installer_that_starts_with_a_powershell_help_block_is_published(self) -> None:
+        self.assertEqual(INSTALLERS["install.ps1"][:2], b"<#")
+        code, _, err = self.publish()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.tcb_kinds(), ["hosting", "app"])
+        self.assertIn(f"version={VERSION}\n", self.live_latest())
+
+    def test_phase_one_waits_for_a_cdn_that_still_serves_an_html_page(self) -> None:
+        self.server.stale[f"downloads/metacodes/v{VERSION}/install.ps1"] = cdn.VERIFY_ATTEMPTS - 1
+        code, _, err = self.publish()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.server.stale[f"downloads/metacodes/v{VERSION}/install.ps1"], 0)
+        self.assertIn(f"version={VERSION}\n", self.live_latest())
+
+    def test_a_site_installer_that_starts_with_a_powershell_help_block_passes_live_verification(self) -> None:
+        (self.site / "metacodes" / "install.ps1").write_bytes(INSTALLERS["install.ps1"])
+        git(self.site, "commit", "-q", "-am", "site installer with a help block")
+        git(self.site, "push", "-q", "origin", "main")
+        self.seed_live_site()
+        code, _, err = self.publish()
+        self.assertEqual(code, 0, err)
+        self.assertEqual((self.fake_root / "site" / "metacodes" / "install.ps1").read_bytes()[:2], b"<#")
+        self.assertIn(f"version={VERSION}\n", self.live_latest())
+
+    def test_a_live_installer_that_stays_an_html_page_fails_live_verification(self) -> None:
+        original_deploy = cdn.deploy_site
+
+        def deploy_then_serve_a_page(site: Path) -> None:
+            original_deploy(site)
+            self.server.stale["site/metacodes/install.ps1"] = cdn.VERIFY_ATTEMPTS
+
+        with mock.patch.object(cdn, "deploy_site", deploy_then_serve_a_page):
+            code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn(
+            f"deployed, but live verification failed after {cdn.VERIFY_ATTEMPTS} tries: "
+            f"{cdn.LIVE_BASE}/install.ps1 answered with an HTML page, not the site checkout's metacodes/install.ps1",
+            err,
+        )
+        self.assertEqual(self.server.stale["site/metacodes/install.ps1"], 0)
 
     def test_dirty_site_is_refused_before_anything_is_uploaded(self) -> None:
         (self.site / "scratch.txt").write_text("left over\n", encoding="utf-8")
@@ -1022,6 +1069,9 @@ class LoopbackHandler(http.server.BaseHTTPRequestHandler):
         target = self.server.root / relative
         if relative in self.server.forced:
             status, body = self.server.forced[relative], b"unavailable"
+        elif self.server.stale.get(relative, 0) > 0:
+            self.server.stale[relative] -= 1
+            status, body = 200, b"<!DOCTYPE html><html>tcb-spa-fallback</html>"
         elif target.is_file():
             status, body = 200, target.read_bytes()
         elif self.server.fallback:
