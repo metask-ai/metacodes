@@ -1793,32 +1793,33 @@ test "an install that drops the SDK keeps it while a program from it runs" {
     var log: std.Io.Writer.Allocating = .init(arena);
     const prefix = try fixture.path(arena, "opt/mc");
     const bundle = try sdkBundle(&fixture, arena, "bundle");
-    const sleep_bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, "/bin/sleep", arena, .limited(16 << 20));
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const self_exe = @import("platform").paths.selfExeRealPath(&exe_buf) orelse return error.SkipZigTest;
     try fixture.tmp.dir.createDirPath(testing.io, "bundle/bin");
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "bundle/bin/sleep", .data = sleep_bytes, .flags = .{ .permissions = .executable_file } });
+    const copied = try fixture.path(arena, "bundle/bin/runner");
+    try std.Io.Dir.cwd().copyFile(self_exe, std.Io.Dir.cwd(), copied, testing.io, .{});
     var manifest = try readSdkManifest(arena, testing.io, bundle);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(sleep_bytes, &digest, .{});
     var files: std.ArrayList(FileEntry) = .empty;
     try files.appendSlice(arena, manifest.files);
-    try files.append(arena, .{ .path = "bin/sleep", .sha256 = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) });
+    try files.append(arena, .{ .path = "bin/runner", .sha256 = try arena.dupe(u8, &(try fileDigest(testing.io, copied))) });
     manifest.files = files.items;
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "bundle/manifest.json", .data = try std.json.Stringify.valueAlloc(arena, .{ .schema_version = 1, .name = sdk_name, .files = manifest.files }, .{}) });
     _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .sdk = .{ .install = bundle }, .self_check = false }, &log.writer);
-    const program = try fixture.path(arena, "opt/mc/sdk/agentcore/bin/sleep");
-    try std.Io.Dir.cwd().setFilePermissions(testing.io, program, .executable_file, .{});
-    var child = std.process.spawn(testing.io, .{ .argv = &.{ program, "60" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return error.SkipZigTest;
+    const program = try fixture.path(arena, "opt/mc/sdk/agentcore/bin/runner");
+    var child = try std.process.spawn(testing.io, .{ .argv = &.{ program, "--listen=-" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(testing.io);
     const sdk_root = try fixture.path(arena, "opt/mc/sdk/agentcore");
+    var running = false;
     var tries: usize = 0;
-    while (tries < 200) : (tries += 1) {
-        if ((try @import("platform").process_scan.listUnder(arena, testing.io, sdk_root)).len > 0) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(10), .awake);
+    while (!running and tries < 200) : (tries += 1) {
+        running = (try @import("platform").process_scan.listUnder(arena, testing.io, sdk_root)).len > 0;
+        if (!running) try std.Io.sleep(testing.io, .fromMilliseconds(10), .awake);
     }
+    try testing.expect(running);
     log.clearRetainingCapacity();
     _ = try run(arena, testing.io, try fixture.unit(arena, "0.4.0", &unit_files), .{ .prefix = prefix, .upgrade = true, .sdk = .drop, .verbose = true, .self_check = false }, &log.writer);
     try testing.expect(sdkRemains(&fixture));
-    try fixture.tmp.dir.access(testing.io, "opt/mc/sdk/agentcore/bin/sleep", .{});
+    try fixture.tmp.dir.access(testing.io, "opt/mc/sdk/agentcore/bin/runner", .{});
     try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(arena, "kept the AgentCore SDK in {s}: ", .{sdk_root})) != null);
 }
 
