@@ -34,6 +34,20 @@ status, compatibility boundaries, and entry points are defined by
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
 
+### Fixed
+
+- **An in-process teammate runs on the session's current route, with its
+  request settings and `WebSearch`:** a teammate is built when it is spawned
+  from the route Task sub-agents use, so it sends `--temperature`, `--top-p`
+  and the other request settings, the model listing's `max_tokens`, and the
+  current endpoint, key and model. A teammate spawned after a `/model` route
+  switch goes to the new route (it went to the route the team was created
+  on), while one already running stays on its route and keeps renewing its
+  sign-in token. On an OpenAI-protocol route whose provider also serves the
+  model over Anthropic Messages, a teammate now has `WebSearch` and searches
+  through that endpoint, as the main session and sub-agents do (#1580,
+  #1582).
+
 ## 0.18.2 — 2026-12-16
 
 - **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. The `metacodes bench` subcommand, Bench CI jobs, and build targets have been removed from this repository.

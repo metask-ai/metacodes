@@ -1483,6 +1483,7 @@ pub const App = struct {
             .dialect_resolver = app_dialect_resolver,
             .limits = model_limits,
             .token_renewal = app.childTokenRenewal(),
+            .agent_jobs = if (app.agent_jobs) |*jobs| jobs else null,
             .out_of_process = config.teammate_out_of_process, // SW6:--teammate-mode process
             .teammate_args = .{ .ctx = app, .appendFn = appendTeammateArgs, .handedKeyFn = handedTeammateKey },
         };
