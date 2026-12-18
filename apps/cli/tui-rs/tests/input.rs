@@ -1626,3 +1626,19 @@ fn an_unregistered_slash_line_typed_during_a_reply_is_steered_like_text_and_hint
     assert!(!d.state.is_generating());
     assert_eq!(d.kernel.inputs, vec!["q".to_string()]);
 }
+
+#[test]
+fn a_multi_line_unregistered_slash_line_is_hinted_by_the_name_on_its_first_line() {
+    let mut d = driver("");
+    type_and_enter(&mut d, "/modle\nhello");
+    type_and_enter(&mut d, "/model\nhello");
+    assert_eq!(
+        d.kernel.inputs,
+        vec!["/modle\nhello".to_string(), "/model\nhello".to_string()]
+    );
+    assert_eq!(
+        texts(&d, CellKind::WarnMark),
+        vec!["/modle is not a registered command or skill, so it was sent as a message. Did you mean /model?".to_string()]
+    );
+    assert!(d.state.picker.is_none());
+}

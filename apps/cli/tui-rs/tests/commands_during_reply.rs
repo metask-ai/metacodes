@@ -876,3 +876,62 @@ fn skill_changes_made_at_the_idle_prompt_are_saved_at_once() {
         "Updated 1 skill override"
     );
 }
+
+const MODLE_HINT: &str = "/modle is not a registered command or skill, so it was sent as a message. Did you mean /model?";
+const VIMX_HINT: &str = "/vimx is not a registered command or skill, so it was sent as a message.";
+
+#[test]
+fn unregistered_slash_lines_queued_behind_a_held_command_each_get_a_hint() {
+    let mut d = replying(REPLY);
+    d.kernel.compact_report = Some(CompactReport::default());
+    send(&mut d, "/compact");
+    send(&mut d, "/modle a");
+    send(&mut d, "/vimx\nmore");
+    assert_eq!(queued(&d), vec!["/compact", "/modle a", "/vimx\nmore"]);
+    assert!(d.kernel.submitted.is_empty());
+    assert!(texts(&d, CellKind::WarnMark).is_empty());
+    d.advance(2);
+    assert_eq!(session_calls(&d), vec![Call::Compact]);
+    d.event(Event::Tick);
+    assert!(d.state.queued.is_empty());
+    let joined = "/modle a\n\n/vimx\nmore";
+    assert_eq!(d.kernel.inputs.last().unwrap(), joined);
+    assert_eq!(texts(&d, CellKind::User).last().unwrap(), joined);
+    assert_eq!(texts(&d, CellKind::WarnMark), vec![MODLE_HINT, VIMX_HINT]);
+}
+
+#[test]
+fn unregistered_slash_lines_queued_behind_an_unsent_line_each_get_a_hint() {
+    let mut d = replying(REPLY);
+    send(&mut d, "!ls");
+    send(&mut d, "/vimx\nmore");
+    send(&mut d, "hello");
+    send(&mut d, "/modle a");
+    assert!(d.state.queued.iter().all(|q| !q.sent));
+    assert!(d.kernel.submitted.is_empty());
+    d.advance(2);
+    assert_eq!(d.kernel.shell, vec!["ls".to_string()]);
+    assert!(texts(&d, CellKind::WarnMark).is_empty());
+    d.event(Event::Tick);
+    assert!(d.state.queued.is_empty());
+    let joined = "/vimx\nmore\n\nhello\n\n/modle a";
+    assert_eq!(d.kernel.inputs.last().unwrap(), joined);
+    let tail: Vec<(CellKind, String)> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .take(3)
+        .rev()
+        .map(|c| (c.kind, c.text.clone()))
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            (CellKind::User, joined.to_string()),
+            (CellKind::WarnMark, VIMX_HINT.to_string()),
+            (CellKind::WarnMark, MODLE_HINT.to_string()),
+        ]
+    );
+}

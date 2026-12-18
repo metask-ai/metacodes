@@ -256,8 +256,9 @@ pub fn unregistered_hint(
     preview: u64,
     is_skill: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
-    let Slash { name, .. } = slash(line)?;
-    if find(name).is_some() || is_skill(name) {
+    let rest = trim_line(line).strip_prefix('/')?;
+    let name = &rest[..rest.find([' ', '\t', '\r', '\n']).unwrap_or(rest.len())];
+    if !invocation_name(name) || find(name).is_some() || is_skill(name) {
         return None;
     }
     let head = format!("/{name}");

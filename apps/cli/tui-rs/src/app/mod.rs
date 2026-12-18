@@ -2300,13 +2300,8 @@ fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
             .take_while(|q| !runs_alone(state, &q.text))
             .count()
     };
-    let next = state
-        .queued
-        .drain(..count)
-        .map(|q| q.text)
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    submit(state, next)
+    let parts = state.queued.drain(..count).map(|q| q.text).collect();
+    submit_parts(state, parts)
 }
 
 pub const MAX_REPLAYED_MESSAGES: usize = 200;
@@ -2491,6 +2486,11 @@ fn forget_blocked(state: &mut UiState, text: &str) -> bool {
 }
 
 pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
+    submit_parts(state, vec![text])
+}
+
+fn submit_parts(state: &mut UiState, parts: Vec<String>) -> Vec<Effect> {
+    let text = parts.join("\n\n");
     if forget_blocked(state, &text) {
         state.set_draft(&text);
         return vec![Effect::Redraw];
@@ -2502,11 +2502,11 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
             feedback::Answered::PassOn(fx) => answered = fx,
         }
     }
-    answered.extend(submit_input(state, text));
+    answered.extend(submit_input(state, text, &parts));
     answered
 }
 
-fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
+fn submit_input(state: &mut UiState, text: String, parts: &[String]) -> Vec<Effect> {
     if state.is_generating() {
         let class = during_reply(state, &text);
         if class.is_some() {
@@ -2564,7 +2564,9 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
         return fx;
     }
     state.echo_user(&text);
-    note_unregistered(state, &text);
+    for part in parts {
+        note_unregistered(state, part);
+    }
     state.agents.retain(AgentJob::running);
     let viewed_gone = state
         .switcher
