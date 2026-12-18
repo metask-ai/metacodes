@@ -97,7 +97,7 @@ fn pushBroken(
     path: []const u8,
     reason: anyerror,
 ) !void {
-    log.err("settings", "{s} cannot be read or parsed ({s}): the start is default and bypassPermissions is off", .{ path, @errorName(reason) });
+    log.err("settings", "{s} cannot be read or parsed ({s}): the start is default, and bypassPermissions and auto are off", .{ path, @errorName(reason) });
     try layers.append(alloc, settings.brokenLayer(source));
 }
 
@@ -218,6 +218,8 @@ test "load: a settings file that does not parse starts in default and bypass sta
     try testing.expectEqual(@as(usize, 1), ms.layers.len);
     try testing.expectEqual(@import("mode.zig").Mode.default, settings.startupMode(&ms));
     try testing.expect(!ms.allowsMode(.bypass_permissions));
+    try testing.expect(!ms.allowsMode(.auto));
+    try testing.expect(ms.isAutoModeDisabled());
 }
 
 test "load: a settings path that cannot be read starts in default and bypass stays off" {

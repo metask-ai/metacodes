@@ -18,6 +18,9 @@
 
 const std = @import("std");
 const common = @import("metacodes-guard").tools.common;
+const bash_readonly = @import("metacodes-guard").permission.bash_readonly;
+const credential_store = @import("metacodes-guard").permission.credential_store;
+const hidden_output = @import("../core/hidden_output.zig");
 const util_json = @import("metacodes-base").util.json;
 const ToolContext = @import("context.zig").ToolContext;
 const monitor_stream = @import("../core/monitor_stream.zig");
@@ -37,6 +40,9 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const command = try util_json.unescapeString(command_escaped, ctx.allocator);
     defer ctx.allocator.free(command);
     if (command.len == 0) return error.EmptyCommand;
+    const hidden = hidden_output.hides(credential_store.classify(ctx.allocator, command));
+    const shell_command: []const u8 = if (hidden) try hidden_output.wrapCommand(ctx.allocator, bash_readonly.hostDialect(), command) else command;
+    defer if (hidden) ctx.allocator.free(shell_command);
     const description_escaped = common.extractJsonArg(args, "description");
     const description = if (description_escaped) |raw| blk: {
         const decoded = try util_json.unescapeString(raw, ctx.allocator);
@@ -52,15 +58,15 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     var sandbox_wrap: ?@import("metacodes-guard").sandbox.exec.ShellWrap = null;
     defer if (sandbox_wrap) |*sw| sw.deinit();
     const eff_command: []const u8 = blk: {
-        const sb = ctx.sandbox orelse break :blk command;
-        if (!sb.enabled) break :blk command;
+        const sb = ctx.sandbox orelse break :blk shell_command;
+        if (!sb.enabled) break :blk shell_command;
         const sandbox_exec = @import("metacodes-guard").sandbox.exec;
         const cwd = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else ".";
         // In a linked git worktree, `git commit` writes the main repository's
         // .git, outside the worktree: allow it, as the profile intends.
         const main_git_dir = if (ctx.cwd_abs.len > 0) sandbox_exec.linkedWorktreeGitDir(ctx.allocator, ctx.cwd_abs) else null;
         defer if (main_git_dir) |g| ctx.allocator.free(g);
-        const maybe = sandbox_exec.wrapAsShellString(ctx.allocator, command, .{
+        const maybe = sandbox_exec.wrapAsShellString(ctx.allocator, shell_command, .{
             .cwd = cwd,
             .home = ctx.home_dir,
             .sandbox = sb,
@@ -76,13 +82,13 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             sandbox_wrap = sw;
             break :blk sw.command;
         }
-        break :blk command;
+        break :blk shell_command;
     };
     if (sandbox_wrap) |*sw| sw.detached = true; // 后台:profile 不能随本函数返回删
 
     // 启动后台 job(已 sandbox 包裹)
     const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
-    if (ctx.preview.monitor_events) return startEventMonitor(ctx, jobs, eff_command, cwd_opt, description, args);
+    if (ctx.preview.monitor_events) return startEventMonitor(ctx, jobs, eff_command, cwd_opt, description, args, hidden);
     const entry = jobs.spawnBackgroundOwned(eff_command, cwd_opt, ctx.session) catch |err| {
         var aw: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer aw.deinit();
@@ -91,6 +97,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         try aw.writer.writeAll("}");
         return try aw.toOwnedSlice();
     };
+    if (hidden) jobs.hideOutput(entry.id[0..]);
 
     var aw: std.Io.Writer.Allocating = .init(ctx.allocator);
     defer aw.deinit();
@@ -111,6 +118,7 @@ fn startEventMonitor(
     cwd: ?[]const u8,
     description: []const u8,
     args: []const u8,
+    hidden: bool,
 ) anyerror![]u8 {
     const persistent = if (common.extractJsonArg(args, "persistent")) |raw| std.mem.eql(u8, raw, "true") else false;
     const requested: ?u64 = if (common.extractJsonArg(args, "timeout_ms")) |raw| std.fmt.parseInt(u64, raw, 10) catch null else null;
@@ -123,6 +131,7 @@ fn startEventMonitor(
         try aw.writer.writeAll("}");
         return try aw.toOwnedSlice();
     };
+    if (hidden) jobs.hideOutput(entry.id[0..]);
     var aw: std.Io.Writer.Allocating = .init(ctx.allocator);
     defer aw.deinit();
     try aw.writer.writeAll("{\"job_id\":");

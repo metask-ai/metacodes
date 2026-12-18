@@ -88,6 +88,14 @@ class PythonSdkTest(unittest.TestCase):
         options.setdefault("api_key", "test-key")
         return runtime.session("mock-model", base_url=provider.base_url, **options)
 
+    def test_permission_request_exposes_its_optional_reason(self) -> None:
+        from metacodes._client import UiRequest
+
+        credential = UiRequest("permission", {"request_id": "r1", "policy_generation": 1, "reason": "credential_to_file"})
+        self.assertEqual(credential.reason, "credential_to_file")
+        plain = UiRequest("permission", {"request_id": "r2", "policy_generation": 1})
+        self.assertIsNone(plain.reason)
+
     def test_discovery_validates_the_exact_revision(self) -> None:
         library = _native.load()
         self.assertEqual(library.api.abi_revision, metacodes.ABI_REVISION)
@@ -113,6 +121,76 @@ class PythonSdkTest(unittest.TestCase):
         self.assertIsNone(metacodes.permission_mode_code("plan"))
         for code, name in _native.PERMISSION_MODE_NAMES.items():
             self.assertEqual(metacodes.permission_mode_code(name), code)
+
+    def test_credential_to_file_request_from_the_real_library_carries_its_reason(self) -> None:
+        requests = []
+
+        def on_ui_request(request):
+            requests.append(request)
+            return request.deny_once()
+
+        target = self.root / "pw.txt"
+        script = [
+            ("tool", "Bash", {"command": f"security find-generic-password -s x -w > {target}"}),
+            ("tool", "Bash", {"command": "rm -r none-dir"}),
+            ("echo",),
+        ]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=["Bash"]) as runtime:
+                session = self.session(runtime, provider, shell="unrestricted", on_ui_request=on_ui_request)
+                session.run("save the password, then remove a directory")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0].reason, "credential_to_file")
+        self.assertIs(requests[0].data["hard_to_undo"], True)
+        self.assertIsNone(requests[1].reason)
+        self.assertFalse(target.exists())
+
+    def test_mcp_tool_permission_request_from_the_real_library_names_its_server(self) -> None:
+        home = Path(tempfile.mkdtemp(prefix="metacodes-py-home-")).resolve()
+        self.addCleanup(shutil.rmtree, home, True)
+        mock = Path(__file__).resolve().parent / "mock_mcp_server.py"
+        (home / "config.json").write_text(
+            json.dumps({"mcpServers": {"plc": {"command": sys.executable, "args": [str(mock)]}}}),
+            encoding="utf-8",
+        )
+        tests_dir = Path(__file__).resolve().parent
+        src_dir = Path(__file__).resolve().parents[1] / "src"
+        source_path = "" if os.environ.get("METACODES_PY_SDK_TEST_INSTALLED") == "1" else f"sys.path.insert(0, {str(src_dir)!r})"
+        child = f"""
+import json, sys, time
+{source_path}
+sys.path.insert(0, {str(tests_dir)!r})
+import metacodes
+from mock_provider import MockProvider
+
+root = {str(self.root)!r}
+requests = []
+
+def on_ui_request(request):
+    requests.append({{"tool": request.data["tool"], "server": request.tool_server}})
+    return request.deny_once()
+
+script = [("tool", "mcp__plc__echo", {{"message": "hi"}}), ("echo",)]
+with MockProvider(script) as provider:
+    with metacodes.Runtime(tools=()) as runtime:
+        runtime.connect_configured({{"workspace_root": root, "server": "plc"}})
+        for _ in range(200):
+            if runtime.describe_mcp()["configured"]["state"] != "connecting":
+                break
+            time.sleep(0.05)
+        session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", on_ui_request=on_ui_request)
+        session.set_run_policy({{"configured_mcp": True}})
+        session.run("ping it")
+print(json.dumps(requests))
+"""
+        env = dict(os.environ, METACODES_HOME=str(home))
+        run = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        requests = json.loads(run.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["tool"]["namespace"], "mcp")
+        self.assertEqual(requests[0]["tool"]["name"], "echo")
+        self.assertEqual(requests[0]["server"], "plc")
 
     def test_text_run_returns_final_answer_and_usage(self) -> None:
         events = []
@@ -422,6 +500,89 @@ class PythonSdkTest(unittest.TestCase):
                 result = session.run("try it")
         self.assertIn("disk on fire", result.text)
         self.assertEqual(result.stop_reason, "end_turn")
+
+    def test_background_task_sub_agent_calls_a_host_tool_after_its_run_returned(self) -> None:
+        seen = []
+
+        @metacodes.tool(
+            description="Echo a value.",
+            input_schema={"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+        )
+        def echo(arguments):
+            seen.append(metacodes.current_tool_context())
+            return "host-ok"
+
+        script = [
+            ("tool", "Task", {"description": "echo", "prompt": "Echo one", "run_in_background": True}),
+            ("tool", "echo", {"text": "hello"}),
+            ("echo",),
+        ]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=("Task",), host_tools=[echo]) as runtime:
+                session = self.session(runtime, provider, permission_mode="auto")
+                session.run("PARENT delegate", max_turns=1)
+                agents = []
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    agents = session.list_jobs().get("agent", [])
+                    if agents and agents[0]["status"] != "running":
+                        break
+                    time.sleep(0.01)
+                session.close()
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].run_id, 1)
+        self.assertEqual(seen[0].job_id, agents[0]["id"])
+        self.assertEqual(agents[0]["status"], "done")
+        self.assertIn("host-ok", json.dumps(provider.requests[2]))
+
+    def test_background_host_tools_flag_off_hides_the_host_tool_from_the_sub_agent(self) -> None:
+        @metacodes.tool(description="Echo a value.")
+        def echo(_arguments):
+            raise AssertionError("the sub-agent must not reach the Host tool")
+
+        script = [
+            ("tool", "Task", {"description": "echo", "prompt": "Echo one", "run_in_background": True}),
+            ("text", "child done"),
+        ]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=("Task",), host_tools=[echo]) as runtime:
+                session = self.session(runtime, provider, permission_mode="auto", background_host_tools=False)
+                session.run("PARENT delegate", max_turns=1)
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    agents = session.list_jobs().get("agent", [])
+                    if agents and agents[0]["status"] != "running":
+                        break
+                    time.sleep(0.01)
+                session.close()
+        self.assertIn("echo", [tool["name"] for tool in provider.requests[0].get("tools", [])])
+        self.assertNotIn("echo", [tool["name"] for tool in provider.requests[1].get("tools", [])])
+
+    def test_close_returns_while_a_background_host_call_is_pending(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        @metacodes.tool(description="Waits until released.")
+        def hold(_arguments):
+            entered.set()
+            release.wait(10)
+            return "late"
+
+        script = [
+            ("tool", "Task", {"description": "hold", "prompt": "Hold", "run_in_background": True}),
+            ("tool", "hold", {}),
+            ("text", "done"),
+        ]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=("Task",), host_tools=[hold]) as runtime:
+                session = self.session(runtime, provider, permission_mode="auto")
+                session.run("PARENT delegate", max_turns=1)
+                self.assertTrue(entered.wait(10))
+                releaser = threading.Timer(0.3, release.set)
+                releaser.start()
+                session.close(timeout=10)
+                releaser.join()
+                self.assertTrue(release.is_set())
 
     def test_builtin_read_tool_reads_the_workspace(self) -> None:
         (self.root / "notes.txt").write_text("the secret is 42\n", encoding="utf-8")

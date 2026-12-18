@@ -448,10 +448,23 @@ fn version_prints_the_zig_first_line_and_needs_no_state_root() {
 }
 
 #[test]
-fn the_permission_flag_does_not_take_the_mode_display_names() {
+fn the_permission_flag_takes_full_access_and_full_access_with_a_hyphen() {
+    for name in ["full_access", "full-access", "bypassPermissions", "bypass"] {
+        let (code, _, err) = run(&["--permission", name, "--kernel"]);
+        assert_eq!(code, 2, "{name}");
+        assert_eq!(
+            err, "error: unknown flag '--kernel' (use --help to list supported flags)\n",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_permission_flag_does_not_take_the_other_mode_display_names() {
     for name in [
-        "full-access",
-        "full_access",
+        "full access",
+        "fullaccess",
+        "Full_Access",
         "allow rules only",
         "accept edits",
     ] {

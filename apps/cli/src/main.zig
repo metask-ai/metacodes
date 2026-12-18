@@ -16,7 +16,7 @@ pub const WebEnv = http_surface.Env;
 pub const resolveWebSurface = http_surface.resolve;
 const repl = @import("repl/loop.zig");
 const auth_sdk = @import("agentcore-sdk");
-const sign_in = @import("repl/sign_in.zig");
+const sign_in = @import("app/sign_in.zig");
 const SignIns = sign_in.Read;
 const SignInProvider = sign_in.Provider;
 const StoredKey = sign_in.StoredKey;
@@ -75,6 +75,7 @@ pub const app_update = @import("app/update.zig");
 pub const app_uninstall = @import("app/uninstall.zig");
 pub const app_release_source = @import("app/release_source.zig");
 pub const app_archive_fixture = @import("app/archive_fixture.zig");
+pub const app_run_policy = @import("app/run_policy.zig");
 pub const tui_render_region = @import("repl/tui/render_region.zig");
 pub const tui_backend = @import("repl/tui/tui_backend.zig");
 pub const repl_msg_queue = @import("repl/msg_queue.zig");
@@ -2054,7 +2055,7 @@ const core_help =
     \\  --base-url <url>          Override API endpoint (must end with /v1/messages)
     \\  --resume <id>             Resume a stored session of this directory in the REPL
     \\  --add-dir <path>          Extra read/write directory (repeatable)
-    \\  --permission <mode>       default|acceptEdits|auto|dontAsk|bypassPermissions (default: bypassPermissions, or settings defaultMode)
+    \\  --permission <mode>       default|acceptEdits|auto|dontAsk|bypassPermissions|full_access (default: bypassPermissions, or settings defaultMode)
     \\  --allowedTools <list>     Comma-separated allow rules, e.g. "Bash(git *),Read"
     \\  --disallowedTools <list>  Comma-separated deny rules
     \\  --settings <path>         Extra settings JSON (CLI layer)
@@ -2203,6 +2204,8 @@ test {
     _ = &@import("app/terminal_setup/plist_xml.zig");
     _ = &@import("app/terminal_setup/setup.zig");
     _ = &@import("app/terminal_setup/cli.zig");
+    _ = &@import("app/terminal_setup/env.zig");
+    _ = &@import("app/sign_in.zig");
     _ = &@import("session_service.zig");
     _ = &@import("kernel_runtime.zig");
     _ = &@import("abi_session.zig");

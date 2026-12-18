@@ -162,6 +162,10 @@ fn writeRequestTo(json: *std.json.Stringify, id: u64, request: *const UiRequest)
             try json.write(permission.tool);
             try json.objectField("args");
             try json.write(permission.args);
+            if (permission.reason) |reason| {
+                try json.objectField("reason");
+                try json.write(reason);
+            }
         },
         .ask_question => |questions| {
             try json.objectField("questions");

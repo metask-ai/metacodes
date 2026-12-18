@@ -126,7 +126,8 @@ pub fn alive(pid: Pid) bool {
 ///   not count).
 /// - Linux: any `/proc/<pid>/fd/<n>` whose link names the file. Only the link
 ///   is read, never the file it names, so a hung network mount cannot stall it.
-/// - Windows: an open that shares nothing fails with a sharing violation.
+/// - Windows: an open that shares nothing fails with a sharing violation, and
+///   one that asks to write also fails for an image a process has loaded.
 pub fn heldOpenByOthers(path: [*:0]const u8) error{ Unsupported, ScanFailed }!bool {
     return switch (native_os) {
         .macos => heldOpenMacos(path),
@@ -286,15 +287,31 @@ fn heldOpenWindows(path: [*:0]const u8) error{ScanFailed}!bool {
     if (utf8.len >= wide.len) return error.ScanFailed;
     const len = std.unicode.utf8ToUtf16Le(&wide, utf8) catch return error.ScanFailed;
     wide[len] = 0;
-    const handle = CreateFileW(wide[0..len :0].ptr, GENERIC_READ, 0, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+    return switch (openShared(wide[0..len :0], GENERIC_READ | FILE_WRITE_DATA)) {
+        .opened => false,
+        .shared => true,
+        .refused => switch (openShared(wide[0..len :0], GENERIC_READ)) {
+            .opened => false,
+            .shared => true,
+            .refused, .failed => error.ScanFailed,
+        },
+        .failed => error.ScanFailed,
+    };
+}
+
+const SharedOpen = enum { opened, shared, refused, failed };
+
+fn openShared(path: [:0]const u16, access: u32) SharedOpen {
+    const handle = CreateFileW(path.ptr, access, 0, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
     if (handle == win.INVALID_HANDLE_VALUE) {
         return switch (GetLastError()) {
-            ERROR_SHARING_VIOLATION => true,
-            else => error.ScanFailed,
+            ERROR_SHARING_VIOLATION => .shared,
+            ERROR_ACCESS_DENIED, ERROR_WRITE_PROTECT => .refused,
+            else => .failed,
         };
     }
     win.CloseHandle(handle);
-    return false;
+    return .opened;
 }
 
 // ── macOS ────────────────────────────────────────────────────────────────────
@@ -444,9 +461,12 @@ extern "kernel32" fn CreateFileW(
 ) callconv(.winapi) win.HANDLE;
 extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 const GENERIC_READ: u32 = 0x8000_0000;
+const FILE_WRITE_DATA: u32 = 0x0002;
 const OPEN_EXISTING: u32 = 3;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const ERROR_SHARING_VIOLATION: u32 = 32;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_WRITE_PROTECT: u32 = 19;
 
 fn listWindows(arena: std.mem.Allocator, prefix: []const u8, out: *std.ArrayList(Process)) Error!void {
     if (!is_windows) return error.Unsupported;
@@ -642,7 +662,39 @@ test "heldOpenByOthers sees a child holding a file, not this process, and nobody
     try testing.expect(!try heldOpenByOthers(path.ptr));
 }
 
+test "heldOpenByOthers sees a library a process has loaded, and not a read-only file nobody has open" {
+    if (!is_windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const library = try std.fmt.allocPrintSentinel(testing.allocator, "{s}\\metask_agentcore.dll", .{root}, 0);
+    defer testing.allocator.free(library);
+    try std.Io.Dir.cwd().copyFile("C:\\Windows\\System32\\version.dll", std.Io.Dir.cwd(), library, testing.io, .{});
+    try testing.expect(!try heldOpenByOthers(library.ptr));
+
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(testing.allocator, library);
+    defer testing.allocator.free(wide);
+    const module = LoadLibraryW(wide.ptr) orelse return error.TestUnexpectedResult;
+    var loaded = true;
+    defer if (loaded) {
+        _ = FreeLibrary(module);
+    };
+    try testing.expect(try heldOpenByOthers(library.ptr));
+    _ = FreeLibrary(module);
+    loaded = false;
+    try testing.expect(!try heldOpenByOthers(library.ptr));
+
+    try testing.expect(SetFileAttributesW(wide.ptr, FILE_ATTRIBUTE_READONLY) != 0);
+    defer _ = SetFileAttributesW(wide.ptr, FILE_ATTRIBUTE_NORMAL);
+    try testing.expect(!try heldOpenByOthers(library.ptr));
+}
+
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?win.HMODULE;
+extern "kernel32" fn FreeLibrary(hLibModule: win.HMODULE) callconv(.winapi) c_int;
+extern "kernel32" fn SetFileAttributesW(lpFileName: [*:0]const u16, dwFileAttributes: u32) callconv(.winapi) c_int;
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 extern "kernel32" fn GetProcessId(Process: win.HANDLE) callconv(.winapi) u32;
 
 extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;

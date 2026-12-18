@@ -21,7 +21,7 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
         let request = serde_json::json!({ "provider": "metask" }).to_string();
         return vec![reports::ask(Purpose::Logout, Slot::AuthLogout, request)];
     }
-    if args.contains([' ', '\t']) || args.starts_with('-') {
+    if args.contains(super::NAME_END) || args.starts_with('-') {
         state.transcript.push(CellKind::CommandResult, USAGE);
         state.transcript.scroll_to_bottom();
         return vec![Effect::Redraw];

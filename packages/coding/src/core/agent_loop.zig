@@ -1400,9 +1400,16 @@ fn unansweredPromptJson(cause: permission_mod.PromptUnanswered, tool: []const u8
     };
 }
 
-fn legacyToolCategory(registry: ?*const @import("../tools/dynamic.zig").DynRegistry, canonical_name: []const u8) ?permission_mod.ToolCategory {
+fn legacyToolCategory(
+    registry: ?*const @import("../tools/dynamic.zig").DynRegistry,
+    host_run: ?tools_mod.HostRunIdentity,
+    canonical_name: []const u8,
+) ?permission_mod.ToolCategory {
     if (registry) |dynamic| {
         if (dynamic.category(canonical_name)) |category| return category;
+    }
+    if (host_run) |host| {
+        if (host.hostMeta(canonical_name)) |meta| return meta.category;
     }
     return tools_mod.builtinCategory(canonical_name);
 }
@@ -1412,8 +1419,8 @@ test "CLI permission classification uses builtin metadata after dynamic lookup" 
     defer registry.deinit();
     for (tools_mod.registry) |entry| {
         if (!entry.registered()) continue;
-        try std.testing.expectEqual(entry.category, legacyToolCategory(null, entry.name).?);
-        try std.testing.expectEqual(entry.category, legacyToolCategory(&registry, entry.name).?);
+        try std.testing.expectEqual(entry.category, legacyToolCategory(null, null, entry.name).?);
+        try std.testing.expectEqual(entry.category, legacyToolCategory(&registry, null, entry.name).?);
         inline for (@typeInfo(types.PermissionMode).@"enum".fields) |field| {
             const pc = permission_mod.PermissionContext{
                 .allocator = std.testing.allocator,
@@ -1421,24 +1428,24 @@ test "CLI permission classification uses builtin metadata after dynamic lookup" 
             };
             try std.testing.expectEqual(
                 permission_mod.checkPermissionClassified(&pc, entry.name, "{}", null),
-                permission_mod.checkPermissionClassified(&pc, entry.name, "{}", legacyToolCategory(&registry, entry.name)),
+                permission_mod.checkPermissionClassified(&pc, entry.name, "{}", legacyToolCategory(&registry, null, entry.name)),
             );
         }
     }
-    try std.testing.expectEqual(@as(?permission_mod.ToolCategory, null), legacyToolCategory(&registry, "UnknownTool"));
+    try std.testing.expectEqual(@as(?permission_mod.ToolCategory, null), legacyToolCategory(&registry, null, "UnknownTool"));
     const Probe = struct {
         fn execute(ctx: *const tools_mod.ToolContext, _: []const u8, _: ?*anyopaque) anyerror![]u8 {
             return ctx.allocator.dupe(u8, "{}");
         }
     };
     try registry.register("Write", "unclassified dynamic tool", &.{}, Probe.execute, null, false);
-    try std.testing.expectEqual(permission_mod.ToolCategory.write, legacyToolCategory(&registry, "Write").?);
+    try std.testing.expectEqual(permission_mod.ToolCategory.write, legacyToolCategory(&registry, null, "Write").?);
     try registry.registerBorrowedDefinition(.{
         .name = "Read",
         .description = "dynamic override",
         .input_schema = .{ .type = "object" },
     }, Probe.execute, null, .execute);
-    try std.testing.expectEqual(permission_mod.ToolCategory.execute, legacyToolCategory(&registry, "Read").?);
+    try std.testing.expectEqual(permission_mod.ToolCategory.execute, legacyToolCategory(&registry, null, "Read").?);
 }
 
 /// 一次用户请求的完整 agent 运行：发送当前 conversation 到 API，
@@ -1606,7 +1613,7 @@ const ToolAdmission = struct {
         const classified = if (opts.tool_dispatcher != null)
             offered_category orelse .execute
         else
-            legacyToolCategory(opts.dyn_registry, canonical_name);
+            legacyToolCategory(opts.dyn_registry, opts.host_run, canonical_name);
         var perm_result: permission_mod.PermissionResult = if (not_offered)
             .deny
         else

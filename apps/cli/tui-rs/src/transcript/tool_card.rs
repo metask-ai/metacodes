@@ -297,6 +297,12 @@ fn unit(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u32> {
     Some(code)
 }
 
+pub fn printable_text(text: &str) -> String {
+    let mut out = String::new();
+    append_printable(&mut out, text);
+    out
+}
+
 pub fn append_printable(out: &mut String, text: &str) {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -688,6 +694,10 @@ fn result_body(
     opts: Opts,
     out: &mut Body,
 ) {
+    if let Some(hidden) = hidden_output_line(content).filter(|_| !is_error) {
+        line(out, &hidden, theme::dim());
+        return;
+    }
     let policy = classify(name);
     match policy {
         Policy::Mcp => return mcp_result(content, is_error, opts, out),
@@ -854,6 +864,24 @@ fn generic_fold(text: &str, opts: Opts, out: &mut Body) {
     if total > limit {
         line(out, &format!("… +{} lines", total - limit), theme::dim());
     }
+}
+
+pub const HIDDEN_OUTPUT_PREFIX: &str = "Output hidden: this command read a stored password.";
+
+pub fn hidden_output_line(content: &str) -> Option<String> {
+    let rest = content.strip_prefix(HIDDEN_OUTPUT_PREFIX)?;
+    let state = if let Some(code) = rest
+        .strip_prefix(" Exit code ")
+        .and_then(|tail| tail.split('.').next())
+        .and_then(|digits| digits.parse::<i64>().ok())
+    {
+        format!("exit {code}")
+    } else if rest.contains("It was stopped") {
+        "stopped".to_string()
+    } else {
+        "running".to_string()
+    };
+    Some(format!("Output hidden: read a stored password ({state})"))
 }
 
 fn bash_result(content: &str, opts: Opts, out: &mut Body) {
@@ -1371,5 +1399,38 @@ fn json_tool_summary(name: &str, content: &str, opts: Opts, out: &mut Body) {
     line(out, &text, theme::success());
     if opts.verbose || opts.transcript {
         generic_fold(content, opts, out);
+    }
+}
+
+#[cfg(test)]
+mod hidden_output_tests {
+    use super::hidden_output_line;
+
+    #[test]
+    fn a_hidden_result_shows_one_line_with_the_exit_code() {
+        let note = "Output hidden: this command read a stored password. Exit code 3. To use the password, pass it to the target program within the same command.";
+        assert_eq!(
+            hidden_output_line(note).as_deref(),
+            Some("Output hidden: read a stored password (exit 3)")
+        );
+    }
+
+    #[test]
+    fn a_background_or_stopped_hidden_result_says_so() {
+        let running = "Output hidden: this command read a stored password. It has not exited yet. To use the password, pass it to the target program within the same command.";
+        assert_eq!(
+            hidden_output_line(running).as_deref(),
+            Some("Output hidden: read a stored password (running)")
+        );
+        let stopped = "Output hidden: this command read a stored password. It was stopped before it exited. To use the password, pass it to the target program within the same command.";
+        assert_eq!(
+            hidden_output_line(stopped).as_deref(),
+            Some("Output hidden: read a stored password (stopped)")
+        );
+    }
+
+    #[test]
+    fn ordinary_output_is_not_taken_for_a_hidden_result() {
+        assert_eq!(hidden_output_line("{\"stdout\":\"ok\"}"), None);
     }
 }

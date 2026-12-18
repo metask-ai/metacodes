@@ -23,6 +23,7 @@ pub const Endpoint = @import("tls_front.zig").Endpoint;
 pub const Transport = @import("tls_front.zig").Transport;
 pub const TlsEnding = @import("tls_front.zig").Ending;
 pub const TlsOptions = @import("tls_front.zig").Options;
+pub const protocol_gateway = @import("protocol_gateway.zig");
 
 /// 把路径里的反斜杠原地改成正斜杠,返回同一 slice。
 ///

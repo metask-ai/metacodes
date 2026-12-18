@@ -11,6 +11,7 @@ const util_time = @import("metacodes-base").util.time;
 const registry_mod = @import("job_registry.zig");
 const JobExitEvent = registry_mod.JobExitEvent;
 const monitor_stream = @import("monitor_stream.zig");
+const hidden_output = @import("hidden_output.zig");
 
 pub const TASK_NOTIFICATION_TAG = "task-notification";
 
@@ -128,6 +129,7 @@ fn writeMonitorEnd(writer: *std.Io.Writer, end: monitor_stream.End) !void {
         .script_failed => |code| try writer.print("script failed (exit {d}).", .{code}),
         .killed => try writer.writeAll("was killed."),
         .too_much_output => try writer.print("stopped: too much output (over the event rate limit for {d}s).", .{@divFloor(monitor_stream.OVER_BUDGET_STOP_MS, 1000)}),
+        .output_hidden => |exit| try hidden_output.writeNote(writer, exit),
         .expired => |expired| {
             var buf: [32]u8 = undefined;
             try writer.print("expired after {s} with {d} events delivered — re-arm if still needed.", .{ timeoutText(&buf, expired.after_ms), expired.events_delivered });
@@ -409,6 +411,7 @@ test "JobNotify monitor end notices name how the stream stopped" {
         .{ .end = .{ .script_failed = 3 }, .expected = "Monitor \"w\" script failed (exit 3).</summary>" },
         .{ .end = .too_much_output, .expected = "Monitor \"w\" stopped: too much output (over the event rate limit for 30s).</summary>" },
         .{ .end = .{ .expired = .{ .after_ms = 300_000, .events_delivered = 7 } }, .expected = "Monitor \"w\" expired after 5m with 7 events delivered — re-arm if still needed.</summary>" },
+        .{ .end = .{ .output_hidden = .{ .exited = 3 } }, .expected = "Monitor \"w\" Output hidden: this command read a stored password. Exit code 3. To use the password, pass it to the target program within the same command.</summary>" },
     };
     for (cases) |case| {
         var notice = try testNotice(a, "w", "", case.end);

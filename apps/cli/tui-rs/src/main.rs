@@ -23,7 +23,7 @@ const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--
        metacodes-tui --version
        metacodes-tui (--demo | --fake-script <file>) [--pace manual|instant|auto:<ms>] [--state-dir <dir>]";
 
-const STRICT_MODES: [&str; 10] = [
+const STRICT_MODES: [&str; 12] = [
     "default",
     "acceptEdits",
     "auto",
@@ -34,6 +34,8 @@ const STRICT_MODES: [&str; 10] = [
     "bypass_permissions",
     "prompt",
     "bypass",
+    "full_access",
+    "full-access",
 ];
 
 const EFFORTS: [&str; 9] = [

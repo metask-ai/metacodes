@@ -37,6 +37,7 @@ pub enum Step {
     Status(u16, String),
     StatusWith(u16, String, String),
     Cut(String),
+    Thinking(String, String),
     After(std::time::Duration, Box<Step>),
 }
 
@@ -197,6 +198,9 @@ fn serve(
                 let _ = writer.write_all(body.as_bytes());
                 let _ = writer.flush();
             }
+            Step::Thinking(thinking, text) => {
+                write_sse(&mut writer, &thinking_events(index, &thinking, &text))
+            }
             Step::Cut(text) => {
                 let mut events = vec![start(index)];
                 events.extend(text_block(&text));
@@ -309,6 +313,42 @@ fn text_events(index: usize, text: &str) -> String {
         "content_block_stop",
         json!({"type": "content_block_stop", "index": 0}),
     ));
+    events.extend(finish("end_turn"));
+    sse(&events)
+}
+
+fn thinking_events(index: usize, thinking: &str, text: &str) -> String {
+    let mut events = vec![
+        start(index),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": thinking}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "c2lnbmVk"}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": text}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 1}),
+        ),
+    ];
     events.extend(finish("end_turn"));
     sse(&events)
 }
@@ -506,6 +546,17 @@ fn process_root() -> &'static ProcessRoot {
         }
         ProcessRoot { _dir: dir, state }
     })
+}
+
+pub fn skip_below_abi_revision(revision: u32) -> bool {
+    let linked = metacodes_tui::kernel::real::ABI_REVISION;
+    if linked < revision {
+        eprintln!(
+            "skipped: the linked kernel has ABI revision {linked}, this test needs {revision}"
+        );
+        return true;
+    }
+    false
 }
 
 pub fn sandbox() -> Sandbox {

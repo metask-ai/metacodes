@@ -1,10 +1,10 @@
 const std = @import("std");
 const kernel_auth = @import("../kernel_auth.zig");
 const sdk = @import("agentcore-sdk");
-const effort_label = @import("effort_label.zig");
-pub const Effort = effort_label.Effort;
-pub const Vocabulary = effort_label.Vocabulary;
-pub const effortLabel = effort_label.label;
+const reasoning = @import("metacodes-base").util.reasoning_effort;
+pub const Effort = reasoning.ReasoningEffort;
+pub const Vocabulary = reasoning.EffortVocabulary;
+pub const effortLabel = reasoning.effortLabel;
 pub const openKeyPage = @import("platform").browser.open;
 
 pub const Metask = struct {

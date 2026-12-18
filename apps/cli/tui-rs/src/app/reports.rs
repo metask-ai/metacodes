@@ -1064,7 +1064,9 @@ pub fn parse_mode(name: &str) -> Option<&'static str> {
             "acceptEdits" | "accept_edits" => "acceptEdits",
             "auto" => "auto",
             "dontAsk" | "dont_ask" => "dontAsk",
-            "bypassPermissions" | "bypass_permissions" | "bypass" => "bypassPermissions",
+            "bypassPermissions" | "bypass_permissions" | "bypass" | "full_access" => {
+                "bypassPermissions"
+            }
             _ => continue,
         };
         return Some(mode);
