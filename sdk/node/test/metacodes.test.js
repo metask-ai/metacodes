@@ -705,6 +705,30 @@ test('close returns while a background Host call is pending, and the background 
   assert.equal(provider.requests.length, 2);
 });
 
+test('close and stopBackgroundWork from a background Host callback return BUSY, and the call still answers its result', { skip, timeout: TIMEOUT }, async (t) => {
+  let session;
+  const outcomes = {};
+  const probe = metacodes.tool({
+    name: 'probe',
+    description: 'Tries to close its own Session.',
+    handler: () => {
+      try { session.close(); outcomes.close = 'closed'; } catch (error) { outcomes.close = error.code; }
+      try { session.stopBackgroundWork(); outcomes.stop = 'stopped'; } catch (error) { outcomes.stop = error.code; }
+      return 'host-ok';
+    },
+  });
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'probe', {}], ['echo']]);
+  ({ session } = open(t, { tools: ['Task'], hostTools: [probe] }, provider, workspace(t), { permissionMode: 'auto' }));
+  await session.run('PARENT delegate', { maxTurns: 1 });
+  const job = await waitForAgentJob(session);
+  assert.deepEqual(outcomes, { close: 'BUSY', stop: 'BUSY' });
+  assert.equal(job.status, 'done');
+  assert.match(JSON.stringify(provider.requests[2].messages), /host-ok/);
+  assert.doesNotMatch(JSON.stringify(provider.requests[2].messages), /session closing/);
+  session.close();
+  assert.equal(session._handle, null);
+});
+
 test('updateCredential from a tool changes the next request', { skip, timeout: TIMEOUT }, async (t) => {
   let session;
   const rotate = metacodes.tool({

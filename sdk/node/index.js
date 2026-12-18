@@ -315,8 +315,13 @@ class Runtime {
   _dispatchTool(handle, index, args, context) {
     const finish = once(handle, HOST_FAILED);
     const hostTool = this.hostTools[index];
-    Promise.resolve()
-      .then(() => hostTool.handler(args ? JSON.parse(args) : {}, context))
+    let started;
+    try {
+      started = Promise.resolve(hostTool.handler(args ? JSON.parse(args) : {}, context));
+    } catch (error) {
+      started = Promise.reject(error);
+    }
+    started
       .then((value) => (typeof value === 'string' ? value : toJson(value, `${hostTool.name} result`)))
       .then(
         (text) => finish(HOST_OK, text),

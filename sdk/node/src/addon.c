@@ -334,7 +334,7 @@ typedef struct {
     enum message_kind kind;
     owned_t data;           /* event JSON, UI request JSON, tool arguments */
     pending_t *pending;     /* MSG_UI, MSG_TOOL */
-    host_call_t *host_call; /* MSG_TOOL: one reference, dropped after JavaScript returns */
+    host_call_t *host_call;
     uint32_t tool_index;    /* MSG_TOOL */
     uint32_t status;        /* MSG_DONE */
     int is_run_event;
@@ -405,7 +405,7 @@ typedef struct runtime_s {
     uint32_t tool_count;
     int destroyed;
     mutex_t host_mutex;
-    host_call_t *host_calls; /* unanswered Host tool calls of every Session of this runtime */
+    host_call_t *host_calls;
 } runtime_t;
 
 static void host_calls_unlink(runtime_t *runtime, host_call_t *call) {
@@ -419,12 +419,20 @@ static void host_calls_unlink(runtime_t *runtime, host_call_t *call) {
     mutex_unlock(&runtime->host_mutex);
 }
 
-static void host_calls_fail_session(runtime_t *runtime, metask_agentcore_session *session) {
+static metask_agentcore_session *handler_session = NULL;
+
+static void host_calls_fail_session(runtime_t *runtime, metask_agentcore_session *session, const char *reason) {
     mutex_lock(&runtime->host_mutex);
     for (host_call_t *call = runtime->host_calls; call != NULL; call = call->next) {
-        if (call->session == session) pending_finish(&call->pending, METASK_AGENTCORE_HOST_FAILED, copy_bytes("session closing", 15));
+        if (call->session == session) pending_finish(&call->pending, METASK_AGENTCORE_HOST_FAILED, copy_bytes(reason, strlen(reason)));
     }
     mutex_unlock(&runtime->host_mutex);
+}
+
+static int refuse_inside_handler(napi_env env, metask_agentcore_session *session) {
+    if (handler_session != session) return 0;
+    napi_throw_error(env, "BUSY", "a Host tool handler of this session cannot close it or stop its background jobs");
+    return 1;
 }
 
 static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *run,
@@ -492,13 +500,24 @@ static void runtime_call_js(napi_env env, napi_value callback, void *context, vo
     napi_get_undefined(env, &undefined);
     napi_create_string_utf8(env, "tool", NAPI_AUTO_LENGTH, &argv[0]);
     host_call_retain(call);
-    napi_create_external(env, message->pending, host_call_finalize, call, &argv[1]);
+    if (napi_create_external(env, message->pending, host_call_finalize, call, &argv[1]) != napi_ok) {
+        host_call_release(call);
+        pending_finish(message->pending, METASK_AGENTCORE_HOST_FAILED, copy_bytes("tool dispatch failed", 20));
+        host_call_release(call);
+        free(message->data.ptr);
+        free(message);
+        return;
+    }
     napi_create_uint32(env, message->tool_index, &argv[2]);
     argv[3] = make_string(env, &message->data);
     argv[4] = make_string(env, &call->session_id);
     napi_create_double(env, (double)call->run_id, &argv[5]);
     argv[6] = make_string(env, &call->job_id);
-    if (napi_call_function(env, undefined, callback, 7, argv, NULL) != napi_ok) {
+    metask_agentcore_session *outer = handler_session;
+    handler_session = call->session;
+    napi_status called = napi_call_function(env, undefined, callback, 7, argv, NULL);
+    handler_session = outer;
+    if (called != napi_ok) {
         /* The JS wrapper never throws synchronously; if it does, fail the call. */
         napi_value ignored;
         napi_get_and_clear_last_exception(env, &ignored);
@@ -1594,7 +1613,15 @@ static napi_value session_stop_background(napi_env env, napi_callback_info info)
     if (atomic_load(&session->constraint_owners) != 0) {
         napi_throw_error(env, "BUSY", "leased request callbacks require the async lifecycle method"); return NULL;
     }
-
+    if (session->lifecycle_active) {
+        napi_throw_error(env, "BUSY", "a lifecycle call is still running on this session"); return NULL;
+    }
+    if (session->running) {
+        napi_throw_error(env, "BUSY", "cannot stop background jobs while a Run is active");
+        return NULL;
+    }
+    if (refuse_inside_handler(env, session->handle)) return NULL;
+    host_calls_fail_session(session->runtime, session->handle, "background jobs stopped");
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->jobs->stop_all(session->handle, &diagnostic);
     if (status != METASK_AGENTCORE_STATUS_OK) {
@@ -1714,11 +1741,15 @@ static napi_value session_destroy(napi_env env, napi_callback_info info) {
         napi_throw_error(env, "BUSY", "leased request callbacks require the async lifecycle method"); return NULL;
     }
 
+    if (session->lifecycle_active) {
+        napi_throw_error(env, "BUSY", "a lifecycle call is still running on this session"); return NULL;
+    }
     if (session->running) {
         napi_throw_error(env, "BUSY", "cannot close a session while a Run is active");
         return NULL;
     }
-    host_calls_fail_session(session->runtime, session->handle);
+    if (refuse_inside_handler(env, session->handle)) return NULL;
+    host_calls_fail_session(session->runtime, session->handle, "session closing");
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->session->destroy(session->handle, &diagnostic);
     if (status != METASK_AGENTCORE_STATUS_OK) {

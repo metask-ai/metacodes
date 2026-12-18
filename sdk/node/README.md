@@ -136,7 +136,10 @@ open; await the run, or `abort()` it, first. Host tool calls still waiting for a
 handler, such as a background sub-agent's, are answered `session closing` before
 the Session is destroyed, so `close()` returns even if a handler never does; a
 handler's late answer is ignored. A call still open when the process exits gets
-`runtime closed`.
+`runtime closed`. A handler that calls `session.close()` or
+`stopBackgroundWork()` synchronously, before it returns, gets a `BUSY` error
+instead; its own call still answers with its result. A call made after an
+`await` in the handler is an ordinary close while a call is pending.
 
 A gateway stream sometimes breaks off mid-answer, and a reasoning model has
 usually shown thinking by then. Every request is sent again once by itself when
