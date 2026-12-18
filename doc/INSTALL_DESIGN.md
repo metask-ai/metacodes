@@ -136,19 +136,22 @@ run from an extracted release unit or one staged from source (`release:verify`):
    builds against the SDK (a `path` dependency on its bindings, `-I`/`-L`
    flags, `METACODES_AGENTCORE_SDK`) is not a use: nothing on disk says so, and
    it fails at its next build. The removal first renames the folder to
-   `<prefix>/sdk/.agentcore-removing`, so `metacodes update` never sees half an
-   SDK; it unlinks the listed files that are still regular files with no other
-   hard link, shared libraries and executables first, never following a
-   symlink, removes the emptied folders from the
-   deepest up, and removes `manifest.json` last. A file that appeared after the
-   check stays, and the folder is renamed back with only such files in it. An
-   install that finds `.agentcore-removing` from one that was cut short
-   finishes it first; one it cannot finish is reported and left, and the
-   removal stages under `.agentcore-removing-2` and so on. An error after the
-   rename puts what is left back at `<prefix>/sdk/agentcore` and names the
-   file it could not remove; only when that name is taken again or the
-   rename back fails does it name the staged folder, which the next install
-   finishes. Any error
+   `<prefix>/sdk/.agentcore-removing`, so while files are being removed
+   `metacodes update` never sees half an SDK at `<prefix>/sdk/agentcore`; it
+   unlinks the listed files that are still regular files with no other hard
+   link, shared libraries and executables first, never following a symlink,
+   removes the emptied folders from the deepest up, and removes
+   `manifest.json` last. A file that appeared after the check stays, and the
+   folder is renamed back with only such files in it. A file or folder that
+   cannot be removed sends the folder back too, with what is left of the SDK
+   in it, and the line names that file and how many went before it: an SDK a
+   process has loaded goes back whole, since its libraries go first. Only when
+   `<prefix>/sdk/agentcore` is taken again or the rename back fails does the
+   SDK stay in the staged folder, which the next install finishes. An install
+   that finds `.agentcore-removing` from one that was cut short finishes it
+   first; one it cannot finish is reported, naming the file it could not
+   remove, and left, and the removal stages under `.agentcore-removing-2` and
+   so on. Any error
    other than running out of memory keeps the SDK, and the install goes on. Under `--verbose` one line says what was
    removed and how much space it freed, with how to install the SDK again
    (`scripts/install.sh --sdk <AgentCore bundle>`, `--dev --with-sdk` from a
