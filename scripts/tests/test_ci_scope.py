@@ -2629,7 +2629,9 @@ class TuiRsTest(unittest.TestCase):
     def test_a_rust_tui_change_runs_it_and_no_zig_suite(self) -> None:
         for path in ("apps/cli/tui-rs/src/main.rs", "apps/cli/tui-rs/Cargo.lock",
                      "apps/cli/tui-rs/tests/installed_first_frame.rs", "apps/cli/tui-rs/scripts/first-frame.sh",
-                     "apps/cli/tui-rs/agentcore-lock/aarch64-macos.json", "apps/cli/tui-rs/README.md"):
+                     "apps/cli/tui-rs/agentcore-lock/aarch64-macos.json", "apps/cli/tui-rs/README.md",
+                     "apps/cli/tui-rs/third_party/crossterm/src/event/source/unix/mio.rs",
+                     "apps/cli/tui-rs/third_party/crossterm/Cargo.toml"):
             for changes in ([("M", path)], [("A", path)], [("M", path), ("M", "doc/API.md")]):
                 with self.subTest(changes=changes):
                     scope, reason, chosen = self.chosen(changes)
@@ -2764,6 +2766,7 @@ class TuiRsTest(unittest.TestCase):
                         "cargo test --locked --no-fail-fast", "cargo test --locked --no-fail-fast --features kernel",
                         "cargo clippy --locked --lib --bins -- -D warnings", "--test windows_conhost",
                         "--manifest-path third_party/crossterm/Cargo.toml", "scripts/first-frame.sh",
+                        "--manifest-path third_party/crossterm/Cargo.toml --lib event::",
                         'echo "::error::$title failed"'):
             with self.subTest(command=command):
                 self.assertIn(command, script)

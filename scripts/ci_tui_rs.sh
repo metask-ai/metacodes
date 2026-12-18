@@ -41,6 +41,7 @@ case "$target" in
     run "Clippy (kernel)" cargo clippy --locked --all-targets --features kernel -- -D warnings
     run "Tests" cargo test --locked --no-fail-fast
     run "Tests (kernel)" cargo test --locked --no-fail-fast --features kernel
+    run "Tests (crossterm event parser)" cargo test --locked --no-fail-fast --manifest-path third_party/crossterm/Cargo.toml --lib event::
     ;;
 esac
 
