@@ -21,6 +21,7 @@ use super::Event;
 use super::UiState;
 use super::dispatch;
 use crate::composer::Composer;
+use crate::kernel::CoreEvent;
 use crate::kernel::Kernel;
 use crate::kernel::KernelMsg;
 use crate::kernel::KernelSink;
@@ -245,6 +246,7 @@ where
     let mut pending = Pending::default();
 
     crate::term::defer_panic_message(true);
+    let mut tick_at: Option<Instant> = None;
     let looped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
         while !pending.quit && crate::term::ended_by().is_none() {
             let now = Instant::now();
@@ -265,13 +267,16 @@ where
                 let expiry = (p.at + super::DOUBLE_PRESS).saturating_duration_since(now);
                 timeout = timeout.min(expiry + Duration::from_millis(1));
             }
+            let due = tick_at.map_or(now + timeout, |at| at.min(now + timeout));
+            tick_at = Some(due);
             let mut batch = Vec::new();
-            match rx.recv_timeout(timeout) {
+            match rx.recv_timeout(due.saturating_duration_since(now)) {
                 Ok(msg) => batch.push(msg),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            if batch.is_empty() {
+            if batch.is_empty() || Instant::now() >= due {
+                tick_at = None;
                 let fx = dispatch(&mut state, Event::Tick, Instant::now());
                 apply_all(&mut state, fx, &mut kernel, &mut pending);
             }
@@ -304,8 +309,11 @@ where
                 if pending.quit {
                     break;
                 }
+                if pending.dirty && last_frame.elapsed() >= FRAME_WINDOW {
+                    break;
+                }
                 while let Ok(msg) = rx.try_recv() {
-                    batch.push(msg);
+                    push_joining_text(&mut batch, msg);
                 }
             }
             if closed {
@@ -553,20 +561,38 @@ fn run_line_mode<K: Kernel>(
         mode = mode.answering(queue, &mut notes);
     }
     mode.banner(stdout_tty, &mut out)?;
+    let mut held: Option<KernelMsg> = None;
     let mut recv = |wait: Duration| {
         if crate::term::take_interrupt() {
             return super::lines::Recv::Interrupted;
         }
-        loop {
-            match rx.recv_timeout(wait) {
-                Ok(Incoming::Kernel(msg)) => return super::lines::Recv::Msg(msg),
-                Ok(_) => continue,
-                Err(mpsc::RecvTimeoutError::Timeout) => return super::lines::Recv::Timeout,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return super::lines::Recv::Closed;
+        let mut msg = match held.take() {
+            Some(msg) => msg,
+            None => loop {
+                match rx.recv_timeout(wait) {
+                    Ok(Incoming::Kernel(msg)) => break msg,
+                    Ok(_) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => return super::lines::Recv::Timeout,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return super::lines::Recv::Closed;
+                    }
                 }
+            },
+        };
+        while let KernelMsg::Event(CoreEvent::TextChunk(text)) = &mut msg {
+            match rx.try_recv() {
+                Ok(Incoming::Kernel(KernelMsg::Event(CoreEvent::TextChunk(more)))) => {
+                    text.push_str(&more);
+                }
+                Ok(Incoming::Kernel(next)) => {
+                    held = Some(next);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
             }
         }
+        super::lines::Recv::Msg(msg)
     };
     let ended = mode.run(input.as_mut(), &mut out, &mut recv)?;
     if state.is_generating() {
@@ -1228,6 +1254,21 @@ fn run_terminal_job(
             .filter(|text| !text.is_empty())
             .map(Event::Paste)),
         _ => Ok(None),
+    }
+}
+
+fn push_joining_text(batch: &mut Vec<Incoming>, msg: Incoming) {
+    let Incoming::Kernel(KernelMsg::Event(CoreEvent::TextChunk(more))) = msg else {
+        batch.push(msg);
+        return;
+    };
+    match batch.last_mut() {
+        Some(Incoming::Kernel(KernelMsg::Event(CoreEvent::TextChunk(text)))) => {
+            text.push_str(&more);
+        }
+        _ => batch.push(Incoming::Kernel(KernelMsg::Event(CoreEvent::TextChunk(
+            more,
+        )))),
     }
 }
 
