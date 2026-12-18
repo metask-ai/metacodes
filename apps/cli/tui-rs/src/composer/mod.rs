@@ -424,6 +424,9 @@ impl Composer {
             if self.paste_burst.try_append_char_if_active(ch, now) {
                 return true;
             }
+            if let Some(held) = self.paste_burst.take_pending_first_char() {
+                self.textarea.insert_str(held.encode_utf8(&mut [0; 4]));
+            }
             if let Some(decision) = self.paste_burst.on_plain_char_no_hold(now) {
                 match decision {
                     CharDecision::BufferAppend => {
