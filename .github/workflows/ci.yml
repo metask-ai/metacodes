@@ -728,7 +728,7 @@ jobs:
           zig build release:archive -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $RELEASE_SYMBOLS -Drelease-archive-dir="$RELEASE_WORK_DIR/dist-2"
           ls "$RELEASE_WORK_DIR"/dist-1
           same=true
-          for archive in "$RELEASE_WORK_DIR"/dist-1/metacodes-*.tar.gz; do cmp "$archive" "$RELEASE_WORK_DIR/dist-2/$(basename "$archive")" || same=false; done
+          for archive in "$RELEASE_WORK_DIR"/dist-1/metacodes-*.tar.gz "$RELEASE_WORK_DIR"/dist-1/metacodes-*.tar.xz; do cmp "$archive" "$RELEASE_WORK_DIR/dist-2/$(basename "$archive")" || same=false; done
           if [ "$same" != true ]; then
             # Evidence for the next mismatch: which members differ.
             mkdir -p "$RELEASE_WORK_DIR/unpacked-1" "$RELEASE_WORK_DIR/unpacked-2"

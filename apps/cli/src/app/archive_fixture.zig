@@ -1,7 +1,8 @@
 //! Release archives for tests: `.tar.gz` through std's tar writer and gzip
-//! compressor, `.zip` written by hand (stored, no compression), plus raw tar
-//! headers for the member kinds std's writer cannot produce. Used by the
-//! unpacker's and the updater's tests; nothing in the product calls it.
+//! compressor, `.tar.xz` with stored LZMA2 chunks, `.zip` written by hand
+//! (stored, no compression), plus raw tar headers for the member kinds std's
+//! writer cannot produce. Used by the unpacker's and the updater's tests;
+//! nothing in the product calls it.
 
 const std = @import("std");
 
@@ -17,6 +18,16 @@ pub const Member = struct {
 
 /// The bytes of a gzip-compressed tar archive holding `members` in order.
 pub fn tarGz(arena: std.mem.Allocator, members: []const Member) ![]u8 {
+    const tar = try tarBytes(arena, members);
+    var gz_bytes: std.Io.Writer.Allocating = try .initCapacity(arena, 64);
+    const window = try arena.alloc(u8, std.compress.flate.max_window_len);
+    var compress: std.compress.flate.Compress = try .init(&gz_bytes.writer, window, .gzip, .default);
+    try compress.writer.writeAll(tar);
+    try compress.finish();
+    return gz_bytes.written();
+}
+
+fn tarBytes(arena: std.mem.Allocator, members: []const Member) ![]u8 {
     var tar_bytes: std.Io.Writer.Allocating = .init(arena);
     var tar: std.tar.Writer = .{ .underlying_writer = &tar_bytes.writer };
     for (members) |member| switch (member.kind) {
@@ -28,13 +39,72 @@ pub fn tarGz(arena: std.mem.Allocator, members: []const Member) ![]u8 {
         .char_device => try writeRawHeader(&tar_bytes.writer, member.name, '3', ""),
     };
     try tar.finishPedantically();
+    return tar_bytes.written();
+}
 
-    var gz_bytes: std.Io.Writer.Allocating = try .initCapacity(arena, 64);
-    const window = try arena.alloc(u8, std.compress.flate.max_window_len);
-    var compress: std.compress.flate.Compress = try .init(&gz_bytes.writer, window, .gzip, .default);
-    try compress.writer.writeAll(tar_bytes.written());
-    try compress.finish();
-    return gz_bytes.written();
+pub fn tarXz(arena: std.mem.Allocator, members: []const Member) ![]u8 {
+    const tar = try tarBytes(arena, members);
+    return xzStored(arena, &.{tar});
+}
+
+pub fn tarXzBlocks(arena: std.mem.Allocator, members: []const Member, cuts: []const usize) ![]u8 {
+    const tar = try tarBytes(arena, members);
+    var blocks: std.ArrayList([]const u8) = .empty;
+    var start: usize = 0;
+    for (cuts) |cut| {
+        try blocks.append(arena, tar[start..cut]);
+        start = cut;
+    }
+    try blocks.append(arena, tar[start..]);
+    return xzStored(arena, blocks.items);
+}
+
+fn xzStored(arena: std.mem.Allocator, blocks: []const []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    const stream_flags = [2]u8{ 0x00, 0x04 };
+    try w.writeAll(&.{ 0xFD, '7', 'z', 'X', 'Z', 0x00 });
+    try w.writeAll(&stream_flags);
+    try w.writeInt(u32, std.hash.Crc32.hash(&stream_flags), .little);
+
+    var index: std.Io.Writer.Allocating = .init(arena);
+    try index.writer.writeByte(0x00);
+    try index.writer.writeUleb128(@as(u64, blocks.len));
+    const block_header = [8]u8{ 0x02, 0x00, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00 };
+    for (blocks) |data| {
+        try w.writeAll(&block_header);
+        try w.writeInt(u32, std.hash.Crc32.hash(&block_header), .little);
+        var compressed: usize = 0;
+        var rest = data;
+        var control: u8 = 0x01;
+        while (rest.len > 0) {
+            const chunk = rest[0..@min(rest.len, 1 << 16)];
+            try w.writeByte(control);
+            try w.writeInt(u16, @intCast(chunk.len - 1), .big);
+            try w.writeAll(chunk);
+            compressed += 3 + chunk.len;
+            rest = rest[chunk.len..];
+            control = 0x02;
+        }
+        try w.writeByte(0x00);
+        compressed += 1;
+        try w.splatByteAll(0, (4 - (block_header.len + 4 + compressed) % 4) % 4);
+        try w.writeInt(u64, std.hash.crc.Crc64Xz.hash(data), .little);
+        try index.writer.writeUleb128(@as(u64, block_header.len + 4 + compressed + 8));
+        try index.writer.writeUleb128(@as(u64, data.len));
+    }
+    try index.writer.splatByteAll(0, (4 - index.written().len % 4) % 4);
+    const index_crc = std.hash.Crc32.hash(index.written());
+    try index.writer.writeInt(u32, index_crc, .little);
+    try w.writeAll(index.written());
+
+    var footer: [6]u8 = undefined;
+    std.mem.writeInt(u32, footer[0..4], @intCast(index.written().len / 4 - 1), .little);
+    @memcpy(footer[4..6], &stream_flags);
+    try w.writeInt(u32, std.hash.Crc32.hash(&footer), .little);
+    try w.writeAll(&footer);
+    try w.writeAll("YZ");
+    return out.written();
 }
 
 /// A ustar header with no data, for member kinds `std.tar.Writer` has no
