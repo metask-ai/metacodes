@@ -20,6 +20,7 @@ use metacodes_tui::view::color;
 use metacodes_tui::view::color::ColorCapability;
 use metacodes_tui::view::color::ColorEnv;
 use metacodes_tui::view::color::WindowsConsole;
+use metacodes_tui::view::theme;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -1237,4 +1238,300 @@ fn a_hidden_shell_command_shows_its_note_not_a_blank_output() {
     let wrapped = serde_json::json!({ "result": note }).to_string();
     assert_eq!(metacodes_tui::app::shell_output_text(&wrapped), note);
     assert_eq!(metacodes_tui::app::shell_output_text(note), note);
+}
+
+fn summary_rows(lines: &[String]) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("✻ Thought for "))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn row_of(lines: &[String], prefix: &str) -> usize {
+    lines
+        .iter()
+        .position(|l| l.starts_with(prefix))
+        .unwrap_or_else(|| panic!("{prefix:?} missing: {lines:#?}"))
+}
+
+fn thinking_left(lines: &[String], thoughts: &[&str]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|l| thoughts.iter().any(|t| l.contains(t)))
+        .cloned()
+        .collect()
+}
+
+fn later(d: &mut Driver, ms: u64) {
+    d.state.clock += Duration::from_millis(ms);
+    d.event(Event::Tick);
+}
+
+#[test]
+fn thinking_multi_segment_thinking_only_discarded_and_viewer_full_text() {
+    let read = r#"{"file_path":"/work/project/notes.txt"}"#;
+    let mut d = driver(&format!(
+        "user q\nthink look before touching\\nand then the tail\ntool Read {read}\nresult one\\ntwo\nthink now the second look\nassistant All done.\nend\n"
+    ));
+    d.advance(2);
+    later(&mut d, 1_200);
+    assert!(
+        screen(&d).contains("look before touching"),
+        "{}",
+        screen(&d)
+    );
+    d.advance(5);
+    let lines = plain(&d);
+    let summaries = summary_rows(&lines);
+    let tool = row_of(&lines, "⏺ Read 1 file");
+    let answer = row_of(&lines, "⏺ All done.");
+    assert_eq!(summaries.len(), 2, "{lines:#?}");
+    assert!(
+        summaries[0] < tool && tool < summaries[1] && summaries[1] < answer,
+        "{lines:#?}"
+    );
+    let thoughts = [
+        "look before touching",
+        "and then the tail",
+        "now the second look",
+    ];
+    assert!(thinking_left(&lines, &thoughts).is_empty(), "{lines:#?}");
+    assert!(
+        !screen(&d).contains("look before touching"),
+        "{}",
+        screen(&d)
+    );
+
+    d.event(Event::Paste("/transcript".into()));
+    d.event(Event::Key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    )));
+    let viewer = d
+        .state
+        .viewer
+        .as_ref()
+        .expect("the transcript viewer opened");
+    let shown = viewer.doc.plain_lines(80);
+    let order: Vec<usize> = thoughts
+        .iter()
+        .map(|t| {
+            shown
+                .iter()
+                .position(|l| l.contains(t))
+                .unwrap_or_else(|| panic!("{t:?} missing from the viewer: {shown:#?}"))
+        })
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{shown:#?}");
+    let screen_text = screen(&d);
+    assert!(
+        screen_text.contains("look before touching"),
+        "{screen_text}"
+    );
+
+    let mut d = driver("user q\nthink nothing to say yet\nend\n");
+    d.advance(3);
+    let lines = plain(&d);
+    assert_eq!(summary_rows(&lines).len(), 1, "{lines:#?}");
+    assert!(
+        thinking_left(&lines, &["nothing to say yet"]).is_empty(),
+        "{lines:#?}"
+    );
+    assert!(!d.state.is_generating());
+
+    let mut d = driver(concat!(
+        "user q\n",
+        "think halfway through a thought\n",
+        "event {\"output_segment_end\":{\"index\":0,\"turn\":1,\"group\":0,\"disposition\":\"discarded\",\"bytes\":0}}\n",
+        "event {\"stream_done\":{}}\n",
+        "event {\"thinking_discarded\":{\"index\":0,\"turn\":1,\"group\":0,\"bytes\":25}}\n",
+        "event {\"retry_notice\":{\"attempt\":1,\"max\":4,\"delay_ms\":1500}}\n",
+        "think a whole thought\n",
+        "assistant clean answer\n",
+        "end\n",
+    ));
+    d.advance(2);
+    later(&mut d, 1_200);
+    assert!(
+        screen(&d).contains("halfway through a thought"),
+        "{}",
+        screen(&d)
+    );
+    d.advance(4);
+    later(&mut d, 1_200);
+    assert!(
+        !screen(&d).contains("halfway through a thought"),
+        "{}",
+        screen(&d)
+    );
+    d.advance(1);
+    later(&mut d, 1_200);
+    let live = screen(&d);
+    assert!(live.contains("a whole thought"), "{live}");
+    assert!(!live.contains("halfway"), "{live}");
+    d.advance(2);
+    let lines = plain(&d);
+    let summaries = summary_rows(&lines);
+    let notice = row_of(&lines, "  ⎿  The reply above broke off");
+    let answer = row_of(&lines, "⏺ clean answer");
+    assert_eq!(summaries.len(), 2, "{lines:#?}");
+    assert!(
+        summaries[0] < notice && notice < summaries[1] && summaries[1] < answer,
+        "{lines:#?}"
+    );
+    assert!(
+        thinking_left(&lines, &["halfway through a thought", "a whole thought"]).is_empty(),
+        "{lines:#?}"
+    );
+
+    let mut d = driver(
+        "user q\nassistant Let me check\nthink weighing the parser\nassistant Then the file.\nend\n",
+    );
+    d.advance(5);
+    let lines = plain(&d);
+    let earlier = row_of(&lines, "⏺ Let me check");
+    let summaries = summary_rows(&lines);
+    let after = lines
+        .iter()
+        .position(|l| l.contains("Then the file."))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert_eq!(summaries.len(), 1, "{lines:#?}");
+    assert!(earlier < summaries[0] && summaries[0] < after, "{lines:#?}");
+    assert!(!lines[earlier].contains("Then the file."), "{lines:#?}");
+    assert!(
+        thinking_left(&lines, &["weighing the parser"]).is_empty(),
+        "{lines:#?}"
+    );
+}
+
+fn script_arg(json: &serde_json::Value) -> String {
+    json.to_string().replace('\\', "\\\\")
+}
+
+fn cell_at(d: &Driver, needle: &str) -> ratatui::buffer::Cell {
+    let mut term = Terminal::new(TestBackend::new(d.state.width, d.state.height)).unwrap();
+    term.draw(|f| view::render(&d.state, f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    for y in 0..buf.area.height {
+        let row: String = (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect();
+        if let Some(byte) = row.find(needle) {
+            let x = row[..byte].chars().count() as u16;
+            return buf[(x, y)].clone();
+        }
+    }
+    panic!("{needle:?} not on screen\n{}", screen(d));
+}
+
+fn contiguous(lines: &[String], block: &[&str]) -> bool {
+    lines
+        .windows(block.len())
+        .any(|w| w.iter().zip(block).all(|(l, b)| l == b))
+}
+
+#[test]
+fn write_and_edit_file_changes_render_inline_unified_diffs_and_in_viewer() {
+    let write_path = "/work/project/src/hello.py";
+    let body: Vec<String> = (1..=12).map(|i| format!("print({i})")).collect();
+    let mut write_diff = format!("--- a/{write_path}\n+++ b/{write_path}\n@@ -0,0 +1,12 @@\n");
+    for l in &body {
+        write_diff.push_str(&format!("+{l}\n"));
+    }
+    let write_input =
+        serde_json::json!({"file_path": write_path, "content": format!("{}\n", body.join("\n"))});
+    let write_result = serde_json::json!({
+        "success": true,
+        "path": write_path,
+        "structuredPatch": [{"oldStart": 0, "oldLines": 0, "newStart": 1, "newLines": 12,
+            "lines": body.iter().map(|l| format!("+{l}")).collect::<Vec<_>>()}],
+        "gitDiff": write_diff,
+    });
+    let edit_path = "/work/project/f.txt";
+    let context: Vec<String> = (2..=11).map(|i| format!("keep{i:02}")).collect();
+    let mut edit_diff =
+        format!("--- a/{edit_path}\n+++ b/{edit_path}\n@@ -1,11 +1,11 @@\n-foo\n+BAR\n");
+    for l in &context {
+        edit_diff.push_str(&format!(" {l}\n"));
+    }
+    let edit_input =
+        serde_json::json!({"file_path": edit_path, "old_string": "foo", "new_string": "BAR"});
+    let edit_result = serde_json::json!({
+        "file_path": edit_path,
+        "success": true,
+        "structuredPatch": [{"oldStart": 1, "oldLines": 11, "newStart": 1, "newLines": 11,
+            "lines": ["-foo", "+BAR"]}],
+        "gitDiff": edit_diff,
+        "final_newlines": 1,
+    });
+    let script = format!(
+        "user write and edit\ntool Write {}\nresult {}\ntool Edit {}\nresult {}\nassistant Done.\nend\n",
+        script_arg(&write_input),
+        script_arg(&write_result),
+        script_arg(&edit_input),
+        script_arg(&edit_result),
+    );
+    let mut d = Driver::new(&script, 80, 50, Path::new("/work/project"));
+    d.advance(7);
+    let lines = plain(&d);
+    let mut write_block = vec![
+        "⏺ Write(hello.py)".to_string(),
+        "  ⎿  Wrote 12 lines to hello.py".to_string(),
+    ];
+    write_block.extend((1..=10).map(|i| format!("     {i:>4} print({i})")));
+    write_block.push("     … +2 lines".to_string());
+    let write_block: Vec<&str> = write_block.iter().map(String::as_str).collect();
+    assert!(contiguous(&lines, &write_block), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("print(11)")), "{lines:#?}");
+    let mut edit_block = vec![
+        "⏺ Update(f.txt)".to_string(),
+        "  ⎿     1 -foo".to_string(),
+        "        1 +BAR".to_string(),
+    ];
+    edit_block.extend((2..=9).map(|i| format!("     {i:>4}  keep{i:02}")));
+    edit_block.push("     … +2 lines".to_string());
+    let edit_block: Vec<&str> = edit_block.iter().map(String::as_str).collect();
+    assert!(contiguous(&lines, &edit_block), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("keep10")), "{lines:#?}");
+
+    let del = cell_at(&d, "-foo");
+    assert_eq!(del.fg, theme::danger().fg.unwrap(), "{del:?}");
+    let add = cell_at(&d, "+BAR");
+    assert_eq!(add.fg, theme::success().fg.unwrap(), "{add:?}");
+
+    d.event(Event::Paste("/transcript".into()));
+    d.event(Event::Key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    )));
+    let viewer = d
+        .state
+        .viewer
+        .as_ref()
+        .expect("the transcript viewer opened");
+    let shown: Vec<String> = viewer
+        .doc
+        .plain_lines(80)
+        .into_iter()
+        .map(|l| l.trim_end().to_string())
+        .collect();
+    let trimmed: Vec<String> = shown
+        .iter()
+        .map(|l| {
+            l.trim_start()
+                .trim_start_matches('⎿')
+                .trim_start()
+                .to_string()
+        })
+        .collect();
+    for i in 1..=12 {
+        let want = format!("{i} print({i})");
+        assert!(trimmed.contains(&want), "{want:?}: {shown:#?}");
+    }
+    for want in ["1 -foo", "1 +BAR", "10  keep10", "11  keep11"] {
+        assert!(trimmed.iter().any(|l| l == want), "{want:?}: {shown:#?}");
+    }
+    assert!(!shown.iter().any(|l| l.contains("… +")), "{shown:#?}");
 }

@@ -235,6 +235,46 @@ fn type_line(s: &mut Session, text: &str) {
 }
 
 #[test]
+fn model_task_tools_fill_the_task_panel_above_the_input_box() {
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![
+        Step::Tool(
+            "TaskCreate".into(),
+            json!({"subject": "build the widget", "description": "d", "activeForm": "Building the widget"}),
+        ),
+        Step::Tool(
+            "TaskUpdate".into(),
+            json!({"taskId": "1", "status": "in_progress"}),
+        ),
+        Step::Text("started".into()),
+    ]);
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    assert!(!screen_has(&s, "◼"), "{}", s.dump());
+    type_line(&mut s, "make a task");
+    s.wait_for("answer", |s| screen_has(s, "⏺ started"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    assert!(!screen_has(&s, "Permission required"), "{}", s.dump());
+    s.wait_for("the task row above the box", |s| {
+        let (top, _) = s.input_rows();
+        s.lines()[..top.saturating_sub(1)]
+            .iter()
+            .rfind(|l| !l.is_empty())
+            .is_some_and(|row| row.trim() == "◼ Building the widget")
+    });
+    let (top, bottom) = s.input_rows();
+    assert_eq!(bottom - top, 1, "{}", s.dump());
+    assert!(
+        s.lines()[bottom + 1].contains("? for shortcuts"),
+        "{}",
+        s.dump()
+    );
+    quit(&mut s);
+    assert_eq!(provider.bodies().len(), 3);
+}
+
+#[test]
 fn clear_starts_a_new_kernel_session() {
     let state = tempfile::tempdir().expect("state");
     let dir = tempfile::tempdir().expect("workspace");

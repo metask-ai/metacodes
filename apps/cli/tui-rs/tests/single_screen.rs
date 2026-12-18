@@ -899,6 +899,212 @@ fn a_resize_that_brings_no_event_still_lays_the_screen_out_again() {
     assert_box_after_transcript(&s, 1);
 }
 
+fn word_fg(s: &Session, row_text: &str, word: &str) -> vt100::Color {
+    let lines = s.lines();
+    let row = lines
+        .iter()
+        .position(|l| l.contains(row_text))
+        .unwrap_or_else(|| panic!("no row with {row_text:?}\n{}", s.dump()));
+    let line = &lines[row];
+    let byte = line
+        .find(&format!("{word} "))
+        .or_else(|| line.rfind(word))
+        .unwrap_or_else(|| panic!("{word:?} not in {line:?}"));
+    let col = line[..byte].chars().count() as u16;
+    s.screen()
+        .cell(row as u16, col)
+        .unwrap_or_else(|| panic!("no cell at {row},{col}"))
+        .fgcolor()
+}
+
+fn assert_one_whole_box(s: &Session) {
+    let lines = s.lines();
+    let h = lines.len();
+    let cols = s.cols as usize;
+    let footer = &lines[h - 1];
+    assert!(
+        !footer.starts_with('─') && unicode_width::UnicodeWidthStr::width(footer.as_str()) <= cols,
+        "footer row\n{}",
+        s.dump()
+    );
+    let borders: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.chars().count() >= cols - 1 && l.chars().all(|c| c == '─'))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(borders.len(), 2, "two box borders\n{}", s.dump());
+    assert_eq!(
+        borders[1],
+        h - 2,
+        "the box sits on the footer\n{}",
+        s.dump()
+    );
+    assert!(
+        lines[borders[0] + 1].starts_with("❯"),
+        "prompt row\n{}",
+        s.dump()
+    );
+}
+
+const FENCED_STREAM: &str = "user code please
+assistant Here:\\n
+stream ```python\\n
+stream lambda_marker = 1\\n
+stream if f: return lambda y: y\\n
+stream ```\\n
+stream ```rust\\n
+stream let mut rust_marker = 1;\\n
+stream ```\\n
+stream line 00 of the reply\\nline 01 of the reply\\n
+stream line 02 of the reply\\nline 03 of the reply\\n
+stream line 04 of the reply\\nline 05 of the reply\\n
+stream line 06 of the reply\\nline 07 of the reply\\n
+stream Done.\\n
+end
+";
+
+#[test]
+fn streamed_fenced_code_highlights_language_and_narrow_footer_holds() {
+    let mut s = start(FENCED_STREAM, 40, 12);
+    s.send(b"\x1b[Z");
+    s.wait_for("accept edits mode", |s| s.footer().contains("⏵⏵"));
+    let mut step = 0;
+    let mut next = |s: &mut Session| {
+        step += 1;
+        s.advance(1, step);
+        assert_one_whole_box(s);
+    };
+    for _ in 0..5 {
+        next(&mut s);
+    }
+    assert_eq!(
+        s.footer(),
+        " ⏵⏵ accept edits on · esc to interrupt",
+        "\n{}",
+        s.dump()
+    );
+    let keyword = word_fg(&s, "return lambda", "return");
+    assert_ne!(keyword, vt100::Color::Default, "\n{}", s.dump());
+    assert_eq!(
+        word_fg(&s, "return lambda", "lambda"),
+        keyword,
+        "lambda is not highlighted like return: the fence language was lost\n{}",
+        s.dump()
+    );
+    assert_ne!(word_fg(&s, "lambda_marker", "lambda_marker"), keyword);
+    for _ in 0..3 {
+        next(&mut s);
+    }
+    let rust_keyword = word_fg(&s, "rust_marker", "let");
+    assert_ne!(rust_keyword, vt100::Color::Default, "\n{}", s.dump());
+    assert_eq!(
+        word_fg(&s, "rust_marker", "mut"),
+        rust_keyword,
+        "mut is not highlighted like let: the fence language was lost\n{}",
+        s.dump()
+    );
+    assert_ne!(word_fg(&s, "rust_marker", "rust_marker"), rust_keyword);
+    for _ in 0..7 {
+        next(&mut s);
+    }
+    s.wait_for("back to input", |s| s.status().contains("input"));
+    assert_one_whole_box(&s);
+    assert!(
+        s.footer().starts_with(" ⏵⏵ accept edits on "),
+        "\n{}",
+        s.dump()
+    );
+    let shown = s.lines();
+    assert!(shown.iter().any(|l| l.trim() == "Done."), "\n{}", s.dump());
+}
+
+fn steps_run(s: &Session) -> usize {
+    s.mark()
+        .split(';')
+        .find_map(|f| f.strip_prefix("steps=").and_then(|v| v.parse().ok()))
+        .unwrap_or(0)
+}
+
+fn burst_rows(text: &str) -> Vec<usize> {
+    text.lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("row ")?;
+            let n = rest.strip_suffix(" of the burst")?;
+            n.parse().ok()
+        })
+        .collect()
+}
+
+#[test]
+fn burst_stream_coalesces_redraws_and_keeps_every_line_through_resize_and_esc() {
+    let chunks = 3000;
+    let mut script = String::from("pace auto 4\nuser go\nassistant burst begins\\n\n");
+    for i in 0..chunks {
+        script.push_str(&format!(
+            "stream row {:04} of the burst\\nrow {:04} of the burst\\n\n",
+            2 * i,
+            2 * i + 1
+        ));
+    }
+    script.push_str("end\n");
+    let (spec, dir) = Spawn::demo(&script, 80, 24);
+    let mut s = Session::start(spec, dir);
+    s.wait_for("the burst", |s| {
+        s.lines().iter().any(|l| l.contains("of the burst"))
+    });
+    let frames_before = s.count(b"\x1b[?2026h");
+    let since = std::time::Instant::now();
+    let steps_before = steps_run(&s);
+    s.wait_for("25 more chunks", |s| steps_run(s) >= steps_before + 25);
+    assert!(s.status().contains("generating"), "\n{}", s.dump());
+    assert_one_whole_box(&s);
+    s.resize(60, 24);
+    assert!(s.status().contains("generating"), "\n{}", s.dump());
+    assert_one_whole_box(&s);
+    s.wait_for("50 more chunks", |s| steps_run(s) >= steps_before + 50);
+
+    let frames = s.count(b"\x1b[?2026h") - frames_before;
+    let windows = since.elapsed().as_millis() as usize / 16;
+    let steps = steps_run(&s) - steps_before;
+    assert!(steps >= 50, "only {steps} chunks streamed\n{}", s.dump());
+    assert!(
+        frames <= windows + 8,
+        "{frames} frames for {steps} streamed chunks in {windows} merge windows: the stream was not coalesced"
+    );
+
+    s.send(b"\x1b");
+    s.wait_for("the interrupt", |s| s.status().contains("input"));
+    s.settle(Duration::from_millis(150));
+    assert_one_whole_box(&s);
+    assert!(
+        !s.lines().iter().any(|l| l.contains("esc to interrupt")),
+        "\n{}",
+        s.dump()
+    );
+
+    s.send(CTRL_C);
+    s.wait_for("the exit hint", |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
+    s.send(CTRL_C);
+    assert_eq!(s.wait_exit(), 0);
+    let left = s
+        .raw
+        .windows(8)
+        .rposition(|w| w == b"\x1b[?1049l")
+        .expect("left the alternate screen");
+    let printed = String::from_utf8_lossy(&strip_escapes(&s.raw[left..])).into_owned();
+    let rows = burst_rows(&printed);
+    let last = *rows.last().expect("the printed transcript has the burst");
+    assert!(last + 1 < 2 * chunks, "the burst was not interrupted");
+    assert_eq!(
+        rows,
+        (0..=last).collect::<Vec<_>>(),
+        "every streamed row once, in order"
+    );
+}
+
 const DIALOGS: &str = "user q\npermission Bash {\"command\":\"ls -la /tmp\"}\nask [{\"question\":\"Which sizes?\",\"header\":\"Size\",\"multi\":true,\"options\":[{\"label\":\"Small\",\"description\":\"\",\"preview\":\"\"},{\"label\":\"Medium\",\"description\":\"\",\"preview\":\"\"},{\"label\":\"Large\",\"description\":\"\",\"preview\":\"\"}]}]\nend\n";
 
 fn permission_box(s: &Session) -> Vec<String> {
