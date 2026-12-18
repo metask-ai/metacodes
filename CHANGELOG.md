@@ -12,6 +12,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`metacodes-tui` stays responsive while a fast reply streams:** when a
+  model sent its reply in chunks less than about 9 ms apart, keys typed
+  during the reply did not appear and the spinner stopped until the reply
+  paused, and on a long reply the screen could stop at one frame, with Esc
+  doing nothing, until the reply ended. Typed keys now show up, the screen
+  keeps drawing new lines and Esc stops the reply. A long reply printed in
+  line mode (piped input or `TERM=dumb`) no longer slows down as it grows.
+
 - **`metacodes-tui` keeps the order of an ASCII character followed at once by
   Chinese or other non-ASCII text:** in a fast stream of key events, such as
   an input method committing several characters or a terminal that delivers
