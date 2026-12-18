@@ -1254,7 +1254,7 @@ fn write_stderr_from_thread(text: String) {
 fn print_transcript(state: &UiState, width: u16) -> io::Result<()> {
     let mut out = io::stdout().lock();
     for line in state.transcript.plain_lines(width) {
-        writeln!(out, "{}", line.trim_end())?;
+        writeln!(out, "{}", super::lines::inert(line.trim_end()))?;
     }
     out.flush()
 }

@@ -194,3 +194,40 @@ fn terminal_title_can_be_turned_off() {
     assert_eq!(s.count(b"\x1b]0;"), 0);
     assert_eq!(s.count(b"\x1b[22;0t"), 0);
 }
+
+#[test]
+fn escape_sequences_in_tool_output_never_reach_the_terminal() {
+    let script = format!(
+        "pace instant\nawait-input\ntool Bash {{\"command\":\"printf '\\u001b]52;c;aGk=\\u0007'\"}}\nresult {INJECTED} done\ntool BashOutput {{\"bash_id\":\"1\"}}\nresult {INJECTED} polled\ntool mcp__demo__fetch {{\"url\":\"x\"}}\nresult {INJECTED} fetched\nassistant {INJECTED} said\nend\n"
+    );
+    let (spec, dir) = Spawn::demo(&script, 100, 30);
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    let mark = s.raw.len();
+    type_line(&mut s, "go");
+    s.wait_for("answer", |s| screen_has(s, "said"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    s.settle(Duration::from_millis(60));
+    assert!(screen_has(&s, "]52;c;aGk="), "{}", s.dump());
+    assert!(screen_has(&s, "tinted"), "{}", s.dump());
+    assert!(screen_has(&s, "polled"), "{}", s.dump());
+    assert!(screen_has(&s, "fetched"), "{}", s.dump());
+
+    s.send(CTRL_C);
+    s.wait_for("exit hint", |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
+    s.send(CTRL_C);
+    assert_eq!(s.wait_exit(), 0);
+    assert!(screen_has(&s, "said"), "{}", s.dump());
+    let written = &s.raw[mark..];
+    for sequence in INJECTED_SEQUENCES {
+        assert_eq!(
+            count(written, sequence),
+            0,
+            "{:?} reached the terminal\n{}",
+            String::from_utf8_lossy(sequence),
+            s.dump()
+        );
+    }
+}

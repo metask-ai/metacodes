@@ -783,3 +783,86 @@ fn a_blocked_menu_enter_keeps_the_selected_row_and_the_menu_open() {
     assert_eq!(d.state.composer.undo_depth(), depth);
     assert!(effects.iter().all(|fx| matches!(fx, Effect::Redraw)));
 }
+
+fn handed(effects: &[Effect]) -> Option<String> {
+    effects.iter().find_map(|fx| match fx {
+        Effect::RunInput(text) | Effect::SubmitInput { text, .. } => Some(text.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_second_session_paste_claims_next_number_and_history_recall_stays_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let session = |root: &Path| {
+        let mut d = driver(dir.path());
+        d.state.state_root = Some(root.to_path_buf());
+        d
+    };
+    let first: String = (0..5)
+        .map(|i| format!("FIRST_SESSION_LINE_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let second: String = (0..6)
+        .map(|i| format!("SECOND_SESSION_LINE_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut a = session(root.path());
+    paste(&mut a.state, &first);
+    assert_eq!(a.state.composer.text(), "[Pasted text #1 +4 lines]");
+
+    let mut b = session(root.path());
+    paste(&mut b.state, &second);
+    assert_eq!(b.state.composer.text(), "[Pasted text #2 +5 lines]");
+    let effects = tap(&mut b.state, KeyCode::Enter);
+    assert_eq!(handed(&effects).as_deref(), Some(second.as_str()));
+
+    let pastes = root.path().join("pastes");
+    assert_eq!(
+        std::fs::read_to_string(pastes.join("1.txt")).unwrap(),
+        first
+    );
+    assert_eq!(
+        std::fs::read_to_string(pastes.join("2.txt")).unwrap(),
+        second
+    );
+    let effects = tap(&mut a.state, KeyCode::Enter);
+    assert_eq!(handed(&effects).as_deref(), Some(first.as_str()));
+    assert_eq!(
+        a.state.history.last().map(String::as_str),
+        Some("[Pasted text #1 +4 lines]")
+    );
+
+    tap(&mut a.state, KeyCode::Up);
+    assert_eq!(a.state.composer.text(), "[Pasted text #1 +4 lines]");
+    let effects = tap(&mut a.state, KeyCode::Enter);
+    assert_eq!(handed(&effects).as_deref(), Some(first.as_str()));
+
+    let mut c = session(root.path());
+    c.state.history = vec![
+        "[Pasted text #1 +4 lines]".to_string(),
+        "[Pasted text #2 +5 lines]".to_string(),
+    ];
+    tap(&mut c.state, KeyCode::Up);
+    tap(&mut c.state, KeyCode::Up);
+    assert_eq!(c.state.composer.text(), "[Pasted text #1 +4 lines]");
+    let effects = tap(&mut c.state, KeyCode::Enter);
+    assert_eq!(
+        handed(&effects).as_deref(),
+        Some("[Pasted text #1 +4 lines]")
+    );
+    paste(&mut c.state, &first);
+    assert_eq!(c.state.composer.text(), "[Pasted text #3 +4 lines]");
+    let effects = tap(&mut c.state, KeyCode::Enter);
+    assert_eq!(handed(&effects).as_deref(), Some(first.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(pastes.join("1.txt")).unwrap(),
+        first
+    );
+    assert_eq!(
+        std::fs::read_to_string(pastes.join("2.txt")).unwrap(),
+        second
+    );
+}
