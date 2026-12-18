@@ -10,24 +10,17 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Changed
-
-- **`metacodes-tui` continues a line only on a `\` at its end:** Enter
-  right after a `\` at the end of a line still starts a new line and drops
-  the `\`, but a `\` in the middle of a line, as in `C:\dir` with the cursor
-  after the `\`, now stays as typed and Enter sends the prompt.
-- **`metacodes-tui` sends a `/` line that names no command or Skill to the
-  model:** a line such as `/你帮我查看一下这个电脑上有什么skill` or
-  `/modle hello` used to stop at `Unknown command`. It now goes to the model
-  exactly as typed, at the idle prompt and during a reply alike, and a note
-  under it, shown only in the transcript, says it is not a registered command
-  or skill and, when a command is close, names it (`Did you mean /model?`). Commands,
-  Skills (Chinese names included) and a lone `/` work as before, and without
-  a model the line is refused like any other prompt
-  ([doc/API.md](doc/API.md#cli-surface)).
-
 ### Fixed
 
+- **`metacodes-tui` keeps the order of an ASCII character followed at once by
+  Chinese or other non-ASCII text:** in a fast stream of key events, such as
+  an input method committing several characters or a terminal that delivers
+  a paste as keys, `/你好` used to land in the prompt as `你好/` and `a你好` as
+  `你好a`, and Enter sent the reordered text. The held first ASCII character
+  is now placed before the non-ASCII character that follows it. A fast
+  multi-line paste whose lines are Chinese no longer submits part of itself:
+  the Enter that ended a line could arrive after the paste had already been
+  flushed and send the lines before it to the model.
 - **A session resumed in `metacodes-tui` shows its shell commands and
   thinking:** `--resume <id>` and `/resume <id>` replayed a recorded `!cmd`
   as `[shell] $ <cmd>` followed by its raw `metacodes.bash-result.v2` JSON
@@ -48,6 +41,22 @@ status, compatibility boundaries, and entry points are defined by
   file's path) instead of printing nothing.
 - **`/cost` in `metacodes-tui` shows `Model: not set`** when no model is set
   up, instead of an empty value.
+
+### Changed
+
+- **`metacodes-tui` continues a line only on a `\` at its end:** Enter
+  right after a `\` at the end of a line still starts a new line and drops
+  the `\`, but a `\` in the middle of a line, as in `C:\dir` with the cursor
+  after the `\`, now stays as typed and Enter sends the prompt.
+- **`metacodes-tui` sends a `/` line that names no command or Skill to the
+  model:** a line such as `/你帮我查看一下这个电脑上有什么skill` or
+  `/modle hello` used to stop at `Unknown command`. It now goes to the model
+  exactly as typed, at the idle prompt and during a reply alike, and a note
+  under it, shown only in the transcript, says it is not a registered command
+  or skill and, when a command is close, names it (`Did you mean /model?`). Commands,
+  Skills (Chinese names included) and a lone `/` work as before, and without
+  a model the line is refused like any other prompt
+  ([doc/API.md](doc/API.md#cli-surface)).
 
 ## 0.18.2 — 2026-12-16
 

@@ -101,7 +101,13 @@ the installed `bin/metacodes-tui --version`: the job fails unless it exits 0
 and prints `metacodes <version>`, the manifest's release version without its
 `+<commit12>` build metadata. An interactive start hands over to that
 executable, so one that cannot start (a missing library, say) would fail every
-interactive session on the platform (#1239). On macOS and Linux,
+interactive session on the platform (#1239). The job then starts it once more
+in a pseudo terminal (ConPTY on Windows) with a fake kernel script and
+`TTY_SKIP_MODEL=1`, waits for the first frame (the banner with that version
+and an empty input box), types `exit` and requires exit code 0
+(`apps/cli/tui-rs/scripts/first-frame.sh <installed metacodes-tui>`, which runs
+the crate's `installed_first_frame` test against that file and fails unless
+the test ran). On macOS and Linux,
 `scripts/install.sh` then installs the job's own archives as a published
 release, from a loopback mirror that holds only that unit, so it must pick the
 archive by the host's target. The

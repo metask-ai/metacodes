@@ -22,6 +22,11 @@ empty `### Migration`.
   link or a running process uses it. The Node and Python SDKs' "library not
   found" error says how to install it again.
 
+### Removed
+
+- The Windows bundle no longer carries `bin/metacodes-fs-helper.exe`; nothing
+  on Windows ever ran it (Windows has no sandbox backend).
+
 ### Migration
 
 - A Host that loads the library from a metacodes install
@@ -30,6 +35,7 @@ empty `### Migration`.
   an AgentCore bundle of its own, or reinstalls the SDK with
   `scripts/install.sh --sdk <AgentCore bundle>` and updates with
   `metacodes update --no-sdk`.
+- Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
 
 ## 0.23.0 — 2026-12-17
 
