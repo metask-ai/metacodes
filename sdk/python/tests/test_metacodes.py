@@ -154,9 +154,10 @@ class PythonSdkTest(unittest.TestCase):
         )
         tests_dir = Path(__file__).resolve().parent
         src_dir = Path(__file__).resolve().parents[1] / "src"
+        source_path = "" if os.environ.get("METACODES_PY_SDK_TEST_INSTALLED") == "1" else f"sys.path.insert(0, {str(src_dir)!r})"
         child = f"""
 import json, sys, time
-sys.path.insert(0, {str(src_dir)!r})
+{source_path}
 sys.path.insert(0, {str(tests_dir)!r})
 import metacodes
 from mock_provider import MockProvider
