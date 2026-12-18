@@ -152,6 +152,7 @@ pub const RunContext = struct {
     session: *types.SessionHandle,
     run_id: u64,
     session_id: []const u8,
+    job_id: []const u8,
 };
 
 /// Validation order is part of the ABI defense: bound the Host-provided length
@@ -159,14 +160,21 @@ pub const RunContext = struct {
 pub fn validateRunContext(raw: ?*const types.RunContextV1) error{InvalidRunContext}!RunContext {
     const run = raw orelse return error.InvalidRunContext;
     if (run.struct_size != @sizeOf(types.RunContextV1) or run.reserved0 != 0 or
-        run.session == null or run.run_id == 0 or !allZero(run.reserved))
+        run.session == null or run.run_id == 0)
         return error.InvalidRunContext;
     if (run.session_id.len == 0 or run.session_id.len > types.MAX_SESSION_ID_BYTES_V1)
         return error.InvalidRunContext;
     const len: usize = @intCast(run.session_id.len);
     const bytes = (run.session_id.ptr orelse return error.InvalidRunContext)[0..len];
     if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidRunContext;
-    return .{ .session = run.session.?, .run_id = run.run_id, .session_id = bytes };
+    const job_id: []const u8 = if (run.job_id.len == 0) "" else blk: {
+        if (run.job_id.len > types.MAX_JOB_ID_BYTES_V1) return error.InvalidRunContext;
+        const job_len: usize = @intCast(run.job_id.len);
+        const job_bytes = (run.job_id.ptr orelse return error.InvalidRunContext)[0..job_len];
+        if (!std.unicode.utf8ValidateSlice(job_bytes)) return error.InvalidRunContext;
+        break :blk job_bytes;
+    };
+    return .{ .session = run.session.?, .run_id = run.run_id, .session_id = bytes, .job_id = job_id };
 }
 
 pub const Api = struct {
@@ -898,11 +906,6 @@ fn validateTeamworkApi(raw: ?*const types.TeamworkApiV1) bool {
         api.prepare != null and api.interview != null and api.start != null and api.abort_interview != null;
 }
 
-fn allZero(values: anytype) bool {
-    for (values) |value| if (value != 0) return false;
-    return true;
-}
-
 const std = @import("std");
 
 test "SDK rejects incomplete API tables" {
@@ -925,6 +928,14 @@ test "RunContext validator bounds length before pointer slicing" {
     const valid = try validateRunContext(&run);
     try std.testing.expectEqual(@as(u64, 9), valid.run_id);
     try std.testing.expectEqualStrings(id, valid.session_id);
+    try std.testing.expectEqualStrings("", valid.job_id);
+
+    const job = "agent_0123456789";
+    run.job_id = bytesView(job);
+    const background = try validateRunContext(&run);
+    try std.testing.expectEqualStrings(job, background.job_id);
+    run.job_id = .{ .ptr = null, .len = types.MAX_JOB_ID_BYTES_V1 + 1 };
+    try std.testing.expectError(error.InvalidRunContext, validateRunContext(&run));
 }
 
 test "Revision 28 SDK rejects Revision 13 through 27 and stale reference roots" {

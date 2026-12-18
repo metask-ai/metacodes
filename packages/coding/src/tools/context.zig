@@ -186,6 +186,15 @@ pub const RunIdentity = struct {
 pub const HostRunIdentity = struct {
     identity: RunIdentity,
     host_session_ctx: *anyopaque,
+    job_id: ?[]const u8 = null,
+    session_tools: ?ToolDispatcher = null,
+    background_host_tools: bool = false,
+
+    pub fn hostMeta(self: HostRunIdentity, name: []const u8) ?ToolMeta {
+        const directory = self.session_tools orelse return null;
+        const meta = directory.metadata(name) orelse return null;
+        return if (meta.kind == .host) meta else null;
+    }
 };
 
 /// Typed dispatch boundary result. Slices are owned by `tool_ctx.allocator`
@@ -673,7 +682,11 @@ pub const ToolContext = struct {
     }
 
     pub fn isPrefetchSafe(self: *const ToolContext, name: []const u8) bool {
-        return if (self.tool_dispatcher) |d| d.prefetchSafe(name) else true;
+        if (self.tool_dispatcher) |d| return d.prefetchSafe(name);
+        if (self.host_run) |host| {
+            if (host.hostMeta(name)) |meta| return meta.prefetch_safe;
+        }
+        return true;
     }
 
     /// 发一个统一 UI 请求(同步阻塞)。有回调 + state → 调它写 out 返回 true;否则返回 false

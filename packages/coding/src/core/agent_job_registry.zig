@@ -360,6 +360,7 @@ pub const SpawnParams = struct {
     agent_type: []const u8 = "",
     /// L5:后台 subagent 的宿主能力(通常 skillOnly 投影)。见 HostServices。
     host_services: ?@import("../tools/context.zig").HostServices = null,
+    host_run: ?@import("../tools/context.zig").HostRunIdentity = null,
     /// AgentDef.mcpServers 过滤后的 session 视图；registry 复制外层 slice，entry 本体借 App。
     mcp_sessions: []const @import("mcp_session.zig").McpSessionEntry = &.{},
     /// AgentDef.isolation=worktree 所有权；spawnBackground consume-on-call。
@@ -404,6 +405,7 @@ const JobInput = struct {
     request_gate: ?@import("request_gate.zig").Gate = null,
     skills: ?*const SkillSet,
     host_services: ?@import("../tools/context.zig").HostServices,
+    host_run: ?@import("../tools/context.zig").HostRunIdentity,
     memdir_owned: []u8,
     mcp_sessions_owned: []@import("mcp_session.zig").McpSessionEntry,
     worktree: ?@import("../agents/isolation.zig").Worktree,
@@ -462,6 +464,7 @@ pub const AgentJobRegistry = struct {
     entries: std.ArrayList(*JobEntry) = .empty,
     closing: bool = false,
     starting: usize = 0,
+    test_publish_gate: if (@import("builtin").is_test) ?*const fn (registry: *AgentJobRegistry) void else void = if (@import("builtin").is_test) null else {},
     index: std.AutoHashMap([16]u8, *JobEntry),
     // 造 per-job provider 用(dupe 自 App):
     api_key: []u8,
@@ -1042,6 +1045,7 @@ pub const AgentJobRegistry = struct {
             .request_gate = p.request_gate,
             .skills = p.skills,
             .host_services = p.host_services,
+            .host_run = p.host_run,
             .memdir_owned = memdir_owned,
             .mcp_sessions_owned = mcp_sessions_owned,
             .worktree = p.worktree,
@@ -1054,6 +1058,7 @@ pub const AgentJobRegistry = struct {
 
         // 4) 注册进 entries + index(持 list 锁),在 spawn 之前——保证 id 立即可查。
         //    失败:只 return e,上面所有 !committed errdefer 统一释放(不手动 cleanup → 防 double-free)。
+        if (@import("builtin").is_test) if (self.test_publish_gate) |gate| gate(self);
         self.listLock();
         // The early runningCount check is only a fast rejection.  Admission
         // must be rechecked while holding the same publication lock or two
@@ -1695,6 +1700,15 @@ pub const AgentJobRegistry = struct {
     /// TaskOutput) until `deinit`. Idempotent; called by the session's owner
     /// before it can free the registry (#254: a destroyed daemon session
     /// stops its work at once while its memory waits for the last lease).
+    pub fn beginClosing(self: *AgentJobRegistry) usize {
+        self.listLock();
+        self.closing = true;
+        const active = self.runningBackgroundCountLocked() + self.starting;
+        self.listUnlock();
+        _ = self.abortAllRunning();
+        return active;
+    }
+
     pub fn stop(self: *AgentJobRegistry) void {
         self.listLock();
         self.closing = true;
@@ -1812,6 +1826,12 @@ fn freeEntry(e: *JobEntry) void {
     e.allocator.destroy(e);
 }
 
+fn backgroundHostRun(host: ?@import("../tools/context.zig").HostRunIdentity, job_id: []const u8) ?@import("../tools/context.zig").HostRunIdentity {
+    var identity = host orelse return null;
+    identity.job_id = job_id;
+    return identity;
+}
+
 /// 后台线程主函数:跑 subagent,结果偷进 entry,cleanup input(不碰 entry 释放)。
 fn jobThreadMain(input: *JobInput) void {
     const e = input.entry;
@@ -1849,6 +1869,7 @@ fn jobThreadMain(input: *JobInput) void {
         .reasoning_effort_override = input.reasoning_effort_override,
         .overrides_override = input.overrides_override,
         .host_services = input.host_services,
+        .host_run = backgroundHostRun(input.host_run, e.idSlice()),
         .project_dir = input.project_dir,
         .agent_jobs = input.registry, // 允许嵌套后台
         .mcp_sessions = &input.mcp_sessions_owned,
@@ -2067,6 +2088,45 @@ test "spawnBackground prebuilt_conversation consume-on-call:失败路径不泄�
     });
     try testing.expectError(error.TooManyBackgroundJobs, r);
     // 不手动 deinit copy:consume 语义下失败路径已释放。testing.allocator 检查泄漏/double-free。
+}
+
+const BeginClosingProbe = struct {
+    var active: usize = 0;
+
+    fn gate(registry: *AgentJobRegistry) void {
+        active = registry.beginClosing();
+    }
+};
+
+test "a spawn in flight when closing begins is counted and refused at publication, so no job can wait on a Host call unannounced" {
+    const a = testing.allocator;
+    var reg = try AgentJobRegistry.init(a, "k", "http://127.0.0.1:1", "m", .anthropic);
+    defer reg.deinit();
+    BeginClosingProbe.active = 0;
+    reg.test_publish_gate = BeginClosingProbe.gate;
+    const r = reg.spawnBackground(.{
+        .prompt = "",
+        .system_prompt = "",
+        .session = SessionId.single,
+        .tool_defs = &.{},
+        .permission_ctx = permission_mod.createContext(.bypass_permissions, a),
+    });
+    try testing.expectError(error.RegistryClosed, r);
+    try testing.expectEqual(@as(usize, 1), BeginClosingProbe.active);
+    try testing.expectEqual(@as(usize, 0), reg.runningCount());
+    reg.stop();
+}
+
+test "beginClosing counts running background jobs and leaves foreground jobs out" {
+    const a = testing.allocator;
+    var reg = try AgentJobRegistry.init(a, "k", "http://127.0.0.1:1", "m", .anthropic);
+    defer reg.deinit();
+    try reg.pushTestEntry(.single, "background", 1, "", "");
+    reg.entries.items[0].foreground = false;
+    try reg.pushTestEntry(.single, "foreground", 1, "", "");
+    reg.entries.items[1].foreground = true;
+    try testing.expectEqual(@as(usize, 1), reg.beginClosing());
+    try testing.expect(reg.entries.items[0].abort.isAborted());
 }
 
 test "abortAllRunning:esc 中断 abort 所有 running agent job(非阻塞)" {

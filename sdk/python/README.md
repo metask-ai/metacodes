@@ -107,6 +107,12 @@ listener can redraw a board from `event["teamwork_snapshot"]` on startup or
 `event["teamwork_event"]["snapshot"]` after a change. Call
 `session.poll_events()` while idle to deliver worker changes in order.
 
+A Python tool handler can ask who it is serving with
+`metacodes.current_tool_context()`: a `ToolContext` with `session_id`, `run_id`
+and `job_id`. `job_id` is the background sub-agent job that made the call, and
+`None` for a call on the Run's own path. A background sub-agent's call needs
+the Session's `background_host_tools=True` (the default).
+
 `session.run(prompt, on_event=callback)` delivers the same events to a
 callback. `RunResult.text` is the final answer rebuilt from the
 `output_segment_*` events (commentary and discarded output are excluded); the
@@ -154,7 +160,9 @@ segment was open, and a `retry_notice` follows before a short wait.
 
 `session.close()`, and leaving a `with` block, aborts a run that is still going
 and waits for it first. That includes a `stream()` the loop stopped early with
-`break`.
+`break`. A background sub-agent's Host tool call can still be running after its
+Run returned; `close()` waits for that call to return as well, and a Host call
+that never returns keeps it waiting.
 
 Abort is cooperative, so a tool or `on_ui_request` that blocks keeps
 `close()` waiting too. An `on_ui_request` waiting for the thread that is
