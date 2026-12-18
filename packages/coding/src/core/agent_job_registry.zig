@@ -1565,6 +1565,17 @@ pub const AgentJobRegistry = struct {
         return self.providerRouteLocked(model_override).build(std.heap.c_allocator);
     }
 
+    pub fn makeTeammateProvider(self: *AgentJobRegistry, model: ?[]const u8) !pf.OwnedProvider {
+        self.listLock();
+        defer self.listUnlock();
+        if (self.closing) return error.RegistryClosed;
+        const teammate_model = model orelse self.model;
+        var route = self.providerRouteLocked(teammate_model);
+        route.model = teammate_model;
+        route.options.dialect = self.dialect.rebind(self.model, teammate_model);
+        return route.build(std.heap.c_allocator);
+    }
+
     fn makeProviderForTool(raw: *anyopaque) anyerror!pf.OwnedProvider {
         const self: *AgentJobRegistry = @ptrCast(@alignCast(raw));
         return self.makeProvider();

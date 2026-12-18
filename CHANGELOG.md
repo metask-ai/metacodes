@@ -116,6 +116,17 @@ status, compatibility boundaries, and entry points are defined by
   under `--openai-protocol responses`. An OpenAI-wire route now moves between
   `/chat/completions` and `/responses` with the chosen protocol, as
   `metacodes-tui` does; Metask keeps its own Chat Completions rule.
+- **An in-process teammate runs on the session's current route, with its
+  request settings and `WebSearch`:** a teammate is built when it is spawned
+  from the route Task sub-agents use, so it sends `--temperature`, `--top-p`
+  and the other request settings, the model listing's `max_tokens`, and the
+  current endpoint, key and model. A teammate spawned after a `/model` route
+  switch goes to the new route (it went to the route the team was created
+  on), while one already running stays on its route and keeps renewing its
+  sign-in token. On an OpenAI-protocol route whose provider also serves the
+  model over Anthropic Messages, a teammate now has `WebSearch` and searches
+  through that endpoint, as the main session and sub-agents do (#1580,
+  #1582).
 - **The Rust TUI stops the startup `git` when it exits:** the `git log` that finds the file for the startup suggestion was not stopped when `metacodes` exited: a `git` that was still running then (a cold Xcode shim, a repository on a stalled network disk) went on running, with anything it had started. It now runs in its own process group (a job object on Windows), is left to finish while the TUI runs instead of being killed after 10 seconds, and the whole group is stopped when the TUI exits or is interrupted while it starts.
 - **The first key at the prompt after a reply is no longer lost when the agent list was open:** an agent list opened with `↓` during a reply, or an agent's output opened from it, stayed open after the reply ended and swallowed the first letter typed at the next prompt. The list or the output, and the `?` shortcuts panel opened during the reply, now close when the reply ends.
 - **A pasted text whose lines end in a carriage return is counted and stored by lines in the Rust TUI:** many terminals send a pasted line break as CR. An 80-line paste with CR line ends was put into the prompt line by line instead of as one `[Pasted text #1 +79 lines]` placeholder, and a long one became `[Pasted text #1 +0 lines]` and reached the model with CR in place of line breaks. CR LF and a lone CR in a bracketed paste are now line feeds before the paste is counted and stored, as for typed text.

@@ -1537,3 +1537,188 @@ test "L2 credential scope: a locked default does not hide a live route change" {
     try std.testing.expect(active.in_use);
     try active.change(.enable);
 }
+
+const TEAMMATE_GLOB_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_g\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_glob\",\"name\":\"Glob\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pattern\\\":\\\"*.none\\\"}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const CHAT_WEB_SEARCH_CALL_SSE =
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_ws\",\"type\":\"function\",\"function\":{\"name\":\"WebSearch\",\"arguments\":\"\"}}]}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"query\\\":\\\"zig language\\\"}\"}}]}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+const CHAT_FINAL_SSE =
+    "data: {\"choices\":[{\"delta\":{\"content\":\"See the Zig site.\"}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+const SEARCH_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srv_1\",\"name\":\"web_search\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srv_1\",\"content\":[{\"type\":\"web_search_result\",\"title\":\"Zig Lang\",\"url\":\"https://ziglang.org\"}]}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Zig is a systems language.\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+fn teammateContext(app: *App) core.tool_context.ToolContext {
+    return .{
+        .allocator = app.allocator,
+        .session_id = app.session_id.asSlice(),
+        .session = app.session_id,
+        .api_client = &app.api_client,
+        .provider = app.provider(),
+        .tool_defs = app.tool_defs,
+        .permission_ctx = &app.permission_ctx,
+        .agents = &app.agents,
+        .agent_jobs = &app.agent_jobs.?,
+        .swarm = &app.swarm,
+        .parent_model = app.config.model,
+        .cwd_abs = app.cwdAbs(),
+        .project_dir = app.cwdAbs(),
+        .home_dir = app.homeDir(),
+        .state_root = app.stateRoot(),
+    };
+}
+
+fn createTeam(app: *App) !void {
+    var ctx = teammateContext(app);
+    app.allocator.free(try core.swarm_tools.executeTeamCreate(&ctx, "{\"name\":\"crew\"}"));
+}
+
+fn spawnTeammate(app: *App, comptime name: []const u8, comptime prompt: []const u8) !void {
+    var ctx = teammateContext(app);
+    app.allocator.free(try core.agent_tool.execute(&ctx, "{\"subagent_type\":\"general-purpose\",\"prompt\":\"" ++ prompt ++ "\",\"name\":\"" ++ name ++ "\"}"));
+}
+
+fn awaitRequests(server: *harness.MockServer, count: usize) !void {
+    const started = core.util_time.nowMs();
+    while (server.requestCount() < count) {
+        if (core.util_time.nowMs() - started >= 20_000) {
+            std.debug.print("{d} of {d} requests arrived\n", .{ server.requestCount(), count });
+            return error.Timeout;
+        }
+        core.util_time.sleepMs(10);
+    }
+}
+
+fn bodyHas(server: *harness.MockServer, index: usize, needle: []const u8) bool {
+    const captured = server.requestAt(index) orelse return false;
+    return std.mem.indexOf(u8, captured.body(), needle) != null;
+}
+
+test "L2 credential scope: an in-process teammate on the Metask route sends the max_tokens the gateway's model listing gives (#1580)" {
+    var metask = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_END_TURN_SSE }, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startCassette(&.{ANTHROPIC_END_TURN_SSE}, 0);
+    defer relay.stop();
+
+    var setup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup.deinit();
+    var io_runtime = @import("platform").signal.threadedIo(setup.allocator(), .{});
+    defer io_runtime.deinit();
+    var case: Case = undefined;
+    try case.init(try deviceSessionConfig(setup.allocator(), try originOf(setup.allocator(), relay)));
+    defer case.deinit();
+    const app = try deviceSessionApp(&case, try originOf(setup.allocator(), metask), io_runtime.io());
+    defer app.deinit();
+
+    try createTeam(app);
+    try spawnTeammate(app, "helper", "MEMBER");
+    try awaitRequests(metask, 2);
+    try std.testing.expect(bodyHas(metask, 1, "MEMBER"));
+    try std.testing.expect(bodyHas(metask, 1, "\"max_tokens\":8192"));
+}
+
+test "L2 credential scope: a teammate spawned after a route switch runs on the new route, and one spawned before keeps the old route (#1580)" {
+    var metask = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, TEAMMATE_GLOB_SSE, ANTHROPIC_END_TURN_SSE }, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startCassette(&.{ANTHROPIC_END_TURN_SSE}, 0);
+    defer relay.stop();
+
+    var setup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup.deinit();
+    var io_runtime = @import("platform").signal.threadedIo(setup.allocator(), .{});
+    defer io_runtime.deinit();
+    var case: Case = undefined;
+    try case.init(try deviceSessionConfig(setup.allocator(), try originOf(setup.allocator(), relay)));
+    defer case.deinit();
+    const app = try deviceSessionApp(&case, try originOf(setup.allocator(), metask), io_runtime.io());
+    defer app.deinit();
+
+    try createTeam(app);
+    metask.gateResponseAt(1);
+    var gate_open = false;
+    defer if (!gate_open) metask.releaseGatedResponse();
+    try spawnTeammate(app, "first", "FIRST");
+    try metask.waitUntilResponseGated();
+
+    try commitIn(app, "relay", "relay-model", null, .session);
+    try spawnTeammate(app, "second", "SECOND");
+    try awaitRequests(relay, 1);
+    try std.testing.expect(bodyHas(relay, 0, "SECOND"));
+    try std.testing.expect(bodyHas(relay, 0, "\"model\":\"relay-model\""));
+    try std.testing.expect(sentBearer(relay, 0, RELAY_KEY));
+
+    metask.releaseGatedResponse();
+    gate_open = true;
+    try awaitRequests(metask, 3);
+    for (1..3) |index| {
+        try std.testing.expect(bodyHas(metask, index, "FIRST"));
+        try std.testing.expect(bodyHas(metask, index, "\"model\":\"glm-5.3-flash\""));
+        try std.testing.expect(sentBearer(metask, index, METASK_ACCESS));
+    }
+    try std.testing.expectEqual(@as(usize, 1), relay.requestCount());
+    try expectNeverSent(relay, METASK_ACCESS);
+    try expectNeverSent(metask, RELAY_KEY);
+}
+
+test "L2 credential scope: an in-process teammate on the Metask sign-in's Chat route searches through the gateway's Messages endpoint (#1582)" {
+    const models =
+        \\{"object":"list","data":[
+        \\{"id":"qwen3.8-max","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}
+        \\]}
+    ;
+    var metask = try harness.MockServer.startCassette(&.{ models, CHAT_WEB_SEARCH_CALL_SSE, SEARCH_SSE, CHAT_FINAL_SSE }, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startCassette(&.{ANTHROPIC_END_TURN_SSE}, 0);
+    defer relay.stop();
+
+    var setup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup.deinit();
+    var io_runtime = @import("platform").signal.threadedIo(setup.allocator(), .{});
+    defer io_runtime.deinit();
+    var case: Case = undefined;
+    try case.init(try deviceSessionConfig(setup.allocator(), try originOf(setup.allocator(), relay)));
+    defer case.deinit();
+    const app = try deviceSessionApp(&case, try originOf(setup.allocator(), metask), io_runtime.io());
+    defer app.deinit();
+    try commitChatRoute(app, "qwen3.8-max");
+
+    try createTeam(app);
+    try spawnTeammate(app, "searcher", "MEMBER");
+    try awaitRequests(metask, 4);
+    const asked = metask.requestAt(1).?;
+    try std.testing.expect(std.mem.startsWith(u8, requestLine(asked), "POST /v1/chat/completions"));
+    try std.testing.expect(bodyHas(metask, 1, "MEMBER"));
+    try std.testing.expect(bodyHas(metask, 1, "\"name\":\"WebSearch\""));
+    const search = metask.requestAt(2).?;
+    try std.testing.expect(std.mem.startsWith(u8, requestLine(search), "POST /v1/messages"));
+    try std.testing.expect(bodyHas(metask, 2, "web_search_20250305"));
+    try std.testing.expect(bodyHas(metask, 2, "\"model\":\"qwen3.8-max\""));
+    try std.testing.expect(sentBearer(metask, 2, METASK_ACCESS));
+    try std.testing.expect(std.mem.startsWith(u8, requestLine(metask.requestAt(3).?), "POST /v1/chat/completions"));
+    try std.testing.expect(bodyHas(metask, 3, "Zig is a systems language."));
+    for (0..metask.requestCount()) |index| {
+        if (std.mem.startsWith(u8, requestLine(metask.requestAt(index).?), "POST /v1/chat/completions"))
+            try std.testing.expect(!bodyHas(metask, index, "web_search_20250305"));
+    }
+}

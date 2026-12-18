@@ -217,3 +217,59 @@ test "L2 CLI sub-agent request overrides: a foreground Task keeps --temperature 
 test "L2 CLI sub-agent request overrides: a background Task keeps --temperature but not the --response-format the CLI was started with" {
     try expectSubAgentDropsResponseFormat("{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"plain\\\",\\\"run_in_background\\\":true}");
 }
+
+const core = @import("test_core");
+
+fn teammateContext(app: *runner.app_root.App) core.tool_context.ToolContext {
+    return .{
+        .allocator = app.allocator,
+        .session_id = app.session_id.asSlice(),
+        .session = app.session_id,
+        .api_client = &app.api_client,
+        .provider = app.provider(),
+        .tool_defs = app.tool_defs,
+        .permission_ctx = &app.permission_ctx,
+        .agents = &app.agents,
+        .agent_jobs = &app.agent_jobs.?,
+        .swarm = &app.swarm,
+        .parent_model = app.config.model,
+        .cwd_abs = app.cwdAbs(),
+        .project_dir = app.cwdAbs(),
+        .home_dir = app.homeDir(),
+        .state_root = app.stateRoot(),
+    };
+}
+
+test "L2 CLI in-process teammate request overrides: a teammate sends the --temperature and --top-p the CLI was started with (#1580)" {
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const url = try server.urlOwned(aa);
+    const base_url = try std.fmt.allocPrintSentinel(aa, "{s}/v1/chat/completions", .{url}, 0);
+    var config = runner.startup.parseArgsForTest(&.{ "metacodes", "--permission", "bypassPermissions", "--model", "test-model", "--base-url", base_url.ptr, "--temperature", "0.7", "--top-p", "0.8" }, aa, noHelp);
+    try std.testing.expect(config.parse_error == null);
+    config.provider_kind = .openai;
+    config.openai_protocol = .chat_completions;
+    var io_rt = @import("platform").signal.threadedIo(aa, .{});
+    defer io_rt.deinit();
+    const app = try runner.app_root.App.init(aa, io_rt.io(), config, "test-key");
+    defer app.deinit();
+
+    var ctx = teammateContext(app);
+    app.allocator.free(try core.swarm_tools.executeTeamCreate(&ctx, "{\"name\":\"sampling\"}"));
+    app.allocator.free(try core.agent_tool.execute(&ctx, "{\"subagent_type\":\"general-purpose\",\"prompt\":\"MEMBER\",\"name\":\"helper\"}"));
+    const started = time.nowMs();
+    while (server.requestCount() == 0) {
+        if (time.nowMs() - started >= 20_000) return error.TeammateDidNotAsk;
+        time.sleepMs(10);
+    }
+    const body = (server.requestAt(0) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "MEMBER") != null);
+    try expectSampling(body, SESSION_SAMPLING);
+}
