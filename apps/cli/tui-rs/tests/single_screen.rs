@@ -332,23 +332,12 @@ fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
     outcome
 }
 
-fn esc_cr_outcome(s: &mut Session) -> &'static str {
-    let mut outcome = "submitted";
-    for _ in 0..3 {
-        outcome = shift_enter_outcome(s, b"\x1b\r");
-        if outcome != "submitted" {
-            break;
-        }
-    }
-    outcome
-}
-
 #[test]
 fn check5_shift_enter_bytes_written_straight_to_the_pty() {
     let mut s = start("user hi\n", 80, 24);
     let kitty = shift_enter_outcome(&mut s, b"\x1b[13;2u");
     let xterm = shift_enter_outcome(&mut s, b"\x1b[27;2;13~");
-    let esc_cr = esc_cr_outcome(&mut s);
+    let esc_cr = shift_enter_outcome(&mut s, b"\x1b\r");
     println!("CSI 13;2u -> {kitty}; CSI 27;2;13~ -> {xterm}; ESC CR -> {esc_cr}");
     assert_eq!(kitty, "newline");
     assert_eq!(esc_cr, "newline");
