@@ -482,7 +482,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
     }
 }
 
-fn inert(line: &str) -> String {
+pub(crate) fn inert(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     crate::transcript::tool_card::append_printable(&mut out, line);
     out

@@ -212,16 +212,6 @@ fn escape_sequences_in_tool_output_never_reach_the_terminal() {
     assert!(screen_has(&s, "tinted"), "{}", s.dump());
     assert!(screen_has(&s, "polled"), "{}", s.dump());
     assert!(screen_has(&s, "fetched"), "{}", s.dump());
-    let drawn = &s.raw[mark..];
-    for sequence in INJECTED_SEQUENCES {
-        assert_eq!(
-            count(drawn, sequence),
-            0,
-            "{:?} reached the terminal\n{}",
-            String::from_utf8_lossy(sequence),
-            s.dump()
-        );
-    }
 
     s.send(CTRL_C);
     s.wait_for("exit hint", |s| {
@@ -229,4 +219,15 @@ fn escape_sequences_in_tool_output_never_reach_the_terminal() {
     });
     s.send(CTRL_C);
     assert_eq!(s.wait_exit(), 0);
+    assert!(screen_has(&s, "said"), "{}", s.dump());
+    let written = &s.raw[mark..];
+    for sequence in INJECTED_SEQUENCES {
+        assert_eq!(
+            count(written, sequence),
+            0,
+            "{:?} reached the terminal\n{}",
+            String::from_utf8_lossy(sequence),
+            s.dump()
+        );
+    }
 }
