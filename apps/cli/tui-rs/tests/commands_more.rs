@@ -803,7 +803,7 @@ fn memory_lists_slots_and_resolves_edit_targets() {
     assert!(listing.ends_with(&tail), "{listing}");
     assert_eq!(
         memory_slots::edit_target(Some(&home), None, "/c", "local").unwrap(),
-        Path::new("/c/CLAUDE.local.md")
+        Path::new("/c").join("CLAUDE.local.md")
     );
     assert_eq!(
         memory_slots::edit_target(None, None, "/c", "user").unwrap_err(),
