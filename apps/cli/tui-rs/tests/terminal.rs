@@ -1395,6 +1395,7 @@ fn incoming_transcript_stream_and_modal_open_clear_kept_selection() {
                 namespace: String::new(),
                 name: "Bash".into(),
                 binding: String::new(),
+                server: None,
             },
             policy_generation: 1,
             arguments_json: r#"{"command":"ls"}"#.into(),
