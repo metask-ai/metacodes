@@ -4189,6 +4189,7 @@ metacodes-core.job_registry.JobRegistry.allocator: std.mem.Allocator
 metacodes-core.job_registry.JobRegistry.jobs: std.ArrayList(JobEntry)
 metacodes-core.job_registry.JobRegistry.index: std.AutoHashMap([12]u8, usize)
 metacodes-core.job_registry.JobRegistry.base_dir: []const u8
+metacodes-core.job_registry.JobRegistry.base_origin: SpoolOrigin
 metacodes-core.job_registry.JobRegistry.mu: sync.Mutex = .{}
 metacodes-core.job_registry.JobRegistry.sweeper: ?std.Thread = null
 metacodes-core.job_registry.JobRegistry.sweeper_quit: bool = false

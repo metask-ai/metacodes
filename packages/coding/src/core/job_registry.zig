@@ -4,7 +4,7 @@
 //! 后续用 BashOutput / KillShell 子工具轮询/终止。
 //!
 //! 设计：
-//! - **stdout/stderr 全落盘**：/tmp/metacodes-jobs/<uid>/<job_id>.{out,err}
+//! - **stdout/stderr 全落盘**：<tmp>/metacodes-jobs-<uid>/<job_id>.{out,err}
 //!   子进程打开这两个文件做 stdout/stderr，父端不再 pipe 读。
 //! - **job_id**：12-char hex（类似 log.RequestId）
 //! - **状态机**：running → exited | killed | failed
@@ -26,7 +26,6 @@ const process = @import("platform").process;
 const pfs = @import("platform").fs;
 const rng = @import("platform").rng;
 const log = @import("metacodes-base").util.log;
-const util_fs = @import("metacodes-base").util.fs;
 const util_time = @import("metacodes-base").util.time;
 const utf8 = @import("metacodes-base").util.utf8;
 const ppaths = @import("platform").paths;
@@ -179,7 +178,8 @@ pub const JobRegistry = struct {
     /// 关键：key 是 [12]u8 **值**（不是 slice），因为 ArrayList grow 会 realloc 底层 buffer，
     /// 任何指向 jobs[i].id 的 slice 都会悬挂。值语义完全规避这个问题。
     index: std.AutoHashMap([12]u8, usize),
-    base_dir: []const u8, // owned，/tmp/metacodes-jobs/<uid>
+    base_dir: []const u8, // owned，<tmp>/metacodes-jobs-<uid>[-XXXXXX]
+    base_origin: SpoolOrigin,
     /// 线程安全锁:并发工具线程(executeSlots 并发批 + stream_prefetch 边流边执行的只读 Bash/
     /// BashOutput)会并发 spawnBackground(append+put)/get/reapExited/kill → 无锁则 ArrayList/HashMap
     /// 数据竞争 + 堆损坏(Linus HIGH-1)。全仓惯例 std.c.pthread_*(裁剪 std 无 Thread.Mutex)。
@@ -196,25 +196,17 @@ pub const JobRegistry = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator) !JobRegistry {
-        const uid = ppaths.uid();
-        // 可移植临时目录(POSIX TMPDIR|/tmp / Windows TEMP|TMP)——不再硬编码 /tmp(windows 无)。
-        const base = try std.fmt.allocPrint(allocator, "{s}/metacodes-jobs/{d}", .{ ppaths.tempDir(), uid });
-        errdefer allocator.free(base);
-        try util_fs.mkdirParents(base);
-        // POSIX 收紧目录权限 0700(bg job stdout/stderr 落盘,防他用户偷读);Windows 无 POSIX
-        // mode 概念(ACL 走 TEMP 默认的每用户隔离),跳过。
-        if (@import("builtin").os.tag != .windows) {
-            var zbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-            @memcpy(zbuf[0..base.len], base);
-            zbuf[base.len] = 0;
-            _ = pfs.chmod(@ptrCast(&zbuf), 0o700);
-        }
+        return initAt(allocator, ppaths.tempDir(), ppaths.uid(), effectiveOwner());
+    }
 
+    fn initAt(allocator: std.mem.Allocator, temp_dir: []const u8, uid: u32, owner: u32) !JobRegistry {
+        const spool = try openSpoolDir(allocator, temp_dir, uid, owner);
         return .{
             .allocator = allocator,
             .jobs = .empty,
             .index = std.AutoHashMap([12]u8, usize).init(allocator),
-            .base_dir = base,
+            .base_dir = spool.path,
+            .base_origin = spool.origin,
         };
     }
 
@@ -248,6 +240,7 @@ pub const JobRegistry = struct {
         }
         self.index.deinit();
         self.jobs.deinit(self.allocator);
+        if (self.base_origin == .unique) removeEmptyDir(self.base_dir);
         self.allocator.free(self.base_dir);
     }
 
@@ -1179,6 +1172,93 @@ pub fn looksLikeInteractivePrompt(tail: []const u8) bool {
         if (std.ascii.findIgnoreCase(line, marker) != null) return true;
     }
     return std.mem.endsWith(u8, line, "? ") or std.mem.endsWith(u8, line, ": ");
+}
+
+const SPOOL_DIR_PREFIX = "metacodes-jobs-";
+const UNIQUE_SUFFIX_LEN = 6;
+const UNIQUE_SUFFIX_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const UNIQUE_ATTEMPTS = 32;
+
+const SpoolOrigin = enum { per_user, unique };
+
+const SpoolDir = struct {
+    path: []u8,
+    origin: SpoolOrigin,
+};
+
+fn effectiveOwner() u32 {
+    if (@import("builtin").os.tag == .windows) return 0;
+    return std.c.geteuid();
+}
+
+fn openSpoolDir(allocator: std.mem.Allocator, temp_dir: []const u8, uid: u32, owner: u32) !SpoolDir {
+    var name_buffer: [SPOOL_DIR_PREFIX.len + 10 + 1 + UNIQUE_SUFFIX_LEN]u8 = undefined;
+    const per_user_name = std.fmt.bufPrint(&name_buffer, SPOOL_DIR_PREFIX ++ "{d}", .{uid}) catch unreachable;
+    const per_user = try std.fs.path.join(allocator, &.{ temp_dir, per_user_name });
+    if (claimPrivateDir(per_user, owner)) return .{ .path = per_user, .origin = .per_user };
+    allocator.free(per_user);
+
+    var attempt: usize = 0;
+    while (attempt < UNIQUE_ATTEMPTS) : (attempt += 1) {
+        var suffix: [UNIQUE_SUFFIX_LEN]u8 = undefined;
+        if (!rng.randomBytes(&suffix)) return error.RandomFailed;
+        for (&suffix) |*byte| byte.* = UNIQUE_SUFFIX_ALPHABET[byte.* % UNIQUE_SUFFIX_ALPHABET.len];
+        const unique_name = std.fmt.bufPrint(&name_buffer, SPOOL_DIR_PREFIX ++ "{d}-{s}", .{ uid, suffix }) catch unreachable;
+        const unique = try std.fs.path.join(allocator, &.{ temp_dir, unique_name });
+        switch (createDir(unique)) {
+            .created => return .{ .path = unique, .origin = .unique },
+            .exists => allocator.free(unique),
+            .failed => {
+                allocator.free(unique);
+                break;
+            },
+        }
+    }
+    log.err("job", "no private spool directory could be created under {s}", .{temp_dir});
+    return error.SpoolDirUnavailable;
+}
+
+fn claimPrivateDir(path: []const u8, owner: u32) bool {
+    return switch (createDir(path)) {
+        .created => true,
+        .exists => isPrivateDirOf(path, owner),
+        .failed => false,
+    };
+}
+
+fn createDir(path: []const u8) enum { created, exists, failed } {
+    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len >= buf.len) return .failed;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    if (pfs.mkdir(@ptrCast(&buf), 0o700) == 0) return .created;
+    return if (pfs.lastErrnoIs(.EXIST)) .exists else .failed;
+}
+
+fn isPrivateDirOf(path: []const u8, owner: u32) bool {
+    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len >= buf.len) return false;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(&buf);
+    if (@import("builtin").os.tag == .windows) {
+        const stat = pfs.statNoFollow(path_z) catch return false;
+        return stat.kind == .directory;
+    } else {
+        const fd = pfs.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (fd < 0) return false;
+        defer _ = pfs.close(fd);
+        const info = pfs.fileInfo(fd) catch return false;
+        return info.is_dir and info.uid == owner and (info.mode & 0o077) == 0;
+    }
+}
+
+fn removeEmptyDir(path: []const u8) void {
+    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len >= buf.len) return;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    _ = pfs.rmdir(@ptrCast(&buf));
 }
 
 fn unlinkPath(path: []const u8) void {
@@ -2467,4 +2547,171 @@ test "a flood stop finishes with only persistent monitors when the registry allo
         if (notice.end) |end| reported = reported or end == .too_much_output;
     }
     try expectFloodStopped(&r, owner, j, reported);
+}
+
+const SpoolFixture = struct {
+    tmp: std.testing.TmpDir,
+    root_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    root: []const u8 = "",
+
+    fn init(self: *SpoolFixture) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        self.root = self.root_buffer[0..try self.tmp.dir.realPath(std.testing.io, &self.root_buffer)];
+    }
+
+    fn deinit(self: *SpoolFixture) void {
+        self.tmp.cleanup();
+    }
+
+    fn path(self: *const SpoolFixture, allocator: std.mem.Allocator, name: []const u8) ![:0]u8 {
+        return std.fs.path.joinZ(allocator, &.{ self.root, name });
+    }
+};
+
+const TEST_UID: u32 = 4242;
+
+fn expectUniqueSpoolDir(allocator: std.mem.Allocator, fixture: *const SpoolFixture, r: *const JobRegistry) !void {
+    try std.testing.expectEqual(SpoolOrigin.unique, r.base_origin);
+    const prefix = try fixture.path(allocator, "metacodes-jobs-4242-");
+    defer allocator.free(prefix);
+    try std.testing.expect(std.mem.startsWith(u8, r.base_dir, prefix));
+    try std.testing.expectEqual(prefix.len + UNIQUE_SUFFIX_LEN, r.base_dir.len);
+    if (@import("builtin").os.tag != .windows) {
+        const base_z = try allocator.dupeZ(u8, r.base_dir);
+        defer allocator.free(base_z);
+        try std.testing.expectEqual(@as(u32, 0o700), (pfs.statMode(base_z.ptr, false) orelse return error.StatFailed) & 0o777);
+    }
+}
+
+fn expectSpoolWorks(r: *JobRegistry) !void {
+    const j = try r.spawnSynchronous("echo spooled", null);
+    try waitUntilExited(r, j.idSlice());
+    try std.testing.expect(std.mem.startsWith(u8, j.stdout_path, r.base_dir));
+    try std.testing.expect(spoolExists(j.stdout_path));
+}
+
+test "the spool directory is a private metacodes-jobs-<uid> directly under the temp dir, shared by the user's registries" {
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const expected = try fixture.path(a, "metacodes-jobs-4242");
+    defer a.free(expected);
+
+    var first = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner());
+    defer first.deinit();
+    var second = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner());
+    defer second.deinit();
+    try std.testing.expectEqualStrings(expected, first.base_dir);
+    try std.testing.expectEqualStrings(expected, second.base_dir);
+    try std.testing.expectEqual(SpoolOrigin.per_user, first.base_origin);
+    if (@import("builtin").os.tag != .windows) {
+        try std.testing.expectEqual(@as(u32, 0o700), (pfs.statMode(expected.ptr, false) orelse return error.StatFailed) & 0o777);
+    }
+    try expectSpoolWorks(&first);
+}
+
+test "a read-only shared metacodes-jobs another account created does not stop the registry" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "metacodes-jobs");
+    const shared = try fixture.path(a, "metacodes-jobs");
+    defer a.free(shared);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(shared.ptr, 0o555));
+    defer _ = pfs.chmod(shared.ptr, 0o755);
+
+    var r = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner());
+    defer r.deinit();
+    const expected = try fixture.path(a, "metacodes-jobs-4242");
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, r.base_dir);
+    try std.testing.expectEqual(SpoolOrigin.per_user, r.base_origin);
+    try expectSpoolWorks(&r);
+}
+
+test "a per-user spool directory that belongs to another user is left alone for a unique one" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "metacodes-jobs-4242");
+    const foreign = try fixture.path(a, "metacodes-jobs-4242");
+    defer a.free(foreign);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(foreign.ptr, 0o700));
+
+    {
+        var r = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner() +% 1);
+        defer r.deinit();
+        try expectUniqueSpoolDir(a, &fixture, &r);
+        try expectSpoolWorks(&r);
+    }
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(foreign.ptr, 0o000));
+    defer _ = pfs.chmod(foreign.ptr, 0o700);
+    var unique_path: ?[:0]u8 = null;
+    defer if (unique_path) |p| a.free(p);
+    {
+        var r = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner());
+        defer r.deinit();
+        try expectUniqueSpoolDir(a, &fixture, &r);
+        try expectSpoolWorks(&r);
+        unique_path = try a.dupeZ(u8, r.base_dir);
+    }
+    try std.testing.expectError(error.NotFound, pfs.statNoFollow(unique_path.?.ptr));
+    try std.testing.expectEqual(pfs.PathStat.Kind.directory, (try pfs.statNoFollow(foreign.ptr)).kind);
+}
+
+test "a symlink at the per-user spool path is not followed" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "planted");
+    const planted = try fixture.path(a, "planted");
+    defer a.free(planted);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(planted.ptr, 0o700));
+    const link = try fixture.path(a, "metacodes-jobs-4242");
+    defer a.free(link);
+    if (std.c.symlink(planted.ptr, link.ptr) != 0) return error.SymlinkFailed;
+
+    var r = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner());
+    defer r.deinit();
+    try expectUniqueSpoolDir(a, &fixture, &r);
+    try expectSpoolWorks(&r);
+    var planted_dir = try fixture.tmp.dir.openDir(std.testing.io, "planted", .{ .iterate = true });
+    defer planted_dir.close(std.testing.io);
+    var entries = planted_dir.iterate();
+    try std.testing.expect(try entries.next(std.testing.io) == null);
+}
+
+test "a per-user spool path others can write to, or that is a file or a FIFO, is not used" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]enum { world_writable, regular_file, fifo }{ .world_writable, .regular_file, .fifo }) |planted| {
+        var fixture: SpoolFixture = .{ .tmp = undefined };
+        try fixture.init();
+        defer fixture.deinit();
+        const preferred = try fixture.path(a, "metacodes-jobs-4242");
+        defer a.free(preferred);
+        switch (planted) {
+            .world_writable => {
+                try fixture.tmp.dir.createDirPath(std.testing.io, "metacodes-jobs-4242");
+                try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(preferred.ptr, 0o777));
+            },
+            .regular_file => try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "metacodes-jobs-4242", .data = "" }),
+            .fifo => try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(preferred.ptr, 0o600)),
+        }
+
+        var r = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner());
+        defer r.deinit();
+        try expectUniqueSpoolDir(a, &fixture, &r);
+        try expectSpoolWorks(&r);
+    }
 }

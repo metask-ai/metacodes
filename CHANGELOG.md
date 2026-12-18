@@ -18,6 +18,19 @@ status, compatibility boundaries, and entry points are defined by
   reached the same powers. An `auto` start becomes `default` and `/mode auto`
   is refused, in the Rust TUI and the Zig runtime alike
   ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+- **Another account on the same machine can no longer stop your sessions from
+  starting:** background command output now goes to a private
+  `metacodes-jobs-<uid>` directory directly under `TMPDIR` (or `/tmp`)
+  instead of a `metacodes-jobs` folder shared by every account. Whoever
+  created that shared folder first owned it, so on a machine with several
+  accounts, or when `TMPDIR` is unset (cron, `env -i`, some SSH and launchd
+  sessions), every other account's session with the shell tool failed with
+  `error: Refused`, and any local account could cause that on purpose by
+  creating the folder first. A `metacodes-jobs-<uid>` that is not your own
+  private directory, such as one created by someone else or a symbolic
+  link, is left alone, and the session uses a new private directory of its
+  own instead. The old `metacodes-jobs/<uid>` folder is no longer used and
+  can be deleted.
 
 ### Fixed
 

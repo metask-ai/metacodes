@@ -2227,7 +2227,7 @@ test "显式 run_in_background 也不交出 staging 路径" {
     // 句柄够用(BashOutput 按 job_id 读),但路径一个字节都不出现。
     try std.testing.expect(parsed.value.object.get("stdout_path") == null);
     try std.testing.expect(parsed.value.object.get("stderr_path") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result, "/metacodes-jobs/") == null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "metacodes-jobs") == null);
 }
 
 // ── #73: the channel spills are sealed attachments of the inline body ────────
