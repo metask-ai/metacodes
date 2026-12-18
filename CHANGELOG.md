@@ -22,6 +22,11 @@ status, compatibility boundaries, and entry points are defined by
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
 
+### Fixed
+
+- **Copying text in the Rust TUI on Windows and macOS no longer makes the terminal ask about its clipboard:** when the system clipboard takes the copy, the TUI no longer also sends the terminal an OSC 52 clipboard write, which a terminal can answer with a warning such as "A terminal program tried to write to your clipboard". Over SSH, or when the system clipboard refuses the copy, the TUI still sends the text through the terminal as before.
+- **Escape sequences in command output stay text in the Rust TUI's line mode (piped input or `TERM=dumb`):** control characters in tool output, the command and the answer are printed as `�`, the way tool cards already show them, so command output can no longer write to the clipboard, retitle the window or recolor the terminal. The full-screen TUI already dropped them.
+
 ## 0.18.2 — 2026-12-16
 
 - **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. The `metacodes bench` subcommand, Bench CI jobs, and build targets have been removed from this repository.

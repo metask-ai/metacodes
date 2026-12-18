@@ -30,6 +30,15 @@ pub const LEFT: &[u8] = b"\x1b[D";
 pub const ENTER: &[u8] = b"\r";
 pub const MARKS_ENV: &str = "METACODES_TUI_TEST_MARKS";
 pub const PLACEHOLDER: &str = "Try \"fix typecheck errors\"";
+pub const INJECTED: &str = "\x1b]52;c;aGk=\x07\x1b]0;INJECTED-TITLE\x07\x1b[38;2;1;2;3mtinted\x1b[0m\x1bPINJECTED-DCS\x1b\\\u{9d}52;c;aGk=\x07\u{9b}2J";
+pub const INJECTED_SEQUENCES: [&[u8]; 6] = [
+    b"\x1b]52",
+    b"\x1b]0;INJECTED",
+    b"\x1b[38;2;1;2;3m",
+    b"\x1bPINJECTED",
+    "\u{9d}".as_bytes(),
+    "\u{9b}".as_bytes(),
+];
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(6);
 pub const SESSION_LIMIT: Duration = Duration::from_secs(20);
 

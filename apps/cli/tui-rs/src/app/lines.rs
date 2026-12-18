@@ -341,7 +341,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
             rows.pop();
         }
         for line in rows {
-            writeln!(out, "{line}")?;
+            writeln!(out, "{}", inert(&line))?;
         }
         writeln!(out)
     }
@@ -476,10 +476,16 @@ impl<'a, K: Kernel> LineMode<'a, K> {
         }
         self.printed = cells.len();
         for line in t.plain_lines(self.width) {
-            writeln!(out, "{}", line.trim_end())?;
+            writeln!(out, "{}", inert(line.trim_end()))?;
         }
         out.flush()
     }
+}
+
+fn inert(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    crate::transcript::tool_card::append_printable(&mut out, line);
+    out
 }
 
 fn read_line<R: BufRead + ?Sized>(input: &mut R) -> io::Result<Option<String>> {

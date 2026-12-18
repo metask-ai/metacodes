@@ -106,6 +106,24 @@ fn piped_lines_run_turns_and_eof_says_goodbye() {
 }
 
 #[test]
+fn escape_sequences_in_tool_output_reach_line_mode_output_inert() {
+    let script = format!(
+        "await-input\ntool Bash {{\"command\":\"printf '\\u001b]52;c;aGk=\\u0007'\"}}\nresult {INJECTED} done\ntool BashOutput {{\"bash_id\":\"1\"}}\nresult {INJECTED} polled\ntool mcp__demo__fetch {{\"url\":\"x\"}}\nresult {INJECTED} fetched\nassistant {INJECTED} said\nend\n"
+    );
+    let (out, _) = line_mode(&script, "go\n");
+    assert!(out.contains("]52;c;aGk="), "{out:?}");
+    assert!(out.contains("tinted"), "{out:?}");
+    assert_eq!(out.matches("INJECTED-TITLE").count(), 3, "{out:?}");
+    assert!(out.contains("said"), "{out:?}");
+    for c in out.chars() {
+        assert!(
+            !c.is_control() || c == '\n' || c == '\t',
+            "{c:?} in {out:?}"
+        );
+    }
+}
+
+#[test]
 fn exit_says_goodbye_and_help_prints_a_report() {
     let (out, inputs) = line_mode("", "/help\n/exit\nnever\n");
     assert!(out.contains(lines::HELP_INTRO), "{out}");
