@@ -20,6 +20,7 @@ const shutdown = @import("../host_shutdown.zig");
 const bg_probe = @import("tui/bg_probe.zig");
 const util_time = @import("metacodes-base").util.time;
 const newline = @import("../app/terminal_setup/newline.zig");
+const terminal_env = @import("../app/terminal_setup/env.zig");
 
 // ============================================================================
 // Key 抽象
@@ -1120,11 +1121,8 @@ fn nonEmptyEnv(name: [*:0]const u8) bool {
     return if (envValue(name)) |v| v.len > 0 else false;
 }
 
-pub const no_keyboard_enhancement_env = "METACODES_NO_KEYBOARD_ENHANCEMENT";
-
-pub fn keyboardEnhancementOptedOut() bool {
-    return envValue(no_keyboard_enhancement_env) != null;
-}
+pub const no_keyboard_enhancement_env = terminal_env.no_keyboard_enhancement_env;
+pub const keyboardEnhancementOptedOut = terminal_env.keyboardEnhancementOptedOut;
 
 /// 读真实 env 调 classifyKittyKeyboard。
 pub fn keyboardPolicy() KeyboardPolicy {

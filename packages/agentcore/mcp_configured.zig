@@ -110,7 +110,7 @@ pub const Surface = struct {
         var server_binding: [32]u8 = undefined;
         hash.final(&server_binding);
         const identity = core.mcp_canonical.ToolIdentity{ .server_binding_identity = server_binding, .name = binding.mcp_tool_name, .schema_fingerprint = schema_fingerprint };
-        return .{ .namespace = .mcp, .name = binding.mcp_tool_name, .binding = identity.permissionBinding(&fingerprint) };
+        return .{ .namespace = .mcp, .name = binding.mcp_tool_name, .binding = identity.permissionBinding(&fingerprint), .server = server_name };
     }
 
     pub fn permissionRuleName(self: *const Surface, arena: std.mem.Allocator, name: []const u8) !?[]u8 {

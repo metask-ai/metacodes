@@ -138,6 +138,7 @@ pub const JobEntry = struct {
     /// valid (they are freed at teardown) so an outstanding value snapshot
     /// never dangles; only the directory entries are gone.
     spool_released: bool = false,
+    output_hidden: bool = false,
     kind: JobKind = .plain,
     watchdog: ?Watchdog = null,
     stop_in_progress: bool = false,
@@ -430,6 +431,12 @@ pub const JobRegistry = struct {
 
     pub fn spawnBackgroundSupervised(self: *JobRegistry, command: []const u8, cwd: ?[]const u8, owner: SessionId, supervision: Supervision) !JobEntry {
         return self.spawn(command, cwd, .background, owner, true, .plain, supervision);
+    }
+
+    pub fn hideOutput(self: *JobRegistry, id: []const u8) void {
+        self.lock();
+        defer self.unlock();
+        if (self.getPtrLocked(id)) |entry| entry.output_hidden = true;
     }
 
     pub fn spawnMonitorOwned(self: *JobRegistry, command: []const u8, cwd: ?[]const u8, owner: SessionId, description: []const u8, timeout_ms: ?u64) !JobEntry {
@@ -1209,6 +1216,7 @@ fn monitorEnd(entry: *const JobEntry, state: monitor_stream.State) monitor_strea
         .expired => .{ .expired = .{ .after_ms = state.timeout_ms orelse 0, .events_delivered = state.events_delivered } },
         .too_much_output => .too_much_output,
     };
+    if (entry.output_hidden) return .{ .output_hidden = if (entry.exit_code) |code| .{ .exited = code } else .stopped };
     if (entry.status == .exited) {
         const code = entry.exit_code orelse 0;
         return if (code == 0) .stream_ended else .{ .script_failed = code };

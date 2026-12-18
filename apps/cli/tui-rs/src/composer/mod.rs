@@ -236,8 +236,7 @@ impl Composer {
     }
 
     fn insert_paste(&mut self, pasted: String) {
-        let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
-        self.textarea.insert_str(&normalized);
+        self.textarea.insert_str(&paste::with_line_feeds(pasted));
         self.paste_burst.clear_after_explicit_paste();
     }
 
@@ -502,6 +501,11 @@ fn is_submit_key(key: &KeyEvent) -> bool {
 }
 
 pub fn normalize_key(mut key: KeyEvent) -> KeyEvent {
+    if key.code == KeyCode::Char('[') && key.modifiers == KeyModifiers::CONTROL {
+        key.code = KeyCode::Esc;
+        key.modifiers = KeyModifiers::NONE;
+        return key;
+    }
     if let KeyCode::Char(c) = key.code
         && c.is_ascii_uppercase()
         && key

@@ -680,6 +680,34 @@ fn permission_dialog_defaults_to_no_for_hard_to_undo_calls_and_esc_denies() {
 }
 
 #[test]
+fn a_credential_write_offers_no_always_allow_and_says_why() {
+    let mut d = permission_driver(
+        "permission-credential Bash {\"command\":\"security find-generic-password -s x -w > pw.txt\"}",
+    );
+    let Some(Dialog::Permission(p)) = &d.state.dialog else {
+        unreachable!()
+    };
+    assert!(
+        p.options
+            .iter()
+            .all(|o| o.choice != PermissionChoice::AllowSession)
+    );
+    assert_eq!(p.options[p.selected].choice, PermissionChoice::DenyOnce);
+    assert_eq!(
+        p.reason_text(),
+        Some("Writes a stored password to a file or exports a keychain, so it asks in every mode.")
+    );
+    d.event(key(KeyCode::Esc));
+    assert!(matches!(
+        d.kernel.answers.last(),
+        Some(UiResponse::Permission {
+            choice: PermissionChoice::DenyOnce,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn ctrl_c_in_a_dialog_denies_and_interrupts() {
     let mut d = permission_driver("permission Bash {}");
     d.event(ctrl('c'));

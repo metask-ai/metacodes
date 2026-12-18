@@ -23,7 +23,7 @@ run() {
 case "$target" in
   *-windows-*)
     exe=.exe
-    windows_tests=(--test windows_paths --test windows_home --test windows_newline --test windows_conhost)
+    windows_tests=(--test windows_paths --test windows_home --test windows_newline --test windows_conhost --test windows_suggestion_git)
     run "Clippy" cargo clippy --locked --lib --bins -- -D warnings
     run "Clippy (tests)" cargo clippy --locked --profile test --lib --bins "${windows_tests[@]}" --test installed_first_frame -- -D warnings
     run "Tests" cargo test --locked --no-fail-fast --lib --bins "${windows_tests[@]}"

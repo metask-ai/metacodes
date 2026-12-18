@@ -509,3 +509,42 @@ fn reply_draft_survives_permission_dialog_and_help_opened_in_a_reply_lets_the_ne
     assert_eq!(d.state.composer.text(), "h");
     assert!(!d.state.help_open);
 }
+
+#[test]
+fn an_agent_list_opened_in_a_reply_does_not_swallow_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = generating_with_agents(dir.path());
+    d.event(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(d.state.switcher.view, AgentView::List);
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    type_slowly(&mut d, "h");
+    assert_eq!(d.state.composer.text(), "h", "{:#?}", d.rows());
+    assert_eq!(d.state.switcher.view, AgentView::Closed);
+}
+
+#[test]
+fn help_opened_in_a_reply_is_closed_at_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = generating_with_agents(dir.path());
+    d.event(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(d.state.help_open);
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    assert!(!d.state.help_open, "{:#?}", d.rows());
+}
+
+#[test]
+fn an_agent_output_opened_in_a_reply_does_not_swallow_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = generating_with_agents(dir.path());
+    d.event(key(KeyCode::Down, KeyModifiers::NONE));
+    d.event(key(KeyCode::Down, KeyModifiers::NONE));
+    d.event(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(d.state.switcher.view, AgentView::Viewing);
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    type_slowly(&mut d, "h");
+    assert_eq!(d.state.composer.text(), "h", "{:#?}", d.rows());
+    assert_eq!(d.state.switcher.view, AgentView::Closed);
+}

@@ -555,6 +555,17 @@ fn process_root() -> &'static ProcessRoot {
     })
 }
 
+pub fn skip_below_abi_revision(revision: u32) -> bool {
+    let linked = metacodes_tui::kernel::real::ABI_REVISION;
+    if linked < revision {
+        eprintln!(
+            "skipped: the linked kernel has ABI revision {linked}, this test needs {revision}"
+        );
+        return true;
+    }
+    false
+}
+
 pub fn sandbox() -> Sandbox {
     let state = process_root().state.clone();
     let dir = tempfile::tempdir().expect("tempdir");
