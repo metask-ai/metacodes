@@ -10,6 +10,30 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **`metacodes-tui` keeps the order of an ASCII character followed at once by
+  Chinese or other non-ASCII text:** in a fast stream of key events, such as
+  an input method committing several characters or a terminal that delivers
+  a paste as keys, `/你好` used to land in the prompt as `你好/` and `a你好` as
+  `你好a`, and Enter sent the reordered text. The held first ASCII character
+  is now placed before the non-ASCII character that follows it. A fast
+  multi-line paste whose lines are Chinese no longer submits part of itself:
+  the Enter that ended a line could arrive after the paste had already been
+  flushed and send the lines before it to the model.
+
+### Changed
+
+- **`metacodes-tui` sends a `/` line that names no command or Skill to the
+  model:** a line such as `/你帮我查看一下这个电脑上有什么skill` or
+  `/modle hello` used to stop at `Unknown command`. It now goes to the model
+  exactly as typed, at the idle prompt and during a reply alike, and a note
+  under it, shown only in the transcript, says it is not a registered command
+  or skill and, when a command is close, names it (`Did you mean /model?`). Commands,
+  Skills (Chinese names included) and a lone `/` work as before, and without
+  a model the line is refused like any other prompt
+  ([doc/API.md](doc/API.md#cli-surface)).
+
 ## 0.18.2 — 2026-12-16
 
 - **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. The `metacodes bench` subcommand, Bench CI jobs, and build targets have been removed from this repository.

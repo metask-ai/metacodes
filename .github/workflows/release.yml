@@ -376,6 +376,17 @@ jobs:
             echo "::error::$prefix/bin/metacodes-tui --version printed '$printed', expected 'metacodes $version'"
             exit 1
           fi
+      - name: The installed terminal interface draws its first frame
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        timeout-minutes: 20
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.TUI_RUST_TOOLCHAIN }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/tui-first-frame
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal
+          apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes-tui"
       # AgentCore is released under its own agentcore-vX.Y.Z tag
       # (doc/RELEASE_AUTOMATION_DESIGN.md §2a); a main-project tag carries none of it.
       - name: Archive (AgentCore SDK)
@@ -579,6 +590,17 @@ jobs:
           Write-Output $printed
           if ($code -ne 0) { Write-Output "::error::$tui --version exited with $code"; exit 1 }
           if ($printed -cne "metacodes $version") { Write-Output "::error::$tui --version printed '$printed', expected 'metacodes $version'"; exit 1 }
+      - name: The installed terminal interface draws its first frame
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        timeout-minutes: 20
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.TUI_RUST_TOOLCHAIN }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/tui-first-frame
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal
+          apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes-tui.exe"
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd

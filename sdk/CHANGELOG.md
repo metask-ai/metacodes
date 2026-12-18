@@ -49,6 +49,11 @@ empty `### Migration`.
   link or a running process uses it. The Node and Python SDKs' "library not
   found" error says how to install it again.
 
+### Removed
+
+- The Windows bundle no longer carries `bin/metacodes-fs-helper.exe`; nothing
+  on Windows ever ran it (Windows has no sandbox backend).
+
 ### Migration
 
 - A Host whose callback thread blocks until `destroy` or `stop_all` returns
@@ -72,6 +77,7 @@ empty `### Migration`.
   and Node (`backgroundHostTools: false`) set it by default.
 - A Host tool that checks `RunContextV1` for identity must accept a non-empty
   `job_id` (a background sub-agent's call); an empty one is the Run's own path.
+- Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
 
 ## 0.23.0 — 2026-12-17
 
