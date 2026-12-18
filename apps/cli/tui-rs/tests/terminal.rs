@@ -376,6 +376,51 @@ fn copy_sends_osc52_and_the_notice_says_where_it_went() {
 }
 
 #[test]
+fn a_native_copy_that_succeeds_sends_no_osc52_and_a_failed_one_falls_back_to_it() {
+    let two = NonZeroUsize::new(2).unwrap();
+    let mut asked = None;
+    let mut out = Vec::new();
+    let notice = clipboard::copy_with(
+        "hi",
+        Some(|text: &str| {
+            asked = Some(text.to_string());
+            true
+        }),
+        TmuxClipboard::Drops,
+        &mut out,
+    );
+    assert_eq!(asked.as_deref(), Some("hi"));
+    assert_eq!(String::from_utf8_lossy(&out), "");
+    assert_eq!(notice, Some(CopyNotice::SystemClipboard { chars: two }));
+    assert_eq!(notice.unwrap().text(), "✓ Copied 2 chars");
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_with(
+        "hi",
+        Some(|_: &str| false),
+        TmuxClipboard::Unknown,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_with("hi", Some(|_: &str| false), TmuxClipboard::Drops, &mut out);
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TmuxDropped));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_with(
+        "hi",
+        None::<fn(&str) -> bool>,
+        TmuxClipboard::Unknown,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
+}
+
+#[test]
 fn the_copy_notice_counts_characters_with_thousands_separators() {
     let count = |n: usize| clipboard::char_count(NonZeroUsize::new(n).unwrap());
     assert_eq!(count(1), "1 char");

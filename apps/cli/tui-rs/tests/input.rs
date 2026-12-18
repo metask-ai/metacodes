@@ -1717,3 +1717,71 @@ fn a_multi_line_unregistered_slash_line_is_hinted_by_the_name_on_its_first_line(
     );
     assert!(d.state.picker.is_none());
 }
+
+fn unbracketed_burst(d: &mut Driver, text: &str) {
+    for ch in text.chars() {
+        let code = match ch {
+            '\r' => KeyCode::Enter,
+            c => KeyCode::Char(c),
+        };
+        d.event(key(code));
+        d.state.clock += std::time::Duration::from_micros(100);
+    }
+}
+
+#[test]
+fn space_dismisses_plain_slash_menu_and_unbracketed_slash_paste_runs_no_command() {
+    let dir = project();
+    let mut d = Driver::new("", 80, 24, dir.path());
+    typed(&mut d, "/he");
+    let rows = menu_rows(&d);
+    assert!(
+        rows.iter().any(|r| r.trim_start().starts_with("/help")),
+        "{rows:#?}"
+    );
+    typed(&mut d, " ");
+    assert!(menu_rows(&d).is_empty(), "{:#?}", d.rows());
+    assert_eq!(d.state.composer.text(), "/he ");
+    typed(&mut d, "x");
+    assert!(menu_rows(&d).is_empty(), "{:#?}", d.rows());
+    d.state.composer.set_text("");
+    typed(&mut d, "/mode ");
+    assert_eq!(
+        menu_rows(&d).iter().filter(|r| !r.is_empty()).count(),
+        5,
+        "{:#?}",
+        d.rows()
+    );
+    d.state.composer.set_text("");
+
+    let senders: [fn(&mut Driver, &str); 2] = [unbracketed_burst, |d, text| {
+        console_records(d, text, std::time::Duration::from_micros(100))
+    }];
+    for send in senders {
+        let mut d = Driver::new("", 80, 24, dir.path());
+        send(&mut d, "/help\rfoo");
+        settle_burst(&mut d);
+        assert_eq!(d.state.composer.text(), "/help\nfoo");
+        assert!(texts(&d, CellKind::User).is_empty());
+        assert!(d.kernel.inputs.is_empty());
+        let rows = d.rows();
+        assert!(
+            !rows.iter().any(|r| r.contains("List available subagents")),
+            "{rows:#?}"
+        );
+
+        let mut d = Driver::new("", 80, 24, dir.path());
+        send(&mut d, "/he\r");
+        settle_burst(&mut d);
+        assert_eq!(texts(&d, CellKind::User), vec!["/he".to_string()]);
+        assert_eq!(d.kernel.inputs, vec!["/he".to_string()]);
+        assert_eq!(
+            texts(&d, CellKind::WarnMark),
+            vec![
+                "/he is not a registered command or skill, so it was sent as a message."
+                    .to_string()
+            ]
+        );
+        assert!(d.state.composer.is_empty());
+    }
+}
