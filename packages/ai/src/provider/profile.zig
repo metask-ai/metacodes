@@ -345,23 +345,21 @@ pub const ChannelDescriptor = struct {
         const base_raw = override orelse self.base_url;
         if (override != null)
             try EndpointPolicy.validateBoth(profile_policy, selected.policy, base_raw);
-        const base = routeBase(protocol, base_raw);
         const suffix = switch (protocol.shape()) {
             .base_origin => "",
             .absolute_request_url => selected.suffix(),
         };
+        const base = withoutRepeatedVersion(std.mem.trimEnd(u8, base_raw, "/"), suffix);
         if (base.len + suffix.len > buffer.len) return error.EndpointBufferTooSmall;
         @memcpy(buffer[0..base.len], base);
         @memcpy(buffer[base.len..][0..suffix.len], suffix);
         return buffer[0 .. base.len + suffix.len];
     }
 
-    fn routeBase(protocol: Protocol, base_raw: []const u8) []const u8 {
-        const base = std.mem.trimEnd(u8, base_raw, "/");
-        return switch (protocol) {
-            .anthropic_messages => if (std.mem.endsWith(u8, base, "/v1")) base[0 .. base.len - "/v1".len] else base,
-            else => base,
-        };
+    fn withoutRepeatedVersion(base: []const u8, suffix: []const u8) []const u8 {
+        const version = "/v1";
+        if (!std.mem.startsWith(u8, suffix, version ++ "/") or !std.mem.endsWith(u8, base, version)) return base;
+        return base[0 .. base.len - version.len];
     }
 };
 
@@ -963,6 +961,28 @@ test "a Messages base ending in /v1 drops it before the route appends /v1/messag
     try std.testing.expectEqualStrings(
         "http://127.0.0.1:8123/relay/v12/v1/messages",
         try channels[0].endpointFor(profile.endpoint_policy, .anthropic_messages, "http://127.0.0.1:8123/relay/v12", &buffer),
+    );
+    const declared = [_]ProtocolRoute{.{ .protocol = .{ .custom = .{ .id = "relay_anthropic", .path_suffix = "/v1/messages", .wire = .anthropic_messages } } }};
+    const declared_channels = [_]ChannelDescriptor{.{
+        .id = Slug.lit("default"),
+        .display_name = "Default",
+        .base_url = "http://127.0.0.1:8123/relay/v1",
+        .routes = &declared,
+    }};
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:8123/relay/v1/messages",
+        try declared_channels[0].endpointFor(profile.endpoint_policy, declared[0].protocol, null, &buffer),
+    );
+    const own_suffix = [_]ProtocolRoute{.{ .protocol = .{ .custom = .{ .id = "relay_messages", .path_suffix = "/messages", .wire = .anthropic_messages } } }};
+    const own_suffix_channels = [_]ChannelDescriptor{.{
+        .id = Slug.lit("default"),
+        .display_name = "Default",
+        .base_url = "http://127.0.0.1:8123/relay/v1",
+        .routes = &own_suffix,
+    }};
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:8123/relay/v1/messages",
+        try own_suffix_channels[0].endpointFor(profile.endpoint_policy, own_suffix[0].protocol, null, &buffer),
     );
     const chat = [_]ProtocolRoute{.{ .protocol = .openai_chat }};
     const openai = [_]ChannelDescriptor{.{
