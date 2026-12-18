@@ -797,3 +797,310 @@ fn the_full_screen_never_shows_the_password_while_the_read_runs() {
     assert!(followup.contains(HIDDEN_NOTE), "{followup}");
     assert!(!followup.contains(STORED_PASSWORD), "{followup}");
 }
+
+const SLOW_SERVER: &str = r#"#!/bin/sh
+sleep 8
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"slow","version":"1"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo_slow_4k","description":"echoes","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id" ;;
+    *) if [ -n "$id" ]; then printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"; fi ;;
+  esac
+done
+"#;
+
+fn slow_mcp_session(provider: &MockProvider) -> (Session, tempfile::TempDir) {
+    let state = tempfile::tempdir().expect("state");
+    let script = state.path().join("slow-server.sh");
+    std::fs::write(&script, SLOW_SERVER).unwrap();
+    let config = json!({"mcpServers": {"slow": {
+        "command": "/bin/sh",
+        "args": [script.display().to_string()],
+    }}});
+    std::fs::write(state.path().join("config.json"), config.to_string()).unwrap();
+    let dir = tempfile::tempdir().expect("workspace");
+    let started = std::time::Instant::now();
+    let mut s = Session::start(kernel_spawn(provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    s.wait_for("the footer names the connecting server", |s| {
+        s.footer().contains("connecting to MCP servers (0/1)")
+    });
+    s.send(b"hi");
+    s.wait_for("typing before the server answers", |s| {
+        s.draft_lines().concat() == "hi"
+    });
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    (s, state)
+}
+
+fn send_and_wait_for_the_server(s: &mut Session) {
+    s.send(ENTER);
+    s.wait_for("the wait for the server", |s| {
+        screen_has(s, "Connecting to MCP servers")
+    });
+    assert!(s.status().contains("generating"), "{}", s.status());
+}
+
+#[test]
+fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
+    let provider = MockProvider::start(vec![Step::Text("answered after the server".into())]);
+    let (mut s, _state) = slow_mcp_session(&provider);
+    send_and_wait_for_the_server(&mut s);
+    assert!(
+        s.try_wait_for(std::time::Duration::from_secs(15), |s| {
+            screen_has(s, "⏺ answered after the server")
+        }),
+        "{}",
+        s.dump()
+    );
+    s.wait_for("back to input", |s| s.status().contains("input"));
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].to_string().contains("mcp__slow__echo_slow_4k"),
+        "{}",
+        bodies[0]
+    );
+    quit(&mut s);
+
+    let provider = MockProvider::start(vec![Step::Text("never asked".into())]);
+    let (mut s, _state) = slow_mcp_session(&provider);
+    send_and_wait_for_the_server(&mut s);
+    s.send(b"\x1b");
+    s.wait_for("back to input", |s| s.status().contains("input"));
+    assert!(!screen_has(&s, "Connecting to MCP servers"), "{}", s.dump());
+    s.send(b"again");
+    s.wait_for("typing after the cancel", |s| {
+        s.draft_lines().concat() == "again"
+    });
+    s.settle(std::time::Duration::from_millis(8500));
+    assert!(provider.bodies().is_empty(), "{:?}", provider.bodies());
+    s.send(CTRL_C);
+    s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    quit(&mut s);
+
+    let (mut s, _state) = slow_mcp_session(&provider);
+    assert!(
+        s.footer().contains("connecting to MCP servers (0/1)"),
+        "{}",
+        s.dump()
+    );
+    s.send(CTRL_C);
+    s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    let sent = std::time::Instant::now();
+    quit(&mut s);
+    assert!(
+        sent.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        sent.elapsed()
+    );
+    assert!(provider.bodies().is_empty());
+}
+
+fn session_dir(state: &std::path::Path) -> std::path::PathBuf {
+    let project = std::fs::read_dir(state.join("projects"))
+        .expect("projects dir")
+        .flatten()
+        .next()
+        .expect("one project")
+        .path();
+    std::fs::read_dir(&project)
+        .expect("sessions")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("tool-observations.jsonl").is_file())
+        .expect("a session with a journal")
+}
+
+fn journal_kinds(session: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(session.join("tool-observations.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].clone())
+        .collect()
+}
+
+fn kind(event: &serde_json::Value) -> String {
+    event.as_object().unwrap().keys().next().unwrap().clone()
+}
+
+fn signalled_mid_run(
+    signal: libc::c_int,
+    name: &str,
+) -> (tempfile::TempDir, tempfile::TempDir, String) {
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![
+        Step::Text("seeded".into()),
+        Step::Stall("counting".into()),
+    ]);
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "seed");
+    s.wait_for("answer", |s| screen_has(s, "⏺ seeded"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    type_line(&mut s, "count slowly");
+    s.wait_for("partial", |s| screen_has(s, "counting"));
+    let session = session_dir(state.path());
+    assert!(session.join("tool-observations.lock").exists());
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    unsafe {
+        libc::kill(pid, signal);
+    }
+    let (_, died_of) = s.wait_end();
+    let workspace = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+    assert!(died_of.unwrap_or_default().contains(name), "{}", s.dump());
+    assert!(!s.screen().alternate_screen(), "{}", s.dump());
+    let screen = s.lines().join("\n");
+    assert_eq!(
+        screen.contains("Resume this session with:"),
+        signal != libc::SIGHUP,
+        "{screen}"
+    );
+    let events = journal_kinds(&session);
+    let kinds: Vec<String> = events.iter().map(kind).collect();
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "run_started").count(),
+        2,
+        "{kinds:?}"
+    );
+    assert_eq!(kinds.last().map(String::as_str), Some("run_finished"));
+    let stop = &events.last().unwrap()["run_finished"]["stop_reason"];
+    assert_ne!(stop, "end_turn", "{stop}");
+    assert!(
+        !session.join("tool-observations.lock").exists(),
+        "a closed Run gives its lease up"
+    );
+    let id = session.file_name().unwrap().to_string_lossy().into_owned();
+    (state, workspace, id)
+}
+
+fn resume_and_answer(
+    state: &std::path::Path,
+    dir: tempfile::TempDir,
+    id: &str,
+    provider: &MockProvider,
+    then: impl FnOnce(&mut Session),
+) {
+    let mut s = Session::start(kernel_spawn(provider, state, Some(id)), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "continue");
+    then(&mut s);
+    quit(&mut s);
+}
+
+#[test]
+fn sigterm_or_sighup_mid_run_closes_the_journal_and_the_resume_is_not_abandoned() {
+    for (signal, name) in [(libc::SIGTERM, "Terminated"), (libc::SIGHUP, "Hangup")] {
+        let (state, workspace, id) = signalled_mid_run(signal, name);
+        let provider = MockProvider::start(vec![Step::Text("resumed reply".into())]);
+        resume_and_answer(state.path(), workspace, &id, &provider, |s| {
+            s.wait_for("the resumed answer", |s| screen_has(s, "⏺ resumed reply"));
+            s.wait_for("run ended", |s| s.status().contains("input"));
+            assert!(!screen_has(s, "abandoned"), "{}", s.dump());
+        });
+        let kinds: Vec<String> = journal_kinds(&session_dir(state.path()))
+            .iter()
+            .map(kind)
+            .collect();
+        assert!(!kinds.iter().any(|k| k == "run_abandoned"), "{kinds:?}");
+        assert_eq!(kinds.last().map(String::as_str), Some("run_finished"));
+    }
+}
+
+#[test]
+fn a_held_run_lease_refuses_the_turn_with_the_holder_pid_and_the_tui_stays_up() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let (state, workspace, id) = signalled_mid_run(libc::SIGTERM, "Terminated");
+    let session = session_dir(state.path());
+    let owner = std::process::id();
+    let record = json!({
+        "schema_version": "metacodes-run-lease-v1",
+        "pid": owner,
+        "run_id": "0123456789abcdef01234567",
+        "acquired_wall_ns": 1793020790000000000u64,
+        "state": "running",
+    });
+    let mut lease = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(session.join("tool-observations.lock"))
+        .unwrap();
+    lease.write_all(record.to_string().as_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let provider = MockProvider::start(vec![Step::Text("should not reach".into())]);
+    resume_and_answer(state.path(), workspace, &id, &provider, |s| {
+        let pid = format!("pid {owner}");
+        s.wait_for("the refusal naming the holder", |s| {
+            s.lines().join(" ").contains(&pid)
+        });
+        s.wait_for("back to input", |s| s.status().contains("input"));
+        s.send(b"x");
+        s.wait_for("typing still works", |s| s.draft_lines().concat() == "x");
+        s.send(CTRL_C);
+        s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    });
+    assert!(provider.bodies().is_empty());
+    drop(lease);
+}
+
+fn open_skills(s: &mut Session) {
+    type_line(s, "/skills");
+    s.wait_for("the skills dialog", |s| {
+        screen_has(
+            s,
+            "0 skills · enter/space to cycle, / to search, Esc to close",
+        )
+    });
+}
+
+fn open_login(s: &mut Session) {
+    type_line(s, "/login chatgpt-codex");
+    s.wait_for("the sign-in waiting for the browser", |s| {
+        screen_has(s, "Signing in to ChatGPT (Codex)") && screen_has(s, "Address: (paste it here)")
+    });
+}
+
+#[test]
+fn sigterm_and_sighup_while_skills_or_a_browser_sign_in_is_open_restore_the_terminal() {
+    for open in [open_skills as fn(&mut Session), open_login] {
+        for (signal, name) in [(libc::SIGTERM, "Terminated"), (libc::SIGHUP, "Hangup")] {
+            let state = tempfile::tempdir().expect("state");
+            let dir = tempfile::tempdir().expect("workspace");
+            let provider = MockProvider::start(Vec::new());
+            let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+            s.wait_for("first frame", |s| s.status().contains("input"));
+            open(&mut s);
+            let pid = s.pid().expect("pid") as libc::pid_t;
+            let sent = std::time::Instant::now();
+            unsafe {
+                libc::kill(pid, signal);
+            }
+            let (_, died_of) = s.wait_end();
+            assert!(
+                sent.elapsed() < std::time::Duration::from_secs(4),
+                "{:?}",
+                sent.elapsed()
+            );
+            assert!(died_of.unwrap_or_default().contains(name), "{}", s.dump());
+            assert!(!s.screen().alternate_screen(), "{}", s.dump());
+            assert_eq!(
+                s.count(b"\x1b[?1049l"),
+                s.count(b"\x1b[?1049h"),
+                "left the screen"
+            );
+            assert!(s.count(b"\x1b[?2004l") >= 1, "bracketed paste off");
+        }
+    }
+}

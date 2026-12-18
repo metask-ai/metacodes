@@ -1031,7 +1031,16 @@ removable by running uninstall again), and 2 means a usage error.
   numbers for one that allows several, or the line as its answer. Once the
   answers run out a permission request is denied and a question takes its
   first option. A file it cannot read is a warning on stderr; without the
-  variable it refuses every request.
+  variable it refuses every request. Commands that need the full screen print what to
+  do instead and change nothing: `/model` without a model id, or with a
+  name that matches no model, names `/model use <model-id>` and `--model`,
+  `/login` names `metacodes login`,
+  `/transcript` says the conversation is already printed, and `/memory edit
+  <slot>` names the file. `/teamwork <request>` names a full-screen
+  terminal and `metacodes --preview teamwork run --request-file <file>
+  --approve`, and a `/teamwork` proposal waiting for approval is rejected
+  with a note. `/exit`, `exit` and the end of the input print
+  `Goodbye!` once.
 - **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, or `/providers`, the `/kg` subcommands other than `plan` and `sync`, or `/memory edit auto`. A `/kg` or `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills.
 - **Input during a reply (`metacodes-tui`):** while a reply is being
   generated the slash menu and `Tab` completion work as they do at the idle
@@ -1041,8 +1050,9 @@ removable by running uninstall again), and 2 means a usage error.
   shell line waits for the reply to end. A line is a slash command by the
   idle prompt's rule: without the blanks around it, it is `/`, a name
   (letters, digits and `_`, with `:` or `-` after the first character, or
-  characters outside ASCII), and then a blank or the end of the line, and
-  the name is a command or a Skill the user can invoke. Any other line,
+  characters outside ASCII), and then a space, tab, line break or the end of
+  the line, and the name is a command or a Skill the user can invoke; what
+  follows the name, later lines included, is its arguments. Any other line,
   `/usr/bin is missing`, `/tmp is full` or `/modle hello` alike, is plain
   text, at the idle prompt as during a reply: it goes to the model exactly
   as typed, and when it has a name of that shape a note under the echoed
@@ -1094,7 +1104,10 @@ typed prompt, after a dim count of the rest; `/transcript` shows all of it). Wha
 live view never showed stays out: messages the runtime wrote itself
 (`Message.origin = host`, recorded as `"origin":"host"` in `transcript.jsonl`;
 a record without the key is the user's or the model's) and text blocks that
-ride along with tool results. `/resume <id>` clears the screen and does the
+ride along with tool results. A recorded `!cmd` shows as its echo and its output,
+and an assistant message's thinking as a dim `✻ Thought`. `metacodes-tui`
+writes the conversation under the startup notices and ends it with
+`Resumed session (<n> messages). Continue by sending a message.` `/resume <id>` clears the screen and does the
 same, then shows the command and what it restored. An id that names no session exits 1 before the REPL starts;
 `--resume` beside `-p`/`-`, `--web`, `serve`, `--resume-response`, `--session`,
 `--agent-name` or `--dump-*` is a usage error. When an interactive session whose
