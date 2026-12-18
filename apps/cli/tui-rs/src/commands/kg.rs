@@ -16,7 +16,7 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
 }
 
 fn during_reply(args: &str) -> DuringReply {
-    if args.trim_matches([' ', '\t']) == "sync" {
+    if args.trim_matches(super::NAME_END) == "sync" {
         DuringReply::AfterReply
     } else {
         DuringReply::Now

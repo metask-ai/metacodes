@@ -289,6 +289,17 @@ fn a_mode_the_settings_disable_is_refused_by_its_display_name_and_setting() {
     );
     send(&mut d, "/mode bypassPermissions");
     assert!(d.kernel.modes.is_empty());
+    send(&mut d, "/mode auto");
+    assert!(d.kernel.modes.is_empty());
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "Permission mode not changed: auto is disabled by settings (disableBypassPermissionsMode)"
+                .into()
+        )
+    );
+    d.state.info.bypass_disabled = false;
     d.state.info.auto_disabled = true;
     send(&mut d, "/mode AUTO");
     assert!(d.kernel.modes.is_empty());

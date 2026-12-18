@@ -9754,7 +9754,6 @@ metacodes-core.types.App.addMessage: fn addMessage(app: *App, role: MessageRole,
 metacodes-core.config: file
 metacodes-core.config.FileConfig: struct
 metacodes-core.config.FileConfig.model: ?[]const u8 = null
-metacodes-core.config.FileConfig.permission_mode: ?[]const u8 = null
 metacodes-core.config.FileConfig.max_turns: ?u32 = null
 metacodes-core.config.FileConfig.verbose: ?bool = null
 metacodes-core.config.FileConfig.no_theme: ?bool = null
@@ -9766,6 +9765,7 @@ metacodes-core.config.resolvePreview: fn resolvePreview(gpa: std.mem.Allocator, 
 metacodes-core.config.loadFromFile: fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !FileConfig
 metacodes-core.config.saveToHome: fn saveToHome(config: FileConfig, allocator: std.mem.Allocator, state_root: []const u8) !void
 metacodes-core.config.saveToFile: fn saveToFile(config: FileConfig, allocator: std.mem.Allocator, path: []const u8) !void
+metacodes-core.config.ignoredNotice: fn ignoredNotice(gpa: std.mem.Allocator, state_root: []const u8) error{OutOfMemory}!?[]u8
 metacodes-core.version_info: file
 metacodes-core.version_info.BuildInfo: struct
 metacodes-core.version_info.BuildInfo.commit: []const u8

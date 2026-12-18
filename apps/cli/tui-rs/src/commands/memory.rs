@@ -202,9 +202,9 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
         return listing(home.as_deref(), state.state_root.as_deref(), &cwd).push(state);
     }
     if let Some(rest) = args.strip_prefix("edit")
-        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+        && (rest.is_empty() || rest.starts_with(super::NAME_END))
     {
-        let slot = rest.trim_matches([' ', '\t']);
+        let slot = rest.trim_matches(super::NAME_END);
         let path = match edit_target(home.as_deref(), state.state_root.as_deref(), &cwd, slot) {
             Ok(path) => path,
             Err(text) => {
@@ -234,7 +234,7 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
 
 fn during_reply(args: &str) -> DuringReply {
     if let Some(rest) = args.strip_prefix("edit")
-        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+        && (rest.is_empty() || rest.starts_with(super::NAME_END))
     {
         DuringReply::AfterReply
     } else {
