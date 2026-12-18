@@ -860,7 +860,7 @@ fn generic_fold(text: &str, opts: Opts, out: &mut Body) {
     }
 }
 
-const HIDDEN_OUTPUT_PREFIX: &str = "Output hidden: this command read a stored password.";
+pub const HIDDEN_OUTPUT_PREFIX: &str = "Output hidden: this command read a stored password.";
 
 pub fn hidden_output_line(content: &str) -> Option<String> {
     let rest = content.strip_prefix(HIDDEN_OUTPUT_PREFIX)?;

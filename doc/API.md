@@ -1989,6 +1989,21 @@ spelled path asks instead.
 AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
 and `disableAutoMode` do not apply to them; the host decides which modes it offers.
 
+### Stored-password reads and writes
+
+A `Bash` or `Monitor` call that reads a password from a credential store
+(`security find-generic-password -w` or `-g`, `secret-tool lookup`,
+`Get-StoredCredential`, and similar) runs without a prompt in full access.
+Its output is hidden from every Host, the transcript, the tool-results
+artifacts and the hooks: the tool result is `Output hidden: this command read a
+stored password. Exit code N. To use the password, pass it to the target program
+within the same command.` The same note reaches `BashOutput`, a background
+`Monitor`'s end notice, the `!` shell command and the web journal. In the other
+permission modes such a read asks first. A call that writes a password to a file
+or exports a keychain asks in every mode, including full access, and offers no
+"always allow". Its permission request carries `"reason":"credential_to_file"`
+(also on the wire v1 `permission` request); every other request has no `reason`.
+
 ### Permission modes the settings disable
 
 `disableBypassPermissionsMode` and `disableAutoMode`, in any settings layer,

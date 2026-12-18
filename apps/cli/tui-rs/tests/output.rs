@@ -1230,3 +1230,12 @@ fn windows_consoles_get_colour_by_host_and_build_and_no_color_still_wins() {
         ColorCapability::None
     );
 }
+
+#[test]
+fn a_hidden_shell_command_shows_its_note_not_a_blank_output() {
+    let note = "Output hidden: this command read a stored password. Exit code 0. To use the password, pass it to the target program within the same command.";
+    let wrapped = serde_json::json!({ "result": note }).to_string();
+    assert_eq!(metacodes_tui::app::shell_output_text(&wrapped), note);
+    assert_eq!(metacodes_tui::app::shell_output_text(note), note);
+}
+

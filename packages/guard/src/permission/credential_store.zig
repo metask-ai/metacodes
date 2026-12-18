@@ -53,7 +53,8 @@ pub fn classify(scratch: std.mem.Allocator, command: []const u8) Class {
 
 pub fn classifyCall(scratch: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) Class {
     if (!std.mem.eql(u8, tool_name, "Bash") and !std.mem.eql(u8, tool_name, "Monitor")) return .none;
-    const command = bash_readonly.commandFromInput(scratch, args_json) orelse return .reads_secret;
+    const command = bash_readonly.commandFromInput(scratch, args_json) orelse
+        return if (hasMarker(args_json)) .reads_secret else .none;
     defer scratch.free(command);
     return classify(scratch, command);
 }
