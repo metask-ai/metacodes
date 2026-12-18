@@ -7,6 +7,7 @@ pub fn parseName(name: []const u8) ?NativeMode {
 }
 
 pub fn parseStrict(name: []const u8) ?NativeMode {
+    if (std.mem.eql(u8, name, "full-access")) return .bypass_permissions;
     if (std.mem.indexOfScalar(u8, name, '-') != null) return null;
     return parseName(name);
 }
