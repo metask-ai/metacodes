@@ -1039,7 +1039,7 @@ fn open_viewer(s: &mut Session) {
 
 fn split_arrow(s: &mut Session, resize: bool, rest: &[u8]) {
     s.send(ESC);
-    s.settle(Duration::from_millis(15));
+    std::thread::sleep(Duration::from_millis(5));
     if resize {
         let cols = if s.cols == 80 { 70 } else { 80 };
         s.parser.screen_mut().set_size(s.rows, cols);
@@ -1053,7 +1053,7 @@ fn split_arrow(s: &mut Session, resize: bool, rest: &[u8]) {
             })
             .expect("resize");
     }
-    s.settle(Duration::from_millis(15));
+    std::thread::sleep(Duration::from_millis(5));
     s.send(rest);
 }
 
