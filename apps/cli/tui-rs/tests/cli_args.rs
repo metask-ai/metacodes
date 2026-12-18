@@ -475,3 +475,39 @@ fn the_zig_name_for_the_permission_flag_is_accepted() {
         "error: invalid permission mode 'yolo' (use --help to list supported flags)\n"
     );
 }
+
+#[cfg(feature = "kernel")]
+#[test]
+fn an_openai_protocol_on_a_provider_without_an_openai_route_stops_the_start_with_exit_2() {
+    let state = tempfile::tempdir().expect("state");
+    std::fs::write(
+        state.path().join("config.json"),
+        r#"{"custom_providers": {"house-messages": {
+  "display_name": "House messages",
+  "credential_kinds": ["api_key"],
+  "env_aliases": [{"name": "HOUSE_MESSAGES_KEY", "kind": "api_key", "canonical": true}],
+  "channels": [{"id": "anthropic", "base_url": "http://127.0.0.1:9", "protocol": "anthropic_messages"}],
+  "models": [{"request_model_id": "house-model", "display_name": "House model"}]}}}"#,
+    )
+    .expect("config.json");
+    let dir = state.path().display().to_string();
+    let (code, out, err) = run(&[
+        "--state-dir",
+        &dir,
+        "--provider",
+        "house-messages",
+        "--model",
+        "house-model",
+        "--openai-protocol",
+        "chat",
+    ]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert_eq!(
+        err.lines().last(),
+        Some(
+            "error: the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and House messages has none: its route speaks Anthropic Messages. Drop the protocol, or choose a provider with an OpenAI route."
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("built-in interface"), "{err}");
+}

@@ -43,6 +43,13 @@ status, compatibility boundaries, and entry points are defined by
   `chat_completions` or `responses`), taking the provider's route on that
   wire when it lists one and otherwise moving the route's endpoint to that
   wire, and puts a Metask sign-in before a Metask key under `oauth-first`.
+  On a provider whose route speaks Anthropic Messages (or Gemini or Bedrock
+  Converse), the protocol moves the session to that provider's OpenAI route
+  and the start says so in one line (`the OpenAI protocol <p> moves
+  <provider> from its <wire> route to its OpenAI route: <endpoint>`); a
+  provider with no OpenAI route, or a `--channel` or `--offer` naming its
+  other route, exits 2 with the reason before any request, with the same
+  wording as `metacodes -p`.
   A bad flag value or a `METACODES_OPENAI_PROTOCOL` that is not one of those
   three words exits 2, Metask takes `chat_completions` only (`responses`
   exits 2 with `Metask exposes the OpenAI chat/completions route, not

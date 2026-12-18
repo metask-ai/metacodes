@@ -60,6 +60,30 @@ fn providers_json(default: &Value) -> String {
                 "key": {"env": [{"name": "OPENAI_API_KEY"}]}
             },
             {
+                "id": "house", "display_name": "House messages", "aliases": [],
+                "auth": {"scheme": "bearer"}, "credential_kinds": ["api_key"],
+                "channels": [
+                    {"id": "anthropic", "base_url": "https://house.example", "routes": [{"protocol": "anthropic_messages"}]},
+                    {"id": "openai", "base_url": "https://house.example/relay/v1", "routes": [{"protocol": "openai_chat"}]}
+                ],
+                "key": {"env": [{"name": "HOUSE_KEY"}]}
+            },
+            {
+                "id": "split", "display_name": "Split relay", "aliases": [],
+                "auth": {"scheme": "bearer"}, "credential_kinds": ["api_key"],
+                "channels": [
+                    {"id": "anthropic", "base_url": "https://split.example", "routes": [{"protocol": "anthropic_messages"}]},
+                    {"id": "openai", "base_url": "https://split.example/v1/", "routes": [{"protocol": "openai_chat"}]}
+                ],
+                "key": {"env": [{"name": "SPLIT_KEY"}]}
+            },
+            {
+                "id": "mono", "display_name": "Mono messages", "aliases": [],
+                "auth": {"scheme": "bearer"}, "credential_kinds": ["api_key"],
+                "channels": [{"id": "anthropic", "base_url": "https://mono.example", "routes": [{"protocol": "anthropic_messages"}]}],
+                "key": {"env": [{"name": "MONO_KEY"}]}
+            },
+            {
                 "id": "kimi", "display_name": "Moonshot Kimi", "aliases": ["moonshot"],
                 "auth": {"scheme": "bearer"}, "credential_kinds": ["api_key"],
                 "channels": [{"id": "cn-openai", "base_url": "https://api.moonshot.example/v1", "routes": [{"protocol": "openai_chat"}]}],
@@ -157,6 +181,38 @@ fn all_offers() -> Vec<Value> {
             "gpt-6",
             "openai_responses",
             "https://api.openai.example/v1/responses",
+        ),
+        offer(
+            "o-h1",
+            "house",
+            "anthropic",
+            "house-model",
+            "anthropic_messages",
+            "https://house.example/v1/messages",
+        ),
+        offer(
+            "o-h2",
+            "house",
+            "openai",
+            "house-model",
+            "openai_chat",
+            "https://house.example/relay/v1/chat/completions",
+        ),
+        offer(
+            "o-s1",
+            "split",
+            "anthropic",
+            "split-model",
+            "anthropic_messages",
+            "https://split.example/v1/messages",
+        ),
+        offer(
+            "o-n1",
+            "mono",
+            "anthropic",
+            "mono-model",
+            "anthropic_messages",
+            "https://mono.example/v1/messages",
         ),
         offer(
             "o-k1",
@@ -1228,15 +1284,9 @@ fn a_route_with_no_offer_on_the_chosen_wire_moves_its_endpoint_to_that_wire() {
         )
     );
     case.flags.channel = Some("anthropic".into());
-    let messages = case.chosen();
     assert_eq!(
-        wire(&messages),
-        (
-            "anthropic_messages",
-            "https://api.deepseek.example/anthropic/v1/messages",
-            Some("o-d3"),
-            super::PROTOCOL_DEFAULT
-        )
+        case.choose().expect_err("named Messages route"),
+        "--channel or --offer chose the Anthropic Messages route of DeepSeek, and the OpenAI protocol responses (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route. Drop one of them, or choose its OpenAI route: --channel default"
     );
 }
 
@@ -1384,4 +1434,139 @@ fn a_sign_out_keeps_the_session_wide_flags_and_drops_the_route_flags() {
     assert_eq!(kept.openai_protocol, Some(OpenAiProtocol::ChatCompletions));
     assert_eq!(kept.auth_precedence, Some(AuthPrecedence::OAuthFirst));
     assert!(kept.provider.is_none() && kept.model.is_none() && kept.api_key.is_none());
+}
+
+fn on_house(provider: &str, model: &str, protocol: Option<OpenAiProtocol>) -> Case {
+    let mut case = Case::new()
+        .env("HOUSE_KEY", "sk-unit-workspace")
+        .env("SPLIT_KEY", "sk-unit-workspace")
+        .env("MONO_KEY", "sk-unit-workspace");
+    case.flags.provider = Some(provider.into());
+    case.flags.model = Some(model.into());
+    case.flags.openai_protocol = protocol;
+    case
+}
+
+const HOUSE_MOVED: &str = "the OpenAI protocol chat_completions moves House messages from its Anthropic Messages route to its OpenAI route: https://house.example/relay/v1/chat/completions";
+
+#[test]
+fn an_openai_protocol_on_a_messages_route_moves_to_the_providers_openai_route_and_says_so() {
+    let plain = on_house("house", "house-model", None).chosen();
+    assert_eq!(wire(&plain).0, "anthropic_messages");
+    assert!(plain.notices.is_empty(), "{:?}", plain.notices);
+
+    let moved = on_house(
+        "house",
+        "house-model",
+        Some(OpenAiProtocol::ChatCompletions),
+    )
+    .chosen();
+    assert_eq!(
+        wire(&moved),
+        (
+            "openai_chat",
+            "https://house.example/relay/v1/chat/completions",
+            Some("o-h2"),
+            super::PROTOCOL_DEFAULT
+        )
+    );
+    assert_eq!(moved.notices, vec![HOUSE_MOVED.to_string()]);
+
+    let by_variable = on_house("house", "house-model", None)
+        .env("METACODES_OPENAI_PROTOCOL", "chat")
+        .chosen();
+    assert_eq!(by_variable.notices, vec![HOUSE_MOVED.to_string()]);
+
+    let responses = on_house("house", "house-model", Some(OpenAiProtocol::Responses)).chosen();
+    assert_eq!(
+        wire(&responses),
+        (
+            "openai_responses",
+            "https://house.example/relay/v1/responses",
+            None,
+            super::OPENAI_PROTOCOL_RESPONSES
+        )
+    );
+    assert_eq!(
+        responses.notices,
+        vec!["the OpenAI protocol responses moves House messages from its Anthropic Messages route to its OpenAI route: https://house.example/relay/v1/responses".to_string()]
+    );
+}
+
+#[test]
+fn an_openai_channel_with_no_listed_offer_still_takes_the_moved_route() {
+    let moved = on_house(
+        "split",
+        "split-model",
+        Some(OpenAiProtocol::ChatCompletions),
+    )
+    .chosen();
+    assert_eq!(
+        wire(&moved),
+        (
+            "openai_chat",
+            "https://split.example/v1/chat/completions",
+            None,
+            super::PROTOCOL_DEFAULT
+        )
+    );
+    assert_eq!(
+        moved.notices,
+        vec!["the OpenAI protocol chat_completions moves Split relay from its Anthropic Messages route to its OpenAI route: https://split.example/v1/chat/completions".to_string()]
+    );
+}
+
+#[test]
+fn an_openai_protocol_on_a_provider_with_only_a_messages_route_is_refused() {
+    assert_eq!(
+        on_house("mono", "mono-model", Some(OpenAiProtocol::ChatCompletions))
+            .choose()
+            .expect_err("no OpenAI route"),
+        "the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and Mono messages has none: its route speaks Anthropic Messages. Drop the protocol, or choose a provider with an OpenAI route."
+    );
+    assert_eq!(
+        on_house("mono", "mono-model", None).chosen().notices,
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn an_openai_protocol_beside_a_channel_or_offer_naming_the_messages_route_is_refused() {
+    let want = "--channel or --offer chose the Anthropic Messages route of House messages, and the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route. Drop one of them, or choose its OpenAI route: --channel openai";
+    let mut channel = on_house(
+        "house",
+        "house-model",
+        Some(OpenAiProtocol::ChatCompletions),
+    );
+    channel.flags.channel = Some("anthropic".into());
+    assert_eq!(channel.choose().expect_err("channel"), want);
+    let mut offer = on_house("house", "house-model", None).env("METACODES_OPENAI_PROTOCOL", "chat");
+    offer.flags.model = None;
+    offer.flags.offer = Some("o-h1".into());
+    assert_eq!(offer.choose().expect_err("offer"), want);
+}
+
+#[test]
+fn a_preset_on_the_messages_route_moves_with_the_protocol_and_its_named_channel_is_refused() {
+    let config =
+        json!({"presets": {"house": {"target": {"kind": "pinned_offer", "offer_id": "o-h1"}}}})
+            .to_string();
+    let mut case = Case::new()
+        .env("HOUSE_KEY", "sk-unit-workspace")
+        .state_file("config.json", &config);
+    case.flags.preset = Some("house".into());
+    case.flags.openai_protocol = Some(OpenAiProtocol::ChatCompletions);
+    let moved = case.chosen();
+    assert_eq!(moved.decision, Decision::Preset);
+    assert_eq!(
+        wire(&moved).1,
+        "https://house.example/relay/v1/chat/completions"
+    );
+    assert_eq!(moved.notices, vec![HOUSE_MOVED.to_string()]);
+    case.flags.channel = Some("anthropic".into());
+    assert!(
+        case.choose().expect_err("named channel").starts_with(
+            "--channel or --offer chose the Anthropic Messages route of House messages"
+        ),
+    );
 }

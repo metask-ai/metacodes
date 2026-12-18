@@ -564,6 +564,12 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     };
     let decision = decide(&facts);
     let mut notices = Vec::new();
+    let moved_from = std::cell::Cell::new(None);
+    let pick = |catalog: &mut dyn Catalog, providers: &Providers, want: &Want| {
+        let picked = pick(catalog, providers, want)?;
+        moved_from.set(picked.moved_from);
+        Ok::<_, String>(picked)
+    };
     let unknown = unknown_presets(&facts, decision);
     if unknown.any() {
         let where_ = config.defined_words();
@@ -638,6 +644,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                     offer_id: flags.offer.as_deref(),
                     model: chosen_model.as_deref(),
                     protocol,
+                    route_named: flags.channel.is_some() || flags.offer.is_some(),
                 };
                 let picked = pick(catalog, &providers, &want)?;
                 binder
@@ -666,6 +673,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                 offer_id: target.offer.as_deref(),
                 model: model.as_deref().or(target.model.as_deref()),
                 protocol,
+                route_named: flags.channel.is_some(),
             };
             match pick(catalog, &providers, &want) {
                 Ok(picked) => {
@@ -683,6 +691,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                         .bind(catalog, &picked, base_url.as_deref(), effort)
                         .map(Some)
                 }
+                Err(why) if super::catalog::refused_for_protocol(&why) => Err(Bind::Refused(why)),
                 Err(why) => Err(Bind::Missing(Unbound::PresetUnavailable {
                     name,
                     config_path: config.path.display().to_string(),
@@ -805,6 +814,15 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     };
     if responses && route.as_ref().is_some_and(|route| route.provider == METASK) {
         return Err(METASK_RESPONSES_REFUSED.to_string());
+    }
+    if let (Some(from), Some(route), Some(protocol)) = (moved_from.get(), route.as_ref(), protocol)
+    {
+        notices.push(format!(
+            "the OpenAI protocol {} moves {} from its {from} route to its OpenAI route: {}",
+            protocol.name(),
+            route.provider_name,
+            route.base_url
+        ));
     }
     if let (Some(route), Some(effort)) = (route.as_mut(), flags.reasoning_effort.clone()) {
         route.effort = Some(effort);

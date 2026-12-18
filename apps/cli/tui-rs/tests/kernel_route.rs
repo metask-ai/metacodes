@@ -3612,3 +3612,90 @@ fn a_login_keeps_a_route_the_openai_protocol_moved_to_another_wire() {
         assert_eq!(body["model"], "gpt-4o");
     });
 }
+
+fn house_messages(origin: &str, with_openai: bool) -> String {
+    let openai = if with_openai {
+        format!(
+            r#", {{"id": "openai", "base_url": "{origin}/relay/v1", "protocol": "openai_chat"}}"#
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"{{"custom_providers": {{"house-messages": {{
+  "display_name": "House messages",
+  "credential_kinds": ["api_key"],
+  "env_aliases": [{{"name": "HOUSE_MESSAGES_KEY", "kind": "api_key", "canonical": true}}],
+  "channels": [{{"id": "anthropic", "base_url": "{origin}", "protocol": "anthropic_messages"}}{openai}],
+  "models": [{{"request_model_id": "house-model", "display_name": "House model"}}]}}}}}}"#
+    )
+}
+
+fn on_house_messages(with_openai: bool, channel: Option<&str>) -> Boot {
+    let boot = Boot::new();
+    let origin = boot.provider.origin();
+    let mut boot = boot
+        .env("HOUSE_MESSAGES_KEY", "sk-workspace-4444")
+        .file("config.json", &house_messages(&origin, with_openai));
+    boot.flags = Flags {
+        provider: Some("house-messages".into()),
+        model: Some("house-model".into()),
+        channel: channel.map(str::to_string),
+        openai_protocol: Some(metacodes_tui::route::OpenAiProtocol::ChatCompletions),
+        ..Flags::default()
+    };
+    boot
+}
+
+#[test]
+fn an_openai_protocol_on_a_messages_provider_moves_the_session_to_its_openai_route_and_says_so() {
+    locked(|| {
+        let mut plain = on_house_messages(true, None);
+        plain.flags.openai_protocol = None;
+        let mut s = plain.start();
+        let (head, _) = s.first_request();
+        assert_eq!(head.path, "/v1/messages");
+        assert!(s.kernel().session_info().notices.is_empty());
+
+        let mut s = on_house_messages(true, None).start();
+        let origin = s.boot.provider.origin();
+        let notices = s.kernel().session_info().notices;
+        assert_eq!(
+            notices,
+            vec![format!(
+                "the OpenAI protocol chat_completions moves House messages from its Anthropic Messages route to its OpenAI route: {origin}/relay/v1/chat/completions"
+            )]
+        );
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/relay/v1/chat/completions");
+        assert_eq!(body["model"], "house-model");
+        assert!(body.get("messages").is_some(), "{body}");
+        assert!(carries(&head, "sk-workspace-4444"), "{head:?}");
+    });
+}
+
+#[test]
+fn an_openai_protocol_on_a_messages_provider_without_an_openai_route_or_beside_its_channel_stops_the_start()
+ {
+    locked(|| {
+        for (with_openai, channel, want) in [
+            (
+                false,
+                None,
+                "the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and House messages has none: its route speaks Anthropic Messages. Drop the protocol, or choose a provider with an OpenAI route.",
+            ),
+            (
+                true,
+                Some("anthropic"),
+                "--channel or --offer chose the Anthropic Messages route of House messages, and the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route. Drop one of them, or choose its OpenAI route: --channel openai",
+            ),
+        ] {
+            let s = on_house_messages(with_openai, channel).start();
+            let Err(err) = s.kernel else {
+                panic!("the start was not refused: {with_openai} {channel:?}");
+            };
+            assert_eq!(err.detail, want);
+            assert!(s.boot.provider.seen().is_empty());
+        }
+    });
+}

@@ -239,12 +239,24 @@ pub struct Want<'a> {
     pub offer_id: Option<&'a str>,
     pub model: Option<&'a str>,
     pub protocol: Option<OpenAiProtocol>,
+    pub route_named: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picked {
     pub offer: OfferRef,
     pub model: String,
+    pub moved_from: Option<&'static str>,
+}
+
+impl Picked {
+    fn of(offer: OfferRef, model: String) -> Self {
+        Picked {
+            offer,
+            model,
+            moved_from: None,
+        }
+    }
 }
 
 pub fn pick(
@@ -275,25 +287,159 @@ pub fn pick(
         ));
     }
     let offers = parse_offers(&catalog.offers(&json!({ "provider": entry.id }).to_string())?);
-    let picked = match want.offer_id {
-        Some(id) => pinned(&offers, id, want.channel)?,
-        None => pick_among(entry, on_wire(offers, want.protocol), want)?,
+    let as_listed = match want.offer_id {
+        Some(id) => pinned(&offers, id, want.channel),
+        None => pick_among(entry, offers.clone(), want),
     };
-    Ok(match want.protocol {
-        Some(protocol) => onto_wire(picked, protocol, entry.id == super::start::METASK),
-        None => picked,
-    })
+    let Some(protocol) = want.protocol else {
+        return as_listed;
+    };
+    let on_metask = entry.id == super::start::METASK;
+    if want.route_named {
+        let picked = as_listed?;
+        if !on_metask && !is_openai_wire(&picked.offer.protocol) {
+            return Err(refuse_named(entry, &picked.offer.protocol, protocol));
+        }
+        return Ok(onto_wire(picked, protocol, on_metask));
+    }
+    let model = match (&as_listed, want.offer_id) {
+        (Ok(listed), Some(_)) => Some(listed.model.as_str()),
+        _ => want.model,
+    };
+    let preferred = pick_among(
+        entry,
+        on_wire(offers, protocol),
+        &Want {
+            offer_id: None,
+            channel: None,
+            model,
+            ..want.clone()
+        },
+    )?;
+    if on_metask || is_openai_wire(&preferred.offer.protocol) {
+        let mut picked = onto_wire(preferred, protocol, on_metask);
+        if !on_metask
+            && let Ok(listed) = &as_listed
+            && !is_openai_wire(&listed.offer.protocol)
+        {
+            picked.moved_from = Some(wire_name(&listed.offer.protocol));
+        }
+        return Ok(picked);
+    }
+    onto_openai_channel(entry, preferred, protocol)
 }
 
-fn on_wire(offers: Vec<OfferRef>, protocol: Option<OpenAiProtocol>) -> Vec<OfferRef> {
-    let Some(wire) = protocol.map(OpenAiProtocol::wire) else {
-        return offers;
-    };
-    if offers.iter().any(|o| o.protocol == wire) {
-        offers.into_iter().filter(|o| o.protocol == wire).collect()
-    } else {
-        offers
+const NO_OPENAI_ROUTE: &str = "the OpenAI protocol ";
+const NAMED_OTHER_ROUTE: &str = "--channel or --offer chose the ";
+
+pub fn refused_for_protocol(why: &str) -> bool {
+    why.starts_with(NO_OPENAI_ROUTE) || why.starts_with(NAMED_OTHER_ROUTE)
+}
+
+fn is_openai_wire(protocol: &str) -> bool {
+    matches!(protocol, "openai_chat" | "openai_responses")
+}
+
+pub fn wire_name(protocol: &str) -> &'static str {
+    match protocol {
+        "anthropic_messages" => "Anthropic Messages",
+        "gemini_generate_content" => "Gemini",
+        "bedrock_converse" => "Bedrock Converse",
+        _ => "OpenAI",
     }
+}
+
+fn display_name(entry: &ProviderEntry) -> &str {
+    if entry.display_name.is_empty() {
+        &entry.id
+    } else {
+        &entry.display_name
+    }
+}
+
+fn openai_channel(
+    entry: &ProviderEntry,
+    protocol: OpenAiProtocol,
+) -> Option<(&ChannelEntry, &str)> {
+    let wanted = protocol.wire();
+    let mut any = None;
+    for channel in &entry.channels {
+        for (wire, _) in &channel.routes {
+            if wire == wanted {
+                return Some((channel, wanted));
+            }
+            if is_openai_wire(wire) && any.is_none() {
+                any = Some((channel, wire.as_str()));
+            }
+        }
+    }
+    any
+}
+
+fn refuse_named(entry: &ProviderEntry, spoken: &str, protocol: OpenAiProtocol) -> String {
+    let display = display_name(entry);
+    let spoken = wire_name(spoken);
+    let name = protocol.name();
+    match openai_channel(entry, protocol) {
+        None => refuse_without_route(display, spoken, name),
+        Some((channel, _)) => format!(
+            "{NAMED_OTHER_ROUTE}{spoken} route of {display}, and the OpenAI protocol {name} (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route. Drop one of them, or choose its OpenAI route: --channel {}",
+            channel.id
+        ),
+    }
+}
+
+fn refuse_without_route(display: &str, spoken: &str, name: &str) -> String {
+    format!(
+        "{NO_OPENAI_ROUTE}{name} (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and {display} has none: its route speaks {spoken}. Drop the protocol, or choose a provider with an OpenAI route."
+    )
+}
+
+fn onto_openai_channel(
+    entry: &ProviderEntry,
+    listed: Picked,
+    protocol: OpenAiProtocol,
+) -> Result<Picked, String> {
+    let spoken = wire_name(&listed.offer.protocol);
+    let Some((channel, wire)) = openai_channel(entry, protocol) else {
+        return Err(refuse_without_route(
+            display_name(entry),
+            spoken,
+            protocol.name(),
+        ));
+    };
+    let path = if wire == "openai_responses" {
+        "/responses"
+    } else {
+        "/chat/completions"
+    };
+    let offer = OfferRef {
+        offer_id: String::new(),
+        provider: entry.id.clone(),
+        channel: channel.id.clone(),
+        model: listed.model.clone(),
+        canonical: None,
+        upstream: None,
+        protocol: wire.to_string(),
+        endpoint: format!("{}{path}", channel.base_url.trim_end_matches('/')),
+    };
+    let mut picked = onto_wire(Picked::of(offer, listed.model), protocol, false);
+    picked.moved_from = Some(spoken);
+    Ok(picked)
+}
+
+fn on_wire(offers: Vec<OfferRef>, protocol: OpenAiProtocol) -> Vec<OfferRef> {
+    let wire = protocol.wire();
+    if offers.iter().any(|o| o.protocol == wire) {
+        return offers.into_iter().filter(|o| o.protocol == wire).collect();
+    }
+    if offers.iter().any(|o| is_openai_wire(&o.protocol)) {
+        return offers
+            .into_iter()
+            .filter(|o| is_openai_wire(&o.protocol))
+            .collect();
+    }
+    offers
 }
 
 fn onto_wire(mut picked: Picked, protocol: OpenAiProtocol, on_metask: bool) -> Picked {
@@ -344,10 +490,7 @@ fn pinned(offers: &[OfferRef], id: &str, channel: Option<&str>) -> Result<Picked
             found.channel
         ));
     }
-    Ok(Picked {
-        model: found.model.clone(),
-        offer: found.clone(),
-    })
+    Ok(Picked::of(found.clone(), found.model.clone()))
 }
 
 fn pick_among(
@@ -367,10 +510,8 @@ fn pick_among(
     };
     let Some(model) = want.model else {
         let offer = default_offer()?;
-        return Ok(Picked {
-            model: offer.model.clone(),
-            offer,
-        });
+        let model = offer.model.clone();
+        return Ok(Picked::of(offer, model));
     };
     let matches: Vec<&OfferRef> = offers
         .iter()
@@ -378,14 +519,8 @@ fn pick_among(
         .filter(|o| o.matches(model))
         .collect();
     match matches.as_slice() {
-        [only] => Ok(Picked {
-            model: only.model.clone(),
-            offer: (*only).clone(),
-        }),
-        [] => Ok(Picked {
-            offer: default_offer()?,
-            model: model.to_string(),
-        }),
+        [only] => Ok(Picked::of((*only).clone(), only.model.clone())),
+        [] => Ok(Picked::of(default_offer()?, model.to_string())),
         several => {
             let on_default: Vec<&&OfferRef> = several
                 .iter()
@@ -394,10 +529,7 @@ fn pick_among(
             if want.channel.is_none()
                 && let [chosen] = on_default.as_slice()
             {
-                return Ok(Picked {
-                    model: chosen.model.clone(),
-                    offer: (**chosen).clone(),
-                });
+                return Ok(Picked::of((**chosen).clone(), chosen.model.clone()));
             }
             let on_messages: Vec<&&OfferRef> = several
                 .iter()
@@ -406,10 +538,7 @@ fn pick_among(
             if entry.id == super::start::METASK
                 && let [chosen] = on_messages.as_slice()
             {
-                return Ok(Picked {
-                    model: chosen.model.clone(),
-                    offer: (**chosen).clone(),
-                });
+                return Ok(Picked::of((**chosen).clone(), chosen.model.clone()));
             }
             let mut out =
                 String::from("model matches several routes; select one with --channel or --offer:");

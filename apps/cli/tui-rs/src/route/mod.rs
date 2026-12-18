@@ -42,6 +42,13 @@ impl OpenAiProtocol {
         }
     }
 
+    pub fn name(self) -> &'static str {
+        match self {
+            OpenAiProtocol::ChatCompletions => "chat_completions",
+            OpenAiProtocol::Responses => "responses",
+        }
+    }
+
     pub fn wire(self) -> &'static str {
         match self {
             OpenAiProtocol::ChatCompletions => "openai_chat",
