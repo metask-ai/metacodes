@@ -146,45 +146,49 @@ class PythonSdkTest(unittest.TestCase):
         self.assertFalse(target.exists())
 
     def test_mcp_tool_permission_request_from_the_real_library_names_its_server(self) -> None:
-        import time
-
         home = Path(tempfile.mkdtemp(prefix="metacodes-py-home-")).resolve()
         self.addCleanup(shutil.rmtree, home, True)
         mock = Path(__file__).resolve().parents[3] / "zig-out" / "bin" / "mock_mcp_server"
         (home / "config.json").write_text(
             json.dumps({"mcpServers": {"plc": {"command": str(mock), "args": []}}}), encoding="utf-8"
         )
-        previous = os.environ.get("METACODES_HOME")
-        os.environ["METACODES_HOME"] = str(home)
+        tests_dir = Path(__file__).resolve().parent
+        src_dir = Path(__file__).resolve().parents[1] / "src"
+        child = f"""
+import json, sys, time
+sys.path.insert(0, {str(src_dir)!r})
+sys.path.insert(0, {str(tests_dir)!r})
+import metacodes
+from mock_provider import MockProvider
 
-        def restore() -> None:
-            if previous is None:
-                os.environ.pop("METACODES_HOME", None)
-            else:
-                os.environ["METACODES_HOME"] = previous
+root = {str(self.root)!r}
+requests = []
 
-        self.addCleanup(restore)
-        requests = []
+def on_ui_request(request):
+    requests.append({{"tool": request.data["tool"], "server": request.tool_server}})
+    return request.deny_once()
 
-        def on_ui_request(request):
-            requests.append(request)
-            return request.deny_once()
-
-        script = [("tool", "mcp__plc__echo", {"message": "hi"}), ("echo",)]
-        with MockProvider(script) as provider:
-            with metacodes.Runtime(tools=()) as runtime:
-                runtime.connect_configured({"workspace_root": str(self.root), "server": "plc"})
-                for _ in range(200):
-                    if runtime.describe_mcp()["configured"]["state"] != "connecting":
-                        break
-                    time.sleep(0.05)
-                session = self.session(runtime, provider, on_ui_request=on_ui_request)
-                session.set_run_policy({"configured_mcp": True})
-                session.run("ping it")
+script = [("tool", "mcp__plc__echo", {{"message": "hi"}}), ("echo",)]
+with MockProvider(script) as provider:
+    with metacodes.Runtime(tools=()) as runtime:
+        runtime.connect_configured({{"workspace_root": root, "server": "plc"}})
+        for _ in range(200):
+            if runtime.describe_mcp()["configured"]["state"] != "connecting":
+                break
+            time.sleep(0.05)
+        session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", on_ui_request=on_ui_request)
+        session.set_run_policy({{"configured_mcp": True}})
+        session.run("ping it")
+print(json.dumps(requests))
+"""
+        env = dict(os.environ, METACODES_HOME=str(home))
+        run = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        requests = json.loads(run.stdout.strip().splitlines()[-1])
         self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0].data["tool"]["namespace"], "mcp")
-        self.assertEqual(requests[0].data["tool"]["name"], "echo")
-        self.assertEqual(requests[0].tool_server, "plc")
+        self.assertEqual(requests[0]["tool"]["namespace"], "mcp")
+        self.assertEqual(requests[0]["tool"]["name"], "echo")
+        self.assertEqual(requests[0]["server"], "plc")
 
     def test_text_run_returns_final_answer_and_usage(self) -> None:
         events = []

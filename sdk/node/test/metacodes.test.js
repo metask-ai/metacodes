@@ -402,18 +402,19 @@ test('a credential-to-file request from the real library carries its reason, and
   assert.equal(fs.existsSync(target), false);
 });
 
-test('an MCP tool permission request from the real library names its server', { skip }, async (t) => {
+test('an MCP tool permission request from the real library names its server', { skip }, (t) => {
   const root = workspace(t);
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'metacodes-node-home-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const mock = path.join(__dirname, '..', '..', '..', 'zig-out', 'bin', 'mock_mcp_server');
   fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ mcpServers: { plc: { command: mock, args: [] } } }));
-  const previous = process.env.METACODES_HOME;
-  process.env.METACODES_HOME = home;
-  t.after(() => { if (previous === undefined) delete process.env.METACODES_HOME; else process.env.METACODES_HOME = previous; });
-  const provider = await withProvider(t, [['tool', 'mcp__plc__echo', { message: 'hi' }], ['echo']]);
+  const child = `
+const metacodes = require(${JSON.stringify(path.join(__dirname, '..'))});
+const { startMockProvider } = require(${JSON.stringify(path.join(__dirname, 'mock_provider.js'))});
+(async () => {
+  const root = ${JSON.stringify(root)};
+  const provider = await startMockProvider([['tool', 'mcp__plc__echo', { message: 'hi' }], ['echo']]);
   const runtime = new metacodes.Runtime({});
-  t.after(() => runtime.close());
   runtime.connectConfigured({ workspace_root: root, server: 'plc' });
   for (let i = 0; i < 200; i += 1) {
     if (runtime.describeMcp().configured.state !== 'connecting') break;
@@ -422,14 +423,24 @@ test('an MCP tool permission request from the real library names its server', { 
   const requests = [];
   const session = runtime.session('mock-model', {
     baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root,
-    onUiRequest: (request) => { requests.push(request); return request.denyOnce(); },
+    onUiRequest: (request) => { requests.push({ tool: request.data.tool, server: request.toolServer }); return request.denyOnce(); },
   });
   session.setRunPolicy({ configured_mcp: true });
   await session.run('ping it');
+  console.log(JSON.stringify(requests));
+  await provider.close();
+  runtime.close();
+})().catch((error) => { console.error(error); process.exit(1); });
+`;
+  const run = spawnSync(process.execPath, ['-e', child], {
+    env: { ...process.env, METACODES_HOME: home }, encoding: 'utf8', timeout: 120000,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const requests = JSON.parse(run.stdout.trim().split('\n').pop());
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].data.tool.namespace, 'mcp');
-  assert.equal(requests[0].data.tool.name, 'echo');
-  assert.equal(requests[0].toolServer, 'plc');
+  assert.equal(requests[0].tool.namespace, 'mcp');
+  assert.equal(requests[0].tool.name, 'echo');
+  assert.equal(requests[0].server, 'plc');
 });
 
 test('an async allow lets the write happen', { skip }, async (t) => {
