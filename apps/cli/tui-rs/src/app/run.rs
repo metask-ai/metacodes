@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io;
 use std::io::BufWriter;
 use std::io::IsTerminal;
@@ -247,6 +248,7 @@ where
 
     crate::term::defer_panic_message(true);
     let mut tick_at: Option<Instant> = None;
+    let mut queued: VecDeque<Incoming> = VecDeque::new();
     let looped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
         while !pending.quit && crate::term::ended_by().is_none() {
             let now = Instant::now();
@@ -269,55 +271,58 @@ where
             }
             let due = tick_at.map_or(now + timeout, |at| at.min(now + timeout));
             tick_at = Some(due);
-            let mut batch = Vec::new();
-            match rx.recv_timeout(due.saturating_duration_since(now)) {
-                Ok(msg) => batch.push(msg),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            if queued.is_empty() {
+                match rx.recv_timeout(due.saturating_duration_since(now)) {
+                    Ok(msg) => queued.push_back(msg),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
-            if batch.is_empty() || Instant::now() >= due {
-                tick_at = None;
-                let fx = dispatch(&mut state, Event::Tick, Instant::now());
-                apply_all(&mut state, fx, &mut kernel, &mut pending);
-            }
+            take_waiting(&rx, &mut queued);
             let mut closed = false;
-            while !batch.is_empty() {
-                for incoming in std::mem::take(&mut batch) {
-                    let (event, at) = match incoming {
-                        Incoming::Term(ev, read_at) => {
-                            (translate(ev, crossterm::terminal::size), Some(read_at))
-                        }
-                        Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
-                        Incoming::Advance => {
-                            kernel.debug_advance();
-                            pending.dirty = true;
-                            (None, None)
-                        }
-                        Incoming::InputClosed | Incoming::Ending => {
-                            closed = true;
-                            (None, None)
-                        }
-                    };
-                    if let Some(event) = event {
-                        let fx = dispatch(&mut state, event, at.unwrap_or_else(Instant::now));
-                        apply_all(&mut state, fx, &mut kernel, &mut pending);
+            let drain_started = Instant::now();
+            while !pending.quit && !closed {
+                let Some(incoming) = queued.pop_front() else {
+                    break;
+                };
+                let (event, at) = match incoming {
+                    Incoming::Term(ev, read_at) => {
+                        (translate(ev, crossterm::terminal::size), Some(read_at))
                     }
-                    if pending.quit {
-                        break;
+                    Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
+                    Incoming::Advance => {
+                        kernel.debug_advance();
+                        pending.dirty = true;
+                        (None, None)
                     }
+                    Incoming::InputClosed | Incoming::Ending => {
+                        closed = true;
+                        (None, None)
+                    }
+                };
+                if let Some(event) = event {
+                    let fx = dispatch(&mut state, event, at.unwrap_or_else(Instant::now));
+                    apply_all(&mut state, fx, &mut kernel, &mut pending);
                 }
-                if pending.quit {
+                if drain_started.elapsed() >= FRAME_WINDOW
+                    || (pending.dirty && last_frame.elapsed() >= FRAME_WINDOW)
+                {
                     break;
                 }
-                if pending.dirty && last_frame.elapsed() >= FRAME_WINDOW {
-                    break;
-                }
-                while let Ok(msg) = rx.try_recv() {
-                    push_joining_text(&mut batch, msg);
+                if queued.is_empty() {
+                    take_waiting(&rx, &mut queued);
                 }
             }
             if closed {
                 break;
+            }
+            if !pending.quit
+                && Instant::now() >= due
+                && !queued.iter().any(|q| matches!(q, Incoming::Term(..)))
+            {
+                tick_at = None;
+                let fx = dispatch(&mut state, Event::Tick, Instant::now());
+                apply_all(&mut state, fx, &mut kernel, &mut pending);
             }
             if crate::term::take_continued() {
                 guard.reconcile()?;
@@ -561,38 +566,46 @@ fn run_line_mode<K: Kernel>(
         mode = mode.answering(queue, &mut notes);
     }
     mode.banner(stdout_tty, &mut out)?;
-    let mut held: Option<KernelMsg> = None;
+    let mut queued: VecDeque<KernelMsg> = VecDeque::new();
     let mut recv = |wait: Duration| {
         if crate::term::take_interrupt() {
             return super::lines::Recv::Interrupted;
         }
-        let mut msg = match held.take() {
-            Some(msg) => msg,
-            None => loop {
+        if queued.is_empty() {
+            loop {
                 match rx.recv_timeout(wait) {
-                    Ok(Incoming::Kernel(msg)) => break msg,
+                    Ok(Incoming::Kernel(msg)) => {
+                        queued.push_back(msg);
+                        break;
+                    }
                     Ok(_) => continue,
                     Err(mpsc::RecvTimeoutError::Timeout) => return super::lines::Recv::Timeout,
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         return super::lines::Recv::Closed;
                     }
                 }
-            },
-        };
-        while let KernelMsg::Event(CoreEvent::TextChunk(text)) = &mut msg {
-            match rx.try_recv() {
-                Ok(Incoming::Kernel(KernelMsg::Event(CoreEvent::TextChunk(more)))) => {
-                    text.push_str(&more);
-                }
-                Ok(Incoming::Kernel(next)) => {
-                    held = Some(next);
-                    break;
-                }
-                Ok(_) => {}
-                Err(_) => break,
             }
         }
-        super::lines::Recv::Msg(msg)
+        for _ in 0..TAKE_LIMIT {
+            if crate::term::take_interrupt() {
+                return super::lines::Recv::Interrupted;
+            }
+            if queued.len() > 1 {
+                break;
+            }
+            let Ok(Incoming::Kernel(next)) = rx.try_recv() else {
+                break;
+            };
+            if let Some(back) = queued.back_mut()
+                && let Some(next) = join_chunk(back, next)
+            {
+                queued.push_back(next);
+            }
+        }
+        match queued.pop_front() {
+            Some(msg) => super::lines::Recv::Msg(msg),
+            None => super::lines::Recv::Timeout,
+        }
     };
     let ended = mode.run(input.as_mut(), &mut out, &mut recv)?;
     if state.is_generating() {
@@ -1257,18 +1270,41 @@ fn run_terminal_job(
     }
 }
 
-fn push_joining_text(batch: &mut Vec<Incoming>, msg: Incoming) {
-    let Incoming::Kernel(KernelMsg::Event(CoreEvent::TextChunk(more))) = msg else {
-        batch.push(msg);
-        return;
-    };
-    match batch.last_mut() {
-        Some(Incoming::Kernel(KernelMsg::Event(CoreEvent::TextChunk(text)))) => {
+const TAKE_LIMIT: usize = 1024;
+const JOIN_LIMIT: usize = 256 * 1024;
+
+fn join_chunk(back: &mut KernelMsg, next: KernelMsg) -> Option<KernelMsg> {
+    match (back, next) {
+        (
+            KernelMsg::Event(CoreEvent::TextChunk(text)),
+            KernelMsg::Event(CoreEvent::TextChunk(more)),
+        )
+        | (
+            KernelMsg::Event(CoreEvent::ThinkingChunk(text)),
+            KernelMsg::Event(CoreEvent::ThinkingChunk(more)),
+        ) if text.len() + more.len() <= JOIN_LIMIT => {
             text.push_str(&more);
+            None
         }
-        _ => batch.push(Incoming::Kernel(KernelMsg::Event(CoreEvent::TextChunk(
-            more,
-        )))),
+        (_, next) => Some(next),
+    }
+}
+
+fn take_waiting(rx: &mpsc::Receiver<Incoming>, queued: &mut VecDeque<Incoming>) {
+    for _ in 0..TAKE_LIMIT {
+        let Ok(msg) = rx.try_recv() else {
+            return;
+        };
+        let msg = match (queued.back_mut(), msg) {
+            (Some(Incoming::Kernel(back)), Incoming::Kernel(next)) => {
+                match join_chunk(back, next) {
+                    None => continue,
+                    Some(next) => Incoming::Kernel(next),
+                }
+            }
+            (_, msg) => msg,
+        };
+        queued.push_back(msg);
     }
 }
 

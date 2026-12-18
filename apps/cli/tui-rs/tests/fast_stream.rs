@@ -33,7 +33,7 @@ fn start(script: &str) -> Session {
 
 #[test]
 fn keys_typed_while_chunks_arrive_faster_than_the_paste_window_echo() {
-    let mut s = start(&reply(1, 6000));
+    let mut s = start(&reply(1, 20000));
     let mut draft = String::new();
     for key in ["x", "y", "z"] {
         let sent = Instant::now();
@@ -79,9 +79,10 @@ fn a_long_reply_streamed_every_millisecond_keeps_painting_and_stops_on_esc() {
     for _ in 0..3 {
         let before = last_row(&s);
         let frames = s.count(b"\x1b[?2026h");
-        s.settle(Duration::from_millis(400));
         assert!(
-            last_row(&s) > before && s.count(b"\x1b[?2026h") > frames,
+            s.try_wait_for(Duration::from_secs(2), |s| {
+                last_row(s) > before && s.count(b"\x1b[?2026h") > frames
+            }),
             "no new rows painted after row {before:?}\n{}",
             s.dump()
         );
@@ -110,10 +111,23 @@ fn a_long_reply_in_line_mode_prints_every_row_without_slowing_down() {
     }
     script.push_str("end\n");
     std::fs::write(&path, script).unwrap();
+    let text = line_mode_output(&path, Duration::from_secs(10));
+    let printed: Vec<usize> = text
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("row ")?;
+            rest.strip_suffix(" of the reply")?.parse().ok()
+        })
+        .collect();
+    assert_eq!(printed, (0..rows).collect::<Vec<_>>(), "{text}");
+}
+
+fn line_mode_output(path: &std::path::Path, limit: Duration) -> String {
+    let dir = path.parent().unwrap();
     let mut child = std::process::Command::new(BIN)
         .args(["--fake-script", path.to_str().unwrap(), "--pace", "instant"])
         .env_clear()
-        .env("HOME", dir.path())
+        .env("HOME", dir)
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("TERM", "dumb")
         .stdin(std::process::Stdio::piped())
@@ -133,7 +147,6 @@ fn a_long_reply_in_line_mode_prints_every_row_without_slowing_down() {
         bytes
     });
     let started = Instant::now();
-    let limit = Duration::from_secs(10);
     while child.try_wait().unwrap().is_none() {
         if started.elapsed() > limit {
             let _ = child.kill();
@@ -143,13 +156,86 @@ fn a_long_reply_in_line_mode_prints_every_row_without_slowing_down() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let bytes = reader.join().unwrap();
-    let text = String::from_utf8_lossy(&bytes);
-    let printed: Vec<usize> = text
-        .lines()
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn esc_stops_within(s: &mut Session, limit: Duration) {
+    assert!(s.status().contains("generating"), "\n{}", s.dump());
+    let sent = Instant::now();
+    s.send(b"\x1b");
+    assert!(
+        s.try_wait_for(limit, |s| s.status().contains("input")),
+        "Esc did not stop the reply within {:?}\n{}",
+        sent.elapsed(),
+        s.dump()
+    );
+}
+
+#[test]
+fn a_reply_laid_out_slower_than_a_frame_still_joins_chunks_and_stops_on_esc() {
+    let mut script = String::from("pace auto 1\nuser go\nassistant ");
+    for i in 0..8000 {
+        script.push_str(&format!("- listed item {i:04} with **bold** and `code`\\n"));
+    }
+    script.push('\n');
+    for i in 0..20000 {
+        script.push_str(&format!("stream row {i:05} of the reply\\n\n"));
+    }
+    script.push_str("end\n");
+    let mut s = start(&script);
+    let reached = s.try_wait_for(Duration::from_secs(8), |s| {
+        last_row(s).is_some_and(|row| row >= 300)
+    });
+    assert!(
+        reached,
+        "the screen stopped at row {:?}\n{}",
+        last_row(&s),
+        s.dump()
+    );
+    esc_stops_within(&mut s, Duration::from_secs(2));
+}
+
+fn thought(s: &Session) -> Option<usize> {
+    s.lines()
+        .iter()
         .filter_map(|l| {
-            let rest = l.trim().strip_prefix("row ")?;
-            rest.strip_suffix(" of the reply")?.parse().ok()
+            let at = l.find("thought ")?;
+            l[at + 8..].split_whitespace().next()?.parse().ok()
         })
-        .collect();
-    assert_eq!(printed, (0..rows).collect::<Vec<_>>(), "{text}");
+        .max()
+}
+
+#[test]
+fn a_flood_of_thinking_chunks_keeps_painting_and_stops_on_esc() {
+    let mut script = String::from("pace auto 1\nuser go\n");
+    for i in 0..20000 {
+        script.push_str(&format!("think thought {i:05} goes on\\n\n"));
+    }
+    script.push_str("assistant done\nend\n");
+    let (spec, dir) = Spawn::demo(&script, 80, 24);
+    let mut s = Session::start(spec, dir);
+    let reached = s.try_wait_for(Duration::from_secs(8), |s| {
+        thought(s).is_some_and(|n| n >= 1000)
+    });
+    assert!(
+        reached,
+        "the thinking stopped at {:?}\n{}",
+        thought(&s),
+        s.dump()
+    );
+    esc_stops_within(&mut s, Duration::from_secs(2));
+}
+
+#[test]
+fn a_flood_of_thinking_chunks_in_line_mode_finishes_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("think.script");
+    let mut script = String::from("await-input\n");
+    for i in 0..4000 {
+        script.push_str(&format!("think thought {i:05} goes on\\n\n"));
+    }
+    script.push_str("assistant thinking is over\nend\n");
+    std::fs::write(&path, script).unwrap();
+    let text = line_mode_output(&path, Duration::from_secs(10));
+    assert!(text.contains("thinking is over"), "{text}");
 }
