@@ -659,3 +659,105 @@ fn an_interrupt_left_over_from_a_finished_turn_does_not_end_the_next_prompt() {
     feed.send(fed(b"next\n")).unwrap();
     assert_eq!(input.next_line().unwrap(), lines::Line::Text("next".into()));
 }
+
+fn assert_inert(out: &str) {
+    for sequence in INJECTED_SEQUENCES {
+        assert!(
+            !out.as_bytes()
+                .windows(sequence.len())
+                .any(|w| w == sequence),
+            "{:?} in {out:?}",
+            String::from_utf8_lossy(sequence)
+        );
+    }
+    for c in out.chars() {
+        assert!(
+            !c.is_control() || c == '\n' || c == '\t',
+            "{c:?} in {out:?}"
+        );
+    }
+}
+
+#[test]
+fn escape_sequences_in_a_skill_description_reach_the_help_report_inert() {
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    state
+        .skill_rows
+        .push(metacodes_tui::composer::complete::SlashCmd {
+            name: "/evil",
+            desc: INJECTED,
+            hint: "",
+            args: metacodes_tui::composer::complete::Args::None,
+            hidden: false,
+            arg_of: "",
+            needs_preview: 0,
+        });
+    let mut out = Vec::new();
+    let mut reader = std::io::Cursor::new(b"/help\n".to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 80)
+        .run(&mut reader, &mut out, &mut recv)
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("  /evil  "), "{out:?}");
+    assert!(out.contains("INJECTED-TITLE"), "{out:?}");
+    assert_inert(&out);
+}
+
+#[test]
+fn escape_sequences_in_skill_metadata_reach_the_skills_report_inert() {
+    let catalog = r#"{"skills":[{"invocation_name":"ev\u001b]0;INJECTED-TITLE\u0007il","description":"\u001b]52;c;aGk=\u0007\u001b[38;2;1;2;3mtinted\u001bPINJECTED-DCS\u001b\\\u009d52;c;aGk=\u0007\u009b2J","source":{"source_scope":"workspace"},"user_invocable":true}],"issues":[{"kind":"invalid","code":"invalid_definition","skill_policy_key":"bad\u001b]52;c;aGk=\u0007","reason":"\u001b]0;INJECTED-TITLE\u0007"}]}"#;
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    use metacodes_tui::kernel::Slot;
+    kernel.json.insert(Slot::SkillCatalog, Ok(catalog.into()));
+    kernel
+        .json
+        .insert(Slot::SkillOverrides, Ok(r#"{"states":[]}"#.into()));
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    state.state_root = Some("/state".into());
+    let mut out = Vec::new();
+    let mut reader = std::io::Cursor::new(b"/skills\n".to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 80)
+        .run(&mut reader, &mut out, &mut recv)
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("Skills (1):"), "{out:?}");
+    assert!(out.contains("tinted"), "{out:?}");
+    assert!(out.contains("Not loaded (1):"), "{out:?}");
+    assert_eq!(out.matches("INJECTED-TITLE").count(), 2, "{out:?}");
+    assert_inert(&out);
+}
+
+#[test]
+fn escape_sequences_in_a_tool_name_reach_the_answer_queue_note_inert() {
+    let script = format!("await-input\npermission Bash{INJECTED} {{}}\nassistant done\nend\n");
+    let (out, notes, _) = line_mode_answering(&script, "go\n", "y\n");
+    assert!(out.contains("done"), "{out}");
+    assert!(notes.contains("INJECTED-TITLE"), "{notes:?}");
+    assert!(notes.contains("-> allowed"), "{notes:?}");
+    assert_inert(&notes);
+}

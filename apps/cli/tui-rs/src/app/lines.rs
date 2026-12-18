@@ -382,7 +382,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 continue;
             }
             if trimmed == "/help" {
-                out.write_all(help_report(self.state, self.width).as_bytes())?;
+                out.write_all(inert(&help_report(self.state, self.width)).as_bytes())?;
                 continue;
             }
             let text = if crate::commands::is_command_line(trimmed) {
@@ -407,7 +407,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                     .state_root
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned());
-                out.write_all(skills_report(&dialog, root.as_deref()).as_bytes())?;
+                out.write_all(inert(&skills_report(&dialog, root.as_deref())).as_bytes())?;
             }
             if quit {
                 out.write_all(GOODBYE.as_bytes())?;
@@ -451,7 +451,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
             Some((queue, notes)) => {
                 let answered = queue.answer(&dialog);
                 if let Some(note) = answered.note {
-                    let _ = writeln!(notes, "{note}").and_then(|()| notes.flush());
+                    let _ = writeln!(notes, "{}", inert(&note)).and_then(|()| notes.flush());
                 }
                 answered.response
             }
