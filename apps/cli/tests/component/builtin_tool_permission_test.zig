@@ -368,6 +368,76 @@ test "L2 an explicit bypassPermissions or auto under the settings disable starts
     }
 }
 
+fn expectAutoUnder(settings: ?[]const u8, allowed: bool) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var home: Home = undefined;
+    try home.init(settings);
+    defer home.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var session: Session = undefined;
+    try session.init(url, "auto");
+    defer session.deinit();
+    try std.testing.expectEqualStrings(if (allowed) "auto" else "default", @tagName(session.app.permMode()));
+    try std.testing.expectEqual(allowed, session.app.permissionModeRefusal(.auto) == null);
+}
+
+test "L2 a settings file that does not parse turns --permission auto into default and refuses auto" {
+    try expectAutoUnder("{\"permissions\":{\"defaultMode\":\"auto\",", false);
+}
+
+test "L2 disableBypassPermissionsMode alone turns --permission auto into default and refuses auto" {
+    try expectAutoUnder("{\"permissions\":{\"disableBypassPermissionsMode\":true}}", false);
+}
+
+test "L2 with neither disable set, --permission auto starts in auto and auto stays allowed" {
+    try expectAutoUnder("{\"permissions\":{\"disableBypassPermissionsMode\":false}}", true);
+    try expectAutoUnder(null, true);
+}
+
+test "L2 --permission full_access and full-access start in bypassPermissions, and the settings disable still applies" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    for ([_]?[]const u8{ null, "{\"permissions\":{\"disableBypassPermissionsMode\":true}}" }) |settings| {
+        var home: Home = undefined;
+        try home.init(settings);
+        defer home.deinit();
+        for ([_][*:0]const u8{ "full_access", "full-access" }) |mode| {
+            var session: Session = undefined;
+            try session.init(url, mode);
+            defer session.deinit();
+            try std.testing.expectEqualStrings(if (settings == null) "bypass_permissions" else "default", @tagName(session.app.permMode()));
+        }
+    }
+}
+
+test "L2 a permission_mode in config.json does not set the start mode" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var home: Home = undefined;
+    try home.init(null);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".metacodes/config.json", .data = "{\"permission_mode\":\"default\"}" });
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var session: Session = undefined;
+    try session.init(url, null);
+    defer session.deinit();
+    try std.testing.expectEqualStrings("bypass_permissions", @tagName(session.app.permMode()));
+}
+
 test "L2 an /add-dir settings reload keeps the mode the user set" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

@@ -28,6 +28,18 @@ pub fn push_recovered_notice(state: &mut UiState, text: &str) {
     state.transcript.push(CellKind::Notice, text);
 }
 
+pub fn ignored_config_notice(state_root: &Path) -> Option<String> {
+    let path = state_root.join("config.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&text).ok()?;
+    root.as_object()?.contains_key("permission_mode").then(|| {
+        format!(
+            "{}: permission_mode is ignored; set the start mode with --permission or permissions.defaultMode in .claude/settings.json",
+            path.display()
+        )
+    })
+}
+
 pub fn model_line(model: &str, origin: Option<&str>, bound: bool) -> String {
     if !bound {
         return NOT_SET_LINE.to_string();

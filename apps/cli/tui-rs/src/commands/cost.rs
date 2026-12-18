@@ -39,7 +39,11 @@ fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {
         u.output_tokens,
         u.cache_read_input_tokens,
         u.cache_creation_input_tokens,
-        state.info.model,
+        if state.info.model.is_empty() {
+            "not set"
+        } else {
+            &state.info.model
+        },
     );
     state.push_result(&text);
     vec![Effect::Redraw]

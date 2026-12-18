@@ -15,9 +15,9 @@ pub const PermissionMode = enum {
     default,
     /// 自动接受文件编辑(适合 trusted refactor agent)
     acceptEdits,
-    /// 自动模式:read 直接 allow,其它仍 ask
+    /// 自动模式:与 bypassPermissions 一样不问即执行(没有分类器)
     auto,
-    /// dontAsk:跳过所有 prompt(危险)
+    /// dontAsk:只执行 allow 规则放行的调用,其余直接拒绝,不问
     dontAsk,
     /// bypassPermissions:跳过所有权限检查
     bypassPermissions,

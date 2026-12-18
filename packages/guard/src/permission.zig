@@ -407,7 +407,7 @@ test "modeAllowed: disableBypassPermissionsMode / disableAutoMode, aliases, no s
     ctx.settings = &bypass_off;
     try std.testing.expect(!ctx.modeAllowed(.bypass_permissions));
     try std.testing.expect(!ctx.modeAllowed(.bypass)); // historical alias of the same mode
-    try std.testing.expect(ctx.modeAllowed(.auto));
+    try std.testing.expect(!ctx.modeAllowed(.auto));
     try std.testing.expect(ctx.modeAllowed(.default));
     try std.testing.expect(ctx.modeAllowed(.prompt));
     try std.testing.expect(ctx.modeAllowed(.accept_edits));
