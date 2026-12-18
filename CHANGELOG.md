@@ -10,6 +10,31 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Security
+
+- **`disableBypassPermissionsMode` turns `auto` off too, and so does a settings
+  file that cannot be read or parsed:** `auto` has no classifier and runs what
+  `bypassPermissions` runs, so before this `/mode auto` or `--permission auto`
+  reached the same powers. An `auto` start becomes `default` and `/mode auto`
+  is refused, in the Rust TUI and the Zig runtime alike
+  ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+
+### Changed
+
+- **`--permission` and `permissions.defaultMode` accept `full_access` and
+  `full-access`** for `bypassPermissions`, the mode the Rust TUI shows as full
+  access. The other names are unchanged
+  ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+
+### Removed
+
+- **`config.json` has no `permission_mode` any more, and `FileConfig.permission_mode`
+  is gone from the Zig source API:** the field was read and never applied. A
+  `config.json` that still holds it at the top level is ignored with one startup
+  warning that names the file; set the start mode with `--permission` or
+  `permissions.defaultMode` in `.claude/settings.json`
+  ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+
 ## 0.18.2 — 2026-12-16
 
 - **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. The `metacodes bench` subcommand, Bench CI jobs, and build targets have been removed from this repository.

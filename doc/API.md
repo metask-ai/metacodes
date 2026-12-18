@@ -1961,8 +1961,10 @@ keep their stricter names, plus `full_access` and `full-access` for
 `default`).
 
 `config.json` in the state root does not set the permission mode. A
-`permission_mode` key there is ignored, and the start prints one warning that
-names the file (written to the log instead while the TUI owns the terminal).
+`permission_mode` key at the top level there is ignored, and the start names
+the file in one warning: a startup notice in the Rust TUI, a line on stderr
+for `-p`, `--web` and `serve`, and the log while the built-in Zig interface
+owns the terminal.
 
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare ASCII case-insensitively, so `.ENV`,
