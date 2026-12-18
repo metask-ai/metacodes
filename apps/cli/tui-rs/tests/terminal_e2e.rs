@@ -185,6 +185,11 @@ fn memory_file(dir: &Path) -> PathBuf {
     dir.join("CLAUDE.md")
 }
 
+fn shows_wrapped(s: &Session, text: &str) -> bool {
+    let squeeze = |t: &str| t.split_whitespace().collect::<String>();
+    squeeze(&s.lines().concat()).contains(&squeeze(text))
+}
+
 #[test]
 fn memory_edit_opens_the_editor_on_the_slot_file() {
     let mut s = launch(Setup {
@@ -196,9 +201,7 @@ fn memory_edit_opens_the_editor_on_the_slot_file() {
     s.settle(Duration::from_millis(60));
     s.send(ENTER);
     s.wait_for("edited note", |s| {
-        s.lines()
-            .iter()
-            .any(|l| l.contains("(restart or /clear to reload into context)"))
+        shows_wrapped(s, "CLAUDE.md (restart or /clear to reload into context)")
     });
     let body = std::fs::read_to_string(memory_file(s.dir.path())).unwrap();
     assert_eq!(body, "remember this\n");
@@ -216,9 +219,7 @@ fn memory_edit_reports_an_editor_that_fails() {
     s.settle(Duration::from_millis(60));
     s.send(ENTER);
     s.wait_for("failure note", |s| {
-        s.lines()
-            .iter()
-            .any(|l| l.contains("editor exited non-zero (rc=3); file is at:"))
+        shows_wrapped(s, "editor exited non-zero (rc=3); file is at:")
     });
     assert!(s.dir.path().join("CLAUDE.local.md").exists());
     quit(&mut s);
@@ -449,6 +450,26 @@ fn answers_that_arrive_long_after_the_probe_never_reach_the_draft() {
         .filter_map(Result::ok)
         .any(|e| e.file_name().to_string_lossy().ends_with(".opened"));
     assert!(!opened, "the BEL that ends an answer is not Ctrl+G");
+}
+
+#[test]
+fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    assert!(
+        find(&s.raw, KITTY_PUSH).is_some(),
+        "the keyboard protocol is on"
+    );
+    for esc in [&b"\x1b[91;5u"[..], b"\x1b[27;5;91~", b"\x1b[91;69u"] {
+        draft_after(&mut s, &[b"keep me"], &["keep me"]);
+        s.send(esc);
+        s.wait_for("esc hint", esc_hint);
+        assert_eq!(s.draft_lines(), ["keep me"]);
+        s.send(esc);
+        s.wait_for("second esc clears", |s| s.draft_lines() == [""]);
+        s.settle(Duration::from_millis(60));
+    }
+    quit(&mut s);
 }
 
 fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
@@ -823,4 +844,276 @@ fn a_fatal_signal_while_the_terminal_is_asked_restores_its_mode() {
     }
     s.wait_exit();
     assert!(cooked(&s), "terminal mode restored");
+}
+
+fn open_help(s: &mut Session) {
+    s.send(b"/help\r");
+    s.wait_for("help", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains("←/→ or tab to switch · ↑/↓ to scroll · Esc to close"))
+    });
+}
+
+fn open_transcript(s: &mut Session) {
+    s.send(b"/transcript\r");
+    s.wait_for("the transcript viewer", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains("Showing detailed transcript"))
+    });
+}
+
+fn open_search(s: &mut Session) {
+    s.send(b"\x12");
+    s.wait_for("reverse search", |s| {
+        s.lines().iter().any(|l| l.contains("(reverse-search)"))
+    });
+}
+
+fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    open(&mut s);
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    let sent = std::time::Instant::now();
+    unsafe {
+        libc::kill(pid, signal);
+    }
+    let (_, died_of) = s.wait_end();
+    assert!(
+        sent.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        sent.elapsed()
+    );
+    assert_eq!(s.count(ALT_OFF), s.count(ALT_ON), "left the screen");
+    assert!(!s.screen().alternate_screen(), "{}", s.dump());
+    assert_eq!(
+        s.count(b"\x1b[<1u"),
+        s.count(KITTY_PUSH),
+        "every push popped"
+    );
+    assert_eq!(s.count(MOUSE_OFF), s.count(MOUSE_ON), "mouse reporting off");
+    assert!(s.count(b"\x1b[?2004l") >= 1, "bracketed paste off");
+    assert!(cooked(&s), "terminal mode restored");
+    let died_of = died_of.unwrap_or_default();
+    assert!(died_of.contains(name), "ends like the signal: {died_of:?}");
+}
+
+#[test]
+fn sigterm_and_sighup_while_help_the_viewer_or_search_is_open_restore_the_terminal() {
+    for open in [open_help, open_transcript, open_search] {
+        signalled_with_open(open, libc::SIGTERM, "Terminated");
+        signalled_with_open(open, libc::SIGHUP, "Hangup");
+    }
+}
+
+#[test]
+fn a_lone_esc_closes_the_transcript_viewer_without_another_key() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    open_transcript(&mut s);
+    s.send(b"\x1b");
+    s.wait_for("the viewer closed", |s| {
+        !s.lines()
+            .iter()
+            .any(|l| l.contains("Showing detailed transcript"))
+    });
+    s.settle(Duration::from_millis(100));
+    assert_eq!(s.draft_lines(), [""]);
+    s.send(b"x");
+    s.wait_for("typing reaches the box", |s| s.draft_lines() == ["x"]);
+    quit(&mut s);
+}
+
+fn clear_draft(s: &mut Session) {
+    s.send(CTRL_C);
+    s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
+    s.settle(Duration::from_millis(60));
+}
+
+fn draft_after(s: &mut Session, keys: &[&[u8]], want: &[&str]) {
+    for key in keys {
+        s.send(key);
+        s.settle(Duration::from_millis(40));
+    }
+    let want: Vec<String> = want.iter().map(|l| l.to_string()).collect();
+    let what = format!("draft {want:?}");
+    s.wait_for(&what, move |s| s.draft_lines() == want);
+}
+
+fn esc_hint(s: &Session) -> bool {
+    s.lines().iter().any(|l| l.contains("Esc again to clear"))
+}
+
+#[test]
+fn csi_u_key_matrix_and_capslock_numlock_bits_work_in_pty() {
+    let mut s = launch(Setup {
+        script: "pace instant\nawait-input\nassistant one\nend\nawait-input\ntasks {\"tasks\":[{\"id\":\"1\",\"subject\":\"Ship it\",\"status\":\"pending\"}]}\nassistant two\nend\n",
+        ..Setup::default()
+    });
+    ready(&mut s);
+    assert!(
+        find(&s.raw, KITTY_PUSH).is_some(),
+        "the keyboard protocol is on"
+    );
+
+    draft_after(
+        &mut s,
+        &[
+            b"hello world",
+            b"\x1b[1;65D",
+            b"X",
+            b"\x1b[1;129H",
+            b"Y",
+            b"\x1b[1;193F",
+            b"Z",
+            b"\x1b[1;65H",
+            b"\x1b[3;129~",
+        ],
+        &["hello worlXdZ"],
+    );
+    clear_draft(&mut s);
+
+    draft_after(
+        &mut s,
+        &[
+            b"hello worlds",
+            b"\x1b[127;2u",
+            b"\x1b[27;2;127~",
+            b"\x1b[104;5u",
+            b"\x1b[27;5;104~",
+            b"\x1b[127;66u",
+        ],
+        &["hello w"],
+    );
+    clear_draft(&mut s);
+
+    for undo in [
+        &b"\x1b[95;5u"[..],
+        b"\x1b[45;6u",
+        b"\x1b[47;5u",
+        b"\x1b[27;6;45~",
+        b"\x1b[27;5;95~",
+        b"\x1b[95;69u",
+    ] {
+        draft_after(&mut s, &[b"hello", b"\x7f"], &["hell"]);
+        draft_after(&mut s, &[undo], &["hello"]);
+        clear_draft(&mut s);
+    }
+
+    draft_after(
+        &mut s,
+        &[
+            b"a",
+            b"\x1b[27;2;32~",
+            b"b",
+            b"\x1b[32;2u",
+            b"c",
+            b"\x1b[27;66;32~",
+            b"d",
+            b"\x1b[32;130u",
+            b"e",
+        ],
+        &["a b c d e"],
+    );
+    clear_draft(&mut s);
+
+    draft_after(
+        &mut s,
+        &[
+            b"line1",
+            b"\x1b[13;3u",
+            b"line2",
+            b"\x1b[27;3;13~",
+            b"line3",
+            b"\x1b[13;67u",
+            b"line4",
+        ],
+        &["line1", "line2", "line3", "line4"],
+    );
+    clear_draft(&mut s);
+
+    draft_after(
+        &mut s,
+        &[
+            b"line1",
+            b"\x1b[106;5u",
+            b"line2",
+            b"\x1b[27;5;106~",
+            b"line3",
+            b"\x1b[106;133u",
+            b"line4",
+        ],
+        &["line1", "line2", "line3", "line4"],
+    );
+    clear_draft(&mut s);
+
+    for esc in [&b"\x1b[27u"[..], b"\x1b[27;1u", b"\x1b[27;65u"] {
+        draft_after(&mut s, &[b"keep me"], &["keep me"]);
+        s.send(esc);
+        s.wait_for("esc hint", esc_hint);
+        assert_eq!(s.draft_lines(), ["keep me"]);
+        s.send(esc);
+        s.wait_for("second esc clears", |s| s.draft_lines() == [""]);
+        s.settle(Duration::from_millis(60));
+    }
+
+    draft_after(&mut s, &[b"first"], &["first"]);
+    s.send(b"\x1b[109;5u");
+    s.wait_for("ctrl m submits", |s| {
+        s.transcript_rows().iter().any(|l| l == "❯ first")
+            && s.lines().iter().any(|l| l.contains("one"))
+    });
+    s.wait_for("turn over", |s| s.status().contains(";input"));
+    s.send(b"\x1b[1;65A");
+    s.wait_for("up with caps lock recalls history", |s| {
+        s.draft_lines() == ["first"]
+    });
+    clear_draft(&mut s);
+    draft_after(&mut s, &[b"second"], &["second"]);
+    s.send(b"\x1b[27;5;109~");
+    s.wait_for("ctrl m in the xterm form submits", |s| {
+        s.transcript_rows().iter().any(|l| l == "❯ second")
+            && s.lines().iter().any(|l| l.contains("two"))
+    });
+    s.wait_for("turn over", |s| s.status().contains(";input"));
+
+    let task_row = |s: &Session| s.lines().iter().any(|l| l == "  ◻ Ship it");
+    s.wait_for("task list shown", task_row);
+    s.send(b"\x1b[116;5u");
+    s.wait_for("ctrl t hides the task list", |s| !task_row(s));
+    s.send(b"\x1b[116;69u");
+    s.wait_for("ctrl t with caps lock shows it again", task_row);
+
+    s.send(b"\x1b[114;5u");
+    s.wait_for("ctrl r opens the search", |s| {
+        s.footer() == "(reverse-search)`':"
+    });
+    s.send(b"fir");
+    s.wait_for("search match", |s| {
+        s.footer() == "(reverse-search)`fir': first"
+    });
+    s.send(b"\x1b[27u");
+    s.wait_for("csi u esc closes the search", |s| {
+        !s.footer().contains("reverse-search") && s.draft_lines() == [""]
+    });
+    assert!(
+        !s.lines()
+            .iter()
+            .any(|l| l.contains("27u") || l.contains("[27")),
+        "{}",
+        s.dump()
+    );
+
+    s.send(b"\x1b[111;5u");
+    s.wait_for("ctrl o opens the model picker", |s| {
+        s.lines().iter().any(|l| l.contains("esc cancel"))
+    });
+    s.send(b"\x1b[27u");
+    s.wait_for("csi u esc closes the picker", |s| {
+        !s.lines().iter().any(|l| l.contains("esc cancel")) && s.draft_lines() == [""]
+    });
+
+    quit(&mut s);
 }

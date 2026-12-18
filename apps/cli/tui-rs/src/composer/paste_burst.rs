@@ -420,6 +420,10 @@ impl PasteBurst {
         self.burst_window_until = Some(now + PASTE_ENTER_SUPPRESS_WINDOW);
     }
 
+    pub fn take_pending_first_char(&mut self) -> Option<char> {
+        self.pending_first_char.take().map(|(ch, _)| ch)
+    }
+
     /// Append a char into the burst buffer.
     pub fn append_char_to_buffer(&mut self, ch: char, now: Instant) {
         self.buffer.push(ch);
@@ -431,6 +435,7 @@ impl PasteBurst {
     /// Returns true when the char was captured into the existing burst, false otherwise.
     pub fn try_append_char_if_active(&mut self, ch: char, now: Instant) -> bool {
         if self.active || !self.buffer.is_empty() {
+            self.note_plain_char(now);
             self.append_char_to_buffer(ch, now);
             true
         } else {

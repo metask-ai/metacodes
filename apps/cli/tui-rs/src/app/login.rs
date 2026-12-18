@@ -900,7 +900,9 @@ pub fn parse_args(rest: &str) -> LoginParse {
         client_id: None,
         reauth: false,
     };
-    let mut parts = rest.split([' ', '\t']).filter(|p| !p.is_empty());
+    let mut parts = rest
+        .split(crate::commands::NAME_END)
+        .filter(|p| !p.is_empty());
     while let Some(arg) = parts.next() {
         match arg {
             "--device-code" => args.device_code = true,

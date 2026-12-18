@@ -374,6 +374,13 @@ pub const HostStreamExecuteError = tool_catalog.HostStreamExecuteError;
 pub const HostStreamMediaType = @import("metacodes-coding").core.tool_result.MediaType;
 pub const RunIdentity = tool_catalog.RunIdentity;
 pub const HostRunIdentity = tool_catalog.HostRunIdentity;
+
+pub const ClosingReason = enum { destroy, stop_background };
+
+pub const ClosingHook = struct {
+    ctx: *anyopaque,
+    notify: *const fn (ctx: *anyopaque, reason: ClosingReason) void,
+};
 pub const StaticPlugin = plugin_runtime.StaticPlugin;
 pub const CoreProfile = first_party_plugins.Profile;
 pub const ProcessPlugin = plugin_runtime.PackageSource;
@@ -1025,6 +1032,7 @@ pub const SessionConfig = struct {
     /// (admission 校验,不留"理论上不可能"的运行期空态)。owner 为创建方,须活到
     /// destroy 成功。
     host_identity_ctx: ?*anyopaque = null,
+    background_host_tools: bool = false,
     /// Session prompt profile (#184): Host edits of the kernel prompt sections.
     /// Borrowed for `create`, which refuses an invalid profile
     /// (`system_prompt.validateProfile` names the broken rule) and keeps a copy
@@ -1182,6 +1190,15 @@ pub fn checkWebSearchBackend(
     if (url_util.sameOrigin(backend.base_url, provider_factory.routeEndpoint(provider_kind, openai_protocol, route_base_url))) return;
     if (backend.api_key == null) return error.WebSearchCredentialRequired;
     if (backend.model == null) return error.WebSearchModelRequired;
+}
+
+fn backendRoute(web_search: ?WebSearchBackend, model: []const u8) ?types.WebSearchRoute {
+    const backend = web_search orelse return null;
+    return .{
+        .url = backend.base_url,
+        .model = backend.model orelse model,
+        .source = .{ .backend = .{ .api_key = backend.api_key, .auth_scheme = backend.auth_scheme, .follows_model = backend.model == null } },
+    };
 }
 
 const OwnedWebSearchBackend = struct {
@@ -2116,6 +2133,8 @@ pub const AgentSession = struct {
     host_run_ui_requester: ?AgentSessionUiRequester,
     /// Host tool 身份锚点(SessionConfig.host_identity_ctx,core 只透传)。
     host_identity_ctx: ?*anyopaque = null,
+    background_host_tools: bool = false,
+    closing_hook: ?ClosingHook = null,
     /// The validated prompt profile every Run renders from (#184). Replaced
     /// only by `setPromptProfile` while idle.
     prompt_profile: prompt_sections.OwnedProfile = .{},
@@ -2270,12 +2289,7 @@ pub const AgentSession = struct {
         web_search: ?WebSearchBackend = null,
 
         fn webSearchRoute(self: ProviderSpec) ?types.WebSearchRoute {
-            const backend = self.web_search orelse return null;
-            return .{
-                .url = backend.base_url,
-                .model = backend.model orelse self.model,
-                .source = .{ .backend = .{ .api_key = backend.api_key, .auth_scheme = backend.auth_scheme } },
-            };
+            return backendRoute(self.web_search, self.model);
         }
     };
 
@@ -2582,6 +2596,7 @@ pub const AgentSession = struct {
             .host_ui_requester = config.ui_requester,
             .host_run_ui_requester = config.run_ui_requester,
             .host_identity_ctx = config.host_identity_ctx,
+            .background_host_tools = config.background_host_tools,
             .prompt_profile = prompt_profile,
             .goal_state = goal_state,
             .swarm = swarm_ctx,
@@ -2786,7 +2801,7 @@ pub const AgentSession = struct {
 
     fn agentJobRoute(self: *const AgentSession) AgentJobRegistry.Route {
         return .{
-            .endpoint = self.agentJobEndpoint(self.model, self.base_url, self.provider.kind(), self.openai_protocol, self.auth_scheme, self.dialect),
+            .endpoint = self.agentJobEndpoint(self.model, self.base_url, self.provider.kind(), self.openai_protocol, self.auth_scheme, self.dialect, self.webSearchBackend()),
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .capability_declarations = self.model_capabilities,
             .ask_host_off_run_thread = false,
@@ -2804,6 +2819,7 @@ pub const AgentSession = struct {
         openai_protocol: types.OpenAIProtocol,
         auth_scheme: ?AuthScheme,
         dialect: @import("metacodes-ai").provider.vendor.Declaration,
+        web_search: ?WebSearchBackend,
     ) AgentJobRegistry.Endpoint {
         return .{
             .credential = .{ .replaceable = self.credential },
@@ -2813,6 +2829,7 @@ pub const AgentSession = struct {
             .openai_protocol = openai_protocol,
             .auth_scheme = auth_scheme,
             .dialect = dialect,
+            .web_search = backendRoute(web_search, model),
         };
     }
 
@@ -2827,6 +2844,13 @@ pub const AgentSession = struct {
     fn agentJobsRunning(self: *AgentSession) bool {
         const registry = if (self.agent_jobs) |*registry| registry else return false;
         return registry.runningCount() != 0;
+    }
+
+    fn noteClosing(self: *AgentSession, reason: ClosingReason) void {
+        const active = if (self.agent_jobs) |*registry| registry.beginClosing() else 0;
+        if (active != 0) {
+            if (self.closing_hook) |hook| hook.notify(hook.ctx, reason);
+        }
     }
 
     pub fn stopBackgroundWork(self: *AgentSession) LifecycleError!void {
@@ -2853,6 +2877,7 @@ pub const AgentSession = struct {
             self.state = previous;
             self.mutex.unlock();
         }
+        self.noteClosing(.stop_background);
         if (self.agent_jobs) |*registry| registry.stop();
         if (self.swarm) |*swarm| swarm.detachTeam();
         if (self.jobs) |*registry| _ = registry.killAll();
@@ -2889,6 +2914,7 @@ pub const AgentSession = struct {
         const runtime = self.runtime;
         const sid = self.session_id;
         const lender = self.permission_lender;
+        self.noteClosing(.destroy);
         if (self.agent_jobs) |*registry| registry.deinit();
         if (self.swarm) |*s| s.deinit();
         if (self.swarm_self_name) |n| allocator.free(n);
@@ -3090,7 +3116,7 @@ pub const AgentSession = struct {
             return err;
         };
         errdefer model_switch.discard(self.allocator);
-        self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect), self.token_renewal) catch |err| {
+        self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect, self.webSearchBackend()), self.token_renewal) catch |err| {
             self.cancelMutation();
             return err;
         };
@@ -4270,7 +4296,7 @@ pub const AgentSession = struct {
             .replace => |*pending| pending.previous_route = try self.capturePreviousRoute(pending.previous_model),
             .clear, .keep => {},
         }
-        try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect), route.token_renewal);
+        try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect, if (web_search) |*backend| backend.view() else null), route.token_renewal);
 
         self.applyModelSwitch(model_switch);
         self.conversation.invalidateUsageAnchor();
@@ -4860,6 +4886,8 @@ pub const AgentSession = struct {
             .host_run = if (self.host_identity_ctx) |hctx| .{
                 .identity = identity,
                 .host_session_ctx = hctx,
+                .session_tools = self.tools.dispatcher(),
+                .background_host_tools = self.background_host_tools,
             } else null,
             .ui_requester = self.permission_ctx.ui_requester,
             .response_observer = self.response_observer,
@@ -5892,6 +5920,29 @@ const SecretFreeObserver = struct {
         self.backing.rawFree(memory, alignment, ret_addr);
     }
 };
+
+test "a refused destroy and an admitted destroy without a background job both notify no closing hook" {
+    const runtime = try createTestRuntime(std.testing.allocator);
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer std.testing.allocator.free(cwd);
+    const self = try createTestSession(runtime, .default, cwd);
+    var notices: u32 = 0;
+    const Counter = struct {
+        fn notify(raw: *anyopaque, reason: ClosingReason) void {
+            const count: *u32 = @ptrCast(@alignCast(raw));
+            std.debug.assert(reason == .destroy);
+            count.* += 1;
+        }
+    };
+    self.closing_hook = .{ .ctx = &notices, .notify = Counter.notify };
+    self.state = .running;
+    try std.testing.expectError(error.SessionBusy, self.destroy());
+    try std.testing.expectEqual(@as(u32, 0), notices);
+    self.state = .idle;
+    try self.destroy();
+    try std.testing.expectEqual(@as(u32, 0), notices);
+}
 
 test "AgentSession erases each replaced credential when it is replaced and the last one at destroy" {
     // 1009, 1013 and 1019 bytes: lengths no path, catalog entry or buffer shares (#70).

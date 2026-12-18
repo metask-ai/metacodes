@@ -333,6 +333,23 @@ test "CLI: help text and the exit codes of the main error paths" {
     try expectCliCases(try Env.load(), "metacodes", "cli", &cli_cases);
 }
 
+test "CLI: a permission_mode in config.json is named in one warning at startup" {
+    const env = try Env.load();
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    const config_path = try std.fs.path.join(a, &.{ scratch.state, "config.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "{\"permission_mode\":\"default\"}" });
+    const run = try runCli(&scratch, env, &.{}, &.{ "--state-dir", scratch.state, "-p", "x" });
+    const warning = try std.fmt.allocPrint(a, "warning: {s}: permission_mode is ignored; set the start mode with --permission or permissions.defaultMode in .claude/settings.json\n", .{config_path});
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, run.stderr, warning));
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "{}" });
+    const quiet = try runCli(&scratch, env, &.{}, &.{ "--state-dir", scratch.state, "-p", "x" });
+    try testing.expect(std.mem.indexOf(u8, quiet.stderr, "permission_mode") == null);
+}
+
 const runner_cases = [_]CliCase{
     .{ .name = "help", .args = &.{"--help"} },
     .{ .name = "teamwork-help", .args = &.{ "--preview=teamwork", "teamwork", "--help" } },

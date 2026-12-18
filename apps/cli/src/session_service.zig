@@ -244,7 +244,7 @@ pub const REVIEW_PROMPT =
 
 pub const INIT_PROMPT =
     \\Please analyze this codebase and create a CLAUDE.md file in the repository root, which will be
-    \\provided to future Claude Code sessions as project memory.
+    \\provided to future metacodes sessions as project memory.
     \\
     \\What to do:
     \\  1) Explore the codebase (use Bash to find files and search code, then Read the relevant lines) to
@@ -257,7 +257,7 @@ pub const INIT_PROMPT =
     \\
     \\     # CLAUDE.md
     \\
-    \\     This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+    \\     This file provides guidance to metacodes when working with code in this repository.
     \\
     \\Keep it concise and high-signal: commands a developer actually runs, the architecture a newcomer needs,
     \\and conventions that are NOT obvious from reading a single file. Do not pad it with restated source code.
@@ -352,6 +352,14 @@ pub fn configOutcome(svc: *SessionService, alloc: std.mem.Allocator, intent: ses
 // Tests
 // ============================================================================
 const testing = std.testing;
+
+test "INIT_PROMPT names metacodes as the product the CLAUDE.md is written for" {
+    try testing.expect(std.mem.indexOf(u8, INIT_PROMPT, "provided to future metacodes sessions as project memory.\n") != null);
+    try testing.expect(std.mem.indexOf(u8, INIT_PROMPT, "     This file provides guidance to metacodes when working with code in this repository.\n") != null);
+    for ([_][]const u8{ "Claude Code", "claude.ai" }) |other| {
+        try testing.expect(std.mem.indexOf(u8, INIT_PROMPT, other) == null);
+    }
+}
 
 test "SessionService.exec: 未知动词 → unhandled(caller 兜底)" {
     var svc = SessionService.init(undefined);

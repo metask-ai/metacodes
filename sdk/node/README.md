@@ -59,10 +59,9 @@ and the search follows the Session's model and credential; on another origin
 both are required. `authScheme` takes the values `set_route`'s `auth_scheme`
 takes; without it an own key is sent as `authorization: Bearer`. The Session
 passes it to AgentCore with `set_route` right after creation, so it needs
-`apiKey`. `describe().web_search` reports it without the key. Sub-agents do
-not use the backend yet: on an Anthropic route they still search on that
-route, and on any other route they have no `WebSearch`; a later release gives
-them the backend.
+`apiKey`. `describe().web_search` reports it without the key. Sub-agents
+(`Task`, `Agent`, `TaskBatch`) search at the same backend; without `model`
+they search with their own model.
 
 ```js
 const session = runtime.session('gpt-5', {
@@ -83,6 +82,11 @@ const lookupOrder = metacodes.tool({
 });
 const runtime = new metacodes.Runtime({ tools: ['Read'], hostTools: [lookupOrder] });
 ```
+
+A handler gets a second argument, the call's context `{ sessionId, runId, jobId }`:
+`jobId` is the background sub-agent job that made the call, and `null` on the
+Run's own path. A background sub-agent's call needs the Session's
+`backgroundHostTools: true` (the default).
 
 Handlers may be async. A thrown error or rejected promise is returned to the
 model as an ordinary tool error, and the run goes on. So is a result
@@ -127,7 +131,14 @@ everything after it, and the next `run()` takes its place; a refused position
 throws with code `NOT_USER_MESSAGE`, `MESSAGE_POSITION_OUT_OF_RANGE` or
 `MESSAGE_POSITION_COMPACTED` and changes nothing. Separate sessions run concurrently; one session runs one prompt at a
 time. `session.close()` throws while a run is active, and the session stays
-open; await the run, or `abort()` it, first.
+open; await the run, or `abort()` it, first. Host tool calls still waiting for a
+handler, such as a background sub-agent's, are answered `session closing` before
+the Session is destroyed, so `close()` returns even if a handler never does; a
+handler's late answer is ignored. A call still open when the process exits gets
+`runtime closed`. A handler that calls `session.close()` or
+`stopBackgroundWork()` synchronously, before it returns, gets a `BUSY` error
+instead; its own call still answers with its result. A call made after an
+`await` in the handler is an ordinary close while a call is pending.
 
 A gateway stream sometimes breaks off mid-answer, and a reasoning model has
 usually shown thinking by then. Every request is sent again once by itself when

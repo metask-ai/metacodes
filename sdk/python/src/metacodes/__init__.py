@@ -21,8 +21,10 @@ from ._client import (
     Runtime,
     Session,
     Tool,
+    ToolContext,
     UiRequest,
     WebSearchBackend,
+    current_tool_context,
     tool,
 )
 from ._native import ABI_REVISION, BUILTIN_TOOLS, AgentCoreError, candidate_library_paths, permission_mode_code
@@ -44,7 +46,9 @@ __all__ = [
     "UiRequest",
     "WebSearchBackend",
     "candidate_library_paths",
+    "current_tool_context",
     "permission_mode_code",
     "tool",
+    "ToolContext",
     "__version__",
 ]

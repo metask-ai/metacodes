@@ -5,6 +5,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+
 use super::Event;
 use super::UiState;
 use super::answer_queue::AnswerQueue;
@@ -299,6 +303,67 @@ fn one_line(text: &str, max: usize) -> String {
     out
 }
 
+const MODEL_INSTEAD: &str =
+    "Switch with /model use <model-id>, or start metacodes with --model <model-id>.";
+const LOGIN_INSTEAD: &str = "Sign in from a shell with metacodes login, or metacodes login --provider <name> for a provider.";
+const TRANSCRIPT_INSTEAD: &str = "The conversation is printed above as it happens.";
+const TEAMWORK_REQUEST_INSTEAD: &str = "Run it from a full-screen terminal, or run metacodes --preview teamwork run --request-file <file> --approve.";
+const TEAMWORK_INSTEAD: &str =
+    "Its proposal was rejected; start it again where the full screen can show the proposal.";
+
+fn needs_full_screen(what: &str, instead: &str) -> String {
+    format!(
+        "{what} needs the full-screen interface, which is off when input is piped or TERM=dumb. {instead}"
+    )
+}
+
+fn full_screen_only(state: &UiState, line: &str) -> Option<String> {
+    use crate::commands::model;
+    let slash = crate::commands::slash(line)?;
+    match slash.name {
+        "model" => match model::parse(slash.args) {
+            model::Query::Pick(_) => Some(needs_full_screen("/model", MODEL_INSTEAD)),
+            _ => None,
+        },
+        "login" => match super::login::parse_args(slash.args) {
+            super::login::LoginParse::Ok(_) => Some(needs_full_screen("/login", LOGIN_INSTEAD)),
+            _ => None,
+        },
+        "teamwork"
+            if state.preview & super::preview::TEAMWORK != 0
+                && !slash.args.is_empty()
+                && matches!(
+                    crate::commands::teamwork::parse(slash.args),
+                    crate::commands::teamwork::Invocation::Request(_)
+                ) =>
+        {
+            Some(needs_full_screen("/teamwork", TEAMWORK_REQUEST_INSTEAD))
+        }
+        "transcript" if slash.args.is_empty() => {
+            Some(needs_full_screen("/transcript", TRANSCRIPT_INSTEAD))
+        }
+        "memory" => {
+            let slot = slash.args.strip_prefix("edit")?;
+            if !slot.is_empty() && !slot.starts_with(crate::commands::NAME_END) {
+                return None;
+            }
+            let home = crate::kernel::home_dir();
+            let path = crate::commands::memory::edit_target(
+                home.as_deref(),
+                state.state_root.as_deref(),
+                &state.info.cwd,
+                crate::commands::trim_line(slot),
+            )
+            .ok()?;
+            Some(needs_full_screen(
+                "/memory edit",
+                &format!("Edit the file directly: {}", path.display()),
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub struct LineMode<'a, K: Kernel> {
     pub state: &'a mut UiState,
     pub kernel: &'a mut K,
@@ -341,7 +406,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
             rows.pop();
         }
         for line in rows {
-            writeln!(out, "{line}")?;
+            writeln!(out, "{}", inert(&line))?;
         }
         writeln!(out)
     }
@@ -382,7 +447,13 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 continue;
             }
             if trimmed == "/help" {
-                out.write_all(help_report(self.state, self.width).as_bytes())?;
+                out.write_all(inert(&help_report(self.state, self.width)).as_bytes())?;
+                continue;
+            }
+            if let Some(guidance) = full_screen_only(self.state, trimmed) {
+                self.state.echo_user(trimmed);
+                self.state.transcript.push(CellKind::ResultWarn, &guidance);
+                self.flush_cells(out, false)?;
                 continue;
             }
             let text = if crate::commands::is_command_line(trimmed) {
@@ -400,14 +471,18 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 acc.finish()
             };
             let quit = self.submit(text, recv);
-            self.flush_cells(out)?;
+            self.close_full_screen();
+            self.flush_cells(out, quit)?;
             if let Some(dialog) = self.state.skills_dialog.take() {
                 let root = self
                     .state
                     .state_root
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned());
-                out.write_all(skills_report(&dialog, root.as_deref()).as_bytes())?;
+                out.write_all(inert(&skills_report(&dialog, root.as_deref())).as_bytes())?;
+            }
+            if let Some(picker) = self.state.resume_picker.take() {
+                out.write_all(inert(&super::sessions::report(&picker)).as_bytes())?;
             }
             if quit {
                 out.write_all(GOODBYE.as_bytes())?;
@@ -435,6 +510,36 @@ impl<'a, K: Kernel> LineMode<'a, K> {
         }
     }
 
+    fn close_full_screen(&mut self) {
+        let mut said = Vec::new();
+        if self.state.picker.take().is_some() {
+            said.push(needs_full_screen("/model", MODEL_INSTEAD));
+        }
+        self.state.metask_kept = None;
+        let login = self.state.login_dialog.take().is_some();
+        if self.state.metask_dialog.take().is_some() || login {
+            said.push(needs_full_screen("/login", LOGIN_INSTEAD));
+        }
+        if self.state.viewer.take().is_some() {
+            said.push(needs_full_screen("/transcript", TRANSCRIPT_INSTEAD));
+        }
+        if self
+            .state
+            .teamwork
+            .as_ref()
+            .is_some_and(super::teamwork::Pending::shows_dialog)
+        {
+            let reject = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            if let Some(fx) = super::teamwork::key(self.state, reject) {
+                self.apply(fx, &mut Pending::default());
+            }
+            said.push(needs_full_screen("/teamwork", TEAMWORK_INSTEAD));
+        }
+        for text in said {
+            self.state.transcript.push(CellKind::ResultWarn, &text);
+        }
+    }
+
     fn apply(&mut self, fx: Vec<super::Effect>, pending: &mut Pending) {
         super::run::apply_all(self.state, fx, self.kernel, pending);
         while !pending.quit && !pending.after_frame.is_empty() {
@@ -451,7 +556,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
             Some((queue, notes)) => {
                 let answered = queue.answer(&dialog);
                 if let Some(note) = answered.note {
-                    let _ = writeln!(notes, "{note}").and_then(|()| notes.flush());
+                    let _ = writeln!(notes, "{}", inert(&note)).and_then(|()| notes.flush());
                 }
                 answered.response
             }
@@ -465,21 +570,29 @@ impl<'a, K: Kernel> LineMode<'a, K> {
         );
     }
 
-    fn flush_cells(&mut self, out: &mut dyn Write) -> io::Result<()> {
+    fn flush_cells(&mut self, out: &mut dyn Write, quitting: bool) -> io::Result<()> {
         let cells = self.state.transcript.cells();
         let mut t = Transcript::new();
         for cell in &cells[self.printed.min(cells.len())..] {
-            if cell.kind == CellKind::User {
+            let goodbye =
+                quitting && cell.kind == CellKind::CommandResult && cell.text == GOODBYE.trim_end();
+            if cell.kind == CellKind::User || goodbye {
                 continue;
             }
             t.push_cell(cell.clone());
         }
         self.printed = cells.len();
         for line in t.plain_lines(self.width) {
-            writeln!(out, "{}", line.trim_end())?;
+            writeln!(out, "{}", inert(line.trim_end()))?;
         }
         out.flush()
     }
+}
+
+pub(crate) fn inert(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    crate::transcript::tool_card::append_printable(&mut out, line);
+    out
 }
 
 fn read_line<R: BufRead + ?Sized>(input: &mut R) -> io::Result<Option<String>> {

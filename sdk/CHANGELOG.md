@@ -15,12 +15,62 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- A background sub-agent (`Task` or `Agent` with `run_in_background`) can call
+  the Session's Host tools, and so can one that a model-invoked Skill or a
+  forked Skill starts. The Session's callback flag
+  `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4; `CALLBACK_FLAGS_ALL` is now 7)
+  turns this on. Such a call's callback runs after the Run that started the
+  job may have returned, with that Run's `run_id` and the job's id in the new
+  `RunContextV1.job_id`. The job ends `failed` when a Host tool returns
+  `HOST_FATAL`, and the Session is poisoned. Destroying the Session or calling
+  `stop_all` from such a callback returns `BUSY`.
+- Python: `metacodes.current_tool_context()` returns the `ToolContext`
+  (`session_id`, `run_id`, `job_id`) of the Python tool handler running on the
+  thread. The Python `Session` takes `background_host_tools`, default `True`.
+- Node: a tool handler gets a second argument, the context `{ sessionId,
+  runId, jobId }`. The Session option `backgroundHostTools` defaults to
+  `true`. `session.close()` answers the Host calls still waiting for a handler
+  with `session closing` before it destroys the Session, and only once AgentCore
+  has admitted the close.
+- A `destroy` or `stop_all` that AgentCore admits, while a background job is
+  starting or running, calls `on_event` with the null-context JSON
+  `{"background_host_calls_closing":{"reason":"destroy"}}` (or
+  `"stop_background"`) on the calling thread, after it aborts the background jobs
+  and before it waits for their threads. A Session with no active background job,
+  and a refused call, send nothing. A non-`EVENT_CONTINUE` result makes `stop_all`
+  return `STATUS_CALLBACK_FAILED` and poisons the Session; `destroy` returns OK
+  (see the binary ABI document, the sub-agents section).
+
 ### Changed
 
+- The Zig SDK's `PermissionMode.parseName` accepts `full_access` and
+  `full-access` for `PERMISSION_FULL_ACCESS`, as the kernel, the CLI and the
+  Python, Node and Rust SDKs do.
 - A metacodes install or `metacodes update` without an SDK now removes the
   AgentCore SDK an earlier install left in `<prefix>/sdk/agentcore`, unless a
   link or a running process uses it. The Node and Python SDKs' "library not
   found" error says how to install it again.
+- Sub-agents (`Task`, `Agent`, `TaskBatch`, in the foreground and in the
+  background) use the `web_search` backend `set_route` gives a Session: on
+  any route they offer `WebSearch` and search at the backend with its key, or
+  with the route's credential when it has none. A backend without `model`
+  searches with the sub-agent's `model` override when it has one, otherwise
+  with the Session's model. A sub-agent takes the backend in force when it
+  starts; `set_route` is refused while one runs, so the backend never changes
+  under it. Before, a sub-agent on an OpenAI, Gemini or Bedrock route had no
+  `WebSearch`, and one on an Anthropic route searched on the route itself.
+  Zig embedders: `AgentJobRegistry.makeProviderFor(model_override)`,
+  `AgentJobRegistry.web_search_backend` and
+  `types.WebSearchRoute.Backend.follows_model` are new.
+
+### Fixed
+
+- A teammate a Zig `SessionHost` opens through `InheritLead` now takes its
+  lead's `WebSearch` search backend with the lead's route (`Route.web_search`),
+  so its searches go to that backend with the backend's model and key. A
+  member of a lead without a backend still has none.
 
 ### Removed
 
@@ -29,12 +79,27 @@ empty `### Migration`.
 
 ### Migration
 
+- A Host whose callback thread blocks until `destroy` or `stop_all` returns
+  answers its pending background Host calls on `background_host_calls_closing`.
+  The C, Python and Rust SDKs need no change.
 - A Host that loads the library from a metacodes install
   (`~/.local/opt/metacodes/sdk/agentcore`, found by default by the Node and
   Python SDKs) sets `METACODES_AGENTCORE_LIB` or `METACODES_AGENTCORE_SDK` to
   an AgentCore bundle of its own, or reinstalls the SDK with
   `scripts/install.sh --sdk <AgentCore bundle>` and updates with
   `metacodes update --no-sdk`.
+- ABI revision 36. The fixed size of `metask_agentcore_run_context_v1` stays 56
+  bytes, but its last 16 bytes were `reserved[2]` and are now the `job_id`
+  `bytes_view`. Rebuild against the revision-36 header, bindings and SDK; a
+  revision-35 library is refused at discovery.
+- A background sub-agent's tool list changes when the Session lacks
+  `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS`: the Host tools are left out, so the
+  provider requests of a background sub-agent carry different bytes than before.
+  A Host that wants them back sets the flag. Zig, C and Rust set it in
+  `SessionCallbacksV1.flags`. Python (`background_host_tools=False` to opt out)
+  and Node (`backgroundHostTools: false`) set it by default.
+- A Host tool that checks `RunContextV1` for identity must accept a non-empty
+  `job_id` (a background sub-agent's call); an empty one is the Run's own path.
 - Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
 
 ## 0.23.0 — 2026-12-17
