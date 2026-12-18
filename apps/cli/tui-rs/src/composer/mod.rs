@@ -236,8 +236,7 @@ impl Composer {
     }
 
     fn insert_paste(&mut self, pasted: String) {
-        let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
-        self.textarea.insert_str(&normalized);
+        self.textarea.insert_str(&paste::with_line_feeds(pasted));
         self.paste_burst.clear_after_explicit_paste();
     }
 
