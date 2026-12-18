@@ -169,7 +169,8 @@ fn teamwork_arguments_are_a_session_status_a_run_status_or_a_request() {
         ("status run-1", Invocation::RunStatus("run-1")),
         ("status run 1", Invocation::Request("status run 1")),
         ("status\t状态页", Invocation::Request("status\t状态页")),
-        ("status\nrun-1", Invocation::Request("status\nrun-1")),
+        ("status\nrun-1", Invocation::RunStatus("run-1")),
+        ("status\r\n", Invocation::SessionStatus),
         ("statuses run-1", Invocation::Request("statuses run-1")),
         (
             "fix the flaky test",

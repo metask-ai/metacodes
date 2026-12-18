@@ -15,12 +15,12 @@ pub const COMMAND: Command = Command {
 };
 
 fn disabled_by_settings(state: &UiState, mode: &Mode) -> Option<&'static str> {
-    let disabled = match mode.canonical {
-        "bypassPermissions" => state.info.bypass_disabled,
-        "auto" => state.info.auto_disabled,
-        _ => false,
-    };
-    if disabled { mode.disabled_by } else { None }
+    let bypass_off = || permission_mode::find("bypassPermissions").and_then(|m| m.disabled_by);
+    match mode.canonical {
+        "bypassPermissions" | "auto" if state.info.bypass_disabled => bypass_off(),
+        "auto" if state.info.auto_disabled => mode.disabled_by,
+        _ => None,
+    }
 }
 
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {

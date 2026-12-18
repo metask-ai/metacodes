@@ -7,7 +7,8 @@
 //! - ctx_ptr 指向 McpToolBinding（含 *McpClient + original name）
 //! - execute 函数从 ctx_ptr 恢复 client 调 callTool
 //! - 权限分类 `.execute`(`DynRegistry.registerMcpDefinitionBody` 给):default、
-//!   acceptEdits、auto 先问,dontAsk 拒,与 AgentCore 的 MCP 环境一致;server 的
+//!   acceptEdits 先问,dontAsk 拒,auto 和 bypassPermissions 直接执行,与 AgentCore
+//!   的 MCP 环境一致;server 的
 //!   annotations(`readOnlyHint` 等)不放宽它(#473)。
 //!
 //! 注意：McpToolBinding 的生命周期 = McpSession 的生命周期（至少 process 级）。

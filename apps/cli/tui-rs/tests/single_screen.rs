@@ -1104,3 +1104,106 @@ fn burst_stream_coalesces_redraws_and_keeps_every_line_through_resize_and_esc() 
         "every streamed row once, in order"
     );
 }
+
+const DIALOGS: &str = "user q\npermission Bash {\"command\":\"ls -la /tmp\"}\nask [{\"question\":\"Which sizes?\",\"header\":\"Size\",\"multi\":true,\"options\":[{\"label\":\"Small\",\"description\":\"\",\"preview\":\"\"},{\"label\":\"Medium\",\"description\":\"\",\"preview\":\"\"},{\"label\":\"Large\",\"description\":\"\",\"preview\":\"\"}]}]\nend\n";
+
+fn permission_box(s: &Session) -> Vec<String> {
+    let lines = s.lines();
+    let top = lines
+        .iter()
+        .position(|l| l.starts_with("╭─ Permission required"))
+        .unwrap_or_else(|| panic!("no permission box\n{}", s.dump()));
+    let bottom = top
+        + lines[top..]
+            .iter()
+            .position(|l| l.starts_with('╰'))
+            .unwrap_or_else(|| panic!("an open box\n{}", s.dump()));
+    let width = lines[top].chars().count();
+    for l in &lines[top + 1..bottom] {
+        assert!(l.starts_with('│') && l.ends_with('│'), "{}", s.dump());
+        assert_eq!(l.chars().count(), width, "{}", s.dump());
+    }
+    assert!(lines[top].ends_with('╮') && lines[bottom].ends_with('╯'));
+    assert_eq!(lines[bottom].chars().count(), width, "{}", s.dump());
+    assert!(
+        lines[bottom + 1..].iter().all(|l| l.is_empty()),
+        "{}",
+        s.dump()
+    );
+    lines[top..=bottom].to_vec()
+}
+
+fn still_asking(s: &Session, step: usize) {
+    let status = s.status();
+    assert!(status.contains(&format!("steps={step};")), "{status}");
+    assert!(status.ends_with(";dialog;"), "{status}");
+}
+
+fn ask_rows(s: &Session) -> Vec<String> {
+    let lines = s.lines();
+    let from = lines
+        .iter()
+        .position(|l| l == "Which sizes?")
+        .unwrap_or_else(|| panic!("no question\n{}", s.dump()));
+    lines[from..from + 9].to_vec()
+}
+
+#[test]
+fn resizing_pty_during_permission_and_ask_dialogs_preserves_state_and_layout() {
+    let mut s = start(DIALOGS, 80, 24);
+    s.advance(2, 2);
+    s.wait_for("permission dialog", |s| s.status().contains("dialog"));
+    let before = permission_box(&s);
+    assert!(before.iter().any(|l| l.contains("[y] Yes, once")));
+    for (cols, rows) in [(50, 20), (100, 30), (44, 18), (80, 24)] {
+        s.resize(cols, rows);
+        still_asking(&s, 2);
+        let rows = permission_box(&s);
+        assert!(rows[0].chars().count() <= cols as usize, "{}", s.dump());
+        assert!(
+            rows.iter().any(|l| l.contains("[y] Yes, once")),
+            "{}",
+            s.dump()
+        );
+    }
+    assert_eq!(permission_box(&s), before);
+    s.settle(Duration::from_millis(450));
+    s.send(b"y");
+    s.wait_for("answered", |s| s.status().contains("generating"));
+
+    s.advance(1, 3);
+    s.wait_for("ask dialog", |s| s.status().contains("dialog"));
+    s.settle(Duration::from_millis(450));
+    s.send(b" ");
+    for _ in 0..3 {
+        s.settle(Duration::from_millis(450));
+        s.send(b"\x1b[B");
+    }
+    s.settle(Duration::from_millis(450));
+    s.send(b"draft-other");
+    s.wait_for("the other answer", |s| {
+        s.lines().iter().any(|l| l == "❯ 4. [✔] draft-other▏")
+    });
+    let before = ask_rows(&s);
+    assert_eq!(before[2], "  1. [✔] Small");
+    for (cols, rows) in [(50, 20), (100, 30), (44, 18), (80, 24)] {
+        s.resize(cols, rows);
+        still_asking(&s, 3);
+        let rows = ask_rows(&s);
+        assert_eq!(rows[2], "  1. [✔] Small", "{}", s.dump());
+        assert_eq!(rows[5], "❯ 4. [✔] draft-other▏", "{}", s.dump());
+        assert!(
+            rows[8].starts_with("Type your answer · Enter to submit"),
+            "{}",
+            s.dump()
+        );
+    }
+    assert_eq!(ask_rows(&s), before);
+    s.send(b"!");
+    s.wait_for("typing after the resizes", |s| {
+        s.lines().iter().any(|l| l == "❯ 4. [✔] draft-other!▏")
+    });
+    s.settle(Duration::from_millis(450));
+    s.send(ENTER);
+    s.wait_for("answered", |s| !s.status().contains("dialog"));
+}

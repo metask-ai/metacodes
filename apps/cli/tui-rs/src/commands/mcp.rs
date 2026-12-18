@@ -15,7 +15,7 @@ pub const COMMAND: Command = Command {
 };
 
 pub fn parse_reconnect(rest: &str) -> Option<Option<String>> {
-    let mut words = rest.split([' ', '\t']).filter(|w| !w.is_empty());
+    let mut words = rest.split(super::NAME_END).filter(|w| !w.is_empty());
     if words.next()? != "reconnect" {
         return None;
     }
