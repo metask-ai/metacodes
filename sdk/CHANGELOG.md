@@ -22,6 +22,13 @@ empty `### Migration`.
   link or a running process uses it. The Node and Python SDKs' "library not
   found" error says how to install it again.
 
+### Fixed
+
+- A teammate a Zig `SessionHost` opens through `InheritLead` now takes its
+  lead's `WebSearch` search backend with the lead's route (`Route.web_search`),
+  so its searches go to that backend with the backend's model and key. A
+  member of a lead without a backend still has none.
+
 ### Migration
 
 - A Host that loads the library from a metacodes install

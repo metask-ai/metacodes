@@ -422,6 +422,7 @@ client 的缺省方式（`authorization: Bearer`）发送。后端随路由一�
 配了后端时，任何路由上的子代理都提供 `WebSearch`，搜索发到后端，用后端的 key，后端没有 key 时用路由的凭据；
 后端没写 `model` 时用子代理自己的模型（有 `model` 覆盖时用覆盖的模型，否则用 Session 的）。子代理在启动时取当时的后端；
 有子代理在跑时 `setRoute` 返回 `error.SessionBusy`，不带 `web_search` 的 `setRoute` 之后启动的子代理没有后端。
+`SessionHost` 经 `InheritLead` 打开的成员随 lead 的路由（`TeammateSpawn.lead_route`）一起拿到 lead 的后端；lead 的路由没有后端时，成员也没有。
 
 ### Session 范围的权限与 transcript 持久化
 
