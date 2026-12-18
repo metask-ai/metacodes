@@ -123,6 +123,23 @@ status, compatibility boundaries, and entry points are defined by
 - **The first key at the prompt after a reply is no longer lost when the agent list was open:** an agent list opened with `↓` during a reply, or an agent's output opened from it, stayed open after the reply ended and swallowed the first letter typed at the next prompt. The list or the output, and the `?` shortcuts panel opened during the reply, now close when the reply ends.
 - **A pasted text whose lines end in a carriage return is counted and stored by lines in the Rust TUI:** many terminals send a pasted line break as CR. An 80-line paste with CR line ends was put into the prompt line by line instead of as one `[Pasted text #1 +79 lines]` placeholder, and a long one became `[Pasted text #1 +0 lines]` and reached the model with CR in place of line breaks. CR LF and a lone CR in a bracketed paste are now line feeds before the paste is counted and stored, as for typed text.
 
+- **`metacodes-tui` follows a Metask model to Chat Completions and says
+  so:** every kernel notification is now shown in the transcript as it
+  arrives, the notice AgentCore gives when it moves a session refused with
+  `unsupported_endpoint` to Chat Completions (#1571) included. After a turn
+  that brought a notification, the TUI reads the offer list again; when it
+  offers the session's Metask model on Chat Completions only, the TUI binds
+  that route itself and adds its own line, `Switched <model> to Chat
+  Completions: the Metask gateway now offers it only there.`, once per
+  switch. `/status` shows the new endpoint, and a new session, a renewed
+  sign-in and the return from a model or effort chosen for one turn no
+  longer send the model back to `/v1/messages`. A switch that fails keeps
+  the current route, says so, and is tried again before the next turn. Line
+  mode (a pipe, `TERM=dumb`) prints the switch line at the end of the turn
+  too. A control character in a kernel notification or warning (a
+  `PushNotification` message, say) is shown as `U+FFFD` instead of reaching
+  the terminal.
+
 ### Changed
 
 - **`/resume` without an argument opens a session picker in
