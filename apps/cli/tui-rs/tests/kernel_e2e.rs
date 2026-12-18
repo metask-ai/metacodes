@@ -755,3 +755,45 @@ fn a_stored_password_never_reaches_the_output_transcript_hooks_file_changes_or_a
     assert_eq!(provider.bodies().len(), 2);
     assert!(files_containing(state.path(), STORED_PASSWORD).is_empty());
 }
+
+#[test]
+#[cfg(unix)]
+fn the_full_screen_never_shows_the_password_while_the_read_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let bin = dir.path().canonicalize().expect("canonical").join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let security = bin.join("security");
+    std::fs::write(
+        &security,
+        format!("#!/bin/sh\nprintf '{STORED_PASSWORD}\\n'\n"),
+    )
+    .expect("fake security");
+    std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let provider = MockProvider::start(vec![
+        Step::Tool(
+            "Bash".into(),
+            json!({"command": format!("{} find-generic-password -s example -w", security.display())}),
+        ),
+        Step::Text("read finished".into()),
+    ]);
+    let mut spec = kernel_spawn(&provider, state.path(), None);
+    let mode = spec
+        .args
+        .iter()
+        .position(|a| a == "default")
+        .expect("permission");
+    spec.args[mode] = "bypassPermissions".into();
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "go");
+    s.wait_for("answer", |s| screen_has(s, "⏺ read finished"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    assert!(screen_has(&s, "⏺ Ran 1 shell command"), "{}", s.dump());
+    quit(&mut s);
+    assert_eq!(s.count(STORED_PASSWORD.as_bytes()), 0, "{}", s.dump());
+    let followup = provider.bodies()[1].to_string();
+    assert!(followup.contains(HIDDEN_NOTE), "{followup}");
+    assert!(!followup.contains(STORED_PASSWORD), "{followup}");
+}
