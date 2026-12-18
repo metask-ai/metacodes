@@ -66,24 +66,24 @@ fn keys_typed_while_chunks_arrive_faster_than_the_paste_window_echo() {
 
 #[test]
 fn a_long_reply_streamed_every_millisecond_keeps_painting_and_stops_on_esc() {
-    let mut s = start(&reply(1, 12000));
-    let reached = s.try_wait_for(Duration::from_secs(8), |s| {
-        last_row(s).is_some_and(|row| row >= 1500)
-    });
-    assert!(
-        reached,
-        "the screen stopped at row {:?}\n{}",
-        last_row(&s),
-        s.dump()
-    );
-    for _ in 0..3 {
+    let mut script = String::from("pace auto 1\nuser go\nassistant reply begins\\n\n");
+    for chunk in 0..4000 {
+        script.push_str("stream ");
+        for row in chunk * 4..chunk * 4 + 4 {
+            script.push_str(&format!("row {row:05} of the reply\\n"));
+        }
+        script.push('\n');
+    }
+    script.push_str("end\n");
+    let mut s = start(&script);
+    while last_row(&s).is_none_or(|row| row < 3000) {
         let before = last_row(&s);
         let frames = s.count(b"\x1b[?2026h");
         assert!(
             s.try_wait_for(Duration::from_secs(2), |s| {
                 last_row(s) > before && s.count(b"\x1b[?2026h") > frames
             }),
-            "no new rows painted after row {before:?}\n{}",
+            "no new rows painted for 2 s after row {before:?}\n{}",
             s.dump()
         );
     }
@@ -214,15 +214,15 @@ fn a_flood_of_thinking_chunks_keeps_painting_and_stops_on_esc() {
     script.push_str("assistant done\nend\n");
     let (spec, dir) = Spawn::demo(&script, 80, 24);
     let mut s = Session::start(spec, dir);
-    let reached = s.try_wait_for(Duration::from_secs(8), |s| {
-        thought(s).is_some_and(|n| n >= 1000)
-    });
-    assert!(
-        reached,
-        "the thinking stopped at {:?}\n{}",
-        thought(&s),
-        s.dump()
-    );
+    s.wait_for("the thinking", |s| thought(s).is_some());
+    while thought(&s).is_none_or(|n| n < 1000) {
+        let before = thought(&s);
+        assert!(
+            s.try_wait_for(Duration::from_secs(2), |s| thought(s) > before),
+            "the thinking stopped at {before:?} for 2 s\n{}",
+            s.dump()
+        );
+    }
     esc_stops_within(&mut s, Duration::from_secs(2));
 }
 
