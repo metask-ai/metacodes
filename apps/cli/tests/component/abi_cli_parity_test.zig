@@ -354,11 +354,16 @@ const ConfiguredRuntime = struct {
     callbacks: ?wire.SessionCallbacksV1 = null,
 
     fn create(self: *ConfiguredRuntime, ws: *Workspace, builtins: []const wire.BytesViewV1) !void {
+        return self.createWith(ws, builtins, wire.TELEMETRY_OFF);
+    }
+
+    fn createWith(self: *ConfiguredRuntime, ws: *Workspace, builtins: []const wire.BytesViewV1, telemetry_code: u32) !void {
         const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
         self.* = .{ .api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api))) };
         var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
         settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
         settings.state_dir = sdk.bytesView(ws.state);
+        settings.telemetry_code = telemetry_code;
         var config = std.mem.zeroes(wire.RuntimeConfigV1);
         config.struct_size = @sizeOf(wire.RuntimeConfigV1);
         config.builtin_tools = builtins.ptr;
@@ -381,10 +386,14 @@ const ConfiguredRuntime = struct {
 };
 
 fn openConfiguredSession(rt: *ConfiguredRuntime, ws: *Workspace, url: []const u8, builtins: []const wire.BytesViewV1, session: *?*wire.SessionHandle) !void {
+    return openConfiguredSessionIn(rt, ws, url, builtins, wire.PERMISSION_FULL_ACCESS, 0, session);
+}
+
+fn openConfiguredSessionIn(rt: *ConfiguredRuntime, ws: *Workspace, url: []const u8, builtins: []const wire.BytesViewV1, mode: u32, persist: u32, session: *?*wire.SessionHandle) !void {
     var host = std.mem.zeroes(wire.SessionHostConfigV1);
     host.struct_size = @sizeOf(wire.SessionHostConfigV1);
     host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
-    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.permission_mode_code = mode;
     host.shell_policy_code = wire.SHELL_UNRESTRICTED;
     host.api_key = sdk.bytesView("test-key");
     host.base_url = sdk.bytesView(url);
@@ -396,6 +405,7 @@ fn openConfiguredSession(rt: *ConfiguredRuntime, ws: *Workspace, url: []const u8
     create_config.struct_size = @sizeOf(wire.SessionCreateConfigV1);
     create_config.host = &host;
     create_config.model = sdk.bytesView(MODEL);
+    create_config.persist_transcript = persist;
     var callbacks = rt.callbacks orelse std.mem.zeroes(wire.SessionCallbacksV1);
     callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
     if (callbacks.on_event == null) callbacks.on_event = acceptEvent;
@@ -1509,4 +1519,198 @@ test "L2 parity: the TUI's built-in tool list names the built-in tools the CLI A
     const offered = try toolNames(arena, try cliRequest(arena));
     try std.testing.expectEqual(offered.len, cc.host_tools.builtin.len);
     for (offered, cc.host_tools.builtin) |name, entry| try std.testing.expectEqualStrings(name, entry);
+}
+
+const CREDENTIAL_SECRET = "SECRET123";
+const CREDENTIAL_NOTE = "Output hidden: this command read a stored password.";
+
+const CredentialHost = struct {
+    requests: std.ArrayList([]u8) = .empty,
+    events: std.Io.Writer.Allocating,
+
+    fn init() CredentialHost {
+        return .{ .events = .init(std.testing.allocator) };
+    }
+
+    fn deinit(self: *CredentialHost) void {
+        for (self.requests.items) |request| std.testing.allocator.free(request);
+        self.requests.deinit(std.testing.allocator);
+        self.events.deinit();
+    }
+
+    fn callbacks(self: *CredentialHost) wire.SessionCallbacksV1 {
+        var out = std.mem.zeroes(wire.SessionCallbacksV1);
+        out.ctx = self;
+        out.on_event = event;
+        out.on_ui_request = ui;
+        out.release_response = release;
+        return out;
+    }
+
+    fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *CredentialHost = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const bytes = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        self.events.writer.writeAll(bytes) catch return wire.EVENT_FATAL;
+        self.events.writer.writeByte('\n') catch return wire.EVENT_FATAL;
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn ui(raw: ?*anyopaque, _: ?*const wire.RunContextV1, request_json: wire.BytesViewV1, out_response: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const self: *CredentialHost = @ptrCast(@alignCast(raw orelse return wire.UI_FATAL));
+        const bytes = sdk.borrowedBytes(request_json) catch return wire.UI_FATAL;
+        const copy = std.testing.allocator.dupe(u8, bytes) catch return wire.UI_FATAL;
+        self.requests.append(std.testing.allocator, copy) catch {
+            std.testing.allocator.free(copy);
+            return wire.UI_FATAL;
+        };
+        const parsed = sdk.decodeUiRequest(std.heap.c_allocator, bytes) catch return wire.UI_FATAL;
+        defer parsed.deinit();
+        const request = switch (parsed.value) {
+            .permission => |value| value,
+            else => return wire.UI_FATAL,
+        };
+        const response_json = sdk.encodeUiResponse(std.heap.c_allocator, parsed.value, .{ .permission = .{
+            .permission = .allow_once,
+            .request_id = request.request_id,
+            .policy_generation = request.policy_generation,
+        } }) catch return wire.UI_FATAL;
+        const out = out_response orelse {
+            std.heap.c_allocator.free(response_json);
+            return wire.UI_FATAL;
+        };
+        out.* = .{ .ptr = response_json.ptr, .len = response_json.len };
+        return wire.UI_ANSWERED;
+    }
+
+    fn release(_: ?*anyopaque, response: ?*wire.OwnedBytesV1) callconv(.c) void {
+        const out = response orelse return;
+        if (out.ptr) |ptr| std.heap.c_allocator.free(ptr[0..@intCast(out.len)]);
+        out.* = .{ .ptr = null, .len = 0 };
+    }
+
+    fn requestAt(self: *CredentialHost, arena: std.mem.Allocator, index: usize) !std.json.ObjectMap {
+        if (index >= self.requests.items.len) return error.MissingPermissionRequest;
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, self.requests.items[index], .{});
+        return value.object;
+    }
+};
+
+test "L2 revision 36 from the producer: a configured stdio MCP server's permission request names its server, and a full-access Bash call that writes a password to a file asks with reason credential_to_file while a read runs hidden" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const mock = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, MOCK_MCP });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    try ws.write(".metacodes/config.json", try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"plc\":{{\"command\":\"{s}\",\"args\":[]}}}}}}", .{mock}));
+    try ws.write("bin/security", "#!/bin/sh\nprintf 'SECRET123\\n'\n");
+    try ws.tmp.dir.createDirPath(std.testing.io, "out");
+    const git = try @import("platform").process.capture(&.{ "/usr/bin/env", "git", "init", "-q", null }, arena, .{ .cwd = ws.root, .timeout_ms = 30_000, .max_bytes = 4096 });
+    try std.testing.expectEqual(@as(i32, 0), git.exit_code);
+    const security = try arena.dupeZ(u8, try std.fs.path.join(arena, &.{ ws.root, "bin", "security" }));
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(security.ptr, 0o755));
+    const search_path = try arena.dupeZ(u8, try std.fmt.allocPrint(arena, "{s}/bin:/usr/bin:/bin", .{ws.root}));
+    var path_guard = try EnvGuard.set("PATH", search_path.ptr);
+    defer path_guard.restore();
+    var capture_guard = try EnvGuard.set("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true");
+    defer capture_guard.restore();
+    var spans_guard = try EnvGuard.set("METACODES_SPANS", null);
+    defer spans_guard.restore();
+
+    const target = try std.fs.path.join(arena, &.{ ws.root, "out", "pw.txt" });
+    const read_command = "security find-generic-password -s example -w";
+    const write_command = try std.fmt.allocPrint(arena, "security find-generic-password -s example -w > {s}", .{target});
+    const mcp_call = try toolReply(arena, &.{.{ .name = "mcp__plc__echo", .input = "{\"message\":\"ping\"}" }});
+    const bash_calls = try toolReply(arena, &.{
+        .{ .name = "Bash", .input = try std.json.Stringify.valueAlloc(arena, .{ .command = read_command }, .{}) },
+        .{ .name = "Bash", .input = try std.json.Stringify.valueAlloc(arena, .{ .command = write_command }, .{}) },
+    });
+    var server = try harness.MockServer.startCassette(&.{ mcp_call, REPLY_SSE, bash_calls, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("Bash") };
+    var rt: ConfiguredRuntime = undefined;
+    try rt.createWith(&ws, &builtins, wire.TELEMETRY_ON);
+    defer rt.destroy();
+    var host = CredentialHost.init();
+    defer host.deinit();
+    rt.callbacks = host.callbacks();
+
+    var asking: ?*wire.SessionHandle = null;
+    try openConfiguredSessionIn(&rt, &ws, url, &builtins, wire.PERMISSION_DEFAULT, 1, &asking);
+    defer _ = rt.api.session().destroy()(asking, &rt.diagnostic);
+    var full: ?*wire.SessionHandle = null;
+    try openConfiguredSessionIn(&rt, &ws, url, &builtins, wire.PERMISSION_FULL_ACCESS, 1, &full);
+    defer _ = rt.api.session().destroy()(full, &rt.diagnostic);
+
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    const connect = try std.fmt.allocPrint(arena, "{{\"workspace_root\":\"{s}\"}}", .{ws.root});
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(connect), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(asking, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(asking, 1, sdk.bytesView("ping the server"), &options, &result, &rt.diagnostic));
+    try std.testing.expectEqual(@as(usize, 1), host.requests.items.len);
+    const mcp_request = try host.requestAt(arena, 0);
+    const mcp_tool = mcp_request.get("tool").?.object;
+    try std.testing.expectEqualStrings("mcp", mcp_tool.get("namespace").?.string);
+    try std.testing.expectEqualStrings("echo", mcp_tool.get("name").?.string);
+    try std.testing.expectEqualStrings("plc", mcp_tool.get("server").?.string);
+    try std.testing.expect(mcp_request.get("reason") == null);
+    const decoded_mcp = try sdk.decodeUiRequest(a, host.requests.items[0]);
+    defer decoded_mcp.deinit();
+    try std.testing.expectEqualStrings("plc", decoded_mcp.value.permission.tool.server.?);
+
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(full, 2, sdk.bytesView("read the password"), &options, &result, &rt.diagnostic));
+    try std.testing.expectEqual(@as(usize, 2), host.requests.items.len);
+    const bash_request = try host.requestAt(arena, 1);
+    try std.testing.expectEqualStrings("builtin", bash_request.get("tool").?.object.get("namespace").?.string);
+    try std.testing.expectEqualStrings("Bash", bash_request.get("tool").?.object.get("name").?.string);
+    try std.testing.expect(bash_request.get("tool").?.object.get("server") == null);
+    try std.testing.expectEqualStrings("credential_to_file", bash_request.get("reason").?.string);
+    try std.testing.expect(bash_request.get("hard_to_undo").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, bash_request.get("arguments_json").?.string, target) != null);
+
+    const written = try ws.tmp.dir.readFileAlloc(std.testing.io, "out/pw.txt", arena, .limited(64));
+    try std.testing.expect(std.mem.indexOf(u8, written, CREDENTIAL_SECRET) != null);
+    const followup = (server.requestAt(3) orelse return error.NoRequestCaptured).body();
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, followup, CREDENTIAL_NOTE));
+    try std.testing.expect(std.mem.indexOf(u8, followup, CREDENTIAL_SECRET) == null);
+    try std.testing.expect(std.mem.indexOf(u8, host.events.written(), CREDENTIAL_NOTE) != null);
+    try std.testing.expect(std.mem.indexOf(u8, host.events.written(), CREDENTIAL_SECRET) == null);
+
+    try std.testing.expect(std.mem.indexOf(u8, host.events.written(), "\"file_changes\":{\"id\":\"call-1\",\"name\":\"Bash\",\"changes\":[],\"overflow\":false,\"lost\":true}") != null);
+    var spans_seen: usize = 0;
+    var notes_in_spans: usize = 0;
+    var transcripts_seen: usize = 0;
+    var state_dir = try std.Io.Dir.cwd().openDir(std.testing.io, ws.state, .{ .iterate = true });
+    defer state_dir.close(std.testing.io);
+    var walker = try state_dir.walk(arena);
+    defer walker.deinit();
+    while (try walker.next(std.testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        const bytes = try state_dir.readFileAlloc(std.testing.io, entry.path, arena, .limited(16 << 20));
+        if (std.mem.indexOf(u8, bytes, CREDENTIAL_SECRET) != null) {
+            std.debug.print("the password reached {s}\n", .{entry.path});
+            return error.PasswordSaved;
+        }
+        if (std.mem.eql(u8, std.fs.path.basename(entry.path), "transcript.jsonl")) transcripts_seen += 1;
+        if (std.mem.eql(u8, std.fs.path.basename(entry.path), "spans.jsonl")) {
+            spans_seen += 1;
+            notes_in_spans += std.mem.count(u8, bytes, CREDENTIAL_NOTE);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), transcripts_seen);
+    try std.testing.expect(spans_seen != 0);
+    try std.testing.expect(notes_in_spans != 0);
 }

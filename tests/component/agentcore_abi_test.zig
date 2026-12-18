@@ -35677,6 +35677,33 @@ test "L2 #1551 the Zig SDK writes the fixture's set_route request byte for byte,
     try std.testing.expectEqual(sdk.WebSearchCredential.own, search.credential);
 }
 
+test "L2 Revision 36 Permission callback from the ABI encoder carries reason credential_to_file to the public decoder" {
+    const a = std.testing.allocator;
+    const sp = abi.session_permission;
+    const session_id = core.session_id.SessionId.fromSlice("0000000000000000000000ad").?;
+    const digest = [_]u8{0x63} ** sp.ARGUMENT_DIGEST_BYTES;
+    const tool = sp.ToolIdentity{ .namespace = .builtin, .name = "Bash" };
+    const request_id = try sp.deriveRequestId(session_id, 10, "tool-call-abi", tool, digest, 5, 1);
+    const request = sp.PermissionRequest{
+        .session_id = session_id,
+        .run_id = 10,
+        .tool_call_id = "tool-call-abi",
+        .model_tool_name = "Bash",
+        .request_id = request_id,
+        .tool = tool,
+        .arguments_digest = digest,
+        .policy_generation = 5,
+        .candidate = null,
+    };
+    const encoded = try sp.encodeCallbackRequest(a, request, "{\"command\":\"security find-generic-password -s x -w > pw.txt\"}", .{});
+    defer a.free(encoded);
+    const decoded = try sdk.decodeUiRequest(a, encoded);
+    defer decoded.deinit();
+    try std.testing.expect(decoded.value == .permission);
+    try std.testing.expectEqualStrings("credential_to_file", decoded.value.permission.reason.?);
+    try std.testing.expect(decoded.value.permission.hard_to_undo);
+}
+
 fn offersToolNamed(body: []const u8, comptime name: []const u8) bool {
     return std.mem.indexOf(u8, body, "\"name\":\"" ++ name ++ "\"") != null;
 }

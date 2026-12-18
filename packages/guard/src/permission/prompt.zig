@@ -13,6 +13,7 @@ const shutdown = @import("../core/shutdown.zig");
 const category = @import("category.zig");
 const PermissionChoice = @import("../core/protocol/permission_choice.zig").PermissionChoice;
 const ui_request = @import("../core/protocol/ui_request.zig");
+const credential_store = @import("credential_store.zig");
 const PermissionContext = @import("../permission.zig").PermissionContext;
 
 /// Why a prompt ended with nobody's answer. Every one denies, and the caller
@@ -54,7 +55,8 @@ pub fn askForced(ctx: *PermissionContext, tool_name: []const u8, args: []const u
     return askWith(ctx, tool_name, args, true);
 }
 
-fn askWith(ctx: *PermissionContext, tool_name: []const u8, args: []const u8, forced: bool) Unanswered!bool {
+fn askWith(ctx: *PermissionContext, tool_name: []const u8, args: []const u8, forced_by_caller: bool) Unanswered!bool {
+    const forced = forced_by_caller or writesStoredSecret(tool_name, args);
     // session 记忆优先(per-session,不串台)
     if (ctx.session_rules) |sr| {
         if (!forced and ctx.decision_override == null and sr.isAllowed(tool_name)) return true;
@@ -86,7 +88,8 @@ fn askWith(ctx: *PermissionContext, tool_name: []const u8, args: []const u8, for
         var unanswered: Unanswered = error.PromptNobodyToAsk;
         const choice_opt: ?PermissionChoice = blk: {
             if (ctx.ui_requester) |runner| {
-                const req = ui_request.UiRequest{ .permission = .{ .tool = tool_name, .args = args } };
+                const reason: ?[]const u8 = if (credential_store.classifyCall(arena.allocator(), tool_name, args) == .writes_secret) "credential_to_file" else null;
+                const req = ui_request.UiRequest{ .permission = .{ .tool = tool_name, .args = args, .reason = reason } };
                 var resp: ui_request.UiResponse = undefined;
                 // permission 门是 executeSlots 前的同步门,不支持挂起(out of scope)——
                 // 仅 .answered 读 resp;.pending/.unavailable 落文字 prompt 兜底。
@@ -446,4 +449,42 @@ test "allow_always: a settings_file context also writes the project settings fil
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(std.testing.io, &root_buf);
     try std.testing.expect(try allowAlwaysWrites(.settings_file, root_buf[0..len]));
+}
+
+fn writesStoredSecret(tool_name: []const u8, args: []const u8) bool {
+    return credential_store.classifyCall(std.heap.page_allocator, tool_name, args) == .writes_secret;
+}
+
+test "a credential-to-file write asks even when the session allows Bash; a read does not" {
+    const testing = std.testing;
+    const SessionRules = @import("session_rules.zig").SessionRules;
+    const Scripted = struct {
+        calls: usize = 0,
+
+        fn request(
+            raw: *anyopaque,
+            _: ui_request.SessionId,
+            _: std.mem.Allocator,
+            _: *const ui_request.UiRequest,
+            out: *ui_request.UiResponse,
+        ) anyerror!ui_request.RequestOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            out.* = .{ .permission = .deny_once };
+            return .answered;
+        }
+    };
+    var scripted = Scripted{};
+    var memory = SessionRules{};
+    memory.rememberAllow("Bash");
+    var ctx = PermissionContext{
+        .allocator = testing.allocator,
+        .ui_requester = .{ .ctx = &scripted, .requestFn = Scripted.request },
+        .session_rules = &memory,
+    };
+    ctx.setMode(.bypass_permissions);
+    try testing.expectEqual(false, try ask(&ctx, "Bash", "{\"command\":\"security find-generic-password -s x -w > pw.txt\"}"));
+    try testing.expectEqual(@as(usize, 1), scripted.calls);
+    try testing.expectEqual(true, try ask(&ctx, "Bash", "{\"command\":\"security find-generic-password -s x -w\"}"));
+    try testing.expectEqual(@as(usize, 1), scripted.calls);
 }

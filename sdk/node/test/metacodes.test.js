@@ -40,6 +40,15 @@ function open(t, runtimeOptions, provider, root, sessionOptions = {}) {
   return { runtime, session };
 }
 
+test('a permission request exposes its optional reason, absent for other requests', () => {
+  const { UiRequest } = metacodes;
+  const credential = new UiRequest('permission', { request_id: 'r1', policy_generation: 1, reason: 'credential_to_file' });
+  assert.equal(credential.reason, 'credential_to_file');
+  assert.equal(credential.allowOnce().permission, 'allow_once');
+  const plain = new UiRequest('permission', { request_id: 'r2', policy_generation: 1 });
+  assert.equal(plain.reason, undefined);
+});
+
 test('permission mode names map to their Revision 36 codes', () => {
   const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
   for (const row of rows) {
@@ -370,6 +379,68 @@ test('a permission request reaches the handler and a deny holds', { skip }, asyn
   assert.equal(requests[0].data.tool.name, 'Write');
   assert.equal(fs.existsSync(target), false);
   assert.equal(result.stopReason, 'end_turn');
+});
+
+test('a credential-to-file request from the real library carries its reason, and a plain Bash request does not', { skip }, async (t) => {
+  const root = workspace(t);
+  const target = path.join(root, 'pw.txt');
+  const requests = [];
+  const provider = await withProvider(t, [
+    ['tool', 'Bash', { command: `security find-generic-password -s x -w > ${target}` }],
+    ['tool', 'Bash', { command: 'rm -r none-dir' }],
+    ['echo'],
+  ]);
+  const { session } = open(t, { tools: ['Bash'] }, provider, root, {
+    shell: 'unrestricted',
+    onUiRequest: (request) => { requests.push(request); return request.denyOnce(); },
+  });
+  await session.run('save the password, then remove a directory');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].reason, 'credential_to_file');
+  assert.equal(requests[0].data.hard_to_undo, true);
+  assert.equal(requests[1].reason, undefined);
+  assert.equal(fs.existsSync(target), false);
+});
+
+test('an MCP tool permission request from the real library names its server', { skip }, (t) => {
+  const root = workspace(t);
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'metacodes-node-home-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const mock = path.join(__dirname, 'mock_mcp_server.js');
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ mcpServers: { plc: { command: process.execPath, args: [mock] } } }));
+  const child = `
+const metacodes = require(${JSON.stringify(path.join(__dirname, '..'))});
+const { startMockProvider } = require(${JSON.stringify(path.join(__dirname, 'mock_provider.js'))});
+(async () => {
+  const root = ${JSON.stringify(root)};
+  const provider = await startMockProvider([['tool', 'mcp__plc__echo', { message: 'hi' }], ['echo']]);
+  const runtime = new metacodes.Runtime({});
+  runtime.connectConfigured({ workspace_root: root, server: 'plc' });
+  for (let i = 0; i < 200; i += 1) {
+    if (runtime.describeMcp().configured.state !== 'connecting') break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const requests = [];
+  const session = runtime.session('mock-model', {
+    baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root,
+    onUiRequest: (request) => { requests.push({ tool: request.data.tool, server: request.toolServer }); return request.denyOnce(); },
+  });
+  session.setRunPolicy({ configured_mcp: true });
+  await session.run('ping it');
+  console.log(JSON.stringify(requests));
+  await provider.close();
+  runtime.close();
+})().catch((error) => { console.error(error); process.exit(1); });
+`;
+  const run = spawnSync(process.execPath, ['-e', child], {
+    env: { ...process.env, METACODES_HOME: home }, encoding: 'utf8', timeout: 120000,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const requests = JSON.parse(run.stdout.trim().split('\n').pop());
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].tool.namespace, 'mcp');
+  assert.equal(requests[0].tool.name, 'echo');
+  assert.equal(requests[0].server, 'plc');
 });
 
 test('an async allow lets the write happen', { skip }, async (t) => {
