@@ -73,6 +73,7 @@ struct Marks {
     snapshot: Option<ratatui::buffer::Buffer>,
     joints: Vec<super::terminal::Joint>,
     complex: Vec<(u16, String)>,
+    keys: Vec<String>,
 }
 
 pub fn run<K, F>(options: RunOptions, make_kernel: F) -> io::Result<()>
@@ -206,6 +207,7 @@ where
         snapshot: None,
         joints: Vec::new(),
         complex: Vec::new(),
+        keys: Vec::new(),
     };
     if marks.enabled {
         state.verb_seed = 0;
@@ -284,6 +286,7 @@ where
                 kernel: &mut kernel,
                 pending: &mut pending,
                 last_frame,
+                keys: marks.enabled.then_some(&mut marks.keys),
             };
             match pump_round(&mut pump, &mut queued, due) {
                 Round::Closed => break,
@@ -1148,6 +1151,9 @@ fn draw<K: Kernel>(
             follow,
             phase
         )?;
+        for key in marks.keys.drain(..) {
+            write!(terminal.backend_mut(), "\x1b]7718;{key}\x07")?;
+        }
     }
     queue!(terminal.backend_mut(), EndSynchronizedUpdate)?;
     terminal.backend_mut().flush()
@@ -1182,6 +1188,22 @@ pub fn translate(
         Ce::Mouse(m) => Some(Event::Mouse(m)),
         Ce::FocusGained | Ce::FocusLost => None,
     }
+}
+
+fn key_mark(key: &crossterm::event::KeyEvent) -> String {
+    use crossterm::event::KeyModifiers;
+    let mut mark = String::new();
+    for (modifier, name) in [
+        (KeyModifiers::CONTROL, "ctrl+"),
+        (KeyModifiers::ALT, "alt+"),
+        (KeyModifiers::SHIFT, "shift+"),
+    ] {
+        if key.modifiers.contains(modifier) {
+            mark.push_str(name);
+        }
+    }
+    mark.push_str(&format!("{:?}", key.code));
+    mark
 }
 
 fn spawn_input_thread(tx: mpsc::Sender<Incoming>, held: Vec<crossterm::event::Event>) {
@@ -1303,6 +1325,7 @@ struct LoopPump<'a, K: Kernel> {
     kernel: &'a mut K,
     pending: &'a mut Pending,
     last_frame: Instant,
+    keys: Option<&'a mut Vec<String>>,
 }
 
 impl<K: Kernel> Pump for LoopPump<'_, K> {
@@ -1315,6 +1338,12 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
     }
 
     fn handle(&mut self, incoming: Incoming) {
+        if let (Some(keys), Incoming::Term(crossterm::event::Event::Key(key), _)) =
+            (self.keys.as_deref_mut(), &incoming)
+            && key.kind == crossterm::event::KeyEventKind::Press
+        {
+            keys.push(key_mark(key));
+        }
         let (event, at) = match incoming {
             Incoming::Term(ev, read_at) => {
                 (translate(ev, crossterm::terminal::size), Some(read_at))
