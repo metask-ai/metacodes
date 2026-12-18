@@ -4812,10 +4812,17 @@ result echoes it as `{"base_url","model","auth_scheme","credential"}`, where
 `credential` is `own` or `route` and the key never appears, and `describe`
 reports the same object as `web_search`, null without one. It is not saved in
 checkpoints; after a restore the Host calls `set_route` again. Sub-agents
-(`Task`, `Agent`, `TaskBatch`) do not use the backend yet: on an Anthropic
-route that has one they still search on the Anthropic route itself, with its
-model and credential, and on any other route they go without `WebSearch`. A
-later change gives them the backend in both cases.
+(`Task`, `Agent`, `TaskBatch`, in the foreground and in the background) search
+at the same backend: with one, a sub-agent on any route offers `WebSearch` and
+sends its search there with the backend's key, or with the route's credential
+when the backend has none. A backend without `model` searches with the
+sub-agent's model: its `model` override when it has one, otherwise the
+Session's. A sub-agent takes the backend in force when it starts; `set_route`
+is refused while one runs, and a sub-agent started after a `set_route`
+without `web_search` has no backend. A teammate is a Session of its own: the
+Host gives a teammate Session its backend with that Session's `set_route`. A
+Zig `SessionHost` member opened through `InheritLead` takes its lead's backend
+with its lead's route, and has none when the lead's route has none.
 
 `SessionHostConfigV1` carries none of `auth_scheme`, `dialect` and
 `web_search`. A Host that creates or restores a Session on a route that needs

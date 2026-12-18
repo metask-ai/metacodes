@@ -564,6 +564,7 @@ pub const WebSearchRoute = struct {
     pub const Backend = struct {
         api_key: ?[]const u8 = null,
         auth_scheme: ?@import("provider/credential.zig").AuthScheme = null,
+        follows_model: bool = false,
     };
 };
 

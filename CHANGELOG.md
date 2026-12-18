@@ -19,6 +19,18 @@ status, compatibility boundaries, and entry points are defined by
   is refused, in the Rust TUI and the Zig runtime alike
   ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
 
+### Fixed
+
+- **`metacodes-tui` keeps the order of an ASCII character followed at once by
+  Chinese or other non-ASCII text:** in a fast stream of key events, such as
+  an input method committing several characters or a terminal that delivers
+  a paste as keys, `/你好` used to land in the prompt as `你好/` and `a你好` as
+  `你好a`, and Enter sent the reordered text. The held first ASCII character
+  is now placed before the non-ASCII character that follows it. A fast
+  multi-line paste whose lines are Chinese no longer submits part of itself:
+  the Enter that ended a line could arrive after the paste had already been
+  flushed and send the lines before it to the model.
+
 ### Changed
 
 - **`--permission` and `permissions.defaultMode` accept `full_access` and
