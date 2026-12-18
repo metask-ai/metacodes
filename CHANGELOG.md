@@ -10,6 +10,15 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Security
+
+- **`disableBypassPermissionsMode` turns `auto` off too, and so does a settings
+  file that cannot be read or parsed:** `auto` has no classifier and runs what
+  `bypassPermissions` runs, so before this `/mode auto` or `--permission auto`
+  reached the same powers. An `auto` start becomes `default` and `/mode auto`
+  is refused, in the Rust TUI and the Zig runtime alike
+  ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+
 ### Fixed
 
 - **`metacodes-tui` keeps the order of an ASCII character followed at once by
@@ -26,6 +35,10 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`--permission` and `permissions.defaultMode` accept `full_access` and
+  `full-access`** for `bypassPermissions`, the mode the Rust TUI shows as full
+  access. The other names are unchanged
+  ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
 - **`metacodes-tui` sends a `/` line that names no command or Skill to the
   model:** a line such as `/你帮我查看一下这个电脑上有什么skill` or
   `/modle hello` used to stop at `Unknown command`. It now goes to the model
@@ -35,6 +48,15 @@ status, compatibility boundaries, and entry points are defined by
   Skills (Chinese names included) and a lone `/` work as before, and without
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
+
+### Removed
+
+- **`config.json` has no `permission_mode` any more, and `FileConfig.permission_mode`
+  is gone from the Zig source API:** the field was read and never applied. A
+  `config.json` that still holds it at the top level is ignored with one startup
+  warning that names the file; set the start mode with `--permission` or
+  `permissions.defaultMode` in `.claude/settings.json`
+  ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
 
 ## 0.18.2 — 2026-12-16
 
