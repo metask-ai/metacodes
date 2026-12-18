@@ -254,21 +254,16 @@ test "L2: a globally committed selection routes the next process, model inferenc
     try std.testing.expect(routing.inferProviderKind(config.model) != config.provider_kind);
 }
 
-const picker_mod = @import("cc").repl_model_picker;
+const offers_mod = @import("metacodes-base").app.model_offers;
 
-fn seedPicker(
-    picker: *picker_mod.Picker,
-    kernel: *core.provider_control_plane.Kernel,
-    a: std.mem.Allocator,
-) !void {
+fn routesSnapshot(kernel: *core.provider_control_plane.Kernel, a: std.mem.Allocator) !offers_mod.Snapshot {
     var page: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
     defer page.deinit(a);
     const listed = try kernel.modelList(.{}, .{}, a, &page);
-    const snapshot = try app_mod.ModelRoutes.snapshotOf(a, &.{ .listed = listed, .current = kernel.currentOfferId() });
-    picker.publish(snapshot, false);
+    return app_mod.ModelRoutes.snapshotOf(a, &.{ .listed = listed, .current = kernel.currentOfferId() });
 }
 
-test "L2: a picker-driven selection reaches the endpoint, path, and wire model it named" {
+test "L2: a route picked from the model routes snapshot reaches the endpoint, path, and wire model it named" {
     const a = std.testing.allocator;
     var server = try harness.MockServer.start(MINIMAL_OPENAI_SSE, 0);
     defer server.stop();
@@ -293,34 +288,13 @@ test "L2: a picker-driven selection reaches the endpoint, path, and wire model i
     defer kernel.deinit();
     kernel.registry = &registry;
 
-    var picker = picker_mod.Picker.init(a);
-    defer picker.deinit();
-    try seedPicker(&picker, &kernel, a);
+    var snapshot = try routesSnapshot(&kernel, a);
+    defer snapshot.deinit();
+    const picked = for (snapshot.offers) |offer| {
+        if (std.mem.eql(u8, offer.request_model_id, "glm-5.3") and offer.channel_id.eqlText("cn-openai")) break offer;
+    } else return error.RouteNotListed;
 
-    // Drive the picker exactly as a keyboard would: the filter lands on the
-    // model, whose routes are listed under it; down into them.
-    // The filter matches GLM-5.3 and GLM-5.3-Flash; the flagship is listed first.
-    for ("glm-5.3") |byte| _ = picker.onKey(.{ .char = byte });
-    try std.testing.expectEqual(picker_mod.Stage.list, picker.stage);
-
-    // Walk to the OpenAI-wire China channel's route.
-    var scratch = picker_mod.Picker.RowBuffer.init(a);
-    defer scratch.deinit();
-    var guard: usize = 0;
-    const found = while (guard < 8) : (guard += 1) {
-        _ = picker.onKey(.down);
-        const rows = try picker.rows(&scratch);
-        const row = rows[picker.cursor];
-        if (row != .route) continue;
-        if (picker.snapshot.offers[row.route.offer_index].channel_id.eqlText("cn-openai")) break true;
-    } else false;
-    try std.testing.expect(found);
-    // GLM-5.3 declares its reasoning control, on the line under the list;
-    // Enter on the route applies it as shown.
-    const outcome = picker.onKey(.enter);
-    try std.testing.expect(outcome == .commit);
-
-    const commit = try app_mod.ModelRoutes.selection(outcome.commit);
+    const commit = try app_mod.ModelRoutes.selection(.{ .offer_id = picked.offer_id, .offer_revision = picked.offer_revision, .scope = .session });
     var candidate_selection = core.provider_selection.RuntimeSelection.pinned(
         commit.offer_id,
         commit.offer_revision,
@@ -329,8 +303,6 @@ test "L2: a picker-driven selection reaches the endpoint, path, and wire model i
     candidate_selection.controls = commit.controls;
     const committed = kernel.selectionCommit(.{}, candidate_selection, commit.scope);
     try std.testing.expect(committed == .committed);
-    // Session is the default scope, so nothing durable was written by a plain
-    // Enter on the picker.
     try std.testing.expectEqual(core.provider_selection.Scope.session, committed.committed.scope);
     try std.testing.expect(!committed.committed.requires_persist);
 
@@ -376,20 +348,19 @@ test "L2: a picker-driven selection reaches the endpoint, path, and wire model i
     try std.testing.expect(std.mem.indexOf(u8, model_field, "glm-5.3") != null);
 }
 
-test "L2: the TUI picker and a second client see one catalog and one selection" {
+test "L2: two clients of the model routes see one catalog and one selection" {
     const a = std.testing.allocator;
     const host = try core.provider_host.Host.create(a);
     defer host.destroy();
 
-    var picker = picker_mod.Picker.init(a);
-    defer picker.deinit();
-    try seedPicker(&picker, &host.kernel, a);
+    var first = try routesSnapshot(&host.kernel, a);
+    defer first.deinit();
 
     // A "web client" reads the same kernel through the same API.
     var web_page: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
     defer web_page.deinit(a);
     const web_view = try host.kernel.modelList(.{}, .{}, a, &web_page);
-    try std.testing.expectEqual(web_view.offers.len, picker.snapshot.offers.len);
+    try std.testing.expectEqual(web_view.offers.len, first.offers.len);
 
     // The TUI commits; the second client observes it without being told.
     const target = host.kernel.catalogSnapshot().items()[0];
@@ -409,10 +380,9 @@ test "L2: the TUI picker and a second client see one catalog and one selection" 
     }
     try std.testing.expectEqual(@as(usize, 1), marked);
 
-    // And the picker's own snapshot goes stale until it re-reads — it does not
-    // silently claim to be current.
-    try seedPicker(&picker, &host.kernel, a);
-    try std.testing.expectEqualStrings(&target.offer_id.render(), picker.snapshot.current.?.slice());
+    var reread = try routesSnapshot(&host.kernel, a);
+    defer reread.deinit();
+    try std.testing.expectEqualStrings(&target.offer_id.render(), reread.current.?.slice());
 }
 
 // ── user-defined providers ───────────────────────────────────────────────────
@@ -444,19 +414,17 @@ test "L2: a configured provider's declared metadata reaches every client the sam
     try std.testing.expectEqual(@as(usize, 1), summary.controls.len);
     try std.testing.expectEqualStrings("reasoning_effort", summary.controls[0].id);
 
-    // And the picker renders it without knowing it was user-defined.
-    var picker = picker_mod.Picker.init(a);
-    defer picker.deinit();
-    try seedPicker(&picker, &host.kernel, a);
-    // A filter specific enough to name one provider: the stage matches what a
-    // provider serves as well as its id, so a single letter is not unique.
-    for ("house-relay") |byte| _ = picker.onKey(.{ .char = byte });
-    var scratch = picker_mod.Picker.RowBuffer.init(a);
-    defer scratch.deinit();
-    const rows = try picker.rows(&scratch);
-    try std.testing.expectEqual(@as(usize, 2), rows.len);
-    try std.testing.expect(picker.snapshot.offers[rows[0].heading.offer_index].provider_id.eqlText("house-relay"));
-    try std.testing.expect(picker.snapshot.offers[rows[1].model.offer_index].provider_id.eqlText("house-relay"));
+    var snapshot = try routesSnapshot(&host.kernel, a);
+    defer snapshot.deinit();
+    var relay_offers: usize = 0;
+    for (snapshot.offers) |offer| {
+        if (!offer.provider_id.eqlText("house-relay")) continue;
+        relay_offers += 1;
+        try std.testing.expectEqualStrings("relay-glm-pro", offer.request_model_id);
+        try std.testing.expectEqual(@as(?u32, 200_000), offer.limits.context_window);
+        try std.testing.expectEqualStrings("reasoning_effort", offer.controls[0].id);
+    }
+    try std.testing.expectEqual(@as(usize, 1), relay_offers);
 
     // Token admission uses the declared limit, so a prompt that cannot fit is
     // rejected before any request exists.
@@ -503,14 +471,14 @@ test "L2: a provider metadata extension round-trips through the generic client v
     // Provider-owned metadata the kernel neither interprets nor drops.
     try std.testing.expectEqualStrings("slower and pricier", spec.cost_latency_warning.?);
 
-    // And the picker renders it without knowing which vendor it came from.
-    var picker = picker_mod.Picker.init(a);
-    defer picker.deinit();
-    try seedPicker(&picker, &kernel, a);
-    try std.testing.expectEqual(picker_mod.Stage.list, picker.stage);
-    const focused = picker.focusedOffer() orelse return error.NoFocusedRoute;
-    try std.testing.expectEqual(@as(usize, 1), focused.controls.len);
-    try std.testing.expectEqualStrings("thinking", picker_mod.firstEnumeration(focused.controls).?.id);
+    var snapshot = try routesSnapshot(&kernel, a);
+    defer snapshot.deinit();
+    try std.testing.expectEqual(@as(usize, 1), snapshot.offers.len);
+    const controls = snapshot.offers[0].controls;
+    try std.testing.expectEqual(@as(usize, 1), controls.len);
+    try std.testing.expectEqualStrings("thinking", controls[0].id);
+    try std.testing.expect(controls[0].kind == .enumeration);
+    try std.testing.expectEqualStrings("slower and pricier", controls[0].cost_latency_warning.?);
 }
 
 // ── cross-UI: an out-of-process client sees the route, not just the name ─────

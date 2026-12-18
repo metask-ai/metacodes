@@ -107,8 +107,6 @@ test "L2 message origin: a max-token continuation request is the host's, reaches
     try std.testing.expectEqual(@as(usize, 4), resumed.len());
     try std.testing.expectEqual(Origin.host, resumed.messages.items[2].origin);
 
-    // ...and the resumed session's replay shows the prompt and both halves
-    // of the answer as one reply, never the host's request in the user's voice.
     const state_root = @import("metacodes-base").util.state_root;
     state_root.resetForTest();
     defer state_root.resetForTest();
@@ -129,12 +127,14 @@ test "L2 message origin: a max-token continuation request is the host's, reaches
     defer _ = api.runtime().destroy()(runtime, &diagnostic);
     var snapshot = try cc.transcript.Snapshot.read(a, api, runtime.?, root, session_id.asSlice(), 2);
     defer snapshot.deinit();
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const steps = try cc.repl_replay.planStored(arena.allocator(), snapshot.messages);
-    try std.testing.expectEqual(@as(usize, 4), steps.len);
-    try std.testing.expectEqualStrings("do the work", steps[0].prompt[0].text.text);
-    try std.testing.expectEqualStrings("first half ", steps[1].stream[0].text.text);
-    try std.testing.expect(steps[2] == .continuation);
-    try std.testing.expectEqualStrings("second half", steps[3].stream[0].text.text);
+    const stored = snapshot.messages;
+    try std.testing.expectEqual(@as(usize, 4), stored.len);
+    try std.testing.expect(stored[0].role == .user and stored[0].origin == .participant);
+    try std.testing.expectEqualStrings("do the work", stored[0].blocks[0].text.text);
+    try std.testing.expect(stored[1].role == .assistant and stored[1].origin == .participant);
+    try std.testing.expectEqualStrings("first half ", stored[1].blocks[0].text.text);
+    try std.testing.expect(stored[2].role == .user and stored[2].origin == .host);
+    try std.testing.expect(std.mem.startsWith(u8, stored[2].blocks[0].text.text, CONTINUATION_PREFIX));
+    try std.testing.expect(stored[3].role == .assistant and stored[3].origin == .participant);
+    try std.testing.expectEqualStrings("second half", stored[3].blocks[0].text.text);
 }

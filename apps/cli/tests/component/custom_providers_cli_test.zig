@@ -948,22 +948,22 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     try cc.kernel_runtime.start(.{ .state_dir = case.state, .release_layout = false, .quiet_stderr = true });
 
     try case.write("state/config.json.lock", try std.fmt.allocPrint(a, "{d} 4102444800000", .{@import("platform").process.currentPid()}));
-    try testing.expectError(error.LockBusy, cc.repl_loop.removeFromSession(providers, "relay"));
+    try testing.expectError(error.LockBusy, providers.remove(providers.ctx, "relay", cc.app_providers_cli.removeDefinition));
     try testing.expect((try case.definition("relay")) != null);
     try testing.expect(case.exists("state/keys/relay.json"));
     try case.tmp.dir.deleteFile(testing.io, "state/config.json.lock");
-    const removed = try cc.repl_loop.removeFromSession(providers, "relay");
+    const removed = try providers.remove(providers.ctx, "relay", cc.app_providers_cli.removeDefinition);
     try testing.expect(removed.definition);
     try testing.expect(removed.key);
     try testing.expect((try case.definition("relay")) == null);
     try testing.expect(!case.exists("state/keys/relay.json"));
 
-    const shipped = try cc.repl_loop.removeFromSession(providers, "deepseek");
+    const shipped = try providers.remove(providers.ctx, "deepseek", cc.app_providers_cli.removeDefinition);
     try testing.expect(!shipped.definition);
     try expectAbsent(try case.read("state/config.json"), "\"deepseek\"");
 
     try defineByHand(&case, "broken", "{\"channels\":\"unreadable\",\"models\":[{\"request_model_id\":\"m\"}]}");
-    const broken = try cc.repl_loop.removeFromSession(providers, "broken");
+    const broken = try providers.remove(providers.ctx, "broken", cc.app_providers_cli.removeDefinition);
     try testing.expect(broken.definition);
     try testing.expect((try case.definition("broken")) == null);
 }

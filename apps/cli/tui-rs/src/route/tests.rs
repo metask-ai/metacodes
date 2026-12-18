@@ -1570,3 +1570,65 @@ fn a_preset_on_the_messages_route_moves_with_the_protocol_and_its_named_channel_
         ),
     );
 }
+
+fn listed(offers: &[(&str, &str, &str)]) -> Vec<super::catalog::OfferRef> {
+    let offers: Vec<Value> = offers
+        .iter()
+        .map(|(provider, model, protocol)| {
+            json!({
+                "offer_id": format!("{provider}/{model}/{protocol}"),
+                "provider": provider,
+                "model": model,
+                "protocol": protocol,
+            })
+        })
+        .collect();
+    super::catalog::parse_offers(&json!({ "offers": offers }).to_string())
+}
+
+#[test]
+fn a_metask_messages_route_moves_only_to_a_model_offered_on_chat_completions_alone() {
+    use super::catalog::chat_completions_offer;
+    let moved = listed(&[
+        ("metask", "flash", "openai_chat"),
+        ("metask", "glm", "anthropic_messages"),
+    ]);
+    assert_eq!(
+        chat_completions_offer("metask", "anthropic_messages", "flash", &moved).as_deref(),
+        Some("metask/flash/openai_chat")
+    );
+    let both = listed(&[
+        ("metask", "flash", "openai_chat"),
+        ("metask", "flash", "anthropic_messages"),
+    ]);
+    assert_eq!(
+        chat_completions_offer("metask", "anthropic_messages", "flash", &both),
+        None
+    );
+    let unchanged = listed(&[("metask", "flash", "anthropic_messages")]);
+    assert_eq!(
+        chat_completions_offer("metask", "anthropic_messages", "flash", &unchanged),
+        None
+    );
+    assert_eq!(
+        chat_completions_offer("metask", "anthropic_messages", "other", &moved),
+        None
+    );
+    assert_eq!(
+        chat_completions_offer("metask", "openai_chat", "flash", &moved),
+        None
+    );
+    let elsewhere = listed(&[("deepseek", "flash", "openai_chat")]);
+    assert_eq!(
+        chat_completions_offer("deepseek", "anthropic_messages", "flash", &elsewhere),
+        None
+    );
+    let two = listed(&[
+        ("metask", "flash", "openai_chat"),
+        ("metask", "flash", "openai_responses"),
+    ]);
+    assert_eq!(
+        chat_completions_offer("metask", "anthropic_messages", "flash", &two),
+        None
+    );
+}

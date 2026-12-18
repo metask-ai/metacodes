@@ -4462,6 +4462,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.abortAllRunning: fn abortAllR
 metacodes-core.agent_job_registry.AgentJobRegistry.abortAllRunningForSession: fn abortAllRunningForSession(self: *AgentJobRegistry, session: SessionId) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.makeProvider: fn makeProvider(self: *AgentJobRegistry) !pf.OwnedProvider
 metacodes-core.agent_job_registry.AgentJobRegistry.makeProviderFor: fn makeProviderFor(self: *AgentJobRegistry, model_override: ?[]const u8) !pf.OwnedProvider
+metacodes-core.agent_job_registry.AgentJobRegistry.makeTeammateProvider: fn makeTeammateProvider(self: *AgentJobRegistry, model: ?[]const u8) !pf.OwnedProvider
 metacodes-core.agent_job_registry.AgentJobRegistry.providerFactory: fn providerFactory(self: *AgentJobRegistry) pf.Factory
 metacodes-core.agent_job_registry.AgentJobRegistry.registerForeground: fn registerForeground(self: *AgentJobRegistry, agent_type: []const u8, desc: []const u8, prompt: []const u8) ?*JobEntry
 metacodes-core.agent_job_registry.AgentJobRegistry.registerForegroundForSession: fn registerForegroundForSession( self: *AgentJobRegistry, agent_type: []const u8, desc: []const u8, prompt: []const u8, session: SessionId, ) ?*JobEntry
@@ -5434,6 +5435,7 @@ metacodes-core.swarm_context.SwarmContext.dialect: dialect_mod.DialectDeclaratio
 metacodes-core.swarm_context.SwarmContext.dialect_resolver: dialect_mod.Resolver = .builtin()
 metacodes-core.swarm_context.SwarmContext.limits: ?@import("model_limits.zig").ModelLimitsSource = null
 metacodes-core.swarm_context.SwarmContext.token_renewal: @import("client.zig").TokenRenewal = .{}
+metacodes-core.swarm_context.SwarmContext.agent_jobs: ?*AgentJobRegistry = null
 metacodes-core.swarm_context.SwarmContext.reapDeadProcessTeammates: fn reapDeadProcessTeammates(self: *SwarmContext) usize
 metacodes-core.swarm_context.SwarmContext.terminateProcessTeammates: fn terminateProcessTeammates(self: *SwarmContext, grace_ms: u64) void
 metacodes-core.swarm_context.SwarmContext.hasUntrackedProcessMember: fn hasUntrackedProcessMember(self: *SwarmContext) bool
