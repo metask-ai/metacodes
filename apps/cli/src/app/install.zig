@@ -942,9 +942,10 @@ fn removeSdk(arena: std.mem.Allocator, io: std.Io, sdk_parent: []const u8, sdk_r
     const staged = (try freeStagingPath(arena, io, sdk_parent)) orelse
         return .{ .kept = .{ .path = sdk_root, .reason = "earlier removals left too many folders beside it" } };
     try std.Io.Dir.rename(cwd, sdk_root, cwd, staged, io);
-    const left = deleteSdkFiles(arena, io, staged, manifest) catch |err| switch (err) {
+    var deletion: SdkDeletion = .{};
+    const left = deleteSdkFiles(arena, io, staged, manifest, &deletion) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        else => return .{ .kept = .{ .path = staged, .reason = try std.fmt.allocPrint(arena, "{t}; the next install finishes removing it", .{err}) } },
+        else => return .{ .kept = try restoreStaged(arena, io, staged, sdk_root, deletion, err) },
     };
     if (left) |rel| {
         std.Io.Dir.rename(cwd, staged, cwd, sdk_root, io) catch return .{ .removed = .{ .bytes = bytes, .left = staged } };
@@ -952,6 +953,21 @@ fn removeSdk(arena: std.mem.Allocator, io: std.Io, sdk_parent: []const u8, sdk_r
     }
     removeIfEmpty(io, sdk_parent);
     return .{ .removed = .{ .bytes = bytes, .left = null } };
+}
+
+const SdkDeletion = struct { at: ?[]const u8 = null, removed: usize = 0 };
+
+fn restoreStaged(arena: std.mem.Allocator, io: std.Io, staged: []const u8, sdk_root: []const u8, deletion: SdkDeletion, err: anyerror) !SdkKept {
+    const cwd = std.Io.Dir.cwd();
+    const failed = try std.fmt.allocPrint(arena, "{s} could not be removed ({t})", .{ deletion.at orelse "the folder", err });
+    const free = if (cwd.access(io, sdk_root, .{ .follow_symlinks = false })) false else |e| e == error.FileNotFound;
+    if (free) {
+        if (std.Io.Dir.rename(cwd, staged, cwd, sdk_root, io)) {
+            if (deletion.removed == 0) return .{ .path = sdk_root, .reason = failed };
+            return .{ .path = sdk_root, .reason = try std.fmt.allocPrint(arena, "{s}; {d} of its files {s} removed before it", .{ failed, deletion.removed, if (deletion.removed == 1) "was" else "were" }) };
+        } else |_| {}
+    }
+    return .{ .path = staged, .reason = try std.fmt.allocPrint(arena, "{s}; the next install finishes removing it", .{failed}) };
 }
 
 fn freeStagingPath(arena: std.mem.Allocator, io: std.Io, sdk_parent: []const u8) !?[]const u8 {
@@ -1018,15 +1034,21 @@ fn finishStagedSdk(arena: std.mem.Allocator, io: std.Io, staged: []const u8) !?[
             return null;
         },
     };
-    if (try deleteSdkFiles(arena, io, staged, manifest)) |_| return "it holds files the SDK did not install";
+    var deletion: SdkDeletion = .{};
+    if (try deleteSdkFiles(arena, io, staged, manifest, &deletion)) |_| return "it holds files the SDK did not install";
     return null;
 }
 
-fn deleteSdkFiles(arena: std.mem.Allocator, io: std.Io, root: []const u8, manifest: SdkManifest) !?[]const u8 {
-    for (manifest.files) |file| try unlinkSdkFile(arena, io, root, file.path);
-    const left = try removeSdkDirs(arena, io, root, manifest);
-    try unlinkSdkFile(arena, io, root, "manifest.json");
+fn deleteSdkFiles(arena: std.mem.Allocator, io: std.Io, root: []const u8, manifest: SdkManifest, deletion: *SdkDeletion) !?[]const u8 {
+    for (try imagesFirst(arena, manifest.files)) |file| {
+        deletion.at = file.path;
+        if (try unlinkSdkFile(arena, io, root, file.path)) deletion.removed += 1;
+    }
+    const left = try removeSdkDirs(arena, io, root, manifest, deletion);
+    deletion.at = "manifest.json";
+    _ = try unlinkSdkFile(arena, io, root, "manifest.json");
     if (left) |rel| return rel;
+    deletion.at = null;
     std.Io.Dir.cwd().deleteDir(io, root) catch |err| switch (err) {
         error.DirNotEmpty => return ".",
         error.FileNotFound => {},
@@ -1039,21 +1061,35 @@ fn removeIfEmpty(io: std.Io, dir: []const u8) void {
     std.Io.Dir.cwd().deleteDir(io, dir) catch {};
 }
 
-fn unlinkSdkFile(arena: std.mem.Allocator, io: std.Io, root: []const u8, rel: []const u8) !void {
+fn imagesFirst(arena: std.mem.Allocator, files: []const FileEntry) error{OutOfMemory}![]const FileEntry {
+    var ordered: std.ArrayList(FileEntry) = try .initCapacity(arena, files.len);
+    for (files) |file| if (isImage(file.path)) ordered.appendAssumeCapacity(file);
+    for (files) |file| if (!isImage(file.path)) ordered.appendAssumeCapacity(file);
+    return ordered.items;
+}
+
+fn isImage(path: []const u8) bool {
+    const name = std.fs.path.basenamePosix(path);
+    return std.ascii.endsWithIgnoreCase(name, ".dll") or std.ascii.endsWithIgnoreCase(name, ".exe") or
+        std.mem.endsWith(u8, name, ".dylib") or std.mem.endsWith(u8, name, ".so") or std.mem.indexOf(u8, name, ".so.") != null;
+}
+
+fn unlinkSdkFile(arena: std.mem.Allocator, io: std.Io, root: []const u8, rel: []const u8) !bool {
     const cwd = std.Io.Dir.cwd();
     const path = try std.fs.path.join(arena, &.{ root, rel });
     const stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound => return false,
         else => |e| return e,
     };
-    if (stat.kind != .file or stat.nlink > 1) return;
+    if (stat.kind != .file or stat.nlink > 1) return false;
     cwd.deleteFile(io, path) catch |err| switch (err) {
-        error.FileNotFound => {},
+        error.FileNotFound => return false,
         else => |e| return e,
     };
+    return true;
 }
 
-fn removeSdkDirs(arena: std.mem.Allocator, io: std.Io, sdk_root: []const u8, manifest: SdkManifest) !?[]const u8 {
+fn removeSdkDirs(arena: std.mem.Allocator, io: std.Io, sdk_root: []const u8, manifest: SdkManifest, deletion: *SdkDeletion) !?[]const u8 {
     var dirs: std.ArrayList([]const u8) = .empty;
     for (manifest.files) |file| {
         var dir = std.fs.path.dirnamePosix(file.path);
@@ -1066,6 +1102,7 @@ fn removeSdkDirs(arena: std.mem.Allocator, io: std.Io, sdk_root: []const u8, man
     std.mem.sort([]const u8, dirs.items, {}, deeperFirst);
     var left: ?[]const u8 = null;
     for (dirs.items) |rel| {
+        deletion.at = rel;
         const path = try std.fs.path.join(arena, &.{ sdk_root, rel });
         std.Io.Dir.cwd().deleteDir(io, path) catch |err| switch (err) {
             error.DirNotEmpty => {
@@ -1720,7 +1757,8 @@ test "removing the SDK leaves a file that appeared after the check, and its fold
     const manifest = try readSdkManifest(arena, testing.io, sdk_root);
     try testing.expect((try sdkUse(arena, testing.io, sdk_root, manifest)) == .unused);
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "opt/mc/sdk/agentcore/lib/mine.txt", .data = "mine" });
-    try testing.expectEqualStrings("lib", (try deleteSdkFiles(arena, testing.io, sdk_root, manifest)).?);
+    var deletion: SdkDeletion = .{};
+    try testing.expectEqualStrings("lib", (try deleteSdkFiles(arena, testing.io, sdk_root, manifest, &deletion)).?);
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk/agentcore/manifest.json", .{}));
     try testing.expect(!sdkRemains(&fixture));
     try fixture.tmp.dir.access(testing.io, "opt/mc/sdk/agentcore/lib/mine.txt", .{});
@@ -1782,7 +1820,7 @@ test "an install that drops the SDK keeps a folder it cannot read and still inst
     try testing.expectEqualStrings("0.4.0", (try readUnitManifest(arena, testing.io, prefix)).release.version);
 }
 
-test "a removal that fails after the rename names the folder it left, and the next install finishes it" {
+test "a removal that fails after the rename puts the SDK back, and the next install finishes it" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1792,22 +1830,168 @@ test "a removal that fails after the rename names the folder it left, and the ne
     defer fixture.tmp.cleanup();
     var log: std.Io.Writer.Allocating = .init(arena);
     const prefix = try fixture.path(arena, "opt/mc");
+    const sdk_root = try fixture.path(arena, "opt/mc/sdk/agentcore");
     _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .sdk = .{ .install = try sdkBundle(&fixture, arena, "bundle") }, .self_check = false }, &log.writer);
     const lib = try fixture.path(arena, "opt/mc/sdk/agentcore/lib/libagentcore.a");
-    const staged_lib = try fixture.path(arena, "opt/mc/sdk/.agentcore-removing/lib/libagentcore.a");
     try chflags(arena, "uchg", lib);
-    defer chflags(arena, "nouchg", staged_lib) catch {};
+    defer chflags(arena, "nouchg", lib) catch {};
     log.clearRetainingCapacity();
     _ = try run(arena, testing.io, try fixture.unit(arena, "0.4.0", &unit_files), .{ .prefix = prefix, .upgrade = true, .sdk = .drop, .verbose = true, .self_check = false }, &log.writer);
     try testing.expectEqualStrings("0.4.0", (try readUnitManifest(arena, testing.io, prefix)).release.version);
-    try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(arena, "kept the AgentCore SDK in {s}: ", .{try fixture.path(arena, "opt/mc/sdk/.agentcore-removing")})) != null);
-    try testing.expect(!sdkRemains(&fixture));
+    try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(arena, "kept the AgentCore SDK in {s}: lib/libagentcore.a could not be removed (", .{sdk_root})) != null);
+    try testing.expect(sdkRemains(&fixture));
+    try fixture.tmp.dir.access(testing.io, "opt/mc/sdk/agentcore/include/metask/agentcore.h", .{});
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk/.agentcore-removing", .{}));
 
-    try chflags(arena, "nouchg", staged_lib);
+    try chflags(arena, "nouchg", lib);
     log.clearRetainingCapacity();
     _ = try run(arena, testing.io, try fixture.path(arena, "unit"), .{ .prefix = prefix, .upgrade = true, .sdk = .drop, .verbose = true, .self_check = false }, &log.writer);
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk", .{}));
 }
+
+test "a removal that fails part way puts what is left back where the SDK was and names the file" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    const sdk_root = try fixture.path(arena, "opt/mc/sdk/agentcore");
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .sdk = .{ .install = try sdkBundle(&fixture, arena, "bundle") }, .self_check = false }, &log.writer);
+    const pfs = @import("platform").fs;
+    const sealed = try arena.dupeZ(u8, try fixture.path(arena, "opt/mc/sdk/agentcore/include/metask"));
+    try testing.expectEqual(@as(c_int, 0), pfs.chmod(sealed.ptr, 0o555));
+    defer _ = pfs.chmod(sealed.ptr, 0o755);
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.4.0", &unit_files), .{ .prefix = prefix, .upgrade = true, .sdk = .drop, .verbose = true, .self_check = false }, &log.writer);
+    try testing.expectEqualStrings("0.4.0", (try readUnitManifest(arena, testing.io, prefix)).release.version);
+    try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(arena, "kept the AgentCore SDK in {s}: include/metask/agentcore.h could not be removed (", .{sdk_root})) != null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "); 1 of its files was removed before it\n") != null);
+    try fixture.tmp.dir.access(testing.io, "opt/mc/sdk/agentcore/include/metask/agentcore.h", .{});
+    try fixture.tmp.dir.access(testing.io, "opt/mc/sdk/agentcore/manifest.json", .{});
+    try testing.expect(!sdkRemains(&fixture));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk/.agentcore-removing", .{}));
+
+    try testing.expectEqual(@as(c_int, 0), pfs.chmod(sealed.ptr, 0o755));
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, try fixture.path(arena, "unit"), .{ .prefix = prefix, .upgrade = true, .sdk = .drop, .verbose = true, .self_check = false }, &log.writer);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk", .{}));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "removed the AgentCore SDK a previous install left in ") != null);
+}
+
+test "a removal that cannot put the SDK back leaves it beside the folder that took its place" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const sdk_root = try fixture.path(arena, "opt/mc/sdk/agentcore");
+    const staged = try fixture.path(arena, "opt/mc/sdk/.agentcore-removing");
+    _ = try sdkBundle(&fixture, arena, "opt/mc/sdk/.agentcore-removing");
+    try fixture.tmp.dir.createDirPath(testing.io, "opt/mc/sdk/agentcore");
+    const occupied = try restoreStaged(arena, testing.io, staged, sdk_root, .{ .at = "lib/libagentcore.a" }, error.AccessDenied);
+    try testing.expectEqualStrings(staged, occupied.path);
+    try testing.expectEqualStrings("lib/libagentcore.a could not be removed (AccessDenied); the next install finishes removing it", occupied.reason);
+    try fixture.tmp.dir.access(testing.io, "opt/mc/sdk/.agentcore-removing/lib/libagentcore.a", .{});
+
+    try fixture.tmp.dir.deleteDir(testing.io, "opt/mc/sdk/agentcore");
+    const restored = try restoreStaged(arena, testing.io, staged, sdk_root, .{ .at = null, .removed = 2 }, error.AccessDenied);
+    try testing.expectEqualStrings(sdk_root, restored.path);
+    try testing.expectEqualStrings("the folder could not be removed (AccessDenied); 2 of its files were removed before it", restored.reason);
+    try testing.expect(sdkRemains(&fixture));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk/.agentcore-removing", .{}));
+}
+
+fn sdkWithLibrary(fixture: *Fixture, arena: std.mem.Allocator) ![]const u8 {
+    const root = try sdkBundle(fixture, arena, "opt/mc/sdk/agentcore");
+    const library = try fixture.path(arena, "opt/mc/sdk/agentcore/lib/metask_agentcore.dll");
+    try std.Io.Dir.cwd().copyFile("C:\\Windows\\System32\\version.dll", std.Io.Dir.cwd(), library, testing.io, .{});
+    var manifest = try readSdkManifest(arena, testing.io, root);
+    var files: std.ArrayList(FileEntry) = .empty;
+    try files.appendSlice(arena, manifest.files);
+    try files.append(arena, .{ .path = "lib/metask_agentcore.dll", .sha256 = try arena.dupe(u8, &(try fileDigest(testing.io, library))) });
+    manifest.files = files.items;
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "opt/mc/sdk/agentcore/manifest.json", .data = try std.json.Stringify.valueAlloc(arena, .{ .schema_version = 1, .name = sdk_name, .files = manifest.files }, .{}) });
+    return library;
+}
+
+fn sdkComplete(fixture: *Fixture, arena: std.mem.Allocator) !void {
+    for ([_][]const u8{ "lib/libagentcore.a", "lib/metask_agentcore.dll", "include/metask/agentcore.h", "manifest.json" }) |rel| {
+        try fixture.tmp.dir.access(testing.io, try std.fs.path.join(arena, &.{ "opt/mc/sdk/agentcore", rel }), .{});
+    }
+}
+
+test "an install that drops the SDK keeps it where it is while a process has its library loaded" {
+    if (!is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    const sdk_root = try fixture.path(arena, "opt/mc/sdk/agentcore");
+    const library = try std.unicode.utf8ToUtf16LeAllocZ(arena, try sdkWithLibrary(&fixture, arena));
+    const module = LoadLibraryW(library.ptr) orelse return error.TestUnexpectedResult;
+    var loaded = true;
+    defer if (loaded) {
+        _ = FreeLibrary(module);
+    };
+    try dropSdk(arena, testing.io, prefix, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(arena, "kept the AgentCore SDK in {s}: {s} is open in another process\n", .{ sdk_root, try std.fs.path.join(arena, &.{ "lib", "metask_agentcore.dll" }) })) != null);
+    try sdkComplete(&fixture, arena);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk/.agentcore-removing", .{}));
+
+    _ = FreeLibrary(module);
+    loaded = false;
+    log.clearRetainingCapacity();
+    try dropSdk(arena, testing.io, prefix, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(arena, "removed the AgentCore SDK a previous install left in {s} ", .{sdk_root})) != null);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk", .{}));
+}
+
+test "an install that drops the SDK keeps it where it is while a process has a read-only library of it loaded" {
+    if (!is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    const sdk_root = try fixture.path(arena, "opt/mc/sdk/agentcore");
+    const library = try std.unicode.utf8ToUtf16LeAllocZ(arena, try sdkWithLibrary(&fixture, arena));
+    try testing.expect(SetFileAttributesW(library.ptr, FILE_ATTRIBUTE_READONLY) != 0);
+    defer _ = SetFileAttributesW(library.ptr, FILE_ATTRIBUTE_NORMAL);
+    const module = LoadLibraryW(library.ptr) orelse return error.TestUnexpectedResult;
+    var loaded = true;
+    defer if (loaded) {
+        _ = FreeLibrary(module);
+    };
+    try dropSdk(arena, testing.io, prefix, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), try std.fmt.allocPrint(arena, "kept the AgentCore SDK in {s}: ", .{sdk_root})) != null);
+    try sdkComplete(&fixture, arena);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk/.agentcore-removing", .{}));
+
+    _ = FreeLibrary(module);
+    loaded = false;
+    log.clearRetainingCapacity();
+    try dropSdk(arena, testing.io, prefix, &log.writer);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/sdk", .{}));
+}
+
+extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?std.os.windows.HMODULE;
+extern "kernel32" fn FreeLibrary(hLibModule: std.os.windows.HMODULE) callconv(.winapi) c_int;
+extern "kernel32" fn SetFileAttributesW(lpFileName: [*:0]const u16, dwFileAttributes: u32) callconv(.winapi) c_int;
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
 fn chflags(arena: std.mem.Allocator, flag: []const u8, path: []const u8) !void {
     const result = try std.process.run(arena, testing.io, .{ .argv = &.{ "/usr/bin/chflags", flag, path } });
