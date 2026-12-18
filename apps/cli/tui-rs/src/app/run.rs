@@ -5,6 +5,8 @@ use std::io::IsTerminal;
 use std::io::Stdout;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -59,7 +61,7 @@ pub struct RunOptions {
 enum Incoming {
     Term(crossterm::event::Event, Instant),
     Kernel(KernelMsg),
-    Advance,
+    Advance(Arc<AtomicUsize>),
     InputClosed,
     Ending,
 }
@@ -1359,8 +1361,8 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
                 (translate(ev, crossterm::terminal::size), Some(read_at))
             }
             Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
-            Incoming::Advance => {
-                self.kernel.debug_advance();
+            Incoming::Advance(due) => {
+                advance_due(self.kernel, &due);
                 self.pending.dirty = true;
                 (None, None)
             }
@@ -1429,15 +1431,30 @@ fn take_waiting(rx: &mpsc::Receiver<Incoming>, queued: &mut VecDeque<Incoming>) 
     }
 }
 
-fn spawn_ticker(tx: mpsc::Sender<Incoming>, interval: Duration) {
+fn spawn_ticker(tx: mpsc::Sender<Incoming>, interval: Duration) -> thread::JoinHandle<()> {
+    let due = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
         loop {
             thread::sleep(interval);
-            if tx.send(Incoming::Advance).is_err() {
+            if due.fetch_add(1, Ordering::AcqRel) > 0 {
+                if Arc::strong_count(&due) == 1 {
+                    return;
+                }
+                continue;
+            }
+            if tx.send(Incoming::Advance(Arc::clone(&due))).is_err() {
                 return;
             }
         }
-    });
+    })
+}
+
+fn advance_due<K: Kernel + ?Sized>(kernel: &mut K, due: &AtomicUsize) {
+    for _ in 0..due.swap(0, Ordering::AcqRel) {
+        if !kernel.debug_advance() {
+            return;
+        }
+    }
 }
 
 fn write_stderr_from_thread(text: String) {
@@ -1713,5 +1730,91 @@ mod pump_tests {
         let mut queued = VecDeque::from([key('a'), Incoming::InputClosed, key('b')]);
         assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Closed);
         assert_eq!(pump.log, ["key a"]);
+    }
+}
+
+#[cfg(test)]
+mod ticker_tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use super::Incoming;
+    use super::advance_due;
+    use super::spawn_ticker;
+    use super::take_waiting;
+    use crate::kernel::CoreEvent;
+    use crate::kernel::Kernel;
+    use crate::kernel::KernelMsg;
+    use crate::kernel::KernelSink;
+    use crate::kernel::fake::FakeKernel;
+    use crate::kernel::fake::Pace;
+    use crate::kernel::fake::Script;
+
+    #[test]
+    fn a_ticker_whose_advance_is_not_taken_queues_no_second_one() {
+        let (tx, rx) = mpsc::channel();
+        let _ticker = spawn_ticker(tx, Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(80));
+        let waiting = rx
+            .try_iter()
+            .filter(|m| matches!(m, Incoming::Advance { .. }))
+            .count();
+        assert_eq!(waiting, 1);
+    }
+
+    #[test]
+    fn the_waiting_advance_carries_every_tick_it_missed() {
+        let (tx, rx) = mpsc::channel();
+        let _ticker = spawn_ticker(tx, Duration::from_millis(1));
+        let Ok(Incoming::Advance(due)) = rx.recv_timeout(Duration::from_secs(5)) else {
+            panic!("no advance");
+        };
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(rx.try_recv().is_err());
+        assert!(due.load(std::sync::atomic::Ordering::Acquire) >= 20);
+    }
+
+    #[test]
+    fn the_missed_steps_run_together_and_their_chunks_join() {
+        let (tx, rx) = mpsc::channel::<Incoming>();
+        let sink: KernelSink = Arc::new(move |msg| {
+            let _ = tx.send(Incoming::Kernel(msg));
+        });
+        let script = Script::parse("think one\nthink two\nthink three\nthink four\n").unwrap();
+        let mut kernel = FakeKernel::new(script, Pace::Manual, sink);
+        while rx.try_recv().is_ok() {}
+        advance_due(&mut kernel, &AtomicUsize::new(3));
+        assert_eq!(kernel.debug_steps(), 3);
+        let mut queued = VecDeque::new();
+        take_waiting(&rx, &mut queued);
+        let thinking: Vec<&str> = queued
+            .iter()
+            .filter_map(|q| match q {
+                Incoming::Kernel(KernelMsg::Event(CoreEvent::ThinkingChunk(text))) => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, ["onetwothree"]);
+    }
+
+    #[test]
+    fn the_ticker_ends_once_its_waiting_advance_is_dropped_unread() {
+        let (tx, rx) = mpsc::channel();
+        let ticker = spawn_ticker(tx, Duration::from_millis(1));
+        let first = rx.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(first, Ok(Incoming::Advance(_))));
+        drop(first);
+        drop(rx);
+        let gone = Instant::now() + Duration::from_secs(5);
+        while !ticker.is_finished() && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ticker.is_finished());
     }
 }
