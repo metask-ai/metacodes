@@ -253,7 +253,7 @@ test "L2 credential read: a password passed to gh in the same command runs in fu
     const a = std.testing.allocator;
     var env = try FakeEnv.init(a);
     defer env.deinit(a);
-    var got = try runBash(a, "gh auth login --with-token <<< \"$(security find-generic-password -s X -w)\"", .bypass_permissions);
+    var got = try runBash(a, "security find-generic-password -s X -w | gh auth login --with-token", .bypass_permissions);
     defer got.deinit(a);
     try expectNote(got.result, 0);
     try std.testing.expect(std.mem.indexOf(u8, got.second_request, SECRET) == null);
