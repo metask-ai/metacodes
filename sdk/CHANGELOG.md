@@ -136,18 +136,6 @@ empty `### Migration`.
 - A Host tool that checks `RunContextV1` for identity must accept a non-empty
   `job_id` (a background sub-agent's call); an empty one is the Run's own path.
 - Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
-- ABI revision 36. The fixed size of `metask_agentcore_run_context_v1` stays 56
-  bytes, but its last 16 bytes were `reserved[2]` and are now the `job_id`
-  `bytes_view`. Rebuild against the revision-36 header, bindings and SDK; a
-  revision-35 library is refused at discovery.
-- A background sub-agent's tool list changes when the Session lacks
-  `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS`: the Host tools are left out, so the
-  provider requests of a background sub-agent carry different bytes than before.
-  A Host that wants them back sets the flag. Zig, C and Rust set it in
-  `SessionCallbacksV1.flags`. Python (`background_host_tools=False` to opt out)
-  and Node (`backgroundHostTools: false`) set it by default.
-- A Host tool that checks `RunContextV1` for identity must accept a non-empty
-  `job_id` (a background sub-agent's call); an empty one is the Run's own path.
 
 - A Host that shows an MCP tool's permission request names it
   `mcp__<server>__<name>` from `tool.server` and `tool.name`.

@@ -728,3 +728,140 @@ test "L2 credential classes in an in-process teammate: the write asks the lead's
     defer entry.unlockPublic();
     try std.testing.expect(std.mem.indexOf(u8, entry.output_buf.items, SECRET) == null);
 }
+
+const SLOW_SECURITY = "#!/bin/sh\nprintf 'SECRET123\\n'\nprintf started > \"$HOME/started\"\nsleep 2\nprintf survived > \"$HOME/survived\"\n";
+
+const WireEvents = struct {
+    allocator: std.mem.Allocator,
+    mutex: std.atomic.Mutex = .unlocked,
+    lines: std.Io.Writer.Allocating,
+    tool_results: usize = 0,
+
+    fn init(a: std.mem.Allocator) WireEvents {
+        return .{ .allocator = a, .lines = .init(a) };
+    }
+
+    fn deinit(self: *WireEvents) void {
+        self.lines.deinit();
+    }
+
+    fn backend(self: *WireEvents) cc.ui_backend.UiBackend {
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+    }
+
+    fn emit(raw: *anyopaque, _: cc.session_id.SessionId, event: cc.ui_event.CoreEvent) void {
+        const self: *WireEvents = @ptrCast(@alignCast(raw));
+        const line = cc.wire.writeEvent(self.allocator, event) catch return;
+        defer self.allocator.free(line);
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        if (event == .tool_result) self.tool_results += 1;
+        self.lines.writer.writeAll(line) catch {};
+        self.lines.writer.writeByte('\n') catch {};
+    }
+
+    fn poll(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_event.UiEvent {
+        return null;
+    }
+};
+
+const AbortWhenStarted = struct {
+    signal: *cc.util_abort.AbortSignal,
+    marker: [:0]const u8,
+    fired: std.atomic.Value(bool) = .init(false),
+
+    fn watch(self: *AbortWhenStarted) void {
+        var waited: usize = 0;
+        while (waited < 1000) : (waited += 1) {
+            if (pfs.exists(self.marker.ptr)) {
+                self.fired.store(true, .release);
+                self.signal.abort(.user_ctrl_c);
+                return;
+            }
+            cc.util_time.sleepMs(10);
+        }
+    }
+};
+
+test "L2 credential read cancelled mid-run: the command stops, its job is reaped, and the password reaches no tool result, Host event, transcript, spool or next request" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try env.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bin/security", .data = SLOW_SECURITY });
+    const started = try std.fmt.allocPrintSentinel(a, "{s}/started", .{env.home}, 0);
+    defer a.free(started);
+    const survived = try std.fmt.allocPrintSentinel(a, "{s}/survived", .{env.home}, 0);
+    defer a.free(survived);
+
+    const first = try toolUseMessage(a, "security find-generic-password -s example -w");
+    defer a.free(first);
+    const responses = [_][]const u8{ first, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&responses, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    var conversation = cc.conversation.Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "read the password");
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var signal = cc.util_abort.AbortSignal.init();
+    var options: cc.agent_loop.Options = .{ .emit_tool_cards = true };
+    options.jobs = &jobs;
+    options.abort = &signal;
+    var permission = cc.permission.createContext(.bypass_permissions, a);
+    var events = WireEvents.init(a);
+    defer events.deinit();
+    const backend = events.backend();
+
+    var watcher = AbortWhenStarted{ .signal = &signal, .marker = started };
+    const thread = try @import("platform").thread.spawn(.waiter, AbortWhenStarted.watch, .{&watcher});
+    const cancelled = try cc.agent_loop.run(&conversation, client.provider(), &.{}, &permission, options, &backend, a);
+    thread.join();
+    try std.testing.expect(watcher.fired.load(.acquire));
+    try std.testing.expectEqual(cc.agent_loop.StopReason.aborted, cancelled.stop_reason);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+
+    try std.testing.expectEqual(@as(usize, 1), jobs.jobs.items.len);
+    const job_id = jobs.jobs.items[0].id;
+    const job = jobs.get(job_id[0..]) orelse return error.JobNotFound;
+    try std.testing.expect(job.status != .running);
+    try std.testing.expect(job.spool_released);
+    try std.testing.expectEqual(@as(usize, 0), jobs.runningCount());
+    for ([_][]const u8{ job.stdout_path, job.stderr_path }) |spool| {
+        const spool_z = try a.dupeZ(u8, spool);
+        defer a.free(spool_z);
+        try std.testing.expect(!pfs.exists(spool_z));
+    }
+    cc.util_time.sleepMs(2500);
+    try std.testing.expect(!pfs.exists(survived.ptr));
+
+    signal.reset();
+    try conversation.appendText(.user, "go on");
+    const resumed = try cc.agent_loop.run(&conversation, client.provider(), &.{}, &permission, .{ .jobs = &jobs }, &backend, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, resumed.stop_reason);
+    const next = (server.requestAt(1) orelse return error.MissingNextRequest).body();
+    errdefer std.debug.print("next request:\n{s}\nHost events:\n{s}\n", .{ next, events.lines.written() });
+    try std.testing.expect(std.mem.indexOf(u8, next, "\"tool_use_id\":\"tu_0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, next, SECRET) == null);
+
+    try std.testing.expect(events.tool_results >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, events.lines.written(), "\"tool_result\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, events.lines.written(), SECRET) == null);
+
+    var writer = try cc.transcript.Writer.init(a, env.jobs_root, .{ .path = env.home }, "claude-sonnet-4-20250514", cc.transcript.genSessionId());
+    defer writer.deinit();
+    writer.flush(&conversation);
+    const transcript_path = try std.fmt.allocPrint(a, "{s}/transcript.jsonl", .{writer.dir});
+    defer a.free(transcript_path);
+    const saved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, a, .limited(1 << 20));
+    defer a.free(saved);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"tool_use_id\":\"tu_0\"") != null);
+    try std.testing.expect(!try env.homeContains(a, SECRET));
+}
