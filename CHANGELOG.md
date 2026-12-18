@@ -23,6 +23,14 @@ status, compatibility boundaries, and entry points are defined by
   flushed and send the lines before it to the model.
 - **Copying text in the Rust TUI on Windows and macOS no longer makes the terminal ask about its clipboard:** when the system clipboard takes the copy, the TUI no longer also sends the terminal an OSC 52 clipboard write, which a terminal can answer with a warning such as "A terminal program tried to write to your clipboard". Over SSH, or when the system clipboard refuses the copy, the TUI still sends the text through the terminal as before.
 - **Escape sequences in command output or Skill metadata no longer reach the terminal from the Rust TUI:** the conversation the full-screen TUI prints when it exits, line mode (piped input or `TERM=dumb`) with its `/help` and `/skills` reports, and the notes of `METACODES_ANSWERS` print control characters as `�`, the way tool cards already show them. Before, a command's output, an answer or a Skill description could write to the clipboard, retitle the window or recolor the terminal there; the full-screen view itself already dropped them.
+- **`--openai-protocol` and `METACODES_OPENAI_PROTOCOL` now choose the endpoint
+  as well as the request format in `metacodes -p` and the built-in
+  interface:** `--provider openai --model gpt-4o --openai-protocol chat` used
+  to send a Chat Completions request to `/v1/responses`, and a provider that
+  lists only Chat Completions got a Responses request on `/chat/completions`
+  under `--openai-protocol responses`. An OpenAI-wire route now moves between
+  `/chat/completions` and `/responses` with the chosen protocol, as
+  `metacodes-tui` does; Metask keeps its own Chat Completions rule.
 
 ### Changed
 
