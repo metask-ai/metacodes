@@ -556,3 +556,202 @@ fn two_state_dirs_share_saved_sessions_via_sessions_dir() {
         });
     assert!(!state_b_has_transcript);
 }
+
+const STORED_PASSWORD: &str = "pw-4711-SECRET";
+const HIDDEN_NOTE: &str = "Output hidden: this command read a stored password.";
+
+fn files_containing(root: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if std::fs::read(&path)
+                .map(|bytes| find(&bytes, needle.as_bytes()).is_some())
+                .unwrap_or(false)
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn files_named(root: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().is_some_and(|n| n == name) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+#[cfg(unix)]
+fn a_stored_password_never_reaches_the_output_transcript_hooks_file_changes_or_a_resumed_replay() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().expect("state");
+    let home = tempfile::tempdir().expect("home");
+    let work = tempfile::tempdir().expect("workspace");
+    let workspace = work.path().canonicalize().expect("canonical");
+    let home_path = home.path().canonicalize().expect("canonical home");
+    let bin = home_path.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let security = bin.join("security");
+    std::fs::write(
+        &security,
+        format!("#!/bin/sh\nprintf '{STORED_PASSWORD}\\n'\n"),
+    )
+    .expect("fake security");
+    std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let payloads = home_path.join("hook-payloads.jsonl");
+    std::fs::create_dir_all(home_path.join(".claude")).expect(".claude");
+    let hook = json!({"type": "command", "command": format!("cat >> '{}'", payloads.display())});
+    std::fs::write(
+        home_path.join(".claude").join("settings.json"),
+        json!({"hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [hook.clone()]}],
+            "PostToolUse": [{"matcher": "Bash", "hooks": [hook]}],
+        }})
+        .to_string(),
+    )
+    .expect("settings");
+    let answers = home_path.join("answers");
+    std::fs::write(&answers, "y\n").expect("answers");
+    let target = workspace.join("pw.txt");
+    let provider = MockProvider::start(vec![
+        Step::Tools(vec![
+            (
+                "Bash".into(),
+                json!({"command": "security find-generic-password -s example -w"}),
+            ),
+            (
+                "Bash".into(),
+                json!({"command": format!("security find-generic-password -s example -w > {}", target.display())}),
+            ),
+        ]),
+        Step::Text("credential run finished".into()),
+    ]);
+    let search_path = format!("{}:{}", bin.display(), kernel_support::SYSTEM_PATH);
+    let mut child = std::process::Command::new(BIN)
+        .args([
+            "--provider",
+            "anthropic",
+            "--base-url",
+            &provider.url,
+            "--model",
+            "mock-model",
+            "--api-key",
+            "test-key",
+            "--state-dir",
+            &state.path().display().to_string(),
+            "--permission",
+            "bypassPermissions",
+        ])
+        .env_clear()
+        .env("HOME", &home_path)
+        .env("TERM", "dumb")
+        .envs(kernel_support::bundle_tools_env())
+        .env("PATH", &search_path)
+        .env("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true")
+        .env("METACODES_ANSWERS", &answers)
+        .current_dir(&workspace)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"read the password\n")
+        .expect("write");
+    let out = child.wait_with_output().expect("run");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{shown}");
+    assert!(shown.contains("credential run finished"), "{shown}");
+    assert!(
+        shown.contains("[Permission] Bash: queued answer 'y' -> allowed"),
+        "{shown}"
+    );
+    assert!(!shown.contains(STORED_PASSWORD), "{shown}");
+
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2, "{shown}");
+    let followup = bodies[1].to_string();
+    assert_eq!(
+        count(followup.as_bytes(), HIDDEN_NOTE.as_bytes()),
+        2,
+        "{followup}"
+    );
+    assert!(!followup.contains(STORED_PASSWORD), "{followup}");
+    assert!(
+        std::fs::read_to_string(&target)
+            .expect("the approved write ran")
+            .contains(STORED_PASSWORD)
+    );
+
+    let hooks = std::fs::read_to_string(&payloads).expect("the hooks ran");
+    assert!(
+        hooks.contains("PreToolUse") && hooks.contains("PostToolUse"),
+        "{hooks}"
+    );
+    assert!(hooks.contains(HIDDEN_NOTE), "{hooks}");
+    assert!(!hooks.contains(STORED_PASSWORD), "{hooks}");
+
+    let transcripts = files_named(state.path(), "transcript.jsonl");
+    assert_eq!(transcripts.len(), 1, "{transcripts:?}");
+    assert!(
+        std::fs::read_to_string(&transcripts[0])
+            .unwrap()
+            .contains(HIDDEN_NOTE)
+    );
+    let leaked = files_containing(state.path(), STORED_PASSWORD);
+    assert!(leaked.is_empty(), "the password reached {leaked:?}");
+    let session_id = transcripts[0]
+        .parent()
+        .and_then(|p| p.file_name())
+        .expect("session dir")
+        .to_string_lossy()
+        .into_owned();
+
+    let mut dumb = kernel_spawn(&provider, state.path(), Some(&session_id));
+    dumb.env.push(("TERM".into(), "dumb".into()));
+    dumb.env
+        .push(("HOME".into(), home_path.display().to_string()));
+    let mut s = Session::start(dumb, work);
+    s.wait_for("line prompt", |s| s.lines().iter().any(|l| l == ">"));
+    assert!(screen_has(&s, "credential run finished"), "{}", s.dump());
+    s.send(b"/exit\r");
+    s.wait_for("goodbye", |s| s.lines().iter().any(|l| l == "Goodbye!"));
+    assert_eq!(s.wait_exit(), 0);
+    assert_eq!(s.count(STORED_PASSWORD.as_bytes()), 0, "{}", s.dump());
+    let work = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+    drop(s);
+
+    let mut full = kernel_spawn(&provider, state.path(), Some(&session_id));
+    full.env
+        .push(("HOME".into(), home_path.display().to_string()));
+    let mut s = Session::start(full, work);
+    s.wait_for("resumed frame", |s| s.status().contains("input"));
+    assert!(screen_has(&s, "credential run finished"), "{}", s.dump());
+    quit(&mut s);
+    assert_eq!(s.count(STORED_PASSWORD.as_bytes()), 0, "{}", s.dump());
+    assert_eq!(provider.bodies().len(), 2);
+    assert!(files_containing(state.path(), STORED_PASSWORD).is_empty());
+}

@@ -477,3 +477,254 @@ test "L2 credential read in the background: KillShell stops it and BashOutput sa
     try std.testing.expect(std.mem.startsWith(u8, output, NOTE));
     try std.testing.expect(std.mem.indexOf(u8, output, SECRET) == null);
 }
+
+const SubagentKind = enum { foreground, background, batch };
+
+const SubagentApprover = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    calls: usize = 0,
+    credential_reasons: usize = 0,
+    tools_seen: usize = 0,
+
+    fn request(
+        raw: *anyopaque,
+        _: cc.ui_request.SessionId,
+        _: std.mem.Allocator,
+        req: *const cc.ui_request.UiRequest,
+        out: *cc.ui_request.UiResponse,
+    ) anyerror!cc.ui_request.RequestOutcome {
+        const self: *SubagentApprover = @ptrCast(@alignCast(raw));
+        if (req.* != .permission) return .unavailable;
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        self.calls += 1;
+        if (std.mem.eql(u8, req.permission.tool, "Bash")) self.tools_seen += 1;
+        if (req.permission.reason) |reason| {
+            if (std.mem.eql(u8, reason, "credential_to_file")) self.credential_reasons += 1;
+        }
+        out.* = .{ .permission = .deny_once };
+        return .answered;
+    }
+};
+
+fn twoBashCalls(a: std.mem.Allocator, first: []const u8, second: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sub\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    for ([_][]const u8{ first, second }, 0..) |command, index| {
+        try w.print("data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_sub_{d}\",\"name\":\"Bash\",\"input\":{{}}}}}}\n\n", .{ index, index });
+        const args = try bashArgsOwned(a, command);
+        defer a.free(args);
+        try w.print("data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}\n\n", .{ index, std.json.fmt(args, .{}) });
+        try w.print("data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+    }
+    try w.writeAll("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n");
+    try w.writeAll("data: {\"type\":\"message_stop\"}\n\n");
+    return out.toOwnedSlice();
+}
+
+const SubagentOutcome = struct {
+    approver_calls: usize,
+    credential_reasons: usize,
+    followup: []u8,
+    written: bool,
+
+    fn deinit(self: *SubagentOutcome, a: std.mem.Allocator) void {
+        a.free(self.followup);
+    }
+};
+
+fn waitForRequests(server: *harness.MockServer, count: usize) !void {
+    var waited: usize = 0;
+    while (server.requestCount() < count) : (waited += 1) {
+        if (waited > 1000) return error.SubagentSentTooFewRequests;
+        cc.util_time.sleepMs(10);
+    }
+}
+
+fn waitForBackgroundJobs(a: std.mem.Allocator, registry: *cc.agent_job_registry.AgentJobRegistry) !void {
+    var waited: usize = 0;
+    while (waited < 1000) : (waited += 1) {
+        const jobs = try registry.snapshotJobs(a);
+        defer cc.agent_job_registry.AgentJobRegistry.freeSnapshots(a, jobs);
+        var running = false;
+        for (jobs) |job| running = running or job.status == .running;
+        if (!running) return;
+        cc.util_time.sleepMs(10);
+    }
+    return error.BackgroundJobStillRunning;
+}
+
+fn runSubagentCredentialCalls(a: std.mem.Allocator, env: *FakeEnv, kind: SubagentKind, ask_host_off_run_thread: bool) !SubagentOutcome {
+    try env.tmp.dir.createDirPath(std.testing.io, "out");
+    const target = try std.fmt.allocPrint(a, "{s}/out/pw.txt", .{env.jobs_root});
+    defer a.free(target);
+    const write_command = try std.fmt.allocPrint(a, "security find-generic-password -s example -w > {s}", .{target});
+    defer a.free(write_command);
+    const calls = try twoBashCalls(a, "security find-generic-password -s example -w", write_command);
+    defer a.free(calls);
+    const bodies = [_][]const u8{ calls, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "k", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    var agents = cc.agents_set.AgentSet.init(a);
+    defer agents.deinit();
+    try agents.loadFromStandardPaths("");
+    var approver = SubagentApprover{};
+    var permission = cc.permission.createContext(.bypass_permissions, a);
+    permission.ui_requester = .{ .ctx = &approver, .requestFn = SubagentApprover.request };
+    permission.no_interactive_prompt = true;
+    var registry = try cc.agent_job_registry.AgentJobRegistry.init(a, "k", url, "claude-sonnet-4-20250514", .anthropic);
+    defer registry.deinit();
+    registry.ask_host_off_run_thread = ask_host_off_run_thread;
+    const bash_definition = [_]cc.json_mod.ToolDefinition{.{ .name = "Bash", .description = "run a command", .input_schema = .{} }};
+    const ctx = cc.tool_context.ToolContext{
+        .allocator = a,
+        .api_client = &client,
+        .tool_defs = &bash_definition,
+        .permission_ctx = &permission,
+        .agents = &agents,
+        .agent_jobs = &registry,
+        .parent_model = "claude-sonnet-4-20250514",
+    };
+    const out = switch (kind) {
+        .foreground => try cc.agent_tool.execute(&ctx, "{\"subagent_type\":\"general-purpose\",\"prompt\":\"read it\",\"description\":\"d\"}"),
+        .background => try cc.agent_tool.execute(&ctx, "{\"subagent_type\":\"general-purpose\",\"prompt\":\"read it\",\"description\":\"d\",\"run_in_background\":true}"),
+        .batch => try cc.tools_task_batch.execute(&ctx, "{\"prompt_template\":\"read {name}\",\"items\":[{\"name\":\"it\"}]}"),
+    };
+    defer a.free(out);
+    try waitForRequests(server, 2);
+    if (kind == .background) try waitForBackgroundJobs(a, &registry);
+    const followup = server.requestAt(1) orelse return error.MissingSubagentRequest;
+    var written = true;
+    const target_z = try a.dupeZ(u8, target);
+    defer a.free(target_z);
+    if (!pfs.exists(target_z)) written = false;
+    while (!approver.mutex.tryLock()) std.atomic.spinLoopHint();
+    defer approver.mutex.unlock();
+    return .{
+        .approver_calls = approver.calls,
+        .credential_reasons = approver.credential_reasons,
+        .followup = try a.dupe(u8, followup.body()),
+        .written = written,
+    };
+}
+
+fn expectSubagentGuarded(got: SubagentOutcome, asks_the_host: bool) !void {
+    errdefer std.debug.print("sub-agent follow-up request:\n{s}\n", .{got.followup});
+    try std.testing.expectEqual(@as(usize, if (asks_the_host) 1 else 0), got.approver_calls);
+    try std.testing.expectEqual(@as(usize, if (asks_the_host) 1 else 0), got.credential_reasons);
+    try std.testing.expect(!got.written);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, got.followup, NOTE));
+    try std.testing.expect(std.mem.indexOf(u8, got.followup, SECRET) == null);
+}
+
+test "L2 credential classes in a foreground Task sub-agent: the write asks the host with credential_to_file, the read runs hidden in full access" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    var got = try runSubagentCredentialCalls(a, &env, .foreground, true);
+    defer got.deinit(a);
+    try expectSubagentGuarded(got, true);
+}
+
+test "L2 credential classes in a background Task sub-agent: the write asks the host or, with nobody to ask, is refused; the read runs hidden" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    for ([_]bool{ true, false }) |asks_the_host| {
+        errdefer std.debug.print("ask_host_off_run_thread={}\n", .{asks_the_host});
+        var got = try runSubagentCredentialCalls(a, &env, .background, asks_the_host);
+        defer got.deinit(a);
+        try expectSubagentGuarded(got, asks_the_host);
+    }
+}
+
+test "L2 credential classes in a TaskBatch sub-agent: the write asks the host or, with nobody to ask, is refused; the read runs hidden" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    for ([_]bool{ true, false }) |asks_the_host| {
+        errdefer std.debug.print("ask_host_off_run_thread={}\n", .{asks_the_host});
+        var got = try runSubagentCredentialCalls(a, &env, .batch, asks_the_host);
+        defer got.deinit(a);
+        try expectSubagentGuarded(got, asks_the_host);
+    }
+}
+
+test "L2 credential classes in an in-process teammate: the write asks the lead's host with credential_to_file, the read runs hidden in full access" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try env.tmp.dir.createDirPath(std.testing.io, "out");
+    const target = try std.fmt.allocPrint(a, "{s}/out/pw.txt", .{env.jobs_root});
+    defer a.free(target);
+    const write_command = try std.fmt.allocPrint(a, "security find-generic-password -s example -w > {s}", .{target});
+    defer a.free(write_command);
+    const calls = try twoBashCalls(a, "security find-generic-password -s example -w", write_command);
+    defer a.free(calls);
+    const bodies = [_][]const u8{ calls, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const team = cc.swarm_team;
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try cc.util_fs.mkdirParents(team.teamDirPath(env.home, "proj", &dir_buffer));
+    var team_file = team.TeamFile{
+        .allocator = a,
+        .name = try a.dupe(u8, "proj"),
+        .lead_agent_id = try a.dupe(u8, "team-lead@proj"),
+        .lead_session_id = try a.dupe(u8, cc.session_id.SessionId.single.asSlice()),
+        .created_at_ms = 1,
+    };
+    defer team_file.deinit();
+    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try team.save(a, &team_file, team.configPath(env.home, "proj", &config_buffer));
+
+    var approver = SubagentApprover{};
+    var permission = cc.permission.createContext(.bypass_permissions, a);
+    permission.ui_requester = .{ .ctx = &approver, .requestFn = SubagentApprover.request };
+    permission.no_interactive_prompt = true;
+    var registry = try cc.swarm_teammate.TeammateRegistry.init(a, "k", url, "claude-sonnet-4-20250514", .anthropic, env.home);
+    defer registry.deinit();
+    const bash_definition = [_]cc.json_mod.ToolDefinition{.{ .name = "Bash", .description = "run a command", .input_schema = .{} }};
+    const entry = try registry.spawnTeammate(.{
+        .name = "bob",
+        .team = "proj",
+        .prompt = "read it",
+        .tool_defs = &bash_definition,
+        .permission_ctx = permission,
+        .agent_type = "general-purpose",
+    });
+    try waitForRequests(server, 2);
+    var waited: usize = 0;
+    while (entry.statusSnapshot() != .idle) : (waited += 1) {
+        if (waited > 1000) return error.TeammateNeverIdled;
+        cc.util_time.sleepMs(10);
+    }
+    const followup = (server.requestAt(1) orelse return error.MissingTeammateRequest).body();
+    errdefer std.debug.print("teammate follow-up request:\n{s}\n", .{followup});
+    try std.testing.expectEqual(@as(usize, 1), approver.calls);
+    try std.testing.expectEqual(@as(usize, 1), approver.credential_reasons);
+    const target_z = try a.dupeZ(u8, target);
+    defer a.free(target_z);
+    try std.testing.expect(!pfs.exists(target_z));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, followup, NOTE));
+    try std.testing.expect(std.mem.indexOf(u8, followup, SECRET) == null);
+    entry.lockPublic();
+    defer entry.unlockPublic();
+    try std.testing.expect(std.mem.indexOf(u8, entry.output_buf.items, SECRET) == null);
+}
