@@ -74,7 +74,8 @@ fn a_route_switch_reported_when_the_turn_ends_is_printed_in_line_mode() {
     let switched = "Switched GLM-5.3-Flash-Nice to Chat Completions: the Metask gateway now offers it only there.";
     let script = "await-input\nassistant hello from the kernel\nend\n";
     let (out, _) = line_mode_with(script, "hi\n", |k| k.route_notices.push(switched.into()));
-    assert!(out.contains(switched), "{out}");
+    let shown = out.replace('\n', " ");
+    assert!(shown.contains(switched), "{out}");
     assert_eq!(out.matches("Switched ").count(), 1, "{out}");
     assert!(out.ends_with("> Goodbye!\n"), "{out}");
 }
