@@ -1246,14 +1246,18 @@ fn claimPrivateDir(path: []const u8, owner: u32, existing: ExistingDir) ?pfs.Pin
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     const path_z: [*:0]const u8 = @ptrCast(&buf);
-    switch (pfs.mkdirPrivate(path_z)) {
-        .created => {},
-        .exists => if (existing == .fresh_only) return null,
+    const created = switch (pfs.mkdirPrivate(path_z)) {
+        .created => true,
+        .exists => if (existing == .fresh_only) return null else false,
         .failed => return null,
-    }
-    const pinned = pfs.pinDir(path_z) catch return null;
+    };
+    const pinned = pfs.pinDir(path_z) catch {
+        if (created) _ = pfs.rmdir(path_z);
+        return null;
+    };
     if (!pinned.ownedPrivately(owner)) {
         pinned.close();
+        if (created) _ = pfs.rmdir(path_z);
         return null;
     }
     return pinned;
@@ -2698,11 +2702,13 @@ test "a per-user spool directory that belongs to another user is left alone for 
     try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(foreign.ptr, 0o700));
 
     {
-        var r = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner() +% 1);
-        defer r.deinit();
-        try expectUniqueSpoolDir(a, &fixture, &r);
-        try expectSpoolWorks(&r);
+        const pinned = try pfs.pinDir(foreign.ptr);
+        defer pinned.close();
+        try std.testing.expect(pinned.ownedPrivately(effectiveOwner()));
+        try std.testing.expect(!pinned.ownedPrivately(effectiveOwner() +% 1));
     }
+    try std.testing.expectError(error.SpoolDirUnavailable, JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner() +% 1));
+    try std.testing.expectEqual(@as(usize, 1), try countEntries(fixture.root));
 
     try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(foreign.ptr, 0o000));
     defer _ = pfs.chmod(foreign.ptr, 0o700);
