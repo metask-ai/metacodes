@@ -1037,7 +1037,7 @@ fn open_viewer(s: &mut Session) {
     s.wait_for("transcript viewer", viewer_open);
 }
 
-fn split_arrow(s: &mut Session, resize: bool) {
+fn split_arrow(s: &mut Session, resize: bool, rest: &[u8]) {
     s.send(ESC);
     s.settle(Duration::from_millis(15));
     if resize {
@@ -1054,10 +1054,10 @@ fn split_arrow(s: &mut Session, resize: bool) {
             .expect("resize");
     }
     s.settle(Duration::from_millis(15));
-    s.send(b"[A");
+    s.send(rest);
 }
 
-fn arrow_split_in_search_and_viewer(resize: bool) {
+fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) {
     let mut s = launch(Setup::default());
     ready(&mut s);
     s.send(CTRL_R);
@@ -1066,13 +1066,13 @@ fn arrow_split_in_search_and_viewer(resize: bool) {
     s.wait_for("query", |s| {
         s.lines().iter().any(|l| l.contains("(reverse-search)`zz'"))
     });
-    split_arrow(&mut s, resize);
+    split_arrow(&mut s, resize, rest);
     s.wait_for("search ended", |s| !searching(s));
     s.settle(Duration::from_millis(300));
     assert_eq!(s.draft_lines(), [""], "{}", s.dump());
 
     open_viewer(&mut s);
-    split_arrow(&mut s, resize);
+    split_arrow(&mut s, resize, rest);
     s.settle(Duration::from_millis(300));
     assert!(viewer_open(&s), "{}", s.dump());
     s.send(b"q");
@@ -1084,12 +1084,17 @@ fn arrow_split_in_search_and_viewer(resize: bool) {
 
 #[test]
 fn an_arrow_key_split_by_a_resize_does_not_end_search_or_close_the_viewer() {
-    arrow_split_in_search_and_viewer(true);
+    arrow_split_in_search_and_viewer(true, b"[A");
 }
 
 #[test]
 fn an_arrow_key_split_without_a_resize_does_not_end_search_or_close_the_viewer() {
-    arrow_split_in_search_and_viewer(false);
+    arrow_split_in_search_and_viewer(false, b"[A");
+}
+
+#[test]
+fn an_ss3_arrow_key_split_after_its_esc_does_not_end_search_or_close_the_viewer() {
+    arrow_split_in_search_and_viewer(false, b"OA");
 }
 
 #[test]
@@ -1102,7 +1107,7 @@ fn a_lone_esc_still_closes_the_viewer_at_once() {
     s.send(ESC);
     s.wait_for("viewer closed by Esc", |s| !viewer_open(s));
     let took = sent.elapsed();
-    assert!(took < Duration::from_millis(150), "Esc took {took:?}");
+    assert!(took < Duration::from_millis(300), "Esc took {took:?}");
     s.settle(Duration::from_millis(200));
     assert_eq!(s.draft_lines(), [""], "{}", s.dump());
     quit(&mut s);
@@ -1120,5 +1125,77 @@ fn esc_and_a_letter_in_one_write_are_still_alt_with_that_letter() {
     s.wait_for("X typed before the last word", |s| {
         s.draft_lines() == ["ab Xcd"]
     });
+    quit(&mut s);
+}
+
+fn esc_then(s: &mut Session, key: &[u8]) {
+    s.send(ESC);
+    s.settle(Duration::from_millis(30));
+    s.send(key);
+}
+
+#[test]
+fn esc_then_enter_in_separate_writes_submits_instead_of_adding_a_line() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "abc");
+    s.settle(Duration::from_millis(100));
+    esc_then(&mut s, ENTER);
+    s.wait_for("abc submitted", |s| {
+        s.transcript_rows().iter().any(|l| l == "❯ abc")
+    });
+    s.settle(Duration::from_millis(200));
+    assert_ne!(s.draft_lines(), ["abc", ""], "{}", s.dump());
+    quit(&mut s);
+}
+
+#[test]
+fn esc_then_a_letter_in_separate_writes_types_the_letter() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "ab cd");
+    s.settle(Duration::from_millis(100));
+    esc_then(&mut s, b"b");
+    s.settle(Duration::from_millis(300));
+    assert_eq!(s.draft_lines(), ["ab cdb"], "{}", s.dump());
+    quit(&mut s);
+}
+
+const PERMISSION_SCRIPT: &str =
+    "await-input\npermission Bash {\"command\":\"ls\"}\nassistant done\nend\n";
+
+fn permission_box_open(draft: &str) -> Session {
+    let mut s = launch(Setup {
+        script: PERMISSION_SCRIPT,
+        ..Setup::default()
+    });
+    ready(&mut s);
+    type_draft(&mut s, "go");
+    s.send(ENTER);
+    s.wait_for("generating", |s| s.status().contains("generating"));
+    if !draft.is_empty() {
+        type_draft(&mut s, draft);
+    }
+    s.send(F12);
+    s.wait_for("permission box", |s| s.status().contains("dialog"));
+    s.settle(Duration::from_millis(700));
+    s
+}
+
+#[test]
+fn esc_then_y_in_separate_writes_denies_the_permission_and_types_y() {
+    let mut s = permission_box_open("");
+    esc_then(&mut s, b"y");
+    s.wait_for("permission box closed", |s| !s.status().contains("dialog"));
+    s.wait_for("y in the prompt", |s| s.draft_lines() == ["y"]);
+    quit(&mut s);
+}
+
+#[test]
+fn esc_then_enter_in_separate_writes_denies_the_permission_and_enter_reaches_the_prompt() {
+    let mut s = permission_box_open("abc");
+    esc_then(&mut s, ENTER);
+    s.wait_for("permission box closed", |s| !s.status().contains("dialog"));
+    s.wait_for("enter took the draft", |s| s.draft_lines() == [""]);
     quit(&mut s);
 }

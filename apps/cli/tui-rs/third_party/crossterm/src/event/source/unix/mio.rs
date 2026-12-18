@@ -69,11 +69,18 @@ impl UnixInternalEventSource {
             waker,
         })
     }
+
+    fn input_waiting(&self) -> bool {
+        matches!(rustix::io::ioctl_fionread(&self.tty_fd), Ok(count) if count > 0)
+    }
 }
 
 impl EventSource for UnixInternalEventSource {
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
         if let Some(event) = self.parser.next() {
+            return Ok(Some(event));
+        }
+        if let Some(event) = self.parser.flush_lone_esc() {
             return Ok(Some(event));
         }
 
@@ -109,15 +116,19 @@ impl EventSource for UnixInternalEventSource {
                 match token {
                     TTY_TOKEN => {
                         loop {
-                            let drained = match self.tty_fd.read(&mut self.tty_buffer) {
-                                Ok(read_count) => {
-                                    if read_count > 0 {
-                                        self.parser.advance(
-                                            &self.tty_buffer[..read_count],
-                                            read_count == TTY_BUFFER_SIZE,
-                                        );
+                            match self.tty_fd.read(&mut self.tty_buffer) {
+                                Ok(0) => {
+                                    self.parser.flush_held_esc();
+                                    if let Some(event) = self.parser.next() {
+                                        return Ok(Some(event));
                                     }
-                                    read_count < TTY_BUFFER_SIZE
+                                    break;
+                                }
+                                Ok(read_count) => {
+                                    self.parser.advance(
+                                        &self.tty_buffer[..read_count],
+                                        read_count == TTY_BUFFER_SIZE,
+                                    );
                                 }
                                 Err(e) => {
                                     // No more data to read at the moment. We will receive another event
@@ -128,14 +139,13 @@ impl EventSource for UnixInternalEventSource {
                                     else if e.kind() == io::ErrorKind::Interrupted {
                                         continue;
                                     }
-                                    false
                                 }
                             };
 
                             if let Some(event) = self.parser.next() {
                                 return Ok(Some(event));
                             }
-                            if drained && self.parser.lone_esc_wait().is_some() {
+                            if self.parser.lone_esc_wait().is_some() && !self.input_waiting() {
                                 break;
                             }
                         }
@@ -219,12 +229,16 @@ impl Default for Parser {
 
 impl Parser {
     fn advance(&mut self, buffer: &[u8], more: bool) {
-        if self.lone_esc_since.take().is_some() && buffer.first() == Some(&b'\x1B') {
-            self.flush_esc();
+        if let Some(since) = self.lone_esc_since.take() {
+            let joins =
+                since.elapsed() < LONE_ESC_WAIT && matches!(buffer.first(), Some(b'[' | b'O'));
+            if !joins {
+                self.flush_esc();
+            }
         }
         for (idx, byte) in buffer.iter().enumerate() {
             self.buffer.push(*byte);
-            let more = idx + 1 < buffer.len() || more || self.buffer == [b'\x1B'];
+            let more = idx + 1 < buffer.len() || more || self.buffer == b"\x1B";
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
@@ -242,7 +256,7 @@ impl Parser {
                 }
             }
         }
-        if self.buffer == [b'\x1B'] {
+        if self.buffer == b"\x1B" {
             self.lone_esc_since = Some(Instant::now());
         }
     }
@@ -256,9 +270,14 @@ impl Parser {
         if self.lone_esc_wait()? > Duration::ZERO {
             return None;
         }
-        self.lone_esc_since = None;
-        self.flush_esc();
+        self.flush_held_esc();
         self.internal_events.pop_front()
+    }
+
+    fn flush_held_esc(&mut self) {
+        if self.lone_esc_since.take().is_some() {
+            self.flush_esc();
+        }
     }
 
     fn flush_esc(&mut self) {
@@ -273,5 +292,99 @@ impl Iterator for Parser {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.internal_events.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{Parser, LONE_ESC_WAIT};
+    use crate::event::{Event, InternalEvent, KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> InternalEvent {
+        InternalEvent::Event(Event::Key(KeyEvent::new(code, modifiers)))
+    }
+
+    fn plain(code: KeyCode) -> InternalEvent {
+        key(code, KeyModifiers::NONE)
+    }
+
+    fn after_lone_esc(age: Duration, chunk: &[u8]) -> Vec<InternalEvent> {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B", false);
+        assert_eq!(parser.next(), None);
+        parser.lone_esc_since = Instant::now().checked_sub(age);
+        parser.advance(chunk, false);
+        parser.collect()
+    }
+
+    #[test]
+    fn a_held_esc_joins_a_csi_or_ss3_sequence_that_follows_in_time() {
+        let fresh = Duration::from_millis(10);
+        assert_eq!(after_lone_esc(fresh, b"[A"), [plain(KeyCode::Up)]);
+        assert_eq!(after_lone_esc(fresh, b"OA"), [plain(KeyCode::Up)]);
+    }
+
+    #[test]
+    fn a_held_esc_is_esc_before_any_other_byte() {
+        let fresh = Duration::from_millis(10);
+        assert_eq!(
+            after_lone_esc(fresh, b"\r"),
+            [plain(KeyCode::Esc), plain(KeyCode::Enter)]
+        );
+        assert_eq!(
+            after_lone_esc(fresh, b"y"),
+            [plain(KeyCode::Esc), plain(KeyCode::Char('y'))]
+        );
+        assert_eq!(
+            after_lone_esc(fresh, b"\x7F"),
+            [plain(KeyCode::Esc), plain(KeyCode::Backspace)]
+        );
+        assert_eq!(
+            after_lone_esc(fresh, b"\x1B[A"),
+            [plain(KeyCode::Esc), plain(KeyCode::Up)]
+        );
+    }
+
+    #[test]
+    fn a_held_esc_past_its_wait_never_joins_what_follows() {
+        let stale = LONE_ESC_WAIT + Duration::from_millis(50);
+        assert_eq!(
+            after_lone_esc(stale, b"[A"),
+            [
+                plain(KeyCode::Esc),
+                plain(KeyCode::Char('[')),
+                key(KeyCode::Char('A'), KeyModifiers::SHIFT),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_held_esc_past_its_wait_is_flushed_without_more_input() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B", false);
+        assert_eq!(parser.flush_lone_esc(), None);
+        parser.lone_esc_since = Instant::now().checked_sub(LONE_ESC_WAIT);
+        assert_eq!(parser.flush_lone_esc(), Some(plain(KeyCode::Esc)));
+        assert_eq!(parser.lone_esc_wait(), None);
+        parser.advance(b"[A", false);
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            [
+                plain(KeyCode::Char('[')),
+                key(KeyCode::Char('A'), KeyModifiers::SHIFT)
+            ]
+        );
+    }
+
+    #[test]
+    fn esc_and_a_letter_in_one_read_stay_alt_with_that_letter() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1Bb", false);
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            [key(KeyCode::Char('b'), KeyModifiers::ALT)]
+        );
     }
 }

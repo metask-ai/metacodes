@@ -121,7 +121,7 @@ fn esc_cr_together_vs_esc_then_enter_apart_in_prompt_and_reverse_search() {
     s.send(b"ghi");
     s.wait_for("draft ghi", |s| s.draft_lines() == ["ghi"]);
     s.send(ESC);
-    s.settle(Duration::from_millis(250));
+    s.settle(Duration::from_millis(100));
     s.send(ENTER);
     s.wait_for("esc then enter apart submits", |s| {
         echoed(s, "❯ ghi") && s.draft_lines() == [""]
@@ -150,7 +150,7 @@ fn esc_cr_together_vs_esc_then_enter_apart_in_prompt_and_reverse_search() {
     s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
     search_hel(&mut s);
     s.send(ESC);
-    s.settle(Duration::from_millis(250));
+    s.settle(Duration::from_millis(100));
     s.send(ENTER);
     s.wait_for("esc apart cancels the search", |s| {
         !s.footer().contains("reverse-search")

@@ -60,13 +60,20 @@ and `examples/README.md`, plus these patches:
   `EventType` 0 record and a key press to the console input buffer.
 - `src/event/source/unix/mio.rs`, `Parser` and `try_read`: a read that ends
   in a lone ESC no longer yields the Esc key at once. The parser holds the
-  ESC for up to 100 ms (`LONE_ESC_WAIT`); bytes that arrive in that time are
-  parsed together with it, so `ESC` and `[A` read apart are still the Up key,
-  and a second ESC first yields the held one as Esc. When the wait runs out
-  with nothing more to read, the ESC is the Esc key. crossterm 0.29.0 yields
-  Esc whenever a read ends right after the ESC of a sequence, which ended
-  Ctrl+R search and closed the transcript viewer and typed the rest of the
-  sequence into the prompt.
+  ESC for up to 100 ms (`LONE_ESC_WAIT`). If the next read starts with `[`
+  or `O` within that time, it continues the ESC as a CSI or SS3 sequence, so
+  `ESC` and `[A` read apart are still the Up key; any other byte (Enter, a
+  letter, Backspace, another ESC) first yields the held ESC as Esc, so a
+  quick Esc then Enter or `y` is never read as Alt+Enter or Alt+y. ESC and a
+  letter in one read stay Alt with that letter, as upstream. A held ESC whose
+  wait has run out is yielded as Esc on the next `try_read`, before anything
+  read later, and at end of input. While an ESC is held, the source reads
+  again only when `FIONREAD` reports waiting bytes and otherwise goes back to
+  poll, because the terminal fd is blocking. crossterm 0.29.0 yields Esc
+  whenever a read ends right after the ESC of a sequence, which ended Ctrl+R
+  search and closed the transcript viewer and typed the rest of the sequence
+  into the prompt. The tests in that file cover the parser; the split-key
+  tests in `tests/terminal_e2e.rs` cover the event source.
 
 Drop the directory and the `[patch.crates-io]` entry when an upgrade to a
 crossterm that parses this form on its own and no longer panics on an unknown

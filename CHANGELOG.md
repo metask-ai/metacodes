@@ -37,8 +37,10 @@ status, compatibility boundaries, and entry points are defined by
   of the sequence, for example around a window resize or over a slow link,
   Ctrl+R search ended and the transcript viewer closed, and `[A` was typed
   into the prompt. On macOS and Linux a lone ESC now waits up to 100 ms for
-  the rest of its sequence; a key that follows in that time is read as one
-  key with it, and a lone Esc still acts after 100 ms.
+  the rest of its sequence: `[` or `O` arriving in that time continues the
+  sequence, and anything else, such as Enter, `y` or another Esc, is read
+  after a separate Esc key, so Esc then Enter in a permission box still
+  denies. A lone Esc acts after 100 ms.
 
 ### Changed
 
