@@ -18,75 +18,194 @@ pub const COMMAND: Command = Command {
     during_reply,
 };
 
-pub fn slots(home: Option<&Path>, cwd: &str) -> Vec<(&'static str, PathBuf, &'static str)> {
-    let mut out = Vec::new();
-    if let Some(home) = home {
-        out.push((
-            "user",
-            home.join(".claude").join("CLAUDE.md"),
-            "your global instructions for all projects",
-        ));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    User,
+    Project,
+    Local,
+}
+
+impl Layer {
+    const fn slot(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Project => "project",
+            Self::Local => "local",
+        }
     }
-    if !cwd.is_empty() {
-        out.push((
-            "project",
-            Path::new(cwd).join("CLAUDE.md"),
-            "project instructions, checked into the repo",
-        ));
-        out.push((
-            "local",
-            Path::new(cwd).join("CLAUDE.local.md"),
-            "private project instructions, gitignored",
-        ));
+
+    const fn description(self) -> &'static str {
+        match self {
+            Self::User => "your global instructions for all projects",
+            Self::Project => "project instructions, checked into the repo",
+            Self::Local => "private project instructions, gitignored",
+        }
+    }
+}
+
+struct Candidate {
+    layer: Layer,
+    path: PathBuf,
+    editable: bool,
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn chain(home: Option<&Path>, state_root: Option<&Path>, cwd: &str) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    let mut push = |layer, path, editable| {
+        out.push(Candidate {
+            layer,
+            path,
+            editable,
+        });
+    };
+    if let Some(home) = home {
+        push(Layer::User, home.join(".claude").join("CLAUDE.md"), true);
+    }
+    if let Some(root) = state_root {
+        push(Layer::User, root.join("AGENTS.md"), true);
+    }
+    if cwd.is_empty() {
+        return out;
+    }
+    let cwd = Path::new(cwd);
+    let mut dirs: Vec<&Path> = cwd.ancestors().collect();
+    dirs.reverse();
+    for dir in &dirs {
+        let editable = *dir == cwd;
+        let claude = dir.join("CLAUDE.md");
+        let agents = dir.join("AGENTS.md");
+        if !same_file(&claude, &agents) {
+            push(Layer::Project, claude, editable);
+        }
+        push(
+            Layer::Project,
+            dir.join(".claude").join("CLAUDE.md"),
+            editable,
+        );
+        push(Layer::Project, agents, editable);
+        push(
+            Layer::Project,
+            dir.join(".metacodes").join("AGENTS.md"),
+            editable,
+        );
+    }
+    for dir in &dirs {
+        push(Layer::Local, dir.join("CLAUDE.local.md"), *dir == cwd);
     }
     out
 }
 
-pub fn listing(home: Option<&Path>, cwd: &str) -> Styled {
+fn loaded(path: &Path) -> bool {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    if std::fs::metadata(path).map_or(true, |m| m.len() > LIMIT) {
+        return false;
+    }
+    std::fs::read(path).is_ok_and(|bytes| {
+        bytes
+            .iter()
+            .any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    })
+}
+
+fn target_index(chain: &[Candidate], loaded: &[bool], layer: Layer) -> Option<usize> {
+    let slots = || {
+        chain
+            .iter()
+            .enumerate()
+            .filter(move |(_, c)| c.layer == layer && c.editable)
+    };
+    slots()
+        .find(|(i, _)| loaded[*i])
+        .or_else(|| slots().find(|(_, c)| c.path.is_file()))
+        .or_else(|| slots().next())
+        .map(|(i, _)| i)
+}
+
+#[derive(Debug)]
+pub struct Row {
+    pub slot: Option<&'static str>,
+    pub description: &'static str,
+    pub path: PathBuf,
+    pub exists: bool,
+}
+
+pub fn rows(home: Option<&Path>, state_root: Option<&Path>, cwd: &str) -> Vec<Row> {
+    let chain = chain(home, state_root, cwd);
+    let loaded: Vec<bool> = chain.iter().map(|c| loaded(&c.path)).collect();
+    let targets: Vec<usize> = [Layer::User, Layer::Project, Layer::Local]
+        .into_iter()
+        .filter_map(|layer| target_index(&chain, &loaded, layer))
+        .collect();
+    chain
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| loaded[*i] || targets.contains(i))
+        .map(|(i, c)| Row {
+            slot: targets.contains(&i).then(|| c.layer.slot()),
+            description: c.layer.description(),
+            exists: c.path.exists(),
+            path: c.path,
+        })
+        .collect()
+}
+
+pub fn listing(home: Option<&Path>, state_root: Option<&Path>, cwd: &str) -> Styled {
     let mut out = Styled::default();
     out.plain("Memory files (edit with: /memory edit <slot>):");
-    for (slot, path, desc) in slots(home, cwd) {
-        let tag = if path.exists() {
-            "        "
-        } else {
-            " (new)  "
-        };
+    for row in rows(home, state_root, cwd) {
+        let tag = if row.exists { "        " } else { " (new)  " };
         out.line(vec![
             ("  ".into(), Style::default()),
-            (format!("{slot:<8}"), theme::accent()),
-            (format!("{tag}{}", path.display()), Style::default()),
+            (format!("{:<8}", row.slot.unwrap_or("")), theme::accent()),
+            (format!("{tag}{}", row.path.display()), Style::default()),
         ]);
         out.line(vec![
             ("    ".into(), Style::default()),
-            (desc.to_string(), theme::dim()),
+            (row.description.to_string(), theme::dim()),
         ]);
     }
     out
 }
 
-pub fn edit_target(home: Option<&Path>, cwd: &str, slot: &str) -> Result<PathBuf, &'static str> {
-    match slot {
-        "user" => home
-            .map(|h| h.join(".claude").join("CLAUDE.md"))
-            .ok_or("HOME not set"),
-        "project" | "local" if cwd.is_empty() => Err("no cwd"),
-        "project" => Ok(Path::new(cwd).join("CLAUDE.md")),
-        "local" => Ok(Path::new(cwd).join("CLAUDE.local.md")),
-        _ => Err("usage: /memory edit <user|project|local>"),
-    }
+pub fn edit_target(
+    home: Option<&Path>,
+    state_root: Option<&Path>,
+    cwd: &str,
+    slot: &str,
+) -> Result<PathBuf, &'static str> {
+    let layer = match slot {
+        "user" if home.is_none() && state_root.is_none() => return Err("HOME not set"),
+        "project" | "local" if cwd.is_empty() => return Err("no cwd"),
+        "user" => Layer::User,
+        "project" => Layer::Project,
+        "local" => Layer::Local,
+        _ => return Err("usage: /memory edit <user|project|local>"),
+    };
+    let chain = chain(home, state_root, cwd);
+    let loaded: Vec<bool> = chain.iter().map(|c| loaded(&c.path)).collect();
+    target_index(&chain, &loaded, layer)
+        .map(|i| chain[i].path.clone())
+        .ok_or("usage: /memory edit <user|project|local>")
 }
 
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
     let home = crate::kernel::home_dir();
     let cwd = state.info.cwd.clone();
     if args.is_empty() {
-        return listing(home.as_deref(), &cwd).push(state);
+        return listing(home.as_deref(), state.state_root.as_deref(), &cwd).push(state);
     }
     if let Some(rest) = args.strip_prefix("edit")
         && (rest.is_empty() || rest.starts_with([' ', '\t']))
     {
         let slot = rest.trim_matches([' ', '\t']);
-        let path = match edit_target(home.as_deref(), &cwd, slot) {
+        let path = match edit_target(home.as_deref(), state.state_root.as_deref(), &cwd, slot) {
             Ok(path) => path,
             Err(text) => {
                 state.push_result(text);
