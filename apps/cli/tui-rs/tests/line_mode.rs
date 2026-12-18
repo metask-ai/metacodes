@@ -761,3 +761,47 @@ fn escape_sequences_in_a_tool_name_reach_the_answer_queue_note_inert() {
     assert!(notes.contains("-> allowed"), "{notes:?}");
     assert_inert(&notes);
 }
+
+#[test]
+fn a_queued_answer_to_an_mcp_permission_names_the_server_and_the_tool() {
+    use metacodes_tui::app::dialog::Dialog;
+    use metacodes_tui::app::dialog::PermissionDialog;
+    use metacodes_tui::kernel::event::PermissionRequest;
+    use metacodes_tui::kernel::event::PermissionTool;
+    let request = |server: &str| PermissionRequest {
+        request_id: "perm_1".into(),
+        tool_call_id: "toolu_1".into(),
+        hard_to_undo: false,
+        tool: PermissionTool {
+            namespace: "mcp".into(),
+            name: "echo".into(),
+            binding: "11".repeat(32),
+            server: Some(server.into()),
+        },
+        policy_generation: 1,
+        arguments_json: "{}".into(),
+        responses: vec![PermissionChoice::AllowOnce, PermissionChoice::DenyOnce],
+        candidate: None,
+        reason: None,
+    };
+    let mut queue = AnswerQueue::parse("y\n");
+    let answered = queue.answer(&Dialog::Permission(Box::new(PermissionDialog::new(
+        request("plc"),
+        false,
+    ))));
+    assert_eq!(
+        answered.note.as_deref(),
+        Some("[Permission] mcp__plc__echo: queued answer 'y' -> allowed")
+    );
+    let answered = queue.answer(&Dialog::Permission(Box::new(PermissionDialog::new(
+        request("p\x1b]0;x\x07c"),
+        false,
+    ))));
+    let note = answered.note.expect("a note");
+    assert!(!note.contains('\x1b'), "{note:?}");
+    assert!(note.starts_with("[Permission] mcp__p"), "{note:?}");
+    assert!(
+        note.ends_with("__echo: answer queue used up -> denied"),
+        "{note:?}"
+    );
+}
