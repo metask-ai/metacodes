@@ -129,6 +129,26 @@ fn streamed_text_lands_in_one_assistant_cell_and_discarded_segments_vanish() {
     );
 }
 
+const MOVED_TO_CHAT: &str = "Metask serves GLM-5.3-Flash-Nice on Chat Completions, not Messages: this session now sends it to Chat Completions.";
+
+#[test]
+fn a_kernel_notification_is_shown_in_the_transcript_as_it_arrives() {
+    let mut d = driver(&format!(
+        "user q\nevent {}\nassistant 好\nend\n",
+        serde_json::json!({ "notification": { "message": MOVED_TO_CHAT } })
+    ));
+    d.advance(2);
+    assert_eq!(last(&d), (CellKind::Warning, MOVED_TO_CHAT.into()));
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    let shown = d.rows().join("\n");
+    assert!(
+        shown.contains("Metask serves GLM-5.3-Flash-Nice on Chat"),
+        "{shown}"
+    );
+    assert!(shown.contains("好"), "{shown}");
+}
+
 #[test]
 fn thinking_shows_live_then_collapses_when_the_answer_starts() {
     let mut d = driver("user q\nthink 先想想\nthink \\n再想想\nassistant 答\n");

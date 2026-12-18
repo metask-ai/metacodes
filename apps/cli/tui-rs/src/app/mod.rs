@@ -1881,6 +1881,9 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
                 return Vec::new();
             }
         }
+        CoreEvent::Notification(n) => {
+            state.transcript.push(CellKind::Warning, &n.message);
+        }
         CoreEvent::AutoCompact(c) => {
             let text = if c.cause.starts_with("context_window_exceeded") {
                 format!(

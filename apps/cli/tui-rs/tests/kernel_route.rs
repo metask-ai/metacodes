@@ -3415,3 +3415,195 @@ fn a_chat_only_metask_model_chosen_in_the_sign_in_chooser_is_stored_and_sent_to_
         }
     });
 }
+
+const STALE_MESSAGES_LISTING: &str = r#"{"data":[{"id":"GLM-5.3-Flash-Nice","max_tokens":2048,"max_input_tokens":204798,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":false}}}},{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}]}"#;
+const UNSUPPORTED_MESSAGES: &str = r#"{"error":{"code":"unsupported_endpoint","message":"model GLM-5.3-Flash-Nice is not served on /v1/messages","type":"invalid_request_error"}}"#;
+
+fn moved_to_chat_completions() -> Started {
+    moved_to_chat_completions_after(|_| {})
+}
+
+fn moved_to_chat_completions_after(before_the_turn: impl FnOnce(&mut Started)) -> Started {
+    let mut boot = Boot::new();
+    let current = chat_only_listings()[0].1.clone();
+    let mut script = vec![
+        Step::Json(STALE_MESSAGES_LISTING.into()),
+        Step::Status(400, UNSUPPORTED_MESSAGES.into()),
+        Step::Json(current),
+    ];
+    script.extend(vec![Step::Text("ok".into()); 8]);
+    boot.provider = MockProvider::start(script);
+    let session = signed_in_to(&boot.provider).to_string();
+    let mut s = boot
+        .file("oauth/metask.json", &session)
+        .file(
+            "auth.json",
+            &json!({ "selected_model": FLASH_NICE }).to_string(),
+        )
+        .start();
+    refresh(&mut s);
+    let mut s = restart_cold(s);
+    let route = s.kernel().route_summary().expect("route");
+    assert!(route.endpoint.ends_with("/v1/messages"), "{route:?}");
+    before_the_turn(&mut s);
+    s.kernel().run_input("hello").expect("run");
+    s.inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+    let paths: Vec<String> = s
+        .boot
+        .provider
+        .seen()
+        .iter()
+        .map(|h| h.path.clone())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/v1/models",
+            "/v1/messages",
+            "/v1/models",
+            "/v1/chat/completions"
+        ],
+        "{paths:?}"
+    );
+    s
+}
+
+fn moved_notices(s: &Started) -> Vec<String> {
+    s.inbox
+        .seen
+        .iter()
+        .filter_map(|m| match m {
+            KernelMsg::Event(metacodes_tui::kernel::CoreEvent::Notification(n)) => {
+                Some(n.message.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn expect_moved_turn(s: &mut Started, token: &str, case: &str) {
+    let (head, body) = s.first_request();
+    assert_eq!(head.path, "/v1/chat/completions", "{case}");
+    assert_eq!(body["model"], FLASH_NICE, "{case}");
+    assert!(carries(&head, token), "{case}: {head:?}");
+    assert_eq!(messages_requests(&s.boot.provider), 1, "{case}");
+}
+
+#[test]
+fn a_metask_route_the_kernel_moves_to_chat_completions_is_announced_and_followed() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions();
+        let notices = moved_notices(&s);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("Chat Completions, not Messages"),
+            "{notices:?}"
+        );
+        assert!(s.kernel().run_finished(), "the TUI follows the moved route");
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.model, FLASH_NICE);
+        assert!(
+            route.endpoint.ends_with("/v1/chat/completions"),
+            "{route:?}"
+        );
+        let bound: Value =
+            serde_json::from_str(&metacodes_tui::app::calls::bound_route(s.kernel())).unwrap();
+        assert!(
+            bound["endpoint"]
+                .as_str()
+                .is_some_and(|e| e.ends_with("/v1/chat/completions")),
+            "{bound}"
+        );
+        assert!(!s.kernel().run_finished(), "the route is followed once");
+        expect_moved_turn(&mut s, "tok-session-8888", "next turn");
+    });
+}
+
+#[test]
+fn a_new_session_after_the_move_to_chat_completions_starts_on_chat_completions() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions();
+        s.kernel().run_finished();
+        s.kernel().new_session().expect("new session");
+        expect_moved_turn(&mut s, "tok-session-8888", "new session");
+    });
+}
+
+#[test]
+fn a_renewed_sign_in_after_the_move_to_chat_completions_stays_on_chat_completions() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions();
+        s.kernel().run_finished();
+        let mut renewed = signed_in_to(&s.boot.provider);
+        renewed["access_token"] = json!("tok-renewed-1212");
+        write(
+            &s.boot.sandbox.state.join("oauth/metask.json"),
+            &renewed.to_string(),
+        );
+        expect_moved_turn(&mut s, "tok-renewed-1212", "renewed sign-in");
+    });
+}
+
+#[test]
+fn a_model_used_for_one_turn_after_the_move_goes_back_to_chat_completions() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions();
+        s.kernel().run_finished();
+        let offer = s
+            .offers("metask")
+            .into_iter()
+            .find(|o| o["model"] == "glm-5.3" && o["protocol"] == "anthropic_messages")
+            .expect("glm-5.3 on Messages");
+        let mut commit = pick(&offer);
+        commit.scope = Scope::Once;
+        s.kernel().select_offer(&commit).expect("select once");
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/messages");
+        assert_eq!(body["model"], "glm-5.3");
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions", "{head:?}");
+        assert_eq!(body["model"], FLASH_NICE);
+        assert_eq!(messages_requests(&s.boot.provider), 2);
+    });
+}
+
+#[test]
+fn an_effort_used_for_the_turn_that_moved_to_chat_completions_goes_back_on_chat_completions() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions_after(|s| {
+            let offer = s
+                .offers("metask")
+                .into_iter()
+                .find(|o| o["model"] == FLASH_NICE)
+                .expect("the stale Messages offer");
+            assert_eq!(offer["protocol"], "anthropic_messages");
+            let mut commit = pick(&offer);
+            commit.scope = Scope::Once;
+            commit.controls = vec![("reasoning_effort".into(), "low".into())];
+            s.kernel().select_offer(&commit).expect("select once");
+        });
+        assert!(s.kernel().run_finished());
+        let route = s.kernel().route_summary().expect("route");
+        assert!(
+            route.endpoint.ends_with("/v1/chat/completions"),
+            "{route:?}"
+        );
+        assert_eq!(route.effort, None);
+        expect_moved_turn(&mut s, "tok-session-8888", "after the one turn");
+    });
+}

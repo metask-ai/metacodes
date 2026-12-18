@@ -587,6 +587,7 @@ struct Bridge {
     session_id: Mutex<Option<String>>,
     aborting: AtomicBool,
     abandoned: Mutex<AbandonedNotice>,
+    notified: AtomicBool,
 }
 
 impl Bridge {
@@ -636,6 +637,9 @@ unsafe extern "C" fn on_event(
             return;
         };
         if let Ok(event) = CoreEvent::decode(text) {
+            if matches!(event, CoreEvent::Notification(_)) {
+                bridge.notified.store(true, Ordering::SeqCst);
+            }
             (bridge.sink)(KernelMsg::Event(event));
         }
     }));
@@ -822,6 +826,7 @@ impl RealKernel {
             session_id: Mutex::new(None),
             aborting: AtomicBool::new(false),
             abandoned: Mutex::new(AbandonedNotice::default()),
+            notified: AtomicBool::new(false),
         });
         let mut kernel = RealKernel {
             api,
@@ -1209,14 +1214,71 @@ impl RealKernel {
     }
 
     fn settle_once(&mut self) -> bool {
+        let followed = self.follow_chat_completions_move();
         if self.is_running() || !self.once.as_ref().is_some_and(|o| o.used) {
-            return false;
+            return followed;
         }
         let Some(once) = self.once.take() else {
-            return false;
+            return followed;
         };
         self.join_worker();
-        self.switch_route(once.previous).is_ok()
+        self.switch_route(once.previous).is_ok() || followed
+    }
+
+    fn follow_chat_completions_move(&mut self) -> bool {
+        if self.is_running() || !self.bridge.notified.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        self.join_worker();
+        let Some(current) = self
+            .config
+            .route
+            .as_ref()
+            .filter(|route| {
+                route.provider == crate::route::start::METASK
+                    && route.protocol == "anthropic_messages"
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(offer_id) = self.chat_completions_offer(&current) else {
+            return false;
+        };
+        let Ok(moved) = self.route_for(None, Some(&offer_id), None, current.effort.clone()) else {
+            return false;
+        };
+        if let Some(once) = self.once.as_mut()
+            && once.previous.provider == current.provider
+            && once.previous.model == current.model
+            && once.previous.protocol == current.protocol
+        {
+            once.previous = crate::route::Route {
+                effort: once.previous.effort.clone(),
+                ..moved.clone()
+            };
+        }
+        self.config.route = Some(moved);
+        let _ = self.apply_route();
+        self.note_failure_route();
+        true
+    }
+
+    fn chat_completions_offer(&mut self, current: &crate::route::Route) -> Option<String> {
+        use crate::route::catalog::Catalog;
+        let request = serde_json::json!({ "provider": current.provider }).to_string();
+        let offers = crate::route::catalog::parse_offers(&self.offers(&request).ok()?);
+        let model: Vec<_> = offers
+            .iter()
+            .filter(|o| o.provider == current.provider && o.model == current.model)
+            .collect();
+        if model.iter().any(|o| o.protocol == "anthropic_messages") {
+            return None;
+        }
+        match model.as_slice() {
+            [only] if only.protocol == "openai_chat" => Some(only.offer_id.clone()),
+            _ => None,
+        }
     }
 
     fn switch_route(&mut self, route: crate::route::Route) -> Result<(), String> {
