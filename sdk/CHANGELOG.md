@@ -31,7 +31,13 @@ empty `### Migration`.
 - Node: a tool handler gets a second argument, the context `{ sessionId,
   runId, jobId }`. The Session option `backgroundHostTools` defaults to
   `true`. `session.close()` answers the Host calls still waiting for a handler
-  with `session closing` before it destroys the Session.
+  with `session closing` before it destroys the Session, and only once AgentCore
+  has admitted the close.
+- A `destroy` or `stop_all` that AgentCore admits calls `on_event` with the
+  null-context JSON `{"background_host_calls_closing":{"reason":"destroy"}}` (or
+  `"stop_background"`) on the calling thread, after it aborts the background jobs
+  and before it waits for their threads. A refused call sends nothing. See the
+  binary ABI document, the sub-agents section.
 
 ### Changed
 
@@ -42,6 +48,9 @@ empty `### Migration`.
 
 ### Migration
 
+- A Host whose callback thread blocks until `destroy` or `stop_all` returns
+  answers its pending background Host calls on `background_host_calls_closing`.
+  The C, Python and Rust SDKs need no change.
 - A Host that loads the library from a metacodes install
   (`~/.local/opt/metacodes/sdk/agentcore`, found by default by the Node and
   Python SDKs) sets `METACODES_AGENTCORE_LIB` or `METACODES_AGENTCORE_SDK` to

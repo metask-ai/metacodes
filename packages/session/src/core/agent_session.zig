@@ -374,6 +374,13 @@ pub const HostStreamExecuteError = tool_catalog.HostStreamExecuteError;
 pub const HostStreamMediaType = @import("metacodes-coding").core.tool_result.MediaType;
 pub const RunIdentity = tool_catalog.RunIdentity;
 pub const HostRunIdentity = tool_catalog.HostRunIdentity;
+
+pub const ClosingReason = enum { destroy, stop_background };
+
+pub const ClosingHook = struct {
+    ctx: *anyopaque,
+    notify: *const fn (ctx: *anyopaque, reason: ClosingReason) void,
+};
 pub const StaticPlugin = plugin_runtime.StaticPlugin;
 pub const CoreProfile = first_party_plugins.Profile;
 pub const ProcessPlugin = plugin_runtime.PackageSource;
@@ -2118,6 +2125,7 @@ pub const AgentSession = struct {
     /// Host tool 身份锚点(SessionConfig.host_identity_ctx,core 只透传)。
     host_identity_ctx: ?*anyopaque = null,
     background_host_tools: bool = false,
+    closing_hook: ?ClosingHook = null,
     /// The validated prompt profile every Run renders from (#184). Replaced
     /// only by `setPromptProfile` while idle.
     prompt_profile: prompt_sections.OwnedProfile = .{},
@@ -2832,6 +2840,14 @@ pub const AgentSession = struct {
         return registry.runningCount() != 0;
     }
 
+    fn noteClosing(self: *AgentSession, reason: ClosingReason) void {
+        const running = if (self.agent_jobs) |*registry| registry.runningCount() != 0 else false;
+        if (self.agent_jobs) |*registry| _ = registry.abortAllRunning();
+        if (running) {
+            if (self.closing_hook) |hook| hook.notify(hook.ctx, reason);
+        }
+    }
+
     pub fn stopBackgroundWork(self: *AgentSession) LifecycleError!void {
         self.mutex.lock();
         if (self.in_flight_provider_cancels != 0) {
@@ -2856,6 +2872,7 @@ pub const AgentSession = struct {
             self.state = previous;
             self.mutex.unlock();
         }
+        self.noteClosing(.stop_background);
         if (self.agent_jobs) |*registry| registry.stop();
         if (self.swarm) |*swarm| swarm.detachTeam();
         if (self.jobs) |*registry| _ = registry.killAll();
@@ -2892,6 +2909,7 @@ pub const AgentSession = struct {
         const runtime = self.runtime;
         const sid = self.session_id;
         const lender = self.permission_lender;
+        self.noteClosing(.destroy);
         if (self.agent_jobs) |*registry| registry.deinit();
         if (self.swarm) |*s| s.deinit();
         if (self.swarm_self_name) |n| allocator.free(n);
@@ -5897,6 +5915,29 @@ const SecretFreeObserver = struct {
         self.backing.rawFree(memory, alignment, ret_addr);
     }
 };
+
+test "a refused destroy and an admitted destroy without a background job both notify no closing hook" {
+    const runtime = try createTestRuntime(std.testing.allocator);
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer std.testing.allocator.free(cwd);
+    const self = try createTestSession(runtime, .default, cwd);
+    var notices: u32 = 0;
+    const Counter = struct {
+        fn notify(raw: *anyopaque, reason: ClosingReason) void {
+            const count: *u32 = @ptrCast(@alignCast(raw));
+            std.debug.assert(reason == .destroy);
+            count.* += 1;
+        }
+    };
+    self.closing_hook = .{ .ctx = &notices, .notify = Counter.notify };
+    self.state = .running;
+    try std.testing.expectError(error.SessionBusy, self.destroy());
+    try std.testing.expectEqual(@as(u32, 0), notices);
+    self.state = .idle;
+    try self.destroy();
+    try std.testing.expectEqual(@as(u32, 0), notices);
+}
 
 test "AgentSession erases each replaced credential when it is replaced and the last one at destroy" {
     // 1009, 1013 and 1019 bytes: lengths no path, catalog entry or buffer shares (#70).

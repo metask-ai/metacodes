@@ -1057,6 +1057,16 @@ fn encodePublicEventJson(
 }
 
 const AbiSession = struct {
+    fn notifyClosing(raw: *anyopaque, reason: core.agent_session.ClosingReason) void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        const callback = self.callbacks.on_event orelse return;
+        const json = switch (reason) {
+            .destroy => "{\"background_host_calls_closing\":{\"reason\":\"destroy\"}}",
+            .stop_background => "{\"background_host_calls_closing\":{\"reason\":\"stop_background\"}}",
+        };
+        _ = callback(self.callbacks.ctx, null, view(json));
+    }
+
     fn constraintFailed(raw: *anyopaque) void {
         const self: *AbiSession = @ptrCast(@alignCast(raw));
         self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
@@ -8345,6 +8355,7 @@ fn buildAbiSession(
     else
         try runtime.core_runtime.createSession(core_config);
     self.lifecycle_session = self.core_session;
+    self.core_session.closing_hook = .{ .ctx = self, .notify = AbiSession.notifyClosing };
     errdefer self.core_session.destroy() catch unreachable;
     self.syncMetaskCatalog(true);
     if (config.initial_goal) |initial| {

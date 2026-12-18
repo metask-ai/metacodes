@@ -599,6 +599,12 @@ metacodes-core.agent_session.HostRunIdentity.job_id: ?[]const u8 = null
 metacodes-core.agent_session.HostRunIdentity.session_tools: ?ToolDispatcher = null
 metacodes-core.agent_session.HostRunIdentity.background_host_tools: bool = false
 metacodes-core.agent_session.HostRunIdentity.hostMeta: fn hostMeta(self: HostRunIdentity, name: []const u8) ?ToolMeta
+metacodes-core.agent_session.ClosingReason: enum
+metacodes-core.agent_session.ClosingReason.destroy
+metacodes-core.agent_session.ClosingReason.stop_background
+metacodes-core.agent_session.ClosingHook: struct
+metacodes-core.agent_session.ClosingHook.ctx: *anyopaque
+metacodes-core.agent_session.ClosingHook.notify: *const fn (ctx: *anyopaque, reason: ClosingReason) void
 metacodes-core.agent_session.StaticPlugin = metacodes-core.plugin.runtime.StaticPlugin
 metacodes-core.agent_session.CoreProfile = metacodes-core.plugin.first_party.Profile
 metacodes-core.agent_session.ProcessPlugin = metacodes-core.plugin.runtime.PackageSource
@@ -905,6 +911,7 @@ metacodes-core.agent_session.AgentSession.host_ui_requester: ?UiRequester
 metacodes-core.agent_session.AgentSession.host_run_ui_requester: ?AgentSessionUiRequester
 metacodes-core.agent_session.AgentSession.host_identity_ctx: ?*anyopaque = null
 metacodes-core.agent_session.AgentSession.background_host_tools: bool = false
+metacodes-core.agent_session.AgentSession.closing_hook: ?ClosingHook = null
 metacodes-core.agent_session.AgentSession.prompt_profile: prompt_sections.OwnedProfile = .{}
 metacodes-core.agent_session.AgentSession.last_prompt_manifest: ?prompt_sections.OwnedManifest = null
 metacodes-core.agent_session.AgentSession.goal_state: goal_mod.State

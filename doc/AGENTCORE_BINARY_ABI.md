@@ -4419,6 +4419,23 @@ in `jobs->list` across `set_model` and a route change, and the next one runs on
 the new model and route. Destroying the Session stops every sub-agent it
 started.
 
+A `destroy` or `stop_all` that AgentCore admits sends a closing notice before it
+waits for the background jobs' threads. Once the Session is admitted and its
+background jobs are aborted, AgentCore calls the Session's `on_event` on the
+thread that made the call, with a null `RunContextV1` and the JSON
+`{"background_host_calls_closing":{"reason":"destroy"}}` (or
+`{"background_host_calls_closing":{"reason":"stop_background"}}` for `stop_all`).
+A refused call notifies nothing, so no pending call is answered by a refused
+request. The notice is the last point at which a Host can answer its
+pending background Host calls: the wait for the job threads cannot finish while a
+callback is still blocked, so a Host whose callback thread waits for that wait to
+end (a JavaScript thread blocked inside `destroy`, for example) must answer those
+calls in `on_event` on this notice. The Node addon does that on the calling
+thread and refuses later calls with `session closing`; a Host with no such calls
+ignores the notice, and the C, Python and Rust SDKs need no change. The notice is
+a Host-visible event, so Hosts that switch on the extended events see it as an
+ordinary unknown event kind.
+
 ### Knowledge graph
 
 The `kg` table reads the project's TinyKG through the same client the CLI

@@ -391,6 +391,7 @@ static napi_value make_string(napi_env env, const owned_t *bytes) {
 /* ---------- Runtime ---------- */
 
 struct runtime_s;
+struct session_s;
 
 typedef struct {
     struct runtime_s *runtime;
@@ -406,6 +407,7 @@ typedef struct runtime_s {
     int destroyed;
     mutex_t host_mutex;
     host_call_t *host_calls;
+    struct session_s *sessions;
 } runtime_t;
 
 static void host_calls_unlink(runtime_t *runtime, host_call_t *call) {
@@ -419,15 +421,12 @@ static void host_calls_unlink(runtime_t *runtime, host_call_t *call) {
     mutex_unlock(&runtime->host_mutex);
 }
 
-static metask_agentcore_session *handler_session = NULL;
+static _Thread_local metask_agentcore_session *handler_session = NULL;
 
-static void host_calls_fail_session(runtime_t *runtime, metask_agentcore_session *session, const char *reason) {
-    mutex_lock(&runtime->host_mutex);
-    for (host_call_t *call = runtime->host_calls; call != NULL; call = call->next) {
-        if (call->session == session) pending_finish(&call->pending, METASK_AGENTCORE_HOST_FAILED, copy_bytes(reason, strlen(reason)));
-    }
-    mutex_unlock(&runtime->host_mutex);
-}
+static const char *host_session_closing_locked(runtime_t *runtime, metask_agentcore_session *session);
+
+#define CLOSING_NOTICE_DESTROY "{\"background_host_calls_closing\":{\"reason\":\"destroy\"}}"
+#define CLOSING_NOTICE_STOP "{\"background_host_calls_closing\":{\"reason\":\"stop_background\"}}"
 
 static int refuse_inside_handler(napi_env env, metask_agentcore_session *session) {
     if (handler_session != session) return 0;
@@ -456,10 +455,23 @@ static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *r
     host_call_retain(call);
     message->tool_index = tool->index;
     mutex_lock(&runtime->host_mutex);
-    call->next = runtime->host_calls;
-    runtime->host_calls = call;
-    call->linked = 1;
+    const char *closing = host_session_closing_locked(runtime, run->session);
+    if (closing == NULL) {
+        call->next = runtime->host_calls;
+        runtime->host_calls = call;
+        call->linked = 1;
+    }
     mutex_unlock(&runtime->host_mutex);
+    if (closing != NULL) {
+        free(message->data.ptr);
+        free(message);
+        host_call_release(call);
+        host_call_release(call);
+        owned_t answer = copy_bytes(closing, strlen(closing));
+        out->ptr = answer.ptr;
+        out->len = answer.len;
+        return METASK_AGENTCORE_HOST_FAILED;
+    }
     if (napi_call_threadsafe_function(runtime->tsfn, message, napi_tsfn_blocking) != napi_ok) {
         free(message->data.ptr);
         host_call_release(call);
@@ -744,7 +756,7 @@ static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
 
 /* ---------- Session ---------- */
 
-typedef struct {
+typedef struct session_s {
     metask_agentcore_session *handle;
     struct runtime_s *runtime;
     napi_threadsafe_function tsfn;
@@ -762,7 +774,52 @@ typedef struct {
     atomic_ullong abort_sent_run_id;
     int hold_run_thread;
     uint64_t held_admitted_run_id;
+    struct session_s *next_registered;
+    int closing_reason;
 } session_t;
+
+static const char *host_session_closing_locked(runtime_t *runtime, metask_agentcore_session *session) {
+    for (session_t *candidate = runtime->sessions; candidate != NULL; candidate = candidate->next_registered) {
+        if (candidate->handle != session) continue;
+        if (candidate->closing_reason == 1) return "session closing";
+        if (candidate->closing_reason == 2) return "background jobs stopped";
+        return NULL;
+    }
+    return NULL;
+}
+
+static void session_register(runtime_t *runtime, session_t *session) {
+    mutex_lock(&runtime->host_mutex);
+    session->next_registered = runtime->sessions;
+    runtime->sessions = session;
+    mutex_unlock(&runtime->host_mutex);
+}
+
+static void session_unregister(runtime_t *runtime, session_t *session) {
+    mutex_lock(&runtime->host_mutex);
+    session_t **link = &runtime->sessions;
+    while (*link != NULL && *link != session) link = &(*link)->next_registered;
+    if (*link == session) *link = session->next_registered;
+    session->next_registered = NULL;
+    mutex_unlock(&runtime->host_mutex);
+}
+
+static void session_set_closing(runtime_t *runtime, session_t *session, int reason) {
+    mutex_lock(&runtime->host_mutex);
+    session->closing_reason = reason;
+    mutex_unlock(&runtime->host_mutex);
+}
+
+static void session_closing_notice(session_t *session, int reason) {
+    runtime_t *runtime = session->runtime;
+    const char *text = reason == 1 ? "session closing" : "background jobs stopped";
+    mutex_lock(&runtime->host_mutex);
+    session->closing_reason = reason;
+    for (host_call_t *call = runtime->host_calls; call != NULL; call = call->next) {
+        if (call->session == session->handle) pending_finish(&call->pending, METASK_AGENTCORE_HOST_FAILED, copy_bytes(text, strlen(text)));
+    }
+    mutex_unlock(&runtime->host_mutex);
+}
 
 typedef struct {
     session_t *session;
@@ -863,6 +920,16 @@ static void run_thread_hold(session_t *session, uint32_t stage) {
 static uint32_t session_on_event(void *ctx, const metask_agentcore_run_context_v1 *run,
                                  metask_agentcore_bytes_view_v1 event_json) {
     session_t *session = (session_t *)ctx;
+    if (run == NULL && event_json.len == sizeof(CLOSING_NOTICE_DESTROY) - 1 &&
+        memcmp(event_json.ptr, CLOSING_NOTICE_DESTROY, event_json.len) == 0) {
+        session_closing_notice(session, 1);
+        return METASK_AGENTCORE_EVENT_CONTINUE;
+    }
+    if (run == NULL && event_json.len == sizeof(CLOSING_NOTICE_STOP) - 1 &&
+        memcmp(event_json.ptr, CLOSING_NOTICE_STOP, event_json.len) == 0) {
+        session_closing_notice(session, 2);
+        return METASK_AGENTCORE_EVENT_CONTINUE;
+    }
     if (session->hold_run_thread && run != NULL && run->session == session->handle &&
         run->run_id == session->run_id && session->held_admitted_run_id != run->run_id) {
         session->held_admitted_run_id = run->run_id;
@@ -1186,6 +1253,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         goto done;
     }
     g_api->buffer_release(&diagnostic);
+    session_register(runtime, session);
     napi_create_external(env, session, session_finalize, NULL, &external);
 
 done:
@@ -1621,9 +1689,9 @@ static napi_value session_stop_background(napi_env env, napi_callback_info info)
         return NULL;
     }
     if (refuse_inside_handler(env, session->handle)) return NULL;
-    host_calls_fail_session(session->runtime, session->handle, "background jobs stopped");
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->jobs->stop_all(session->handle, &diagnostic);
+    session_set_closing(session->runtime, session, 0);
     if (status != METASK_AGENTCORE_STATUS_OK) {
         throw_status(env, "jobs.stop_all", status, &diagnostic);
         return NULL;
@@ -1749,7 +1817,6 @@ static napi_value session_destroy(napi_env env, napi_callback_info info) {
         return NULL;
     }
     if (refuse_inside_handler(env, session->handle)) return NULL;
-    host_calls_fail_session(session->runtime, session->handle, "session closing");
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->session->destroy(session->handle, &diagnostic);
     if (status != METASK_AGENTCORE_STATUS_OK) {
@@ -1757,6 +1824,7 @@ static napi_value session_destroy(napi_env env, napi_callback_info info) {
         return NULL;
     }
     g_api->buffer_release(&diagnostic);
+    session_unregister(session->runtime, session);
     session->destroyed = 1;
     session->handle = NULL;
     napi_release_threadsafe_function(session->tsfn, napi_tsfn_release);
@@ -1785,8 +1853,10 @@ static void lifecycle_complete(napi_env env, napi_status completion, void *raw) 
     lifecycle_work_t *work = (lifecycle_work_t *)raw;
     work->session->running = 0;
     work->session->lifecycle_active = 0;
+    if (!work->destroy) session_set_closing(work->session->runtime, work->session, 0);
     if (completion == napi_ok && work->status == METASK_AGENTCORE_STATUS_OK) {
         if (work->destroy) {
+            session_unregister(work->session->runtime, work->session);
             work->session->destroyed = 1;
             work->session->handle = NULL;
             napi_release_threadsafe_function(work->session->tsfn, napi_tsfn_release);
