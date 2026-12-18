@@ -21,6 +21,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`metacodes-tui` no longer runs another `/goal run` turn while a scheduled
+  wakeup is pending:** when a turn ended with a wakeup scheduled (the model
+  asked to be woken later), the loop started its next continuation at once
+  instead of waiting, as the built-in Zig interface did. The loop now says
+  `[loop continuation waits for the scheduled wakeup]`, keeps its remaining
+  count, and continues after the wakeup's own turn ends.
 - **`metacodes-tui` keeps the order of an ASCII character followed at once by
   Chinese or other non-ASCII text:** in a fast stream of key events, such as
   an input method committing several characters or a terminal that delivers

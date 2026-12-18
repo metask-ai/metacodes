@@ -8,7 +8,9 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
+use metacodes_tui::app::goal::LOOP_WAITS_FOR_WAKEUP;
 use metacodes_tui::app::goal::WAKEUP_CANCELLED;
+use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::ScheduledWakeup;
 use metacodes_tui::kernel::Wakeup;
 use metacodes_tui::kernel::wakeup_in;
@@ -234,4 +236,43 @@ fn a_listing_without_the_wakeup_mark_or_with_two_wakeups_is_refused() {
     ]}"#;
     assert_eq!(wakeup_in(two), Err("InvalidResponse".to_string()));
     assert_eq!(wakeup_in("not json"), Err("InvalidResponse".to_string()));
+}
+
+#[test]
+fn loop_continuation_waits_while_a_wakeup_is_scheduled() {
+    let mut d = driver(
+        "assistant step\nend\nawait-input\nassistant step\nend\nawait-input\nassistant step\nend\n",
+    );
+    send(&mut d, "/goal set Ship");
+    send(&mut d, "/goal run 3");
+    assert!(d.state.is_generating());
+    assert_eq!(continuations(&d), 1);
+    d.kernel.wakeup = scheduled("wake-1");
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    assert_eq!(continuations(&d), 1);
+    assert_eq!(d.state.loop_remaining, Some(2));
+    assert_eq!(
+        cells(&d).last().unwrap(),
+        &(CellKind::ResultDim, LOOP_WAITS_FOR_WAKEUP.to_string())
+    );
+
+    d.kernel.wakeup = Ok(Wakeup::Absent);
+    d.kernel.due = vec!["wake up".into()];
+    d.state.cron_poll = true;
+    later(&mut d);
+    assert!(d.state.is_generating());
+    assert_eq!(continuations(&d), 1);
+    d.advance(2);
+    assert_eq!(continuations(&d), 2);
+    assert!(d.state.is_generating());
+    assert_eq!(d.state.loop_remaining, Some(1));
+}
+
+fn continuations(d: &Driver) -> usize {
+    d.kernel
+        .calls
+        .iter()
+        .filter(|c| **c == Call::GoalContinue)
+        .count()
 }

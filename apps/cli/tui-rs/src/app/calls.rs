@@ -84,6 +84,14 @@ impl Ask {
 }
 
 pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
+    if matches!(ask, Ask::GoalContinue)
+        && let Ok(crate::kernel::Wakeup::Pending(_)) = kernel.pending_wakeup()
+    {
+        return Event::KernelReply {
+            ask,
+            result: Err(super::goal::WAKEUP_HOLDS_LOOP.to_string()),
+        };
+    }
     if let Ask::Mode(Some(mode)) = &ask {
         let result = kernel
             .set_permission_mode(mode)
@@ -626,6 +634,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 state.start_generating();
                 vec![Effect::RedrawNow]
             }
+            Err(err) if err == super::goal::WAKEUP_HOLDS_LOOP => super::goal::held_by_wakeup(state),
             Err(_) => {
                 state.loop_remaining = None;
                 Vec::new()
