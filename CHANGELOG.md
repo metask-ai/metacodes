@@ -46,6 +46,13 @@ status, compatibility boundaries, and entry points are defined by
   `CLAUDE.local.md` in each of them. `/memory edit project` and
   `/memory edit user` open the file that is there, such as `AGENTS.md`, and
   create `CLAUDE.md` only when there is none.
+- **`metacodes-tui` takes Ctrl+[ as Esc in terminals that report keys
+  with the Kitty keyboard protocol or xterm's modified-key form:** in such a
+  terminal Ctrl+[ arrives as `CSI 91;5u` or `CSI 27;5;91~` and did nothing,
+  so it neither cleared the prompt, stopped a reply nor closed a menu or
+  dialog. It now does everything Esc does, as the built-in Zig interface
+  did. Plain `[` and `[` with Shift, Alt or a second modifier keep their
+  current behavior.
 - **A session resumed in `metacodes-tui` shows its shell commands and
   thinking:** `--resume <id>` and `/resume <id>` replayed a recorded `!cmd`
   as `[shell] $ <cmd>` followed by its raw `metacodes.bash-result.v2` JSON
