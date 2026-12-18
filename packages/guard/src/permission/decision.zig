@@ -242,7 +242,7 @@ pub fn checkClassified(
             log.debug("permission", "active skill '{s}' disallowed tool={s}", .{ as.skill_name, tool_name });
             return resolveImported(ctx, tool_name, args, .active_skill_deny);
         }
-        if (as.isAllowed(tool_name, args)) {
+        if (as.isAllowed(tool_name, args) and commandCredentialClass(ctx, tool_name, args) != .writes_secret) {
             log.debug("permission", "active skill '{s}' allowed tool={s}", .{ as.skill_name, tool_name });
             return resolveImported(ctx, tool_name, args, .active_skill_allow);
         }
@@ -1398,5 +1398,22 @@ test "#1558 a link named with a colon into .git asks for a new file in a new dir
         const ctx = Context{ .mode = mode, .match_ctx = .{ .cwd = root, .project_root = root, .home = "/home/u" }, .path_check_allocator = a };
         try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"link:/new-dir/pre-commit\",\"content\":\"x\"}" });
         try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/new.txt\",\"content\":\"x\"}" });
+    }
+}
+
+test "a credential-to-file write asks over an active skill's allow and over a session allow, in every mode" {
+    const PolicyFrame = @import("../skills/runtime/policy_frame.zig").PolicyFrame;
+    const tools = [_][]const u8{ "Read", "Bash" };
+    const root = try PolicyFrame.createRoot(std.testing.allocator, &tools, .unrestricted, .default, .{ .alloc = std.testing.allocator });
+    defer root.release();
+    const child = try PolicyFrame.derive(root, &.{ "Read", "Bash" }, &.{});
+    defer child.release();
+    const active = @import("../skills/active.zig").ActiveSkillState.borrowFromPolicyFrame("reader", child);
+    var memory = SessionRules{};
+    memory.rememberAllow("Bash");
+    const write = "{\"command\":\"security find-generic-password -s x -w > pw.txt\"}";
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
+        try std.testing.expectEqual(Decision.ask, check(&.{ .mode = mode, .active_skill = &active }, "Bash", write));
+        try std.testing.expectEqual(Decision.ask, check(&.{ .mode = mode, .session_rules = &memory }, "Bash", write));
     }
 }

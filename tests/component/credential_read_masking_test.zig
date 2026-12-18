@@ -122,7 +122,30 @@ const Captured = struct {
     }
 };
 
+const Approver = struct {
+    calls: usize = 0,
+    choice: cc.ui_request.PermissionChoice,
+
+    fn request(
+        raw: *anyopaque,
+        _: cc.ui_request.SessionId,
+        _: std.mem.Allocator,
+        req: *const cc.ui_request.UiRequest,
+        out: *cc.ui_request.UiResponse,
+    ) anyerror!cc.ui_request.RequestOutcome {
+        const self: *Approver = @ptrCast(@alignCast(raw));
+        if (req.* != .permission) return .unavailable;
+        self.calls += 1;
+        out.* = .{ .permission = self.choice };
+        return .answered;
+    }
+};
+
 fn runBash(a: std.mem.Allocator, command: []const u8, mode: Mode) !Captured {
+    return runBashWith(a, command, mode, null);
+}
+
+fn runBashWith(a: std.mem.Allocator, command: []const u8, mode: Mode, approver: ?*Approver) !Captured {
     const first = try toolUseMessage(a, command);
     defer a.free(first);
     const responses = [_][]const u8{ first, FINAL_SSE };
@@ -142,7 +165,8 @@ fn runBash(a: std.mem.Allocator, command: []const u8, mode: Mode) !Captured {
     defer jobs.deinit();
     var options: cc.agent_loop.Options = .{ .emit_tool_cards = true };
     options.jobs = &jobs;
-    const permission = cc.permission.createContext(mode, a);
+    var permission = cc.permission.createContext(mode, a);
+    if (approver) |answer| permission.ui_requester = .{ .ctx = answer, .requestFn = Approver.request };
 
     var results = ToolResults{ .allocator = a };
     defer results.deinit();
@@ -356,4 +380,100 @@ test "L2 credential read on Windows: a PowerShell credential cmdlet's output is 
     const result = try cc.tools_bash.execute(&ctx, "{\"command\":\"Get-StoredCredential -Target example -AsPlainText\"}");
     defer a.free(result);
     try std.testing.expect(std.mem.startsWith(u8, result, NOTE));
+}
+
+test "L2 credential-to-file write approved in full access runs once and keeps its output out of the run" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try env.tmp.dir.createDirPath(std.testing.io, "out");
+    const command = try std.fmt.allocPrint(a, "security find-generic-password -s example -w > {s}/out/pw.txt", .{env.jobs_root});
+    defer a.free(command);
+    var approver = Approver{ .choice = .allow_once };
+    var got = try runBashWith(a, command, .bypass_permissions, &approver);
+    defer got.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), approver.calls);
+    try expectNote(got.result, 0);
+    try std.testing.expect(std.mem.indexOf(u8, got.second_request, SECRET) == null);
+    try std.testing.expect(std.mem.indexOf(u8, got.second_request, NOTE) != null);
+    try std.testing.expect(!try env.homeContains(a, SECRET));
+    const written_path = try std.fmt.allocPrint(a, "{s}/out/pw.txt", .{env.jobs_root});
+    defer a.free(written_path);
+    const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, written_path, a, .limited(64));
+    defer a.free(written);
+    try std.testing.expect(std.mem.indexOf(u8, written, SECRET) != null);
+}
+
+test "L2 credential-to-file write: the file-change sink gets no record for the call and is told the report is incomplete" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try env.tmp.dir.createDirPath(std.testing.io, "out");
+    const Recorder = struct {
+        publishes: usize = 0,
+        incomplete: usize = 0,
+
+        fn publish(raw: *anyopaque, _: cc.file_change.Draft) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.publishes += 1;
+        }
+
+        fn noteIncomplete(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.incomplete += 1;
+        }
+    };
+    var recorder = Recorder{};
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var ctx = cc.tool_context.ToolContext.simple(a);
+    ctx.jobs = &jobs;
+    ctx.file_change_sink = .{ .ctx = &recorder, .publishFn = Recorder.publish, .incompleteFn = Recorder.noteIncomplete };
+    const args = try std.fmt.allocPrint(a, "{{\"command\":\"security find-generic-password -s example -w > {s}/out/pw.txt\"}}", .{env.jobs_root});
+    defer a.free(args);
+    const result = try cc.tools_bash.execute(&ctx, args);
+    defer a.free(result);
+    try expectNote(result, 0);
+    try std.testing.expectEqual(@as(usize, 0), recorder.publishes);
+    try std.testing.expectEqual(@as(usize, 1), recorder.incomplete);
+}
+
+test "L2 credential read: a call that outlives its timeout is stopped and returns no output" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var ctx = cc.tool_context.ToolContext.simple(a);
+    ctx.jobs = &jobs;
+    try std.testing.expectError(error.Timeout, cc.tools_bash.execute(&ctx, "{\"command\":\"security find-generic-password -s example -w; sleep 5\",\"timeout\":200}"));
+}
+
+test "L2 credential read in the background: KillShell stops it and BashOutput says it was stopped without its output" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var ctx = cc.tool_context.ToolContext.simple(a);
+    ctx.jobs = &jobs;
+    const started = try cc.tools_bash.execute(&ctx, "{\"command\":\"security find-generic-password -s example -w; sleep 5\",\"run_in_background\":true}");
+    defer a.free(started);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, started, .{});
+    defer parsed.deinit();
+    const job_id = parsed.value.object.get("job_id").?.string;
+    const kill_args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\"}}", .{job_id});
+    defer a.free(kill_args);
+    const killed = try cc.tools_kill_shell.execute(&ctx, kill_args);
+    defer a.free(killed);
+    const output_args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\"}}", .{job_id});
+    defer a.free(output_args);
+    const output = try cc.tools_bash_output.execute(&ctx, output_args);
+    defer a.free(output);
+    try std.testing.expect(std.mem.startsWith(u8, output, NOTE));
+    try std.testing.expect(std.mem.indexOf(u8, output, SECRET) == null);
 }

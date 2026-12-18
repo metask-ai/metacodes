@@ -67,7 +67,9 @@ empty `### Migration`.
   artifact: the tool result is `Output hidden: this command read a stored
   password. Exit code N. To use the password, pass it to the target program
   within the same command.` The hiding holds in every permission mode and
-  after an approval; BashOutput and a background Monitor's end notice say the
+  after an approval. A hidden call reports no file change: no diff or path
+  of a file it wrote, and the file-change contract says the report is
+  incomplete, so a Host reads silence as unknown, not as no change; BashOutput and a background Monitor's end notice say the
   same. Other attribute reads (`security list-keychains`, `show-keychain-info`,
   `default-keychain`, `secret-tool store`, `clear`, `lock`, `cmdkey /list`)
   are not hidden and not asked in full access.

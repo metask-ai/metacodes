@@ -144,8 +144,10 @@ pub const PermissionCandidate = struct {
     target: ?[]const u8,
 };
 
-/// Exact Revision 22 Permission callback request. Unlike AskUserQuestion this
-/// is a flat typed object, identified by `type == "permission"`.
+/// Exact Revision 36 Permission callback request. Unlike AskUserQuestion this
+/// is a flat typed object, identified by `type == "permission"`. `reason` is
+/// present only as "credential_to_file" for a call that writes a stored
+/// password out.
 pub const PermissionRequest = struct {
     type: []const u8,
     request_id: []const u8,

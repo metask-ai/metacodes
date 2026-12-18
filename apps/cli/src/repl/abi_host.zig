@@ -147,7 +147,7 @@ fn onUiRequest(ctx: *anyopaque, _: u64, request: *const sdk.UiRequest, gpa: std.
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const response: sdk.UiResponse = switch (request.*) {
-        .permission => |permission| .{ .permission = permission_choice.response(permission, backend.askPermission(permission.tool.name, permission.arguments_json, permission.hard_to_undo)) },
+        .permission => |permission| .{ .permission = permission_choice.response(permission, backend.askPermission(permission.tool.name, permission.arguments_json, permission.hard_to_undo, permission.reason)) },
         .ask_question => |questions| return questionResponse(gpa, questions, backend.askQuestionsAbi(arena_state.allocator(), questions)),
     };
     return .{ .answered = sdk.protocol.encodeUiResponse(gpa, request.*, response) catch return .unavailable };

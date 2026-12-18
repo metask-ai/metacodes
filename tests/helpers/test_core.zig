@@ -112,6 +112,7 @@ pub const result_budget = @import("metacodes-internal").core.result_budget;
 pub const tool_result_metrics = @import("metacodes-internal").core.tool_result_metrics;
 pub const read_artifact = @import("metacodes-internal").tools.read_artifact;
 pub const tools_bash_output = @import("metacodes-internal").tools.bash_output;
+pub const tools_kill_shell = @import("metacodes-internal").tools.kill_shell;
 pub const result_spool = @import("metacodes-internal").tools.result_spool;
 pub const cache_break = @import("metacodes-internal").core.cache_break;
 pub const core_message = @import("metacodes-internal").core.message;

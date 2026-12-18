@@ -893,7 +893,8 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     // writable), and git here runs outside the sandbox. It lists and opens
     // files through the sandbox instead, so what `denyRead` hides from the
     // command is not reported either.
-    var observation: ?command_file_changes.Observation = if (observesFileChanges(ctx, args)) blk: {
+    if (hidden and observesFileChanges(ctx, args)) ctx.file_change_sink.?.noteIncomplete();
+    var observation: ?command_file_changes.Observation = if (observesFileChanges(ctx, args) and !hidden) blk: {
         const options: command_file_changes.Options = .{
             .git_baselines = !sandbox_fs.enabled(ctx),
             .confined = if (sandbox_fs.enabled(ctx)) ctx else null,

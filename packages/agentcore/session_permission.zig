@@ -2658,3 +2658,35 @@ test "Permission rule documentation syntax limits refuse the whole set" {
         .{},
     ));
 }
+
+test "Revision 36 Permission callback carries reason only for a credential-to-file write" {
+    const allocator = std.testing.allocator;
+    const session_id = core.session_id.SessionId.fromSlice("0000000000000000000000ac").?;
+    const digest = [_]u8{0x62} ** ARGUMENT_DIGEST_BYTES;
+    const tool = ToolIdentity{ .namespace = .builtin, .name = "Bash" };
+    const request_id = try deriveRequestId(session_id, 9, "tool-call-reason", tool, digest, 4, 1);
+    const request = PermissionRequest{
+        .session_id = session_id,
+        .run_id = 9,
+        .tool_call_id = "tool-call-reason",
+        .model_tool_name = "Bash",
+        .request_id = request_id,
+        .tool = tool,
+        .arguments_digest = digest,
+        .policy_generation = 4,
+        .candidate = null,
+    };
+
+    const write = try encodeCallbackRequest(allocator, request, "{\"command\":\"security find-generic-password -s x -w > pw.txt\"}", .{});
+    defer allocator.free(write);
+    var parsed_write = try std.json.parseFromSlice(std.json.Value, allocator, write, .{});
+    defer parsed_write.deinit();
+    try std.testing.expectEqualStrings("credential_to_file", parsed_write.value.object.get("reason").?.string);
+    try std.testing.expectEqual(true, parsed_write.value.object.get("hard_to_undo").?.bool);
+
+    const read = try encodeCallbackRequest(allocator, request, "{\"command\":\"security find-generic-password -s x -w\"}", .{});
+    defer allocator.free(read);
+    var parsed_read = try std.json.parseFromSlice(std.json.Value, allocator, read, .{});
+    defer parsed_read.deinit();
+    try std.testing.expect(parsed_read.value.object.get("reason") == null);
+}

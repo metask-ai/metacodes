@@ -381,6 +381,27 @@ test('a permission request reaches the handler and a deny holds', { skip }, asyn
   assert.equal(result.stopReason, 'end_turn');
 });
 
+test('a credential-to-file request from the real library carries its reason, and a plain Bash request does not', { skip }, async (t) => {
+  const root = workspace(t);
+  const target = path.join(root, 'pw.txt');
+  const requests = [];
+  const provider = await withProvider(t, [
+    ['tool', 'Bash', { command: `security find-generic-password -s x -w > ${target}` }],
+    ['tool', 'Bash', { command: 'rm -r none-dir' }],
+    ['echo'],
+  ]);
+  const { session } = open(t, { tools: ['Bash'] }, provider, root, {
+    shell: 'unrestricted',
+    onUiRequest: (request) => { requests.push(request); return request.denyOnce(); },
+  });
+  await session.run('save the password, then remove a directory');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].reason, 'credential_to_file');
+  assert.equal(requests[0].data.hard_to_undo, true);
+  assert.equal(requests[1].reason, undefined);
+  assert.equal(fs.existsSync(target), false);
+});
+
 test('an async allow lets the write happen', { skip }, async (t) => {
   const root = workspace(t);
   const target = path.join(root, 'out.txt');

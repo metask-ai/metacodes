@@ -215,7 +215,7 @@ const DENIED_BY_MODE = "tool 'Monitor' denied by permission rule or permission m
 const ALLOW_MONITOR = "{\"permissions\":{\"allow\":[\"Monitor\"]}}";
 const DENY_MONITOR = "{\"permissions\":{\"deny\":[\"Monitor\"]}}";
 const ASK_MONITOR = "{\"permissions\":{\"ask\":[\"Monitor\"]}}";
-const READS_KEYCHAIN = ": security find-generic-password -s none -w; touch <marker>";
+const READS_KEYCHAIN = "security find-generic-password -s none -w; touch <marker>";
 
 fn monitorJobs(app: *App) usize {
     const registry = if (app.jobs) |*jobs| jobs else return 0;
@@ -397,7 +397,7 @@ test "L2 bypassPermissions runs a Monitor command that reads a credential store 
 }
 
 test "L2 bypassPermissions still asks before a Monitor command that writes a stored password to a file" {
-    try expectMonitorCase(.{ .mode = "bypassPermissions", .command = ": security find-generic-password -s none -w > <marker>", .asks = true, .runs = false, .refusal = DECLINED });
+    try expectMonitorCase(.{ .mode = "bypassPermissions", .command = "security find-generic-password -s none -w > <marker>", .asks = true, .runs = false, .refusal = DECLINED });
 }
 
 test "L2 an allow rule for Monitor runs a command that reads no credential store without asking" {

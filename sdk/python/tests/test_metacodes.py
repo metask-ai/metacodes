@@ -122,6 +122,29 @@ class PythonSdkTest(unittest.TestCase):
         for code, name in _native.PERMISSION_MODE_NAMES.items():
             self.assertEqual(metacodes.permission_mode_code(name), code)
 
+    def test_credential_to_file_request_from_the_real_library_carries_its_reason(self) -> None:
+        requests = []
+
+        def on_ui_request(request):
+            requests.append(request)
+            return request.deny_once()
+
+        target = self.root / "pw.txt"
+        script = [
+            ("tool", "Bash", {"command": f"security find-generic-password -s x -w > {target}"}),
+            ("tool", "Bash", {"command": "rm -r none-dir"}),
+            ("echo",),
+        ]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=["Bash"]) as runtime:
+                session = self.session(runtime, provider, shell="unrestricted", on_ui_request=on_ui_request)
+                session.run("save the password, then remove a directory")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0].reason, "credential_to_file")
+        self.assertIs(requests[0].data["hard_to_undo"], True)
+        self.assertIsNone(requests[1].reason)
+        self.assertFalse(target.exists())
+
     def test_text_run_returns_final_answer_and_usage(self) -> None:
         events = []
         with MockProvider([("text", "hello from the mock")]) as provider:

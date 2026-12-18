@@ -82,7 +82,14 @@ pub const View = struct {
     always_offered: bool = true,
     rows: u16 = 24,
     cols: u16 = 80,
+    reason: ?[]const u8 = null,
 };
+
+pub fn reasonText(code: ?[]const u8) ?[]const u8 {
+    const value = code orelse return null;
+    if (std.mem.eql(u8, value, "credential_to_file")) return "Writes a stored password to a file or exports a keychain, so it asks in every mode.";
+    return null;
+}
 
 fn contentWidth(cols: u16) usize {
     return std.math.clamp(@as(usize, cols) -| box_edges, narrowest_content, widest_content);
@@ -143,6 +150,16 @@ fn renderShowing(alloc: std.mem.Allocator, th: Theme, tool_name: []const u8, lin
         try content.appendSlice(alloc, tool_name);
         try content.appendSlice(alloc, th.reset);
         try content.append(alloc, '\n');
+        if (view.reason) |reason| {
+            const reason_lines = try layout.wrapLines(alloc, reason, width);
+            defer alloc.free(reason_lines);
+            for (reason_lines) |line| {
+                try content.appendSlice(alloc, th.dim);
+                try content.appendSlice(alloc, line);
+                try content.appendSlice(alloc, th.reset);
+                try content.append(alloc, '\n');
+            }
+        }
     }
 
     for (lines) |line| {
@@ -231,18 +248,18 @@ fn lineWord(n: usize) []const u8 {
 /// 重画用 render 实际行数(不再硬编码 8——参数长会折行变多行,硬编码会错位)。
 /// 回顶按终端现在的宽度数上一帧占的行:框比终端宽时画的那一刻就折了行,终端变窄后
 /// 又会把每行重排成多行(reflow.zig);回顶后 ED 0 清掉旧帧多出的行。
-pub fn promptLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, tool_name: []const u8, args: []const u8, hard_to_undo_call: bool, always_comes_back: bool) ?PermissionChoice {
-    return answerLoop(alloc, th, in_fd, out_fd, tool_name, args, hard_to_undo_call, always_comes_back, .interactive);
+pub fn promptLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, tool_name: []const u8, args: []const u8, hard_to_undo_call: bool, always_comes_back: bool, reason: ?[]const u8) ?PermissionChoice {
+    return answerLoop(alloc, th, in_fd, out_fd, tool_name, args, hard_to_undo_call, always_comes_back, .interactive, reason);
 }
 
 fn promptLoopTimed(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, tool_name: []const u8, args: []const u8, hard: bool, timing: answer_gate.Timing) ?PermissionChoice {
-    return answerLoop(alloc, th, in_fd, out_fd, tool_name, args, hard, true, timing);
+    return answerLoop(alloc, th, in_fd, out_fd, tool_name, args, hard, true, timing, null);
 }
 
-fn answerLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, tool_name: []const u8, args: []const u8, hard: bool, always_comes_back: bool, timing: answer_gate.Timing) ?PermissionChoice {
+fn answerLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, tool_name: []const u8, args: []const u8, hard: bool, always_comes_back: bool, timing: answer_gate.Timing, reason: ?[]const u8) ?PermissionChoice {
     const always_offered = always_comes_back and !hard;
     const choices = optionsFor(always_offered);
-    var view: View = .{ .selected = firstSelected(choices, hard), .always_offered = always_offered };
+    var view: View = .{ .selected = firstSelected(choices, hard), .always_offered = always_offered, .reason = reason };
     var drawn: ?reflow.Anchor = null;
     const reflows = term.reflowFromEnv();
     var parser = input_mod.KeyParser{};
@@ -788,4 +805,11 @@ test "promptLoop counts the quiet spell from when the box is on screen: a key ty
 
 test {
     _ = answer_gate;
+}
+
+test "a credential-to-file prompt says why it asks under the tool name" {
+    const s = try render(std.testing.allocator, theme_mod.monochrome, "Bash", "{\"command\":\"security find-generic-password -s x -w > pw.txt\"}", .{ .reason = reasonText("credential_to_file") });
+    defer std.testing.allocator.free(s);
+    try std.testing.expect(std.mem.indexOf(u8, s, "Writes a stored password to a file") != null);
+    try std.testing.expectEqual(@as(?[]const u8, null), reasonText("something_else"));
 }
