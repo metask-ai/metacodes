@@ -3548,7 +3548,7 @@ fn a_renewed_sign_in_after_the_move_to_chat_completions_stays_on_chat_completion
         let mut renewed = signed_in_to(&s.boot.provider);
         renewed["access_token"] = json!("tok-renewed-1212");
         write(
-            &s.boot.sandbox.state.join("oauth/metask.json"),
+            &s.boot.sandbox.state.join("oauth").join("metask.json"),
             &renewed.to_string(),
         );
         expect_moved_turn(&mut s, "tok-renewed-1212", "renewed sign-in");
@@ -3727,7 +3727,7 @@ fn a_move_the_session_cannot_switch_to_keeps_both_routes_says_so_and_is_tried_ag
             commit.controls = vec![("reasoning_effort".into(), "low".into())];
             s.kernel().select_offer(&commit).expect("select once");
         });
-        let oauth = s.boot.sandbox.state.join("oauth/metask.json");
+        let oauth = s.boot.sandbox.state.join("oauth").join("metask.json");
         let mut refused = signed_in_to(&s.boot.provider);
         refused["access_token"] = json!("tok refused-1313");
         write(&oauth, &refused.to_string());
@@ -3767,7 +3767,7 @@ fn a_move_whose_offer_cannot_be_bound_yet_is_tried_again() {
     }
     locked(|| {
         let mut s = moved_to_chat_completions();
-        let oauth = s.boot.sandbox.state.join("oauth/metask.json");
+        let oauth = s.boot.sandbox.state.join("oauth").join("metask.json");
         let stored = std::fs::read_to_string(&oauth).expect("sign-in file");
         std::fs::remove_file(&oauth).expect("remove the sign-in");
         assert!(!s.kernel().run_finished());
