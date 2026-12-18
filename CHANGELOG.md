@@ -33,6 +33,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`metacodes-tui` no longer runs another `/goal run` turn while a scheduled
+  wakeup is pending:** when a turn ended with a wakeup scheduled (the model
+  asked to be woken later), the loop started its next continuation at once
+  instead of waiting, as the built-in Zig interface did. The loop now says
+  `[loop continuation waits for the scheduled wakeup]`, keeps its remaining
+  count, and continues after the wakeup's own turn ends.
 - **`metacodes-tui` stays responsive while a fast reply streams:** when a
   model sent its reply in chunks less than about 9 ms apart, keys typed
   during the reply did not appear and the spinner stopped until the reply
