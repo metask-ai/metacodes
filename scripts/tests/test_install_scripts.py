@@ -70,7 +70,7 @@ def posix_shells():
 # check) and records the arguments of the install it is asked to do.
 STUB = """#!/bin/sh
 if [ "$1" = install ] && [ "$2" = --help ]; then
-  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}{shared_option}{verbose_option}" >&2
+  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}{shared_option}{verbose_option}{sdk_option}" >&2
   exit 0
 fi
 printf '%s\\n' "$@" > "$STUB_ARGV"
@@ -87,7 +87,7 @@ class InstallShTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def unit(self, version, guards, sources=False, parent=None, shared_state=False, verbose=False):
+    def unit(self, version, guards, sources=False, parent=None, shared_state=False, verbose=False, drops_sdk=False):
         """A release unit of `version`; `guards`: its install refuses
         downgrades; `sources`: it can record where it came from."""
         unit = Path(tempfile.mkdtemp(dir=parent or self.tmp, prefix="unit-"))
@@ -103,7 +103,7 @@ class InstallShTest(unittest.TestCase):
                 "{source_options}", " [--release-base <url> | --checkout <dir>]" if sources else ""
             ).replace("{shared_option}", " [--shared-state]" if shared_state else "").replace(
                 "{verbose_option}", " [--verbose]" if verbose else ""
-            ),
+            ).replace("{sdk_option}", " [--sdk <agentcore-bundle-dir> | --no-sdk]" if drops_sdk else ""),
             encoding="utf-8",
         )
         exe.chmod(0o755)
@@ -225,6 +225,79 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertFalse(prefix.exists())
         self.assertTrue(shared_session.is_file())
+
+    def spawn_detached(self, script, *args):
+        pid_file = Path(tempfile.mkdtemp(dir=self.tmp, prefix="pid-")) / "pid"
+        launcher = '"$@" </dev/null >/dev/null 2>&1 & echo $! > "$PID_FILE"'
+        subprocess.run(
+            ["bash", "-c", launcher, "bash", "bash", "-c", script, *args],
+            env={**os.environ, "PID_FILE": str(pid_file)},
+            check=True,
+            timeout=30,
+        )
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        self.addCleanup(self.kill_quietly, pid)
+        return pid
+
+    @staticmethod
+    def kill_quietly(pid):
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def wait_for_child(self, parent):
+        for _ in range(100):
+            listed = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True, check=True).stdout
+            for line in listed.splitlines():
+                pid, ppid = line.split()
+                if int(ppid) == parent:
+                    return int(pid)
+            threading.Event().wait(0.1)
+        self.fail(f"process {parent} started no child")
+
+    def tinykg_service(self, prefix):
+        phys = prefix.resolve()
+        script = (
+            'exec -a "$1/bin/metacodes-runner --state-dir $1/state kgd" bash -c '
+            '\'(exec -a "$0/vendor/tinykg/tinykgd --store $0/state/kg/store.kg.v2" sleep 300) & '
+            'child=$!; trap "kill $child; exit 0" TERM; wait\' "$1"'
+        )
+        host = self.spawn_detached(script, "service", str(phys))
+        daemon = self.wait_for_child(host)
+        self.addCleanup(self.kill_quietly, daemon)
+        return host, daemon
+
+    def test_uninstall_stops_the_installs_tinykg_service_and_removes_the_install(self):
+        prefix = self.prefix("0.6.0")
+        host, daemon = self.tinykg_service(prefix)
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertEqual(code, 0, err)
+        self.assertIn("stopped this install's TinyKG service", err)
+        self.assertFalse(self.alive(host))
+        self.assertFalse(self.alive(daemon))
+        self.assertFalse(prefix.exists())
+
+    def test_uninstall_refuses_while_a_session_runs_and_leaves_the_service_alone(self):
+        prefix = self.prefix("0.6.0")
+        host, daemon = self.tinykg_service(prefix)
+        session = self.spawn_detached('exec -a "$1/bin/metacodes" sleep 300', "session", str(prefix.resolve()))
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertIn(f"pids: {session}", err)
+        self.assertTrue(self.alive(host))
+        self.assertTrue(self.alive(daemon))
+        self.assertTrue(prefix.exists())
 
     def test_only_standard_releases_with_support_receive_shared_state(self):
         home = self.tmp / "home"
@@ -384,6 +457,98 @@ class InstallShTest(unittest.TestCase):
                 self.assertTrue(mirror.served(f"/download/0.8.0/metacodes-0.8.0-{target}.tar.gz"))
                 self.assertIsNotNone(argv)
 
+    def tar_reporting(self, version_line):
+        host = self.host("Linux", "x86_64")
+        (host / "tar").write_text(
+            f'#!/bin/sh\nif [ "$1" = --version ]; then echo "{version_line}"; exit 0; fi\nexec {shutil.which("tar")} "$@"\n',
+            encoding="utf-8",
+        )
+        (host / "tar").chmod(0o755)
+        return host
+
+    def test_a_release_with_a_tar_xz_is_taken_as_tar_xz_where_xz_unpacks_and_as_tar_gz_elsewhere(self):
+        real_tar = subprocess.run(["tar", "--version"], capture_output=True, text=True, check=False).stdout
+        cases = [("no xz, tar without liblzma", "tar (GNU tar) 1.35", False, "tar.gz")]
+        if shutil.which("xz"):
+            cases.append(("an xz command", "tar (GNU tar) 1.35", True, "tar.xz"))
+        if "liblzma" in real_tar:
+            cases.append(("no xz, a tar built with liblzma", real_tar.splitlines()[0], False, "tar.xz"))
+        for label, version_line, keep_xz, picked in cases:
+            with self.subTest(label), ReleaseMirror(self, "0.8.0", "x86_64-linux-gnu", True, xz=True) as mirror:
+                host = self.tar_reporting(version_line)
+                env = {} if keep_xz else {"PATH": f"{host}{os.pathsep}{self.path_without('xz')}"}
+                code, err, argv = self.install(None, self.prefix(None), "--release-base", mirror.base, "--version", "0.8.0",
+                                               host=host, env=env)
+                self.assertEqual(code, 0, err)
+                self.assertIsNotNone(argv)
+                other = "tar.gz" if picked == "tar.xz" else "tar.xz"
+                self.assertTrue(mirror.served(f"/download/0.8.0/metacodes-0.8.0-x86_64-linux-gnu.{picked}"), mirror.requests)
+                self.assertFalse(mirror.served(f"/download/0.8.0/metacodes-0.8.0-x86_64-linux-gnu.{other}"), mirror.requests)
+
+    def test_a_tar_xz_named_on_the_command_line_installs(self):
+        if not shutil.which("xz"):
+            self.skipTest("no xz command on this host")
+        unit = self.unit("0.8.0", True, sources=True)
+        archive = self.tmp / "metacodes-0.8.0-x86_64-linux-gnu.tar.xz"
+        with tarfile.open(archive, "w:xz") as tar:
+            tar.add(unit, arcname="metacodes-0.8.0-x86_64-linux-gnu")
+        code, err, argv = self.install(archive, self.prefix(None))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(argv[:4], ["install", "--prefix", str(self.tmp / "opt" / "metacodes"), "--upgrade"])
+
+    def test_a_tar_xz_on_a_host_that_cannot_unpack_it_is_refused_in_plain_words(self):
+        unit = self.unit("0.8.0", True, sources=True)
+        archive = self.tmp / "metacodes-0.8.0-x86_64-linux-gnu.tar.xz"
+        with tarfile.open(archive, "w:xz") as tar:
+            tar.add(unit, arcname="metacodes-0.8.0-x86_64-linux-gnu")
+        host = self.tar_reporting("tar (GNU tar) 1.35")
+        code, err, argv = self.install(archive, self.prefix(None), host=host,
+                                       env={"PATH": f"{host}{os.pathsep}{self.path_without('xz')}"})
+        self.assertNotEqual(code, 0)
+        self.assertIn("cannot unpack .tar.xz", err)
+        self.assertIsNone(argv)
+
+    def failing_after(self, tool, real_argv_prefix):
+        host = Path(tempfile.mkdtemp(dir=self.tmp, prefix="failing-"))
+        real = shutil.which(tool)
+        (host / tool).write_text(
+            f'#!/bin/sh\nif [ "$1" = {real_argv_prefix} ]; then {real} "$@"; exit 1; fi\nexec {real} "$@"\n',
+            encoding="utf-8",
+        )
+        (host / tool).chmod(0o755)
+        return host
+
+    def shells_with_bash(self):
+        shells = posix_shells()
+        if not any(os.path.basename(os.path.realpath(shell)) == "bash" for shell in shells) and shutil.which("bash"):
+            shells.append(shutil.which("bash"))
+        return shells
+
+    def test_an_xz_that_fails_stops_the_install_in_every_shell(self):
+        if not shutil.which("xz"):
+            self.skipTest("no xz command on this host")
+        unit = self.unit("0.8.0", True, sources=True)
+        archive = self.tmp / "metacodes-0.8.0-x86_64-linux-gnu.tar.xz"
+        with tarfile.open(archive, "w:xz") as tar:
+            tar.add(unit, arcname="metacodes-0.8.0-x86_64-linux-gnu")
+        host = self.failing_after("xz", "-dc")
+        for shell in self.shells_with_bash():
+            with self.subTest(shell=shell):
+                code, err, argv = self.install(archive, self.prefix(None), shell=shell, host=host)
+                self.assertNotEqual(code, 0)
+                self.assertIn("could not decompress it", err)
+                self.assertIsNone(argv)
+
+    def test_a_tar_that_fails_on_a_tar_gz_stops_the_install_in_every_shell(self):
+        archive = self.archive(self.unit("0.8.0", True, sources=True), "metacodes-0.8.0-x86_64-linux-gnu")
+        host = self.failing_after("tar", "-xzf")
+        for shell in self.shells_with_bash():
+            with self.subTest(shell=shell):
+                code, err, argv = self.install(archive, self.prefix(None), shell=shell, host=host)
+                self.assertNotEqual(code, 0)
+                self.assertIn("could not unpack it", err)
+                self.assertIsNone(argv)
+
     def test_a_host_without_a_release_is_refused_before_any_download(self):
         for system, machine in (("Linux", "riscv64"), ("Linux", "armv7l"), ("FreeBSD", "amd64")):
             with self.subTest(system=system, machine=machine), \
@@ -535,6 +700,53 @@ class InstallShTest(unittest.TestCase):
         )
         recorded = {entry.name: entry.read_text(encoding="utf-8").splitlines() for entry in record.iterdir()}
         return code, err, argv, checkout, recorded
+
+    def sdk_bundle(self):
+        bundle = Path(tempfile.mkdtemp(dir=self.tmp, prefix="sdk-"))
+        (bundle / "manifest.json").write_text('{"name": "agentcore", "files": []}\n', encoding="utf-8")
+        return bundle
+
+    def test_an_install_without_an_sdk_asks_a_unit_that_knows_how_to_drop_the_one_left_behind(self):
+        prefix = self.prefix("0.6.0")
+        for shell in posix_shells():
+            with self.subTest(shell=shell):
+                code, err, argv = self.install(self.unit("0.7.0", True, drops_sdk=True), prefix, shell=shell)
+                self.assertEqual(code, 0, err)
+                self.assertIn("--no-sdk", argv)
+                self.assertNotIn("--sdk", argv)
+        code, err, argv = self.install(self.unit("0.7.0", True), prefix)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("--no-sdk", argv)
+        bundle = self.sdk_bundle()
+        code, err, argv = self.install(self.unit("0.7.0", True, drops_sdk=True), prefix, "--sdk", str(bundle), sdk=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(argv[argv.index("--sdk") + 1], str(bundle))
+        self.assertNotIn("--no-sdk", argv)
+
+    def test_a_dev_build_installs_the_sdk_only_when_asked(self):
+        code, err, argv, _, recorded = self.dev_build(sdk=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("zig-agentcore:archive", recorded)
+        self.assertNotIn("--sdk", argv)
+        code, err, argv, _, recorded = self.dev_build("--with-sdk", sdk=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("zig-agentcore:archive", recorded)
+        self.assertIn("--sdk", argv)
+        code, err, argv, _, recorded = self.dev_build("--with-sdk", "--no-sdk", sdk=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("zig-agentcore:archive", recorded)
+        self.assertNotIn("--sdk", argv)
+        bundle = self.sdk_bundle()
+        code, err, argv, _, recorded = self.dev_build("--sdk", str(bundle), sdk=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("zig-agentcore:archive", recorded)
+        self.assertEqual(argv[argv.index("--sdk") + 1], str(bundle))
+
+    def test_help_names_the_sdk_options(self):
+        completed = subprocess.run(["/bin/sh", str(INSTALL_SH), "--help"], capture_output=True, text=True, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        for option in ("--sdk ARCHIVE|DIR", "--with-sdk", "--no-sdk"):
+            self.assertIn(option, completed.stdout)
 
     def test_a_dev_build_writes_its_output_to_a_log_and_prints_one_line_a_step(self):
         for shell in posix_shells():
@@ -805,7 +1017,7 @@ class InstallShTest(unittest.TestCase):
         for cargo in (False, True):
             with self.subTest(cargo=cargo):
                 fixture, outside, stage, keep = self.staged_elsewhere("the stage is a symlink", cargo=cargo)
-                code, err, argv, _, recorded = self.dev_build(tui=True, cargo=cargo, fixture=fixture, sdk=True)
+                code, err, argv, _, recorded = self.dev_build("--with-sdk", tui=True, cargo=cargo, fixture=fixture, sdk=True)
                 self.assertEqual(code, 0, err)
                 self.assertEqual(keep.read_text(encoding="utf-8"), "kept\n")
                 self.assertEqual(sorted(str(path.relative_to(outside)) for path in outside.rglob("*")), ["sdk", "sdk/keep"])
@@ -862,20 +1074,21 @@ class ReleaseMirror:
     `tag/<version>`, and `download/<version>/` holds the release's
     SHA256SUMS and the target's archive of a stand-in unit."""
 
-    def __init__(self, test, version, target, sources):
+    def __init__(self, test, version, target, sources, xz=False):
         root_name = f"metacodes-{version}-{target}"
         staging = Path(tempfile.mkdtemp(dir=test.tmp, prefix="mirror-"))
         unit = test.unit(version, True, sources=sources, parent=staging)
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-            archive.add(str(unit), arcname=root_name)
-        asset = f"{root_name}.tar.gz"
-        data = buffer.getvalue()
-        sums = f"{hashlib.sha256(data).hexdigest()}  {asset}\n".encode()
-        self.files = {
-            f"/r/download/{version}/{asset}": data,
-            f"/r/download/{version}/metacodes-{version}-SHA256SUMS": sums,
-        }
+        self.files = {}
+        sums = b""
+        for compression in ("gz", "xz") if xz else ("gz",):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode=f"w:{compression}") as archive:
+                archive.add(str(unit), arcname=root_name)
+            asset = f"{root_name}.tar.{compression}"
+            data = buffer.getvalue()
+            sums += f"{hashlib.sha256(data).hexdigest()}  {asset}\n".encode()
+            self.files[f"/r/download/{version}/{asset}"] = data
+        self.files[f"/r/download/{version}/metacodes-{version}-SHA256SUMS"] = sums
         self.version = version
         self.requests = []
 

@@ -1280,7 +1280,7 @@ def protocol_paths(value: dict) -> list[str]:
 
 def document_inputs(root: Path) -> DocumentInputs:
     from check_release_docs import documents
-    release_sources = frozenset(source for source, _ in documents(root))
+    release_sources = frozenset(source for source, *_ in documents(root))
     protocol = json.loads((root / PROTOCOL).read_text(encoding="utf-8"))
     return DocumentInputs(release_sources, frozenset(protocol_paths(protocol)))
 

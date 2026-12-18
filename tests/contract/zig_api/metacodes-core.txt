@@ -935,6 +935,7 @@ metacodes-core.agent_session.AgentSession.last_terminal_compact_id: u64 = 0
 metacodes-core.agent_session.AgentSession.active_shell_id: u64 = 0
 metacodes-core.agent_session.AgentSession.last_admitted_shell_id: u64 = 0
 metacodes-core.agent_session.AgentSession.callback_failed: bool = false
+metacodes-core.agent_session.AgentSession.providerOnEndpoint: fn providerOnEndpoint( self: *AgentSession, kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol, base_url: []const u8, ) !provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.webSearchBackend: fn webSearchBackend(self: *const AgentSession) ?WebSearchBackend
 metacodes-core.agent_session.AgentSession.makeDetachedProvider: fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.create: fn create(runtime: *AgentRuntime, config: SessionConfig) !*AgentSession
@@ -7433,6 +7434,7 @@ metacodes-core.kgd_server.SOCKET_TIMEOUT_MS: const u32 = 30_000
 metacodes-core.kgd_server.SOCKET_IO_DEADLINE_MS: const i64 = 30_000
 metacodes-core.kgd_server.SOCKET_POLL_SLICE_MS: const u32 = 250
 metacodes-core.kgd_server.ACCEPT_POLL_SLICE_MS: const u32 = 200
+metacodes-core.kgd_server.WATCH_INTERVAL_MS: const u32 = 60_000
 metacodes-core.kgd_server.Error: const = error{ IdentityUnavailable, DaemonUnavailable, StoreContractUnreadable, ListenFailed, OutOfMemory, }
 metacodes-core.kgd_server.Options: struct
 metacodes-core.kgd_server.Options.store_path: []const u8
@@ -7441,6 +7443,14 @@ metacodes-core.kgd_server.Options.daemon_path: []const u8
 metacodes-core.kgd_server.Options.api_key: []const u8
 metacodes-core.kgd_server.Options.port: u16
 metacodes-core.kgd_server.Options.staging_dir: []const u8
+metacodes-core.kgd_server.Options.watch: Watch = .{}
+metacodes-core.kgd_server.Watch: struct
+metacodes-core.kgd_server.Watch.required_paths: []const []const u8 = &.{}
+metacodes-core.kgd_server.Watch.executables: []const []const u8 = &.{}
+metacodes-core.kgd_server.Watch.interval_ms: u32 = WATCH_INTERVAL_MS
+metacodes-core.kgd_server.WorldChange: enum
+metacodes-core.kgd_server.WorldChange.path_gone
+metacodes-core.kgd_server.WorldChange.executable_changed
 metacodes-core.kgd_server.Supervisor: struct
 metacodes-core.kgd_server.Supervisor.allocator: std.mem.Allocator
 metacodes-core.kgd_server.Supervisor.options: Options
@@ -7454,11 +7464,14 @@ metacodes-core.kgd_server.Supervisor.daemon_wedged: bool = false
 metacodes-core.kgd_server.Supervisor.response_deadline_ms: i64 = 0
 metacodes-core.kgd_server.Supervisor.stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false)
 metacodes-core.kgd_server.Supervisor.text_stale: bool = false
+metacodes-core.kgd_server.Supervisor.world_change: ?WorldChange = null
+metacodes-core.kgd_server.Supervisor.executables: []WatchedExecutable = &.{}
 metacodes-core.kgd_server.Supervisor.port: fn port(self: *const Supervisor) u16
 metacodes-core.kgd_server.Supervisor.start: fn start(allocator: std.mem.Allocator, options: Options) Error!*Supervisor
 metacodes-core.kgd_server.Supervisor.deinit: fn deinit(self: *Supervisor) void
 metacodes-core.kgd_server.Supervisor.stop: fn stop(self: *Supervisor) void
 metacodes-core.kgd_server.Supervisor.daemonWedged: fn daemonWedged(self: *const Supervisor) bool
+metacodes-core.kgd_server.Supervisor.worldChanged: fn worldChanged(self: *const Supervisor) ?WorldChange
 metacodes-core.kgd_server.Supervisor.serveForever: fn serveForever(self: *Supervisor) void
 metacodes-core.kgd_server.Supervisor.renderEnvelope: fn renderEnvelope( self: *const Supervisor, allocator: std.mem.Allocator, request_id: []const u8, requested_session: ?[]const u8, response: *const bridge_mod.Response, ) ![]u8
 metacodes-core.kgd_server.identifierValid: fn identifierValid(value: []const u8) bool
@@ -7502,6 +7515,12 @@ metacodes-core.kgd_runtime.LoadOptions.config_path: ?[]const u8 = null
 metacodes-core.kgd_runtime.LoadOptions.store_override: ?[]const u8 = null
 metacodes-core.kgd_runtime.loadConfig: fn loadConfig(allocator: std.mem.Allocator, state_root: []const u8, options: LoadOptions) Error!Config
 metacodes-core.kgd_runtime.stagingDir: fn stagingDir(allocator: std.mem.Allocator, state_root: []const u8) Error![]u8
+metacodes-core.kgd_runtime.ServiceWatch: struct
+metacodes-core.kgd_runtime.ServiceWatch.required_paths: [2][]const u8
+metacodes-core.kgd_runtime.ServiceWatch.executables: [3][]const u8
+metacodes-core.kgd_runtime.ServiceWatch.executable_count: usize
+metacodes-core.kgd_runtime.ServiceWatch.watch: fn watch(self: *const ServiceWatch, interval_ms: u32) server_mod.Watch
+metacodes-core.kgd_runtime.watchOf: fn watchOf(config: *const Config, service_executable: ?[]const u8) ServiceWatch
 metacodes-core.kgd_runtime.serve: fn serve(allocator: std.mem.Allocator, config: Config) u8
 metacodes-core.formal_runtime: file
 metacodes-core.formal_runtime.REQUEST_SCHEMA: const = "metacodes-formal-request-v1"
@@ -8466,6 +8485,7 @@ metacodes-core.api_model_error.noteSend: fn noteSend(body: []const u8) void
 metacodes-core.api_model_error.sends: fn sends() ?Sends
 metacodes-core.api_model_error.noteHttpFailure: fn noteHttpFailure(status: u16, body: []const u8) void
 metacodes-core.api_model_error.failureRejectsImage: fn failureRejectsImage() bool
+metacodes-core.api_model_error.failureCode: fn failureCode() ?[]const u8
 metacodes-core.api_model_error.rejectedImageMessage: fn rejectedImageMessage() ?[]const u8
 metacodes-core.api_model_error.restateFailureMessage: fn restateFailureMessage(message: []const u8) void
 metacodes-core.api_model_error.noteRetryAfterInBody: fn noteRetryAfterInBody(ms: u64) void

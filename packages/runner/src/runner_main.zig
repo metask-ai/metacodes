@@ -4,6 +4,7 @@ const kernel_commands = @import("kernel_commands.zig");
 const build_options = @import("build_info");
 
 const launch = @import("metacodes-base").app.startup;
+const platform_term = @import("metacodes-internal").platform.terminal;
 pub const std_options = launch.std_options;
 
 const help =
@@ -45,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     defer launch.restoreProcess();
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "--help-all")) {
         printHelp();
-        std.process.exit(0);
+        platform_term.exitProcess(0);
     }
     @import("metacodes-base").app.invocation.recordForwardedCommand(allocator);
     @import("feedback.zig").build = .{ .commit = build_options.commit, .dirty = build_options.dirty };

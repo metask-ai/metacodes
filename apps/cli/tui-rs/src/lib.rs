@@ -3,6 +3,7 @@ pub mod commands;
 pub mod composer;
 pub mod kernel;
 pub mod path_style;
+pub mod permission_mode;
 pub mod route;
 pub mod term;
 pub mod text;

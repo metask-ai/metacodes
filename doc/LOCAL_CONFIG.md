@@ -84,6 +84,28 @@ when nothing was moved (once state has moved, `<prefix>/state` is removed and
 the state now lives in `~/.metacodes`, or `%USERPROFILE%\.metacodes` on
 Windows).
 
+The 0.17.0 and 0.18.0 install scripts recorded `~/.metacodes` for such an
+install without moving anything, so its sign-in, settings and sessions stayed
+in `<prefix>/state`. When the install records `~/.metacodes` and
+`<prefix>/state` still holds `auth.json`, `config.json`, `oauth/`, `projects/`
+or `history`, the installer (`install.sh`, `install.ps1` and `metacodes
+update`) copies into `~/.metacodes` what it lacks: the sign-in (`auth.json`,
+`oauth/`, `mcp-oauth/`, `sealed-credentials.json`), settings (`config.json`,
+`.env`, `context_caps.json`, `models.toml`, `CLAUDE.md`, `AGENTS.md`,
+`skills/`, `sealed-skills/`, `agents/`), each session directory under `projects/` it does
+not have, `history`, `pastes/`, `kg/` (without the service's `daemon.json` and
+log), `ledger/`, `agent-memory/`, `memory.md`, `plans/`, `teams/`, `research/`
+and `agentcore/sessions/`. Nothing already in `~/.metacodes` is replaced or
+merged, except a `models.toml` that is exactly the bundled default, which the
+recovered one replaces as in the move above; when both sides hold a TinyKG
+store or a ledger, the line names where the earlier one is. `<prefix>/state` is left in place, links are not followed,
+and the copies are owner-only. The first start of such an install does the
+same once, says what came back in one line (in `metacodes-tui`, as a notice),
+and then leaves `~/.metacodes/.metacodes-recovery-checked` so later starts
+only look for that file. A copy that fails, or a folder that cannot be read,
+is named in that line, nothing is marked done, and the next installer run or
+start copies what is still missing.
+
 To resume an old session that was not moved (still in `<prefix>/state`), run
 the following from the session's working directory.
 
@@ -493,7 +515,8 @@ tools and commands that metacodes runs do not see its values.
 Its `permissions.defaultMode` names the mode a start runs in when `--permission`
 is not given, and a `permissions.disableBypassPermissionsMode: true` in any of
 its layers keeps the start and `/mode` out of `bypassPermissions`. Without
-either, a start runs in `bypassPermissions`. A managed file
+either, a start runs in `bypassPermissions`. The Rust TUI shows
+`bypassPermissions` as full access and `dontAsk` as allow rules only. A managed file
 (`/Library/Application Support/ClaudeCode/managed-settings.json` on macOS,
 `/etc/claude-code/managed-settings.json` on Linux) is the highest layer; Windows
 has no managed layer yet. A settings file that cannot be parsed starts in

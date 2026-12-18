@@ -5,8 +5,8 @@
 //! whose `bin/metacodes` is `zig-out/bin/update_unit_probe`: its `install`
 //! runs the real installer (apps/cli/src/app/install.zig, no doctor), every other call
 //! is only recorded. The mirror serves `latest` as a 302 to `…/tag/<v>`, the
-//! release's SHA256SUMS and its archive (`.tar.gz`, `.zip` on Windows), and
-//! records every request. Under `/cb` it stands in for CloudBase instead:
+//! release's SHA256SUMS and its archive (`.tar.gz` or `.tar.xz`, `.zip` on
+//! Windows), and records every request. Under `/cb` it stands in for CloudBase instead:
 //! `latest.txt` names the version, and `/files/v<v>/` holds the release's
 //! files. So each test sees what update sent over the wire, what it ran, and
 //! what the install looks like afterwards.
@@ -348,6 +348,27 @@ const Env = struct {
         try self.mirror.route(.{ .path = try std.fmt.allocPrint(a, "/files/v{s}/metacodes-{s}-SHA256SUMS", .{ release.version, release.version }), .body = sums });
     }
 
+    fn publishCloudBaseWithXz(self: *Env, release: Release) !void {
+        const a = self.arena();
+        const staged = try self.stage(release);
+        const archives: []const struct { ext: []const u8, bytes: []const u8 } = if (is_windows)
+            &.{.{ .ext = ".zip", .bytes = try archive_fixture.zip(a, staged.members) }}
+        else
+            &.{
+                .{ .ext = ".tar.gz", .bytes = try archive_fixture.tarGz(a, staged.members) },
+                .{ .ext = ".tar.xz", .bytes = try archive_fixture.tarXz(a, staged.members) },
+            };
+        var sums: std.ArrayList(u8) = .empty;
+        for (archives) |archive| {
+            const asset = try std.fmt.allocPrint(a, "metacodes-{s}-{s}{s}", .{ release.version, update.hostTargetId(), archive.ext });
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(archive.bytes, &digest, .{});
+            try sums.print(a, "{s}  {s}\n", .{ &std.fmt.bytesToHex(digest, .lower), asset });
+            try self.mirror.route(.{ .path = try std.fmt.allocPrint(a, "/files/v{s}/{s}", .{ release.version, asset }), .body = archive.bytes });
+        }
+        try self.mirror.route(.{ .path = try std.fmt.allocPrint(a, "/files/v{s}/metacodes-{s}-SHA256SUMS", .{ release.version, release.version }), .body = sums.items });
+    }
+
     fn setLatestManifest(self: *Env, version: []const u8) !void {
         const a = self.arena();
         const files = try std.fmt.allocPrint(a, "{s}/files/v{s}", .{ try self.base(), version });
@@ -403,6 +424,23 @@ const Env = struct {
 
     fn clearProbeLog(self: *Env) void {
         std.Io.Dir.cwd().deleteFile(testing.io, self.log_path) catch {};
+    }
+
+    fn leaveSdk(self: *Env) !void {
+        const a = self.arena();
+        const lib = try std.fs.path.join(a, &.{ self.prefix, "sdk", "agentcore", "lib", "libagentcore.a" });
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(lib).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = lib, .data = "library" });
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("library", &digest, .{});
+        const manifest = try std.fmt.allocPrint(a, "{{\"name\": \"agentcore\", \"files\": [{{\"path\": \"lib/libagentcore.a\", \"sha256\": \"{s}\"}}]}}\n", .{&std.fmt.bytesToHex(digest, .lower)});
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ self.prefix, "sdk", "agentcore", "manifest.json" }), .data = manifest });
+    }
+
+    fn sdkLeft(self: *Env) bool {
+        const manifest = std.fs.path.join(self.arena(), &.{ self.prefix, "sdk", "agentcore", "manifest.json" }) catch return true;
+        std.Io.Dir.cwd().access(testing.io, manifest, .{}) catch return false;
+        return true;
     }
 
     fn noStaging(self: *Env) !void {
@@ -1118,6 +1156,31 @@ test "update: the default base is CloudBase: an install moves to the version lat
     try testing.expect(!env.mirror.requested("/download/"));
 }
 
+test "update: a release that lists a .tar.xz beside its .tar.gz installs from the .tar.xz on macOS and Linux, from the zip on Windows" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    env.default_base = try env.cloudBase();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    try env.publishCloudBaseWithXz(.{ .version = "1.1.0" });
+    try env.setLatestManifest("1.1.0");
+
+    const outcome = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    try testing.expectEqualStrings("1.1.0", outcome.to);
+    const stem = try std.fmt.allocPrint(env.arena(), "/files/v1.1.0/metacodes-1.1.0-{s}", .{update.hostTargetId()});
+    if (is_windows) {
+        try testing.expect(env.mirror.requested(try std.fmt.allocPrint(env.arena(), "{s}.zip", .{stem})));
+    } else {
+        try testing.expect(env.mirror.requested(try std.fmt.allocPrint(env.arena(), "{s}.tar.xz", .{stem})));
+        try testing.expect(!env.mirror.requested(".tar.gz"));
+    }
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
+    const measured = try install.measure(env.arena(), testing.io, env.prefix);
+    try testing.expect(measured.intact());
+    try testing.expectEqualStrings("1.1.0", measured.manifest.?.release.version);
+}
+
 test "update: --release-base names CloudBase over a releases-page default, and nothing is recorded" {
     var env: Env = undefined;
     try env.init();
@@ -1357,12 +1420,67 @@ test "install: --shared-state after install --help moves the legacy state, also 
     }
 }
 
+test "update: a release without an SDK removes the SDK an earlier install left once nothing uses it" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    try env.leaveSdk();
+    env.clearProbeLog();
+    _ = try env.run(.{ .no_sdk = true });
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
+    try testing.expect(env.sdkLeft());
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    platform.paths.setEnv(HELP_ENV, "usage: metacodes install --prefix <dir> [--sdk <agentcore-bundle-dir>] [--upgrade]\n");
+    env.clearProbeLog();
+    _ = try env.run(.{});
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
+    try testing.expect(env.sdkLeft());
+    platform.paths.unsetEnv(HELP_ENV);
+
+    if (!is_windows) {
+        try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+        const held = try std.fs.path.join(env.arena(), &.{ env.prefix, "sdk", "agentcore", "lib", "libagentcore.a" });
+        var child = try std.process.spawn(testing.io, .{
+            .argv = &.{ "/bin/sh", "-c", "exec 3<\"$0\"; exec sleep 60", held },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var tries: usize = 0;
+        while (tries < 200) : (tries += 1) {
+            if (try platform.process_scan.heldOpenByOthers(try env.arena().dupeZ(u8, held))) break;
+            try std.Io.sleep(testing.io, .fromMilliseconds(10), .awake);
+        }
+        env.clearProbeLog();
+        const kept = env.run(.{});
+        child.kill(testing.io);
+        try testing.expectEqual(update.Action.upgrade, (try kept).action);
+        try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--no-sdk" });
+        try testing.expect(env.sdkLeft());
+    }
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    env.clearProbeLog();
+    const removed = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, removed.action);
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--no-sdk" });
+    try testing.expect(!env.sdkLeft());
+    const measured = try install.measure(env.arena(), testing.io, env.prefix);
+    try testing.expect(measured.intact());
+    try testing.expect(measured.sdk == null);
+}
+
 test "update: the real installer names every option update passes to a release unit" {
     const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);
     const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ cli, "install", "--help" } });
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
-    for ([_][]const u8{ "--prefix", "--upgrade", "--sdk", "--allow-downgrade", "--release-base", "--checkout" }) |flag| {
+    for ([_][]const u8{ "--prefix", "--upgrade", "--sdk", "--no-sdk", "--allow-downgrade", "--release-base", "--checkout" }) |flag| {
         if (std.mem.indexOf(u8, result.stdout, flag) == null) {
             std.debug.print("`metacodes install --help` no longer names {s}:\n{s}\n", .{ flag, result.stdout });
             return error.TestExpectedEqual;
@@ -1896,4 +2014,380 @@ test "uninstall: refuses while the previous state inside the prefix still has fi
     try testing.expectEqualStrings(shared, outcome.kept_state_root.?);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{}));
+}
+
+const RECOVERED_ENV = "METACODES_RECOVERED_STATE";
+const MARKER = ".metacodes-recovery-checked";
+const TUI_STUB = if (is_windows) "zig-out/bin/tui_stub.exe" else "zig-out/bin/tui_stub";
+
+const Orphaned = struct { home: []const u8, shared: []const u8, legacy: []const u8 };
+
+fn putFile(a: std.mem.Allocator, base: []const u8, rel: []const u8, data: []const u8) !void {
+    const path = try std.fs.path.join(a, &.{ base, rel });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = data });
+}
+
+fn readFile(a: std.mem.Allocator, base: []const u8, rel: []const u8) ![]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ base, rel }), a, .limited(1 << 20));
+}
+
+fn expectMissing(a: std.mem.Allocator, base: []const u8, rel: []const u8) !void {
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ base, rel }), .{}));
+}
+
+fn putLegacyState(a: std.mem.Allocator, legacy: []const u8) !void {
+    try putFile(a, legacy, "auth.json", "{\"old\":\"sign-in\"}");
+    try putFile(a, legacy, "config.json", "{\"old\":\"config\"}");
+    try putFile(a, legacy, "oauth/metask.json", "old-oauth");
+    try putFile(a, legacy, "history", "old history\n");
+    try putFile(a, legacy, "projects/0123456789abcdef/s-one/transcript.jsonl", "one\n");
+    try putFile(a, legacy, "projects/0123456789abcdef/s-two/transcript.jsonl", "two\n");
+    try putFile(a, legacy, "projects/fedcba9876543210/s-three/transcript.jsonl", "three\n");
+    try putFile(a, legacy, "kg/store.kg.v2/data", "old-kg");
+    try putFile(a, legacy, "kg/daemon.json", "{\"store\":\"old\"}");
+}
+
+fn pointRecordAtHome(env: *Env, version: []const u8, shared: []const u8) !void {
+    const a = env.arena();
+    const record = try std.json.Stringify.valueAlloc(a, .{ .schema_version = "metacodes-install-v1", .version = version, .state_root = shared }, .{ .whitespace = .indent_2 });
+    try putFile(a, env.prefix, "etc/metacodes/install.json", try std.fmt.allocPrint(a, "{s}\n", .{record}));
+}
+
+fn orphanedInstall(env: *Env) !Orphaned {
+    const a = env.arena();
+    try env.installDirect(.{ .version = "0.16.0" }, null);
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
+    const legacy = try std.fs.path.join(a, &.{ env.prefix, "state" });
+    try putLegacyState(a, legacy);
+    try pointRecordAtHome(env, "0.16.0", shared);
+    try putFile(a, shared, ".env.example", "template\n");
+    return .{ .home = home, .shared = shared, .legacy = legacy };
+}
+
+fn reinstallOver(env: *Env, roots: Orphaned, shared_state: bool, verbose: bool) ![]const u8 {
+    const a = env.arena();
+    const unit = try env.stage(.{ .version = "1.0.0" });
+    var log: std.Io.Writer.Allocating = .init(a);
+    _ = try install.run(a, testing.io, unit.dir, .{
+        .prefix = env.prefix,
+        .upgrade = true,
+        .shared_state = shared_state,
+        .self_check = false,
+        .verbose = verbose,
+        .home = roots.home,
+    }, &log.writer);
+    try testing.expectEqualStrings(roots.shared, (try install.readRecord(a, testing.io, env.prefix)).state_root);
+    return log.written();
+}
+
+test "install: an install the 0.17.0 or 0.18.0 script moved to the home root gets back what it left in <prefix>/state, once (#1615)" {
+    for ([_]bool{ true, false }) |shared_state| {
+        var env: Env = undefined;
+        try env.init();
+        defer env.deinit();
+        const a = env.arena();
+        const roots = try orphanedInstall(&env);
+
+        const log = try reinstallOver(&env, roots, shared_state, false);
+        try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(a, "recovered sign-in, settings, 3 sessions, history and the knowledge graph from {s} (left in place)\n", .{roots.legacy})) != null);
+        try testing.expectEqualStrings("{\"old\":\"sign-in\"}", try readFile(a, roots.shared, "auth.json"));
+        try testing.expectEqualStrings("{\"old\":\"config\"}", try readFile(a, roots.shared, "config.json"));
+        try testing.expectEqualStrings("old-oauth", try readFile(a, roots.shared, "oauth/metask.json"));
+        try testing.expectEqualStrings("old history\n", try readFile(a, roots.shared, "history"));
+        try testing.expectEqualStrings("three\n", try readFile(a, roots.shared, "projects/fedcba9876543210/s-three/transcript.jsonl"));
+        try testing.expectEqualStrings("old-kg", try readFile(a, roots.shared, "kg/store.kg.v2/data"));
+        try expectMissing(a, roots.shared, "kg/daemon.json");
+        try testing.expectEqualStrings("{\"old\":\"sign-in\"}", try readFile(a, roots.legacy, "auth.json"));
+        try testing.expectEqualStrings("{\"store\":\"old\"}", try readFile(a, roots.legacy, "kg/daemon.json"));
+        _ = try readFile(a, roots.shared, MARKER);
+
+        const again = try reinstallOver(&env, roots, shared_state, false);
+        try testing.expect(std.mem.indexOf(u8, again, "recovered") == null);
+        try testing.expect(std.mem.indexOf(u8, again, "already in") == null);
+        try testing.expectEqualStrings("{\"old\":\"sign-in\"}", try readFile(a, roots.shared, "auth.json"));
+        try testing.expectEqualStrings("one\n", try readFile(a, roots.shared, "projects/0123456789abcdef/s-one/transcript.jsonl"));
+    }
+}
+
+test "install: a home root signed in again keeps its sign-in, settings and history and gets only the sessions it lacks (#1615)" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try orphanedInstall(&env);
+    try putFile(a, roots.shared, "auth.json", "{\"new\":\"sign-in\"}");
+    try putFile(a, roots.shared, "config.json", "{\"new\":\"config\"}");
+    try putFile(a, roots.shared, "history", "new history\n");
+    try putFile(a, roots.shared, "projects/0123456789abcdef/s-one/transcript.jsonl", "one, continued\n");
+    try putFile(a, roots.shared, "projects/0123456789abcdef/s-new/transcript.jsonl", "new\n");
+
+    const log = try reinstallOver(&env, roots, true, false);
+    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(a, "recovered sign-in, 2 sessions and the knowledge graph from {s} (left in place)\n", .{roots.legacy})) != null);
+    try testing.expectEqualStrings("{\"new\":\"sign-in\"}", try readFile(a, roots.shared, "auth.json"));
+    try testing.expectEqualStrings("{\"new\":\"config\"}", try readFile(a, roots.shared, "config.json"));
+    try testing.expectEqualStrings("new history\n", try readFile(a, roots.shared, "history"));
+    try testing.expectEqualStrings("one, continued\n", try readFile(a, roots.shared, "projects/0123456789abcdef/s-one/transcript.jsonl"));
+    try testing.expectEqualStrings("two\n", try readFile(a, roots.shared, "projects/0123456789abcdef/s-two/transcript.jsonl"));
+    try testing.expectEqualStrings("three\n", try readFile(a, roots.shared, "projects/fedcba9876543210/s-three/transcript.jsonl"));
+    try testing.expectEqualStrings("new\n", try readFile(a, roots.shared, "projects/0123456789abcdef/s-new/transcript.jsonl"));
+}
+
+test "install: when both roots hold a knowledge graph the stores are not merged and the line says where the earlier one is (#1615)" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try orphanedInstall(&env);
+    try putFile(a, roots.shared, "kg/store.kg.v2/data", "new-kg");
+
+    const log = try reinstallOver(&env, roots, true, false);
+    const kg = try std.fs.path.join(a, &.{ roots.legacy, "kg" });
+    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(a, "recovered sign-in, settings, 3 sessions and history from {s} (left in place); the earlier knowledge graph stays in {s}\n", .{ roots.legacy, kg })) != null);
+    try testing.expectEqualStrings("new-kg", try readFile(a, roots.shared, "kg/store.kg.v2/data"));
+    try expectMissing(a, roots.shared, "kg/daemon.json");
+}
+
+test "install: --verbose lists each recovered entry under the line (#1615)" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const roots = try orphanedInstall(&env);
+    const log = try reinstallOver(&env, roots, true, true);
+    for ([_][]const u8{ "auth.json", "config.json", "oauth", "projects", "history", "kg" }) |rel| {
+        try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(env.arena(), "  recovered {s}\n", .{rel})) != null);
+    }
+}
+
+test "install: a recovery cut short by an unreadable entry says so in one line, the install succeeds, and the next run finishes it (#1615)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try orphanedInstall(&env);
+    const oauth = try a.dupeZ(u8, try std.fs.path.join(a, &.{ roots.legacy, "oauth" }));
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(oauth.ptr, 0));
+    defer _ = platform.fs.chmod(oauth.ptr, 0o700);
+
+    const log = try reinstallOver(&env, roots, true, false);
+    try testing.expect(std.mem.indexOf(u8, log, "oauth could not be copied (AccessDenied), the rest is tried again next time") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "recovered"));
+    try testing.expectEqualStrings("{\"old\":\"sign-in\"}", try readFile(a, roots.shared, "auth.json"));
+    try expectMissing(a, roots.shared, "oauth");
+    try expectMissing(a, roots.shared, MARKER);
+
+    _ = platform.fs.chmod(oauth.ptr, 0o700);
+    const again = try reinstallOver(&env, roots, true, false);
+    try testing.expect(std.mem.indexOf(u8, again, try std.fmt.allocPrint(a, "recovered sign-in from {s} (left in place)\n", .{roots.legacy})) != null);
+    try testing.expectEqualStrings("old-oauth", try readFile(a, roots.shared, "oauth/metask.json"));
+    _ = try readFile(a, roots.shared, MARKER);
+}
+
+test "install: an install that only `metacodes update` upgraded keeps <prefix>/state as its root and copies nothing (#1615)" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "0.16.0" }, null);
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const legacy = try std.fs.path.join(a, &.{ env.prefix, "state" });
+    try putLegacyState(a, legacy);
+    const unit = try env.stage(.{ .version = "1.0.0" });
+    var log: std.Io.Writer.Allocating = .init(a);
+    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false, .home = home }, &log.writer);
+    try testing.expectEqualStrings("state", (try install.readRecord(a, testing.io, env.prefix)).state_root);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "recovered") == null);
+    try expectMissing(a, home, ".metacodes");
+    try testing.expectEqualStrings("{\"old\":\"sign-in\"}", try readFile(a, legacy, "auth.json"));
+}
+
+const Started = struct { code: u8, stderr: []const u8 };
+
+fn startInstalled(env: *Env, home: []const u8, extra: []const [2][]const u8, args: []const []const u8) !Started {
+    const a = env.arena();
+    var map: std.process.Environ.Map = .init(a);
+    try map.put("PATH", "/usr/bin:/bin");
+    try map.put("HOME", home);
+    try map.put("TTY_SKIP_MODEL", "1");
+    try map.put("METACODES_KG_AUTOSTART", "0");
+    try map.put("METACODES_NO_PROBE", "1");
+    try map.put("METACODES_JEV_URL", "off");
+    for (extra) |pair| try map.put(pair[0], pair[1]);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(a, try std.fs.path.join(a, &.{ env.prefix, "bin", EXE }));
+    try argv.appendSlice(a, args);
+    const result = try std.process.run(a, testing.io, .{
+        .argv = argv.items,
+        .environ_map = &map,
+        .cwd = .{ .path = env.root },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } },
+    });
+    return .{ .code = switch (result.term) {
+        .exited => |code| code,
+        else => return error.TestUnexpectedResult,
+    }, .stderr = result.stderr };
+}
+
+fn installedOrphan(env: *Env) !Orphaned {
+    const a = env.arena();
+    const exe = try stageRealUnit(env);
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, home);
+    _ = try runReal(env, home, &.{ exe, "install", "--prefix", env.prefix });
+    const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
+    const legacy = try std.fs.path.join(a, &.{ env.prefix, "state" });
+    try putLegacyState(a, legacy);
+    try pointRecordAtHome(env, "1.0.0", shared);
+    return .{ .home = home, .shared = shared, .legacy = legacy };
+}
+
+test "startup: the first start of an install left on the home root recovers <prefix>/state, and later starts only look for the marker (#1615)" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try installedOrphan(&env);
+
+    const first = try startInstalled(&env, roots.home, &.{}, &.{"--check-providers"});
+    const line = try std.fmt.allocPrint(a, "recovered sign-in, settings, 3 sessions, history and the knowledge graph from {s} (left in place)\n", .{roots.legacy});
+    if (std.mem.indexOf(u8, first.stderr, line) == null) {
+        std.debug.print("exit {d}, stderr:\n{s}\n", .{ first.code, first.stderr });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqualStrings("{\"old\":\"sign-in\"}", try readFile(a, roots.shared, "auth.json"));
+    try testing.expectEqualStrings("two\n", try readFile(a, roots.shared, "projects/0123456789abcdef/s-two/transcript.jsonl"));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}\n", .{roots.legacy}), try readFile(a, roots.shared, MARKER));
+
+    try std.Io.Dir.cwd().deleteFile(testing.io, try std.fs.path.join(a, &.{ roots.shared, "auth.json" }));
+    const second = try startInstalled(&env, roots.home, &.{}, &.{"--check-providers"});
+    try testing.expect(std.mem.indexOf(u8, second.stderr, "recovered") == null);
+    try expectMissing(a, roots.shared, "auth.json");
+}
+
+test "startup: an interactive start hands the recovered line to metacodes-tui, which shows it, and only the first time (#1615)" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try installedOrphan(&env);
+    try std.Io.Dir.cwd().copyFile(TUI_STUB, std.Io.Dir.cwd(), try std.fs.path.join(a, &.{ env.prefix, "bin", "metacodes-tui" }), testing.io, .{});
+    const stub_log = try std.fs.path.join(a, &.{ env.root, "tui.log" });
+    const stub_env = [_][2][]const u8{
+        .{ "METACODES_TUI_STUB_LOG", stub_log },
+        .{ "METACODES_TUI_STUB_RECOVERED", "1" },
+        .{ "METACODES_TUI_STUB_EXIT", "0" },
+    };
+
+    const first = try startInstalled(&env, roots.home, &stub_env, &.{});
+    const second = try startInstalled(&env, roots.home, &stub_env, &.{});
+    errdefer std.debug.print("first exit {d}:\n{s}\nsecond exit {d}:\n{s}\n", .{ first.code, first.stderr, second.code, second.stderr });
+    const want = try std.fmt.allocPrint(a, "invoked=metacodes tui=- recovered=recovered sign-in, settings, 3 sessions, history and the knowledge graph from {s} (left in place)\ninvoked=metacodes tui=- recovered=-\n", .{roots.legacy});
+    try testing.expectEqualStrings(want, try readFile(a, env.root, "tui.log"));
+    try testing.expect(std.mem.indexOf(u8, first.stderr, "recovered") == null);
+    try testing.expectEqualStrings("{\"old\":\"sign-in\"}", try readFile(a, roots.shared, "auth.json"));
+}
+
+test "install: a <prefix>/state whose entries cannot be read is named in one line, the install succeeds, nothing is marked done, and the next run recovers it (#1615)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try orphanedInstall(&env);
+    const legacy_z = try a.dupeZ(u8, roots.legacy);
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(legacy_z.ptr, 0o600));
+    defer _ = platform.fs.chmod(legacy_z.ptr, 0o700);
+
+    const log = try reinstallOver(&env, roots, true, false);
+    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(a, "could not recover your sign-in, settings and sessions from {s}: {s} (AccessDenied); it is tried again next time\n", .{ roots.legacy, roots.legacy })) != null);
+    try expectMissing(a, roots.shared, MARKER);
+    try expectMissing(a, roots.shared, "auth.json");
+
+    _ = platform.fs.chmod(legacy_z.ptr, 0o700);
+    const again = try reinstallOver(&env, roots, true, false);
+    try testing.expect(std.mem.indexOf(u8, again, try std.fmt.allocPrint(a, "recovered sign-in, settings, 3 sessions, history and the knowledge graph from {s} (left in place)\n", .{roots.legacy})) != null);
+    _ = try readFile(a, roots.shared, MARKER);
+}
+
+test "install: an entry of the home root that cannot be looked at is never taken as present: one line, no marker, and the next run fills it (#1615)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try orphanedInstall(&env);
+    try putFile(a, roots.shared, "projects/0123456789abcdef/s-new/transcript.jsonl", "new\n");
+    const projects_z = try a.dupeZ(u8, try std.fs.path.join(a, &.{ roots.shared, "projects" }));
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(projects_z.ptr, 0o600));
+    defer _ = platform.fs.chmod(projects_z.ptr, 0o700);
+
+    const log = try reinstallOver(&env, roots, true, false);
+    try testing.expect(std.mem.indexOf(u8, log, "could not be copied (AccessDenied), the rest is tried again next time") != null);
+    try expectMissing(a, roots.shared, MARKER);
+
+    _ = platform.fs.chmod(projects_z.ptr, 0o700);
+    const again = try reinstallOver(&env, roots, true, false);
+    try testing.expect(std.mem.indexOf(u8, again, try std.fmt.allocPrint(a, "recovered 3 sessions from {s} (left in place)\n", .{roots.legacy})) != null);
+    try testing.expectEqualStrings("three\n", try readFile(a, roots.shared, "projects/fedcba9876543210/s-three/transcript.jsonl"));
+    try testing.expectEqualStrings("new\n", try readFile(a, roots.shared, "projects/0123456789abcdef/s-new/transcript.jsonl"));
+}
+
+test "install: an edited models.toml comes back over the bundled default the 0.17.0 install wrote, and an edited one in the home root is kept (#1615)" {
+    for ([_]bool{ false, true }) |edited_at_home| {
+        var env: Env = undefined;
+        try env.init();
+        defer env.deinit();
+        const a = env.arena();
+        const roots = try orphanedInstall(&env);
+        try putFile(a, roots.legacy, "models.toml", "# edited\n");
+        try putFile(a, roots.shared, "models.toml", if (edited_at_home) "# mine\n" else state_env.bundled_models_toml);
+        const unit = try env.stage(.{ .version = "1.0.0" });
+        var log: std.Io.Writer.Allocating = .init(a);
+        _ = try install.run(a, testing.io, unit.dir, .{
+            .prefix = env.prefix,
+            .upgrade = true,
+            .shared_state = true,
+            .self_check = false,
+            .verbose = true,
+            .home = roots.home,
+            .bundled_models = state_env.bundled_models_toml,
+        }, &log.writer);
+        try testing.expectEqualStrings(if (edited_at_home) "# mine\n" else "# edited\n", try readFile(a, roots.shared, "models.toml"));
+        try testing.expectEqual(!edited_at_home, std.mem.indexOf(u8, log.written(), "  recovered models.toml\n") != null);
+        try testing.expectEqualStrings("# edited\n", try readFile(a, roots.legacy, "models.toml"));
+    }
+}
+
+test "startup: a <prefix>/state that cannot be read leaves the start working, says so, marks nothing, and the next start recovers, models.toml included (#1615)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try installedOrphan(&env);
+    try putFile(a, roots.legacy, "models.toml", "# edited\n");
+    try putFile(a, roots.shared, "models.toml", state_env.bundled_models_toml);
+    const legacy_z = try a.dupeZ(u8, roots.legacy);
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(legacy_z.ptr, 0o600));
+    defer _ = platform.fs.chmod(legacy_z.ptr, 0o700);
+
+    const first = try startInstalled(&env, roots.home, &.{}, &.{"--check-providers"});
+    errdefer std.debug.print("first exit {d}:\n{s}\n", .{ first.code, first.stderr });
+    try testing.expect(std.mem.indexOf(u8, first.stderr, try std.fmt.allocPrint(a, "could not recover your sign-in, settings and sessions from {s}", .{roots.legacy})) != null);
+    try expectMissing(a, roots.shared, MARKER);
+
+    _ = platform.fs.chmod(legacy_z.ptr, 0o700);
+    const second = try startInstalled(&env, roots.home, &.{}, &.{"--check-providers"});
+    errdefer std.debug.print("second exit {d}:\n{s}\n", .{ second.code, second.stderr });
+    try testing.expect(std.mem.indexOf(u8, second.stderr, try std.fmt.allocPrint(a, "recovered sign-in, settings, 3 sessions, history and the knowledge graph from {s} (left in place)\n", .{roots.legacy})) != null);
+    try testing.expectEqualStrings("# edited\n", try readFile(a, roots.shared, "models.toml"));
+    _ = try readFile(a, roots.shared, MARKER);
 }

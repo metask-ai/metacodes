@@ -37,9 +37,10 @@ Where the release unit comes from (one of):
 
 What to do:
   (default)           install, or upgrade the install at the prefix in place
-  --uninstall         remove the install at the prefix (with the state root inside
-                      it) and its launcher; an outside --state-dir root is kept
-  ARCHIVE|UNIT-DIR    a downloaded release archive (.tar.gz) or an unpacked unit
+  --uninstall         stop the install's TinyKG service, then remove the install at
+                      the prefix (with the state root inside it) and its launcher;
+                      an outside --state-dir root is kept
+  ARCHIVE|UNIT-DIR    a downloaded release archive (.tar.gz or .tar.xz) or an unpacked unit
 
 Where it goes:
   --prefix DIR        install directory (default ~/.local/opt/<launcher name>; with
@@ -52,6 +53,8 @@ Where it goes:
                       from the main checkout, metacodes-dev-<dir> from a worktree)
   --no-link           do not write a launcher
   --sdk ARCHIVE|DIR   use this AgentCore SDK instead of the matching one
+  --with-sdk          install the AgentCore SDK: a published release does by
+                      default, --dev only with this option (it builds the SDK)
   --no-sdk            do not install the AgentCore SDK
   --allow-downgrade   let a rerun replace a newer install with an older version
                       (without it that is refused: by the unit itself, or by
@@ -82,6 +85,10 @@ has another set, such as an older development build's). Pass --state-dir
 `metacodes --state-dir <prefix>/state` reopens it only when nothing was moved
 (once moved, <prefix>/state is removed and the state lives in ~/.metacodes).
 Other installs keep their state root.
+
+An install without an SDK removes the one an earlier install left in
+<prefix>/sdk/agentcore, unless a link or a running process still uses it
+(--verbose says so); --sdk ARCHIVE|DIR installs one again.
 
 Once installed, `metacodes update` brings the install up to date from CloudBase
 (doc/UPDATE_DESIGN.md) and keeps the recorded state root, whatever it was
@@ -234,6 +241,14 @@ unit_root() {
   die "$1 holds no release manifest.json"
 }
 
+tar_has_xz() {
+  tar --version 2>/dev/null </dev/null | grep -q liblzma
+}
+
+can_unpack_xz() {
+  command -v xz >/dev/null 2>&1 || tar_has_xz
+}
+
 unpack() { # <archive-or-dir> <scratch-subdir>
   if [ -d "$1" ]; then unit_root "$1"; return; fi
   [ -f "$1" ] || die "$1 does not exist"
@@ -245,9 +260,20 @@ unpack() { # <archive-or-dir> <scratch-subdir>
   mkdir -p "$work/$2"
   archive=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
   case "$archive" in
-    *.tar.gz|*.tgz) tar -xzf "$archive" -C "$work/$2" ;;
+    *.tar.gz|*.tgz)
+      tar -xzf "$archive" -C "$work/$2" || die "$1: tar could not unpack it; the file is damaged or incomplete, download it again" ;;
+    *.tar.xz|*.txz)
+      if command -v xz >/dev/null 2>&1; then
+        xz -dc "$archive" > "$work/$2.tar" || die "$1: xz could not decompress it; the file is damaged or incomplete, download it again"
+        tar -xf "$work/$2.tar" -C "$work/$2" || die "$1: tar could not unpack it; the file is damaged or incomplete, download it again"
+        rm -f "$work/$2.tar"
+      elif tar_has_xz; then
+        tar -xJf "$archive" -C "$work/$2" || die "$1: tar could not unpack it; the file is damaged or incomplete, download it again"
+      else
+        die "$1: this host cannot unpack .tar.xz (no xz command, and tar has no xz support); use the .tar.gz release archive"
+      fi ;;
     *.zip) (cd "$work/$2" && unzip -q "$archive") ;;
-    *) die "$1: expected a .tar.gz release archive" ;;
+    *) die "$1: expected a .tar.gz or .tar.xz release archive" ;;
   esac
   unit_root "$work/$2"
 }
@@ -398,6 +424,43 @@ existing_launcher() { # <prefix> <dir>
   echo "$found"
 }
 
+prefix_processes() {
+  P="$1/"; export P
+  ps -A -o pid= -o ppid= -o command= 2>/dev/null | awk '
+    {
+      command = $0
+      sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", command)
+      if (index(command, ENVIRON["P"] "bin/metacodes") == 1 && command ~ /[ \t]kgd([ \t]|$)/) host[$1] = 1
+      else if (index(command, ENVIRON["P"] "vendor/tinykg/tinykgd") == 1) daemon[$1] = $2
+      else if (index(command, ENVIRON["P"])) session[$1] = 1
+    }
+    END {
+      for (pid in session) print "session", pid
+      for (pid in host) print "root", pid
+      for (pid in daemon) print ((daemon[pid] in host) ? "child" : "root"), pid
+    }'
+}
+
+stop_tinykg_service() {
+  roots=$(printf '%s\n' "$2" | awk '$1 == "root" {print $2}' | tr '\n' ' ')
+  service=$(printf '%s\n' "$2" | awk '$1 == "root" || $1 == "child" {print $2}' | tr '\n' ' ')
+  [ -n "$service" ] || return 0
+  # shellcheck disable=SC2086
+  kill -TERM $roots 2>/dev/null || true
+  waited=0
+  while :; do
+    alive=""
+    for pid in $service; do
+      if kill -0 "$pid" 2>/dev/null; then alive="$alive $pid"; fi
+    done
+    [ -n "$alive" ] || break
+    [ "$waited" -lt 10 ] || die "this install's TinyKG service did not stop within 10 s (pids:$alive)"
+    sleep 1
+    waited=$((waited + 1))
+  done
+  note "stopped this install's TinyKG service (pids: $service)"
+}
+
 # Remove the install at $prefix: only one that carries this product's install
 # record, never while a process runs from it, and only a launcher this
 # install wrote. A state root outside the prefix (--state-dir) is left alone.
@@ -407,11 +470,15 @@ uninstall() {
   grep -q '"schema_version": *"metacodes-install-v1"' "$record" 2>/dev/null ||
     die "$prefix holds no metacodes install record ($record); not removing it"
   phys=$(cd "$prefix" && pwd -P)
+  processes=$(prefix_processes "$phys")
+  sessions=$(printf '%s\n' "$processes" | awk '$1 == "session" {print $2}' | tr '\n' ' ')
+  [ -z "$sessions" ] || die "processes still run from $phys (pids: $sessions); stop them first (open sessions)"
+  stop_tinykg_service "$phys" "$processes"
   # The path goes to awk through its environment (exported in the
   # substitution's subshell), so awk's own command line cannot match it.
   running=$(P="$phys/"; export P; ps -A -o pid= -o command= 2>/dev/null |
     awk 'ENVIRON["P"] != "" && index($0, ENVIRON["P"]) {print $1}' | tr '\n' ' ')
-  [ -z "$running" ] || die "processes still run from $phys (pids: $running); stop them first (its \`kgd\`, open sessions)"
+  [ -z "$running" ] || die "processes still run from $phys (pids: $running); stop them first (open sessions)"
   recorded=$(sed -n 's/.*"state_root": *"\([^"]*\)".*/\1/p' "$record" | head -n 1)
   outside_state=0
   case "$recorded" in
@@ -447,7 +514,7 @@ main() {
   link_name=""
   state_dir=""
   sdk=""
-  want_sdk=1
+  want_sdk=""
   force=""
   allow_downgrade=""
   unit=""
@@ -464,6 +531,7 @@ main() {
       --prefix) [ $# -ge 2 ] || die "--prefix needs a directory"; prefix=$2; shift 2 ;;
       --state-dir) [ $# -ge 2 ] || die "--state-dir needs a directory"; state_dir=$2; shift 2 ;;
       --sdk) [ $# -ge 2 ] || die "--sdk needs an archive or directory"; sdk=$2; shift 2 ;;
+      --with-sdk) want_sdk=1; shift ;;
       --no-sdk) want_sdk=0; shift ;;
       --link) [ $# -ge 2 ] || die "--link needs a directory"; link=$2; shift 2 ;;
       --link-name) [ $# -ge 2 ] || die "--link-name needs a name"; link_name=$2; shift 2 ;;
@@ -484,6 +552,9 @@ main() {
   [ "$dev" = 0 ] || [ -z "$unit$version" ] || die "--dev builds from source; it takes no archive and no --version"
   [ -z "$unit" ] || [ -z "$version" ] || die "name an archive or a --version, not both"
   [ "$uninstall" = 0 ] || [ -z "$unit$version$sdk" ] || die "--uninstall takes no archive, --version or --sdk"
+  if [ -z "$want_sdk" ]; then
+    if [ "$dev" = 1 ] && [ -z "$sdk" ]; then want_sdk=0; else want_sdk=1; fi
+  fi
   if [ "$dev" = 1 ]; then
     if [ -z "$source_dir" ]; then
       case "$0" in
@@ -543,7 +614,11 @@ main() {
     fi
     fetch "$base/download/$version/metacodes-$version-SHA256SUMS" "$work/SHA256SUMS" ||
       die "release $version has no metacodes-$version-SHA256SUMS at $base"
-    unit=$(download_asset "$base" "$version" "metacodes-$version-$target.tar.gz" "$work/SHA256SUMS")
+    asset="metacodes-$version-$target.tar.gz"
+    if can_unpack_xz && awk -v n="metacodes-$version-$target.tar.xz" '$2==n {found=1} END {exit !found}' "$work/SHA256SUMS"; then
+      asset="metacodes-$version-$target.tar.xz"
+    fi
+    unit=$(download_asset "$base" "$version" "$asset" "$work/SHA256SUMS")
     if [ -z "$sdk" ] && [ "$want_sdk" = 1 ]; then
       sdk_name=$(awk -v t="-$target.tar.gz" '$2 ~ /^metask-agentcore-/ && substr($2, length($2) - length(t) + 1) == t {print $2; exit}' "$work/SHA256SUMS")
       if [ -n "$sdk_name" ]; then
@@ -595,7 +670,11 @@ main() {
   elif [ "$dev" = 0 ] && [ "$link_name" = metacodes ] && [ "$prefix" = "$HOME/.local/opt/metacodes" ]; then
     case "$unit_help" in *--shared-state*) set -- "$@" --shared-state ;; esac
   fi
-  [ -n "$sdk_root" ] && set -- "$@" --sdk "$sdk_root"
+  if [ -n "$sdk_root" ]; then
+    set -- "$@" --sdk "$sdk_root"
+  else
+    case "$unit_help" in *--no-sdk*) set -- "$@" --no-sdk ;; esac
+  fi
   if [ -n "$link" ]; then
     set -- "$@" --link "$link" --link-name "$link_name"
   fi

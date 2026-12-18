@@ -159,7 +159,9 @@ fn resolveRaw(inputs: Inputs, buf: []u8) Error!RawResolved {
     if (inputs.exe_path) |exe| if (prefixOf(exe)) |prefix| {
         if (try manifestRoot(prefix, buf)) |path| return .{ .path = path, .source = .install };
     };
-    const home = nonEmpty(inputs.home) orelse return error.NoStateRoot;
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home_input = if (is_windows) platform.paths.windowsHomeFrom(inputs.home, null, null, null, &home_buf) else inputs.home;
+    const home = nonEmpty(home_input) orelse return error.NoStateRoot;
     return .{ .path = try joinInto(buf, &.{ home, default_dir_name }), .source = .home };
 }
 
@@ -504,7 +506,11 @@ test "the resolved root has one spelling: no trailing separator" {
     try std.testing.expectEqualStrings("/x", (try resolveFrom(.{ .flag = "/x/" }, &buf)).path);
     try std.testing.expectEqualStrings("/x", (try resolveFrom(.{ .env = "/x//" }, &buf)).path);
     try std.testing.expectEqualStrings("/", (try resolveFrom(.{ .env = "/" }, &buf)).path);
-    try std.testing.expectEqualStrings("/home/u/.metacodes", (try resolveFrom(.{ .home = "/home/u/" }, &buf)).path);
+    if (is_windows) {
+        try std.testing.expectEqualStrings("C:\\home\\u\\.metacodes", (try resolveFrom(.{ .home = "C:\\home\\u\\" }, &buf)).path);
+    } else {
+        try std.testing.expectEqualStrings("/home/u/.metacodes", (try resolveFrom(.{ .home = "/home/u/" }, &buf)).path);
+    }
 }
 
 test "a verbatim --state-dir or METACODES_HOME resolves to its plain spelling; one without a plain spelling is refused" {

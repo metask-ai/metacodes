@@ -642,7 +642,6 @@ pub fn note_run_end(state: &mut UiState, stop: Option<StopReason>) {
 
 fn open_dialog(state: &mut UiState, args: MetaskArgs, others: String) -> Vec<Effect> {
     let mut dialog = MetaskDialog::new(args, others);
-    dialog.set_page_rows(crate::view::model_picker::page_rows(state.height));
     let action = if args.over_ssh {
         dialog.offer_ways();
         Action::Redraw
@@ -650,6 +649,7 @@ fn open_dialog(state: &mut UiState, args: MetaskArgs, others: String) -> Vec<Eff
         dialog.start()
     };
     state.metask_dialog = Some(dialog);
+    super::fit_page_rows(state);
     let mut fx = apply(state, action);
     fx.push(Effect::Redraw);
     fx
@@ -777,7 +777,6 @@ pub fn submitted(state: &mut UiState, outcome: Result<String, String>) -> Vec<Ef
 }
 
 pub fn polled(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
-    let height = state.height;
     let Some(dialog) = &mut state.metask_dialog else {
         return Vec::new();
     };
@@ -785,10 +784,9 @@ pub fn polled(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effec
         Ok(json) => {
             let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
             let action = dialog.polled(&v);
-            if dialog.stage == Stage::ChooseModel {
-                dialog.set_page_rows(crate::view::model_picker::page_rows(height));
-            }
-            apply(state, action)
+            let fx = apply(state, action);
+            super::fit_page_rows(state);
+            fx
         }
         Err(_) => {
             dialog.polling = false;
@@ -870,9 +868,9 @@ pub fn open_first_choice(state: &mut UiState) -> Vec<Effect> {
         String::new(),
     );
     dialog.chooser = true;
-    dialog.set_page_rows(crate::view::model_picker::page_rows(state.height));
     let action = dialog.start();
     state.metask_dialog = Some(dialog);
+    super::fit_page_rows(state);
     let mut fx = apply(state, action);
     fx.push(Effect::Redraw);
     fx

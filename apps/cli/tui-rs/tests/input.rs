@@ -715,7 +715,7 @@ fn shift_tab_cycles_default_accept_edits_and_bypass_during_a_reply_too() {
     assert_eq!(d.kernel.modes.last().unwrap(), "full_access");
     assert_eq!(
         d.rows().last().unwrap().split("  ").next().unwrap(),
-        " ⏵⏵ bypass permissions on (shift+tab to cycle)"
+        " ⏵⏵ full access on (shift+tab to cycle)"
     );
     d.event(key(KeyCode::BackTab));
     assert_eq!(d.state.info.permission_mode, "default");
@@ -762,7 +762,7 @@ fn mode_command_refuses_bypass_and_auto_before_the_kernel_is_asked_when_settings
         last(&d),
         (
             CellKind::ResultDanger,
-            "Permission mode not changed: bypassPermissions is disabled by settings".into()
+            "Permission mode not changed: full access is disabled by settings (disableBypassPermissionsMode)".into()
         )
     );
     d.state.composer.set_text("");
@@ -774,13 +774,13 @@ fn mode_command_refuses_bypass_and_auto_before_the_kernel_is_asked_when_settings
         last(&d),
         (
             CellKind::ResultDanger,
-            "Permission mode not changed: auto mode is disabled by settings".into()
+            "Permission mode not changed: auto is disabled by settings (disableAutoMode)".into()
         )
     );
 }
 
 #[test]
-fn typing_mode_and_a_space_lists_the_five_modes_with_descriptions() {
+fn typing_mode_and_a_space_lists_the_five_modes_with_descriptions_shift_tab_three_first() {
     let mut d = driver("user q\nassistant a\nend\n");
     typed(&mut d, "/mode ");
     let menu = d.state.slash_menu();
@@ -789,10 +789,10 @@ fn typing_mode_and_a_space_lists_the_five_modes_with_descriptions() {
         names,
         vec![
             "/mode default",
-            "/mode acceptEdits",
+            "/mode accept edits",
+            "/mode full access",
             "/mode auto",
-            "/mode dontAsk",
-            "/mode bypassPermissions",
+            "/mode allow rules only",
         ]
     );
     assert!(menu.iter().all(|c| !c.desc.is_empty()));
@@ -807,10 +807,10 @@ fn tab_after_mode_completes_the_name_and_enter_applies_the_highlighted_mode() {
     d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Tab));
-    assert_eq!(d.state.draft_text(), "/mode auto");
+    assert_eq!(d.state.draft_text(), "/mode full access");
     d.event(key(KeyCode::Enter));
-    assert_eq!(d.kernel.modes, vec!["auto".to_string()]);
-    assert_eq!(d.state.info.permission_mode, "auto");
+    assert_eq!(d.kernel.modes, vec!["bypassPermissions".to_string()]);
+    assert_eq!(d.state.info.permission_mode, "full_access");
 }
 
 #[test]
@@ -858,7 +858,7 @@ fn shift_tab_pending_from_a_mode_shows_both_and_a_refusal_is_said() {
     d.event(key(KeyCode::BackTab));
     assert_eq!(
         d.rows().last().unwrap().split("  ").next().unwrap(),
-        " ⏵⏵ accept edits → bypass permissions once this turn ends · esc to interrupt"
+        " ⏵⏵ accept edits → full access once this turn ends · esc to interrupt"
     );
     d.kernel.refuse_mode = Some("InvalidArgument: unknown permission mode".into());
     d.event(key(KeyCode::BackTab));

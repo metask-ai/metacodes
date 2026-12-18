@@ -1063,7 +1063,7 @@ def _inspect_archive(path: Path, allow_dirs: bool = True) -> Tuple[Dict[str, byt
                     if not is_dir and file_type in (0, stat.S_IFREG) and name not in members:
                         members[name] = archive.read(info)
             return members, problems
-        with tarfile.open(path, "r:gz") as archive:
+        with tarfile.open(path, "r:xz" if path.name.endswith(".tar.xz") else "r:gz") as archive:
             for member in archive.getmembers():
                 name = member.name
                 canonical = posixpath.normpath(name.replace("\\", "/"))
@@ -1361,15 +1361,22 @@ def verify_main_dist(root: Path, dist: Path, main_version: str, published_sums: 
             findings.append(f"{path.name} is an AgentCore deliverable; AgentCore is released under its own tag")
         elif not path.name.startswith(prefix):
             findings.append(f"{path.name} is not a metacodes {main_version} deliverable")
-    units = [p for p in assets if p.name.startswith(prefix) and p.name.endswith((".tar.gz", ".zip")) and not p.name.endswith("-debug.tar.gz")]
+    units = [p for p in assets if p.name.startswith(prefix) and p.name.endswith((".tar.gz", ".tar.xz", ".zip")) and not p.name.endswith("-debug.tar.gz")]
     if not units:
         findings.append(f"this release has no metacodes {main_version} unit")
     for path in units:
-        coordinate = path.name[: -len(".zip" if path.name.endswith(".zip") else ".tar.gz")]
+        suffix = next(suffix for suffix in (".zip", ".tar.gz", ".tar.xz") if path.name.endswith(suffix))
+        coordinate = path.name[: -len(suffix)]
         members, archive_problems = _inspect_archive(path, allow_dirs=True)
         if archive_problems:
             findings.extend(archive_problems)
             continue
+        if suffix == ".tar.xz":
+            sibling = path.with_name(f"{coordinate}.tar.gz")
+            if not sibling.is_file():
+                findings.append(f"{path.name} has no {sibling.name} beside it; installed versions read only the .tar.gz")
+            elif _inspect_archive(sibling, allow_dirs=True)[0] != members:
+                findings.append(f"{path.name} does not hold the files of {sibling.name}")
         manifest_bytes = members.get(f"{coordinate}/manifest.json")
         if manifest_bytes is None:
             findings.append(f"{path.name} has no manifest.json at its root")

@@ -195,6 +195,7 @@ fn slash_resume_after_clear_restores_persisted_goal_and_respects_clear() {
             add_dirs: Vec::new(),
             newline: None,
             first_choice_allowed: false,
+            recovered: None,
         };
 
         let (sink, mut inbox) = kernel_support::channel_sink();
@@ -287,6 +288,7 @@ fn startup_resume_after_drop_restores_persisted_goal_and_updates() {
             add_dirs: Vec::new(),
             newline: None,
             first_choice_allowed: false,
+            recovered: None,
         };
 
         let (sink, mut inbox) = kernel_support::channel_sink();
@@ -502,6 +504,7 @@ fn empty_or_corrupt_goal_json_does_not_fail_resume() {
             add_dirs: Vec::new(),
             newline: None,
             first_choice_allowed: false,
+            recovered: None,
         };
 
         let (sink, mut inbox) = kernel_support::channel_sink();
@@ -589,6 +592,7 @@ fn oversized_or_unreadable_goal_json_is_not_unlinked_without_clear() {
             add_dirs: Vec::new(),
             newline: None,
             first_choice_allowed: false,
+            recovered: None,
         };
 
         let (sink, mut inbox) = kernel_support::channel_sink();

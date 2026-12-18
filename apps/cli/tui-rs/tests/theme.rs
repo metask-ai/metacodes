@@ -25,6 +25,7 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::Color;
 use ratatui::style::Modifier;
+use unicode_width::UnicodeWidthStr;
 
 const TASKS: &str = r#"tasks {"tasks":[{"id":"1","subject":"Write tests","active_form":"Writing tests","status":"in_progress","claim_seq":1},{"id":"2","subject":"Ship it","status":"pending"},{"id":"3","subject":"Plan","status":"completed"}]}
 "#;
@@ -188,13 +189,107 @@ fn accept_edits_badge_is_light_orange_and_stays_apart_from_accent_warn_and_dange
         assert_ne!(basic, Some(taken));
     }
     assert_eq!(
-        view::theme::mode_for("auto", ColorCapability::Truecolor),
-        view::theme::warn()
+        view::theme::mode_for("auto", ColorCapability::Truecolor).fg,
+        Some(Color::Rgb(168, 148, 246))
     );
     assert_eq!(
-        view::theme::mode_for("full_access", ColorCapability::Truecolor),
-        view::theme::danger()
+        view::theme::mode_for("full_access", ColorCapability::Truecolor).fg,
+        Some(Color::Rgb(168, 148, 246))
     );
+}
+
+#[test]
+fn full_access_dont_ask_and_auto_badges_take_the_accent_and_never_red() {
+    for cap in [
+        ColorCapability::Truecolor,
+        ColorCapability::Extended256,
+        ColorCapability::Basic16,
+    ] {
+        for mode in ["full_access", "dont_ask", "auto"] {
+            let style = view::theme::mode_for(mode, cap);
+            assert_eq!(
+                style.fg,
+                Some(view::color::accent_color(cap)),
+                "{mode} {cap:?}"
+            );
+            assert_ne!(style.fg, Some(Color::Red), "{mode} {cap:?}");
+            assert_ne!(style, view::theme::danger(), "{mode} {cap:?}");
+        }
+    }
+    assert_eq!(
+        view::theme::mode_for("full_access", ColorCapability::Extended256).fg,
+        Some(Color::Indexed(141))
+    );
+    assert_eq!(
+        view::theme::mode_for("dont_ask", ColorCapability::Basic16).fg,
+        Some(Color::Magenta)
+    );
+    assert_eq!(
+        view::theme::mode_for("default", ColorCapability::Truecolor),
+        view::theme::dim()
+    );
+    assert_eq!(
+        view::theme::mode_for("accept_edits", ColorCapability::Truecolor).fg,
+        Some(Color::Rgb(245, 178, 107))
+    );
+}
+
+fn footer_mode_colors(d: &Driver, text: &str) -> Vec<Color> {
+    let buf = buffer(d);
+    let rows = d.rows();
+    let y = (rows.len() - 1) as u16;
+    let row = rows.last().unwrap().clone();
+    assert!(row.starts_with(text), "{row:?}");
+    (0..buf.area.width)
+        .map(|x| &buf[(x, y)])
+        .scan(0usize, |used, cell| {
+            let at = *used;
+            *used += cell.symbol().width();
+            Some((at, cell))
+        })
+        .take_while(|(at, _)| *at < text.width())
+        .filter(|(_, cell)| !cell.symbol().trim().is_empty())
+        .map(|(_, cell)| cell.fg)
+        .collect()
+}
+
+#[test]
+fn full_access_footer_says_full_access_in_the_accent_on_dark_and_light() {
+    for (variant, look) in [(Variant::Dark, Look::Dark), (Variant::Light, Look::Light)] {
+        for (mode, title) in [
+            ("full_access", "full access"),
+            ("dont_ask", "allow rules only"),
+            ("auto", "auto"),
+        ] {
+            let mut d = with_theme(variant, ColorCapability::Truecolor);
+            d.state.info.permission_mode = mode.into();
+            let text = format!(" ⏵⏵ {title} on (shift+tab to cycle)");
+            let line = view::footer_line(&d.state);
+            assert_eq!(line.spans[0].content, text.as_str());
+            assert_eq!(line.spans[0].style, view::theme::accent());
+            let mut expected = Buffer::empty(ratatui::layout::Rect::new(0, 0, 1, 1));
+            expected[(0, 0)].set_style(view::theme::accent());
+            let area = expected.area;
+            view::theme::apply(&mut expected, area, look);
+            let colors = footer_mode_colors(&d, &text);
+            assert!(!colors.is_empty());
+            for fg in colors {
+                assert_eq!(fg, expected[(0, 0)].fg, "{variant:?} {mode}");
+                assert_ne!(fg, Color::Red, "{variant:?} {mode}");
+            }
+        }
+    }
+}
+
+#[test]
+fn full_access_footer_has_no_color_on_monochrome() {
+    let mut d = with_theme(Variant::Monochrome, ColorCapability::Truecolor);
+    d.state.info.permission_mode = "full_access".into();
+    let colors = footer_mode_colors(&d, " ⏵⏵ full access on (shift+tab to cycle)");
+    assert!(!colors.is_empty());
+    assert!(colors.iter().all(|&fg| fg == Color::Reset), "{colors:?}");
+    let buf = buffer(&d);
+    assert!(buf.content().iter().all(|c| c.fg == Color::Reset));
 }
 
 #[test]

@@ -84,7 +84,7 @@ process-global resolution.
 
 ## 4. Installer
 
-`bin/metacodes install --prefix <dir> [--state-dir <dir>] [--sdk <bundle>]
+`bin/metacodes install --prefix <dir> [--state-dir <dir>] [--sdk <bundle> | --no-sdk]
 [--link <dir> [--link-name <name>]] [--upgrade] [--allow-downgrade] [--force]
 [--release-base <url> | --checkout <dir>]` (apps/cli/src/app/install.zig),
 run from an extracted release unit or one staged from source (`release:verify`):
@@ -118,7 +118,36 @@ run from an extracted release unit or one staged from source (`release:verify`):
    another version, removes the files the old manifest listed and the new one
    does not. The state root is never touched;
 4. with `--sdk`, replaces `<prefix>/sdk/agentcore/` with the AgentCore bundle,
-   each file verified against that bundle's manifest;
+   each file verified against that bundle's manifest. With `--no-sdk` it
+   removes the `<prefix>/sdk/agentcore/` an earlier install left, but only
+   when nothing uses it: the folder must be a real directory holding only the
+   files its SDK manifest lists, none of them a symlink or a file with another
+   hard link, none open or mapped by another process, and no process may run
+   an executable from it (`process_scan.openUnder`, `process_scan.listUnder`).
+   On macOS a file counts as open when `proc_listpidspath` names a process
+   (shared libraries are asked first, so an SDK in use is found at once); on
+   Linux one pass reads every process's `/proc/<pid>/fd` and
+   `/proc/<pid>/maps`, which cannot show another user's processes, and a
+   read error or a file past 64 MiB keeps the SDK; on Windows
+   a file that cannot be opened without sharing is held. A project that only
+   builds against the SDK (a `path` dependency on its bindings, `-I`/`-L`
+   flags, `METACODES_AGENTCORE_SDK`) is not a use: nothing on disk says so, and
+   it fails at its next build. The removal first renames the folder to
+   `<prefix>/sdk/.agentcore-removing`, so `metacodes update` never sees half an
+   SDK; it unlinks the listed files that are still regular files with no other
+   hard link, never following a symlink, removes the emptied folders from the
+   deepest up, and removes `manifest.json` last. A file that appeared after the
+   check stays, and the folder is renamed back with only such files in it. An
+   install that finds `.agentcore-removing` from one that was cut short
+   finishes it first; one it cannot finish is reported and left, and the
+   removal stages under `.agentcore-removing-2` and so on. An error after the
+   rename names the staged folder, which the next install finishes. Any error
+   other than running out of memory keeps the SDK, and the install goes on. Under `--verbose` one line says what was
+   removed and how much space it freed, with how to install the SDK again
+   (`scripts/install.sh --sdk <AgentCore bundle>`, `--dev --with-sdk` from a
+   checkout, `install.ps1 -Sdk <AgentCore bundle>`), or why the SDK was kept;
+   without `--verbose` nothing is printed. Without either option the SDK
+   folder is left as it is;
 5. with `--link`, writes a launcher script (POSIX `sh`, Windows `.cmd`) that
    `exec`s the installed executable. The name must be free or hold this
    install's own launcher (in any form `metacodes install` wrote); a symlink
@@ -233,6 +262,65 @@ Windows). That split is kept as designed
 ([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
 0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358).
 
+The 0.17.0 and 0.18.0 units switched such an install to `~/.metacodes`
+without moving `<prefix>/state` ([#1615](https://github.com/metask-ai/metacodes/issues/1615)),
+and the move above never runs for a record that already names the shared
+root. The base module `app/state_recovery.zig` copies back what the shared
+root lacks. It runs when the root in use is `<home>/.metacodes`, the install
+record names that root, and `<prefix>/state` is a directory (not a link)
+holding `auth.json`, `config.json`, `oauth/`, `projects/` or `history`. It
+copies a fixed list of user entries the shared root does not have at all;
+`projects/` is filled per project and per session directory, `pastes/` and
+`agentcore/sessions/` per entry, and `kg/` leaves out `daemon.json`, the
+service log and its lock, so the next autostart provisions a configuration
+for the copied store. An entry the shared root has is never replaced or
+merged, with one exception taken from the move above: a `models.toml` byte
+for byte the bundled default (the caller passes `model_context.BUNDLED`) gives
+way to the legacy root's, an edited one is kept, and a legacy one that is
+itself the bundled default is not copied. Every models.toml path ends in one
+of three ways: the legacy file is in place, an edited file in the shared root
+is kept, or the run records a failure and writes no marker, so the next start
+tries again. The replacement first moves the shared root's file aside with
+`renameNoReplace` (a filesystem without that rename is a failure) and checks
+the moved copy. Only when it is still the default does the legacy file go in,
+again without replacing. A file someone writes there meanwhile stays: an
+edited one is kept, while a bundled default written again is a failure. A
+moved copy that changed goes back; one that cannot be read goes back and is
+a failure. When its name is taken by then, it goes to
+`models.toml.kept-<staging name>` and that is a failure; when even that fails,
+it stays in the staging directory, which the run then keeps and names in the
+line. For `kg/` and `ledger/` the line names the earlier one, unless
+`.metacodes-recovered` in the shared root shows the copy came from here. Each
+entry is copied into a staging directory of its own run,
+`.metacodes-recovering-<pid>-<random>/` in the shared root (created only
+when the run copies something, never reused, and never removed by another
+run), files 0600 and directories 0700, links and other special files
+skipped, and moved into place with `platform.fs.renameNoReplace` (`renameat2`
+with `RENAME_NOREPLACE` on Linux, `renamex_np` with `RENAME_EXCL` on macOS,
+`MoveFileExW` without replace on Windows), so a name another process creates
+first is never replaced and an entry moved this way is whole. Where the
+filesystem has no such rename, a file is hard-linked into place and a
+directory is created with `mkdir` and filled the same way: a name another
+process creates inside it meanwhile stays theirs, and an error part way
+leaves the part already placed (only an empty directory is removed), which
+a later run takes as present unless the entry is filled per child
+(`projects/`, `pastes/`, `agentcore/sessions/`). The run removes its staging
+directory at the end unless it holds a `models.toml` that could not be put
+back. Only a missing name counts as missing: a `stat`
+that fails for any other reason, in either root or on the startup marker, is
+a failure, never "no data", "already there" or "already checked". `install.zig` calls it after the files are installed, for `install.sh`,
+`install.ps1` and `metacodes update` alike, and prints one line
+(`recovered sign-in, settings and 23 sessions from <prefix>/state (left in
+place)`), the entries under it with `--verbose`; a failure is named in that
+line and never fails the install. The runner calls it once at startup,
+before `--resume` is resolved, and writes `.metacodes-recovery-checked` in
+the shared root after a run without failures, so later starts stat only that
+file; an install whose record names `state` resolves another root and skips
+it without any filesystem access. The line goes to stderr, or, for an
+interactive start that hands over to `metacodes-tui`, through
+`METACODES_RECOVERED_STATE`, which the TUI removes from its environment and
+shows as a notice. `<prefix>/state` is never changed.
+
 For a 0.16 default install (default prefix, record `state_root` `state`, no
 `--state-dir` / `-StateDir`), the two paths end in different places:
 
@@ -289,17 +377,24 @@ existing authenticated home state directory.
   the latest tag (the `/releases/latest` redirect, no API call) or
   `--version`, the host's archive (`aarch64-macos`, `x86_64-linux-gnu`) and,
   when the release carries one, the matching AgentCore SDK archive, each
-  checked against the release's `metacodes-<tag>-SHA256SUMS`. AgentCore is
+  checked against the release's `metacodes-<tag>-SHA256SUMS`. The host's
+  archive is the `.tar.xz` when the sums list one and the machine can unpack
+  it (an `xz` command, or a `tar` built with liblzma, as macOS's is), and the
+  `.tar.gz` otherwise; the choice is made before the download. AgentCore is
   released under its own `agentcore-vX.Y.Z` tags, so a release since then has
   no SDK and the install goes without one; `--sdk <archive>` installs one from
-  an AgentCore release. `--release-base` names a mirror with the same
+  an AgentCore release. An install that gets no SDK, from either script and
+  however the unit was obtained, passes `--no-sdk` to a unit whose
+  `install --help` names it, so the SDK an earlier install left is removed
+  (step 4). `--release-base` names a mirror with the same
   `download/<tag>/<asset>` layout. A unit whose manifest is not schema 2 (a
   release before the installer) is refused rather than executed: its
   executable would read `install` as a prompt;
 - **a checkout** (`--dev`, or `--source <dir>` when piped): kernels,
   `kernel_pins.py`, `agentcore:archive`, the Rust interface and
   `release:verify`, ReleaseSafe as release.yml builds them, into
-  `<checkout>/zig-out/dev-unit`. The Rust interface is built when `cargo` is
+  `<checkout>/zig-out/dev-unit`. The AgentCore SDK is installed with `--dev`
+  only when `--with-sdk` (or `--sdk <archive>`) asks for it. The Rust interface is built when `cargo` is
   on `PATH`: `apps/cli/tui-rs/scripts/release-build.sh` for the host's
   release target, against the AgentCore bundle just staged, into
   `<checkout>/zig-out/dev-unit-tui`, and `release:verify` takes it with
@@ -363,8 +458,10 @@ install up to date from CloudBase, whatever it was installed from
 selection) remains available when selecting another install from the checkout.
 Both remove only a prefix holding this product's install record, never while a
 session runs from it, together with the launcher only when it is this install's
-own. `metacodes uninstall` stops this install's TinyKG service first, as
-`metacodes update` does, and removes only what the installer put there: the
+own. Both stop this install's TinyKG service first, as `metacodes update`
+does: `install.sh --uninstall` sends TERM to the `kgd` the prefix's executable
+runs (and to a `tinykgd` from the prefix whose `kgd` is gone) and waits up to
+10 s for them to exit. `metacodes uninstall` removes only what the installer put there: the
 files `manifest.json` and an installed SDK manifest list, the install record,
 `.update/`, a state root inside the prefix and the folders that end up empty.
 Anything else is named and kept, and so is the prefix folder that holds it. A state root inside the prefix goes with it when it is still the active

@@ -124,12 +124,31 @@ an install upgraded only with it stays on `<prefix>/state`. Pass
 `metacodes --state-dir <prefix>/state` reopens the old root only when nothing
 was moved (once state has moved, `<prefix>/state` is removed and the state now
 lives in `~/.metacodes`, or `%USERPROFILE%\.metacodes` on Windows).
+The 0.17.0 and 0.18.0 install scripts switched such an install to
+`~/.metacodes` without moving anything. The installer (`install.sh`,
+`install.ps1` and `metacodes update`), and otherwise the first start, copies
+back what `~/.metacodes` lacks from `<prefix>/state`: the sign-in, settings,
+sessions it does not have, history and the TinyKG store. Nothing in
+`~/.metacodes` is replaced except a `models.toml` that is byte-for-byte the
+bundled default; an edited `models.toml` is kept. `<prefix>/state` is left in
+place, and one line says what came back.
 See [Local configuration](LOCAL_CONFIG.md#where-the-file-is) for the Windows
 paths.
 
 `--sdk` adds the
 AgentCore SDK under `<prefix>/sdk/agentcore/` (`include/metask/agentcore.h`,
-`lib/`, Zig and Rust bindings).
+`lib/`, Zig and Rust bindings). `install.sh --dev` builds and installs it only
+with `--with-sdk`. An install or `metacodes update` without an SDK removes the
+one an earlier install left there, unless a link or a running process still
+uses it; `--verbose` says so. A project that only builds against it (a `path`
+dependency on its bindings, `-I`/`-L` flags, `METACODES_AGENTCORE_SDK`) does
+not count as a use, so if you build against `<prefix>/sdk/agentcore/`,
+install it again after an update: `scripts/install.sh --sdk <AgentCore bundle>`
+(an `agentcore-vX.Y.Z` release archive or an unpacked bundle), or
+`scripts/install.sh --dev --with-sdk` from a checkout, or on Windows
+`install.ps1 -Sdk <AgentCore bundle>`, and from then on update with
+`metacodes update --no-sdk`, which keeps it. Building against a bundle outside
+the install avoids this.
 
 The scripts only unpack (and refuse a downgrade for a release up to 0.5.0,
 whose own install does not); the install is `bin/metacodes install` (`--help`

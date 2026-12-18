@@ -36,6 +36,7 @@ TCB_PACKAGE = "@cloudbase/cli@3.8.3"
 SITE_SERVICE = "metacode"
 SITE_DEPLOY_PATH = "/metacode"
 ARCHIVE_TARGETS = ("aarch64-macos", "x86_64-macos", "aarch64-linux-gnu", "x86_64-linux-gnu", "x86_64-windows-gnu")
+XZ_TARGETS = tuple(target for target in ARCHIVE_TARGETS if target != "x86_64-windows-gnu")
 INSTALLERS = ("install.sh", "install.ps1")
 SITE_FILES = (
     "index.html",
@@ -101,9 +102,27 @@ def parse_semver(text: str) -> Tuple[int, int, int]:
     return major, minor, patch
 
 
-def archive_name(version: str, target: str) -> str:
-    suffix = "zip" if target == "x86_64-windows-gnu" else "tar.gz"
+def archive_slots() -> List[Tuple[str, str]]:
+    return [(target, "zip" if target == "x86_64-windows-gnu" else "tar.gz") for target in ARCHIVE_TARGETS] + [
+        (target, "tar.xz") for target in XZ_TARGETS
+    ]
+
+
+def slot_name(version: str, slot: Tuple[str, str]) -> str:
+    target, suffix = slot
     return f"metacodes-{version}-{target}.{suffix}"
+
+
+def archive_name(version: str, target: str) -> str:
+    return slot_name(version, (target, "zip" if target == "x86_64-windows-gnu" else "tar.gz"))
+
+
+def xz_archive_name(version: str, target: str) -> str:
+    return slot_name(version, (target, "tar.xz"))
+
+
+def release_archives(version: str) -> List[str]:
+    return [slot_name(version, slot) for slot in archive_slots()]
 
 
 def sums_name(version: str) -> str:
@@ -111,13 +130,15 @@ def sums_name(version: str) -> str:
 
 
 def latest_files(version: str) -> List[Tuple[str, str]]:
-    return [("installer-sh", "install.sh"), ("installer-ps1", "install.ps1")] + [
-        (target, archive_name(version, target)) for target in ARCHIVE_TARGETS
-    ]
+    return (
+        [("installer-sh", "install.sh"), ("installer-ps1", "install.ps1")]
+        + [(target, archive_name(version, target)) for target in ARCHIVE_TARGETS]
+        + [(f"{target}-xz", xz_archive_name(version, target)) for target in XZ_TARGETS]
+    )
 
 
 def bundle_files(version: str) -> List[str]:
-    archives = [archive_name(version, target) for target in ARCHIVE_TARGETS]
+    archives = release_archives(version)
     return archives + [name + ".sha256" for name in archives] + [sums_name(version), *INSTALLERS]
 
 
@@ -192,8 +213,7 @@ def verify_bundle(bundle_root: Path, version: str) -> Latest:
     if latest.version != version:
         raise PublishError(f"latest.txt names {latest.version}, not {version}")
     sums = read_text(vdir / sums_name(version)).split("\n")
-    for target in ARCHIVE_TARGETS:
-        name = archive_name(version, target)
+    for name in release_archives(version):
         digest = sha256_file(vdir / name)
         if latest.digests[name] != digest:
             raise PublishError(f"latest.txt digest for {name} differs from the archive")
@@ -216,8 +236,7 @@ def stage_bundle(version: str, dist: Path, installers: Dict[str, bytes], out: Pa
     if out.exists() or out.is_symlink():
         raise PublishError(f"{out} already exists; stage into a new directory")
     digests: Dict[str, str] = {}
-    for target in ARCHIVE_TARGETS:
-        name = archive_name(version, target)
+    for name in release_archives(version):
         require_file(dist / name, name)
         require_file(dist / (name + ".sha256"), name + ".sha256")
         digest = sha256_file(dist / name)
@@ -237,8 +256,7 @@ def stage_bundle(version: str, dist: Path, installers: Dict[str, bytes], out: Pa
         digests[name] = sha256_bytes(data)
     vdir = out / f"v{version}"
     vdir.mkdir(parents=True)
-    for target in ARCHIVE_TARGETS:
-        name = archive_name(version, target)
+    for name in release_archives(version):
         shutil.copyfile(dist / name, vdir / name)
         (vdir / (name + ".sha256")).write_bytes((dist / (name + ".sha256")).read_bytes())
     (vdir / sums_name(version)).write_bytes(sums)
@@ -352,7 +370,7 @@ def check_monotonic(version: str, live: Optional[str], allow_rollback: bool) -> 
 
 
 def release_assets(version: str, commit: str, work: Path) -> Tuple[Path, Dict[str, bytes]]:
-    names = [archive_name(version, target) for target in ARCHIVE_TARGETS]
+    names = release_archives(version)
     names += [name + ".sha256" for name in names] + [sums_name(version)]
     dest = work / "release"
     dest.mkdir()
@@ -397,8 +415,7 @@ def check_against_release(version: str, bundle_root: Path, release_dir: Path, in
     vdir = bundle_root / f"v{version}"
     if sha256_file(vdir / sums_name(version)) != sha256_file(release_dir / sums_name(version)):
         raise PublishError(f"{sums_name(version)} differs between the CI bundle and the published GitHub Release")
-    for target in ARCHIVE_TARGETS:
-        name = archive_name(version, target)
+    for name in release_archives(version):
         bundle_digest = sha256_file(vdir / name)
         release_digest = sha256_file(release_dir / name)
         if bundle_digest != release_digest:
@@ -742,7 +759,7 @@ def verify_site(version: str, latest_text: str, site: Path) -> None:
                 raise PublishError(f"the live homepage does not show {version}")
             for name in INSTALLERS:
                 url = f"{LIVE_BASE}/{name}"
-                body = fetch(url)
+                body = fetch(f"{url}?t={int(time.time())}")
                 if body != (site / "metacodes" / name).read_bytes():
                     served = "answered with an HTML page" if body[:1] == b"<" else "serves different bytes"
                     raise PublishError(f"{url} {served}, not the site checkout's metacodes/{name}")
@@ -826,24 +843,24 @@ def stage(args: argparse.Namespace) -> int:
     return 0
 
 
-def find_cli_archives(dist: Path) -> Tuple[str, Dict[str, Path]]:
+def find_cli_archives(dist: Path) -> Tuple[str, Dict[Tuple[str, str], Path]]:
     if not dist.is_dir() or dist.is_symlink():
         raise PublishError(f"dist is not a directory: {dist}")
-    found: Dict[str, Tuple[str, Path]] = {}
+    found: Dict[Tuple[str, str], Tuple[str, Path]] = {}
     entries = sorted(dist.iterdir())
-    for target in ARCHIVE_TARGETS:
-        suffix = ".zip" if target == "x86_64-windows-gnu" else ".tar.gz"
-        pattern = re.compile(rf"^metacodes-(?P<version>[0-9][0-9A-Za-z.+-]*)-{re.escape(target)}{re.escape(suffix)}$")
+    for slot in archive_slots():
+        target, suffix = slot
+        pattern = re.compile(rf"^metacodes-(?P<version>[0-9][0-9A-Za-z.+-]*)-{re.escape(target)}\.{re.escape(suffix)}$")
         matches = [(match.group("version"), path) for path in entries for match in [pattern.match(path.name)] if match]
         if not matches:
-            raise PublishError(f"no metacodes archive for {target} in {dist}")
+            raise PublishError(f"no metacodes .{suffix} archive for {target} in {dist}")
         if len(matches) > 1:
-            raise PublishError(f"multiple metacodes archives for {target}: {', '.join(path.name for _, path in matches)}")
-        found[target] = matches[0]
+            raise PublishError(f"multiple metacodes .{suffix} archives for {target}: {', '.join(path.name for _, path in matches)}")
+        found[slot] = matches[0]
     versions = sorted({version for version, _ in found.values()})
     if len(versions) != 1:
         raise PublishError(f"expected one metacodes version in {dist}, found {versions}")
-    return versions[0], {target: path for target, (_, path) in found.items()}
+    return versions[0], {slot: path for slot, (_, path) in found.items()}
 
 
 def run_script(script: Path, *args: str, label: str) -> None:
@@ -866,16 +883,15 @@ def rehearse_bundle(dist: Path, repo_root: Path, work: Path, published: Optional
     except CutError as error:
         raise PublishError(str(error)) from None
     validate_version(base)
-    digests: Dict[str, str] = {}
-    for target in ARCHIVE_TARGETS:
-        src_archive = archives[target]
+    digests: Dict[Tuple[str, str], str] = {}
+    for slot, src_archive in archives.items():
         src_sidecar = dist / (src_archive.name + ".sha256")
         require_file(src_archive, src_archive.name)
         require_file(src_sidecar, src_sidecar.name)
         digest = sha256_file(src_archive)
         if src_sidecar.read_bytes() != f"{digest}  {src_archive.name}\n".encode("ascii"):
             raise PublishError(f"{src_sidecar.name} does not match {src_archive.name}")
-        digests[target] = digest
+        digests[slot] = digest
     installers: Dict[str, bytes] = {}
     for name in INSTALLERS:
         path = repo_root / "scripts" / name
@@ -883,12 +899,11 @@ def rehearse_bundle(dist: Path, repo_root: Path, work: Path, published: Optional
         installers[name] = path.read_bytes()
     cdn_dist = work / "cdn-dist"
     cdn_dist.mkdir(parents=True)
-    for target in ARCHIVE_TARGETS:
-        src_archive = archives[target]
-        dest_name = archive_name(base, target) if development else src_archive.name
+    for slot, src_archive in archives.items():
+        dest_name = slot_name(base, slot) if development else src_archive.name
         shutil.copyfile(src_archive, cdn_dist / dest_name)
         if development:
-            (cdn_dist / (dest_name + ".sha256")).write_bytes(f"{digests[target]}  {dest_name}\n".encode("ascii"))
+            (cdn_dist / (dest_name + ".sha256")).write_bytes(f"{digests[slot]}  {dest_name}\n".encode("ascii"))
         else:
             shutil.copyfile(dist / (src_archive.name + ".sha256"), cdn_dist / (dest_name + ".sha256"))
     scripts_dir = Path(__file__).resolve().parent

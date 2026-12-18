@@ -484,8 +484,10 @@ The document checks have separate boundaries:
   `release:stage` and `release:docs`. The latter copies only those documents
   and licences. `zig build release:docs:check --prefix <empty-directory>`
   additionally checks generated notices and verifies that each installed byte
-  matches its source, the versioned changelog name is correct, and the prefix
-  contains exactly the document inventory. README, changelog, notices and
+  matches its source (for the changelog, the section of the declared version:
+  `## <version> — <date>`, or `## Unreleased` for `X.Y.Z-dev`), the versioned
+  changelog name is correct, and the prefix contains exactly the document
+  inventory. README, changelog, notices and
   listed licence changes trigger this check without compiling binaries.
 - **Type changes and unknown metadata.** A file changed into a symlink, an
   unreadable source manifest or an unclassifiable protocol edit takes the

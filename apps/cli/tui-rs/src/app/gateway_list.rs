@@ -56,10 +56,10 @@ impl Shown {
             Shown::Unread { reason, fallback } => Some(match fallback {
                 Fallback::Nothing => unread_text(reason),
                 Fallback::LastList => format!(
-                    "{DISPLAY_NAME}'s model list did not refresh ({reason}); the last one is shown · ctrl+r retries"
+                    "ctrl+r retries · {DISPLAY_NAME}'s model list did not refresh ({reason}); the last one is shown"
                 ),
                 Fallback::KeyList => format!(
-                    "{DISPLAY_NAME}'s model list could not be read ({reason}); the built-in one is shown · ctrl+r retries"
+                    "ctrl+r retries · {DISPLAY_NAME}'s model list could not be read ({reason}); the built-in one is shown"
                 ),
             }),
         }
@@ -71,7 +71,7 @@ pub fn asking_text() -> String {
 }
 
 pub fn unread_text(reason: &str) -> String {
-    format!("{DISPLAY_NAME}'s model list could not be read ({reason}) · ctrl+r retries")
+    format!("ctrl+r retries · {DISPLAY_NAME}'s model list could not be read ({reason})")
 }
 
 pub fn unlisted_text(reason: &str) -> String {

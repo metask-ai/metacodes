@@ -134,7 +134,13 @@ test "L2 an App built without the CLI's command name gets no command lines in it
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const aa = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const home = try aa.dupeZ(u8, home_buffer[0..try tmp.dir.realPath(testing.io, &home_buffer)]);
     var guards = [_]EnvGuard{
+        try EnvGuard.set("HOME", home.ptr),
+        try EnvGuard.set("METACODES_HOME", null),
         try EnvGuard.set("METACODES_NO_PROBE", "1"),
         try EnvGuard.set("METACODES_KG_AUTOSTART", "0"),
     };

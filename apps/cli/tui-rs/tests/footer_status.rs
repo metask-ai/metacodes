@@ -609,10 +609,10 @@ fn shrink_stages_and_compact_hint_order() {
     assert!(d92(40, false).ends_with("92% · /compact"));
     assert!(d92(32, false).ends_with("  92%"));
     assert_eq!(d92(21, false), " ? for shortcuts");
-    assert!(d92(50, true).ends_with("  92%"));
-    assert!(d92(32, true).starts_with(" ⏵⏵ auto mode on  "));
-    assert!(d92(32, true).ends_with("  92%"));
-    assert!(!d92(20, true).contains("92%"));
+    assert!(d92(45, true).ends_with("  92%"));
+    assert!(d92(27, true).starts_with(" ⏵⏵ auto on  "));
+    assert!(d92(27, true).ends_with("  92%"));
+    assert!(!d92(15, true).contains("92%"));
 }
 
 #[test]
@@ -1028,7 +1028,7 @@ fn mcp_notice_has_priority_over_right_group() {
 fn replying_mode_drops_cycle_hint_before_truncating() {
     for &look in &[Look::Dark, Look::Monochrome, Look::NoColor] {
         let sep = if look == Look::Monochrome { "|" } else { "·" };
-        for &(w, expect_pct) in &[(50u16, true), (40, false), (36, false)] {
+        for &(w, expect_pct) in &[(45u16, true), (35, false), (31, false)] {
             let mut d = configured_driver(
                 w,
                 Some(hy4_offer()),
@@ -1043,7 +1043,7 @@ fn replying_mode_drops_cycle_hint_before_truncating() {
             assert!(raw.width() < w as usize, "{w} {look:?}: {raw:?}");
             let (row, buf, y) = footer_row(&d);
             assert_uniform_rows(&buf, w);
-            let expected_left = format!(" ⏵⏵ auto mode on {sep} esc to interrupt");
+            let expected_left = format!(" ⏵⏵ auto on {sep} esc to interrupt");
             assert!(
                 row.starts_with(&expected_left),
                 "{w} {look:?}: expected {expected_left:?}, got {row:?}"
@@ -1070,7 +1070,7 @@ fn replying_mode_drops_cycle_hint_before_truncating() {
     }
 
     let mut d92 = configured_driver(
-        50,
+        45,
         Some(hy4_offer()),
         "hy4-flash",
         Some("high"),
@@ -1081,9 +1081,9 @@ fn replying_mode_drops_cycle_hint_before_truncating() {
     d92.state.start_generating();
     let line92 = view::footer_line(&d92.state);
     let text92 = line92.to_string();
-    assert_eq!(text92.width(), 49);
+    assert_eq!(text92.width(), 44);
     assert!(
-        text92.starts_with(" ⏵⏵ auto mode on · esc to interrupt"),
+        text92.starts_with(" ⏵⏵ auto on · esc to interrupt"),
         "{text92:?}"
     );
     assert!(text92.ends_with("  92%"), "{text92:?}");
@@ -1097,10 +1097,14 @@ fn replying_mode_drops_cycle_hint_before_truncating() {
         ),
         (
             "full_access",
-            " ⏵⏵ bypass permissions on · esc to interrupt",
-            45u16,
+            " ⏵⏵ full access on · esc to interrupt",
+            38u16,
         ),
-        ("dont_ask", " ⏵⏵ don't ask on · esc to interrupt", 36u16),
+        (
+            "dont_ask",
+            " ⏵⏵ allow rules only on · esc to interrupt",
+            43u16,
+        ),
     ] {
         let mut d50 = configured_driver(
             50,

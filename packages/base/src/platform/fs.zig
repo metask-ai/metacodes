@@ -1168,6 +1168,84 @@ const posix_install = struct {
     extern "c" fn link(from: [*:0]const u8, to: [*:0]const u8) c_int;
 };
 
+pub const RenameNoReplaceError = error{ PathAlreadyExists, Unsupported, AccessDenied, RenameFailed };
+
+pub fn renameNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameNoReplaceError!void {
+    if (is_windows) {
+        var fbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        var tbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const from_w = toWide(std.mem.span(from), &fbuf) catch return error.RenameFailed;
+        const to_w = toWide(std.mem.span(to), &tbuf) catch return error.RenameFailed;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        if (MoveFileExW(from_w.ptr, to_w.ptr, MOVEFILE_WRITE_THROUGH) != 0) return;
+        return switch (GetLastError()) {
+            80, 183 => error.PathAlreadyExists,
+            5 => error.AccessDenied,
+            else => error.RenameFailed,
+        };
+    }
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        return switch (linux.errno(linux.renameat2(linux.AT.FDCWD, from, linux.AT.FDCWD, to, .{ .NOREPLACE = true }))) {
+            .SUCCESS => {},
+            .EXIST, .NOTEMPTY => error.PathAlreadyExists,
+            .INVAL, .NOSYS, .OPNOTSUPP => error.Unsupported,
+            .ACCES, .PERM => error.AccessDenied,
+            else => error.RenameFailed,
+        };
+    }
+    if (builtin.os.tag.isDarwin()) {
+        const RENAME_EXCL: c_uint = 0x4;
+        if (darwin_rename.renamex_np(from, to, RENAME_EXCL) == 0) return;
+        if (lastErrnoIs(.EXIST)) return error.PathAlreadyExists;
+        if (lastErrnoIs(.OPNOTSUPP) or lastErrnoIs(.INVAL)) return error.Unsupported;
+        if (lastErrnoIs(.ACCES) or lastErrnoIs(.PERM)) return error.AccessDenied;
+        return error.RenameFailed;
+    }
+    return error.Unsupported;
+}
+
+const darwin_rename = struct {
+    extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
+};
+
+test "renameNoReplace moves a file or a directory to a free name and never onto an existing one" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const file_from = try std.fmt.allocPrintSentinel(allocator, "{s}/staged", .{root}, 0);
+    defer allocator.free(file_from);
+    const file_to = try std.fmt.allocPrintSentinel(allocator, "{s}/placed", .{root}, 0);
+    defer allocator.free(file_to);
+    const dir_from = try std.fmt.allocPrintSentinel(allocator, "{s}/staged-dir", .{root}, 0);
+    defer allocator.free(dir_from);
+    const dir_to = try std.fmt.allocPrintSentinel(allocator, "{s}/placed-dir", .{root}, 0);
+    defer allocator.free(dir_to);
+
+    try writeWholeFile(file_from, "new");
+    try writeWholeFile(file_to, "kept");
+    try std.testing.expectError(error.PathAlreadyExists, renameNoReplace(file_from.ptr, file_to.ptr));
+    const kept = try tmp.dir.readFileAlloc(std.testing.io, "placed", allocator, .limited(64));
+    defer allocator.free(kept);
+    try std.testing.expectEqualStrings("kept", kept);
+    try std.testing.expect(exists(file_from.ptr));
+
+    try std.testing.expectEqual(@as(c_int, 0), mkdir(dir_from.ptr, 0o700));
+    try std.testing.expectEqual(@as(c_int, 0), mkdir(dir_to.ptr, 0o700));
+    try std.testing.expectError(error.PathAlreadyExists, renameNoReplace(dir_from.ptr, dir_to.ptr));
+    try std.testing.expect(exists(dir_from.ptr));
+
+    try std.testing.expectEqual(@as(c_int, 0), rmdir(dir_to.ptr));
+    try unlinkPath(file_to.ptr);
+    try renameNoReplace(file_from.ptr, file_to.ptr);
+    try renameNoReplace(dir_from.ptr, dir_to.ptr);
+    try std.testing.expect(!exists(file_from.ptr));
+    try std.testing.expect(exists(file_to.ptr));
+    try std.testing.expect(exists(dir_to.ptr));
+}
+
 fn writeWholeFile(path: [:0]const u8, bytes: []const u8) !void {
     const fd = open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     if (fd < 0) return error.TestOpenFailed;
@@ -1354,6 +1432,45 @@ pub fn exists(path: [*:0]const u8) bool {
 }
 extern "kernel32" fn GetFileAttributesW(lpFileName: [*:0]const u16) callconv(.winapi) u32;
 extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+
+pub const Presence = enum { present, absent, unknown };
+
+pub fn presence(path: [*:0]const u8) Presence {
+    if (is_windows) {
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(std.mem.span(path), &wbuf) catch return .unknown;
+        if (windowsAttributes(wide) != null) return .present;
+        const code = GetLastError();
+        return if (code == 2 or code == 3) .absent else .unknown;
+    }
+    if (std.c.access(path, std.c.F_OK) == 0) return .present;
+    return if (lastErrnoIs(.NOENT) or lastErrnoIs(.NOTDIR)) .absent else .unknown;
+}
+
+test "presence tells a path that is gone from one that cannot be looked up" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "guarded");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "guarded/file", .data = "x" });
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const file = try std.fmt.bufPrintZ(&file_buf, "{s}/guarded/file", .{root});
+    var gone_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const gone = try std.fmt.bufPrintZ(&gone_buf, "{s}/guarded/gone", .{root});
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&dir_buf, "{s}/guarded", .{root});
+
+    try std.testing.expectEqual(Presence.present, presence(file));
+    try std.testing.expectEqual(Presence.present, presence(dir));
+    try std.testing.expectEqual(Presence.absent, presence(gone));
+    if (is_windows) return;
+    if (std.c.geteuid() == 0) return;
+    try std.testing.expectEqual(@as(c_int, 0), chmod(dir, 0));
+    defer _ = chmod(dir, 0o700);
+    try std.testing.expectEqual(Presence.unknown, presence(file));
+    try std.testing.expectEqual(Presence.unknown, presence(gone));
+}
 
 /// 路径存在**且不是目录**(跟随 symlink)。PATH 查找用:POSIX 上可搜索目录的
 /// `access(X_OK)` 也返 0,裸判会把一个叫 `zls` 的目录当成 server 二进制交给 spawn。
