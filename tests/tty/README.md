@@ -96,7 +96,7 @@ python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
 
 ## 结构
 
-- `screen.py` —— 终端模拟器:最小 ANSI 解释器(CSI A/C/G/K/H/m + \r\n 底部上滚)
+- `screen.py` —— 加载 `apps/cli/tui-rs/tests/support/screen.py`(Rust TUI 的屏幕回放测试也用它)。终端模拟器:最小 ANSI 解释器(CSI A/C/G/K/H/m + \r\n 底部上滚)
   → 虚拟 grid + 光标 + SGR border_class;`char_width` 读 `terminal_width.py`,即 `scripts/gen_char_width.py`
   从 Unicode 数据生成的终端宽度表(零宽字符挂在前一格上),不照抄 TUI 自己的估算(`apps/cli/src/repl/tui/term.zig`)。
   它的 Zig 移植 `apps/cli/tests/component/vterm.zig` 给组件测试用(不起 pty)。两者由 golden 向量钉成同一行为:

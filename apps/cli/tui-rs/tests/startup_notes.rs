@@ -400,3 +400,66 @@ fn a_slow_git_does_not_hold_back_the_first_prompt() {
         "git was stopped when the prompt gave up on it"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_git_still_waiting_is_stopped_when_the_tui_ends() {
+    if which("git").is_none() {
+        return;
+    }
+    let mut s = slow_git_session();
+    s.send(CTRL_C);
+    s.settle(Duration::from_millis(100));
+    s.send(CTRL_C);
+    s.wait_for("the TUI ended", |s| find(&s.raw, b"tui-ended-0").is_some());
+    s.settle(Duration::from_millis(300));
+    assert!(
+        !git_waits_in(s.dir.path()),
+        "the TUI ended and left its git running"
+    );
+    s.wait_exit();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_the_startup_git_started_is_stopped_with_it_when_the_tui_ends() {
+    let (mut spec, dir) = Spawn::demo("await-input\nassistant hello\nend\n", 80, 24);
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let pid_file = dir.path().join("helper.pid");
+    runnable::script(
+        &bin.join("git"),
+        &format!("sleep 30 &\necho $! > '{}'\nwait\n", pid_file.display()),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    spec.env.push(("PATH".into(), path));
+    behind_a_shell(&mut spec);
+    let mut s = Session::start(spec, dir);
+    s.wait_for("the empty input box", |s| s.draft_lines() == [""]);
+    s.wait_for("the helper started", |s| {
+        std::fs::read_to_string(s.dir.path().join("helper.pid"))
+            .is_ok_and(|t| t.trim().parse::<i32>().is_ok())
+    });
+    let helper: libc::pid_t = std::fs::read_to_string(s.dir.path().join("helper.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    s.send(CTRL_C);
+    s.settle(Duration::from_millis(100));
+    s.send(CTRL_C);
+    s.wait_for("the TUI ended", |s| find(&s.raw, b"tui-ended-0").is_some());
+    s.settle(Duration::from_millis(300));
+    let alive = unsafe { libc::kill(helper, 0) } == 0;
+    if alive {
+        unsafe {
+            libc::kill(helper, libc::SIGKILL);
+        }
+    }
+    assert!(!alive, "the TUI ended and left git's own child running");
+    s.wait_exit();
+}

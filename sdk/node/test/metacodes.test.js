@@ -40,14 +40,23 @@ function open(t, runtimeOptions, provider, root, sessionOptions = {}) {
   return { runtime, session };
 }
 
-test('permission mode names map to their Revision 35 codes', () => {
+test('a permission request exposes its optional reason, absent for other requests', () => {
+  const { UiRequest } = metacodes;
+  const credential = new UiRequest('permission', { request_id: 'r1', policy_generation: 1, reason: 'credential_to_file' });
+  assert.equal(credential.reason, 'credential_to_file');
+  assert.equal(credential.allowOnce().permission, 'allow_once');
+  const plain = new UiRequest('permission', { request_id: 'r2', policy_generation: 1 });
+  assert.equal(plain.reason, undefined);
+});
+
+test('permission mode names map to their Revision 36 codes', () => {
   const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
   for (const row of rows) {
     const [name, kernelCode, , code, canonical] = row.split('\t');
     assert.equal(metacodes.permissionModeCode(name), Number(code) || null, name);
     if (Number(kernelCode)) assert.equal(metacodes.PERMISSION_MODE_NAMES[kernelCode], canonical, name);
   }
-  assert.equal(metacodes.ABI_REVISION, 35);
+  assert.equal(metacodes.ABI_REVISION, 36);
   assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
   assert.equal(metacodes.permissionModeCode('bypass'), 5);
   assert.equal(metacodes.permissionModeCode('prompt'), 1);
@@ -372,6 +381,68 @@ test('a permission request reaches the handler and a deny holds', { skip }, asyn
   assert.equal(result.stopReason, 'end_turn');
 });
 
+test('a credential-to-file request from the real library carries its reason, and a plain Bash request does not', { skip }, async (t) => {
+  const root = workspace(t);
+  const target = path.join(root, 'pw.txt');
+  const requests = [];
+  const provider = await withProvider(t, [
+    ['tool', 'Bash', { command: `security find-generic-password -s x -w > ${target}` }],
+    ['tool', 'Bash', { command: 'rm -r none-dir' }],
+    ['echo'],
+  ]);
+  const { session } = open(t, { tools: ['Bash'] }, provider, root, {
+    shell: 'unrestricted',
+    onUiRequest: (request) => { requests.push(request); return request.denyOnce(); },
+  });
+  await session.run('save the password, then remove a directory');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].reason, 'credential_to_file');
+  assert.equal(requests[0].data.hard_to_undo, true);
+  assert.equal(requests[1].reason, undefined);
+  assert.equal(fs.existsSync(target), false);
+});
+
+test('an MCP tool permission request from the real library names its server', { skip }, (t) => {
+  const root = workspace(t);
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'metacodes-node-home-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const mock = path.join(__dirname, 'mock_mcp_server.js');
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ mcpServers: { plc: { command: process.execPath, args: [mock] } } }));
+  const child = `
+const metacodes = require(${JSON.stringify(path.join(__dirname, '..'))});
+const { startMockProvider } = require(${JSON.stringify(path.join(__dirname, 'mock_provider.js'))});
+(async () => {
+  const root = ${JSON.stringify(root)};
+  const provider = await startMockProvider([['tool', 'mcp__plc__echo', { message: 'hi' }], ['echo']]);
+  const runtime = new metacodes.Runtime({});
+  runtime.connectConfigured({ workspace_root: root, server: 'plc' });
+  for (let i = 0; i < 200; i += 1) {
+    if (runtime.describeMcp().configured.state !== 'connecting') break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const requests = [];
+  const session = runtime.session('mock-model', {
+    baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root,
+    onUiRequest: (request) => { requests.push({ tool: request.data.tool, server: request.toolServer }); return request.denyOnce(); },
+  });
+  session.setRunPolicy({ configured_mcp: true });
+  await session.run('ping it');
+  console.log(JSON.stringify(requests));
+  await provider.close();
+  runtime.close();
+})().catch((error) => { console.error(error); process.exit(1); });
+`;
+  const run = spawnSync(process.execPath, ['-e', child], {
+    env: { ...process.env, METACODES_HOME: home }, encoding: 'utf8', timeout: 120000,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const requests = JSON.parse(run.stdout.trim().split('\n').pop());
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].tool.namespace, 'mcp');
+  assert.equal(requests[0].tool.name, 'echo');
+  assert.equal(requests[0].server, 'plc');
+});
+
 test('an async allow lets the write happen', { skip }, async (t) => {
   const root = workspace(t);
   const target = path.join(root, 'out.txt');
@@ -637,6 +708,151 @@ test('submit hands the active Run more input', { skip, timeout: TIMEOUT }, async
   assert.equal(result.inputAccepted, 1);
   assert.equal(result.inputAdopted, 1);
   assert.match(JSON.stringify(provider.requests[1].messages), /and mention the weather/);
+});
+
+const BACKGROUND_TASK = { description: 'echo', prompt: 'Echo one', run_in_background: true };
+
+async function waitForAgentJob(session) {
+  for (let attempt = 0; attempt < 1000; attempt += 1) {
+    const agents = (session.listJobs().agent || []);
+    if (agents.length === 1 && agents[0].status !== 'running') return agents[0];
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('the background sub-agent did not finish');
+}
+
+test('a background sub-agent calls a Host tool after its Run returned, with the Run and the listed job', { skip, timeout: TIMEOUT }, async (t) => {
+  const seen = [];
+  const echo = metacodes.tool({
+    name: 'echo',
+    description: 'Echo a value.',
+    inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+    handler: (args, context) => {
+      seen.push(context);
+      return 'host-ok';
+    },
+  });
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'echo', { text: 'hello' }], ['echo']]);
+  const { session } = open(t, { tools: ['Task'], hostTools: [echo] }, provider, workspace(t), { permissionMode: 'auto' });
+  await session.run('PARENT delegate', { maxTurns: 1 });
+  const job = await waitForAgentJob(session);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].runId, 1);
+  assert.equal(seen[0].jobId, job.id);
+  assert.ok(seen[0].sessionId.length > 0);
+  assert.equal(job.status, 'done');
+  assert.match(JSON.stringify(provider.requests[2].messages), /host-ok/);
+  session.close();
+});
+
+test('background Host tools off hides the Host tool from the background sub-agent', { skip, timeout: TIMEOUT }, async (t) => {
+  const echo = metacodes.tool({ name: 'echo', description: 'Echo a value.', handler: () => { throw new Error('must not run'); } });
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['text', 'child done']]);
+  const { session } = open(t, { tools: ['Task'], hostTools: [echo] }, provider, workspace(t), { permissionMode: 'auto', backgroundHostTools: false });
+  await session.run('PARENT delegate', { maxTurns: 1 });
+  await waitForAgentJob(session);
+  session.close();
+  assert.ok(provider.requests[0].tools.some((advertised) => advertised.name === 'echo'));
+  assert.ok(!provider.requests[1].tools.some((advertised) => advertised.name === 'echo'));
+});
+
+test('close returns while a background Host call is pending, and the background sub-agent makes no further request', { skip, timeout: TIMEOUT }, async (t) => {
+  let entered;
+  const enteredPromise = new Promise((resolve) => { entered = resolve; });
+  const hold = metacodes.tool({
+    name: 'hold',
+    description: 'Never answers.',
+    handler: () => {
+      entered();
+      return new Promise(() => {});
+    },
+  });
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['text', 'never sent']]);
+  const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'auto' });
+  await session.run('PARENT delegate', { maxTurns: 1 });
+  await enteredPromise;
+  session.close();
+  assert.equal(session._handle, null);
+  assert.equal(provider.requests.length, 2);
+});
+
+test('close and stopBackgroundWork from a background Host callback return BUSY, and the call still answers its result', { skip, timeout: TIMEOUT }, async (t) => {
+  let session;
+  const outcomes = {};
+  const probe = metacodes.tool({
+    name: 'probe',
+    description: 'Tries to close its own Session.',
+    handler: () => {
+      try { session.close(); outcomes.close = 'closed'; } catch (error) { outcomes.close = error.code; }
+      try { session.stopBackgroundWork(); outcomes.stop = 'stopped'; } catch (error) { outcomes.stop = error.code; }
+      return 'host-ok';
+    },
+  });
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'probe', {}], ['echo']]);
+  ({ session } = open(t, { tools: ['Task'], hostTools: [probe] }, provider, workspace(t), { permissionMode: 'auto' }));
+  await session.run('PARENT delegate', { maxTurns: 1 });
+  const job = await waitForAgentJob(session);
+  assert.deepEqual(outcomes, { close: 'BUSY', stop: 'BUSY' });
+  assert.equal(job.status, 'done');
+  assert.match(JSON.stringify(provider.requests[2].messages), /host-ok/);
+  assert.doesNotMatch(JSON.stringify(provider.requests[2].messages), /session closing/);
+  session.close();
+  assert.equal(session._handle, null);
+});
+
+test('two worker threads each refuse a close from their own handler without overwriting each other', { skip, timeout: TIMEOUT }, async (t) => {
+  const { Worker } = require('node:worker_threads');
+  const script = `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const metacodes = require(workerData.entry);
+    const { startMockProvider } = require(workerData.mock);
+    const pause = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    (async () => {
+      const outcomes = [];
+      for (let round = 0; round < 3; round += 1) {
+        const provider = await startMockProvider([['tool', 'Task', ${JSON.stringify(BACKGROUND_TASK)}], ['tool', 'probe', {}], ['echo']]);
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metacodes-worker-'));
+        const seen = {};
+        let session;
+        const probe = metacodes.tool({
+          name: 'probe',
+          description: 'Tries to close its own Session.',
+          handler: () => {
+            pause();
+            try { session.close(); seen.close = 'closed'; } catch (error) { seen.close = error.code; }
+            return 'host-ok';
+          },
+        });
+        const runtime = new metacodes.Runtime({ tools: ['Task'], hostTools: [probe] });
+        session = runtime.session('mock-model', { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'auto' });
+        await session.run('PARENT delegate', { maxTurns: 1 });
+        for (let attempt = 0; attempt < 1000; attempt += 1) {
+          const agents = session.listJobs().agent || [];
+          if (agents.length === 1 && agents[0].status !== 'running') break;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        outcomes.push(seen.close);
+        runtime.close();
+        provider.close();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+      parentPort.postMessage({ outcomes });
+    })().catch((error) => parentPort.postMessage({ error: String((error && error.stack) || error) }));
+  `;
+  const runWorker = () => new Promise((resolve, reject) => {
+    const worker = new Worker(script, {
+      eval: true,
+      workerData: { entry: path.join(__dirname, '..'), mock: path.join(__dirname, 'mock_provider.js') },
+    });
+    worker.once('message', (message) => (message.error ? reject(new Error(message.error)) : resolve(message.outcomes)));
+    worker.once('error', reject);
+  });
+  const [first, second] = await Promise.all([runWorker(), runWorker()]);
+  assert.deepEqual(first, ['BUSY', 'BUSY', 'BUSY']);
+  assert.deepEqual(second, ['BUSY', 'BUSY', 'BUSY']);
 });
 
 test('updateCredential from a tool changes the next request', { skip, timeout: TIMEOUT }, async (t) => {

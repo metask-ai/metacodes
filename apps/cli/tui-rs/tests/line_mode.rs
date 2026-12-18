@@ -462,6 +462,59 @@ fn skills_without_a_terminal_print_a_report() {
     );
 }
 
+#[test]
+fn resume_without_a_terminal_lists_sessions_with_their_age_instead_of_a_picker() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let ago = |s: u64| now.saturating_sub(Duration::from_secs(s)).as_nanos();
+    let listing = serde_json::json!({
+        "project_dir": "/p",
+        "sessions": [
+            {"session_id": "aaaa00000000000000000001", "title": "fix\u{1b}[2J the build", "model": "m1", "last_modified_ns": ago(5 * 60 + 2), "message_count": 4},
+            {"session_id": "bbbb00000000000000000002", "title": "", "model": "m2", "last_modified_ns": ago(3 * 3600 + 2), "message_count": 2},
+        ]
+    })
+    .to_string();
+    let (out, kernel) = line_mode_with("", "/resume\n", |k| k.sessions_json = Some(listing));
+    assert!(
+        out.contains("Recent sessions (most recent first):"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "1) aaaa00000000000000000001  fix\u{FFFD}[2J the build  (4 msgs, model=m1, 5m ago)"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("2) bbbb00000000000000000002  (no title)  (2 msgs, model=m2, 3h ago)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Use /resume <id> (or /resume <N>) to load a session."),
+        "{out}"
+    );
+    assert!(!out.contains("Resume a session"), "{out}");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert!(
+        !kernel
+            .calls
+            .iter()
+            .any(|c| matches!(c, metacodes_tui::kernel::Call::Resume(_))),
+        "{:#?}",
+        kernel.calls
+    );
+
+    let (out, _) = line_mode_with("", "/resume\n", |k| {
+        k.sessions_json = Some(r#"{"project_dir":"/p","sessions":[]}"#.into())
+    });
+    assert!(
+        out.contains("No previous sessions in this project."),
+        "{out}"
+    );
+}
+
 fn fake_line_mode(script: &str) -> (mpsc::Receiver<KernelMsg>, FakeKernel) {
     let (tx, rx) = mpsc::channel::<KernelMsg>();
     let kernel = FakeKernel::new(
@@ -763,6 +816,50 @@ fn escape_sequences_in_a_tool_name_reach_the_answer_queue_note_inert() {
 }
 
 #[test]
+fn a_queued_answer_to_an_mcp_permission_names_the_server_and_the_tool() {
+    use metacodes_tui::app::dialog::Dialog;
+    use metacodes_tui::app::dialog::PermissionDialog;
+    use metacodes_tui::kernel::event::PermissionRequest;
+    use metacodes_tui::kernel::event::PermissionTool;
+    let request = |server: &str| PermissionRequest {
+        request_id: "perm_1".into(),
+        tool_call_id: "toolu_1".into(),
+        hard_to_undo: false,
+        tool: PermissionTool {
+            namespace: "mcp".into(),
+            name: "echo".into(),
+            binding: "11".repeat(32),
+            server: Some(server.into()),
+        },
+        policy_generation: 1,
+        arguments_json: "{}".into(),
+        responses: vec![PermissionChoice::AllowOnce, PermissionChoice::DenyOnce],
+        candidate: None,
+        reason: None,
+    };
+    let mut queue = AnswerQueue::parse("y\n");
+    let answered = queue.answer(&Dialog::Permission(Box::new(PermissionDialog::new(
+        request("plc"),
+        false,
+    ))));
+    assert_eq!(
+        answered.note.as_deref(),
+        Some("[Permission] mcp__plc__echo: queued answer 'y' -> allowed")
+    );
+    let answered = queue.answer(&Dialog::Permission(Box::new(PermissionDialog::new(
+        request("p\x1b]0;x\x07c"),
+        false,
+    ))));
+    let note = answered.note.expect("a note");
+    assert!(!note.contains('\x1b'), "{note:?}");
+    assert!(note.starts_with("[Permission] mcp__p"), "{note:?}");
+    assert!(
+        note.ends_with("__echo: answer queue used up -> denied"),
+        "{note:?}"
+    );
+}
+
+#[test]
 fn interactive_only_commands_report_clear_guidance_in_line_mode() {
     let (out, inputs) = line_mode(
         "",
@@ -953,4 +1050,44 @@ fn teamwork_without_its_preview_still_reports_it_is_off_in_line_mode() {
         "{out}"
     );
     assert!(!out.contains("full-screen"), "{out}");
+}
+
+#[test]
+fn memory_edit_in_line_mode_names_the_agents_md_a_project_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("proj");
+    let state_root = dir.path().join("state");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&state_root).unwrap();
+    std::fs::write(cwd.join("AGENTS.md"), "agents").unwrap();
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    state.info.cwd = cwd.display().to_string();
+    state.state_root = Some(state_root);
+    let mut out = Vec::new();
+    let mut reader = std::io::Cursor::new(b"/memory edit project\n".to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 1000)
+        .run(&mut reader, &mut out, &mut recv)
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains(&format!(
+            "Edit the file directly: {}",
+            cwd.join("AGENTS.md").display()
+        )),
+        "{out:?}"
+    );
+    assert!(!out.contains("CLAUDE.md"), "{out:?}");
 }

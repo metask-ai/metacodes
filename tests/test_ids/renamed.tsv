@@ -111,3 +111,6 @@ py:ArchiveTests.test_a_development_sdk_refuses_a_release_tag	py:ArchiveTests.tes
 py:ArchiveTests.test_stable_sdk_archives_only_from_the_main_release_that_builds_it	py:ArchiveTests.test_stable_sdk_archives_only_at_its_own_tag
 zig:U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/compact)	zig:U11 parity: execLine 在真 App 上的 config mutation 语义(mode/compact)
 zig:L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM's dialect, not the lead's Claude entry's	zig:L2 dialect: on the Metask gateway a child or teammate on glm-5.2 uses the Metask dialect, not GLM inference
+zig:terminal environment agrees across setup, keyboard, color and reflow	zig:detect: a multiplexer hides the terminal inside it, and LC_TERMINAL names iTerm2
+zig:SSH terminal signals reach the process consumers and screen never enables mouse reporting	zig:Env.fromProcess: the terminal signals an SSH session passes on reach detect
+zig:Env.fromProcess reads METACODES_NO_KEYBOARD_ENHANCEMENT the way the REPL does	zig:Env.fromProcess takes METACODES_NO_KEYBOARD_ENHANCEMENT as set whatever its value
