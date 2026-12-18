@@ -484,7 +484,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         // slotSafe 只在 agent_jobs 非空时把同步 Task 标成可并发；因此独立 client
         // 是 correctness 前提，不是 best-effort 优化。创建失败必须让本 slot 失败，
         // 不能退回共享 http.Client 制造数据竞争。
-        owned_prov = try reg.makeProvider();
+        owned_prov = try reg.makeProviderFor(model_override);
     }
     const call_prov: @import("metacodes-ai").api.provider.Provider =
         if (owned_prov) |*o| o.provider() else (ctx.provider orelse api_client.?.provider());
