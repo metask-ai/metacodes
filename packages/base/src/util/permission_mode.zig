@@ -2,9 +2,9 @@
 ///
 /// - default      :仅只读工具免询问(对齐官方;旧 cc-zig 的 `prompt` 等价)
 /// - accept_edits :读 + 文件编辑 + fs 命令(mkdir/touch/mv/cp/rm/rmdir/sed) 免询问(限工作目录)
-/// - auto         :全部尝试 ALLOW + 后台分类器(短期用 risk-level 近似)
+/// - auto         :同 bypass_permissions 不问即执行(没有分类器)
 /// - dont_ask     :只放行 permissions.allow 预批准的;其它全 deny
-/// - bypass_permissions :跳过所有 prompt;rm -rf / 仍 prompt 作为电路断路器
+/// - bypass_permissions :不问即执行;deny 规则仍拒,ask 规则、受保护路径和凭据读取仍问
 ///
 /// 兼容别名:
 ///   prompt → default

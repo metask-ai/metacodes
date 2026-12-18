@@ -1894,3 +1894,62 @@ fn the_search_underline_is_clamped_on_a_narrow_terminal() {
         assert!(underline.starts_with(&" ".repeat(10.min(cols as usize - 1))));
     }
 }
+
+fn numbered_catalog(n: usize) -> String {
+    let offers: Vec<String> = (0..n)
+        .map(|i| {
+            offer(
+                &format!("x{i:02}"),
+                "metask",
+                "cn",
+                &format!("model-{i:02}"),
+                &format!("Model {i:02}"),
+                "[]",
+            )
+        })
+        .collect();
+    format!(r#"{{"offers":[{}]}}"#, offers.join(","))
+}
+
+#[test]
+fn picker_home_end_and_up_wrap_reach_both_ends_of_a_long_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(numbered_catalog(24));
+    d.event(Event::Paste("/model".into()));
+    d.event(key(KeyCode::Enter));
+    let at = |d: &Driver, label: &str, place: &str| {
+        let p = d.state.picker.as_ref().expect("picker open");
+        assert_eq!(labels(p)[p.cursor], format!("{label} x1"));
+        let lines = text(&view::overlay_lines(&d.state, 80).unwrap());
+        assert!(
+            lines.last().unwrap().ends_with(&format!(" {place}")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(&format!("  >  {label} "))),
+            "{lines:#?}"
+        );
+        lines
+    };
+    let lines = at(&d, "Model 00", "1/24");
+    assert!(!lines.iter().any(|l| l.contains("Model 23")), "{lines:#?}");
+    d.event(key(KeyCode::End));
+    let lines = at(&d, "Model 23", "24/24");
+    assert!(!lines.iter().any(|l| l.contains("Model 00")), "{lines:#?}");
+    d.event(key(KeyCode::Home));
+    at(&d, "Model 00", "1/24");
+    d.event(key(KeyCode::Up));
+    at(&d, "Model 23", "24/24");
+    d.event(key(KeyCode::Down));
+    at(&d, "Model 00", "1/24");
+    d.event(key(KeyCode::End));
+    d.event(key(KeyCode::Up));
+    at(&d, "Model 22", "23/24");
+    d.event(key(KeyCode::Home));
+    d.event(key(KeyCode::Down));
+    at(&d, "Model 01", "2/24");
+    assert!(d.state.picker.is_some());
+}
