@@ -106,7 +106,8 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
 underscore and hyphenated spellings, historical aliases and `full_access`.
-Their SDK aliases do not extend the CLI vocabulary; see
+The kernel and the CLI accept `full_access` and `full-access` too, for
+`bypassPermissions`; see
 [AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
 
 Beyond the endpoints and access rules of
@@ -1926,9 +1927,10 @@ on macOS and `/etc/claude-code/managed-settings.json` on Linux. Windows has no
 managed layer yet: it is not read there.
 
 A settings file that exists but cannot be read or parsed counts as a layer that
-sets `default` and turns bypass off. The start is `default`, `/mode` and
-Shift+Tab refuse `bypassPermissions` for that run, and a warning names the file
-without printing its contents. A file that is empty, starts with a byte-order
+sets `default` and turns bypass and auto off. The start is `default`, `/mode`
+and Shift+Tab refuse `bypassPermissions`, `/mode` and `--permission` refuse
+`auto` for that run, and a warning names the file without printing its
+contents. A file that is empty, starts with a byte-order
 mark, or holds comments (JSONC) is unparsable and counts the same way: write
 plain JSON. A file named by `--settings` that does not exist counts the same
 way; a settings file that is simply absent elsewhere is no layer.
@@ -1937,8 +1939,10 @@ A `disableBypassPermissionsMode` or `disableAutoMode` key that is present but
 not `false` (for example `"true"`, `1` or `null`) disables that mode.
 
 `disableBypassPermissionsMode: true` in any layer turns a `bypassPermissions`
-start into `default`, and Shift+Tab and `/mode` refuse it. `disableAutoMode`
-does the same to an `auto` start. An explicit `--permission bypassPermissions`
+start into `default`, and Shift+Tab and `/mode` refuse it. It disables `auto`
+as well, since `auto` has no classifier and runs what `bypassPermissions` runs:
+an `auto` start becomes `default` and `/mode auto` is refused. `disableAutoMode`
+does the same to an `auto` start alone. An explicit `--permission bypassPermissions`
 or `--permission auto` under the matching disable starts in `default` too. The
 Rust TUI shows a startup notice that says why; the Zig runtime writes a warning
 to its log, which a default run does not show (the default log level is `err`;
@@ -1970,7 +1974,16 @@ it apart. `/mode <name>` takes those names and every spelling it took before
 between the words (`full access`, `Full-Access`, `full_access`, `fullaccess`),
 and sends the session the canonical name; any other name is answered with the
 five names and changes nothing. `--permission` and `permissions.defaultMode`
-keep their stricter names.
+keep their stricter names, plus `full_access` and `full-access` for
+`bypassPermissions`; `full access` with a space, `fullaccess` and
+`allow rules only` are not among them (a `defaultMode` holding one starts in
+`default`).
+
+`config.json` in the state root does not set the permission mode. A
+`permission_mode` key at the top level there is ignored, and the start names
+the file in one warning: a startup notice in the Rust TUI, a line on stderr
+for `-p`, `--web` and `serve`, and the log while the built-in Zig interface
+owns the terminal.
 
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare ASCII case-insensitively, so `.ENV`,
@@ -2006,7 +2019,8 @@ and `disableAutoMode` do not apply to them; the host decides which modes it offe
 
 `disableBypassPermissionsMode` and `disableAutoMode`, in any settings layer,
 are hard constraints on the mode work runs under, not only on what `/mode`
-accepts:
+accepts. `disableBypassPermissionsMode`, and a settings file that cannot be
+read or parsed, disable `auto` too:
 
 - **Mode switches are refused.** A session that starts in such a mode is
   downgraded to `default` when the settings load. `/mode` on every surface

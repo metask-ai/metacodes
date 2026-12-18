@@ -497,6 +497,15 @@ pub fn prepare_state<K: Kernel>(
     if let Some(text) = options.recovered.as_deref() {
         super::startup::push_recovered_notice(&mut state, text);
     }
+    if let Some(text) = state
+        .state_root
+        .as_deref()
+        .and_then(super::startup::ignored_config_notice)
+    {
+        state
+            .transcript
+            .push(crate::transcript::CellKind::ResultWarn, &text);
+    }
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);
     }

@@ -352,6 +352,7 @@ fn broken_layer() -> ReportPermissions {
     ReportPermissions {
         default_mode: Some(serde_json::Value::String("default".into())),
         disable_bypass: Some(serde_json::Value::Bool(true)),
+        disable_auto: Some(serde_json::Value::Bool(true)),
         ..Default::default()
     }
 }
@@ -406,7 +407,7 @@ impl PermissionPlaces {
     }
 
     pub fn auto_disabled(&self) -> bool {
-        self.any_layer(|p| p.disable_auto.as_ref())
+        self.any_layer(|p| p.disable_auto.as_ref()) || self.bypass_disabled()
     }
 
     pub fn startup(&self, explicit: Option<&str>) -> Startup {
@@ -415,9 +416,10 @@ impl PermissionPlaces {
             .iter()
             .map(|path| {
                 format!(
-                    "settings file {} cannot be read or parsed: starting in default and {} is off",
+                    "settings file {} cannot be read or parsed: starting in default, and {} and {} are off",
                     path.display(),
-                    crate::permission_mode::title("bypassPermissions")
+                    crate::permission_mode::title("bypassPermissions"),
+                    crate::permission_mode::title("auto")
                 )
             })
             .collect();
