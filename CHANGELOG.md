@@ -21,6 +21,7 @@ status, compatibility boundaries, and entry points are defined by
   multi-line paste whose lines are Chinese no longer submits part of itself:
   the Enter that ended a line could arrive after the paste had already been
   flushed and send the lines before it to the model.
+- **On Windows, an install or update that drops the AgentCore SDK keeps it in place while a program has its DLL loaded.** A loaded `metask_agentcore.dll` or executable from `<prefix>\sdk\agentcore` now counts as in use, and the SDK is kept with the reason in the `--verbose` output. Previously the SDK was moved to `<prefix>\sdk\.agentcore-removing` and left there, so the program could no longer load files from the original folder. If removing the SDK fails part way on any platform, what is left now goes back to `<prefix>/sdk/agentcore` and the output names the file that could not be removed.
 
 ### Changed
 
@@ -33,10 +34,6 @@ status, compatibility boundaries, and entry points are defined by
   Skills (Chinese names included) and a lone `/` work as before, and without
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
-
-### Fixed
-
-- **On Windows, an install or update that drops the AgentCore SDK keeps it in place while a program has its DLL loaded.** A loaded `metask_agentcore.dll` or executable from `<prefix>\sdk\agentcore` now counts as in use, and the SDK is kept with the reason in the `--verbose` output. Previously the SDK was moved to `<prefix>\sdk\.agentcore-removing` and left there, so the program could no longer load files from the original folder. If removing the SDK fails part way on any platform, what is left now goes back to `<prefix>/sdk/agentcore` and the output names the file that could not be removed.
 
 ## 0.18.2 — 2026-12-16
 
