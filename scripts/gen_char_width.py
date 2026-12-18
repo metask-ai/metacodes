@@ -5,16 +5,13 @@ import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-TUI_TABLE = ROOT / "apps/cli/src/repl/tui/char_width.zig"
 VTERM_TABLE = ROOT / "apps/cli/tests/component/terminal_width.zig"
-SCREEN_TABLE = ROOT / "tests/tty/terminal_width.py"
+SCREEN_TABLE = ROOT / "apps/cli/tui-rs/tests/support/terminal_width.py"
 
 LAST_CODE_POINT = 0x10FFFF
 FIRST_TABLE_CODE_POINT = 0xA0
 SOFT_HYPHEN = 0x00AD
-EMOJI_PRESENTATION_SELECTOR = 0xFE0F
 HANGUL_TRAILING_JAMO = range(0x1160, 0x1200)
-REGIONAL_INDICATORS = range(0x1F1E6, 0x1F200)
 
 
 def terminal_width(cp):
@@ -26,14 +23,6 @@ def terminal_width(cp):
     if unicodedata.east_asian_width(ch) in ("W", "F"):
         return 2
     return 1
-
-
-def tui_width(cp):
-    if cp == EMOJI_PRESENTATION_SELECTOR or cp in HANGUL_TRAILING_JAMO or unicodedata.category(chr(cp)) == "Cf":
-        return 1
-    if cp in REGIONAL_INDICATORS:
-        return 2
-    return terminal_width(cp)
 
 
 def ranges_of(width_of, width):
@@ -71,7 +60,6 @@ def python_table(width_of):
 
 def outputs():
     return {
-        TUI_TABLE: zig_table(tui_width),
         VTERM_TABLE: zig_table(terminal_width),
         SCREEN_TABLE: python_table(terminal_width),
     }
@@ -79,7 +67,7 @@ def outputs():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Write the TUI's character width table and the test terminals' from this Python's unicodedata."
+        description="Write the test terminals' character width tables from this Python's unicodedata."
     )
     parser.add_argument("--check", action="store_true", help="fail when a written table differs from what this Python generates")
     args = parser.parse_args()

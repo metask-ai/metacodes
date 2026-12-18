@@ -344,10 +344,12 @@ reaches something it builds or reads:
 - **The launcher that hands over.** Changes affecting `runner`, the executable
   entry `apps/metacodes/main.zig` or either side of the handoff in
   `apps/cli/src/main.zig` and `apps/cli/src/tui_handoff.zig` select this job.
-- **The fixtures its tests read** outside that tree:
-  `apps/cli/src/repl/tui/char_width.zig`, `tests/tty/screen.py` and
-  `tests/tty/terminal_width.py` (`TUI_KERNEL_FILES`; the version file is
-  `base`).
+- **The files its tests read** outside that tree: none besides the version
+  file, which is `base`. The terminal model its screen replay reads,
+  `apps/cli/tui-rs/tests/support/screen.py` and `terminal_width.py`, is inside
+  the tree; the TTY suite loads the same files through `tests/tty/screen.py`,
+  so a change to them also runs the suites and the TTY suite
+  (`TTY_SCREEN_MODEL`).
 - **The job itself.** A changed step of `tui-kernel`, and the build domains
   it runs (`build/agentcore*.zig`, `build/spawn_serial.zig`).
 
@@ -907,18 +909,21 @@ for `main`'s scheduled or dispatched run.
 
 ## 6. The macOS and Windows gates: a self-hosted runner first, hosted legs as the fallback
 
-Each of the two platforms has a self-hosted runner for this repository:
-macOS on the organization's Mac Studio, Windows on AIPC. The gates of an
-organization member's pull request try it first; every other pull request
-stays on hosted runners.
+Each of the two platforms has self-hosted runners for this repository:
+macOS on the organization's Mac Studio and a dedicated macOS VM, Windows on
+AIPC. The gates of an organization member's pull request try them first;
+every other pull request stays on hosted runners.
 
 **For now, a runner on the host.** Since 2026-11-19 macOS uses
 `MacStudio-metacodes`, a runner on the Mac Studio's own `ci-host` account (no
 VM: an idle macOS guest took all 32 GB), in the runner group
-`metacodes-public-ephemeral` with the label `metacodes-macos-vm`, one job at
-a time (`slots: 1`). Windows stays switched off until AIPC has a runner.
-Nothing isolates one job from the next or from the host account, so the
-guard is who gets there, in two places:
+`metacodes-public-ephemeral` with the label `metacodes-macos-vm`. macOS now
+has two self-hosted runners: the second serves the same label on a dedicated
+macOS VM and runs under a non-administrator account, and its job-started
+hook is owned by root and locked and lets through only organization members.
+Each takes one job at a time (`slots: 2`). Windows stays switched off until
+AIPC has a runner. Nothing isolates one job from the next or from the
+runner's account, so the guard is who gets there, in two places:
 
 - **The plan** sends a pull request to the runner only when GitHub reports
   its author as an organization `MEMBER` or `OWNER`, or as a `COLLABORATOR`;

@@ -27,23 +27,31 @@ export type TeamworkChange =
   | { kind: 'phase'; from: string; to: string };
 export type InputPart = { kind: 'text'; text: string } | { kind: 'image'; mediaType: string; data: string };
 
+export interface ToolCallContext {
+  sessionId: string;
+  runId: number;
+  jobId: string | null;
+}
+
 export interface Tool<Args = Record<string, unknown>> {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  handler: (args: Args) => unknown | Promise<unknown>;
+  handler: (args: Args, context: ToolCallContext) => unknown | Promise<unknown>;
 }
 
 export function tool<Args = Record<string, unknown>>(spec: {
   name: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
-  handler: (args: Args) => unknown | Promise<unknown>;
+  handler: (args: Args, context: ToolCallContext) => unknown | Promise<unknown>;
 }): Tool<Args>;
 
 export class UiRequest {
   readonly kind: 'permission' | 'ask_question';
   readonly data: Record<string, any>;
+  readonly reason: string | undefined;
+  readonly toolServer: string | undefined;
   allowOnce(): object;
   allowSession(): object;
   denyOnce(): object;
@@ -127,6 +135,7 @@ export interface SessionOptions {
   persistTranscript?: boolean;
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
+  backgroundHostTools?: boolean;
   hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;
   tools?: string[];
   permissionMode?: 'default' | 'acceptEdits' | 'accept_edits' | 'accept-edits' | 'auto' | 'dontAsk' | 'dont_ask' | 'dont-ask' | 'bypassPermissions' | 'bypass_permissions' | 'bypass-permissions' | 'prompt' | 'bypass' | 'full_access' | 'full-access';

@@ -305,7 +305,7 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
     }
 }
 
-fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
+fn typed_around(s: &mut Session, bytes: &[u8]) -> &'static str {
     s.send(b"a");
     s.wait_for("draft a", |s| {
         s.draft_lines().first().is_some_and(|l| l == "a")
@@ -317,7 +317,7 @@ fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
     s.settle(Duration::from_millis(120));
     let draft = s.draft_lines();
     let echoed = s.lines().iter().any(|l| l == "❯ a");
-    let outcome = if draft == ["a", "b"] {
+    if draft == ["a", "b"] {
         "newline"
     } else if echoed {
         "submitted"
@@ -325,11 +325,56 @@ fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
         "dropped"
     } else {
         "other"
-    };
+    }
+}
+
+fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
+    let outcome = typed_around(s, bytes);
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
     s.settle(Duration::from_millis(40));
     outcome
+}
+
+const ESC_CR_ATTEMPTS: usize = 5;
+
+#[derive(Debug, PartialEq)]
+enum Arrival {
+    OneRead,
+    Split,
+}
+
+fn esc_cr_attempt() -> (Arrival, &'static str, Vec<String>) {
+    let mut s = start("user hi\n", 80, 24);
+    let from = s.raw.len();
+    let outcome = typed_around(&mut s, b"\x1b\r");
+    let b_seen = |s: &Session| s.keys_since(from).iter().any(|k| k == "Char('b')");
+    s.wait_for("key b reported", b_seen);
+    let keys = s.keys_since(from);
+    let a = keys.iter().position(|k| k == "Char('a')");
+    let b = keys.iter().position(|k| k == "Char('b')");
+    let between = match (a, b) {
+        (Some(a), Some(b)) if a < b => &keys[a + 1..b],
+        _ => panic!("keys a and b not reported in order: {keys:?}"),
+    };
+    let arrival = match between {
+        [only] if only == "alt+Enter" => Arrival::OneRead,
+        [esc, enter] if esc == "Esc" && enter == "Enter" => Arrival::Split,
+        _ => panic!("ESC CR reached the TUI as {between:?}"),
+    };
+    (arrival, outcome, keys)
+}
+
+fn esc_cr_in_one_read() -> (&'static str, Vec<Vec<String>>) {
+    let mut splits = Vec::new();
+    for _ in 0..ESC_CR_ATTEMPTS {
+        let (arrival, outcome, keys) = esc_cr_attempt();
+        match arrival {
+            Arrival::OneRead => return (outcome, splits),
+            Arrival::Split => splits.push(keys),
+        }
+    }
+    panic!("the pty split ESC CR across two reads in all {ESC_CR_ATTEMPTS} attempts: {splits:?}");
 }
 
 #[test]
@@ -337,8 +382,11 @@ fn check5_shift_enter_bytes_written_straight_to_the_pty() {
     let mut s = start("user hi\n", 80, 24);
     let kitty = shift_enter_outcome(&mut s, b"\x1b[13;2u");
     let xterm = shift_enter_outcome(&mut s, b"\x1b[27;2;13~");
-    let esc_cr = shift_enter_outcome(&mut s, b"\x1b\r");
-    println!("CSI 13;2u -> {kitty}; CSI 27;2;13~ -> {xterm}; ESC CR -> {esc_cr}");
+    let (esc_cr, splits) = esc_cr_in_one_read();
+    println!(
+        "CSI 13;2u -> {kitty}; CSI 27;2;13~ -> {xterm}; ESC CR -> {esc_cr} after {} split reads",
+        splits.len()
+    );
     assert_eq!(kitty, "newline");
     assert_eq!(esc_cr, "newline");
     assert_eq!(xterm, "newline");
@@ -656,15 +704,17 @@ fn python_replay(
     dir: &std::path::Path,
 ) -> Option<(Vec<String>, String)> {
     let python = which("python3")?;
-    let tty_dir = repo_root().join("tests").join("tty");
-    if !tty_dir.join("screen.py").is_file() {
+    let support_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support");
+    if !support_dir.join("screen.py").is_file() {
         return None;
     }
     let bytes_path = dir.join("frames.bytes");
     std::fs::write(&bytes_path, raw).unwrap();
     let code = format!(
-        "import sys, json\nsys.path.insert(0, {tty:?})\nfrom screen import Screen\ns = Screen({rows}, {cols})\ns.feed(open({path:?}, 'rb').read())\nprint(json.dumps(s.lines()))\ntry:\n    s.resize({rows}, {cols2})\n    print('resize ok')\nexcept NotImplementedError as e:\n    print('NotImplementedError: ' + str(e))\n",
-        tty = tty_dir.to_string_lossy(),
+        "import sys, json\nsys.path.insert(0, {support:?})\nfrom screen import Screen\ns = Screen({rows}, {cols})\ns.feed(open({path:?}, 'rb').read())\nprint(json.dumps(s.lines()))\ntry:\n    s.resize({rows}, {cols2})\n    print('resize ok')\nexcept NotImplementedError as e:\n    print('NotImplementedError: ' + str(e))\n",
+        support = support_dir.to_string_lossy(),
         path = bytes_path.to_string_lossy(),
         cols2 = cols - 10,
     );
@@ -747,9 +797,9 @@ fn check8_every_frame_is_synchronized_and_hides_cursor_first() {
     let Some((py, resize_note)) = python_replay(&raw, 12, 80, dir.path()) else {
         assert!(
             std::env::var_os("CI").is_none(),
-            "CI screen replay requires python3 and tests/tty/screen.py"
+            "CI screen replay requires python3 and tests/support/screen.py"
         );
-        println!("python3 or tests/tty/screen.py not available; replay skipped");
+        println!("python3 or tests/support/screen.py not available; replay skipped");
         return;
     };
     println!("frames: {frames}; screen.py resize: {resize_note}");
@@ -899,6 +949,212 @@ fn a_resize_that_brings_no_event_still_lays_the_screen_out_again() {
     assert_box_after_transcript(&s, 1);
 }
 
+fn word_fg(s: &Session, row_text: &str, word: &str) -> vt100::Color {
+    let lines = s.lines();
+    let row = lines
+        .iter()
+        .position(|l| l.contains(row_text))
+        .unwrap_or_else(|| panic!("no row with {row_text:?}\n{}", s.dump()));
+    let line = &lines[row];
+    let byte = line
+        .find(&format!("{word} "))
+        .or_else(|| line.rfind(word))
+        .unwrap_or_else(|| panic!("{word:?} not in {line:?}"));
+    let col = line[..byte].chars().count() as u16;
+    s.screen()
+        .cell(row as u16, col)
+        .unwrap_or_else(|| panic!("no cell at {row},{col}"))
+        .fgcolor()
+}
+
+fn assert_one_whole_box(s: &Session) {
+    let lines = s.lines();
+    let h = lines.len();
+    let cols = s.cols as usize;
+    let footer = &lines[h - 1];
+    assert!(
+        !footer.starts_with('─') && unicode_width::UnicodeWidthStr::width(footer.as_str()) <= cols,
+        "footer row\n{}",
+        s.dump()
+    );
+    let borders: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.chars().count() >= cols - 1 && l.chars().all(|c| c == '─'))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(borders.len(), 2, "two box borders\n{}", s.dump());
+    assert_eq!(
+        borders[1],
+        h - 2,
+        "the box sits on the footer\n{}",
+        s.dump()
+    );
+    assert!(
+        lines[borders[0] + 1].starts_with("❯"),
+        "prompt row\n{}",
+        s.dump()
+    );
+}
+
+const FENCED_STREAM: &str = "user code please
+assistant Here:\\n
+stream ```python\\n
+stream lambda_marker = 1\\n
+stream if f: return lambda y: y\\n
+stream ```\\n
+stream ```rust\\n
+stream let mut rust_marker = 1;\\n
+stream ```\\n
+stream line 00 of the reply\\nline 01 of the reply\\n
+stream line 02 of the reply\\nline 03 of the reply\\n
+stream line 04 of the reply\\nline 05 of the reply\\n
+stream line 06 of the reply\\nline 07 of the reply\\n
+stream Done.\\n
+end
+";
+
+#[test]
+fn streamed_fenced_code_highlights_language_and_narrow_footer_holds() {
+    let mut s = start(FENCED_STREAM, 40, 12);
+    s.send(b"\x1b[Z");
+    s.wait_for("accept edits mode", |s| s.footer().contains("⏵⏵"));
+    let mut step = 0;
+    let mut next = |s: &mut Session| {
+        step += 1;
+        s.advance(1, step);
+        assert_one_whole_box(s);
+    };
+    for _ in 0..5 {
+        next(&mut s);
+    }
+    assert_eq!(
+        s.footer(),
+        " ⏵⏵ accept edits on · esc to interrupt",
+        "\n{}",
+        s.dump()
+    );
+    let keyword = word_fg(&s, "return lambda", "return");
+    assert_ne!(keyword, vt100::Color::Default, "\n{}", s.dump());
+    assert_eq!(
+        word_fg(&s, "return lambda", "lambda"),
+        keyword,
+        "lambda is not highlighted like return: the fence language was lost\n{}",
+        s.dump()
+    );
+    assert_ne!(word_fg(&s, "lambda_marker", "lambda_marker"), keyword);
+    for _ in 0..3 {
+        next(&mut s);
+    }
+    let rust_keyword = word_fg(&s, "rust_marker", "let");
+    assert_ne!(rust_keyword, vt100::Color::Default, "\n{}", s.dump());
+    assert_eq!(
+        word_fg(&s, "rust_marker", "mut"),
+        rust_keyword,
+        "mut is not highlighted like let: the fence language was lost\n{}",
+        s.dump()
+    );
+    assert_ne!(word_fg(&s, "rust_marker", "rust_marker"), rust_keyword);
+    for _ in 0..7 {
+        next(&mut s);
+    }
+    s.wait_for("back to input", |s| s.status().contains("input"));
+    assert_one_whole_box(&s);
+    assert!(
+        s.footer().starts_with(" ⏵⏵ accept edits on "),
+        "\n{}",
+        s.dump()
+    );
+    let shown = s.lines();
+    assert!(shown.iter().any(|l| l.trim() == "Done."), "\n{}", s.dump());
+}
+
+fn steps_run(s: &Session) -> usize {
+    s.mark()
+        .split(';')
+        .find_map(|f| f.strip_prefix("steps=").and_then(|v| v.parse().ok()))
+        .unwrap_or(0)
+}
+
+fn burst_rows(text: &str) -> Vec<usize> {
+    text.lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("row ")?;
+            let n = rest.strip_suffix(" of the burst")?;
+            n.parse().ok()
+        })
+        .collect()
+}
+
+#[test]
+fn burst_stream_coalesces_redraws_and_keeps_every_line_through_resize_and_esc() {
+    let chunks = 3000;
+    let mut script = String::from("pace auto 4\nuser go\nassistant burst begins\\n\n");
+    for i in 0..chunks {
+        script.push_str(&format!(
+            "stream row {:04} of the burst\\nrow {:04} of the burst\\n\n",
+            2 * i,
+            2 * i + 1
+        ));
+    }
+    script.push_str("end\n");
+    let (spec, dir) = Spawn::demo(&script, 80, 24);
+    let mut s = Session::start(spec, dir);
+    s.wait_for("the burst", |s| {
+        s.lines().iter().any(|l| l.contains("of the burst"))
+    });
+    let frames_before = s.count(b"\x1b[?2026h");
+    let since = std::time::Instant::now();
+    let steps_before = steps_run(&s);
+    s.wait_for("25 more chunks", |s| steps_run(s) >= steps_before + 25);
+    assert!(s.status().contains("generating"), "\n{}", s.dump());
+    assert_one_whole_box(&s);
+    s.resize(60, 24);
+    assert!(s.status().contains("generating"), "\n{}", s.dump());
+    assert_one_whole_box(&s);
+    s.wait_for("50 more chunks", |s| steps_run(s) >= steps_before + 50);
+
+    let frames = s.count(b"\x1b[?2026h") - frames_before;
+    let windows = since.elapsed().as_millis() as usize / 16;
+    let steps = steps_run(&s) - steps_before;
+    assert!(steps >= 50, "only {steps} chunks streamed\n{}", s.dump());
+    assert!(
+        frames <= windows + 8,
+        "{frames} frames for {steps} streamed chunks in {windows} merge windows: the stream was not coalesced"
+    );
+
+    s.send(b"\x1b");
+    s.wait_for("the interrupt", |s| s.status().contains("input"));
+    s.settle(Duration::from_millis(150));
+    assert_one_whole_box(&s);
+    assert!(
+        !s.lines().iter().any(|l| l.contains("esc to interrupt")),
+        "\n{}",
+        s.dump()
+    );
+
+    s.send(CTRL_C);
+    s.wait_for("the exit hint", |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
+    s.send(CTRL_C);
+    assert_eq!(s.wait_exit(), 0);
+    let left = s
+        .raw
+        .windows(8)
+        .rposition(|w| w == b"\x1b[?1049l")
+        .expect("left the alternate screen");
+    let printed = String::from_utf8_lossy(&strip_escapes(&s.raw[left..])).into_owned();
+    let rows = burst_rows(&printed);
+    let last = *rows.last().expect("the printed transcript has the burst");
+    assert!(last + 1 < 2 * chunks, "the burst was not interrupted");
+    assert_eq!(
+        rows,
+        (0..=last).collect::<Vec<_>>(),
+        "every streamed row once, in order"
+    );
+}
+
 const DIALOGS: &str = "user q\npermission Bash {\"command\":\"ls -la /tmp\"}\nask [{\"question\":\"Which sizes?\",\"header\":\"Size\",\"multi\":true,\"options\":[{\"label\":\"Small\",\"description\":\"\",\"preview\":\"\"},{\"label\":\"Medium\",\"description\":\"\",\"preview\":\"\"},{\"label\":\"Large\",\"description\":\"\",\"preview\":\"\"}]}]\nend\n";
 
 fn permission_box(s: &Session) -> Vec<String> {
@@ -1000,4 +1256,44 @@ fn resizing_pty_during_permission_and_ask_dialogs_preserves_state_and_layout() {
     s.settle(Duration::from_millis(450));
     s.send(ENTER);
     s.wait_for("answered", |s| !s.status().contains("dialog"));
+}
+
+fn pasted_with(separator: &str, filler: usize) -> (Vec<String>, String) {
+    let (mut spec, dir) = Spawn::demo("user hi\n", 80, 24);
+    let state = dir.path().join("state");
+    spec.args.push("--state-dir".into());
+    spec.args.push(state.to_string_lossy().into_owned());
+    let mut s = Session::start(spec, dir);
+    s.wait_step(0);
+    let lines: Vec<String> = (0..80)
+        .map(|i| format!("pasted line {i:02}{}", "x".repeat(filler)))
+        .collect();
+    let mut bytes = b"\x1b[200~".to_vec();
+    bytes.extend_from_slice(lines.join(separator).as_bytes());
+    bytes.extend_from_slice(b"\x1b[201~");
+    s.send(&bytes);
+    s.wait_for("the placeholder", |s| {
+        s.draft_lines()
+            .iter()
+            .any(|l| l.starts_with("[Pasted text #1"))
+    });
+    let stored =
+        std::fs::read_to_string(s.dir.path().join("state").join("pastes").join("1.txt")).unwrap();
+    (
+        s.draft_lines(),
+        stored.replace(&lines.join("\n"), "<the lines joined by LF>"),
+    )
+}
+
+#[test]
+fn a_large_paste_with_carriage_returns_counts_its_lines_and_stores_line_feeds() {
+    for (separator, filler) in [("\r", 0), ("\r\n", 0), ("\r", 60), ("\r\n", 60)] {
+        let (draft, stored) = pasted_with(separator, filler);
+        assert_eq!(
+            draft,
+            ["[Pasted text #1 +79 lines]"],
+            "{separator:?} {filler}"
+        );
+        assert_eq!(stored, "<the lines joined by LF>", "{separator:?} {filler}");
+    }
 }

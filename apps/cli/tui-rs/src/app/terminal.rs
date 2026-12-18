@@ -87,6 +87,7 @@ fn wheel_hits_model_picker(state: &UiState, row: u16) -> bool {
     let picker_open = if let Some(dialog) = &state.metask_dialog {
         dialog.stage == super::metask::Stage::ChooseModel
     } else if state.skills_dialog.is_some()
+        || state.resume_picker.is_some()
         || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
     {
         false
@@ -155,6 +156,7 @@ pub fn mouse(state: &mut UiState, ev: MouseEvent) -> Vec<Effect> {
             .as_ref()
             .is_some_and(|d| d.stage != super::metask::Stage::ChooseModel)
         || state.skills_dialog.is_some()
+        || state.resume_picker.is_some()
         || state.switcher.view != super::agents::AgentView::Closed)
     {
         return Vec::new();

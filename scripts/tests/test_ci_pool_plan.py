@@ -58,6 +58,12 @@ class SwitchTest(unittest.TestCase):
         self.assertEqual(switches["windows"].label, "metacodes-windows-vm")
         self.assertLessEqual(switches["macos"].slots, 2)  # two macOS guests per Mac (doc/VM_POOLS.md)
 
+    def test_the_design_states_the_committed_macos_slots(self) -> None:
+        design = (ROOT / "doc" / "CI_DESIGN.md").read_text(encoding="utf-8")
+        section = design.split("\n## 6. ", 1)[1].split("\n## ", 1)[0]
+        stated = {int(n) for n in re.findall(r"`slots: (\d+)`", section)}
+        self.assertEqual(stated, {plan.load_switches(ROOT / plan.SWITCH)["macos"].slots})
+
     def test_a_bad_switch_is_refused(self) -> None:
         self.assertEqual(plan.parse_switches(SWITCHES)["macos"], ON)
         good = SWITCHES["macos"]

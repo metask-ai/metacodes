@@ -350,6 +350,7 @@ fn full_screen_only(state: &UiState, line: &str) -> Option<String> {
             let home = crate::kernel::home_dir();
             let path = crate::commands::memory::edit_target(
                 home.as_deref(),
+                state.state_root.as_deref(),
                 &state.info.cwd,
                 crate::commands::trim_line(slot),
             )
@@ -479,6 +480,9 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned());
                 out.write_all(inert(&skills_report(&dialog, root.as_deref())).as_bytes())?;
+            }
+            if let Some(picker) = self.state.resume_picker.take() {
+                out.write_all(inert(&super::sessions::report(&picker)).as_bytes())?;
             }
             if quit {
                 out.write_all(GOODBYE.as_bytes())?;

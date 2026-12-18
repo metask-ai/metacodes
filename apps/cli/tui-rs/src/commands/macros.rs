@@ -24,7 +24,7 @@ Steps:
   5) End with a one-line verdict: ready to merge / needs fixes."#;
 
 pub const INIT_PROMPT: &str = r#"Please analyze this codebase and create a CLAUDE.md file in the repository root, which will be
-provided to future Claude Code sessions as project memory.
+provided to future metacodes sessions as project memory.
 
 What to do:
   1) Explore the codebase (use Bash to find files and search code, then Read the relevant lines) to
@@ -37,7 +37,7 @@ What to do:
 
      # CLAUDE.md
 
-     This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+     This file provides guidance to metacodes when working with code in this repository.
 
 Keep it concise and high-signal: commands a developer actually runs, the architecture a newcomer needs,
 and conventions that are NOT obvious from reading a single file. Do not pad it with restated source code."#;

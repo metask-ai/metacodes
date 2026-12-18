@@ -316,6 +316,21 @@ impl Session {
         format!("{};", String::from_utf8_lossy(&rest[..end]))
     }
 
+    pub fn keys_since(&self, from: usize) -> Vec<String> {
+        let needle = b"\x1b]7718;";
+        let mut keys = Vec::new();
+        let mut rest = &self.raw[from.min(self.raw.len())..];
+        while let Some(pos) = find(rest, needle) {
+            rest = &rest[pos + needle.len()..];
+            let Some(end) = rest.iter().position(|&b| b == 0x07) else {
+                break;
+            };
+            keys.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+            rest = &rest[end + 1..];
+        }
+        keys
+    }
+
     pub fn body_rows(&self) -> usize {
         self.mark()
             .split(';')
