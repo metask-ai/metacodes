@@ -3607,3 +3607,122 @@ fn an_effort_used_for_the_turn_that_moved_to_chat_completions_goes_back_on_chat_
         expect_moved_turn(&mut s, "tok-session-8888", "after the one turn");
     });
 }
+
+fn turn_with_a_push_notification(listing: &str, model: &str) -> Started {
+    let mut boot = Boot::new();
+    let mut script = vec![
+        Step::Json(listing.into()),
+        Step::Tool(
+            "PushNotification".into(),
+            json!({ "message": "the build finished" }),
+        ),
+    ];
+    script.extend(vec![Step::Text("ok".into()); 4]);
+    boot.provider = MockProvider::start(script);
+    let session = signed_in_to(&boot.provider).to_string();
+    let mut s = boot
+        .file("oauth/metask.json", &session)
+        .file("auth.json", &json!({ "selected_model": model }).to_string())
+        .start();
+    refresh(&mut s);
+    let mut s = restart_cold(s);
+    let before = s.kernel().route_summary().expect("route");
+    assert!(before.endpoint.ends_with("/v1/messages"), "{before:?}");
+    s.kernel().run_input("hello").expect("run");
+    s.inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+    s
+}
+
+#[test]
+fn a_push_notification_in_the_turn_leaves_a_route_the_list_still_offers_on_messages() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let current = chat_only_listings()[0].1.clone();
+        for (case, listing, model) in [
+            ("stale list", STALE_MESSAGES_LISTING.to_string(), FLASH_NICE),
+            ("model on both wires", current, "glm-5.3"),
+        ] {
+            let mut s = turn_with_a_push_notification(&listing, model);
+            let notices = moved_notices(&s);
+            assert_eq!(notices, ["the build finished"], "{case}");
+            assert!(!s.kernel().run_finished(), "{case}");
+            let route = s.kernel().route_summary().expect("route");
+            assert_eq!(route.model, model, "{case}");
+            assert!(
+                route.endpoint.ends_with("/v1/messages"),
+                "{case}: {route:?}"
+            );
+            let (head, body) = s.first_request();
+            assert_eq!(head.path, "/v1/messages", "{case}");
+            assert_eq!(body["model"], model, "{case}");
+        }
+    });
+}
+
+#[test]
+fn a_move_the_session_cannot_switch_to_keeps_both_routes_says_so_and_is_tried_again() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions_after(|s| {
+            let offer = s
+                .offers("metask")
+                .into_iter()
+                .find(|o| o["model"] == FLASH_NICE)
+                .expect("the stale Messages offer");
+            let mut commit = pick(&offer);
+            commit.scope = Scope::Once;
+            commit.controls = vec![("reasoning_effort".into(), "low".into())];
+            s.kernel().select_offer(&commit).expect("select once");
+        });
+        let oauth = s.boot.sandbox.state.join("oauth/metask.json");
+        let mut refused = signed_in_to(&s.boot.provider);
+        refused["access_token"] = json!("tok refused-1313");
+        write(&oauth, &refused.to_string());
+        s.kernel().run_finished();
+        let route = s.kernel().route_summary().expect("route");
+        assert!(route.endpoint.ends_with("/v1/messages"), "{route:?}");
+        assert_eq!(
+            route.effort, None,
+            "the one-turn route went back to the one before it"
+        );
+        s.inbox.wait_for(|m| {
+            matches!(m, KernelMsg::Warning(text)
+                if text.contains("Chat Completions") && text.contains("tried again"))
+        });
+
+        let mut renewed = signed_in_to(&s.boot.provider);
+        renewed["access_token"] = json!("tok-renewed-1212");
+        write(&oauth, &renewed.to_string());
+        assert!(s.kernel().run_finished(), "the move is tried again");
+        let route = s.kernel().route_summary().expect("route");
+        assert!(
+            route.endpoint.ends_with("/v1/chat/completions"),
+            "{route:?}"
+        );
+        assert_eq!(route.effort, None);
+        expect_moved_turn(&mut s, "tok-renewed-1212", "after the retry");
+    });
+}
+
+#[test]
+fn a_move_whose_offer_cannot_be_bound_yet_is_tried_again() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions();
+        let oauth = s.boot.sandbox.state.join("oauth/metask.json");
+        let stored = std::fs::read_to_string(&oauth).expect("sign-in file");
+        std::fs::remove_file(&oauth).expect("remove the sign-in");
+        assert!(!s.kernel().run_finished());
+        let route = s.kernel().route_summary().expect("route");
+        assert!(route.endpoint.ends_with("/v1/messages"), "{route:?}");
+        write(&oauth, &stored);
+        assert!(s.kernel().run_finished(), "the move is tried again");
+        expect_moved_turn(&mut s, "tok-session-8888", "after the retry");
+    });
+}
