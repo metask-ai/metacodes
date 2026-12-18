@@ -107,12 +107,15 @@ fn a_bad_argument_list_or_a_model_only_skill_does_not_run() {
     );
     send(&mut d, "/background-only");
     let last = d.state.transcript.cells().last().unwrap();
-    assert!(
-        last.text.starts_with("Unknown command: /background-only"),
-        "{}",
-        last.text
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (
+            CellKind::WarnMark,
+            "/background-only is not a registered command or skill, so it was sent as a message."
+        )
     );
     assert!(runs(&d).is_empty());
+    assert_eq!(d.kernel.inputs, vec!["/background-only".to_string()]);
     assert!(!d.state.is_generating());
 }
 
@@ -178,4 +181,31 @@ fn a_skill_turned_off_leaves_the_menu_and_says_how_to_turn_it_back_on() {
         )
     );
     assert!(runs(&d).is_empty());
+}
+
+#[test]
+fn a_skill_with_a_chinese_name_still_runs_as_a_skill() {
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    let json = format!(
+        r#"{{"schema":"metask.skill-catalog/v1","catalog_revision":"{REVISION}","health":"healthy","skills":[
+{{"invocation_name":"部署","skill_id":"{DEPLOY_ID}","description":"部署服务","argument_hint":"","user_invocable":true,"argument_schema":{{"names":[]}}}}],"issues":[]}}"#
+    );
+    adopt_bound(&mut d.state, &json);
+    send(&mut d, "/部署 prod");
+    assert_eq!(
+        runs(&d),
+        vec![SkillRun {
+            skill_id: DEPLOY_ID.into(),
+            catalog_revision: REVISION.into(),
+            values: vec!["prod".into()],
+        }]
+    );
+    assert!(d.kernel.inputs.iter().all(|i| !i.contains("/部署")));
+    assert!(
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .all(|c| c.kind != CellKind::WarnMark)
+    );
 }

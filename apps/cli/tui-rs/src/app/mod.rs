@@ -1936,6 +1936,7 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
                 state.collapse_thinking();
                 state.close_segment();
                 state.echo_user(&q.text);
+                note_unregistered(state, &q.text);
                 state.push_history(&q.text);
             }
         }
@@ -2266,12 +2267,8 @@ fn cancel_held_commands(state: &mut UiState) {
     }
 }
 
-fn runs_alone(text: &str) -> bool {
-    let trimmed = commands::trim_line(text);
-    trimmed == "exit"
-        || trimmed == "?"
-        || shell_command(text).is_some()
-        || commands::is_command_line(text)
+fn runs_alone(state: &UiState, text: &str) -> bool {
+    shell_command(text).is_some() || during_reply(state, text).is_some()
 }
 
 fn takes_queued(state: &UiState) -> bool {
@@ -2294,13 +2291,13 @@ fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
     let Some(first) = state.queued.first() else {
         return Vec::new();
     };
-    let count = if runs_alone(&first.text) {
+    let count = if runs_alone(state, &first.text) {
         1
     } else {
         state
             .queued
             .iter()
-            .take_while(|q| !runs_alone(&q.text))
+            .take_while(|q| !runs_alone(state, &q.text))
             .count()
     };
     let next = state
@@ -2526,7 +2523,8 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
         }
         let local = state.next_local;
         state.next_local += 1;
-        let send = steerable(&text) && state.queued.iter().all(|q| q.sent);
+        let send =
+            steerable(&text, |name| registered(state, name)) && state.queued.iter().all(|q| q.sent);
         state.queued.push(Queued {
             local,
             text: text.clone(),
@@ -2566,6 +2564,7 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
         return fx;
     }
     state.echo_user(&text);
+    note_unregistered(state, &text);
     state.agents.retain(AgentJob::running);
     let viewed_gone = state
         .switcher
@@ -2675,12 +2674,26 @@ pub fn shell_output_text(json: &str) -> String {
     out.trim_end_matches('\n').to_string()
 }
 
-pub fn steerable(text: &str) -> bool {
+pub fn steerable(text: &str, registered: impl FnOnce(&str) -> bool) -> bool {
     let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
     if trimmed == "exit" || trimmed == "?" || trimmed.starts_with('!') {
         return false;
     }
-    !trimmed.starts_with('/') || trimmed == "/"
+    commands::slash(trimmed).is_none_or(|slash| !registered(slash.name))
+}
+
+fn registered(state: &UiState, name: &str) -> bool {
+    commands::find(name).is_some() || skills::invocable(state, name)
+}
+
+fn note_unregistered(state: &mut UiState, text: &str) {
+    let Some(hint) =
+        commands::unregistered_hint(text, state.preview, |name| skills::invocable(state, name))
+    else {
+        return;
+    };
+    state.transcript.push(CellKind::WarnMark, &hint);
+    state.transcript.scroll_to_bottom();
 }
 
 pub fn startup_effects(state: &UiState) -> Vec<Effect> {
