@@ -12,7 +12,6 @@
 const std = @import("std");
 const ansi = @import("ansi.zig");
 const term = @import("term.zig");
-const theme_variant = @import("../../app/theme_variant.zig");
 
 /// 语法高亮语义色(10 组)和 markdown 的标题、链接、代码块底色。复用 ansi.syntax_palette.Syntax 为单一真相源。
 /// 由 select() 按 ColorCapability 填(b16/256/truecolor),basic_16 用历史色保兼容。
@@ -221,9 +220,7 @@ fn withoutAnsi(base: Theme) Theme {
 
 pub const no_color: Theme = withoutAnsi(dark);
 
-pub const Variant = theme_variant.Variant;
-pub const parseVariant = theme_variant.parseVariant;
-pub const variantName = theme_variant.variantName;
+pub const Variant = enum { auto, dark, light, monochrome };
 
 /// 根据用户偏好 + 终端能力选主题。
 /// - variant=.auto:能力 .none → no_color;否则 dark(默认)
@@ -259,6 +256,19 @@ pub fn select(variant: Variant, cap: term.ColorCapability) Theme {
         }
     }
     return th;
+}
+
+/// 从字符串名解析(供 `/theme dark` 命令用)。
+pub fn parseVariant(s: []const u8) ?Variant {
+    if (std.mem.eql(u8, s, "auto")) return .auto;
+    if (std.mem.eql(u8, s, "dark")) return .dark;
+    if (std.mem.eql(u8, s, "light")) return .light;
+    if (std.mem.eql(u8, s, "mono") or std.mem.eql(u8, s, "monochrome")) return .monochrome;
+    return null;
+}
+
+pub fn variantName(v: Variant) []const u8 {
+    return @tagName(v);
 }
 
 // ============================================================================
@@ -304,6 +314,15 @@ test "select: auto + basic_16 → dark" {
 test "select: light variant 在彩色终端下生效" {
     const t = select(.light, .truecolor);
     try testing.expectEqualStrings(ansi.sgr.fg_blue, t.accent); // light.accent = blue
+}
+
+test "parseVariant 支持别名" {
+    try testing.expectEqual(Variant.dark, parseVariant("dark").?);
+    try testing.expectEqual(Variant.light, parseVariant("light").?);
+    try testing.expectEqual(Variant.monochrome, parseVariant("mono").?);
+    try testing.expectEqual(Variant.monochrome, parseVariant("monochrome").?);
+    try testing.expectEqual(Variant.auto, parseVariant("auto").?);
+    try testing.expect(parseVariant("rainbow") == null);
 }
 
 test "select: diff 背景按 ColorCapability 注入" {

@@ -5049,7 +5049,7 @@ fn handleTheme(svc: *session_service.SessionService, rest: []const u8) void {
         cmd_output.print("Available: auto, dark, light, mono · /theme <name> to switch\n", .{});
         return;
     }
-    if (theme_mod.parseVariant(rest)) |variant| session_theme.use(variant);
+    // U11:解析+设置经 SessionService.setTheme(canonical),渲染留此。
     const o = svc.setTheme(rest);
     if (o.kind == .err) {
         cmd_output.print("Unknown theme '{s}'. Available: auto, dark, light, mono\n", .{rest});

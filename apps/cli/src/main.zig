@@ -2206,8 +2206,6 @@ test {
     _ = &@import("app/terminal_setup/cli.zig");
     _ = &@import("app/terminal_setup/env.zig");
     _ = &@import("app/sign_in.zig");
-    _ = &@import("app/theme_config.zig");
-    _ = &@import("app/theme_variant.zig");
     _ = &@import("session_service.zig");
     _ = &@import("kernel_runtime.zig");
     _ = &@import("abi_session.zig");

@@ -149,7 +149,6 @@ const SUBSYSTEMS = [_]Subsystem{
             "apps/cli/src/repl/tui/theme.zig",
             "apps/cli/src/repl/tui/term.zig",
             "apps/cli/src/repl/tui/char_width.zig",
-            "apps/cli/src/app/theme_variant.zig",
             "apps/cli/src/app/terminal_setup/env.zig",
         },
     },
