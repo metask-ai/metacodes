@@ -2703,10 +2703,10 @@ pub fn shell_command(text: &str) -> Option<String> {
 pub fn shell_output_text(json: &str) -> String {
     let outer: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
     let hidden = |text: &str| text.starts_with(crate::transcript::tool_card::HIDDEN_OUTPUT_PREFIX);
-    if let Some(serde_json::Value::String(text)) = outer.get("result") {
-        if hidden(text) {
-            return text.clone();
-        }
+    if let Some(serde_json::Value::String(text)) = outer.get("result")
+        && hidden(text)
+    {
+        return text.clone();
     }
     if hidden(json) {
         return json.to_string();
