@@ -52,7 +52,8 @@ network policies; a domain list is not a working allowlist on both platforms.
 `packages/coding/src/sandbox/filesystem.zig` routes enabled native file access through
 `metacodes-fs-helper`. The helper is built from
 `packages/guard/src/sandbox_helper_root.zig` and installed in `bin/` for both the CLI and the
-AgentCore bundle. Build it with `zig build sandbox:helper`.
+AgentCore bundle on Linux and macOS. Build it with `zig build sandbox:helper`.
+Windows has no sandbox backend, so neither Windows package carries the helper.
 
 The helper opens the target and, for Write, creates missing parent directories
 inside the OS sandbox. A bounded private Unix-socket protocol carries the

@@ -1037,13 +1037,42 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// 系统或文件系统不支持时退回 MoveFileExW + MOVEFILE_REPLACE_EXISTING——它在目标有任何打开句柄时
 /// 都会失败(实测:即使读者共享 DELETE),调用方需按 isWindowsTransientFileError 重试。
 pub fn renameReplace(from: [*:0]const u8, to: [*:0]const u8) c_int {
+    return renameReplaceFlags(from, to, 0);
+}
+
+pub const ReplaceFileError = error{ InUse, AccessDenied, ReplaceFailed };
+
+pub fn replaceFile(from: [*:0]const u8, to: [*:0]const u8) ReplaceFileError!void {
+    if (renameReplaceFlags(from, to, FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE) == 0) return;
+    if (is_windows) {
+        return windowsReplaceFailure(GetLastError());
+    } else {
+        if (lastErrnoIs(.BUSY) or lastErrnoIs(.TXTBSY)) return error.InUse;
+        if (lastErrnoIs(.ACCES) or lastErrnoIs(.PERM) or lastErrnoIs(.ROFS)) return error.AccessDenied;
+        return error.ReplaceFailed;
+    }
+}
+
+fn windowsReplaceFailure(code: u32) ReplaceFileError {
+    return switch (code) {
+        ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION => error.InUse,
+        ERROR_ACCESS_DENIED => error.AccessDenied,
+        else => error.ReplaceFailed,
+    };
+}
+
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_SHARING_VIOLATION: u32 = 32;
+const FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x40;
+
+fn renameReplaceFlags(from: [*:0]const u8, to: [*:0]const u8, extra_flags: u32) c_int {
     if (is_windows) {
         var fbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
         const from_w = toWide(std.mem.span(from), &fbuf) catch return -1;
         // 目标名直接转进 FILE_RENAME_INFO 的 FileName 位置,回退路径也用这同一份 UTF-16。
         var rename_buf: WindowsRenameBuffer = undefined;
         const to_w = toWide(std.mem.span(to), rename_buf.nameBuffer()) catch return -1;
-        switch (windowsPosixRenameReplace(from_w, &rename_buf, to_w.len)) {
+        switch (windowsPosixRenameReplace(from_w, &rename_buf, to_w.len, extra_flags)) {
             .replaced => return 0,
             .failed => return -1,
             .unsupported => {},
@@ -1073,7 +1102,7 @@ const WindowsRenameResult = enum { replaced, failed, unsupported };
 
 /// POSIX 语义改名(见 renameReplace)。`.unsupported` = 本系统/文件系统没有这个能力,调用方应退回
 /// MoveFileExW;`.failed` 的原因留在 GetLastError(MoveFileExW 遇到同样情形也会失败,不再重试一遍)。
-fn windowsPosixRenameReplace(from_w: [:0]const u16, rename_buf: *WindowsRenameBuffer, to_len: usize) WindowsRenameResult {
+fn windowsPosixRenameReplace(from_w: [:0]const u16, rename_buf: *WindowsRenameBuffer, to_len: usize, extra_flags: u32) WindowsRenameResult {
     const win = std.os.windows;
     const DELETE: u32 = 0x0001_0000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -1086,7 +1115,7 @@ fn windowsPosixRenameReplace(from_w: [:0]const u16, rename_buf: *WindowsRenameBu
     const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
     const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
     const FileRenameInfoEx: u32 = 22;
-    rename_buf.flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    rename_buf.flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS | extra_flags;
     rename_buf.root_directory = null;
     rename_buf.file_name_length = @intCast(to_len * @sizeOf(u16));
     const size: u32 = @intCast(@offsetOf(WindowsRenameBuffer, "file_name") + (to_len + 1) * @sizeOf(u16));
@@ -1363,6 +1392,72 @@ test "Windows: a plain open reader (no FILE_SHARE_DELETE) does block renameRepla
     try std.testing.expect(renameReplace(staged.ptr, target.ptr) != 0);
     close(reader);
     try std.testing.expectEqual(@as(c_int, 0), renameReplace(staged.ptr, target.ptr));
+}
+
+test "Windows: replaceFile reports a target held without FILE_SHARE_DELETE as InUse" {
+    if (!is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const target = try std.fmt.allocPrintSentinel(allocator, "{s}/metacodes.exe", .{root}, 0);
+    defer allocator.free(target);
+    const staged = try std.fmt.allocPrintSentinel(allocator, "{s}/metacodes.exe.new", .{root}, 0);
+    defer allocator.free(staged);
+
+    try writeWholeFile(target, "old-bytes");
+    try writeWholeFile(staged, "new-bytes");
+    const holder = open(target.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try std.testing.expect(holder >= 0);
+    try std.testing.expectError(error.InUse, replaceFile(staged.ptr, target.ptr));
+    close(holder);
+    try replaceFile(staged.ptr, target.ptr);
+    const fresh = openReadShared(target.ptr);
+    try std.testing.expect(fresh >= 0);
+    defer close(fresh);
+    var buf: [32]u8 = undefined;
+    const n = read(fresh, buf[0..]);
+    try std.testing.expectEqualStrings("new-bytes", buf[0..@intCast(n)]);
+}
+
+test "replaceFile: a sharing or lock violation is InUse and an access denial is AccessDenied" {
+    try std.testing.expectEqual(error.InUse, windowsReplaceFailure(ERROR_SHARING_VIOLATION));
+    try std.testing.expectEqual(error.InUse, windowsReplaceFailure(ERROR_LOCK_VIOLATION));
+    try std.testing.expectEqual(error.AccessDenied, windowsReplaceFailure(ERROR_ACCESS_DENIED));
+    try std.testing.expectEqual(error.ReplaceFailed, windowsReplaceFailure(2));
+}
+
+test "replaceFile replaces the target, and a directory it may not write is AccessDenied" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const root_z = try allocator.dupeZ(u8, root);
+    defer allocator.free(root_z);
+    const target = try std.fmt.allocPrintSentinel(allocator, "{s}/metacodes", .{root}, 0);
+    defer allocator.free(target);
+    const staged = try std.fmt.allocPrintSentinel(allocator, "{s}/metacodes.new", .{root}, 0);
+    defer allocator.free(staged);
+
+    try writeWholeFile(target, "old-bytes");
+    try writeWholeFile(staged, "new-bytes");
+    try std.testing.expectEqual(@as(c_int, 0), chmod(root_z.ptr, 0o500));
+    defer _ = chmod(root_z.ptr, 0o700);
+    try std.testing.expectError(error.AccessDenied, replaceFile(staged.ptr, target.ptr));
+    try std.testing.expectEqual(@as(c_int, 0), chmod(root_z.ptr, 0o700));
+    try replaceFile(staged.ptr, target.ptr);
+    const fresh = openReadShared(target.ptr);
+    try std.testing.expect(fresh >= 0);
+    defer close(fresh);
+    var buf: [32]u8 = undefined;
+    const n = read(fresh, buf[0..]);
+    try std.testing.expectEqualStrings("new-bytes", buf[0..@intCast(n)]);
 }
 
 test "installNoReplace preserves an existing destination and installs only when absent" {

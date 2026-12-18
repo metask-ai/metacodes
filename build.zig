@@ -5,6 +5,7 @@ const std = @import("std");
 pub const manifest = @import("build.zig.zon");
 const agentcore = @import("build/agentcore.zig");
 const release = @import("build/release.zig");
+const release_contract = @import("release/manifest_contract.zig");
 const docs = @import("build/docs.zig");
 const spawn_serial = @import("build/spawn_serial.zig");
 pub const checks = @import("build/checks.zig");
@@ -613,6 +614,10 @@ const BusyboxBundleInfo = struct {
     sha256: ?[]const u8,
     path: ?[]const u8,
 };
+
+fn shipsSandboxHelper(target: std.Target) bool {
+    return release_contract.shipsSandboxHelper(@tagName(target.os.tag));
+}
 
 fn busyboxBundleInfo(b: *std.Build, target: std.Target) BusyboxBundleInfo {
     const Manifest = struct {
@@ -1452,23 +1457,30 @@ pub fn build(b: *std.Build) void {
     // A small trusted executor opens native tool files inside the platform
     // sandbox and passes the resulting fd back. Library hosts receive the
     // same helper in their bundle; neither path depends on Python or PATH.
-    const sandbox_helper_mod = b.createModule(.{
-        .root_source_file = b.path("packages/guard/src/sandbox_helper_root.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-        .link_libc = true,
-    });
-    addPackageFileImports(b, sandbox_helper_mod, "guard");
-    const sandbox_helper_exe = b.addExecutable(.{
-        .name = "metacodes-fs-helper",
-        .root_module = sandbox_helper_mod,
-    });
-    const install_sandbox_helper = b.addInstallArtifact(sandbox_helper_exe, .{ .pdb_dir = .disabled });
-    g_sandbox_helper_install = &install_sandbox_helper.step;
-    g_sandbox_helper_path = b.getInstallPath(.bin, sandbox_helper_exe.out_filename);
-    b.getInstallStep().dependOn(&install_sandbox_helper.step);
-    const sandbox_helper_step = b.step("sandbox:helper", "Build and install the native filesystem sandbox helper");
-    sandbox_helper_step.dependOn(&install_sandbox_helper.step);
+    const sandbox_helper_step = b.step("sandbox:helper", "Build and install the native filesystem sandbox helper (Linux and macOS)");
+    const sandbox_helper_exe: ?*std.Build.Step.Compile = if (shipsSandboxHelper(target.result)) helper: {
+        const sandbox_helper_mod = b.createModule(.{
+            .root_source_file = b.path("packages/guard/src/sandbox_helper_root.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .link_libc = true,
+            .strip = true,
+        });
+        addPackageFileImports(b, sandbox_helper_mod, "guard");
+        const exe_helper = b.addExecutable(.{
+            .name = "metacodes-fs-helper",
+            .root_module = sandbox_helper_mod,
+        });
+        const install_sandbox_helper = b.addInstallArtifact(exe_helper, .{ .pdb_dir = .disabled });
+        g_sandbox_helper_install = &install_sandbox_helper.step;
+        g_sandbox_helper_path = b.getInstallPath(.bin, exe_helper.out_filename);
+        b.getInstallStep().dependOn(&install_sandbox_helper.step);
+        sandbox_helper_step.dependOn(&install_sandbox_helper.step);
+        break :helper exe_helper;
+    } else helper: {
+        sandbox_helper_step.dependOn(&b.addFail("the filesystem sandbox helper is built only for Linux and macOS").step);
+        break :helper null;
+    };
 
     // E3 causal evaluation only: same product root/provider/agent/tool path,
     // but formal blocks are observed rather than actuated.  There is no env or

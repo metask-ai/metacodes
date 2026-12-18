@@ -25,6 +25,15 @@ status, compatibility boundaries, and entry points are defined by
   `full-access`** for `bypassPermissions`, the mode the Rust TUI shows as full
   access. The other names are unchanged
   ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+- **`metacodes-tui` sends a `/` line that names no command or Skill to the
+  model:** a line such as `/你帮我查看一下这个电脑上有什么skill` or
+  `/modle hello` used to stop at `Unknown command`. It now goes to the model
+  exactly as typed, at the idle prompt and during a reply alike, and a note
+  under it, shown only in the transcript, says it is not a registered command
+  or skill and, when a command is close, names it (`Did you mean /model?`). Commands,
+  Skills (Chinese names included) and a lone `/` work as before, and without
+  a model the line is refused like any other prompt
+  ([doc/API.md](doc/API.md#cli-surface)).
 
 ### Removed
 

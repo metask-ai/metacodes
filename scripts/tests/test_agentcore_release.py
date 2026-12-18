@@ -2548,6 +2548,76 @@ class InstalledTuiStartsWorkflowTest(unittest.TestCase):
         self.check(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], "metacodes-tui.exe")
 
 
+class InstalledTuiFirstFrameWorkflowTest(unittest.TestCase):
+    STEP = "The installed terminal interface draws its first frame"
+    SCRIPT = ROOT / "apps/cli/tui-rs/scripts/first-frame.sh"
+    NAME = "the_installed_tui_draws_its_first_frame_and_exits"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import yaml
+
+        cls.jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+
+    def test_every_native_cli_job_draws_the_installed_interface_after_it_starts(self) -> None:
+        for job, exe in (("build-posix", "metacodes-tui"), ("build-windows", "metacodes-tui.exe")):
+            with self.subTest(job=job):
+                steps = self.jobs[job]["steps"]
+                names = [step.get("name") for step in steps]
+                at = names.index(self.STEP)
+                self.assertEqual(names[at - 1], "The installed terminal interface starts")
+                step = steps[at]
+                self.assertEqual(step["if"], "env.RELEASE_PRODUCT != 'agentcore'")
+                self.assertEqual(step["shell"], "bash")
+                self.assertEqual(step["timeout-minutes"], 20)
+                self.assertNotIn("continue-on-error", step)
+                self.assertIn('rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal', step["run"])
+                self.assertEqual(step["env"]["RUSTUP_TOOLCHAIN"], "${{ env.TUI_RUST_TOOLCHAIN }}")
+                self.assertEqual(step["env"]["CARGO_TARGET_DIR"], "${{ runner.temp }}/tui-first-frame")
+                self.assertIn(f'apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/{exe}"', step["run"])
+
+    def test_the_script_names_the_test_the_crate_has(self) -> None:
+        script = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(f"name={self.NAME}\n", script)
+        test = (ROOT / "apps/cli/tui-rs/tests/installed_first_frame.rs").read_text(encoding="utf-8")
+        self.assertIn(f"fn {self.NAME}()", test)
+
+    @unittest.skipIf(os.name == "nt", "a shell script stands in for cargo")
+    def test_the_script_passes_only_when_the_test_ran_and_passed_on_that_binary(self) -> None:
+        cases = (
+            ("ok", True, True),
+            ("ok", False, False),
+            ("fail", True, False),
+            ("none", True, False),
+            ("wrong-binary", True, False),
+        )
+        for mode, exists, passes in cases:
+            with self.subTest(mode=mode, exists=exists), tempfile.TemporaryDirectory() as tmp:
+                bindir = Path(tmp) / "bin"
+                bindir.mkdir()
+                cargo = bindir / "cargo"
+                cargo.write_text(
+                    "#!/bin/sh\n"
+                    "[ \"$TTY_SKIP_MODEL\" = 1 ] || exit 7\n"
+                    "case \"$FAKE_MODE\" in\n"
+                    f"  ok) [ \"$METACODES_TUI_INSTALLED\" = \"$FAKE_TUI\" ] && echo 'test {self.NAME} ... ok' && exit 0; exit 8 ;;\n"
+                    f"  wrong-binary) [ \"$METACODES_TUI_INSTALLED\" = \"$FAKE_TUI\" ] || exit 8; echo 'test other ... ok'; exit 0 ;;\n"
+                    f"  fail) echo 'test {self.NAME} ... FAILED'; exit 101 ;;\n"
+                    "  none) echo 'running 0 tests'; exit 0 ;;\n"
+                    "esac\n",
+                    encoding="utf-8")
+                cargo.chmod(0o755)
+                tui = Path(tmp) / "installed" / "bin" / "metacodes-tui"
+                tui.parent.mkdir(parents=True)
+                if exists:
+                    tui.write_text("", encoding="utf-8")
+                env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", FAKE_MODE=mode, FAKE_TUI=str(tui))
+                env.pop("TTY_SKIP_MODEL", None)
+                env.pop("METACODES_TUI_INSTALLED", None)
+                proc = subprocess.run(["bash", str(self.SCRIPT), str(tui)], env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode == 0, passes, proc.stdout + proc.stderr)
+
+
 class BasePackageArchiveTest(Tree):
     def test_rewrite_base_zon_vendors_hl_and_rejects_escaping_paths(self) -> None:
         original = (self.root / "packages/base/build.zig.zon").read_text(encoding="utf-8")
