@@ -49,10 +49,6 @@ empty `### Migration`.
   link or a running process uses it. The Node and Python SDKs' "library not
   found" error says how to install it again.
 
-### Removed
-
-- The Windows bundle no longer carries `bin/metacodes-fs-helper.exe`; nothing
-  on Windows ever ran it (Windows has no sandbox backend).
 - A Bash or Monitor call that reads a stored password no longer asks in full
   access (`bypassPermissions`), and its output is hidden. The commands are
   `security find-generic-password` and `find-internet-password` with `-w` or
@@ -85,9 +81,10 @@ empty `### Migration`.
   `credential_to_file` for the calls above that write a password to a file or
   export a keychain, and absent otherwise.
 
-- AgentCore ABI v1 revision 36. It adds the optional `reason` to permission
-  requests and changes no function table, struct or status code.
+### Removed
 
+- The Windows bundle no longer carries `bin/metacodes-fs-helper.exe`; nothing
+  on Windows ever ran it (Windows has no sandbox backend).
 ### Migration
 
 - A Host whose callback thread blocks until `destroy` or `stop_all` returns
@@ -112,9 +109,6 @@ empty `### Migration`.
   and Node (`backgroundHostTools: false`) set it by default.
 - A Host tool that checks `RunContextV1` for identity must accept a non-empty
   `job_id` (a background sub-agent's call); an empty one is the Run's own path.
-
-- A Host that pins revision 35 moves to revision 36 (`abi_revision == 36`).
-  Nothing else changes in the function tables.
 
 - A Host that shows a permission request for `Bash` or `Monitor` shows the
   `reason` when it is present. The request still carries `hard_to_undo: true`

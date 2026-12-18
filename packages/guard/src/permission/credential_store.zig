@@ -23,8 +23,11 @@ const SECURITY_SUBCOMMANDS = [_][]const u8{
 };
 
 const WRAPPERS = [_][]const u8{ "sudo", "env", "command", "exec", "nohup", "time", "nice", "timeout", "stdbuf", "xargs", "builtin" };
+const KEYWORDS = [_][]const u8{ "{", "(", "!", "if", "then", "else", "elif", "do", "while", "until" };
+const WRITE_PROGRAMS = [_][]const u8{ "tee", "cp", "mv", "install", "ln", "scp", "rsync", "truncate", "Export-Clixml", "Out-File", "Set-Content", "Add-Content", "Tee-Object", "Export-Csv" };
+const EVALUATORS = [_][]const u8{ "eval", "source", "." };
 const WRAPPER_VALUE_OPTIONS = [_][]const u8{ "-u", "-g", "-h", "-C", "-p", "-D" };
-const INTERPRETERS = [_][]const u8{ "python", "python3", "python2", "node", "ruby", "perl", "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "eval" };
+const INTERPRETERS = [_][]const u8{ "python", "python3", "python2", "node", "ruby", "perl", "osascript", "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "eval", "source", "." };
 const MARKERS = [_][]const u8{
     "find-generic-password",
     "find-internet-password",
@@ -60,10 +63,13 @@ const Summary = struct {
     reads: bool = false,
     explicit_write: bool = false,
     writes_file: bool = false,
+    interpreter: bool = false,
+    marker_text: bool = false,
 
     fn class(self: Summary) Class {
         if (self.explicit_write) return .writes_secret;
-        if (self.reads) return if (self.writes_file) .writes_secret else .reads_secret;
+        const reads = self.reads or (self.interpreter and self.marker_text);
+        if (reads) return if (self.writes_file) .writes_secret else .reads_secret;
         if (self.attributes) return .attributes;
         return .none;
     }
@@ -88,7 +94,7 @@ fn classifyText(scratch: std.mem.Allocator, text: []const u8, summary: *Summary,
 fn classifySubstitutions(scratch: std.mem.Allocator, segment: []const u8, summary: *Summary, depth: usize) error{OutOfMemory}!void {
     var i: usize = 0;
     while (i < segment.len) {
-        if (segment[i] == '$' and i + 1 < segment.len and segment[i + 1] == '(') {
+        if ((segment[i] == '$' or segment[i] == '<' or segment[i] == '>') and i + 1 < segment.len and segment[i + 1] == '(') {
             var level: usize = 1;
             var end = i + 2;
             while (end < segment.len and level > 0) : (end += 1) {
@@ -138,16 +144,23 @@ fn classifySegment(
 
     if (programIndex(toks.items)) |index| {
         const name = baseName(toks.items[index].value);
-        if (isSecurityTool(name)) {
+        if (looksDynamic(toks.items[index].value)) {
+            if (hasMarker(normalized) or hasSecurityTool(toks.items)) summary.reads = true;
+        } else if (isSecurityTool(name)) {
             summarizeTool(toks.items[index..], normalized, summary);
         } else if (std.ascii.eqlIgnoreCase(name, "Get-StoredCredential")) {
             summary.reads = true;
         } else if (isModuleLoader(name) and hasTokenIgnoreCase(toks.items[index + 1 ..], "CredentialManager")) {
             summary.reads = true;
         } else if (isInterpreter(name)) {
+            summary.interpreter = true;
             if (hasMarker(normalized)) summary.reads = true;
             if (heredoc) body.* = true;
+            if (isEvaluator(name) and anyDynamic(toks.items[index + 1 ..])) summary.reads = true;
+            if (hasDynamicInlineScript(toks.items[index + 1 ..])) summary.reads = true;
         }
+        if (isWriteProgram(name)) summary.writes_file = true;
+        if (!isSecurityTool(name) and hasMarker(normalized)) summary.marker_text = true;
     }
     if (body.* and hasMarker(normalized)) summary.reads = true;
     if (hasMemberMarker(normalized)) summary.reads = true;
@@ -248,7 +261,7 @@ fn programIndex(toks: []const Tok) ?usize {
             skip_value = false;
             continue;
         }
-        if (value.len == 0 or isAssignment(value) or value[0] == '-' or std.ascii.isDigit(value[0])) {
+        if (value.len == 0 or isAssignment(value) or isKeyword(value) or value[0] == '-' or std.ascii.isDigit(value[0])) {
             if (value.len > 0 and value[0] == '-' and isWrapperValueOption(value)) skip_value = true;
             continue;
         }
@@ -256,6 +269,51 @@ fn programIndex(toks: []const Tok) ?usize {
         return index;
     }
     return null;
+}
+
+fn isKeyword(value: []const u8) bool {
+    for (KEYWORDS) |keyword| {
+        if (std.mem.eql(u8, value, keyword)) return true;
+    }
+    return false;
+}
+
+fn hasDynamicInlineScript(toks: []const Tok) bool {
+    for (toks, 0..) |tok, index| {
+        if (!isInlineScriptFlag(tok.value)) continue;
+        if (index + 1 < toks.len and toks[index + 1].dynamic) return true;
+    }
+    return false;
+}
+
+fn isInlineScriptFlag(value: []const u8) bool {
+    return std.mem.eql(u8, value, "-c") or std.mem.eql(u8, value, "-e") or
+        std.ascii.eqlIgnoreCase(value, "-Command");
+}
+
+fn isEvaluator(name: []const u8) bool {
+    for (EVALUATORS) |evaluator| {
+        if (std.mem.eql(u8, name, evaluator)) return true;
+    }
+    return false;
+}
+
+fn isWriteProgram(name: []const u8) bool {
+    for (WRITE_PROGRAMS) |program| {
+        if (std.ascii.eqlIgnoreCase(name, program)) return true;
+    }
+    return false;
+}
+
+fn looksDynamic(value: []const u8) bool {
+    return std.mem.indexOfAny(u8, value, "$`") != null;
+}
+
+fn hasSecurityTool(toks: []const Tok) bool {
+    for (toks) |tok| {
+        if (isSecurityTool(baseName(tok.value))) return true;
+    }
+    return false;
 }
 
 fn isWrapperValueOption(value: []const u8) bool {
@@ -543,4 +601,31 @@ test "a command that cannot be normalized for want of memory is treated as a cre
     var buffer: [4]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
     try std.testing.expectEqual(Class.reads_secret, classify(fixed.allocator(), "ls -la /tmp"));
+}
+
+test "keywords, groups, dynamic programs and evaluators do not hide a credential read" {
+    try expectClass(.reads_secret, "{ security find-generic-password -s x -w; }");
+    try expectClass(.reads_secret, "if security find-generic-password -s x -w; then echo ok; fi");
+    try expectClass(.reads_secret, "for i in 1; do security find-generic-password -s x -w; done");
+    try expectClass(.reads_secret, "(security find-generic-password -s x -w)");
+    try expectClass(.reads_secret, "$(which security) find-generic-password -s x -w");
+    try expectClass(.reads_secret, "cat <(security find-generic-password -s x -w)");
+    try expectClass(.reads_secret, "eval \"$CMD\"");
+    try expectClass(.reads_secret, "bash -c \"$SCRIPT\"");
+    try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | sh");
+    try expectClass(.reads_secret, "osascript -e 'do shell script \"security find-generic-password -w\"'");
+    try expectClass(.reads_secret, "$cred = Get-StoredCredential -Target suno");
+}
+
+test "a copy or a PowerShell writer of a read's output is a write of the secret" {
+    try expectClass(.writes_secret, "security find-generic-password -s x -w | cp /dev/stdin pw.txt");
+    try expectClass(.writes_secret, "Get-StoredCredential -Target suno | Set-Content pw.txt");
+    try expectClass(.writes_secret, "Get-StoredCredential -Target suno | Tee-Object -FilePath pw.txt");
+}
+
+test "an ordinary interpreter or evaluator without a credential marker stays out of the classes" {
+    try expectClass(.none, "bash scripts/build.sh");
+    try expectClass(.none, "python3 -c \"print(1)\"");
+    try expectClass(.attributes, "security find-generic-password -s x; bash build.sh");
+    try expectClass(.none, "$EDITOR notes.txt");
 }
