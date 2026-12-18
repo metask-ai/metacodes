@@ -10,6 +10,20 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **`metacodes-tui` shows when Metask moves a model to Chat Completions, and
+  stays there:** when a turn sent to Messages is refused with
+  `unsupported_endpoint` and AgentCore moves the session to the model's Chat
+  Completions route (#1571), the kernel's notice now appears in the
+  transcript (every kernel notification is shown as it arrives). The TUI then
+  reads the offer list again and, when it offers that model on Chat
+  Completions only, binds that route itself, so `/status` shows the new
+  endpoint and a new session, a renewed sign-in and the return from a model
+  or effort chosen for one turn no longer send it back to `/v1/messages`. A
+  switch that fails keeps the current route, says so, and is tried again
+  before the next turn.
+
 ## 0.18.2 — 2026-12-16
 
 - **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. The `metacodes bench` subcommand, Bench CI jobs, and build targets have been removed from this repository.
