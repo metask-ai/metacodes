@@ -318,24 +318,7 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
     defer log.deinit();
     const outcome = install.run(allocator, io, source_root, options, &log.writer) catch |err| {
         dumpWrite(log.written());
-        const hint: []const u8 = switch (err) {
-            error.NotAReleaseUnit => "run `metacodes install` from an unpacked release archive, or stage one from source: `zig build kernels:stage --prefix <u>` then `zig build release:verify -Drelease-layout=true --prefix <u> $(python3 scripts/kernel_pins.py <u>)`",
-            error.UnsupportedManifest => "the unit's manifest.json is not a metacodes-cli schema 2 release manifest",
-            error.PrefixOccupied => "the prefix holds files that are not a metacodes install; choose another or pass --force",
-            error.DifferentVersionInstalled => "another metacodes version is installed there; pass --upgrade to replace it (its state is kept), or choose another prefix",
-            error.NewerVersionInstalled => "a newer metacodes version is installed there (above); pass --allow-downgrade to replace it with this older one (install.sh --allow-downgrade, install.ps1 -AllowDowngrade), or choose another prefix",
-            error.DigestMismatch => "a file does not match the release manifest; the unit is damaged",
-            error.InvalidSdkBundle => "--sdk must name an unpacked AgentCore bundle (its manifest.json says \"agentcore\")",
-            error.LinkOccupied => "the launcher name is taken by something else; pass --link-name or --force",
-            error.LinkOwnedByAnotherInstall => "that launcher belongs to another metacodes install (above). Update that install instead (a development install: scripts/install.sh --dev from its checkout; a release: --prefix <its prefix>), install this one beside it with --link-name <another name>, or pass --force to point the launcher here",
-            error.NoHomeDirectory => "--shared-state needs an absolute home directory; set HOME (or USERPROFILE on Windows) or pass --state-dir",
-            error.SelfCheckFailed => "the installed metacodes failed its self-check (details above); run the installer again, and if it fails again, report it with those details",
-            error.ReplaceRefused => if (builtin.os.tag == .windows)
-                "metacodes is still running from this install, so its files cannot be replaced; close every metacodes window and run the installer again, and if it still fails, restart Windows first"
-            else
-                "a file in the install folder could not be replaced; make sure you may write to it, then run the installer again",
-            else => "",
-        };
+        const hint = install.failureHint(err);
         std.debug.print("error: install failed ({s}){s}{s}\n", .{ @errorName(err), if (hint.len > 0) ": " else "", hint });
         return 1;
     };
@@ -2071,7 +2054,7 @@ const core_help =
     \\  --base-url <url>          Override API endpoint (must end with /v1/messages)
     \\  --resume <id>             Resume a stored session of this directory in the REPL
     \\  --add-dir <path>          Extra read/write directory (repeatable)
-    \\  --permission <mode>       default|acceptEdits|auto|dontAsk|bypassPermissions (default: bypassPermissions, or settings defaultMode)
+    \\  --permission <mode>       default|acceptEdits|auto|dontAsk|bypassPermissions|full_access (default: bypassPermissions, or settings defaultMode)
     \\  --allowedTools <list>     Comma-separated allow rules, e.g. "Bash(git *),Read"
     \\  --disallowedTools <list>  Comma-separated deny rules
     \\  --settings <path>         Extra settings JSON (CLI layer)

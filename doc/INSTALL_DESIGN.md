@@ -129,19 +129,29 @@ run from an extracted release unit or one staged from source (`release:verify`):
    Linux one pass reads every process's `/proc/<pid>/fd` and
    `/proc/<pid>/maps`, which cannot show another user's processes, and a
    read error or a file past 64 MiB keeps the SDK; on Windows
-   a file that cannot be opened without sharing is held. A project that only
+   a file that cannot be opened for reading and writing without sharing is
+   held, which also finds a DLL or executable a process has loaded (a file
+   that may not be written, such as a read-only one, is opened for reading
+   only). A project that only
    builds against the SDK (a `path` dependency on its bindings, `-I`/`-L`
    flags, `METACODES_AGENTCORE_SDK`) is not a use: nothing on disk says so, and
    it fails at its next build. The removal first renames the folder to
-   `<prefix>/sdk/.agentcore-removing`, so `metacodes update` never sees half an
-   SDK; it unlinks the listed files that are still regular files with no other
-   hard link, never following a symlink, removes the emptied folders from the
-   deepest up, and removes `manifest.json` last. A file that appeared after the
-   check stays, and the folder is renamed back with only such files in it. An
-   install that finds `.agentcore-removing` from one that was cut short
-   finishes it first; one it cannot finish is reported and left, and the
-   removal stages under `.agentcore-removing-2` and so on. An error after the
-   rename names the staged folder, which the next install finishes. Any error
+   `<prefix>/sdk/.agentcore-removing`, so while files are being removed
+   `metacodes update` never sees half an SDK at `<prefix>/sdk/agentcore`; it
+   unlinks the listed files that are still regular files with no other hard
+   link, shared libraries and executables first, never following a symlink,
+   removes the emptied folders from the deepest up, and removes
+   `manifest.json` last. A file that appeared after the check stays, and the
+   folder is renamed back with only such files in it. A file or folder that
+   cannot be removed sends the folder back too, with what is left of the SDK
+   in it, and the line names that file and how many went before it: an SDK a
+   process has loaded goes back whole, since its libraries go first. Only when
+   `<prefix>/sdk/agentcore` is taken again or the rename back fails does the
+   SDK stay in the staged folder, which the next install finishes. An install
+   that finds `.agentcore-removing` from one that was cut short finishes it
+   first; one it cannot finish is reported, naming the file it could not
+   remove, and left, and the removal stages under `.agentcore-removing-2` and
+   so on. Any error
    other than running out of memory keeps the SDK, and the install goes on. Under `--verbose` one line says what was
    removed and how much space it freed, with how to install the SDK again
    (`scripts/install.sh --sdk <AgentCore bundle>`, `--dev --with-sdk` from a
@@ -167,11 +177,16 @@ run from an extracted release unit or one staged from source (`release:verify`):
 Before it writes anything the installer stops this install's TinyKG service
 (`update.stopServices`, as `metacodes update` does): on Windows `tinykgd.exe`
 keeps running after the last window closes (#1241) and would hold its file.
-A file the installer still cannot replace ends the install with
-`ReplaceRefused` and a plain hint instead of a bare `AccessDenied`: on
-Windows that is a metacodes session still running from the install, or a
-service that would not stop, and the hint asks to close every metacodes
-window and run the installer again.
+A file the installer still cannot replace or remove ends the install with
+`ReplaceRefused` and a plain hint instead of a bare `AccessDenied`,
+`FileBusy` or `Unexpected`. Each file is copied beside its destination and
+then renamed over it through `platform.fs.replaceFile`, which reports a
+Windows sharing or lock violation (another handle holds the file without
+delete sharing) as `InUse` and a denied access as `AccessDenied`; Zig's own
+rename reports the sharing violation only as `Unexpected`. On Windows that
+is a metacodes session still running from the install, or a service that
+would not stop, and the hint asks to close every metacodes window and run
+the installer again.
 
 What it prints depends on who installs. A release install (no `--checkout`
 in its record) is for everyday users: it prints `metacodes <version> is

@@ -303,7 +303,7 @@ pub fn printable(text: &str) -> String {
     out
 }
 
-fn append_printable(out: &mut String, text: &str) {
+pub fn append_printable(out: &mut String, text: &str) {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\r' && chars.peek() == Some(&'\n') {

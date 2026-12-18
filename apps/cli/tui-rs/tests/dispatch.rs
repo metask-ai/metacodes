@@ -577,14 +577,20 @@ fn slash_commands_run_from_the_registry() {
     );
 
     let fx = type_and_submit(&mut d, "/nope");
-    assert_eq!(fx, vec![Effect::Redraw]);
+    assert_eq!(
+        fx,
+        vec![Effect::RunInput("/nope".into()), Effect::RedrawNow]
+    );
     assert_eq!(
         last(&d),
         (
             CellKind::WarnMark,
-            "Unknown command: /nope. Did you mean /mode?".into()
+            "/nope is not a registered command or skill, so it was sent as a message. Did you mean /mode?".into()
         )
     );
+    d.apply_effects(fx);
+    d.event(Event::Tick);
+    assert!(!d.state.is_generating());
 
     let fx = type_and_submit(&mut d, "/clear");
     assert_eq!(fx, vec![Effect::NewSession]);

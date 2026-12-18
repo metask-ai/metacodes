@@ -1027,16 +1027,15 @@ Session has no directory to record into.
 `SessionHostConfigV1.permission_mode_code` is the Session's default
 permission mode. The header lists each code's canonical name (`default`,
 `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`) and the spellings a
-Host accepts from people: snake_case, hyphens for the underscores, and the
-historical `prompt` and `bypass`. The Zig SDK's `PermissionMode.parseName`
-and `canonicalName`, Python's `permission_mode_code`, Node's
+Host accepts from people: snake_case, hyphens for the underscores, the
+historical `prompt` and `bypass`, and `full_access` (`full-access`) for code 5.
+The Zig SDK's `PermissionMode.parseName` and `canonicalName`, Python's `permission_mode_code`, Node's
 `permissionModeCode` and Rust's `permission_mode_code` implement those rules,
 and shared contract cases hold the SDKs and CLI to the kernel's own parser.
 Python and Node Session construction and permission-mode updates use the same
-parser as their public lookup helper. They also retain the SDK alias
-`full_access` (and its hyphenated spelling `full-access`) for code 5; these
-aliases do not extend the kernel or CLI vocabulary. Unknown Session names raise
-`ValueError` in Python and `Error` in Node.
+parser as their public lookup helper. The kernel's strict parser, `--permission`
+and `permissions.defaultMode` accept `full_access` and `full-access` as well.
+Unknown Session names raise `ValueError` in Python and `Error` in Node.
 
 `tests/contract/abi/permission_modes.tsv` lists the name, kernel `parseName`
 code, kernel `parseStrict` code, Python/Node code and canonical name; zero means rejection.
@@ -1580,7 +1579,7 @@ spelling is an absolute path.
 `SHELL_SANDBOXED` eagerly verifies the platform executor at Session creation:
 Seatbelt on macOS, or bubblewrap with seccomp on Linux. An unavailable backend
 returns `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` without publishing a handle.
-The bundle also includes `bin/metacodes-fs-helper` (`.exe` on Windows), listed
+On Linux and macOS the bundle also includes `bin/metacodes-fs-helper`, listed
 and hashed in `files`. Native file operations under an enabled sandbox use
 that helper; deploy it beside the Host executable or set the trusted Host
 environment variable `METACODES_SANDBOX_HELPER` to its absolute path. There is
@@ -4813,10 +4812,17 @@ result echoes it as `{"base_url","model","auth_scheme","credential"}`, where
 `credential` is `own` or `route` and the key never appears, and `describe`
 reports the same object as `web_search`, null without one. It is not saved in
 checkpoints; after a restore the Host calls `set_route` again. Sub-agents
-(`Task`, `Agent`, `TaskBatch`) do not use the backend yet: on an Anthropic
-route that has one they still search on the Anthropic route itself, with its
-model and credential, and on any other route they go without `WebSearch`. A
-later change gives them the backend in both cases.
+(`Task`, `Agent`, `TaskBatch`, in the foreground and in the background) search
+at the same backend: with one, a sub-agent on any route offers `WebSearch` and
+sends its search there with the backend's key, or with the route's credential
+when the backend has none. A backend without `model` searches with the
+sub-agent's model: its `model` override when it has one, otherwise the
+Session's. A sub-agent takes the backend in force when it starts; `set_route`
+is refused while one runs, and a sub-agent started after a `set_route`
+without `web_search` has no backend. A teammate is a Session of its own: the
+Host gives a teammate Session its backend with that Session's `set_route`. A
+Zig `SessionHost` member opened through `InheritLead` takes its lead's backend
+with its lead's route, and has none when the lead's route has none.
 
 `SessionHostConfigV1` carries none of `auth_scheme`, `dialect` and
 `web_search`. A Host that creates or restores a Session on a route that needs

@@ -17,10 +17,37 @@ empty `### Migration`.
 
 ### Changed
 
+- The Zig SDK's `PermissionMode.parseName` accepts `full_access` and
+  `full-access` for `PERMISSION_FULL_ACCESS`, as the kernel, the CLI and the
+  Python, Node and Rust SDKs do.
 - A metacodes install or `metacodes update` without an SDK now removes the
   AgentCore SDK an earlier install left in `<prefix>/sdk/agentcore`, unless a
   link or a running process uses it. The Node and Python SDKs' "library not
   found" error says how to install it again.
+- Sub-agents (`Task`, `Agent`, `TaskBatch`, in the foreground and in the
+  background) use the `web_search` backend `set_route` gives a Session: on
+  any route they offer `WebSearch` and search at the backend with its key, or
+  with the route's credential when it has none. A backend without `model`
+  searches with the sub-agent's `model` override when it has one, otherwise
+  with the Session's model. A sub-agent takes the backend in force when it
+  starts; `set_route` is refused while one runs, so the backend never changes
+  under it. Before, a sub-agent on an OpenAI, Gemini or Bedrock route had no
+  `WebSearch`, and one on an Anthropic route searched on the route itself.
+  Zig embedders: `AgentJobRegistry.makeProviderFor(model_override)`,
+  `AgentJobRegistry.web_search_backend` and
+  `types.WebSearchRoute.Backend.follows_model` are new.
+
+### Fixed
+
+- A teammate a Zig `SessionHost` opens through `InheritLead` now takes its
+  lead's `WebSearch` search backend with the lead's route (`Route.web_search`),
+  so its searches go to that backend with the backend's model and key. A
+  member of a lead without a backend still has none.
+
+### Removed
+
+- The Windows bundle no longer carries `bin/metacodes-fs-helper.exe`; nothing
+  on Windows ever ran it (Windows has no sandbox backend).
 
 ### Migration
 
@@ -30,6 +57,7 @@ empty `### Migration`.
   an AgentCore bundle of its own, or reinstalls the SDK with
   `scripts/install.sh --sdk <AgentCore bundle>` and updates with
   `metacodes update --no-sdk`.
+- Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
 
 ## 0.23.0 — 2026-12-17
 

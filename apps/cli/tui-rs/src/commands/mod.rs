@@ -30,7 +30,6 @@ mod transcript;
 
 use crate::app::Effect;
 use crate::app::UiState;
-use crate::transcript::CellKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DuringReply {
@@ -76,12 +75,12 @@ pub fn during_reply(line: &str, is_skill: impl FnOnce(&str) -> bool) -> Option<D
         return Some(DuringReply::Now);
     }
     let Slash { name, args, .. } = slash(trimmed)?;
-    Some(match find(name) {
-        Some(command) if !command.takes_args && !args.is_empty() => DuringReply::Now,
-        Some(command) => (command.during_reply)(args),
-        None if is_skill(name) => DuringReply::AfterReply,
-        None => DuringReply::Now,
-    })
+    match find(name) {
+        Some(command) if !command.takes_args && !args.is_empty() => Some(DuringReply::Now),
+        Some(command) => Some((command.during_reply)(args)),
+        None if is_skill(name) => Some(DuringReply::AfterReply),
+        None => None,
+    }
 }
 
 pub const REGISTRY: &[Command] = &[
@@ -201,14 +200,16 @@ pub struct Slash<'a> {
     pub args: &'a str,
 }
 
+pub const NAME_END: [char; 4] = [' ', '\t', '\r', '\n'];
+
 pub fn trim_line(line: &str) -> &str {
-    line.trim_matches([' ', '\t', '\r', '\n'])
+    line.trim_matches(NAME_END)
 }
 
 pub fn slash(line: &str) -> Option<Slash<'_>> {
     let line = trim_line(line);
     let rest = line.strip_prefix('/')?;
-    let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+    let end = name_end(rest);
     let name = &rest[..end];
     if !invocation_name(name) {
         return None;
@@ -218,6 +219,10 @@ pub fn slash(line: &str) -> Option<Slash<'_>> {
         name,
         args: trim_line(&rest[end..]),
     })
+}
+
+fn name_end(rest: &str) -> usize {
+    rest.find(NAME_END).unwrap_or(rest.len())
 }
 
 pub fn is_command_line(line: &str) -> bool {
@@ -238,16 +243,7 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
     let Slash {
         name: verb, args, ..
     } = slash(trimmed)?;
-    let Some(command) = find(verb) else {
-        let head = format!("/{verb}");
-        let text = match closest_command(&head, state.preview) {
-            Some(suggestion) => format!("Unknown command: {head}. Did you mean {suggestion}?"),
-            None => format!("Unknown command: {head}"),
-        };
-        state.transcript.push(CellKind::WarnMark, &text);
-        state.transcript.scroll_to_bottom();
-        return Some(vec![Effect::Redraw]);
-    };
+    let command = find(verb)?;
     if !command.takes_args && !args.is_empty() {
         state.echo_user(trimmed);
         state.push_result(&format!("/{verb} takes no arguments"));
@@ -259,6 +255,24 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
         return Some(fx);
     }
     Some(run(state, trimmed, command.run, args))
+}
+
+pub fn unregistered_hint(
+    line: &str,
+    preview: u64,
+    is_skill: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    let rest = trim_line(line).strip_prefix('/')?;
+    let name = &rest[..name_end(rest)];
+    if !invocation_name(name) || find(name).is_some() || is_skill(name) {
+        return None;
+    }
+    let head = format!("/{name}");
+    let sent = format!("{head} is not a registered command or skill, so it was sent as a message.");
+    Some(match closest_command(&head, preview) {
+        Some(suggestion) => format!("{sent} Did you mean {suggestion}?"),
+        None => sent,
+    })
 }
 
 fn reaches_model(verb: &str, args: &str) -> bool {
@@ -276,7 +290,7 @@ pub fn closest_command(query: &str, preview: u64) -> Option<String> {
         return None;
     }
     let mut best = None;
-    let mut best_distance = 3;
+    let mut best_rank = (3, 0);
     for command in crate::composer::complete::TABLE {
         if !command.listed(preview) {
             continue;
@@ -284,11 +298,12 @@ pub fn closest_command(query: &str, preview: u64) -> Option<String> {
         let Some(distance) = edit_distance(needle, &command.name[1..]) else {
             continue;
         };
-        if distance == 0 || distance >= best_distance || distance >= needle.len() {
+        let rank = (distance, needle.len().abs_diff(command.name.len() - 1));
+        if distance == 0 || rank >= best_rank || distance >= needle.len() {
             continue;
         }
         best = Some(command.name.to_string());
-        best_distance = distance;
+        best_rank = rank;
     }
     best
 }

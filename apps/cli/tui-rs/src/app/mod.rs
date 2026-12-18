@@ -1958,6 +1958,7 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
                 state.collapse_thinking();
                 state.close_segment();
                 state.echo_user(&q.text);
+                note_unregistered(state, &q.text);
                 state.push_history(&q.text);
             }
         }
@@ -2288,12 +2289,8 @@ fn cancel_held_commands(state: &mut UiState) {
     }
 }
 
-fn runs_alone(text: &str) -> bool {
-    let trimmed = commands::trim_line(text);
-    trimmed == "exit"
-        || trimmed == "?"
-        || shell_command(text).is_some()
-        || commands::is_command_line(text)
+fn runs_alone(state: &UiState, text: &str) -> bool {
+    shell_command(text).is_some() || during_reply(state, text).is_some()
 }
 
 fn takes_queued(state: &UiState) -> bool {
@@ -2316,22 +2313,17 @@ fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
     let Some(first) = state.queued.first() else {
         return Vec::new();
     };
-    let count = if runs_alone(&first.text) {
+    let count = if runs_alone(state, &first.text) {
         1
     } else {
         state
             .queued
             .iter()
-            .take_while(|q| !runs_alone(&q.text))
+            .take_while(|q| !runs_alone(state, &q.text))
             .count()
     };
-    let next = state
-        .queued
-        .drain(..count)
-        .map(|q| q.text)
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    submit(state, next)
+    let parts = state.queued.drain(..count).map(|q| q.text).collect();
+    submit_parts(state, parts)
 }
 
 pub const MAX_REPLAYED_MESSAGES: usize = 200;
@@ -2378,6 +2370,29 @@ pub fn strip_host_context(text: &str) -> &str {
     }
 }
 
+const REPLAYED_THOUGHT: &str = "✻ Thought";
+const SHELL_RECORD_PREFIX: &str = "[shell] $ ";
+
+fn shell_record(text: &str) -> Option<(&str, &str)> {
+    let (command, result) = text.strip_prefix(SHELL_RECORD_PREFIX)?.split_once('\n')?;
+    let value: serde_json::Value = serde_json::from_str(result).ok()?;
+    let fields = value.as_object()?;
+    let text_field = |name: &str| fields.get(name).is_some_and(serde_json::Value::is_string);
+    let flag = |name: &str| fields.get(name) == Some(&serde_json::Value::Bool(true));
+    (text_field("stdout")
+        || text_field("stderr")
+        || fields
+            .get("exit_code")
+            .is_some_and(serde_json::Value::is_i64)
+        || flag("interrupted")
+        || flag("auto_backgrounded"))
+    .then_some((command, result))
+}
+
+pub fn resumed_summary(messages: usize) -> String {
+    format!("Resumed session ({messages} messages). Continue by sending a message.")
+}
+
 pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
     let calls: HashMap<&str, (&str, &str)> = messages
         .iter()
@@ -2400,12 +2415,25 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
             continue;
         }
         if m.role == "assistant" {
-            let text: Vec<&str> = m
-                .blocks
-                .iter()
-                .filter(|b| b.kind == "text")
-                .map(|b| b.text.as_str())
-                .collect();
+            let mut text: Vec<&str> = Vec::new();
+            let mut thought = false;
+            for b in &m.blocks {
+                match b.kind.as_str() {
+                    "text" => {
+                        text.push(b.text.as_str());
+                        thought = false;
+                    }
+                    "thinking" if !thought => {
+                        if !text.is_empty() {
+                            state.transcript.push(CellKind::Assistant, &text.join("\n"));
+                            text.clear();
+                        }
+                        state.transcript.push(CellKind::Thinking, REPLAYED_THOUGHT);
+                        thought = true;
+                    }
+                    _ => {}
+                }
+            }
             if !text.is_empty() {
                 state.transcript.push(CellKind::Assistant, &text.join("\n"));
             }
@@ -2442,6 +2470,16 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
             continue;
         }
         if m.blocks.len() == 1 && m.blocks[0].kind == "text" && m.blocks[0].host_injected {
+            continue;
+        }
+        if let [only] = m.blocks.as_slice()
+            && only.kind == "text"
+            && let Some((command, result)) = shell_record(&only.text)
+        {
+            let mut echo = String::from("!");
+            crate::transcript::tool_card::append_printable(&mut echo, command);
+            state.echo_user(&echo);
+            state.push_result(&shell_output_text(result));
             continue;
         }
         let mut text = String::new();
@@ -2516,6 +2554,11 @@ fn forget_blocked(state: &mut UiState, text: &str) -> bool {
 }
 
 pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
+    submit_parts(state, vec![text])
+}
+
+fn submit_parts(state: &mut UiState, parts: Vec<String>) -> Vec<Effect> {
+    let text = parts.join("\n\n");
     if forget_blocked(state, &text) {
         state.set_draft(&text);
         return vec![Effect::Redraw];
@@ -2527,11 +2570,11 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
             feedback::Answered::PassOn(fx) => answered = fx,
         }
     }
-    answered.extend(submit_input(state, text));
+    answered.extend(submit_input(state, text, &parts));
     answered
 }
 
-fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
+fn submit_input(state: &mut UiState, text: String, parts: &[String]) -> Vec<Effect> {
     if state.is_generating() {
         let class = during_reply(state, &text);
         if class.is_some() {
@@ -2548,7 +2591,8 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
         }
         let local = state.next_local;
         state.next_local += 1;
-        let send = steerable(&text) && state.queued.iter().all(|q| q.sent);
+        let send =
+            steerable(&text, |name| registered(state, name)) && state.queued.iter().all(|q| q.sent);
         state.queued.push(Queued {
             local,
             text: text.clone(),
@@ -2565,7 +2609,9 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
     state.paste_hint = false;
     let expanded = paste::expand(state.state_root.as_deref(), &text, &state.session_pastes);
     if let Some(command) = shell_command(&expanded) {
-        state.echo_user(&text);
+        let mut echo = String::new();
+        crate::transcript::tool_card::append_printable(&mut echo, &text);
+        state.echo_user(&echo);
         return vec![Effect::RunShell(command), Effect::RedrawNow];
     }
     if let Some(fx) = skills::dispatch(state, &text) {
@@ -2588,6 +2634,9 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
         return fx;
     }
     state.echo_user(&text);
+    for part in parts {
+        note_unregistered(state, part);
+    }
     state.agents.retain(AgentJob::running);
     let viewed_gone = state
         .switcher
@@ -2689,20 +2738,60 @@ pub fn shell_output_text(json: &str) -> String {
             .unwrap_or("")
             .to_string()
     };
-    let mut out = field("stdout");
-    out.push_str(&field("stderr"));
+    let flag = |name: &str| inner.get(name) == Some(&serde_json::Value::Bool(true));
+    if flag("interrupted") {
+        return SHELL_INTERRUPTED.to_string();
+    }
+    let backgrounded = flag("auto_backgrounded");
+    let (stdout, stderr) = if backgrounded {
+        ("partial_stdout", "partial_stderr")
+    } else {
+        ("stdout", "stderr")
+    };
+    let mut out = String::new();
+    crate::transcript::tool_card::append_printable(&mut out, &field(stdout));
+    crate::transcript::tool_card::append_printable(&mut out, &field(stderr));
+    let mut out = out.trim_end_matches('\n').to_string();
+    if backgrounded {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("Still running in the background");
+        let job = field("job_id");
+        if !job.is_empty() {
+            out.push_str(" as ");
+            crate::transcript::tool_card::append_printable(&mut out, &job);
+        }
+        out.push('.');
+    }
     if out.is_empty() {
         return "(No output)".to_string();
     }
-    out.trim_end_matches('\n').to_string()
+    out
 }
 
-pub fn steerable(text: &str) -> bool {
+const SHELL_INTERRUPTED: &str = "Interrupted";
+
+pub fn steerable(text: &str, registered: impl FnOnce(&str) -> bool) -> bool {
     let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
     if trimmed == "exit" || trimmed == "?" || trimmed.starts_with('!') {
         return false;
     }
-    !trimmed.starts_with('/') || trimmed == "/"
+    commands::slash(trimmed).is_none_or(|slash| !registered(slash.name))
+}
+
+fn registered(state: &UiState, name: &str) -> bool {
+    commands::find(name).is_some() || skills::invocable(state, name)
+}
+
+fn note_unregistered(state: &mut UiState, text: &str) {
+    let Some(hint) =
+        commands::unregistered_hint(text, state.preview, |name| skills::invocable(state, name))
+    else {
+        return;
+    };
+    state.transcript.push(CellKind::WarnMark, &hint);
+    state.transcript.scroll_to_bottom();
 }
 
 pub fn startup_effects(state: &UiState) -> Vec<Effect> {

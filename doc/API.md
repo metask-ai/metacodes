@@ -7,7 +7,7 @@ artifact store, and TinyKG admission are not replaceable extensions.
 Sandbox execution has two boundaries: native filesystem/command tools use
 confined executors, while external harness workers run as a whole confined
 process tree. Linux combines bubblewrap and seccomp; macOS uses Seatbelt.
-Deploy the bundled `bin/metacodes-fs-helper` beside an embedded Host or set
+On Linux and macOS, deploy the bundled `bin/metacodes-fs-helper` beside an embedded Host or set
 `METACODES_SANDBOX_HELPER` to its absolute path. Enabled native file/worker
 sandboxes refuse unavailable backends rather than opening/running on the Host.
 The Zig `sandbox_exec` namespace exposes platform discovery; no C ABI fields
@@ -106,7 +106,8 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
 underscore and hyphenated spellings, historical aliases and `full_access`.
-Their SDK aliases do not extend the CLI vocabulary; see
+The kernel and the CLI accept `full_access` and `full-access` too, for
+`bypassPermissions`; see
 [AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
 
 Beyond the endpoints and access rules of
@@ -330,7 +331,7 @@ normative model; the entry points are:
 | `METACODES_MODEL` | the model, as `--model` gives it (the flag wins) |
 | `--preset <name>` / `METACODES_PRESET` | a named setup from `config.json` `presets` (#489; [LOCAL_CONFIG.md](LOCAL_CONFIG.md#presets)), applied as the flags naming its route would: `--model`, `--channel` and `--reasoning-effort` replace one field for that run, `--provider`/`--offer` set it aside, nothing is written back. Below a preset named at start comes the one `directory_presets` remembers for the working directory (its git worktree root, else the directory), then the `/model` default. A name `config.json` does not define stops `-p`, `serve` and `--web` with exit 2, listing the presets; the TUI starts without it and says so under its banner. With `"global_default": false` in `config.json` nothing below the directory's preset applies (the `/model` default, a Metask sign-in, `.env`'s choice; `--api-key` still does): in a directory that remembers none the TUI opens without a model, and `-p`, `serve` and `--web` stop with exit 2 before any request |
 | `<state root>/.env` | the install's local configuration ([LOCAL_CONFIG.md](LOCAL_CONFIG.md)), read once at start and never `setenv`: a layer below the process environment for the names it may set — every registered profile's `env_aliases`, the variables `config.json` names (`providers.<id>.credentials[].env`, `provider_catalogs.<id>.credential_env`), `METACODES_PROVIDER`, `METACODES_MODEL`, `METACODES_PRESET`; a provider's aliases are read from it only when the environment sets none of them. Request addresses (`METACODES_BASE_URL`, `METASK_GATEWAY_URL`, `METASK_SITE_URL`, `METACODES_KEY_CHECK_URL`, `METACODES_KG_URL`, any `*_URL`) are refused; other names are ignored with one warning listing them. Its `METACODES_PRESET`, else its `METACODES_PROVIDER` (else the one provider whose key it holds), applies only when no flag or environment variable names a provider or a preset, the working directory remembers no preset, no `global_selection` is stored and no Metask sign-in exists (`--api-key`, `METASK_API_KEY`, a key or older sign-in in `auth.json`, the Metask session `oauth/metask.json`); keys of several providers and no name choose none, and the run lists them. A `.env` anywhere else, the working directory included, is never read. `metacodes install` writes `<state root>/.env.example` on every install and upgrade and never touches `.env` |
-| no credential at all | the interactive TUI opens without a model (#484): its banner reads `not set — /login, or configure .env`; a prompt, `/retry`, `/edit <n>`, `/init`, `/commit`, `/review` and a Skill are refused with a note before any request is assembled (in `metacodes-tui`, `/btw` and `/recap` answer `Unknown command`); nothing is probed; no session directory is made until a route binds (`/model`, `/login`). A Metask sign-in in `auth.json` older than #527 with no key and model chosen opens it the same way, and so does a provider named by `--provider`, `--offer`, `METACODES_PROVIDER`, a preset or `.env` that has no credential: the note names that provider's variables, and no other provider is used in its place (#485). `-p`, `-`, `serve`, `--web` and a REPL whose input is a pipe exit non-zero with the sign-in hint (or the named provider's help) instead. The banner names where a bound route's credential came from (`· Metask`, `· from .env`, `· from shell`, `· saved key`, `· signed in`, `· --api-key`) |
+| no credential at all | the interactive TUI opens without a model (#484): its banner reads `not set — /login, or configure .env`; a prompt, `/retry`, `/edit <n>`, `/init`, `/commit`, `/review` and a Skill are refused with a note before any request is assembled (in `metacodes-tui`, `/btw` and `/recap` are plain text and are refused the same way); nothing is probed; no session directory is made until a route binds (`/model`, `/login`). A Metask sign-in in `auth.json` older than #527 with no key and model chosen opens it the same way, and so does a provider named by `--provider`, `--offer`, `METACODES_PROVIDER`, a preset or `.env` that has no credential: the note names that provider's variables, and no other provider is used in its place (#485). `-p`, `-`, `serve`, `--web` and a REPL whose input is a pipe exit non-zero with the sign-in hint (or the named provider's help) instead. The banner names where a bound route's credential came from (`· Metask`, `· from .env`, `· from shell`, `· saved key`, `· signed in`, `· --api-key`) |
 | Metask credential, no chosen model | a start that uses the Metask session or names Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`'s provider) with no `--model`, `METACODES_MODEL`, `.env` `METACODES_MODEL`, `auth.json` `selected_model` or stored `global_selection` binds none of the compiled Claude entries (#1276). After the credential resolves it lists the models of that credential's gateway (`GET <gateway>/v1/models`, where the start's requests go: the session's gateway with the session token, or the Metask address `--base-url` routes to, with the session token or the key), within one 5 s deadline for the whole list, pages included (a name lookup that hangs ends at the deadline too, #1285); the list is kept on this machine (`<state root>/cache/models/`, never the credential), and with no answer the copy kept from an earlier start is used. A chosen model is never replaced by the list, and a Metask sign-in with no chosen model never binds a model from list order: the interactive TUI opens unbound (its banner reads `not set — /model chooses one`), and on a terminal the first-start chooser asks for a model once (`/login metask` chooses at once); a headless start (`-p`, `-`, `serve`, `--web`, teammates, a REPL whose input is a pipe) exits 2 before any request with `error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.` `METACODES_NO_PROBE` skips the request and uses only the kept copy. Scope boundary: this changes only the sign-in flow. The Metask API key route (`--api-key`, or `METASK_API_KEY` alone) is unchanged: with no model it still binds the first listed model, as before. A start that names the `anthropic` alias rather than `metask` (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model keeps the earlier behavior: it binds the first compiled entry, `claude-opus-4-6`, and lists nothing |
 | stored default without a credential | a `global_selection` whose provider has no credential (a Metask one: no Metask session, no Metask key and no key in `auth.json`; a stored Metask route the session authenticates runs at the session's gateway, never at the compiled endpoint with the session's token, #527) is passed over for the levels below it, with one notice: `The default model, <provider> · <model>, has no key or sign-in; this session uses <model> · <origin>.` (under the TUI's banner, else on stderr) (#485) |
 | Metask session, chosen model | a start on the Metask session with a chosen model (`--model`, `METACODES_MODEL`, `--provider metask --model`, `.env` `METACODES_MODEL` or `auth.json` `selected_model`) binds it from the gateway's `GET <gateway>/v1/models` list (#1559), read once at start and handed to the session, so the start makes no second listing. A chosen model is listed even with `METACODES_NO_PROBE` set, as the session's own listing was before; only when the gateway does not answer with a model list does it bind from the list kept on this machine, and with neither it keeps the compiled route. The route is the wire the list offers the model on: a model whose entry offers only `capabilities.endpoints.chat_completions` (its `messages` endpoint `false`, absent or not a boolean) binds `openai_chat` at `<gateway>/v1/chat/completions` and never `/v1/messages`; a model the list offers on both wires keeps Messages; an entry that declares neither keeps Messages as before. The AgentCore offer list (`offers` without `refresh`) answers a cold process with the list kept for the signed-in gateway, so a TUI start picks the same wire without asking the gateway. When that kept list is older than the gateway and a turn sent to Messages is answered `unsupported_endpoint`, AgentCore lists the gateway once and, if the current list offers the model on Chat Completions only, sends the turn once more to `<gateway>/v1/chat/completions` and keeps the session there (#1571); otherwise the turn ends with the refusal. The API-key route is unchanged: it lists Messages models only, and a gateway answer `unsupported_endpoint` to a request sent to Messages ends `-p` with `Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions`; a refused request that already went to Chat Completions (`--openai-protocol chat_completions`) gets no such line (#1572) |
@@ -1021,8 +1022,17 @@ removable by running uninstall again), and 2 means a usage error.
   numbers for one that allows several, or the line as its answer. Once the
   answers run out a permission request is denied and a question takes its
   first option. A file it cannot read is a warning on stderr; without the
-  variable it refuses every request.
-- **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, or `/providers`, the `/kg` subcommands other than `plan` and `sync`, or `/memory edit auto`; each answers `Unknown command` or its usage there.
+  variable it refuses every request. Commands that need the full screen print what to
+  do instead and change nothing: `/model` without a model id, or with a
+  name that matches no model, names `/model use <model-id>` and `--model`,
+  `/login` names `metacodes login`,
+  `/transcript` says the conversation is already printed, and `/memory edit
+  <slot>` names the file. `/teamwork <request>` names a full-screen
+  terminal and `metacodes --preview teamwork run --request-file <file>
+  --approve`, and a `/teamwork` proposal waiting for approval is rejected
+  with a note. `/exit`, `exit` and the end of the input print
+  `Goodbye!` once.
+- **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, or `/providers`, the `/kg` subcommands other than `plan` and `sync`, or `/memory edit auto`. A `/kg` or `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills.
 - **Input during a reply (`metacodes-tui`):** while a reply is being
   generated the slash menu and `Tab` completion work as they do at the idle
   prompt, and what a typed line does depends on what it is. Plain text goes
@@ -1030,15 +1040,22 @@ removable by running uninstall again), and 2 means a usage error.
   takes it and becomes the next turn when the reply ends first. A `!cmd`
   shell line waits for the reply to end. A line is a slash command by the
   idle prompt's rule: without the blanks around it, it is `/`, a name
-  (letters, digits and `_`, with `:` or `-` after the first character), and
-  then a blank or the end of the line. `/usr/bin is missing` is plain text,
-  and `/tmp is full` is an unknown command. A slash command is never sent to
+  (letters, digits and `_`, with `:` or `-` after the first character, or
+  characters outside ASCII), and then a space, tab, line break or the end of
+  the line, and the name is a command or a Skill the user can invoke; what
+  follows the name, later lines included, is its arguments. Any other line,
+  `/usr/bin is missing`, `/tmp is full` or `/modle hello` alike, is plain
+  text, at the idle prompt as during a reply: it goes to the model exactly
+  as typed, and when it has a name of that shape a note under the echoed
+  line says `/<name> is not a registered command or skill, so it was sent as
+  a message.`, with `Did you mean /<command>?` when one is close. The note
+  is never sent. A slash command is never sent to
   the model; each one is in one of three classes, by what it touches in the
   kernel:
 
   | During a reply | Commands |
   |---|---|
-  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/cost`, `/permissions`, `/transcript`, `/theme [name]`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/kg`, `/kg plan`, `/memory` (list), `/resume` and `/edit` without arguments (lists), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, a command that only prints its usage, and an unknown command (`Unknown command: ...`) |
+  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/cost`, `/permissions`, `/transcript`, `/theme [name]`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/kg`, `/kg plan`, `/memory` (list), `/resume` and `/edit` without arguments (lists), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
   | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
   | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/edit <n> <text>`, `/commit`, `/init`, `/review`, `/resume <id>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/kg sync`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
 
@@ -1078,7 +1095,10 @@ typed prompt, after a dim count of the rest; `/transcript` shows all of it). Wha
 live view never showed stays out: messages the runtime wrote itself
 (`Message.origin = host`, recorded as `"origin":"host"` in `transcript.jsonl`;
 a record without the key is the user's or the model's) and text blocks that
-ride along with tool results. `/resume <id>` clears the screen and does the
+ride along with tool results. A recorded `!cmd` shows as its echo and its output,
+and an assistant message's thinking as a dim `✻ Thought`. `metacodes-tui`
+writes the conversation under the startup notices and ends it with
+`Resumed session (<n> messages). Continue by sending a message.` `/resume <id>` clears the screen and does the
 same, then shows the command and what it restored. An id that names no session exits 1 before the REPL starts;
 `--resume` beside `-p`/`-`, `--web`, `serve`, `--resume-response`, `--session`,
 `--agent-name` or `--dump-*` is a usage error. When an interactive session whose
@@ -1907,9 +1927,10 @@ on macOS and `/etc/claude-code/managed-settings.json` on Linux. Windows has no
 managed layer yet: it is not read there.
 
 A settings file that exists but cannot be read or parsed counts as a layer that
-sets `default` and turns bypass off. The start is `default`, `/mode` and
-Shift+Tab refuse `bypassPermissions` for that run, and a warning names the file
-without printing its contents. A file that is empty, starts with a byte-order
+sets `default` and turns bypass and auto off. The start is `default`, `/mode`
+and Shift+Tab refuse `bypassPermissions`, `/mode` and `--permission` refuse
+`auto` for that run, and a warning names the file without printing its
+contents. A file that is empty, starts with a byte-order
 mark, or holds comments (JSONC) is unparsable and counts the same way: write
 plain JSON. A file named by `--settings` that does not exist counts the same
 way; a settings file that is simply absent elsewhere is no layer.
@@ -1918,8 +1939,10 @@ A `disableBypassPermissionsMode` or `disableAutoMode` key that is present but
 not `false` (for example `"true"`, `1` or `null`) disables that mode.
 
 `disableBypassPermissionsMode: true` in any layer turns a `bypassPermissions`
-start into `default`, and Shift+Tab and `/mode` refuse it. `disableAutoMode`
-does the same to an `auto` start. An explicit `--permission bypassPermissions`
+start into `default`, and Shift+Tab and `/mode` refuse it. It disables `auto`
+as well, since `auto` has no classifier and runs what `bypassPermissions` runs:
+an `auto` start becomes `default` and `/mode auto` is refused. `disableAutoMode`
+does the same to an `auto` start alone. An explicit `--permission bypassPermissions`
 or `--permission auto` under the matching disable starts in `default` too. The
 Rust TUI shows a startup notice that says why; the Zig runtime writes a warning
 to its log, which a default run does not show (the default log level is `err`;
@@ -1951,7 +1974,16 @@ it apart. `/mode <name>` takes those names and every spelling it took before
 between the words (`full access`, `Full-Access`, `full_access`, `fullaccess`),
 and sends the session the canonical name; any other name is answered with the
 five names and changes nothing. `--permission` and `permissions.defaultMode`
-keep their stricter names.
+keep their stricter names, plus `full_access` and `full-access` for
+`bypassPermissions`; `full access` with a space, `fullaccess` and
+`allow rules only` are not among them (a `defaultMode` holding one starts in
+`default`).
+
+`config.json` in the state root does not set the permission mode. A
+`permission_mode` key at the top level there is ignored, and the start names
+the file in one warning: a startup notice in the Rust TUI, a line on stderr
+for `-p`, `--web` and `serve`, and the log while the built-in Zig interface
+owns the terminal.
 
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare ASCII case-insensitively, so `.ENV`,
@@ -1987,7 +2019,8 @@ and `disableAutoMode` do not apply to them; the host decides which modes it offe
 
 `disableBypassPermissionsMode` and `disableAutoMode`, in any settings layer,
 are hard constraints on the mode work runs under, not only on what `/mode`
-accepts:
+accepts. `disableBypassPermissionsMode`, and a settings file that cannot be
+read or parsed, disable `auto` too:
 
 - **Mode switches are refused.** A session that starts in such a mode is
   downgraded to `default` when the settings load. `/mode` on every surface
@@ -2369,7 +2402,7 @@ leaving every Host to rebuild them:
   journal never carries the search backend's key either. Later
   `set_model` names resolve for the new provider kind, and a teammate the
   Session spawns afterwards runs on its route (`TeammateSpawn.lead_route`,
-  which `InheritLead` applies).
+  which `InheritLead` applies), search backend included.
 - Every kernel event, host event (`user_message`, `run_done`,
   `command_result`, `message_rejected`, `session_poisoned`, `run_resumed`)
   and UI request lands in the Session's `journal` as a wire line;

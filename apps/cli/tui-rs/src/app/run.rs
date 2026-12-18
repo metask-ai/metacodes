@@ -408,7 +408,6 @@ pub fn prepare_state<K: Kernel>(
 ) -> UiState {
     let mut state = UiState::new(kernel.session_info(), width, height);
     let saved = kernel.saved_messages();
-    super::replay(&mut state, &saved);
     let history_path = options
         .state_root
         .as_ref()
@@ -498,11 +497,26 @@ pub fn prepare_state<K: Kernel>(
     if let Some(text) = options.recovered.as_deref() {
         super::startup::push_recovered_notice(&mut state, text);
     }
+    if let Some(text) = state
+        .state_root
+        .as_deref()
+        .and_then(super::startup::ignored_config_notice)
+    {
+        state
+            .transcript
+            .push(crate::transcript::CellKind::ResultWarn, &text);
+    }
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);
     }
     let resumed = !saved.is_empty() || kernel.resume_id().is_some();
     if resumed {
+        super::replay(&mut state, &saved);
+        state.transcript.push(
+            crate::transcript::CellKind::Notice,
+            &super::resumed_summary(saved.len()),
+        );
+        state.transcript.scroll_to_bottom();
         seed_resumed_context(&mut state, kernel);
         if let Ok(crate::kernel::Reply::Json(json)) =
             kernel.call(&crate::kernel::Call::Goal(crate::kernel::GoalCall::Get))
@@ -1254,7 +1268,7 @@ fn write_stderr_from_thread(text: String) {
 fn print_transcript(state: &UiState, width: u16) -> io::Result<()> {
     let mut out = io::stdout().lock();
     for line in state.transcript.plain_lines(width) {
-        writeln!(out, "{}", line.trim_end())?;
+        writeln!(out, "{}", super::lines::inert(line.trim_end()))?;
     }
     out.flush()
 }

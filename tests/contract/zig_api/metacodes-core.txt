@@ -4349,6 +4349,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.api_key: []u8
 metacodes-core.agent_job_registry.AgentJobRegistry.base_url: ?[]u8
 metacodes-core.agent_job_registry.AgentJobRegistry.web_search_url: ?[]u8 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.web_search_model: ?[]u8 = null
+metacodes-core.agent_job_registry.AgentJobRegistry.web_search_backend: ?WebSearchBackend = null
 metacodes-core.agent_job_registry.AgentJobRegistry.model: []u8
 metacodes-core.agent_job_registry.AgentJobRegistry.provider_kind: types_mod.ProviderKind = .anthropic
 metacodes-core.agent_job_registry.AgentJobRegistry.openai_protocol: types_mod.OpenAIProtocol = .chat_completions
@@ -4443,6 +4444,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.abortInScope: fn abortInScope
 metacodes-core.agent_job_registry.AgentJobRegistry.abortAllRunning: fn abortAllRunning(self: *AgentJobRegistry) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.abortAllRunningForSession: fn abortAllRunningForSession(self: *AgentJobRegistry, session: SessionId) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.makeProvider: fn makeProvider(self: *AgentJobRegistry) !pf.OwnedProvider
+metacodes-core.agent_job_registry.AgentJobRegistry.makeProviderFor: fn makeProviderFor(self: *AgentJobRegistry, model_override: ?[]const u8) !pf.OwnedProvider
 metacodes-core.agent_job_registry.AgentJobRegistry.providerFactory: fn providerFactory(self: *AgentJobRegistry) pf.Factory
 metacodes-core.agent_job_registry.AgentJobRegistry.registerForeground: fn registerForeground(self: *AgentJobRegistry, agent_type: []const u8, desc: []const u8, prompt: []const u8) ?*JobEntry
 metacodes-core.agent_job_registry.AgentJobRegistry.registerForegroundForSession: fn registerForegroundForSession( self: *AgentJobRegistry, agent_type: []const u8, desc: []const u8, prompt: []const u8, session: SessionId, ) ?*JobEntry
@@ -9671,6 +9673,7 @@ metacodes-core.types.WebSearchRoute.Source.backend: Backend
 metacodes-core.types.WebSearchRoute.Backend: struct
 metacodes-core.types.WebSearchRoute.Backend.api_key: ?[]const u8 = null
 metacodes-core.types.WebSearchRoute.Backend.auth_scheme: ?@import("credential.zig").AuthScheme = null
+metacodes-core.types.WebSearchRoute.Backend.follows_model: bool = false
 metacodes-core.types.OpenAIProtocol: enum
 metacodes-core.types.OpenAIProtocol.chat_completions
 metacodes-core.types.OpenAIProtocol.responses
@@ -9751,7 +9754,6 @@ metacodes-core.types.App.addMessage: fn addMessage(app: *App, role: MessageRole,
 metacodes-core.config: file
 metacodes-core.config.FileConfig: struct
 metacodes-core.config.FileConfig.model: ?[]const u8 = null
-metacodes-core.config.FileConfig.permission_mode: ?[]const u8 = null
 metacodes-core.config.FileConfig.max_turns: ?u32 = null
 metacodes-core.config.FileConfig.verbose: ?bool = null
 metacodes-core.config.FileConfig.no_theme: ?bool = null
@@ -9763,6 +9765,7 @@ metacodes-core.config.resolvePreview: fn resolvePreview(gpa: std.mem.Allocator, 
 metacodes-core.config.loadFromFile: fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !FileConfig
 metacodes-core.config.saveToHome: fn saveToHome(config: FileConfig, allocator: std.mem.Allocator, state_root: []const u8) !void
 metacodes-core.config.saveToFile: fn saveToFile(config: FileConfig, allocator: std.mem.Allocator, path: []const u8) !void
+metacodes-core.config.ignoredNotice: fn ignoredNotice(gpa: std.mem.Allocator, state_root: []const u8) error{OutOfMemory}!?[]u8
 metacodes-core.version_info: file
 metacodes-core.version_info.BuildInfo: struct
 metacodes-core.version_info.BuildInfo.commit: []const u8

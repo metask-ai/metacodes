@@ -25,12 +25,13 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-ALLOWED_ENTRIES = frozenset(("bin", "bin/metacodes", "bin/metacodes.exe", "bin/metacodes-fs-helper", "bin/metacodes-fs-helper.exe", "bin/metacodes-runner", "bin/metacodes-runner.exe", "vendor", "vendor/tinykg", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
+ALLOWED_ENTRIES = frozenset(("bin", "bin/metacodes", "bin/metacodes.exe", "bin/metacodes-fs-helper", "bin/metacodes-runner", "bin/metacodes-runner.exe", "vendor", "vendor/tinykg", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
 RIPGREP_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/ripgrep-LICENSE-MIT", "bin/rg", "bin/rg.exe"))
 TUI_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/metacodes-tui-NOTICES.md"))
 BUSYBOX_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/busybox-LICENSE", "bin/busybox", "bin/busybox.exe"))
@@ -66,6 +67,10 @@ KERNEL_SIDECARS = {
     "libexec/metacodes/metacodes-project-kernel": (".provenance.json",),
 }
 RELEASE_CHANGELOG_PREFIX = "share/doc/CHANGELOG-"
+SANDBOX_HELPER = "bin/metacodes-fs-helper"
+ELF_UNSTRIPPED_SECTIONS = (".symtab", ".debug_")
+MACHO_SYMTAB = 0x2
+MACHO_STAB = 0xE0
 KERNEL_CHECKS = ("formal_kernel", "project_kernel")
 # Everything doctor reads from the environment; stripped so the report describes
 # the prefix and nothing the developer's shell points at.
@@ -92,6 +97,60 @@ def ships_busybox(prefix: Path, actual: set[str]) -> bool:
         return False
 
 
+def elf_unstripped(image: bytes) -> bool:
+    if len(image) < 64 or image[4] != 2 or image[5] != 1:
+        return False
+    (section_offset,) = struct.unpack_from("<Q", image, 0x28)
+    entry_size, count, names_index = struct.unpack_from("<HHH", image, 0x3A)
+    if count == 0 or names_index >= count or section_offset + count * entry_size > len(image):
+        return False
+    names_header = section_offset + names_index * entry_size
+    names_offset, names_size = struct.unpack_from("<QQ", image, names_header + 0x18)
+    names = image[names_offset:names_offset + names_size]
+    for index in range(count):
+        (name_offset,) = struct.unpack_from("<I", image, section_offset + index * entry_size)
+        name = names[name_offset:names.find(b"\0", name_offset)].decode("ascii", "replace")
+        if name.startswith(ELF_UNSTRIPPED_SECTIONS):
+            return True
+    return False
+
+
+def macho_unstripped(image: bytes) -> bool:
+    if len(image) < 32:
+        return False
+    (command_count,) = struct.unpack_from("<I", image, 16)
+    offset = 32
+    for _ in range(command_count):
+        if offset + 8 > len(image):
+            return False
+        command, size = struct.unpack_from("<II", image, offset)
+        if command == MACHO_SYMTAB:
+            symbol_offset, symbol_count = struct.unpack_from("<II", image, offset + 8)
+            for index in range(symbol_count):
+                entry = symbol_offset + index * 16
+                if entry + 16 > len(image):
+                    return False
+                if image[entry + 4] & MACHO_STAB:
+                    return True
+            return False
+        if size == 0:
+            return False
+        offset += size
+    return False
+
+
+def unstripped(path: Path) -> bool:
+    try:
+        image = path.read_bytes()
+    except OSError:
+        return False
+    if image[:4] == b"\x7fELF":
+        return elf_unstripped(image)
+    if image[:4] == b"\xcf\xfa\xed\xfe":
+        return macho_unstripped(image)
+    return False
+
+
 def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str]:
     actual = set()
     if prefix.exists():
@@ -115,11 +174,10 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str
             expected.add("manifest.json")
     if any(p.endswith(".exe") for p in actual if p.startswith("bin/")):
         expected.remove("bin/metacodes")
-        expected.remove("bin/metacodes-fs-helper")
+        expected.remove(SANDBOX_HELPER)
         expected.remove("bin/metacodes-runner")
     else:
         expected.remove("bin/metacodes.exe")
-        expected.remove("bin/metacodes-fs-helper.exe")
         expected.remove("bin/metacodes-runner.exe")
     if ripgrep:
         if "bin/rg.exe" in actual:
@@ -141,6 +199,8 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str
             expected.update(kernel + suffix + sidecar for sidecar in sidecars)
     findings = ["missing: " + entry for entry in sorted(expected - actual)]
     findings.extend("unexpected: " + entry for entry in sorted(actual - expected))
+    if SANDBOX_HELPER in actual and unstripped(prefix / SANDBOX_HELPER):
+        findings.append("unstripped: " + SANDBOX_HELPER)
     return findings
 
 

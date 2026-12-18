@@ -894,6 +894,30 @@ test "install: on Windows a session running the installed executable makes the i
     try testing.expectError(error.ReplaceRefused, install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false }, &env.log.writer));
 }
 
+test "install: on Windows a file held open without delete sharing makes the install refuse in plain words, and a rerun after it closes succeeds" {
+    if (!is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    const staged = try env.stage(.{ .version = "1.1.0" });
+    const exe = try a.dupeZ(u8, try std.fs.path.join(a, &.{ env.prefix, "bin", EXE }));
+    const holder = platform.fs.open(exe.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expect(holder >= 0);
+    var held = true;
+    defer if (held) platform.fs.close(holder);
+    const refused = install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false }, &env.log.writer);
+    try testing.expectError(error.ReplaceRefused, refused);
+    try testing.expect(std.mem.startsWith(u8, install.failureHint(error.ReplaceRefused), "metacodes is still running from this install, so its files cannot be replaced; close every metacodes window"));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.mem.concat(a, u8, &.{ exe, ".metacodes-new" }), .{}));
+    platform.fs.close(holder);
+    held = false;
+    const outcome = try install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false }, &env.log.writer);
+    try testing.expectEqualStrings("1.1.0", outcome.version);
+    try testing.expect((try install.measure(a, testing.io, env.prefix)).intact());
+}
+
 var late_session_exe: []const u8 = "";
 var late_session_prefix: []const u8 = "";
 var late_session: ?std.process.Child = null;
