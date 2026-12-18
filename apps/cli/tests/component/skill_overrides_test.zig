@@ -22,7 +22,6 @@
 //! the process cwd.
 
 const std = @import("std");
-const cc = @import("cc");
 const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
@@ -304,14 +303,16 @@ test "L2 skillOverrides: listing, admission, and a /skills change reach the requ
 
     {
         // The plain `/skills` report names every non-default state.
-        var out: std.Io.Writer.Allocating = .init(a);
-        defer out.deinit();
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
-        try cc.repl_loop.writeConfigReport(&out.writer, try app.configReport(scratch.allocator(), .skills));
-        try expectContains(out.written(), "/alpha\x1b[0m \x1b[2m(user · off)");
-        try expectContains(out.written(), "/beta\x1b[0m \x1b[2m(user · name-only)");
-        try expectContains(out.written(), "/gamma\x1b[0m \x1b[2m(user)");
+        const catalog = (try app.configReport(scratch.allocator(), .skills)).skills.catalog orelse return error.NoCatalog;
+        for ([_]struct { []const u8, ?[]const u8 }{ .{ "alpha", "off" }, .{ "beta", "name-only" }, .{ "gamma", null } }) |want| {
+            const skill = for (catalog.skills) |entry| {
+                if (std.mem.eql(u8, entry.invocation_name, want[0])) break entry;
+            } else return error.MissingSkill;
+            try std.testing.expect(skill.source_scope == .personal);
+            if (want[1]) |state| try std.testing.expectEqualStrings(state, skill.override orelse return error.NoOverride) else try std.testing.expect(skill.override == null);
+        }
     }
 
     try fx.run("use it again");

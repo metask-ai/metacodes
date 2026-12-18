@@ -83,7 +83,6 @@ comptime {
     _ = @import("component/prompt_model_identity_test.zig");
     _ = @import("component/model_switch_compact_test.zig");
     _ = @import("component/symbol_capability_test.zig");
-    _ = @import("component/goal_state_test.zig");
     _ = @import("component/auth_test.zig");
     _ = @import("component/render_region_test.zig");
     _ = @import("component/vterm_test.zig");

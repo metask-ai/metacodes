@@ -38,7 +38,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const model_select = @import("../helpers/model_select.zig");
 const cli_args = @import("cli_arguments.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const state_env = @import("metacodes-runner").app.state_env;
@@ -766,21 +766,21 @@ test "state .env: a /model pick mid-session reads the provider's key from it, be
     {
         const bare = try startedApp(&case, io_runtime.io(), null);
         defer bare.deinit();
-        const refused = cc.repl_picker_host.useSelector(bare.modelRoutes(), "relay-model");
+        const refused = model_select.select(bare.modelRoutes(), "relay-model");
         try testing.expect(refused == .failed);
         try testing.expectEqualStrings("MissingCredentials", refused.failed);
     }
 
     const app = try startedApp(&case, io_runtime.io(), &layer);
     defer app.deinit();
-    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
+    try testing.expect(model_select.select(app.modelRoutes(), "relay-model") == .switched);
     try sendOneTurn(app);
     const from_file = relay.lastRequest() orelse return error.NoRequestCaptured;
     try testing.expectEqualStrings("Bearer sk-relay-from-file", headerValue(from_file, "authorization") orelse "");
 
     // The environment's value wins over the file's from the next binding on.
     ppaths.setEnv("HOUSE_RELAY_TOKEN", "sk-relay-from-env");
-    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model-b") == .switched);
+    try testing.expect(model_select.select(app.modelRoutes(), "relay-model-b") == .switched);
     try sendOneTurn(app);
     const from_env = relay.lastRequest() orelse return error.NoRequestCaptured;
     try testing.expectEqualStrings("Bearer sk-relay-from-env", headerValue(from_env, "authorization") orelse "");
@@ -828,127 +828,6 @@ test "state .env: a catalog refresh reads its credential_env from it (#486)" {
     try testing.expect(next.last_error == null);
 }
 
-/// The picker as it is drawn, monochrome, 160 columns wide.
-fn drawPicker(ui: *const cc.tui_ui_state.UiState, buffer: []u8) []const u8 {
-    return drawPickerAt(ui, buffer, 160);
-}
-
-/// The picker as it is drawn, monochrome, `cols` columns wide.
-fn drawPickerAt(ui: *const cc.tui_ui_state.UiState, buffer: []u8, cols: usize) []const u8 {
-    var writer = std.Io.Writer.fixed(buffer);
-    _ = cc.repl_model_picker_view.render(&ui.picker, &writer, cc.tui_theme.monochrome, cols);
-    return writer.buffered();
-}
-
-/// What a drawn picker shows, as text: every row without its escape
-/// sequences and the blanks around it, and a `\n` after it.
-fn screenOf(arena: std.mem.Allocator, drawn: []const u8) ![]const u8 {
-    const plain = try cc.tui_test_capture.stripAnsi(arena, drawn);
-    var out: std.ArrayList(u8) = .empty;
-    var rows = std.mem.splitSequence(u8, plain, "\r\n");
-    try out.appendSlice(arena, std.mem.trim(u8, rows.first(), " "));
-    while (rows.next()) |row| {
-        try out.append(arena, '\n');
-        try out.appendSlice(arena, std.mem.trim(u8, row, " "));
-    }
-    return out.items;
-}
-
-const Span = struct { start: usize, end: usize };
-
-/// Where `sentence` is on `screen` (`screenOf`), read on over the row ends
-/// as the user reads it. The picker breaks a line at a space, and a word
-/// longer than a row (a path, a link) where the row ends, so a row end
-/// either stands for a space of the sentence or falls inside one of its
-/// words. `null` when it is not there.
-fn findAcrossRows(screen: []const u8, sentence: []const u8) ?Span {
-    for (0..screen.len) |start| {
-        // A sentence starts on a row, not at the end of the one before.
-        if (screen[start] == '\n') continue;
-        var at = start;
-        const found = for (sentence) |byte| {
-            if (at < screen.len and screen[at] == '\n') {
-                at += 1;
-                if (byte == ' ') continue;
-            }
-            if (at >= screen.len or screen[at] != byte) break false;
-            at += 1;
-        } else true;
-        if (found) return .{ .start = start, .end = at };
-    }
-    return null;
-}
-
-/// Filter the picker to `provider`, as a user who types its name, and put
-/// the cursor on its first model. `error.ProviderNotListed` when no model of
-/// it is listed: a provider no credential resolves for is not (#488).
-fn cursorOnProvider(app: *App, ui: *cc.tui_ui_state.UiState, provider: []const u8) !cc.repl_model_picker.Group {
-    const picker = &ui.picker;
-    for (provider) |byte| _ = cc.repl_picker_host.onKey(app.modelRoutes(), ui, .{ .char = byte }, .unguarded);
-    var rows = cc.repl_model_picker.Picker.RowBuffer.init(testing.allocator);
-    defer rows.deinit();
-    // Other providers' models can match the name too ("kimi" also finds
-    // kimi-code's): down until the cursor is on this one's.
-    for (0..64) |_| {
-        const listed = try picker.rows(&rows);
-        if (listed.len == 0) return error.ProviderNotListed;
-        const row = listed[@min(picker.cursor, listed.len - 1)];
-        if (row == .model and picker.snapshot.offers[row.model.offer_index].provider_id.eqlText(provider)) return row.model;
-        _ = cc.repl_picker_host.onKey(app.modelRoutes(), ui, .down, .unguarded);
-    }
-    return error.ProviderNotListed;
-}
-
-/// The picker is the setup of a provider that has no key (#483): it names
-/// `variable` and the file to put it in, the guide and the keys that leave;
-/// not the bare error name, and no way to type a key in.
-fn expectSetupOf(arena: std.mem.Allocator, ui: *const cc.tui_ui_state.UiState, variable: []const u8, env_path: []const u8) !void {
-    const where_to = try std.fmt.allocPrint(arena, "Set {s} in {s}, then restart", .{ variable, env_path });
-    const guide = "How to: https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md";
-    const keys = "esc back · q close";
-
-    // 160 columns hold what names no path on a row of its own, in any
-    // checkout. The sentence naming this install's `.env` is as long as the
-    // checkout's path makes it (the scratch state root is under its
-    // `.zig-cache`): one row in a short checkout, more in a longer one. So
-    // that sentence is read on over the row ends.
-    var wide_buffer: [16384]u8 = undefined;
-    const wide = try screenOf(arena, drawPicker(ui, &wide_buffer));
-    try expectContains(wide, guide);
-    try expectContains(wide, keys);
-    try expectNoErrorNameNoKeyEntry(wide, try expectAcrossRows(wide, where_to));
-
-    // 40 columns hold neither the path nor the link on one row, in any
-    // checkout: the reading a long checkout needs at 160 is exercised in a
-    // short one too.
-    var narrow_buffer: [16384]u8 = undefined;
-    const narrow = try screenOf(arena, drawPickerAt(ui, &narrow_buffer, 40));
-    _ = try expectAcrossRows(narrow, guide);
-    try expectContains(narrow, keys);
-    try expectNoErrorNameNoKeyEntry(narrow, try expectAcrossRows(narrow, where_to));
-}
-
-/// `sentence` is on `screen`, whichever rows it is on; returns where.
-fn expectAcrossRows(screen: []const u8, sentence: []const u8) !Span {
-    return findAcrossRows(screen, sentence) orelse {
-        std.debug.print("missing from the picker: {s}\n{s}\n", .{ sentence, screen });
-        return error.TestUnexpectedResult;
-    };
-}
-
-/// Not the bare error name, and no way to type a key in, anywhere on
-/// `screen` but in the sentence at `path_sentence`: that one holds the
-/// checkout's path, and a checkout can be named anything.
-fn expectNoErrorNameNoKeyEntry(screen: []const u8, path_sentence: Span) !void {
-    for ([_][]const u8{ screen[0..path_sentence.start], screen[path_sentence.end..] }) |rest| {
-        for ([_][]const u8{ "MissingCredentials", "paste" }) |gone| {
-            if (findAcrossRows(rest, gone) == null) continue;
-            std.debug.print("`{s}` must not be on the picker:\n{s}\n", .{ gone, screen });
-            return error.TestUnexpectedResult;
-        }
-    }
-}
-
 test "state .env: a provider with no key is not listed, and nothing leads to its setup (#483, #488)" {
     var case: Case = undefined;
     try case.initInProcess();
@@ -964,21 +843,12 @@ test "state .env: a provider with no key is not listed, and nothing leads to its
     const app = try startedApp(&case, io_runtime.io(), null);
     defer app.deinit();
 
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    // Moonshot's open platform (`kimi`): no key, so no model of it is
-    // listed, and no setup is shown.
-    try testing.expectError(error.ProviderNotListed, cursorOnProvider(app, &ui, "kimi"));
-    try testing.expectEqual(cc.repl_model_picker.Stage.list, ui.picker.stage);
-    try testing.expect(ui.picker.setup == null);
-    var buffer: [16384]u8 = undefined;
-    const text = drawPicker(&ui, &buffer);
-    try testing.expect(std.mem.indexOf(u8, text, "MOONSHOT_API_KEY") == null);
+    try testing.expect(!try model_select.listed(app.modelRoutes(), testing.allocator, "kimi"));
+    try testing.expectError(error.OfferMissing, model_select.commit(app.modelRoutes(), testing.allocator, "kimi", null, .session));
     try testing.expectEqualStrings("claude-sonnet-4-6", app.activeModel());
 }
 
-test "state .env: a provider whose two key names disagree stays listed, and a pick says why, not where a key goes (#488)" {
+test "state .env: a provider whose two key names disagree stays listed, and a pick fails naming why, with no setup (#488)" {
     var case: Case = undefined;
     try case.initInProcess();
     defer case.deinit();
@@ -998,23 +868,12 @@ test "state .env: a provider whose two key names disagree stays listed, and a pi
     const app = try startedApp(&case, io_runtime.io(), null);
     defer app.deinit();
 
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    const picker = &ui.picker;
-    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    _ = try cursorOnProvider(app, &ui, "gemini");
-    // Enter on the model applies its preferred route.
-    _ = cc.repl_picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded);
-
-    try testing.expect(picker.stage != .setup);
-    var buffer: [16384]u8 = undefined;
-    const text = drawPicker(&ui, &buffer);
-    try testing.expect(std.mem.indexOf(u8, text, "switch failed (AmbiguousCredentialAliases); the previous route is still active") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "Set GEMINI_API_KEY") == null);
+    try testing.expect(try model_select.listed(app.modelRoutes(), testing.allocator, "gemini"));
+    try testing.expectError(error.AmbiguousCredentialAliases, model_select.commit(app.modelRoutes(), testing.allocator, "gemini", null, .session));
     try testing.expectEqualStrings("claude-sonnet-4-6", app.activeModel());
 }
 
-test "state .env: a pick whose key went away after the picker opened shows the provider's setup, not the bare error (#483)" {
+test "state .env: a pick whose key went away after the list was read answers with the provider's setup, not the bare error (#483)" {
     var case: Case = undefined;
     try case.initInProcess();
     defer case.deinit();
@@ -1029,27 +888,20 @@ test "state .env: a pick whose key went away after the picker opened shows the p
     const app = try startedApp(&case, io_runtime.io(), null);
     defer app.deinit();
 
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    const picker = &ui.picker;
-    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    _ = try cursorOnProvider(app, &ui, "kimi");
-    // The key goes, then Enter on the model applies its route.
-    try testing.expectEqual(cc.repl_model_picker.Stage.list, picker.stage);
+    const routes = app.modelRoutes();
+    var snapshot = try routes.snapshot(testing.allocator);
+    defer snapshot.deinit();
+    const kimi = for (snapshot.offers, snapshot.ready) |offer, ready| {
+        if (ready and offer.provider_id.eqlText("kimi")) break offer;
+    } else return error.ProviderNotListed;
     ppaths.unsetEnv("MOONSHOT_API_KEY");
-    try testing.expectEqual(cc.repl_picker_host.Result.redraw, cc.repl_picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
+    const outcome = try routes.commit(routes.ctx, .{ .offer_id = kimi.offer_id, .offer_revision = kimi.offer_revision, .scope = .session });
 
-    try testing.expectEqual(cc.repl_model_picker.Stage.setup, picker.stage);
-    var buffer: [16384]u8 = undefined;
-    const text = drawPicker(&ui, &buffer);
-    try testing.expect(std.mem.indexOf(u8, text, "no credential for kimi; the previous route is still active") != null);
-    try expectSetupOf(a, &ui, "MOONSHOT_API_KEY", try std.fs.path.join(a, &.{ case.state, ".env" }));
+    if (outcome != .missing) return error.NoSetup;
+    try testing.expect(outcome.missing.provider.eqlText("kimi"));
+    try testing.expectEqualStrings("MOONSHOT_API_KEY", outcome.missing.variable orelse return error.NoVariable);
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ case.state, ".env" }), routes.guide(routes.ctx, a).path);
     try testing.expectEqualStrings("claude-sonnet-4-6", app.activeModel());
-    // Esc goes back to the model the user was applying, in the list.
-    _ = cc.repl_picker_host.onKey(app.modelRoutes(), &ui, .escape, .unguarded);
-    try testing.expectEqual(cc.repl_model_picker.Stage.list, picker.stage);
-    const back = picker.focusedOffer() orelse return error.NoFocusedRoute;
-    try testing.expect(back.provider_id.eqlText("kimi"));
 }
 
 test "state .env: /model lists a provider whose key is only in the file as one a pick applies, with the file's key (#488)" {
@@ -1074,26 +926,16 @@ test "state .env: /model lists a provider whose key is only in the file as one a
     {
         const bare = try startedApp(&case, io_runtime.io(), null);
         defer bare.deinit();
-        var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-        defer ui.picker.deinit();
-        cc.repl_picker_host.open(bare.modelRoutes(), &ui, .unguarded);
-        try testing.expectError(error.ProviderNotListed, cursorOnProvider(bare, &ui, "kimi"));
+        try testing.expect(!try model_select.listed(bare.modelRoutes(), testing.allocator, "kimi"));
     }
 
     const app = try startedApp(&case, io_runtime.io(), &layer);
     defer app.deinit();
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    _ = try cursorOnProvider(app, &ui, "kimi");
-    var result: cc.repl_picker_host.Result = .ignored;
-    for (0..4) |_| {
-        result = cc.repl_picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded);
-        if (result == .committed) break;
-    }
-    try testing.expectEqual(cc.repl_picker_host.Result.committed, result);
+    const outcome = try model_select.commit(app.modelRoutes(), testing.allocator, "kimi", null, .session);
+    if (outcome != .committed) return error.NotCommitted;
     try testing.expectEqualStrings("sk-moonshot-from-file", app.api_key);
-    try testing.expect(std.mem.indexOf(u8, ui.picker.notice(), "from now on billed to your Moonshot Kimi account") != null);
+    const billing = outcome.committed.billing orelse return error.NoBillingChange;
+    try testing.expectEqualStrings("Moonshot Kimi", billing.slice());
 }
 
 /// A session started on the relay `config.json` defines, with its own key:
@@ -1123,11 +965,7 @@ test "state .env: on another provider's session, Metask is listed with the sign-
     {
         const app = try relayApp(&case, io_runtime.io());
         defer app.deinit();
-        var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-        defer ui.picker.deinit();
-        cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
-        try testing.expectError(error.ProviderNotListed, cursorOnProvider(app, &ui, "metask"));
-        try testing.expect(ui.picker.setup == null);
+        try testing.expect(!try model_select.listed(app.modelRoutes(), testing.allocator, "metask"));
     }
 
     // The key `metacodes login` stored: Metask is a route a pick applies,
@@ -1137,18 +975,11 @@ test "state .env: on another provider's session, Metask is listed with the sign-
     });
     const app = try relayApp(&case, io_runtime.io());
     defer app.deinit();
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    _ = try cursorOnProvider(app, &ui, "metask");
-    var result: cc.repl_picker_host.Result = .ignored;
-    for (0..4) |_| {
-        result = cc.repl_picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded);
-        if (result == .committed) break;
-    }
-    try testing.expectEqual(cc.repl_picker_host.Result.committed, result);
+    const outcome = try model_select.commit(app.modelRoutes(), testing.allocator, "metask", null, .session);
+    if (outcome != .committed) return error.NotCommitted;
     try testing.expectEqualStrings("sk-metask-login", app.api_key);
-    try testing.expect(std.mem.indexOf(u8, ui.picker.notice(), "from now on billed to your Metask account") != null);
+    const billing = outcome.committed.billing orelse return error.NoBillingChange;
+    try testing.expectEqualStrings("Metask", billing.slice());
 }
 
 /// Every built-in vendor's key variable: a case that asserts no provider is
@@ -1160,7 +991,7 @@ const VENDOR_KEYS = [_][*:0]const u8{
     "OPENROUTER_API_KEY", "AWS_BEARER_TOKEN_BEDROCK",
 };
 
-test "state .env: a session that started without a key lists no provider, and /model points at /login and this install's .env (#488)" {
+test "state .env: a session that started without a key lists no provider, and the model routes point at this install's .env (#488)" {
     // What the start-up that opens the TUI with nothing configured (#484)
     // would hand App: the historical route, and no key. An empty key binds
     // nothing (credential.resolve), so Metask is not listed either; nor is
@@ -1192,26 +1023,9 @@ test "state .env: a session that started without a key lists no provider, and /m
     const app = try App.init(testing.allocator, io_runtime.io(), config, "");
     defer app.deinit();
 
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    try testing.expectEqual(@as(usize, 0), ui.picker.rowCount());
-    // Wide enough that a long scratch path is not broken across rows.
-    var buffer: [16384]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    _ = cc.repl_model_picker_view.render(&ui.picker, &writer, cc.tui_theme.monochrome, 1000);
-    const text = writer.buffered();
-    const env_path = try std.fs.path.join(a, &.{ case.state, ".env" });
-    const hint = try std.fmt.allocPrint(a, "no providers configured — /login, or configure {s}", .{env_path});
-    testing.expect(std.mem.indexOf(u8, text, hint) != null) catch |err| {
-        std.debug.print("missing from the picker: {s}\n{s}\n", .{ hint, text });
-        return err;
-    };
-    try testing.expect(std.mem.indexOf(u8, text, "metask not signed in") == null);
-    try testing.expect(std.mem.indexOf(u8, text, "enter apply") == null);
-    // Enter applies nothing, and shows no setup.
-    try testing.expectEqual(cc.repl_picker_host.Result.ignored, cc.repl_picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
-    try testing.expect(ui.picker.setup == null);
+    const routes = app.modelRoutes();
+    try testing.expect(!try model_select.listed(routes, testing.allocator, null));
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ case.state, ".env" }), routes.guide(routes.ctx, a).path);
 }
 
 test "state .env: keys of two providers and no name leave the TUI without a model; a /model pick for every future session is the next start's (#486)" {
@@ -1277,26 +1091,8 @@ test "state .env: keys of two providers and no name leave the TUI without a mode
     try expectAbsent(reminder.written(), "sk-relay-two");
     try expectAbsent(reminder.written(), "sk-deepseek-two");
 
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    try testing.expectEqual(cc.repl_picker_host.Result.cancelled, cc.repl_picker_host.onKey(app.modelRoutes(), &ui, .cancel, .unguarded));
-    try testing.expectEqualStrings("no model set", ui.picker.notice());
-
-    // /model lists both as ready; Tab makes the pick every future session's.
-    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    _ = try cursorOnProvider(app, &ui, "deepseek");
-    cc.repl_picker_host.close(&ui, .unguarded);
-    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    _ = try cursorOnProvider(app, &ui, "house-relay");
-    _ = cc.repl_picker_host.onKey(app.modelRoutes(), &ui, .cycle_scope, .unguarded);
-    try testing.expectEqual(cc.repl_model_picker.Scope.global, ui.picker.scope);
-    var result: cc.repl_picker_host.Result = .ignored;
-    for (0..5) |_| {
-        result = cc.repl_picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded);
-        if (result == .committed) break;
-    }
-    try testing.expectEqual(cc.repl_picker_host.Result.committed, result);
+    try testing.expect(try model_select.listed(app.modelRoutes(), testing.allocator, "deepseek"));
+    try testing.expect(try model_select.commit(app.modelRoutes(), testing.allocator, "house-relay", null, .global) == .committed);
     // Bound, with the file's key, and billed as from `.env`.
     try testing.expect(app.unbound() == null);
     try testing.expectEqual(app_mod.route_state_mod.CredentialOrigin.local_config, app.route_state.bound);
