@@ -12,17 +12,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
-- **`metacodes-tui` shows when Metask moves a model to Chat Completions, and
-  stays there:** when a turn sent to Messages is refused with
-  `unsupported_endpoint` and AgentCore moves the session to the model's Chat
-  Completions route (#1571), the kernel's notice now appears in the
-  transcript (every kernel notification is shown as it arrives). The TUI then
-  reads the offer list again and, when it offers that model on Chat
-  Completions only, binds that route itself, so `/status` shows the new
-  endpoint and a new session, a renewed sign-in and the return from a model
-  or effort chosen for one turn no longer send it back to `/v1/messages`. A
-  switch that fails keeps the current route, says so, and is tried again
-  before the next turn.
+- **`metacodes-tui` follows a Metask model to Chat Completions and says
+  so:** every kernel notification is now shown in the transcript as it
+  arrives, the notice AgentCore gives when it moves a session refused with
+  `unsupported_endpoint` to Chat Completions (#1571) included. After a turn
+  that brought a notification, the TUI reads the offer list again; when it
+  offers the session's Metask model on Chat Completions only, the TUI binds
+  that route itself and adds its own line, `Switched <model> to Chat
+  Completions: the Metask gateway now offers it only there.`, once per
+  switch. `/status` shows the new endpoint, and a new session, a renewed
+  sign-in and the return from a model or effort chosen for one turn no
+  longer send the model back to `/v1/messages`. A switch that fails keeps
+  the current route, says so, and is tried again before the next turn.
 
 ## 0.18.2 — 2026-12-16
 

@@ -3503,6 +3503,7 @@ fn a_metask_route_the_kernel_moves_to_chat_completions_is_announced_and_followed
             "{notices:?}"
         );
         assert!(s.kernel().run_finished(), "the TUI follows the moved route");
+        assert_eq!(switched_notices(&mut s), [SWITCHED_FLASH]);
         let route = s.kernel().route_summary().expect("route");
         assert_eq!(route.model, FLASH_NICE);
         assert!(
@@ -3519,6 +3520,7 @@ fn a_metask_route_the_kernel_moves_to_chat_completions_is_announced_and_followed
         );
         assert!(!s.kernel().run_finished(), "the route is followed once");
         expect_moved_turn(&mut s, "tok-session-8888", "next turn");
+        assert_eq!(switched_notices(&mut s), [SWITCHED_FLASH], "said once");
     });
 }
 
@@ -3608,15 +3610,32 @@ fn an_effort_used_for_the_turn_that_moved_to_chat_completions_goes_back_on_chat_
     });
 }
 
-fn turn_with_a_push_notification(listing: &str, model: &str) -> Started {
+fn switched_notices(s: &mut Started) -> Vec<String> {
+    s.inbox
+        .drain()
+        .iter()
+        .filter_map(|m| match m {
+            KernelMsg::Warning(text) if text.starts_with("Switched ") => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+const SWITCHED_FLASH: &str =
+    "Switched GLM-5.3-Flash-Nice to Chat Completions: the Metask gateway now offers it only there.";
+
+fn turn_with_a_push_notification(
+    bound_on: &str,
+    listed_later: Option<&str>,
+    model: &str,
+) -> Started {
     let mut boot = Boot::new();
-    let mut script = vec![
-        Step::Json(listing.into()),
-        Step::Tool(
-            "PushNotification".into(),
-            json!({ "message": "the build finished" }),
-        ),
-    ];
+    let mut script = vec![Step::Json(bound_on.into())];
+    script.extend(listed_later.map(|later| Step::Json(later.into())));
+    script.push(Step::Tool(
+        "PushNotification".into(),
+        json!({ "message": "the build finished" }),
+    ));
     script.extend(vec![Step::Text("ok".into()); 4]);
     boot.provider = MockProvider::start(script);
     let session = signed_in_to(&boot.provider).to_string();
@@ -3626,6 +3645,9 @@ fn turn_with_a_push_notification(listing: &str, model: &str) -> Started {
         .start();
     refresh(&mut s);
     let mut s = restart_cold(s);
+    if listed_later.is_some() {
+        refresh(&mut s);
+    }
     let before = s.kernel().route_summary().expect("route");
     assert!(before.endpoint.ends_with("/v1/messages"), "{before:?}");
     s.kernel().run_input("hello").expect("run");
@@ -3644,7 +3666,7 @@ fn a_push_notification_in_the_turn_leaves_a_route_the_list_still_offers_on_messa
             ("stale list", STALE_MESSAGES_LISTING.to_string(), FLASH_NICE),
             ("model on both wires", current, "glm-5.3"),
         ] {
-            let mut s = turn_with_a_push_notification(&listing, model);
+            let mut s = turn_with_a_push_notification(&listing, None, model);
             let notices = moved_notices(&s);
             assert_eq!(notices, ["the build finished"], "{case}");
             assert!(!s.kernel().run_finished(), "{case}");
@@ -3654,10 +3676,37 @@ fn a_push_notification_in_the_turn_leaves_a_route_the_list_still_offers_on_messa
                 route.endpoint.ends_with("/v1/messages"),
                 "{case}: {route:?}"
             );
+            assert_eq!(switched_notices(&mut s), Vec::<String>::new(), "{case}");
             let (head, body) = s.first_request();
             assert_eq!(head.path, "/v1/messages", "{case}");
             assert_eq!(body["model"], model, "{case}");
         }
+    });
+}
+
+#[test]
+fn a_push_notification_with_a_list_offering_the_model_on_chat_completions_only_switches_and_says_why()
+ {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let current = chat_only_listings()[0].1.clone();
+        let mut s =
+            turn_with_a_push_notification(STALE_MESSAGES_LISTING, Some(&current), FLASH_NICE);
+        assert_eq!(moved_notices(&s), ["the build finished"]);
+        assert!(s.kernel().run_finished());
+        let route = s.kernel().route_summary().expect("route");
+        assert!(
+            route.endpoint.ends_with("/v1/chat/completions"),
+            "{route:?}"
+        );
+        assert_eq!(switched_notices(&mut s), [SWITCHED_FLASH]);
+        assert!(!s.kernel().run_finished());
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert_eq!(body["model"], FLASH_NICE);
+        assert_eq!(switched_notices(&mut s), [SWITCHED_FLASH], "said once");
     });
 }
 
@@ -3704,6 +3753,7 @@ fn a_move_the_session_cannot_switch_to_keeps_both_routes_says_so_and_is_tried_ag
             "{route:?}"
         );
         assert_eq!(route.effort, None);
+        assert_eq!(switched_notices(&mut s), [SWITCHED_FLASH]);
         expect_moved_turn(&mut s, "tok-renewed-1212", "after the retry");
     });
 }

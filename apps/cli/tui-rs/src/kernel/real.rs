@@ -1287,6 +1287,10 @@ impl RealKernel {
             )));
             return None;
         }
+        (self.bridge.sink)(KernelMsg::Warning(format!(
+            "Switched {} to Chat Completions: the Metask gateway now offers it only there.",
+            current.model
+        )));
         if let Some(once) = self.once.as_mut()
             && once.previous.provider == current.provider
             && once.previous.model == current.model
