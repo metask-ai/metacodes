@@ -1500,3 +1500,47 @@ fn page_keys_while_a_slash_menu_is_open_do_not_scroll_the_conversation() {
     assert_eq!(d.state.composer.text(), "/");
     assert!(!d.state.slash_menu().is_empty());
 }
+
+#[test]
+fn ascii_then_cjk_typed_in_one_fast_stream_keeps_the_typed_order() {
+    for text in [
+        "/你好",
+        "a你好",
+        "a你b好c世",
+        "你a好b",
+        "ab你好",
+        "/你帮我查看一下这个电脑上有什么skill",
+    ] {
+        let mut d = driver("");
+        console_records(&mut d, text, std::time::Duration::from_micros(100));
+        settle_burst(&mut d);
+        assert_eq!(d.state.composer.text(), text, "{text}");
+        assert!(texts(&d, CellKind::User).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn an_input_method_commit_after_typed_text_lands_after_it() {
+    let mut d = driver("");
+    console_records(&mut d, "x", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    console_records(&mut d, "你好世界", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "x你好世界");
+
+    let mut d = driver("");
+    console_records(&mut d, "a", std::time::Duration::from_micros(100));
+    d.event(Event::Paste("你好".into()));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "a你好");
+}
+
+#[test]
+fn a_fast_ascii_and_cjk_line_ending_in_enter_submits_it_in_order() {
+    let mut d = driver("");
+    console_records(&mut d, "a你好\r", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert_eq!(texts(&d, CellKind::User), vec!["a你好".to_string()]);
+    assert_eq!(d.kernel.inputs, vec!["a你好".to_string()]);
+    assert_eq!(d.state.composer.text(), "");
+}

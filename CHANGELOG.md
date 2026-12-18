@@ -10,6 +10,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **`metacodes-tui` keeps the order of an ASCII character followed at once by
+  Chinese or other non-ASCII text:** in a fast stream of key events, such as
+  an input method committing several characters or a terminal that delivers
+  a paste as keys, `/你好` used to land in the prompt as `你好/` and `a你好` as
+  `你好a`, and Enter sent the reordered text. The held first ASCII character
+  is now placed before the non-ASCII character that follows it; paste-burst
+  detection, including Enter inside a paste, is unchanged.
+
 ## 0.18.2 — 2026-12-16
 
 - **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. The `metacodes bench` subcommand, Bench CI jobs, and build targets have been removed from this repository.
