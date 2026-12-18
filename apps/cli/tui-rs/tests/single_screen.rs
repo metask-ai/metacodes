@@ -1054,6 +1054,7 @@ fn burst_stream_coalesces_redraws_and_keeps_every_line_through_resize_and_esc() 
         s.lines().iter().any(|l| l.contains("of the burst"))
     });
     let frames_before = s.count(b"\x1b[?2026h");
+    let since = std::time::Instant::now();
     let steps_before = steps_run(&s);
     s.wait_for("25 more chunks", |s| steps_run(s) >= steps_before + 25);
     assert!(s.status().contains("generating"), "\n{}", s.dump());
@@ -1064,11 +1065,12 @@ fn burst_stream_coalesces_redraws_and_keeps_every_line_through_resize_and_esc() 
     s.wait_for("50 more chunks", |s| steps_run(s) >= steps_before + 50);
 
     let frames = s.count(b"\x1b[?2026h") - frames_before;
+    let windows = since.elapsed().as_millis() as usize / 16;
     let steps = steps_run(&s) - steps_before;
     assert!(steps >= 50, "only {steps} chunks streamed\n{}", s.dump());
     assert!(
-        frames < steps / 2,
-        "{frames} frames for {steps} streamed chunks: the stream was not coalesced"
+        frames <= windows + 8,
+        "{frames} frames for {steps} streamed chunks in {windows} merge windows: the stream was not coalesced"
     );
 
     s.send(b"\x1b");
