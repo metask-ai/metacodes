@@ -1,6 +1,7 @@
 {"v":1,"type":"ui_request","id":1,"kind":"permission","request":{"tool":"Bash","args":"{\"command\":\"rm -r build\"}"}}
 {"v":1,"type":"ui_request","id":2,"kind":"ask_question","request":{"questions":[{"question":"Ship now?","header":"Decision","multi_select":false,"options":[{"label":"Ship","description":"Release now","preview":""},{"label":"Wait","description":"Hold the release","preview":"## Plan\n- wait"}]},{"question":"Which targets?","header":"Targets","multi_select":true,"options":[{"label":"Ship","description":"Release now","preview":""},{"label":"Wait","description":"Hold the release","preview":"## Plan\n- wait"}]}]}}
 {"v":1,"type":"ui_request","id":3,"kind":"custom","request":{"kind":"video_timeline","payload_json":"{\"clips\":[]}"}}
+{"v":1,"type":"ui_request","id":4,"kind":"permission","request":{"tool":"Bash","args":"{\"command\":\"security find-generic-password -s x -w > pw.txt\"}","reason":"credential_to_file"}}
 {"v":1,"type":"ui_request_closed","id":1,"outcome":"answered"}
 {"v":1,"type":"ui_request_closed","id":2,"outcome":"cancelled"}
 {"v":1,"type":"ui_request_closed","id":3,"outcome":"malformed"}

@@ -1280,6 +1280,29 @@ test "L2 token renewal: a turn-boundary refresh moves the team's key to the rene
     try std.testing.expectEqualStrings(ACCESS_2, app.swarm.teammates.?.api_key);
 }
 
+test "L2 token renewal: a teammate spawned after a turn-boundary refresh sends the renewed token (#1580)" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, MESSAGES_FINAL }, 0);
+    defer gateway.stop();
+    var site = try harness.MockServer.startCassette(&.{TOKEN_ANSWER}, 0);
+    defer site.stop();
+    const app = try case.metaskAppWithSite(gateway, site, .messages);
+    defer app.deinit();
+    _ = try app.providerHost();
+    var ctx = childToolContext(app);
+    app.allocator.free(try core.swarm_tools.executeTeamCreate(&ctx, "{\"name\":\"renewal\"}"));
+
+    leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
+    try std.testing.expect(try app.refreshRouteCredential());
+    app.allocator.free(try core.agent_tool.execute(&ctx, TEAMMATE_TASK));
+    try waitUntil("the teammate's request", RequestsReached{ .server = gateway, .count = 2 });
+
+    try std.testing.expectEqual(@as(usize, 1), site.requestCount());
+    try expectRequest(gateway, 1, "/v1/messages", ACCESS_2);
+}
+
 test "L2 token renewal: a subagent on an API-key route never renews or sends the sign-in's token" {
     var case: Case = undefined;
     try case.init();

@@ -142,6 +142,7 @@ pub fn executeTeamCreate(ctx: *const ToolContext, args: []const u8) anyerror![]u
         sw.teammates.?.auth_scheme = sw.auth_scheme;
         sw.teammates.?.dialect = sw.dialect;
         sw.teammates.?.token_renewal = sw.token_renewal;
+        sw.teammates.?.routes = sw.agent_jobs;
     }
     errdefer if (sw.teammates) |*t| {
         t.deinit();

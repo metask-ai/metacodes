@@ -18,9 +18,27 @@ status, compatibility boundaries, and entry points are defined by
   reached the same powers. An `auto` start becomes `default` and `/mode auto`
   is refused, in the Rust TUI and the Zig runtime alike
   ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+- **A command that reads a stored password runs in full access with its
+  output hidden, and one that writes a password to a file asks in every
+  mode:** a `Bash` or `Monitor` call such as `security find-generic-password
+  -w`, `secret-tool lookup` or `Get-StoredCredential` no longer asks in full
+  access, and in every mode its output reaches neither the model, the screen,
+  the transcript, the spans, the hooks nor the file-change report; the result
+  says `Output hidden: this command read a stored password.` with the exit
+  code. In `default`, `acceptEdits` and `auto` such a read still asks. A call
+  that writes the password to a file or exports a keychain asks even in full
+  access and cannot be allowed for the session. Sub-agents, `TaskBatch`
+  workers, teammates and the `!` shell command behave the same
+  ([doc/API.md](doc/API.md#stored-password-reads-and-writes)).
 
 ### Fixed
 
+- **`metacodes-tui` no longer runs another `/goal run` turn while a scheduled
+  wakeup is pending:** when a turn ended with a wakeup scheduled (the model
+  asked to be woken later), the loop started its next continuation at once
+  instead of waiting, as the built-in Zig interface did. The loop now says
+  `[loop continuation waits for the scheduled wakeup]`, keeps its remaining
+  count, and continues after the wakeup's own turn ends.
 - **`metacodes-tui` stays responsive while a fast reply streams:** when a
   model sent its reply in chunks less than about 9 ms apart, keys typed
   during the reply did not appear and the spinner stopped until the reply
@@ -96,9 +114,37 @@ status, compatibility boundaries, and entry points are defined by
 - **On Windows, an install or update that drops the AgentCore SDK keeps it in place while a program has its DLL loaded.** A loaded `metask_agentcore.dll` or executable from `<prefix>\sdk\agentcore` now counts as in use, and the SDK is kept with the reason in the `--verbose` output. Previously the SDK was moved to `<prefix>\sdk\.agentcore-removing` and left there, so the program could no longer load files from the original folder. If removing the SDK fails part way on any platform, what is left now goes back to `<prefix>/sdk/agentcore` and the output names the file that could not be removed.
 - **Copying text in the Rust TUI on Windows and macOS no longer makes the terminal ask about its clipboard:** when the system clipboard takes the copy, the TUI no longer also sends the terminal an OSC 52 clipboard write, which a terminal can answer with a warning such as "A terminal program tried to write to your clipboard". Over SSH, or when the system clipboard refuses the copy, the TUI still sends the text through the terminal as before.
 - **Escape sequences in command output or Skill metadata no longer reach the terminal from the Rust TUI:** the conversation the full-screen TUI prints when it exits, line mode (piped input or `TERM=dumb`) with its `/help` and `/skills` reports, and the notes of `METACODES_ANSWERS` print control characters as `�`, the way tool cards already show them. Before, a command's output, an answer or a Skill description could write to the clipboard, retitle the window or recolor the terminal there; the full-screen view itself already dropped them.
+- **An in-process teammate runs on the session's current route, with its
+  request settings and `WebSearch`:** a teammate is built when it is spawned
+  from the route Task sub-agents use, so it sends `--temperature`, `--top-p`
+  and the other request settings, the model listing's `max_tokens`, and the
+  current endpoint, key and model. A teammate spawned after a `/model` route
+  switch goes to the new route (it went to the route the team was created
+  on), while one already running stays on its route and keeps renewing its
+  sign-in token. On an OpenAI-protocol route whose provider also serves the
+  model over Anthropic Messages, a teammate now has `WebSearch` and searches
+  through that endpoint, as the main session and sub-agents do (#1580,
+  #1582).
 - **The Rust TUI stops the startup `git` when it exits:** the `git log` that finds the file for the startup suggestion was not stopped when `metacodes` exited: a `git` that was still running then (a cold Xcode shim, a repository on a stalled network disk) went on running, with anything it had started. It now runs in its own process group (a job object on Windows), is left to finish while the TUI runs instead of being killed after 10 seconds, and the whole group is stopped when the TUI exits or is interrupted while it starts.
 - **The first key at the prompt after a reply is no longer lost when the agent list was open:** an agent list opened with `↓` during a reply, or an agent's output opened from it, stayed open after the reply ended and swallowed the first letter typed at the next prompt. The list or the output, and the `?` shortcuts panel opened during the reply, now close when the reply ends.
 - **A pasted text whose lines end in a carriage return is counted and stored by lines in the Rust TUI:** many terminals send a pasted line break as CR. An 80-line paste with CR line ends was put into the prompt line by line instead of as one `[Pasted text #1 +79 lines]` placeholder, and a long one became `[Pasted text #1 +0 lines]` and reached the model with CR in place of line breaks. CR LF and a lone CR in a bracketed paste are now line feeds before the paste is counted and stored, as for typed text.
+
+- **`metacodes-tui` follows a Metask model to Chat Completions and says
+  so:** every kernel notification is now shown in the transcript as it
+  arrives, the notice AgentCore gives when it moves a session refused with
+  `unsupported_endpoint` to Chat Completions (#1571) included. After a turn
+  that brought a notification, the TUI reads the offer list again; when it
+  offers the session's Metask model on Chat Completions only, the TUI binds
+  that route itself and adds its own line, `Switched <model> to Chat
+  Completions: the Metask gateway now offers it only there.`, once per
+  switch. `/status` shows the new endpoint, and a new session, a renewed
+  sign-in and the return from a model or effort chosen for one turn no
+  longer send the model back to `/v1/messages`. A switch that fails keeps
+  the current route, says so, and is tried again before the next turn. Line
+  mode (a pipe, `TERM=dumb`) prints the switch line at the end of the turn
+  too. A control character in a kernel notification or warning (a
+  `PushNotification` message, say) is shown as `U+FFFD` instead of reaching
+  the terminal.
 
 ### Changed
 
@@ -122,6 +168,10 @@ status, compatibility boundaries, and entry points are defined by
   `full-access`** for `bypassPermissions`, the mode the Rust TUI shows as full
   access. The other names are unchanged
   ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+- **The Rust TUI's permission dialog for an MCP tool names its server:** it
+  shows `mcp__<server>__<tool>`, the name the model calls, instead of the bare
+  tool name. AgentCore permission requests carry the server as
+  `tool.server` (ABI revision 36, [sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **`metacodes-tui` sends a `/` line that names no command or Skill to the
   model:** a line such as `/你帮我查看一下这个电脑上有什么skill` or
   `/modle hello` used to stop at `Unknown command`. It now goes to the model

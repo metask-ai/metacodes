@@ -451,6 +451,13 @@ pub fn channel_sink() -> (KernelSink, Inbox) {
 }
 
 impl Inbox {
+    pub fn drain(&mut self) -> &[KernelMsg] {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.seen.push(msg);
+        }
+        &self.seen
+    }
+
     pub fn wait_for<F: Fn(&KernelMsg) -> bool>(&mut self, pred: F) -> KernelMsg {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -546,6 +553,17 @@ fn process_root() -> &'static ProcessRoot {
         }
         ProcessRoot { _dir: dir, state }
     })
+}
+
+pub fn skip_below_abi_revision(revision: u32) -> bool {
+    let linked = metacodes_tui::kernel::real::ABI_REVISION;
+    if linked < revision {
+        eprintln!(
+            "skipped: the linked kernel has ABI revision {linked}, this test needs {revision}"
+        );
+        return true;
+    }
+    false
 }
 
 pub fn sandbox() -> Sandbox {

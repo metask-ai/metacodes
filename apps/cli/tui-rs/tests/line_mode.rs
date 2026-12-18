@@ -70,6 +70,17 @@ fn piped_feedback_is_sent_after_its_answers() {
 }
 
 #[test]
+fn a_route_switch_reported_when_the_turn_ends_is_printed_in_line_mode() {
+    let switched = "Switched GLM-5.3-Flash-Nice to Chat Completions: the Metask gateway now offers it only there.";
+    let script = "await-input\nassistant hello from the kernel\nend\n";
+    let (out, _) = line_mode_with(script, "hi\n", |k| k.route_notices.push(switched.into()));
+    let shown = out.replace('\n', " ");
+    assert!(shown.contains(switched), "{out}");
+    assert_eq!(out.matches("Switched ").count(), 1, "{out}");
+    assert!(out.ends_with("> Goodbye!\n"), "{out}");
+}
+
+#[test]
 fn only_a_terminal_that_is_not_dumb_gets_the_tui() {
     assert!(lines::draws_tui(true, Some("xterm-256color")));
     assert!(lines::draws_tui(true, None));
@@ -813,6 +824,50 @@ fn escape_sequences_in_a_tool_name_reach_the_answer_queue_note_inert() {
     assert!(notes.contains("INJECTED-TITLE"), "{notes:?}");
     assert!(notes.contains("-> allowed"), "{notes:?}");
     assert_inert(&notes);
+}
+
+#[test]
+fn a_queued_answer_to_an_mcp_permission_names_the_server_and_the_tool() {
+    use metacodes_tui::app::dialog::Dialog;
+    use metacodes_tui::app::dialog::PermissionDialog;
+    use metacodes_tui::kernel::event::PermissionRequest;
+    use metacodes_tui::kernel::event::PermissionTool;
+    let request = |server: &str| PermissionRequest {
+        request_id: "perm_1".into(),
+        tool_call_id: "toolu_1".into(),
+        hard_to_undo: false,
+        tool: PermissionTool {
+            namespace: "mcp".into(),
+            name: "echo".into(),
+            binding: "11".repeat(32),
+            server: Some(server.into()),
+        },
+        policy_generation: 1,
+        arguments_json: "{}".into(),
+        responses: vec![PermissionChoice::AllowOnce, PermissionChoice::DenyOnce],
+        candidate: None,
+        reason: None,
+    };
+    let mut queue = AnswerQueue::parse("y\n");
+    let answered = queue.answer(&Dialog::Permission(Box::new(PermissionDialog::new(
+        request("plc"),
+        false,
+    ))));
+    assert_eq!(
+        answered.note.as_deref(),
+        Some("[Permission] mcp__plc__echo: queued answer 'y' -> allowed")
+    );
+    let answered = queue.answer(&Dialog::Permission(Box::new(PermissionDialog::new(
+        request("p\x1b]0;x\x07c"),
+        false,
+    ))));
+    let note = answered.note.expect("a note");
+    assert!(!note.contains('\x1b'), "{note:?}");
+    assert!(note.starts_with("[Permission] mcp__p"), "{note:?}");
+    assert!(
+        note.ends_with("__echo: answer queue used up -> denied"),
+        "{note:?}"
+    );
 }
 
 #[test]

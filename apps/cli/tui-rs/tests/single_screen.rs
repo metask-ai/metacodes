@@ -305,7 +305,7 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
     }
 }
 
-fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
+fn typed_around(s: &mut Session, bytes: &[u8]) -> &'static str {
     s.send(b"a");
     s.wait_for("draft a", |s| {
         s.draft_lines().first().is_some_and(|l| l == "a")
@@ -317,7 +317,7 @@ fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
     s.settle(Duration::from_millis(120));
     let draft = s.draft_lines();
     let echoed = s.lines().iter().any(|l| l == "❯ a");
-    let outcome = if draft == ["a", "b"] {
+    if draft == ["a", "b"] {
         "newline"
     } else if echoed {
         "submitted"
@@ -325,11 +325,56 @@ fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
         "dropped"
     } else {
         "other"
-    };
+    }
+}
+
+fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
+    let outcome = typed_around(s, bytes);
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
     s.settle(Duration::from_millis(40));
     outcome
+}
+
+const ESC_CR_ATTEMPTS: usize = 5;
+
+#[derive(Debug, PartialEq)]
+enum Arrival {
+    OneRead,
+    Split,
+}
+
+fn esc_cr_attempt() -> (Arrival, &'static str, Vec<String>) {
+    let mut s = start("user hi\n", 80, 24);
+    let from = s.raw.len();
+    let outcome = typed_around(&mut s, b"\x1b\r");
+    let b_seen = |s: &Session| s.keys_since(from).iter().any(|k| k == "Char('b')");
+    s.wait_for("key b reported", b_seen);
+    let keys = s.keys_since(from);
+    let a = keys.iter().position(|k| k == "Char('a')");
+    let b = keys.iter().position(|k| k == "Char('b')");
+    let between = match (a, b) {
+        (Some(a), Some(b)) if a < b => &keys[a + 1..b],
+        _ => panic!("keys a and b not reported in order: {keys:?}"),
+    };
+    let arrival = match between {
+        [only] if only == "alt+Enter" => Arrival::OneRead,
+        [esc, enter] if esc == "Esc" && enter == "Enter" => Arrival::Split,
+        _ => panic!("ESC CR reached the TUI as {between:?}"),
+    };
+    (arrival, outcome, keys)
+}
+
+fn esc_cr_in_one_read() -> (&'static str, Vec<Vec<String>>) {
+    let mut splits = Vec::new();
+    for _ in 0..ESC_CR_ATTEMPTS {
+        let (arrival, outcome, keys) = esc_cr_attempt();
+        match arrival {
+            Arrival::OneRead => return (outcome, splits),
+            Arrival::Split => splits.push(keys),
+        }
+    }
+    panic!("the pty split ESC CR across two reads in all {ESC_CR_ATTEMPTS} attempts: {splits:?}");
 }
 
 #[test]
@@ -337,8 +382,11 @@ fn check5_shift_enter_bytes_written_straight_to_the_pty() {
     let mut s = start("user hi\n", 80, 24);
     let kitty = shift_enter_outcome(&mut s, b"\x1b[13;2u");
     let xterm = shift_enter_outcome(&mut s, b"\x1b[27;2;13~");
-    let esc_cr = shift_enter_outcome(&mut s, b"\x1b\r");
-    println!("CSI 13;2u -> {kitty}; CSI 27;2;13~ -> {xterm}; ESC CR -> {esc_cr}");
+    let (esc_cr, splits) = esc_cr_in_one_read();
+    println!(
+        "CSI 13;2u -> {kitty}; CSI 27;2;13~ -> {xterm}; ESC CR -> {esc_cr} after {} split reads",
+        splits.len()
+    );
     assert_eq!(kitty, "newline");
     assert_eq!(esc_cr, "newline");
     assert_eq!(xterm, "newline");
@@ -1248,4 +1296,46 @@ fn a_large_paste_with_carriage_returns_counts_its_lines_and_stores_line_feeds() 
         );
         assert_eq!(stored, "<the lines joined by LF>", "{separator:?} {filler}");
     }
+}
+
+fn screen_at_first_mark(s: &Session, step: usize) -> Vec<String> {
+    let needle = format!("steps={step};");
+    let at = s
+        .raw
+        .windows(needle.len())
+        .position(|w| w == needle.as_bytes())
+        .unwrap_or_else(|| panic!("no mark {needle}"));
+    let mut p = vt100::Parser::new(s.rows, s.cols, 0);
+    p.process(&s.raw[..at]);
+    p.screen()
+        .rows(0, s.cols)
+        .map(|r| r.trim_end().to_string())
+        .collect()
+}
+
+#[test]
+fn the_frame_marked_with_a_step_shows_what_the_step_streamed() {
+    let mut s = start(FENCED_STREAM, 40, 12);
+    for step in 1..=14 {
+        s.advance(1, step);
+        s.settle(Duration::from_millis(60));
+    }
+    let missing: Vec<String> = [
+        (4, "lambda_marker"),
+        (5, "return lambda"),
+        (8, "rust_marker"),
+        (10, "line 01"),
+        (11, "line 03"),
+        (12, "line 05"),
+        (13, "line 07"),
+        (14, "Done."),
+    ]
+    .into_iter()
+    .filter_map(|(step, want)| {
+        let shown = screen_at_first_mark(&s, step);
+        (!shown.iter().any(|l| l.contains(want)))
+            .then(|| format!("steps={step} without {want:?}\n{}", shown.join("\n")))
+    })
+    .collect();
+    assert!(missing.is_empty(), "{}", missing.join("\n\n"));
 }

@@ -1,4 +1,4 @@
-agentcore.h sha256 aef9fd78379e7cbd572a5b273b83783fc8ffe876ae529dbf74bb6273f64e5f27
+agentcore.h sha256 c2c1b345298e74ec5eb39e976043070fd735dc4f43e4442698497a53166ab76f
 
 opaque metask_agentcore_runtime
 
