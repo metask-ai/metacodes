@@ -430,7 +430,7 @@ fn undo_after_leaving_shell_mode_restores_the_shell_mode() {
 }
 
 #[test]
-fn quick_backslash_enter_then_text_continues_the_line() {
+fn quick_backslash_enter_then_text_is_pasted_text_and_keeps_the_backslash() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = driver(dir.path());
     press(&mut d.state, KeyCode::Char('a'), KeyModifiers::NONE);
@@ -438,6 +438,17 @@ fn quick_backslash_enter_then_text_continues_the_line() {
     tap(&mut d.state, KeyCode::Enter);
     press(&mut d.state, KeyCode::Char('b'), KeyModifiers::NONE);
     settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "a\\\nb");
+}
+
+#[test]
+fn a_typed_backslash_then_a_later_enter_continues_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "a\\");
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx), None);
+    type_str(&mut d.state, "b");
     assert_eq!(d.state.composer.text(), "a\nb");
 }
 
@@ -529,19 +540,39 @@ fn ctrl_delete_deletes_a_word_forward() {
 }
 
 #[test]
-fn backslash_enter_mid_line_turns_the_backslash_into_a_line_break() {
+fn backslash_enter_mid_line_keeps_the_backslash_and_submits() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = driver(dir.path());
     type_str(&mut d.state, "C:\\dir");
     press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
     press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
     press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
-    tap(&mut d.state, KeyCode::Enter);
-    assert_eq!(
-        d.state.composer.text(),
-        "C:\ndir",
-        "the backslash before the cursor should become a line break, not submit"
-    );
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx).as_deref(), Some("C:\\dir"));
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn backslash_enter_at_the_end_of_an_inner_line_continues_only_that_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    paste(&mut d.state, "one\\\ntwo");
+    settle(&mut d.state);
+    tap(&mut d.state, KeyCode::Up);
+    press(&mut d.state, KeyCode::End, KeyModifiers::NONE);
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx), None);
+    assert_eq!(d.state.composer.text(), "one\n\ntwo");
+}
+
+#[test]
+fn ctrl_j_after_a_mid_line_backslash_keeps_the_backslash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "a\\b");
+    press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
+    press(&mut d.state, KeyCode::Char('j'), KeyModifiers::CONTROL);
+    assert_eq!(d.state.composer.text(), "a\\\nb");
 }
 
 #[test]
@@ -749,6 +780,47 @@ fn a_blocked_menu_enter_keeps_the_selected_row_and_the_menu_open() {
     assert_eq!(d.state.composer.cursor(), cursor);
     assert_eq!(d.state.composer.undo_depth(), depth);
     assert!(effects.iter().all(|fx| matches!(fx, Effect::Redraw)));
+}
+
+#[test]
+fn a_bracketed_paste_keeps_a_backslash_at_the_end_of_its_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    paste(&mut d.state, "one \\\ntwo \\\nthree");
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "one \\\ntwo \\\nthree");
+}
+
+#[test]
+fn an_unbracketed_paste_keeps_a_backslash_at_the_end_of_its_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    let mut submitted = Vec::new();
+    for (i, line) in ["one \\", "two \\", "three"].iter().enumerate() {
+        for ch in line.chars() {
+            press(&mut d.state, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        if i < 2 {
+            submitted.extend(tap(&mut d.state, KeyCode::Enter));
+        }
+    }
+    settle(&mut d.state);
+    assert!(sent(&submitted).is_none());
+    assert_eq!(d.state.composer.text(), "one \\\ntwo \\\nthree");
+}
+
+#[test]
+fn a_quick_backslash_enter_that_settles_alone_continues_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    press(&mut d.state, KeyCode::Char('a'), KeyModifiers::NONE);
+    press(&mut d.state, KeyCode::Char('\\'), KeyModifiers::NONE);
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx), None);
+    settle(&mut d.state);
+    press(&mut d.state, KeyCode::Char('b'), KeyModifiers::NONE);
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "a\nb");
 }
 
 fn handed(effects: &[Effect]) -> Option<String> {
