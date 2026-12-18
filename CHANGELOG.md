@@ -37,12 +37,50 @@ status, compatibility boundaries, and entry points are defined by
   dialog. It now does everything Esc does, as the built-in Zig interface
   did. Plain `[` and `[` with Shift, Alt or a second modifier keep their
   current behavior.
+- **A session resumed in `metacodes-tui` shows its shell commands and
+  thinking:** `--resume <id>` and `/resume <id>` replayed a recorded `!cmd`
+  as `[shell] $ <cmd>` followed by its raw `metacodes.bash-result.v2` JSON
+  and left out the model's thinking. A `!cmd` now shows as `❯ !<cmd>` with
+  its output under it, and thinking as a dim `✻ Thought`. `--resume` also
+  writes the conversation under the startup notices instead of above them
+  and ends it with `Resumed session (<n> messages). Continue by sending a
+  message.`, as `/resume` does.
+- **A slash command followed by a line break runs as that command in
+  `metacodes-tui`:** the command name ends at any space, tab or line break,
+  so `/status` with `extra` on the next line answers `/status takes no
+  arguments` and `/bug` with a description on the next line files it,
+  instead of going to the model as a message.
+- **`metacodes-tui` without the full screen (piped input or `TERM=dumb`)**
+  prints `Goodbye!` once on `/exit` instead of twice, and `/model` without a
+  model id or with a name that matches no model, `/login`, `/transcript` and
+  `/memory edit <slot>` say what to use instead (`/model use <model-id>` or
+  `--model`, `metacodes login`, the file's path) instead of printing nothing.
+  `/teamwork <request>` points to a full-screen terminal or `metacodes
+  --preview teamwork run --request-file <file> --approve` instead of
+  starting a run it cannot finish, and a `/teamwork` proposal waiting for
+  approval is rejected with a note.
+- **Shell output in `metacodes-tui` no longer carries terminal control
+  sequences:** the output of a `!cmd`, live or replayed from a resumed
+  session, shows escape sequences, `\r` and other control characters as `�`
+  as tool output does, so an OSC 52 sequence in it cannot reach the
+  terminal. A `!cmd` you interrupted shows `Interrupted`, and one moved to
+  the background after 15 seconds shows its output so far and the job it
+  still runs as, live and on resume. A message of yours that merely starts
+  with `[shell] $ ` replays as you typed it.
+- **`/cost` in `metacodes-tui` shows `Model: not set`** when no model is set
+  up, instead of an empty value.
 - **On Windows, an install or update that drops the AgentCore SDK keeps it in place while a program has its DLL loaded.** A loaded `metask_agentcore.dll` or executable from `<prefix>\sdk\agentcore` now counts as in use, and the SDK is kept with the reason in the `--verbose` output. Previously the SDK was moved to `<prefix>\sdk\.agentcore-removing` and left there, so the program could no longer load files from the original folder. If removing the SDK fails part way on any platform, what is left now goes back to `<prefix>/sdk/agentcore` and the output names the file that could not be removed.
 - **Copying text in the Rust TUI on Windows and macOS no longer makes the terminal ask about its clipboard:** when the system clipboard takes the copy, the TUI no longer also sends the terminal an OSC 52 clipboard write, which a terminal can answer with a warning such as "A terminal program tried to write to your clipboard". Over SSH, or when the system clipboard refuses the copy, the TUI still sends the text through the terminal as before.
 - **Escape sequences in command output or Skill metadata no longer reach the terminal from the Rust TUI:** the conversation the full-screen TUI prints when it exits, line mode (piped input or `TERM=dumb`) with its `/help` and `/skills` reports, and the notes of `METACODES_ANSWERS` print control characters as `�`, the way tool cards already show them. Before, a command's output, an answer or a Skill description could write to the clipboard, retitle the window or recolor the terminal there; the full-screen view itself already dropped them.
 
 ### Changed
 
+- **`metacodes-tui` continues a line only on a typed `\` at its end:** Enter
+  right after a `\` you typed at the end of a line still starts a new line
+  and drops the `\`, but a `\` in the middle of a line, as in `C:\dir` with
+  the cursor after the `\`, now stays as typed and Enter sends the prompt.
+  Pasted text keeps a `\` at the end of its lines, whether or not the
+  terminal marks the paste.
 - **`--permission` and `permissions.defaultMode` accept `full_access` and
   `full-access`** for `bypassPermissions`, the mode the Rust TUI shows as full
   access. The other names are unchanged

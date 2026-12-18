@@ -200,14 +200,16 @@ pub struct Slash<'a> {
     pub args: &'a str,
 }
 
+pub const NAME_END: [char; 4] = [' ', '\t', '\r', '\n'];
+
 pub fn trim_line(line: &str) -> &str {
-    line.trim_matches([' ', '\t', '\r', '\n'])
+    line.trim_matches(NAME_END)
 }
 
 pub fn slash(line: &str) -> Option<Slash<'_>> {
     let line = trim_line(line);
     let rest = line.strip_prefix('/')?;
-    let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+    let end = name_end(rest);
     let name = &rest[..end];
     if !invocation_name(name) {
         return None;
@@ -217,6 +219,10 @@ pub fn slash(line: &str) -> Option<Slash<'_>> {
         name,
         args: trim_line(&rest[end..]),
     })
+}
+
+fn name_end(rest: &str) -> usize {
+    rest.find(NAME_END).unwrap_or(rest.len())
 }
 
 pub fn is_command_line(line: &str) -> bool {
@@ -257,7 +263,7 @@ pub fn unregistered_hint(
     is_skill: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
     let rest = trim_line(line).strip_prefix('/')?;
-    let name = &rest[..rest.find([' ', '\t', '\r', '\n']).unwrap_or(rest.len())];
+    let name = &rest[..name_end(rest)];
     if !invocation_name(name) || find(name).is_some() || is_skill(name) {
         return None;
     }

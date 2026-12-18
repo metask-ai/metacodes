@@ -72,7 +72,7 @@ fn after_word<'a>(args: &'a str, word: &str) -> Option<&'a str> {
     if rest.is_empty() {
         return Some("");
     }
-    rest.starts_with([' ', '\t'])
+    rest.starts_with(super::NAME_END)
         .then(|| super::trim_line(rest))
 }
 
@@ -82,7 +82,7 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
 }
 
 pub fn reads_as_model_id(word: &str) -> bool {
-    if word.is_empty() || word.contains([' ', '\t']) {
+    if word.is_empty() || word.contains(super::NAME_END) {
         return false;
     }
     ["claude-", "gpt", "o1", "o3", "gemini"]

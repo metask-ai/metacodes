@@ -2348,6 +2348,29 @@ pub fn strip_host_context(text: &str) -> &str {
     }
 }
 
+const REPLAYED_THOUGHT: &str = "✻ Thought";
+const SHELL_RECORD_PREFIX: &str = "[shell] $ ";
+
+fn shell_record(text: &str) -> Option<(&str, &str)> {
+    let (command, result) = text.strip_prefix(SHELL_RECORD_PREFIX)?.split_once('\n')?;
+    let value: serde_json::Value = serde_json::from_str(result).ok()?;
+    let fields = value.as_object()?;
+    let text_field = |name: &str| fields.get(name).is_some_and(serde_json::Value::is_string);
+    let flag = |name: &str| fields.get(name) == Some(&serde_json::Value::Bool(true));
+    (text_field("stdout")
+        || text_field("stderr")
+        || fields
+            .get("exit_code")
+            .is_some_and(serde_json::Value::is_i64)
+        || flag("interrupted")
+        || flag("auto_backgrounded"))
+    .then_some((command, result))
+}
+
+pub fn resumed_summary(messages: usize) -> String {
+    format!("Resumed session ({messages} messages). Continue by sending a message.")
+}
+
 pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
     let calls: HashMap<&str, (&str, &str)> = messages
         .iter()
@@ -2370,12 +2393,25 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
             continue;
         }
         if m.role == "assistant" {
-            let text: Vec<&str> = m
-                .blocks
-                .iter()
-                .filter(|b| b.kind == "text")
-                .map(|b| b.text.as_str())
-                .collect();
+            let mut text: Vec<&str> = Vec::new();
+            let mut thought = false;
+            for b in &m.blocks {
+                match b.kind.as_str() {
+                    "text" => {
+                        text.push(b.text.as_str());
+                        thought = false;
+                    }
+                    "thinking" if !thought => {
+                        if !text.is_empty() {
+                            state.transcript.push(CellKind::Assistant, &text.join("\n"));
+                            text.clear();
+                        }
+                        state.transcript.push(CellKind::Thinking, REPLAYED_THOUGHT);
+                        thought = true;
+                    }
+                    _ => {}
+                }
+            }
             if !text.is_empty() {
                 state.transcript.push(CellKind::Assistant, &text.join("\n"));
             }
@@ -2412,6 +2448,16 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
             continue;
         }
         if m.blocks.len() == 1 && m.blocks[0].kind == "text" && m.blocks[0].host_injected {
+            continue;
+        }
+        if let [only] = m.blocks.as_slice()
+            && only.kind == "text"
+            && let Some((command, result)) = shell_record(&only.text)
+        {
+            let mut echo = String::from("!");
+            crate::transcript::tool_card::append_printable(&mut echo, command);
+            state.echo_user(&echo);
+            state.push_result(&shell_output_text(result));
             continue;
         }
         let mut text = String::new();
@@ -2541,7 +2587,9 @@ fn submit_input(state: &mut UiState, text: String, parts: &[String]) -> Vec<Effe
     state.paste_hint = false;
     let expanded = paste::expand(state.state_root.as_deref(), &text, &state.session_pastes);
     if let Some(command) = shell_command(&expanded) {
-        state.echo_user(&text);
+        let mut echo = String::new();
+        crate::transcript::tool_card::append_printable(&mut echo, &text);
+        state.echo_user(&echo);
         return vec![Effect::RunShell(command), Effect::RedrawNow];
     }
     if let Some(fx) = skills::dispatch(state, &text) {
@@ -2668,13 +2716,39 @@ pub fn shell_output_text(json: &str) -> String {
             .unwrap_or("")
             .to_string()
     };
-    let mut out = field("stdout");
-    out.push_str(&field("stderr"));
+    let flag = |name: &str| inner.get(name) == Some(&serde_json::Value::Bool(true));
+    if flag("interrupted") {
+        return SHELL_INTERRUPTED.to_string();
+    }
+    let backgrounded = flag("auto_backgrounded");
+    let (stdout, stderr) = if backgrounded {
+        ("partial_stdout", "partial_stderr")
+    } else {
+        ("stdout", "stderr")
+    };
+    let mut out = String::new();
+    crate::transcript::tool_card::append_printable(&mut out, &field(stdout));
+    crate::transcript::tool_card::append_printable(&mut out, &field(stderr));
+    let mut out = out.trim_end_matches('\n').to_string();
+    if backgrounded {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("Still running in the background");
+        let job = field("job_id");
+        if !job.is_empty() {
+            out.push_str(" as ");
+            crate::transcript::tool_card::append_printable(&mut out, &job);
+        }
+        out.push('.');
+    }
     if out.is_empty() {
         return "(No output)".to_string();
     }
-    out.trim_end_matches('\n').to_string()
+    out
 }
+
+const SHELL_INTERRUPTED: &str = "Interrupted";
 
 pub fn steerable(text: &str, registered: impl FnOnce(&str) -> bool) -> bool {
     let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
