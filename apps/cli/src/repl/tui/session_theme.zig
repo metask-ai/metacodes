@@ -3,6 +3,7 @@ const theme_mod = @import("theme.zig");
 const term = @import("term.zig");
 const color_probe = @import("color_probe.zig");
 const config = @import("config.zig");
+const theme_config = @import("../../app/theme_config.zig");
 const bg_probe = @import("bg_probe.zig");
 const input = @import("../input.zig");
 
@@ -16,11 +17,7 @@ pub fn use(chosen: theme_mod.Variant) void {
 
 pub fn set(chosen: theme_mod.Variant, state_root: []const u8) !bool {
     use(chosen);
-    if (state_root.len == 0) return false;
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    try config.saveTheme(arena.allocator(), state_root, chosen);
-    return true;
+    return theme_config.store(chosen, state_root);
 }
 
 /// The TUI theme for this terminal: monochrome under `--no-theme`; otherwise

@@ -2,11 +2,8 @@ const std = @import("std");
 const commands = @import("metacodes-base").app.session_commands;
 const PermissionMode = @import("metacodes-base").util.permission_mode.PermissionMode;
 const ReasoningEffort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
-const model_command = @import("repl/model_command.zig");
-const theme_mod = @import("repl/tui/theme.zig");
-const session_theme = @import("repl/tui/session_theme.zig");
+const theme_config = @import("app/theme_config.zig");
 const session_intent = @import("session_intent.zig");
-const history_commands = @import("repl/history_commands.zig");
 
 pub const CommandOutcome = struct {
     kind: Kind,
@@ -36,7 +33,7 @@ pub const CommandOutcome = struct {
         mode: PermissionMode,
         compact: commands.CompactResult,
         dir: []const u8, // 新增目录
-        theme: struct { variant: theme_mod.Variant, persisted: bool },
+        theme: struct { variant: theme_config.Variant, persisted: bool },
         err_name: []const u8, // 错误名（借 @errorName，静态）
         text: []const u8, // 通用静态串（提示/回显）
     };
@@ -56,7 +53,7 @@ pub const CommandOutcome = struct {
                 std.fmt.bufPrint(buf, "permission mode → {s}", .{@tagName(m)}) catch "mode changed",
             .compact => |c| std.fmt.bufPrint(buf, "compacted {d} messages ({d} → {d} active)", .{ c.dropped, c.before, c.after }) catch "compacted",
             .dir => |d| std.fmt.bufPrint(buf, "added directory: {s}", .{d}) catch "directory added",
-            .theme => |t| std.fmt.bufPrint(buf, "theme → {s}", .{theme_mod.variantName(t.variant)}) catch "theme changed",
+            .theme => |t| std.fmt.bufPrint(buf, "theme → {s}", .{theme_config.variantName(t.variant)}) catch "theme changed",
             .err_name => |e| std.fmt.bufPrint(buf, "error: {s}", .{e}) catch "error",
             .text => |t| t,
         };
@@ -131,7 +128,7 @@ pub const SessionService = struct {
     fn modelRefusal(err: commands.ModelError) CommandOutcome {
         const reason = switch (err) {
             error.OutOfMemory => "model catalog unavailable",
-            error.ModelUnavailable => model_command.unavailable_reason,
+            error.ModelUnavailable => "model not available for current provider",
         };
         return .{ .kind = .err, .ok = false, .data = .{ .text = reason } };
     }
@@ -202,11 +199,10 @@ pub const SessionService = struct {
     }
 
     pub fn setTheme(self: *SessionService, variant_name: []const u8) CommandOutcome {
-        const variant = theme_mod.parseVariant(variant_name) orelse {
+        const variant = theme_config.parseVariant(variant_name) orelse {
             return .{ .kind = .err, .ok = false, .data = .{ .text = "unknown theme (try: auto, dark, light, mono)" } };
         };
-        const persisted = session_theme.set(variant, self.config.state_root(self.config.ctx)) catch |e| {
-            // theme 已切，仅持久化失败 → 仍算 changed，但 ok=false 带错误
+        const persisted = theme_config.store(variant, self.config.state_root(self.config.ctx)) catch |e| {
             return .{ .kind = .theme_changed, .ok = false, .data = .{ .err_name = @errorName(e) } };
         };
         return .{ .kind = .theme_changed, .ok = true, .data = .{ .theme = .{ .variant = variant, .persisted = persisted } } };
@@ -314,8 +310,22 @@ pub const EditArgs = struct {
     }
 };
 
-pub const EDIT_USAGE = history_commands.edit_usage;
-pub const editRefusal = history_commands.editRefusal;
+pub const EDIT_USAGE = "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)";
+
+pub const EditError = error{ MissingEditText, InvalidPosition, PositionOutOfRange, NotUserMessage, PositionCompacted, Busy, Refused, OutOfMemory };
+
+pub fn editRefusal(err: EditError) []const u8 {
+    return switch (err) {
+        error.MissingEditText => EDIT_USAGE,
+        error.InvalidPosition => "edit refused: the message number must be a positive whole number (InvalidPosition)",
+        error.PositionOutOfRange => "edit refused: there is no message at that position (PositionOutOfRange)",
+        error.NotUserMessage => "edit refused: that message is not one you wrote; only your own messages can be edited (NotUserMessage)",
+        error.PositionCompacted => "edit refused: that message was compacted into a summary, so the context before it cannot be reconstructed (PositionCompacted)",
+        error.Busy => "edit refused: the session is busy (Busy)",
+        error.Refused => "edit refused by the session (Refused)",
+        error.OutOfMemory => "edit refused: out of memory (OutOfMemory)",
+    };
+}
 
 pub const service_intent = session_intent;
 
@@ -376,4 +386,42 @@ test "SessionService: model 无参 → unhandled(列候选归 caller)" {
     var svc = SessionService.init(undefined);
     const o = svc.exec(testing.allocator, "model", "");
     try testing.expectEqual(CommandOutcome.Kind.unhandled, o.kind);
+}
+
+test "SessionService.setTheme: a known theme is saved in the state root's config.json, an empty root saves nothing, an unknown one is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const StateRoot = struct {
+        path: []const u8,
+        fn get(ctx: *anyopaque) []const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.path;
+        }
+    };
+    var state: StateRoot = .{ .path = root };
+    var config: commands.Commands = undefined;
+    config.ctx = &state;
+    config.state_root = StateRoot.get;
+    var svc = SessionService.init(config);
+
+    const saved = svc.setTheme("light");
+    try testing.expectEqual(CommandOutcome.Kind.theme_changed, saved.kind);
+    try testing.expect(saved.ok);
+    try testing.expectEqual(theme_config.Variant.light, saved.data.theme.variant);
+    try testing.expect(saved.data.theme.persisted);
+    try testing.expectEqual(theme_config.Variant.light, theme_config.loadTheme(testing.allocator, root).?);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("theme → light", saved.render(&buf));
+
+    state.path = "";
+    const unsaved = svc.setTheme("mono");
+    try testing.expectEqual(CommandOutcome.Kind.theme_changed, unsaved.kind);
+    try testing.expect(!unsaved.data.theme.persisted);
+    try testing.expectEqual(theme_config.Variant.light, theme_config.loadTheme(testing.allocator, root).?);
+
+    const refused = svc.setTheme("rainbow");
+    try testing.expectEqual(CommandOutcome.Kind.err, refused.kind);
+    try testing.expectEqualStrings("unknown theme (try: auto, dark, light, mono)", refused.render(&buf));
 }

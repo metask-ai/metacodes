@@ -29,8 +29,8 @@ const vscode = @import("vscode.zig");
 const apple = @import("apple_terminal.zig");
 pub const newline = @import("newline.zig");
 const offer = @import("offer.zig");
-const input = @import("../../repl/input.zig");
-const TerminalEnv = @import("../../repl/tui/term.zig").TerminalEnv;
+const terminal_env = @import("env.zig");
+const TerminalEnv = terminal_env.TerminalEnv;
 
 /// What Shift+Enter sends once set up: ESC CR.
 pub const newline_sequence = "\x1b\r";
@@ -101,7 +101,7 @@ pub const Env = struct {
             .appdata = env.get("APPDATA"),
             .xdg_config_home = env.get("XDG_CONFIG_HOME"),
             .home = paths.homeDir(),
-            .no_keyboard_enhancement = input.keyboardEnhancementOptedOut(),
+            .no_keyboard_enhancement = terminal_env.keyboardEnhancementOptedOut(),
             .no_probe = env.has("METACODES_NO_PROBE"),
         };
     }
@@ -121,8 +121,8 @@ pub const Host = union(enum) {
 };
 
 /// Terminals metacodes turns the Kitty keyboard protocol on for from their
-/// environment alone (`input.classifyKittyKeyboard`'s allow-list; a test keeps
-/// the two in step), with the names people know them by.
+/// environment alone (`input.classifyKittyKeyboard`'s allow-list), with the
+/// names people know them by.
 const native_term_programs = [_]struct { []const u8, []const u8 }{
     .{ "iTerm.app", "iTerm2" },
     .{ "WezTerm", "WezTerm" },
@@ -331,7 +331,7 @@ pub fn run(gpa: std.mem.Allocator, ctx: Context, req: Request, out: *std.Io.Writ
 
 fn runIn(arena: std.mem.Allocator, ctx: Context, req: Request, out: *std.Io.Writer) !Report {
     if (req.action == .restore) return restoreAll(arena, ctx, req.target, out);
-    if (ctx.env.no_keyboard_enhancement) say(out, "{s} is set: metacodes keeps the Kitty keyboard protocol and modifyOtherKeys off in every terminal.", .{input.no_keyboard_enhancement_env});
+    if (ctx.env.no_keyboard_enhancement) say(out, "{s} is set: metacodes keeps the Kitty keyboard protocol and modifyOtherKeys off in every terminal.", .{terminal_env.no_keyboard_enhancement_env});
     const target: Target = req.target orelse switch (detect(ctx.env)) {
         .apple_terminal => .apple_terminal,
         .vscode => .{ .vscode = vscode.product(arena, ctx.env) },
@@ -962,20 +962,6 @@ fn expectState(want: newline.State, got: newline.State) !void {
     try testing.expectEqualStrings(want.text(), got.text());
 }
 
-test "the newline sequence is what KeyParser reads as Shift+Enter" {
-    var parser: input.KeyParser = .{};
-    var keys: std.ArrayList(input.Key) = .empty;
-    defer keys.deinit(testing.allocator);
-    // A terminal writes the binding's two bytes at once.
-    for (newline_sequence, 0..) |b, i| {
-        if (parser.feedQueued(b, i + 1 < newline_sequence.len)) |k| try keys.append(testing.allocator, k);
-        while (parser.drain()) |k| try keys.append(testing.allocator, k);
-    }
-    try testing.expectEqual(@as(usize, 1), keys.items.len);
-    try testing.expect(keys.items[0] == .shift_enter);
-    try testing.expect(!parser.pendingEsc());
-}
-
 test "detect: the terminals with a setup, the native ones, and the rest" {
     try testing.expect(detect(.{ .terminal = .{ .term_program = "Apple_Terminal", .term = "xterm-256color" } }) == .apple_terminal);
     try testing.expect(detect(.{ .terminal = .{ .term_program = "vscode", .term = "xterm-256color" } }) == .vscode);
@@ -991,18 +977,7 @@ test "detect: the terminals with a setup, the native ones, and the rest" {
     try testing.expect(detect(.{}).other == null);
 }
 
-test "detect: the native terminals are the ones input.zig turns the keyboard protocol on for" {
-    for (native_term_programs) |entry| try testing.expect(input.classifyKittyKeyboard(entry[0], "xterm-256color", .none) == .enable);
-    try testing.expect(input.classifyKittyKeyboard(null, "xterm-kitty", .none) == .enable);
-    try testing.expect(input.classifyKittyKeyboard(null, "xterm-ghostty", .none) == .enable);
-    // The two this command sets up are the ones it leaves off, without asking
-    // the terminal.
-    try testing.expect(input.classifyKittyKeyboard("Apple_Terminal", "xterm-256color", .none) == .disable);
-    try testing.expect(input.classifyKittyKeyboard("vscode", "xterm-256color", .none) == .disable);
-}
-
-test "terminal environment agrees across setup, keyboard, color and reflow" {
-    const term = @import("../../repl/tui/term.zig");
+test "detect: a multiplexer hides the terminal inside it, and LC_TERMINAL names iTerm2" {
     const cases = [_]TerminalEnv{
         .{ .term = "screen-256color", .term_program = "Apple_Terminal" },
         .{ .sty = true, .term = "xterm-256color", .term_program = "vscode" },
@@ -1011,30 +986,18 @@ test "terminal environment agrees across setup, keyboard, color and reflow" {
     };
     for (cases) |terminal| {
         try testing.expect(detect(.{ .terminal = terminal }).other == null);
-        try testing.expectEqual(input.KeyboardPolicy.disable, input.keyboardPolicyFor(terminal));
-        if (terminal.insideGnuScreen()) {
-            try testing.expect(terminal.wrappedByGnuScreen());
-            try testing.expect(!term.reflowFor(terminal, false));
-            try testing.expect(!term.reflowNeedsProbeFor(terminal));
-        }
+        if (terminal.insideGnuScreen()) try testing.expect(terminal.wrappedByGnuScreen());
     }
     const nested: TerminalEnv = .{ .sty = true, .tmux = true, .term = "tmux-256color", .term_program = "vscode" };
     try testing.expect(nested.wrappedByGnuScreen());
     try testing.expect(!nested.insideGnuScreen());
-    try testing.expect(term.effectiveColorterm("truecolor", nested.sty, nested.tmux, nested.term) == null);
-    try testing.expect(term.reflowFor(nested, true));
-    try testing.expect(!term.reflowNeedsProbeFor(nested));
-    try testing.expectEqual(input.KeyboardPolicy.enable, input.keyboardPolicyFor(nested));
     try testing.expect(detect(.{ .terminal = nested }) == .tmux);
     const iterm: TerminalEnv = .{ .lc_terminal = "iTerm2", .term = "xterm-256color" };
-    try testing.expectEqual(input.KeyboardPolicy.enable, input.keyboardPolicyFor(iterm));
     try testing.expectEqualStrings("iTerm2", detect(.{ .terminal = iterm }).native);
 }
 
-test "SSH terminal signals reach the process consumers and screen never enables mouse reporting" {
-    const term = @import("../../repl/tui/term.zig");
-    const copy = @import("../../repl/tui/copy_select.zig");
-    const names = [_][*:0]const u8{ "TMUX", "STY", "ZELLIJ", "TERM", "TERM_PROGRAM", "LC_TERMINAL", "XTERM_VERSION", input.no_keyboard_enhancement_env, copy.no_mouse_env };
+test "Env.fromProcess: the terminal signals an SSH session passes on reach detect" {
+    const names = [_][*:0]const u8{ "TMUX", "STY", "ZELLIJ", "TERM", "TERM_PROGRAM", "LC_TERMINAL", "XTERM_VERSION", terminal_env.no_keyboard_enhancement_env };
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1048,26 +1011,10 @@ test "SSH terminal signals reach the process consumers and screen never enables 
     paths.setEnv("TERM_PROGRAM", "vscode");
     const screen = try Env.fromProcess(arena);
     try testing.expect(screen.terminal.insideGnuScreen());
-    try testing.expect(input.insideGnuScreen());
-    try testing.expectEqual(input.KeyboardPolicy.disable, input.keyboardPolicy());
-    try testing.expect(!term.reflowNeedsProbe());
-    if (@import("platform").terminal.console_reflows == null) try testing.expect(!term.reflowFromEnv());
     try testing.expect(detect(screen).other == null);
-    const was_mouse = input.mouseSelectionOn();
-    defer input.recordMouseSelection(was_mouse);
-    input.recordMouseSelection(false);
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = "{\"mouse\": true}" });
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const state_root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
-    try testing.expect(copy.turnedOn(testing.allocator, state_root));
-    copy.enable(testing.allocator, state_root, -1);
-    try testing.expect(!input.mouseSelectionOn());
     paths.setEnv("TERM", "xterm-256color");
     paths.unsetEnv("TERM_PROGRAM");
     paths.setEnv("LC_TERMINAL", "iTerm2");
-    try testing.expectEqual(input.KeyboardPolicy.enable, input.keyboardPolicy());
     try testing.expectEqualStrings("iTerm2", detect(try Env.fromProcess(arena)).native);
 }
 
@@ -1498,7 +1445,7 @@ test "run: with METACODES_NO_KEYBOARD_ENHANCEMENT set the report names it and no
     for ([_][]const u8{ "iTerm.app", "ghostty", "WezTerm", "WarpTerminal", "Hyper" }) |term_program| {
         h.reset();
         try testing.expectEqual(Outcome.unchanged, run(testing.allocator, try h.ctx(.{ .terminal = .{ .term_program = term_program }, .no_keyboard_enhancement = true }), .{}, &h.out.writer).outcome);
-        try testing.expect(std.mem.startsWith(u8, h.report(), input.no_keyboard_enhancement_env ++ " is set"));
+        try testing.expect(std.mem.startsWith(u8, h.report(), terminal_env.no_keyboard_enhancement_env ++ " is set"));
         try testing.expect(std.mem.indexOf(u8, h.report(), "already inserts a newline") == null);
     }
     try testing.expect(std.mem.indexOf(u8, h.report(), "\\e\\r") != null);
@@ -1507,21 +1454,21 @@ test "run: with METACODES_NO_KEYBOARD_ENHANCEMENT set the report names it and no
     try testing.expect(std.mem.indexOf(u8, h.report(), "Terminal: kitty. With the protocol off, Shift+Enter arrives as a plain Return and submits") != null);
     h.reset();
     _ = run(testing.allocator, try h.ctx(.{ .terminal = .{ .term = "xterm-kitty" } }), .{}, &h.out.writer);
-    try testing.expect(std.mem.indexOf(u8, h.report(), input.no_keyboard_enhancement_env) == null);
+    try testing.expect(std.mem.indexOf(u8, h.report(), terminal_env.no_keyboard_enhancement_env) == null);
     try testing.expect(std.mem.indexOf(u8, h.report(), "already inserts a newline") != null);
 }
 
 test "Env.fromProcess reads METACODES_NO_KEYBOARD_ENHANCEMENT the way the REPL does" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const previous = if (std.c.getenv(input.no_keyboard_enhancement_env)) |raw| try arena_state.allocator().dupeZ(u8, std.mem.span(raw)) else null;
-    defer if (previous) |value| paths.setEnv(input.no_keyboard_enhancement_env, value.ptr) else paths.unsetEnv(input.no_keyboard_enhancement_env);
+    const previous = if (std.c.getenv(terminal_env.no_keyboard_enhancement_env)) |raw| try arena_state.allocator().dupeZ(u8, std.mem.span(raw)) else null;
+    defer if (previous) |value| paths.setEnv(terminal_env.no_keyboard_enhancement_env, value.ptr) else paths.unsetEnv(terminal_env.no_keyboard_enhancement_env);
     const values: []const ?[*:0]const u8 = if (builtin.os.tag == .windows) &.{ null, "1", "0" } else &.{ null, "1", "0", "" };
     for (values) |value| {
-        if (value) |v| paths.setEnv(input.no_keyboard_enhancement_env, v) else paths.unsetEnv(input.no_keyboard_enhancement_env);
+        if (value) |v| paths.setEnv(terminal_env.no_keyboard_enhancement_env, v) else paths.unsetEnv(terminal_env.no_keyboard_enhancement_env);
         const env = try Env.fromProcess(arena_state.allocator());
         try testing.expectEqual(value != null, env.no_keyboard_enhancement);
-        try testing.expectEqual(input.keyboardEnhancementOptedOut(), env.no_keyboard_enhancement);
+        try testing.expectEqual(terminal_env.keyboardEnhancementOptedOut(), env.no_keyboard_enhancement);
     }
 }
 

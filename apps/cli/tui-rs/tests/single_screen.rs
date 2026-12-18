@@ -656,15 +656,17 @@ fn python_replay(
     dir: &std::path::Path,
 ) -> Option<(Vec<String>, String)> {
     let python = which("python3")?;
-    let tty_dir = repo_root().join("tests").join("tty");
-    if !tty_dir.join("screen.py").is_file() {
+    let support_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support");
+    if !support_dir.join("screen.py").is_file() {
         return None;
     }
     let bytes_path = dir.join("frames.bytes");
     std::fs::write(&bytes_path, raw).unwrap();
     let code = format!(
-        "import sys, json\nsys.path.insert(0, {tty:?})\nfrom screen import Screen\ns = Screen({rows}, {cols})\ns.feed(open({path:?}, 'rb').read())\nprint(json.dumps(s.lines()))\ntry:\n    s.resize({rows}, {cols2})\n    print('resize ok')\nexcept NotImplementedError as e:\n    print('NotImplementedError: ' + str(e))\n",
-        tty = tty_dir.to_string_lossy(),
+        "import sys, json\nsys.path.insert(0, {support:?})\nfrom screen import Screen\ns = Screen({rows}, {cols})\ns.feed(open({path:?}, 'rb').read())\nprint(json.dumps(s.lines()))\ntry:\n    s.resize({rows}, {cols2})\n    print('resize ok')\nexcept NotImplementedError as e:\n    print('NotImplementedError: ' + str(e))\n",
+        support = support_dir.to_string_lossy(),
         path = bytes_path.to_string_lossy(),
         cols2 = cols - 10,
     );
@@ -747,9 +749,9 @@ fn check8_every_frame_is_synchronized_and_hides_cursor_first() {
     let Some((py, resize_note)) = python_replay(&raw, 12, 80, dir.path()) else {
         assert!(
             std::env::var_os("CI").is_none(),
-            "CI screen replay requires python3 and tests/tty/screen.py"
+            "CI screen replay requires python3 and tests/support/screen.py"
         );
-        println!("python3 or tests/tty/screen.py not available; replay skipped");
+        println!("python3 or tests/support/screen.py not available; replay skipped");
         return;
     };
     println!("frames: {frames}; screen.py resize: {resize_note}");
