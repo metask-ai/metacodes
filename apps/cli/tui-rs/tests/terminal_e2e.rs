@@ -451,6 +451,27 @@ fn answers_that_arrive_long_after_the_probe_never_reach_the_draft() {
     assert!(!opened, "the BEL that ends an answer is not Ctrl+G");
 }
 
+#[test]
+fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    assert!(
+        find(&s.raw, KITTY_PUSH).is_some(),
+        "the keyboard protocol is on"
+    );
+    let hint = |s: &Session| s.lines().iter().any(|l| l.contains("Esc again to clear"));
+    for esc in [&b"\x1b[91;5u"[..], b"\x1b[27;5;91~", b"\x1b[91;69u"] {
+        type_draft(&mut s, "keep me");
+        s.send(esc);
+        s.wait_for("esc hint", hint);
+        assert_eq!(s.draft_lines(), ["keep me"]);
+        s.send(esc);
+        s.wait_for("second esc clears", |s| s.draft_lines() == [""]);
+        s.settle(Duration::from_millis(60));
+    }
+    quit(&mut s);
+}
+
 fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     let mut s = launch(Setup {
         env,

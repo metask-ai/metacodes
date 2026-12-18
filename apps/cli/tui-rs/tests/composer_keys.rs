@@ -371,6 +371,39 @@ fn uppercase_ctrl_letter_from_caps_lock_still_clears_the_draft() {
 }
 
 #[test]
+fn a_bracket_typed_plain_or_with_alt_or_shift_is_never_taken_for_esc() {
+    use metacodes_tui::composer::normalize_key;
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::SUPER,
+    ] {
+        let key = KeyEvent::new(KeyCode::Char('['), mods);
+        assert_eq!(normalize_key(key), key, "{mods:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "a[b");
+    assert_eq!(d.state.composer.text(), "a[b");
+    for mods in [
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ] {
+        press(&mut d.state, KeyCode::Char('['), mods);
+        assert!(d.state.above_box_notice().is_none(), "{mods:?}");
+        assert_eq!(d.state.composer.text(), "a[b", "{mods:?}");
+    }
+    press(&mut d.state, KeyCode::Char('['), KeyModifiers::SHIFT);
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "a[b[");
+}
+
+#[test]
 fn alt_shift_letter_moves_by_word_like_alt_letter() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = driver(dir.path());
