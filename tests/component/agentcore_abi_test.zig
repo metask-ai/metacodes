@@ -15207,6 +15207,186 @@ test "L2 a destroy refused while a Run is active notifies no closing and leaves 
     try std.testing.expectEqual(@as(u32, 0), bg.probe.notices.load(.acquire));
 }
 
+const SKILL_BACKGROUND_CONTENT =
+    "---\nname: ForkedBackground\ndescription: Starts a background Task that calls the Host\ncontext: fork\n---\nFORK_BACKGROUND_SENTINEL";
+
+const SKILL_BACKGROUND_NAME = "forked-bg";
+
+const SkillBackgroundCase = struct {
+    host_calls: u32,
+    job_id_len: usize,
+    background_request: []u8,
+    final_request: []u8,
+};
+
+fn runSkillBackgroundHostCase(a: std.mem.Allocator, comptime via_model: bool, flags: u64) !SkillBackgroundCase {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    try writeSkillFixture(a, root, SKILL_BACKGROUND_NAME, SKILL_BACKGROUND_CONTENT);
+
+    const model_bodies = [_][]const u8{
+        teamToolSse("s1", "Skill", "{\\\"name\\\":\\\"forked-bg\\\"}"),
+        teamToolSse("t1", "Task", BACKGROUND_HOST_TASK),
+        HOST_SSE,
+        FINAL_SSE,
+    };
+    const fork_bodies = [_][]const u8{
+        teamToolSse("t1", "Task", BACKGROUND_HOST_TASK),
+        HOST_SSE,
+        FINAL_SSE,
+    };
+    const bodies: []const []const u8 = if (via_model) &model_bodies else &fork_bodies;
+    const expected_requests: usize = if (via_model) 4 else 3;
+    var server = try harness.MockServer.startCassette(bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    var probe = BackgroundHostProbe{ .api = api, .mode = .gate };
+    var host_tool = std.mem.zeroes(wire.HostToolV1);
+    host_tool.struct_size = @sizeOf(wire.HostToolV1);
+    host_tool.ctx = &probe;
+    host_tool.name = sdk.bytesView("HostEcho");
+    host_tool.description = sdk.bytesView("Echo a value through the Host");
+    host_tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}");
+    host_tool.execute = BackgroundHostProbe.host;
+    host_tool.release_result = BackgroundHostProbe.hostRelease;
+    const host_tools = [_]wire.HostToolV1{host_tool};
+    const builtin = [_]wire.BytesViewV1{sdk.bytesView("Task")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.host_tools = &host_tools;
+    runtime_config.host_tool_count = host_tools.len;
+    runtime_config.builtin_tools = &builtin;
+    runtime_config.builtin_tool_count = builtin.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(root),
+        .workspace_home = sdk.bytesView(root),
+        .workspace_epoch = sdk.bytesView("skill-background-epoch"),
+        .additional_sources = null,
+        .additional_source_count = 0,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    defer if (catalog) |handle| {
+        _ = api.skill().releaseCatalog()(handle, &diagnostic);
+    };
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&descriptor);
+    try std.testing.expectEqual(wire.STATUS_OK, api.skill().resolveCatalog()(runtime, &query, &catalog, &descriptor, &diagnostic));
+    const descriptor_bytes = try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len });
+    const ids = try extractCatalogIdentities(a, descriptor_bytes, SKILL_BACKGROUND_NAME);
+    defer a.free(ids.revision);
+    defer a.free(ids.skill_id);
+    var decoded = try DecodedSkillPolicy.init(a, descriptor_bytes);
+    defer decoded.deinit();
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_AUTO;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    const allowed = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("HostEcho") };
+    host_config.allowed_tools = &allowed;
+    host_config.allowed_tool_count = allowed.len;
+    host_config.skill_catalog = catalog;
+    host_config.skill_policy = &decoded.policy;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = BackgroundHostProbe.event;
+    callbacks.on_ui_request = BackgroundHostProbe.ui;
+    callbacks.release_response = BackgroundHostProbe.releaseUi;
+    callbacks.flags = flags;
+    var session_config = sessionCreateConfig(&host_config, "test-model");
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &session_config, &callbacks, &session, &diagnostic));
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+    probe.session = session;
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    if (via_model) {
+        try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView("PARENT delegate"), &options, &result, &diagnostic));
+    } else {
+        try std.testing.expectEqual(wire.STATUS_OK, api.session().runSkill(session, 1, sdk.bytesView(ids.skill_id), sdk.bytesView(ids.revision), sdk.bytesView(""), &options, &result, &diagnostic));
+    }
+    probe.run_returned.store(true, .release);
+
+    if ((flags & wire.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS) != 0) {
+        var waited: u32 = 0;
+        while (!probe.echo_entered.load(.acquire) and waited < 5000) : (waited += 1) core.util_time.sleepMs(1);
+        probe.release_echo.store(true, .release);
+    }
+    try awaitProviderRequests(server, expected_requests);
+
+    const background_index: usize = if (via_model) 2 else 1;
+    return .{
+        .host_calls = probe.host_calls.load(.acquire),
+        .job_id_len = probe.job_id_len,
+        .background_request = try a.dupe(u8, try requestBody(server, background_index)),
+        .final_request = try a.dupe(u8, try requestBody(server, expected_requests - 1)),
+    };
+}
+
+test "L2 a background Task sub-agent of a model-invoked Skill child calls the Session's Host tool when the flag is on, and is not offered it when off" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const on = try runSkillBackgroundHostCase(a, true, wire.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS);
+    defer a.free(on.background_request);
+    defer a.free(on.final_request);
+    try std.testing.expectEqual(@as(u32, 1), on.host_calls);
+    try std.testing.expect(on.job_id_len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, on.final_request, "host-ok") != null);
+
+    const off = try runSkillBackgroundHostCase(a, true, 0);
+    defer a.free(off.background_request);
+    defer a.free(off.final_request);
+    try std.testing.expectEqual(@as(u32, 0), off.host_calls);
+    try std.testing.expect(std.mem.indexOf(u8, off.background_request, "HostEcho") == null);
+}
+
+test "L2 a background Task sub-agent of a forked Skill child calls the Session's Host tool when the flag is on, and is not offered it when off" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const on = try runSkillBackgroundHostCase(a, false, wire.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS);
+    defer a.free(on.background_request);
+    defer a.free(on.final_request);
+    try std.testing.expectEqual(@as(u32, 1), on.host_calls);
+    try std.testing.expect(on.job_id_len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, on.final_request, "host-ok") != null);
+
+    const off = try runSkillBackgroundHostCase(a, false, 0);
+    defer a.free(off.background_request);
+    defer a.free(off.final_request);
+    try std.testing.expectEqual(@as(u32, 0), off.host_calls);
+    try std.testing.expect(std.mem.indexOf(u8, off.background_request, "HostEcho") == null);
+}
+
 test "L2 background Task sub-agent without the background Host tools flag is not offered the Host tool" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

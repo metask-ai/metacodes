@@ -613,6 +613,7 @@ pub const Environment = struct {
                 .ui_requester = null,
                 .read_state = &self.session.read_state,
                 .jobs = if (self.session.jobs) |*jobs| jobs else null,
+                .agent_jobs = if (self.session.agent_jobs) |*registry| registry else null,
                 .event_projection = .model_tool,
                 .model_override = null,
                 .project_dir = self.session.workingRoot(),

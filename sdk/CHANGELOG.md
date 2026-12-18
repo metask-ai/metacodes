@@ -18,7 +18,8 @@ empty `### Migration`.
 ### Added
 
 - A background sub-agent (`Task` or `Agent` with `run_in_background`) can call
-  the Session's Host tools. The Session's callback flag
+  the Session's Host tools, and so can one that a model-invoked Skill or a
+  forked Skill starts. The Session's callback flag
   `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4; `CALLBACK_FLAGS_ALL` is now 7)
   turns this on. Such a call's callback runs after the Run that started the
   job may have returned, with that Run's `run_id` and the job's id in the new
