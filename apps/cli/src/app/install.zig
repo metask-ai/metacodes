@@ -2296,6 +2296,50 @@ test "a file the install cannot replace is refused as such, not as a bare Access
     try testing.expectError(error.ReplaceRefused, run(arena, testing.io, newer, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer));
 }
 
+test "a .metacodes-new copy an interrupted install left beside a file does not stop the next install" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .self_check = false }, &log.writer);
+    try fixture.tmp.dir.deleteTree(testing.io, "unit");
+    const newer = try fixture.unit(arena, "0.4.0", &[_][2][]const u8{ .{ "bin/metacodes", "exe 0.4" }, unit_files[1], unit_files[2] });
+    const leftovers = [_][]const u8{ "opt/mc/bin/metacodes.metacodes-new", "opt/mc/manifest.json.metacodes-new" };
+    for (leftovers) |rel| try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "half a copy" });
+
+    const outcome = try run(arena, testing.io, newer, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer);
+    try testing.expectEqualStrings("0.4.0", outcome.version);
+    try testing.expect((try measure(arena, testing.io, prefix)).intact());
+    try testing.expectEqualStrings("exe 0.4", try read(arena, try fixture.path(arena, "opt/mc/bin/metacodes")));
+    for (leftovers) |rel| try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, rel, .{}));
+}
+
+test "a replace that fails removes the copy it staged beside the file" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .self_check = false }, &log.writer);
+    try fixture.tmp.dir.deleteTree(testing.io, "unit");
+    const newer = try fixture.unit(arena, "0.4.0", &[_][2][]const u8{ .{ "bin/metacodes", "exe 0.4" }, unit_files[1], unit_files[2] });
+    try fixture.tmp.dir.deleteFile(testing.io, "opt/mc/vendor/tinykg/tinykgd");
+    try fixture.tmp.dir.createDirPath(testing.io, "opt/mc/vendor/tinykg/tinykgd/occupied");
+
+    try testing.expectError(error.ReplaceFailed, run(arena, testing.io, newer, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer));
+    try testing.expectEqualStrings("exe 0.4", try read(arena, try fixture.path(arena, "opt/mc/bin/metacodes")));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/vendor/tinykg/tinykgd.metacodes-new", .{}));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/bin/metacodes.metacodes-new", .{}));
+}
+
 test "a marker naming the legacy root does not adopt a shared root entry it never listed (#1238)" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

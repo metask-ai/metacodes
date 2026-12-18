@@ -910,6 +910,7 @@ test "install: on Windows a file held open without delete sharing makes the inst
     const refused = install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false }, &env.log.writer);
     try testing.expectError(error.ReplaceRefused, refused);
     try testing.expect(std.mem.startsWith(u8, install.failureHint(error.ReplaceRefused), "metacodes is still running from this install, so its files cannot be replaced; close every metacodes window"));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.mem.concat(a, u8, &.{ exe, ".metacodes-new" }), .{}));
     platform.fs.close(holder);
     held = false;
     const outcome = try install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false }, &env.log.writer);
