@@ -5532,6 +5532,7 @@ const ForkExecutorContext = struct {
                 .ui_requester = null,
                 .read_state = &self.session.read_state,
                 .jobs = if (self.session.jobs) |*jobs| jobs else null,
+                .agent_jobs = if (self.session.agent_jobs) |*registry| registry else null,
                 .event_projection = switch (mode) {
                     .external_run_root => .run_root,
                     .model_tool => .model_tool,
