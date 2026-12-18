@@ -23,7 +23,11 @@ status, compatibility boundaries, and entry points are defined by
   switch. `/status` shows the new endpoint, and a new session, a renewed
   sign-in and the return from a model or effort chosen for one turn no
   longer send the model back to `/v1/messages`. A switch that fails keeps
-  the current route, says so, and is tried again before the next turn.
+  the current route, says so, and is tried again before the next turn. Line
+  mode (a pipe, `TERM=dumb`) prints the switch line at the end of the turn
+  too. A control character in a kernel notification or warning (a
+  `PushNotification` message, say) is shown as `U+FFFD` instead of reaching
+  the terminal.
 
 ## 0.18.2 — 2026-12-16
 
