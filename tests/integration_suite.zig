@@ -195,6 +195,7 @@ test {
     _ = @import("component/runner_metask_key_catalog_test.zig");
     _ = @import("component/runner_metask_session_route_test.zig");
     _ = @import("component/runner_startup_route_test.zig");
+    _ = @import("component/protocol_matrix_route_test.zig");
     _ = @import("component/runner_openrouter_listing_test.zig");
     _ = @import("component/runner_teammate_route_test.zig");
     _ = @import("component/runner_memdir_carveout_test.zig");
