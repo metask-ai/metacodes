@@ -147,6 +147,14 @@ status, compatibility boundaries, and entry points are defined by
   Skills (Chinese names included) and a lone `/` work as before, and without
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
+- **A route whose base URL ends in another protocol's endpoint is refused:**
+  where a Session runs on AgentCore (the interactive CLI, `--web`, `serve`,
+  `metacodes-tui`, `/model`), a `--base-url` or route that ends in
+  `/chat/completions`, `/responses` or `/messages` while the selected
+  protocol is another one, such as `--openai-protocol responses` with
+  `…/v1/chat/completions`, is refused with a message naming both protocols
+  instead of sending the request there. A base URL without an endpoint path
+  is used as before ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 
 ### Removed
 

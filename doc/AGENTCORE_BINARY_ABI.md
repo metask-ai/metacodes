@@ -1630,6 +1630,22 @@ from `base_url` or the model name. For OpenAI, an empty `base_url` lets the
 selected protocol choose its official endpoint; a non-empty `base_url` is the
 complete endpoint override and does not alter the selected protocol.
 
+A `base_url` whose path ends in another protocol's endpoint is refused rather
+than sent the selected protocol's bodies. The path is the part after the
+host, without its query, fragment or trailing slashes, compared ignoring
+case: `/chat/completions` is OpenAI Chat Completions, `/responses` OpenAI
+Responses, `/messages` Anthropic Messages, `:generateContent` or
+`:streamGenerateContent` Gemini GenerateContent, and `/converse` or
+`/converse-stream` Bedrock Converse. When `provider_kind_code` and
+`protocol_kind_code` select a different protocol than the one the path ends
+in, for example `OPENAI_PROTOCOL_RESPONSES` with `…/v1/chat/completions`
+or `PROVIDER_ANTHROPIC` with `…/v1/responses`, fresh creation, restore and
+`initialize` return `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` with the
+diagnostic `base_url ends in the <protocol> endpoint path, but
+provider_kind_code and protocol_kind_code select <protocol>`, and no Session
+is created. A `base_url` whose path ends in none of these, such as an origin
+or `…/v1`, is used as before.
+
 The selection holds until `session_control->set_route` replaces it. It is retained when `set_model` rebuilds the
 Provider and inherited by Skill child Providers. Restore uses the current Host
 protocol selection just as it uses the current Host provider, credential, and
@@ -4833,6 +4849,11 @@ reasoning effort stay; an effort the new provider cannot take is
 `effort_unsupported`, so a Host clears it with `set_reasoning_effort` first.
 The previous credential is erased; the result never contains a credential.
 An unknown provider or protocol is `unknown_provider` or `unknown_protocol`.
+A `base_url` that ends in another protocol's endpoint path (see
+[Provider protocol selection](#provider-protocol-selection)) is
+`invalid_base_url` with `"problem":"protocol_mismatch"` and the refused
+`base_url`; the diagnostic names both protocols, and the Session keeps its
+route.
 `auth_scheme` is how the credential is presented: `bearer`, `header:<name>`,
 `header:<name>:<prefix>` or `signed:<adapter>` (`invalid_auth_scheme`
 otherwise); absent keeps the historical `authorization: Bearer` bytes.
