@@ -676,6 +676,7 @@ pub const InheritLead = struct {
             config.dialect = route.dialect.rebind(route.model, spawn.lead_model);
             config.api_key = route.api_key;
             config.base_url = route.base_url;
+            config.web_search = route.web_search;
         }
         config.permission_mode = spawn.lead_permission_mode;
         config.reasoning_effort = if (spawn.effort) |name|
