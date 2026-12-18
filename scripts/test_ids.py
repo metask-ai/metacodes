@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 import os
 import re
@@ -23,7 +22,6 @@ SET_STATUSES = ("pass", "skip", "listed")
 ENFORCED_KINDS = ("zig", "py")
 RENAMED = Path("tests/test_ids/renamed.tsv")
 REMOVED = Path("tests/test_ids/removed.tsv")
-TTY_CASES = Path("tests/tty/cases")
 CI_WORKFLOW = "ci.yml"
 ARTIFACT = "test-ids"
 MIGRATION_LABEL = "migration"
@@ -101,23 +99,8 @@ def read_raw(raw_dir: Path) -> Tuple[IdCounts, Dict[str, Counter]]:
     return counts, sources
 
 
-def tty_cases(cases_dir: Path) -> List[Tuple[str, str]]:
-    cases = []
-    for path in sorted(cases_dir.glob("test_*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        cases.extend((node.name, path.stem) for node in tree.body
-                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"))
-    return cases
-
-
-def collect(raw_dir: Path, cases_dir: Optional[Path]) -> Tuple[IdCounts, Dict[str, Counter]]:
-    counts, sources = read_raw(raw_dir)
-    if cases_dir is not None:
-        cases = tty_cases(cases_dir)
-        for name, location in cases:
-            counts[("tty:" + name, location, "listed")] += 1
-        sources["tty-cases"] = Counter(listed=len(cases))
-    return counts, sources
+def collect(raw_dir: Path) -> Tuple[IdCounts, Dict[str, Counter]]:
+    return read_raw(raw_dir)
 
 
 def format_ids(counts: IdCounts) -> str:
@@ -481,7 +464,7 @@ def judge(head: IdCounts, base_sha: str, repository: str, enforced: bool, root: 
 
 
 def cmd_collect(args) -> int:
-    counts, sources = collect(Path(args.raw), Path(args.tty) if args.tty else None)
+    counts, sources = collect(Path(args.raw))
     text = format_ids(counts)
     if args.output:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
@@ -546,7 +529,7 @@ def cmd_run(args) -> int:
         if status:
             sys.stderr.write(f"{' '.join(command)} exited with {status}\n")
             return status
-        args.raw, args.tty, args.meta = tmp, str(ROOT / TTY_CASES), None
+        args.raw, args.meta = tmp, None
         return cmd_collect(args)
 
 
@@ -559,7 +542,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run.set_defaults(handler=cmd_run)
     collect_parser = commands.add_parser("collect", help=f"turn the records written under {IDS_DIR_ENV} into an ID list")
     collect_parser.add_argument("--raw", required=True)
-    collect_parser.add_argument("--tty")
     collect_parser.add_argument("--output")
     collect_parser.add_argument("--meta")
     collect_parser.set_defaults(handler=cmd_collect)

@@ -472,6 +472,45 @@ fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
     quit(&mut s);
 }
 
+#[test]
+fn alt_backspace_during_a_reply_deletes_a_word_and_does_not_interrupt_in_pty() {
+    let mut s = launch(Setup {
+        script: "pace auto 20000\nawait-input\nassistant one\nassistant two\nend\n",
+        ..Setup::default()
+    });
+    ready(&mut s);
+    s.send(b"go\r");
+    s.wait_for("reply running", |s| s.footer().contains("esc to interrupt"));
+    draft_after(&mut s, &[b"keep this word"], &["keep this word"]);
+    s.send(b"\x1b\x7f");
+    s.wait_for("word deleted", |s| s.draft_lines() == ["keep this"]);
+    s.settle(Duration::from_millis(300));
+    assert!(
+        s.footer().contains("esc to interrupt"),
+        "the reply goes on: {}",
+        s.footer()
+    );
+    assert_eq!(s.draft_lines(), ["keep this"]);
+    quit(&mut s);
+}
+
+#[test]
+fn esc_cr_inside_a_bracketed_paste_stays_a_line_break_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"\x1b[200~first\x1b\rsecond\x1b[201~");
+    s.wait_for("two draft lines", |s| {
+        s.draft_lines() == ["first", "second"]
+    });
+    s.settle(Duration::from_millis(300));
+    assert_eq!(
+        s.draft_lines(),
+        ["first", "second"],
+        "the paste is not sent"
+    );
+    quit(&mut s);
+}
+
 fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     let mut s = launch(Setup {
         env,

@@ -123,3 +123,10 @@ zig:state .env: a provider whose two key names disagree stays listed, and a pick
 zig:state .env: a pick whose key went away after the picker opened shows the provider's setup, not the bare error (#483)	zig:state .env: a pick whose key went away after the list was read answers with the provider's setup, not the bare error (#483)
 zig:state .env: a session that started without a key lists no provider, and /model points at /login and this install's .env (#488)	zig:state .env: a session that started without a key lists no provider, and the model routes point at this install's .env (#488)
 zig:Env.fromProcess reads METACODES_NO_KEYBOARD_ENHANCEMENT the way the REPL does	zig:Env.fromProcess takes METACODES_NO_KEYBOARD_ENHANCEMENT as set whatever its value
+py:CiChangeTest.test_the_tty_sdk_and_nightly_jobs_run_themselves	py:CiChangeTest.test_the_cli_pty_sdk_and_nightly_jobs_run_themselves
+py:CiChangeTest.test_agentcore_build_changes_select_tty	py:CiChangeTest.test_agentcore_build_changes_select_the_product_suite_and_the_cli_pty_job
+py:SuiteSelectionTest.test_documents_scripts_and_tty_cases_beside_zig_keep_the_narrowing	py:SuiteSelectionTest.test_documents_scripts_and_cli_pty_cases_beside_zig_keep_the_narrowing
+py:PackageScopeMainTest.test_replay_counts_the_suite_tests_and_tty_cases_each_commit_runs	py:PackageScopeMainTest.test_replay_counts_the_suite_tests_each_commit_runs
+py:WorkflowTest.test_both_posix_gates_and_both_tty_platforms_run_one_step_list	py:WorkflowTest.test_both_posix_gates_and_both_windows_gates_run_one_step_list
+py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_no_zig_suite_tty_or_sdk	py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_no_zig_suite_cli_pty_or_sdk
+py:RustTuiTest.test_the_screen_model_the_tty_suite_shares_runs_the_suites_the_tty_suite_and_the_tui_kernel_job	py:RustTuiTest.test_the_screen_model_runs_the_suites_and_the_tui_kernel_job

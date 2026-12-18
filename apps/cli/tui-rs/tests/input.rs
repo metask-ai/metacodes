@@ -1322,6 +1322,16 @@ fn line_feeds_in_a_paste_without_markers_fill_the_draft_and_submit_nothing() {
 }
 
 #[test]
+fn f1_during_a_reply_neither_interrupts_nor_types() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.event(key(KeyCode::F(1)));
+    assert!(d.state.is_generating(), "F1 does not interrupt the reply");
+    assert!(d.state.draft_is_empty(), "{:?}", d.state.draft_text());
+}
+
+#[test]
 fn a_single_line_paste_ending_in_a_line_feed_stays_in_the_draft() {
     let mut d = driver("");
     console_records(

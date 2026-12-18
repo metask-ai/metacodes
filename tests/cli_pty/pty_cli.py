@@ -1,0 +1,223 @@
+import atexit
+import os
+import select
+import shutil
+import signal
+import sys
+import tempfile
+import time
+
+IS_WINDOWS = sys.platform == "win32"
+if not IS_WINDOWS:
+    import fcntl
+    import struct
+    import termios
+
+WAIT_S = 20
+CHILD_EXEC_FAILED = 127
+CHILD_DRAIN_S = 0.5
+
+
+class SkipTest(Exception):
+    pass
+
+
+_CASE_DIRS = []
+
+
+def case_tmpdir(prefix):
+    path = tempfile.mkdtemp(prefix=prefix)
+    _CASE_DIRS.append(path)
+    return path
+
+
+def release_case_dirs():
+    while _CASE_DIRS:
+        shutil.rmtree(_CASE_DIRS.pop(), ignore_errors=True)
+
+
+atexit.register(release_case_dirs)
+
+
+def require_posix(reason):
+    if IS_WINDOWS:
+        raise SkipTest(reason)
+
+
+def isolated_env(base_url, env):
+    full_env = dict(os.environ)
+    full_env["METACODES_LOG"] = "*:warn"
+    full_env["METACODES_NO_PROBE"] = "1"
+    full_env["METACODES_NO_STARTUP_ANIMATION"] = "1"
+    full_env["METACODES_NO_TERMINAL_SETUP_OFFER"] = "1"
+    if base_url:
+        full_env.setdefault("METASK_API_KEY", "tty-dummy-key")
+    ephemeral_home = None
+    if not (env and env.get("HOME")):
+        ephemeral_home = case_tmpdir("cc-cli-home-")
+        full_env["HOME"] = ephemeral_home
+    full_env.pop("CODEX_HOME", None)
+    full_env["METACODES_KG_AUTOSTART"] = "0"
+    full_env["METACODES_ERROR_REPORTS"] = "off"
+    full_env["BROWSER"] = "true"
+    full_env["METACODES_TEST_HOOKS"] = "1"
+    for name, value in (env or {}).items():
+        if value is None:
+            full_env.pop(name, None)
+        else:
+            full_env[name] = value
+    if IS_WINDOWS and full_env.get("HOME"):
+        full_env["USERPROFILE"] = os.path.abspath(full_env["HOME"])
+    return full_env
+
+
+def reset_inherited_signals():
+    for sig in signal.valid_signals():
+        if sig in (signal.SIGKILL, signal.SIGSTOP):
+            continue
+        try:
+            signal.signal(sig, signal.SIG_DFL)
+        except (OSError, ValueError):
+            continue
+    signal.pthread_sigmask(signal.SIG_SETMASK, [])
+
+
+def exec_child(argv, env, cwd=None, before_exec=None):
+    program = argv[0] if argv else ""
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        if cwd:
+            os.chdir(cwd)
+        reset_inherited_signals()
+        if before_exec is not None:
+            before_exec()
+        os.execv(program, argv)
+    except BaseException as failure:
+        _exit_child(program, failure)
+
+
+def _exit_child(program, failure):
+    try:
+        os.write(2, f"cannot start {program}: {failure}\n".encode("utf-8", "replace"))
+        _drain_terminal(2)
+    finally:
+        os._exit(CHILD_EXEC_FAILED)
+
+
+def _drain_terminal(fd):
+    def ignore(signum, frame):
+        pass
+    signal.signal(signal.SIGALRM, ignore)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])
+    signal.setitimer(signal.ITIMER_REAL, CHILD_DRAIN_S)
+    try:
+        termios.tcdrain(fd)
+    except (termios.error, OSError):
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def _spawn(argv, env, cwd, before_exec, size, keep_terminal):
+    master, terminal = os.openpty()
+    if size:
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", size[0], size[1], 0, 0))
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(master)
+            os.setsid()
+            fcntl.ioctl(terminal, termios.TIOCSCTTY, 0)
+            for fd in (0, 1, 2):
+                os.dup2(terminal, fd)
+            if terminal > 2:
+                os.close(terminal)
+        except BaseException as failure:
+            _exit_child(argv[0], failure)
+        exec_child(argv, env, cwd, before_exec)
+    if not keep_terminal:
+        os.close(terminal)
+        terminal = None
+    return pid, master, terminal
+
+
+def _read(fd, wait):
+    ready, _, _ = select.select([fd], [], [], wait)
+    if not ready:
+        return None
+    try:
+        return os.read(fd, 4096)
+    except OSError:
+        return b""
+
+
+def _waiting_input(terminal):
+    found = fcntl.ioctl(terminal, termios.FIONREAD, struct.pack("i", 0))
+    return struct.unpack("i", found)[0]
+
+
+def _drive(bin_path, args, env, answers, timeout, before_exec, cwd, size, hang_up_on, keep_terminal):
+    pid, fd, terminal = _spawn([bin_path] + list(args), env, cwd, before_exec, size, keep_terminal)
+    out = b""
+    pending = list(answers)
+    deadline = time.monotonic() + timeout
+    status = None
+    killed = False
+    output_open = True
+    try:
+        while True:
+            reaped, raw = os.waitpid(pid, os.WNOHANG)
+            if reaped == pid:
+                status = raw
+                break
+            if time.monotonic() >= deadline:
+                os.kill(pid, signal.SIGKILL)
+                killed = True
+                _, status = os.waitpid(pid, 0)
+                break
+            if not output_open:
+                time.sleep(0.05)
+                continue
+            if hang_up_on is not None and hang_up_on.encode() in out:
+                os.close(fd)
+                fd = None
+                output_open = False
+                continue
+            if pending and pending[0][0].encode() in out:
+                reply = pending.pop(0)[1]
+                os.write(fd, (reply(out) if callable(reply) else reply).encode())
+            chunk = _read(fd, 0.1)
+            if chunk:
+                out += chunk
+            elif chunk == b"":
+                output_open = False
+        while output_open:
+            chunk = _read(fd, 0.5)
+            if not chunk:
+                break
+            out += chunk
+        left = _waiting_input(terminal) if terminal is not None else None
+    finally:
+        if status is None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+        if fd is not None:
+            os.close(fd)
+        if terminal is not None:
+            os.close(terminal)
+    if killed:
+        raise AssertionError(f"still running after {timeout}s, killed: {args}\n{out.decode('utf-8', 'replace')}")
+    return os.waitstatus_to_exitcode(status), out, left
+
+
+def cli(bin_path, args, env, answers, timeout=WAIT_S, before_exec=None, cwd=None, size=None, hang_up_on=None):
+    code, out, _ = _drive(bin_path, args, env, answers, timeout, before_exec, cwd, size, hang_up_on, False)
+    return code, out
+
+
+def cli_leaving_input(bin_path, args, env, answers, timeout=WAIT_S, cwd=None, size=None):
+    return _drive(bin_path, args, env, answers, timeout, None, cwd, size, None, True)

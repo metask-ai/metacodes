@@ -387,6 +387,35 @@ fn color_capability_follows_the_environment() {
 }
 
 #[test]
+fn gnu_screen_drops_an_inherited_truecolor_to_its_term_and_tmux_keeps_it() {
+    let env = |term: &str, sty: bool, tmux: bool| {
+        color::detect(&ColorEnv {
+            tty: true,
+            term: Some(term.into()),
+            colorterm: Some("truecolor".into()),
+            sty,
+            tmux,
+            ..ColorEnv::default()
+        })
+    };
+    assert_eq!(
+        env("screen-256color", false, false),
+        ColorCapability::Extended256
+    );
+    assert_eq!(
+        env("screen-256color", true, false),
+        ColorCapability::Extended256
+    );
+    assert_eq!(env("screen", false, false), ColorCapability::Basic16);
+    assert_eq!(env("screen", true, false), ColorCapability::Basic16);
+    assert_eq!(
+        env("screen-256color", false, true),
+        ColorCapability::Truecolor
+    );
+    assert_eq!(env("screen", false, true), ColorCapability::Truecolor);
+}
+
+#[test]
 fn run_end_notices_match_the_zig_wording() {
     let cases = [
         (
