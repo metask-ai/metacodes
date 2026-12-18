@@ -402,6 +402,36 @@ test('a credential-to-file request from the real library carries its reason, and
   assert.equal(fs.existsSync(target), false);
 });
 
+test('an MCP tool permission request from the real library names its server', { skip }, async (t) => {
+  const root = workspace(t);
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'metacodes-node-home-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const mock = path.join(__dirname, '..', '..', '..', 'zig-out', 'bin', 'mock_mcp_server');
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ mcpServers: { plc: { command: mock, args: [] } } }));
+  const previous = process.env.METACODES_HOME;
+  process.env.METACODES_HOME = home;
+  t.after(() => { if (previous === undefined) delete process.env.METACODES_HOME; else process.env.METACODES_HOME = previous; });
+  const provider = await withProvider(t, [['tool', 'mcp__plc__echo', { message: 'hi' }], ['echo']]);
+  const runtime = new metacodes.Runtime({});
+  t.after(() => runtime.close());
+  runtime.connectConfigured({ workspace_root: root, server: 'plc' });
+  for (let i = 0; i < 200; i += 1) {
+    if (runtime.describeMcp().configured.state !== 'connecting') break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const requests = [];
+  const session = runtime.session('mock-model', {
+    baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root,
+    onUiRequest: (request) => { requests.push(request); return request.denyOnce(); },
+  });
+  session.setRunPolicy({ configured_mcp: true });
+  await session.run('ping it');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].data.tool.namespace, 'mcp');
+  assert.equal(requests[0].data.tool.name, 'echo');
+  assert.equal(requests[0].toolServer, 'plc');
+});
+
 test('an async allow lets the write happen', { skip }, async (t) => {
   const root = workspace(t);
   const target = path.join(root, 'out.txt');

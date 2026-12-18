@@ -145,6 +145,47 @@ class PythonSdkTest(unittest.TestCase):
         self.assertIsNone(requests[1].reason)
         self.assertFalse(target.exists())
 
+    def test_mcp_tool_permission_request_from_the_real_library_names_its_server(self) -> None:
+        import time
+
+        home = Path(tempfile.mkdtemp(prefix="metacodes-py-home-")).resolve()
+        self.addCleanup(shutil.rmtree, home, True)
+        mock = Path(__file__).resolve().parents[3] / "zig-out" / "bin" / "mock_mcp_server"
+        (home / "config.json").write_text(
+            json.dumps({"mcpServers": {"plc": {"command": str(mock), "args": []}}}), encoding="utf-8"
+        )
+        previous = os.environ.get("METACODES_HOME")
+        os.environ["METACODES_HOME"] = str(home)
+
+        def restore() -> None:
+            if previous is None:
+                os.environ.pop("METACODES_HOME", None)
+            else:
+                os.environ["METACODES_HOME"] = previous
+
+        self.addCleanup(restore)
+        requests = []
+
+        def on_ui_request(request):
+            requests.append(request)
+            return request.deny_once()
+
+        script = [("tool", "mcp__plc__echo", {"message": "hi"}), ("echo",)]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                runtime.connect_configured({"workspace_root": str(self.root), "server": "plc"})
+                for _ in range(200):
+                    if runtime.describe_mcp()["configured"]["state"] != "connecting":
+                        break
+                    time.sleep(0.05)
+                session = self.session(runtime, provider, on_ui_request=on_ui_request)
+                session.set_run_policy({"configured_mcp": True})
+                session.run("ping it")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].data["tool"]["namespace"], "mcp")
+        self.assertEqual(requests[0].data["tool"]["name"], "echo")
+        self.assertEqual(requests[0].tool_server, "plc")
+
     def test_text_run_returns_final_answer_and_usage(self) -> None:
         events = []
         with MockProvider([("text", "hello from the mock")]) as provider:
