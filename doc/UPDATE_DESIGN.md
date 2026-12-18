@@ -242,8 +242,17 @@ member, `update_source`, and only a development install writes it:
 4. **Fetch `metacodes-<tag>-SHA256SUMS`** (at most 64 KiB) from the
    release's files (step 2). Parse it
    strictly: `<64 lowercase hex>  <name>` lines, no duplicate names. Select:
-   - the CLI asset `metacodes-<tag>-<target.id>.tar.gz` (`.zip` on Windows),
-     which is required;
+   - the CLI asset, which is required: `metacodes-<tag>-<target.id>.tar.xz`
+     when the sums list it (macOS and Linux releases from 0.18.3 on; Zig's
+     `std.compress.xz` unpacks it), else `metacodes-<tag>-<target.id>.tar.gz`
+     (`.zip` on Windows). The choice is made from the sums, before anything is
+     downloaded; a release keeps its `.tar.gz` for installed versions that
+     read only that one. Unpacking the `.tar.xz` peaks at about twice the
+     unpacked size in memory, because std's decoder reads a whole xz block
+     into memory (about 122 MiB for the 0.18.2 aarch64-macos unit), while
+     the `.tar.gz` is decoded as a stream in nearly constant memory. If the
+     units keep growing, give xz a size threshold or move it to a streaming
+     decoder;
    - the SDK asset, only if `<prefix>/sdk/agentcore/manifest.json` exists and
      `--no-sdk` is absent: exactly one `metask-agentcore-*-<target.id>.<ext>`
      entry. If there is none, the release carries no SDK: say so under
@@ -588,12 +597,12 @@ under the lock.
 |---|---|
 | `apps/cli/src/app/update.zig` | options, `planRelease`, `planCheckout`, orchestration. The prefix is injected, so tests need no installed executable |
 | `apps/cli/src/app/release_fetch.zig` | the curl invocations (latest tag, SHA256SUMS, archives) with their policy, the exit-code mapping, SHA256SUMS parsing and asset selection |
-| `apps/cli/src/app/unit_archive.zig` | the restricted tar.gz and zip extractor |
+| `apps/cli/src/app/unit_archive.zig` | the restricted tar.gz, tar.xz and zip extractor |
 | `packages/base/src/platform/process_scan.zig` | the scan from §6.2 on macOS, Linux and Windows, and the stop from §6.2 |
 | `apps/cli/src/app/install.zig` | `update_source` with `--release-base` and `--checkout`; make `isOlder`, the manifest readers and the `intact` measurement public |
 | `apps/cli/src/main.zig` | the subcommand, its usage text and error hints, and the new install options |
 | `scripts/install.sh`, `scripts/install.ps1` | pass `--release-base`, `--checkout` and `-ReleaseBase` to units that know them |
-| `apps/cli/src/app/archive_fixture.zig` | test-only `.tar.gz` and `.zip` writers (and raw tar headers for hard links and devices) |
+| `apps/cli/src/app/archive_fixture.zig` | test-only `.tar.gz`, `.tar.xz` (stored LZMA2 chunks) and `.zip` writers (and raw tar headers for hard links and devices) |
 | `apps/cli/tests/_harness/update_unit_probe.zig`, `apps/cli/src/install_root.zig` | the fixture unit executable of §11 and the module root that gives it the installer |
 | `apps/cli/tests/component/update_test.zig`, `tests/component/kgd_e2e_test.zig`, `tests/component/kgd_e2e_runner_test.zig` | the L2 evidence of §11 |
 | `doc/INSTALL_DESIGN.md`, `doc/API.md` (CLI surface), `doc/GETTING_STARTED.md`, `README.md`, `CHANGELOG.md` | document `update` and `update_source`; correct the §4 sentence (§6.1) |

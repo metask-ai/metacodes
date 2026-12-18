@@ -40,7 +40,7 @@ What to do:
   --uninstall         stop the install's TinyKG service, then remove the install at
                       the prefix (with the state root inside it) and its launcher;
                       an outside --state-dir root is kept
-  ARCHIVE|UNIT-DIR    a downloaded release archive (.tar.gz) or an unpacked unit
+  ARCHIVE|UNIT-DIR    a downloaded release archive (.tar.gz or .tar.xz) or an unpacked unit
 
 Where it goes:
   --prefix DIR        install directory (default ~/.local/opt/<launcher name>; with
@@ -241,6 +241,14 @@ unit_root() {
   die "$1 holds no release manifest.json"
 }
 
+tar_has_xz() {
+  tar --version 2>/dev/null </dev/null | grep -q liblzma
+}
+
+can_unpack_xz() {
+  command -v xz >/dev/null 2>&1 || tar_has_xz
+}
+
 unpack() { # <archive-or-dir> <scratch-subdir>
   if [ -d "$1" ]; then unit_root "$1"; return; fi
   [ -f "$1" ] || die "$1 does not exist"
@@ -252,9 +260,20 @@ unpack() { # <archive-or-dir> <scratch-subdir>
   mkdir -p "$work/$2"
   archive=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
   case "$archive" in
-    *.tar.gz|*.tgz) tar -xzf "$archive" -C "$work/$2" ;;
+    *.tar.gz|*.tgz)
+      tar -xzf "$archive" -C "$work/$2" || die "$1: tar could not unpack it; the file is damaged or incomplete, download it again" ;;
+    *.tar.xz|*.txz)
+      if command -v xz >/dev/null 2>&1; then
+        xz -dc "$archive" > "$work/$2.tar" || die "$1: xz could not decompress it; the file is damaged or incomplete, download it again"
+        tar -xf "$work/$2.tar" -C "$work/$2" || die "$1: tar could not unpack it; the file is damaged or incomplete, download it again"
+        rm -f "$work/$2.tar"
+      elif tar_has_xz; then
+        tar -xJf "$archive" -C "$work/$2" || die "$1: tar could not unpack it; the file is damaged or incomplete, download it again"
+      else
+        die "$1: this host cannot unpack .tar.xz (no xz command, and tar has no xz support); use the .tar.gz release archive"
+      fi ;;
     *.zip) (cd "$work/$2" && unzip -q "$archive") ;;
-    *) die "$1: expected a .tar.gz release archive" ;;
+    *) die "$1: expected a .tar.gz or .tar.xz release archive" ;;
   esac
   unit_root "$work/$2"
 }
@@ -595,7 +614,11 @@ main() {
     fi
     fetch "$base/download/$version/metacodes-$version-SHA256SUMS" "$work/SHA256SUMS" ||
       die "release $version has no metacodes-$version-SHA256SUMS at $base"
-    unit=$(download_asset "$base" "$version" "metacodes-$version-$target.tar.gz" "$work/SHA256SUMS")
+    asset="metacodes-$version-$target.tar.gz"
+    if can_unpack_xz && awk -v n="metacodes-$version-$target.tar.xz" '$2==n {found=1} END {exit !found}' "$work/SHA256SUMS"; then
+      asset="metacodes-$version-$target.tar.xz"
+    fi
+    unit=$(download_asset "$base" "$version" "$asset" "$work/SHA256SUMS")
     if [ -z "$sdk" ] && [ "$want_sdk" = 1 ]; then
       sdk_name=$(awk -v t="-$target.tar.gz" '$2 ~ /^metask-agentcore-/ && substr($2, length($2) - length(t) + 1) == t {print $2; exit}' "$work/SHA256SUMS")
       if [ -n "$sdk_name" ]; then

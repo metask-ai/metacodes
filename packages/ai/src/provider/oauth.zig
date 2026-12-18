@@ -23,6 +23,7 @@ const std = @import("std");
 const util_fs = @import("metacodes-base").util.fs;
 const sync = @import("platform").sync;
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const ids = @import("ids.zig");
 const profile_mod = @import("profile.zig");
 const json_util = @import("metacodes-base").util.json;
@@ -186,14 +187,11 @@ pub const Session = struct {
         state_root: []const u8,
         provider_id: Slug,
     ) OAuthError!Session {
-        const dir = if (std.c.getenv("METACODES_OAUTH_DIR")) |raw|
-            std.mem.span(raw)
-        else blk: {
+        const dir = if (try platform_paths.envOwned(allocator, "METACODES_OAUTH_DIR")) |override| override else blk: {
             if (state_root.len == 0) return error.NoHome;
             break :blk std.fs.path.join(allocator, &.{ state_root, "oauth" }) catch return error.OutOfMemory;
         };
-        const owned_dir = std.c.getenv("METACODES_OAUTH_DIR") == null;
-        defer if (owned_dir) allocator.free(dir);
+        defer allocator.free(dir);
 
         const path = std.fmt.allocPrint(allocator, "{s}/{s}.json", .{ dir, provider_id.slice() }) catch
             return error.OutOfMemory;

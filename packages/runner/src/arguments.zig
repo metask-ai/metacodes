@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("metacodes-internal").types;
+const platform_term = @import("metacodes-internal").platform.terminal;
 const auth = @import("metacodes-internal").core.auth;
 const check_gate = @import("metacodes-internal").core.check_gate;
 const session_id = @import("metacodes-internal").core.session_id;
@@ -90,10 +91,10 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             help.print(.short);
-            std.process.exit(0);
+            platform_term.exitProcess(0);
         } else if (std.mem.eql(u8, arg, "--help-all")) {
             help.print(.all);
-            std.process.exit(0);
+            platform_term.exitProcess(0);
         } else if (std.mem.eql(u8, arg, "--version")) {
             config.show_version = true;
         } else if (std.mem.eql(u8, arg, "--model")) {

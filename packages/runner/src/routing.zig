@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const types = @import("metacodes-internal").types;
+const platform_term = @import("metacodes-internal").platform.terminal;
 
 pub const configuration = @import("configuration.zig");
 
@@ -112,7 +113,7 @@ pub fn applyListedStartRoute(
     const startup = @import("metacodes-internal").provider.startup;
     const host = buildProviderHost(allocator) orelse {
         std.debug.print("error: provider registry initialization failed\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     defer host.destroy();
     if (listing) |listed| host.ingestMetask(listed.gateway, listed.body, listed.wires) catch |err| {
@@ -136,7 +137,7 @@ pub fn applyListedStartRoute(
         .key_region = key_region,
     }) catch {
         std.debug.print("error: out of memory while resolving the provider route\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     switch (outcome) {
         .failure => |failure| if (failure == .model_unchosen) return .{ .model_unchosen = failure.model_unchosen },
@@ -148,13 +149,13 @@ pub fn applyListedStartRoute(
 
 pub fn failNoModelChosen() noreturn {
     std.debug.print("error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.\n", .{});
-    std.process.exit(2);
+    platform_term.exitProcess(2);
 }
 
 pub fn failStartupRoute(allocator: std.mem.Allocator, failure: provider_startup.Failure) noreturn {
     const text = failure.message(allocator) catch "provider route resolution failed";
     std.debug.print("error: {s}\n", .{text});
-    std.process.exit(2);
+    platform_term.exitProcess(2);
 }
 
 pub const MetaskSearch = struct {
@@ -399,7 +400,7 @@ pub fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredD
     } else {
         std.debug.print("Pass --provider/--model to choose another route, choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ command, config_path });
     }
-    std.process.exit(2);
+    platform_term.exitProcess(2);
 }
 
 pub fn unavailableDefaultAlert(arena: std.mem.Allocator, unavailable: StoredDefault.Unavailable, instead: ?RouteInstead) ?[]const u8 {
@@ -446,7 +447,7 @@ pub fn failUnavailablePreset(allocator: std.mem.Allocator, unavailable: Unavaila
     } else {
         std.debug.print("Edit or remove the preset there, or pass --provider/--model\n", .{});
     }
-    std.process.exit(2);
+    platform_term.exitProcess(2);
 }
 
 pub fn unavailablePresetAlert(arena: std.mem.Allocator, unavailable: UnavailablePreset) ?[]const u8 {
@@ -478,7 +479,7 @@ pub fn applyStoredSelection(config: *types.Config, allocator: std.mem.Allocator,
 
     const host = buildProviderHost(allocator) orelse {
         std.debug.print("error: provider registry initialization failed\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     defer host.destroy();
     if (list) |found| host.ingestMetask(found.gateway, found.body, .messages_and_chat) catch {};
@@ -527,7 +528,7 @@ pub fn resolveStoredSelection(
 ) provider_startup.Outcome {
     return provider_startup.resolveSelection(allocator, &host.registry, selection) catch {
         std.debug.print("error: out of memory while resolving the stored provider selection\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
 }
 
@@ -651,6 +652,20 @@ pub fn baseUrlFollowsFlag(final: ?[]const u8, flag: ?[]const u8) bool {
     return url.len == base.len or url[base.len] == '/';
 }
 
+test "providerBaseUrl: a Metask base URL, named by id or by its alias anthropic, loses its endpoint suffix, another provider's is kept" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/messages"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "Metask", "http://127.0.0.1:9/v1/messages/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/chat/completions"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", providerBaseUrl(a, "deepseek", "http://127.0.0.1:9/v1/chat/completions"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", providerBaseUrl(a, null, "http://127.0.0.1:9/v1/messages"));
+}
+
 test "baseUrlFollowsFlag: an endpoint built from --base-url follows it, another provider's endpoint does not" {
     try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1", "https://relay.example/v1"));
     try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1/messages", "https://relay.example/v1/"));
@@ -768,7 +783,7 @@ pub fn presetFacts(arena: std.mem.Allocator, config: types.Config, local: *const
 
 pub fn presetFactsOutOfMemory() noreturn {
     std.debug.print("error: out of memory while reading the presets\n", .{});
-    std.process.exit(2);
+    platform_term.exitProcess(2);
 }
 
 pub fn unchosenDirectoryError(arena: std.mem.Allocator, facts: *const presets_mod.Facts) []const u8 {
@@ -804,7 +819,7 @@ pub fn applyDecidedPreset(
     };
     const host = buildProviderHost(allocator) orelse {
         std.debug.print("error: provider registry initialization failed\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     defer host.destroy();
     var outcome = presets_mod.apply(allocator, &host.registry, selection.*, config) catch presetFactsOutOfMemory();
@@ -828,7 +843,7 @@ pub fn applyDecidedPreset(
     switch (outcome) {
         .refused => |why| {
             std.debug.print("error: {s}\n", .{why.message(allocator, found.name, facts.config_path) catch "the preset cannot be applied"});
-            std.process.exit(2);
+            platform_term.exitProcess(2);
         },
         .applied => |applied| @import("metacodes-internal").util.log.info("config", "preset {s}: provider {s}", .{ found.name, applied.provider }),
     }
@@ -893,6 +908,12 @@ pub fn loadStartupMetask(slot: *?provider_oauth_mod.Session, allocator: std.mem.
     return &slot.*.?;
 }
 
+pub fn providerBaseUrl(allocator: std.mem.Allocator, profile_name: ?[]const u8, base_url: []const u8) []const u8 {
+    const name = profile_name orelse return base_url;
+    if (!std.ascii.eqlIgnoreCase(name, "metask") and !providerIsMetask(allocator, name)) return base_url;
+    return metaskEndpointBase(base_url);
+}
+
 pub fn metaskEndpointBase(endpoint: []const u8) []const u8 {
     const url = std.mem.trimEnd(u8, endpoint, "/");
     for ([_][]const u8{ "/v1/messages", "/v1/chat/completions" }) |suffix| {
@@ -906,7 +927,7 @@ pub fn applyMetaskWire(config: *types.Config, allocator: std.mem.Allocator, comm
     if (!std.ascii.eqlIgnoreCase(name, "metask") or !config.openai_protocol_explicit) return;
     const current = config.base_url orelse {
         std.debug.print("error: Metask gateway route has no endpoint; run `{s} login --provider metask`\n", .{command_name(allocator)});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     const origin = metask_listing.gatewayOrigin(current) orelse current;
     config.base_url = try std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{origin});

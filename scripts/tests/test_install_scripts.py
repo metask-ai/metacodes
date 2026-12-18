@@ -457,6 +457,98 @@ class InstallShTest(unittest.TestCase):
                 self.assertTrue(mirror.served(f"/download/0.8.0/metacodes-0.8.0-{target}.tar.gz"))
                 self.assertIsNotNone(argv)
 
+    def tar_reporting(self, version_line):
+        host = self.host("Linux", "x86_64")
+        (host / "tar").write_text(
+            f'#!/bin/sh\nif [ "$1" = --version ]; then echo "{version_line}"; exit 0; fi\nexec {shutil.which("tar")} "$@"\n',
+            encoding="utf-8",
+        )
+        (host / "tar").chmod(0o755)
+        return host
+
+    def test_a_release_with_a_tar_xz_is_taken_as_tar_xz_where_xz_unpacks_and_as_tar_gz_elsewhere(self):
+        real_tar = subprocess.run(["tar", "--version"], capture_output=True, text=True, check=False).stdout
+        cases = [("no xz, tar without liblzma", "tar (GNU tar) 1.35", False, "tar.gz")]
+        if shutil.which("xz"):
+            cases.append(("an xz command", "tar (GNU tar) 1.35", True, "tar.xz"))
+        if "liblzma" in real_tar:
+            cases.append(("no xz, a tar built with liblzma", real_tar.splitlines()[0], False, "tar.xz"))
+        for label, version_line, keep_xz, picked in cases:
+            with self.subTest(label), ReleaseMirror(self, "0.8.0", "x86_64-linux-gnu", True, xz=True) as mirror:
+                host = self.tar_reporting(version_line)
+                env = {} if keep_xz else {"PATH": f"{host}{os.pathsep}{self.path_without('xz')}"}
+                code, err, argv = self.install(None, self.prefix(None), "--release-base", mirror.base, "--version", "0.8.0",
+                                               host=host, env=env)
+                self.assertEqual(code, 0, err)
+                self.assertIsNotNone(argv)
+                other = "tar.gz" if picked == "tar.xz" else "tar.xz"
+                self.assertTrue(mirror.served(f"/download/0.8.0/metacodes-0.8.0-x86_64-linux-gnu.{picked}"), mirror.requests)
+                self.assertFalse(mirror.served(f"/download/0.8.0/metacodes-0.8.0-x86_64-linux-gnu.{other}"), mirror.requests)
+
+    def test_a_tar_xz_named_on_the_command_line_installs(self):
+        if not shutil.which("xz"):
+            self.skipTest("no xz command on this host")
+        unit = self.unit("0.8.0", True, sources=True)
+        archive = self.tmp / "metacodes-0.8.0-x86_64-linux-gnu.tar.xz"
+        with tarfile.open(archive, "w:xz") as tar:
+            tar.add(unit, arcname="metacodes-0.8.0-x86_64-linux-gnu")
+        code, err, argv = self.install(archive, self.prefix(None))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(argv[:4], ["install", "--prefix", str(self.tmp / "opt" / "metacodes"), "--upgrade"])
+
+    def test_a_tar_xz_on_a_host_that_cannot_unpack_it_is_refused_in_plain_words(self):
+        unit = self.unit("0.8.0", True, sources=True)
+        archive = self.tmp / "metacodes-0.8.0-x86_64-linux-gnu.tar.xz"
+        with tarfile.open(archive, "w:xz") as tar:
+            tar.add(unit, arcname="metacodes-0.8.0-x86_64-linux-gnu")
+        host = self.tar_reporting("tar (GNU tar) 1.35")
+        code, err, argv = self.install(archive, self.prefix(None), host=host,
+                                       env={"PATH": f"{host}{os.pathsep}{self.path_without('xz')}"})
+        self.assertNotEqual(code, 0)
+        self.assertIn("cannot unpack .tar.xz", err)
+        self.assertIsNone(argv)
+
+    def failing_after(self, tool, real_argv_prefix):
+        host = Path(tempfile.mkdtemp(dir=self.tmp, prefix="failing-"))
+        real = shutil.which(tool)
+        (host / tool).write_text(
+            f'#!/bin/sh\nif [ "$1" = {real_argv_prefix} ]; then {real} "$@"; exit 1; fi\nexec {real} "$@"\n',
+            encoding="utf-8",
+        )
+        (host / tool).chmod(0o755)
+        return host
+
+    def shells_with_bash(self):
+        shells = posix_shells()
+        if not any(os.path.basename(os.path.realpath(shell)) == "bash" for shell in shells) and shutil.which("bash"):
+            shells.append(shutil.which("bash"))
+        return shells
+
+    def test_an_xz_that_fails_stops_the_install_in_every_shell(self):
+        if not shutil.which("xz"):
+            self.skipTest("no xz command on this host")
+        unit = self.unit("0.8.0", True, sources=True)
+        archive = self.tmp / "metacodes-0.8.0-x86_64-linux-gnu.tar.xz"
+        with tarfile.open(archive, "w:xz") as tar:
+            tar.add(unit, arcname="metacodes-0.8.0-x86_64-linux-gnu")
+        host = self.failing_after("xz", "-dc")
+        for shell in self.shells_with_bash():
+            with self.subTest(shell=shell):
+                code, err, argv = self.install(archive, self.prefix(None), shell=shell, host=host)
+                self.assertNotEqual(code, 0)
+                self.assertIn("could not decompress it", err)
+                self.assertIsNone(argv)
+
+    def test_a_tar_that_fails_on_a_tar_gz_stops_the_install_in_every_shell(self):
+        archive = self.archive(self.unit("0.8.0", True, sources=True), "metacodes-0.8.0-x86_64-linux-gnu")
+        host = self.failing_after("tar", "-xzf")
+        for shell in self.shells_with_bash():
+            with self.subTest(shell=shell):
+                code, err, argv = self.install(archive, self.prefix(None), shell=shell, host=host)
+                self.assertNotEqual(code, 0)
+                self.assertIn("could not unpack it", err)
+                self.assertIsNone(argv)
+
     def test_a_host_without_a_release_is_refused_before_any_download(self):
         for system, machine in (("Linux", "riscv64"), ("Linux", "armv7l"), ("FreeBSD", "amd64")):
             with self.subTest(system=system, machine=machine), \
@@ -982,20 +1074,21 @@ class ReleaseMirror:
     `tag/<version>`, and `download/<version>/` holds the release's
     SHA256SUMS and the target's archive of a stand-in unit."""
 
-    def __init__(self, test, version, target, sources):
+    def __init__(self, test, version, target, sources, xz=False):
         root_name = f"metacodes-{version}-{target}"
         staging = Path(tempfile.mkdtemp(dir=test.tmp, prefix="mirror-"))
         unit = test.unit(version, True, sources=sources, parent=staging)
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-            archive.add(str(unit), arcname=root_name)
-        asset = f"{root_name}.tar.gz"
-        data = buffer.getvalue()
-        sums = f"{hashlib.sha256(data).hexdigest()}  {asset}\n".encode()
-        self.files = {
-            f"/r/download/{version}/{asset}": data,
-            f"/r/download/{version}/metacodes-{version}-SHA256SUMS": sums,
-        }
+        self.files = {}
+        sums = b""
+        for compression in ("gz", "xz") if xz else ("gz",):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode=f"w:{compression}") as archive:
+                archive.add(str(unit), arcname=root_name)
+            asset = f"{root_name}.tar.{compression}"
+            data = buffer.getvalue()
+            sums += f"{hashlib.sha256(data).hexdigest()}  {asset}\n".encode()
+            self.files[f"/r/download/{version}/{asset}"] = data
+        self.files[f"/r/download/{version}/metacodes-{version}-SHA256SUMS"] = sums
         self.version = version
         self.requests = []
 

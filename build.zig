@@ -2629,6 +2629,8 @@ pub fn build(b: *std.Build) void {
     const bench_consumer_contract_test_cmd = checks_outputs.bench_consumer_contract_test_cmd;
     const model_name_test_cmd = checks_outputs.model_name_test_cmd;
     const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
+    const exit_console_restore_test_cmd = checks_outputs.exit_console_restore_test_cmd;
+    const windows_path_env_test_cmd = checks_outputs.windows_path_env_test_cmd;
     const gate_fmt = b.addFmt(.{ .paths = &.{ "build.zig", "build", "src", "apps", "packages", "tests" }, .check = true });
     const gate_coverage = if (@import("builtin").os.tag == .windows)
         b.addSystemCommand(&.{ "cmd", "/C", "echo scripts/test_coverage_audit.sh is bash-only; skipped on Windows" })
@@ -2674,6 +2676,8 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&bench_consumer_contract_test_cmd.step);
     gate_static_step.dependOn(&model_name_test_cmd.step);
     gate_static_step.dependOn(&test_ids_check_cmd.step);
+    gate_static_step.dependOn(&exit_console_restore_test_cmd.step);
+    gate_static_step.dependOn(&windows_path_env_test_cmd.step);
     gate_static_step.dependOn(&gate_diff_check.step);
     const gate_lint = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
