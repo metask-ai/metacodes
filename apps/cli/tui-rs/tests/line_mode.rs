@@ -1007,3 +1007,43 @@ fn teamwork_without_its_preview_still_reports_it_is_off_in_line_mode() {
     );
     assert!(!out.contains("full-screen"), "{out}");
 }
+
+#[test]
+fn memory_edit_in_line_mode_names_the_agents_md_a_project_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("proj");
+    let state_root = dir.path().join("state");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&state_root).unwrap();
+    std::fs::write(cwd.join("AGENTS.md"), "agents").unwrap();
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    state.info.cwd = cwd.display().to_string();
+    state.state_root = Some(state_root);
+    let mut out = Vec::new();
+    let mut reader = std::io::Cursor::new(b"/memory edit project\n".to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 1000)
+        .run(&mut reader, &mut out, &mut recv)
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains(&format!(
+            "Edit the file directly: {}",
+            cwd.join("AGENTS.md").display()
+        )),
+        "{out:?}"
+    );
+    assert!(!out.contains("CLAUDE.md"), "{out:?}");
+}

@@ -350,6 +350,7 @@ fn full_screen_only(state: &UiState, line: &str) -> Option<String> {
             let home = crate::kernel::home_dir();
             let path = crate::commands::memory::edit_target(
                 home.as_deref(),
+                state.state_root.as_deref(),
                 &state.info.cwd,
                 crate::commands::trim_line(slot),
             )

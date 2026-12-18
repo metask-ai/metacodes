@@ -38,6 +38,22 @@ status, compatibility boundaries, and entry points are defined by
   multi-line paste whose lines are Chinese no longer submits part of itself:
   the Enter that ended a line could arrive after the paste had already been
   flushed and send the lines before it to the model.
+- **`/init` asks for a CLAUDE.md written for metacodes:** the instructions
+  `/init` gives the model named another product as the reader of the file and
+  in the header it puts at the top of the file. They now name metacodes, in
+  `metacodes-tui`, the built-in interface, `metacodes --web` and
+  `metacodes serve`.
+- **`/memory` in `metacodes-tui` lists the instruction files the session
+  loads:** it used to list only `CLAUDE.md` and `CLAUDE.local.md` in the
+  working directory and `~/.claude/CLAUDE.md`, and marked `CLAUDE.md` as new
+  in a project that keeps its instructions in `AGENTS.md`. It now lists every
+  file the session reads, in the order it reads them: `~/.claude/CLAUDE.md`
+  and `AGENTS.md` in the state directory, then `CLAUDE.md`,
+  `.claude/CLAUDE.md`, `AGENTS.md` and `.metacodes/AGENTS.md` in each
+  directory from the root down to the working directory, then
+  `CLAUDE.local.md` in each of them. `/memory edit project` and
+  `/memory edit user` open the file that is there, such as `AGENTS.md`, and
+  create `CLAUDE.md` only when there is none.
 - **`metacodes-tui` takes Ctrl+[ as Esc in terminals that report keys
   with the Kitty keyboard protocol or xterm's modified-key form:** in such a
   terminal Ctrl+[ arrives as `CSI 91;5u` or `CSI 27;5;91~` and did nothing,
