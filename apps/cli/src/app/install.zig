@@ -1954,7 +1954,7 @@ fn sdkWithLibrary(fixture: *Fixture, arena: std.mem.Allocator) ![]const u8 {
 
 fn sdkComplete(fixture: *Fixture, arena: std.mem.Allocator) !void {
     for ([_][]const u8{ "lib/libagentcore.a", "lib/metask_agentcore.dll", "include/metask/agentcore.h", "manifest.json" }) |rel| {
-        try fixture.tmp.dir.access(testing.io, try std.fs.path.join(arena, &.{ "opt/mc/sdk/agentcore", rel }), .{});
+        try fixture.tmp.dir.access(testing.io, try std.fmt.allocPrint(arena, "opt/mc/sdk/agentcore/{s}", .{rel}), .{});
     }
 }
 
