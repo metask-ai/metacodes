@@ -48,6 +48,25 @@ empty `### Migration`.
   AgentCore SDK an earlier install left in `<prefix>/sdk/agentcore`, unless a
   link or a running process uses it. The Node and Python SDKs' "library not
   found" error says how to install it again.
+- Sub-agents (`Task`, `Agent`, `TaskBatch`, in the foreground and in the
+  background) use the `web_search` backend `set_route` gives a Session: on
+  any route they offer `WebSearch` and search at the backend with its key, or
+  with the route's credential when it has none. A backend without `model`
+  searches with the sub-agent's `model` override when it has one, otherwise
+  with the Session's model. A sub-agent takes the backend in force when it
+  starts; `set_route` is refused while one runs, so the backend never changes
+  under it. Before, a sub-agent on an OpenAI, Gemini or Bedrock route had no
+  `WebSearch`, and one on an Anthropic route searched on the route itself.
+  Zig embedders: `AgentJobRegistry.makeProviderFor(model_override)`,
+  `AgentJobRegistry.web_search_backend` and
+  `types.WebSearchRoute.Backend.follows_model` are new.
+
+### Fixed
+
+- A teammate a Zig `SessionHost` opens through `InheritLead` now takes its
+  lead's `WebSearch` search backend with the lead's route (`Route.web_search`),
+  so its searches go to that backend with the backend's model and key. A
+  member of a lead without a backend still has none.
 
 - A Bash or Monitor call that reads a stored password no longer asks in full
   access (`bypassPermissions`), and its output is hidden. The commands are
@@ -100,6 +119,18 @@ empty `### Migration`.
   an AgentCore bundle of its own, or reinstalls the SDK with
   `scripts/install.sh --sdk <AgentCore bundle>` and updates with
   `metacodes update --no-sdk`.
+- ABI revision 36. The fixed size of `metask_agentcore_run_context_v1` stays 56
+  bytes, but its last 16 bytes were `reserved[2]` and are now the `job_id`
+  `bytes_view`. Rebuild against the revision-36 header, bindings and SDK; a
+  revision-35 library is refused at discovery.
+- A background sub-agent's tool list changes when the Session lacks
+  `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS`: the Host tools are left out, so the
+  provider requests of a background sub-agent carry different bytes than before.
+  A Host that wants them back sets the flag. Zig, C and Rust set it in
+  `SessionCallbacksV1.flags`. Python (`background_host_tools=False` to opt out)
+  and Node (`backgroundHostTools: false`) set it by default.
+- A Host tool that checks `RunContextV1` for identity must accept a non-empty
+  `job_id` (a background sub-agent's call); an empty one is the Run's own path.
 - Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
 - ABI revision 36. The fixed size of `metask_agentcore_run_context_v1` stays 56
   bytes, but its last 16 bytes were `reserved[2]` and are now the `job_id`

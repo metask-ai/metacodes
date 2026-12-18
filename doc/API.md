@@ -141,6 +141,15 @@ on this setting.
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
+AgentCore ABI revision 36 adds `RunContextV1.job_id`, set only on a Host tool
+call made by a background sub-agent, and the Session callback flag
+`CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4). With the flag off, a background
+sub-agent is not offered the Host tools; Python and Node default it on. A
+`destroy` or `stop_all` that finds a background job starting or running sends
+the Host a closing notice (`background_host_calls_closing`) before it joins the
+job threads. The wire rules, the notice's thread, and the one exception (a
+rejected notice does not fail `destroy`) are in
+[doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md), the sub-agents section.
 AgentCore ABI revision 36 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
@@ -2390,7 +2399,7 @@ leaving every Host to rebuild them:
   journal never carries the search backend's key either. Later
   `set_model` names resolve for the new provider kind, and a teammate the
   Session spawns afterwards runs on its route (`TeammateSpawn.lead_route`,
-  which `InheritLead` applies).
+  which `InheritLead` applies), search backend included.
 - Every kernel event, host event (`user_message`, `run_done`,
   `command_result`, `message_rejected`, `session_poisoned`, `run_resumed`)
   and UI request lands in the Session's `journal` as a wire line;

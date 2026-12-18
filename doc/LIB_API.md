@@ -418,7 +418,11 @@ provider 的 Session（OpenAI Chat Completions、Responses、Gemini、Bedrock �
 `switch` 的嵌入方要为这五个错误补分支，用 `else` 分支的不受影响；C ABI 不变。自带 key 而不写 `auth_scheme` 时，按 Messages
 client 的缺省方式（`authorization: Bearer`）发送。后端随路由一起替换：不带 `web_search` 的
 `setRoute` 会清除它，自带的 key 在替换和销毁时清零；`webSearchBackend()` 返回当前配置（借用）。
-后端不进 checkpoint 和 transcript。子代理暂不使用后端：Anthropic 主路由配了后端时，子代理仍在 Anthropic 路由本身上搜索；其他路由上子代理没有 `WebSearch`。两种情况都在后续一起补上。
+后端不进 checkpoint 和 transcript。子代理（`Task`、`Agent`、`TaskBatch`，前台和后台）用同一个后端：
+配了后端时，任何路由上的子代理都提供 `WebSearch`，搜索发到后端，用后端的 key，后端没有 key 时用路由的凭据；
+后端没写 `model` 时用子代理自己的模型（有 `model` 覆盖时用覆盖的模型，否则用 Session 的）。子代理在启动时取当时的后端；
+有子代理在跑时 `setRoute` 返回 `error.SessionBusy`，不带 `web_search` 的 `setRoute` 之后启动的子代理没有后端。
+`SessionHost` 经 `InheritLead` 打开的成员随 lead 的路由（`TeammateSpawn.lead_route`）一起拿到 lead 的后端；lead 的路由没有后端时，成员也没有。
 
 ### Session 范围的权限与 transcript 持久化
 
