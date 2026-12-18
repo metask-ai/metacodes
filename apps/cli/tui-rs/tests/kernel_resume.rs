@@ -709,3 +709,97 @@ fn oversized_or_unreadable_goal_json_is_not_unlinked_without_clear() {
         }
     });
 }
+
+#[test]
+fn resumed_session_replays_shell_records_and_thinking_summaries_cleanly() {
+    use metacodes_tui::app::run::Pending;
+    use metacodes_tui::app::run::RunOptions;
+    use metacodes_tui::app::run::apply_all;
+    use metacodes_tui::app::run::prepare_state;
+    use metacodes_tui::app::settings::CliPermissions;
+    use metacodes_tui::app::startup::SuggestionGit;
+    use metacodes_tui::transcript::CellKind;
+
+    fn replayed(cells: &[metacodes_tui::transcript::Cell]) -> Vec<(CellKind, String)> {
+        let from = cells
+            .iter()
+            .position(|c| c.kind == CellKind::User)
+            .expect("a replayed prompt");
+        cells[from..]
+            .iter()
+            .map(|c| (c.kind, c.text.clone()))
+            .collect()
+    }
+
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Thinking(
+            "weighing the demo".into(),
+            "Final **answer** here.".into(),
+        )]);
+        let options = RunOptions {
+            auto_interval: None,
+            probe_kitty: false,
+            debug_keys: false,
+            verbose: false,
+            state_dir: None,
+            sessions_dir: None,
+            state_root: Some(sandbox.state.clone()),
+            preview: 0,
+            no_theme: true,
+            cli_permissions: CliPermissions::default(),
+            add_dirs: Vec::new(),
+            newline: None,
+            first_choice_allowed: false,
+            recovered: None,
+        };
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.new_session_id = Some(SESSION_ID.into());
+        let mut first = RealKernel::start(cfg, sink).expect("start first");
+        first.run_shell("echo SHELL_IN_SESSION").expect("run_shell");
+        first.run_input("explain demo").expect("run");
+        let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed, "{:#?}", inbox.seen);
+        drop(first);
+
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.resume_session_id = Some(SESSION_ID.into());
+        let mut second = RealKernel::start(cfg, sink).expect("resume startup");
+        let saved = second.saved_messages().len();
+        let mut state = prepare_state(&mut second, &options, 100, 30, &mut SuggestionGit::off());
+        let summary = format!("Resumed session ({saved} messages). Continue by sending a message.");
+        let expected = vec![
+            (CellKind::User, "!echo SHELL_IN_SESSION".to_string()),
+            (CellKind::CommandResult, "SHELL_IN_SESSION".to_string()),
+            (CellKind::User, "explain demo".to_string()),
+            (CellKind::Thinking, "✻ Thought".to_string()),
+            (CellKind::Assistant, "Final **answer** here.".to_string()),
+            (CellKind::Notice, summary.clone()),
+        ];
+        assert_eq!(replayed(state.transcript.cells()), expected);
+        let rows = state.transcript.plain_lines(100).join("\n");
+        assert!(rows.contains("❯ !echo SHELL_IN_SESSION"), "{rows}");
+        assert!(rows.contains("⎿  SHELL_IN_SESSION"), "{rows}");
+        assert!(rows.contains("✻ Thought"), "{rows}");
+        assert!(!rows.contains("bash-result"), "{rows}");
+        assert!(!rows.contains("[shell]"), "{rows}");
+        assert!(!rows.contains("weighing the demo"), "{rows}");
+
+        let mut pending = Pending::default();
+        let fx = metacodes_tui::app::submit(&mut state, "/clear".into());
+        apply_all(&mut state, fx, &mut second, &mut pending);
+        let fx = metacodes_tui::app::submit(&mut state, format!("/resume {SESSION_ID}"));
+        apply_all(&mut state, fx, &mut second, &mut pending);
+        let mut expected = expected;
+        expected.pop();
+        expected.push((CellKind::User, format!("/resume {SESSION_ID}")));
+        expected.push((CellKind::CommandResult, summary));
+        assert_eq!(replayed(state.transcript.cells()), expected);
+    });
+}

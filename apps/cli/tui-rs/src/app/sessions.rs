@@ -121,10 +121,7 @@ pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Ve
     state.echo_user(line);
     state.transcript.push(
         CellKind::CommandResult,
-        &format!(
-            "Resumed session ({} messages). Continue by sending a message.",
-            messages.len()
-        ),
+        &super::resumed_summary(messages.len()),
     );
     state.transcript.scroll_to_bottom();
     let mut fx = super::feedback::new_session(state);

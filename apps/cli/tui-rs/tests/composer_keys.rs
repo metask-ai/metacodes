@@ -529,19 +529,39 @@ fn ctrl_delete_deletes_a_word_forward() {
 }
 
 #[test]
-fn backslash_enter_mid_line_turns_the_backslash_into_a_line_break() {
+fn backslash_enter_mid_line_keeps_the_backslash_and_submits() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = driver(dir.path());
     type_str(&mut d.state, "C:\\dir");
     press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
     press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
     press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
-    tap(&mut d.state, KeyCode::Enter);
-    assert_eq!(
-        d.state.composer.text(),
-        "C:\ndir",
-        "the backslash before the cursor should become a line break, not submit"
-    );
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx).as_deref(), Some("C:\\dir"));
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn backslash_enter_at_the_end_of_an_inner_line_continues_only_that_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    paste(&mut d.state, "one\\\ntwo");
+    settle(&mut d.state);
+    tap(&mut d.state, KeyCode::Up);
+    press(&mut d.state, KeyCode::End, KeyModifiers::NONE);
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx), None);
+    assert_eq!(d.state.composer.text(), "one\n\ntwo");
+}
+
+#[test]
+fn ctrl_j_after_a_mid_line_backslash_keeps_the_backslash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "a\\b");
+    press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
+    press(&mut d.state, KeyCode::Char('j'), KeyModifiers::CONTROL);
+    assert_eq!(d.state.composer.text(), "a\\\nb");
 }
 
 #[test]

@@ -12,6 +12,10 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`metacodes-tui` continues a line only on a `\` at its end:** Enter
+  right after a `\` at the end of a line still starts a new line and drops
+  the `\`, but a `\` in the middle of a line, as in `C:\dir` with the cursor
+  after the `\`, now stays as typed and Enter sends the prompt.
 - **`metacodes-tui` sends a `/` line that names no command or Skill to the
   model:** a line such as `/你帮我查看一下这个电脑上有什么skill` or
   `/modle hello` used to stop at `Unknown command`. It now goes to the model
@@ -21,6 +25,29 @@ status, compatibility boundaries, and entry points are defined by
   Skills (Chinese names included) and a lone `/` work as before, and without
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
+
+### Fixed
+
+- **A session resumed in `metacodes-tui` shows its shell commands and
+  thinking:** `--resume <id>` and `/resume <id>` replayed a recorded `!cmd`
+  as `[shell] $ <cmd>` followed by its raw `metacodes.bash-result.v2` JSON
+  and left out the model's thinking. A `!cmd` now shows as `❯ !<cmd>` with
+  its output under it, and thinking as a dim `✻ Thought`. `--resume` also
+  writes the conversation under the startup notices instead of above them
+  and ends it with `Resumed session (<n> messages). Continue by sending a
+  message.`, as `/resume` does.
+- **A slash command followed by a line break runs as that command in
+  `metacodes-tui`:** the command name ends at any space, tab or line break,
+  so `/status` with `extra` on the next line answers `/status takes no
+  arguments` and `/bug` with a description on the next line files it,
+  instead of going to the model as a message.
+- **`metacodes-tui` without the full screen (piped input or `TERM=dumb`)**
+  prints `Goodbye!` once on `/exit` instead of twice, and `/model` without a
+  model id, `/login`, `/transcript` and `/memory edit <slot>` say what to
+  use instead (`/model use <model-id>` or `--model`, `metacodes login`, the
+  file's path) instead of printing nothing.
+- **`/cost` in `metacodes-tui` shows `Model: not set`** when no model is set
+  up, instead of an empty value.
 
 ## 0.18.2 — 2026-12-16
 

@@ -641,3 +641,68 @@ fn an_interrupt_left_over_from_a_finished_turn_does_not_end_the_next_prompt() {
     feed.send(fed(b"next\n")).unwrap();
     assert_eq!(input.next_line().unwrap(), lines::Line::Text("next".into()));
 }
+
+#[test]
+fn interactive_only_commands_report_clear_guidance_in_line_mode() {
+    let (out, inputs) = line_mode(
+        "",
+        "/model\n/model son\n/login\n/login metask\n/transcript\n/memory edit project\n/exit\n",
+    );
+    let body = out.strip_prefix(lines::PLAIN_BANNER).unwrap_or(&out);
+    assert!(inputs.is_empty(), "{inputs:?}");
+    assert_eq!(
+        body.matches("/model needs the full-screen interface")
+            .count(),
+        2,
+        "{body}"
+    );
+    assert!(body.contains("/model use <model-id>"), "{body}");
+    assert_eq!(
+        body.matches("/login needs the full-screen interface")
+            .count(),
+        2,
+        "{body}"
+    );
+    assert!(body.contains("metacodes login"), "{body}");
+    assert!(
+        body.contains("/transcript needs the full-screen interface"),
+        "{body}"
+    );
+    assert!(
+        body.contains("/memory edit needs the full-screen interface"),
+        "{body}"
+    );
+    assert!(body.contains("CLAUDE.md"), "{body}");
+    assert_eq!(body.matches("Goodbye!").count(), 1, "{body}");
+    assert!(body.ends_with("> Goodbye!\n"), "{body}");
+    for prompt in body.split("> ").skip(1).take(6) {
+        assert!(
+            !prompt.trim().is_empty(),
+            "a command printed nothing:\n{body}"
+        );
+    }
+}
+
+#[test]
+fn exit_and_bare_exit_say_goodbye_once_in_line_mode() {
+    for input in ["/exit\n", "exit\n", "/model use\n/exit\n"] {
+        let (out, _) = line_mode("", input);
+        assert_eq!(out.matches("Goodbye!").count(), 1, "{input:?}: {out}");
+        assert!(out.ends_with("> Goodbye!\n"), "{input:?}: {out}");
+    }
+}
+
+#[test]
+fn line_mode_still_runs_the_non_interactive_forms_of_those_commands() {
+    let (out, _) = line_mode(
+        "",
+        "/model help\n/login --bogus\n/memory edit nowhere\n/exit\n",
+    );
+    assert!(out.contains("/model use <model> "), "{out}");
+    assert!(out.contains("Unknown /login argument '--bogus'"), "{out}");
+    assert!(
+        out.contains("usage: /memory edit <user|project|local>"),
+        "{out}"
+    );
+    assert!(!out.contains("full-screen"), "{out}");
+}

@@ -299,7 +299,7 @@ impl Composer {
         }
         let _ = self.paste_burst.take_newline(now);
         let before = self.snapshot();
-        if self.backslash_before_cursor() {
+        if self.backslash_ends_cursor_line() {
             let cursor = self.textarea.cursor();
             self.textarea.replace_range(cursor - 1..cursor, "");
         }
@@ -307,9 +307,10 @@ impl Composer {
         self.record(before, false);
     }
 
-    fn backslash_before_cursor(&self) -> bool {
+    fn backslash_ends_cursor_line(&self) -> bool {
         let cursor = self.textarea.cursor();
-        cursor > 0 && self.textarea.text().as_bytes()[cursor - 1] == b'\\'
+        let bytes = self.textarea.text().as_bytes();
+        cursor > 0 && bytes[cursor - 1] == b'\\' && bytes.get(cursor).is_none_or(|&b| b == b'\n')
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> ComposerAction {
@@ -405,7 +406,7 @@ impl Composer {
     }
 
     fn submit_draft(&mut self) -> ComposerAction {
-        if self.backslash_before_cursor() {
+        if self.backslash_ends_cursor_line() {
             let cursor = self.textarea.cursor();
             self.textarea.replace_range(cursor - 1..cursor, "\n");
             return ComposerAction::None;

@@ -1408,3 +1408,186 @@ fn the_wheel_scrolls_the_open_viewer_and_leaves_the_transcript_where_it_was() {
     d.event(wheel(MouseEventKind::ScrollUp));
     assert_eq!(d.state.transcript.top_index(80, body), anchored - 1);
 }
+
+#[test]
+fn a_slash_command_followed_by_a_newline_parses_its_verb_instead_of_sending_a_prompt() {
+    use metacodes_tui::app::feedback;
+    let mut d = driver("");
+    d.event(Event::Paste("/status".into()));
+    d.event(ctrl('j'));
+    d.event(Event::Paste("extra".into()));
+    d.event(key(KeyCode::Enter));
+    assert_eq!(last(&d).1, "/status takes no arguments");
+    assert!(d.kernel.inputs.is_empty(), "{:?}", d.kernel.inputs);
+
+    d.event(Event::Paste("/bug".into()));
+    d.event(ctrl('j'));
+    d.event(Event::Paste("details".into()));
+    d.event(key(KeyCode::Enter));
+    assert!(d.kernel.inputs.is_empty(), "{:?}", d.kernel.inputs);
+    assert_eq!(
+        d.state
+            .feedback
+            .flow
+            .as_ref()
+            .map(|f| f.description.as_str()),
+        Some("details")
+    );
+    assert_eq!(last(&d).1, feedback::ASK_ATTACH);
+    send(&mut d, "/cancel");
+    assert!(!feedback::active(&d.state));
+
+    send(&mut d, "/help\r\nme");
+    assert_eq!(last(&d).1, "/help takes no arguments");
+    assert!(d.state.help_dialog.is_none());
+    assert!(d.kernel.inputs.is_empty(), "{:?}", d.kernel.inputs);
+}
+
+#[test]
+fn cost_without_active_model_names_not_set_and_unknown_rate() {
+    let mut d = driver("");
+    d.state.set_unbound(Some("No model is set up.".into()));
+    send(&mut d, "/cost");
+    assert_eq!(
+        last(&d).1,
+        "Total cost:  unknown (no rate configured; set model_prices in config.json)\nUsage:       0 input, 0 output, 0 cache read, 0 cache write\nModel:       not set"
+    );
+    assert!(d.kernel.inputs.is_empty(), "{:?}", d.kernel.inputs);
+}
+
+fn resumed_conversation() -> Vec<SavedMessage> {
+    let shell = format!(
+        "[shell] $ echo SHELL_IN_SESSION\n{}",
+        r#"{"schema_version":"metacodes.bash-result.v2","stdout":"SHELL_IN_SESSION\n","stderr":"","exit_code":0}"#
+    );
+    vec![
+        saved("user", "explain demo"),
+        saved("user", &shell),
+        SavedMessage {
+            role: "assistant".into(),
+            origin: "participant".into(),
+            blocks: vec![
+                SavedBlock {
+                    kind: "thinking".into(),
+                    thinking: "weighing the demo".into(),
+                    ..Default::default()
+                },
+                SavedBlock {
+                    kind: "text".into(),
+                    text: "Final **answer** here.".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    ]
+}
+
+fn kinds_and_texts(cells: &[metacodes_tui::transcript::Cell]) -> Vec<(CellKind, String)> {
+    cells.iter().map(|c| (c.kind, c.text.clone())).collect()
+}
+
+#[test]
+fn startup_resume_replays_shell_records_and_thinking_after_the_setup_notice() {
+    use metacodes_tui::app::run::RunOptions;
+    use metacodes_tui::app::run::prepare_state;
+    use metacodes_tui::app::settings::CliPermissions;
+    use metacodes_tui::app::startup::SuggestionGit;
+    use metacodes_tui::kernel::fake::FakeKernel;
+    use metacodes_tui::kernel::fake::Pace;
+    use metacodes_tui::kernel::fake::Script;
+
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Manual,
+        std::sync::Arc::new(|_| {}),
+    );
+    kernel.saved_messages = resumed_conversation();
+    kernel.resume_id = Some("aaaa00000000000000000001".into());
+    kernel.first_start = true;
+    let options = RunOptions {
+        auto_interval: None,
+        probe_kitty: false,
+        debug_keys: false,
+        verbose: false,
+        state_dir: None,
+        sessions_dir: None,
+        state_root: None,
+        preview: 0,
+        no_theme: true,
+        cli_permissions: CliPermissions::default(),
+        add_dirs: Vec::new(),
+        newline: None,
+        first_choice_allowed: false,
+        recovered: None,
+    };
+    let state = prepare_state(&mut kernel, &options, 100, 30, &mut SuggestionGit::off());
+    let cells = kinds_and_texts(state.transcript.cells());
+    let setup = cells
+        .iter()
+        .position(|(_, text)| text.starts_with("To start: /login"))
+        .expect("the setup notice");
+    let first_prompt = cells
+        .iter()
+        .position(|(kind, _)| *kind == CellKind::User)
+        .expect("a replayed prompt");
+    assert!(setup < first_prompt, "{cells:#?}");
+    assert_eq!(
+        cells[first_prompt..].to_vec(),
+        vec![
+            (CellKind::User, "explain demo".to_string()),
+            (CellKind::User, "!echo SHELL_IN_SESSION".to_string()),
+            (CellKind::CommandResult, "SHELL_IN_SESSION".to_string()),
+            (CellKind::Thinking, "✻ Thought".to_string()),
+            (CellKind::Assistant, "Final **answer** here.".to_string()),
+            (
+                CellKind::Notice,
+                "Resumed session (3 messages). Continue by sending a message.".to_string()
+            ),
+        ]
+    );
+    let rows = state.transcript.plain_lines(100).join("\n");
+    assert!(rows.contains("❯ !echo SHELL_IN_SESSION"), "{rows}");
+    assert!(rows.contains("⎿  SHELL_IN_SESSION"), "{rows}");
+    assert!(rows.contains("✻ Thought"), "{rows}");
+    assert!(!rows.contains("bash-result"), "{rows}");
+    assert!(!rows.contains("[shell]"), "{rows}");
+    assert!(!rows.contains("weighing the demo"), "{rows}");
+}
+
+#[test]
+fn slash_resume_replays_shell_records_and_thinking_then_reports_the_count() {
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        r#"{"project_dir":"/p","sessions":[
+            {"session_id":"aaaa00000000000000000001","title":"demo","model":"m1","last_modified_ns":2,"message_count":3}]}"#
+            .into(),
+    );
+    d.kernel
+        .saved_sessions
+        .insert("aaaa00000000000000000001".into(), resumed_conversation());
+    send(&mut d, "/resume aaaa00000000000000000001");
+    let cells = kinds_and_texts(d.state.transcript.cells());
+    let first_prompt = cells
+        .iter()
+        .position(|(kind, _)| *kind == CellKind::User)
+        .expect("a replayed prompt");
+    assert_eq!(
+        cells[first_prompt..].to_vec(),
+        vec![
+            (CellKind::User, "explain demo".to_string()),
+            (CellKind::User, "!echo SHELL_IN_SESSION".to_string()),
+            (CellKind::CommandResult, "SHELL_IN_SESSION".to_string()),
+            (CellKind::Thinking, "✻ Thought".to_string()),
+            (CellKind::Assistant, "Final **answer** here.".to_string()),
+            (
+                CellKind::User,
+                "/resume aaaa00000000000000000001".to_string()
+            ),
+            (
+                CellKind::CommandResult,
+                "Resumed session (3 messages). Continue by sending a message.".to_string()
+            ),
+        ]
+    );
+}

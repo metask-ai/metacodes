@@ -2348,6 +2348,17 @@ pub fn strip_host_context(text: &str) -> &str {
     }
 }
 
+const REPLAYED_THOUGHT: &str = "✻ Thought";
+const SHELL_RECORD_PREFIX: &str = "[shell] $ ";
+
+fn shell_record(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix(SHELL_RECORD_PREFIX)?.split_once('\n')
+}
+
+pub fn resumed_summary(messages: usize) -> String {
+    format!("Resumed session ({messages} messages). Continue by sending a message.")
+}
+
 pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
     let calls: HashMap<&str, (&str, &str)> = messages
         .iter()
@@ -2370,12 +2381,25 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
             continue;
         }
         if m.role == "assistant" {
-            let text: Vec<&str> = m
-                .blocks
-                .iter()
-                .filter(|b| b.kind == "text")
-                .map(|b| b.text.as_str())
-                .collect();
+            let mut text: Vec<&str> = Vec::new();
+            let mut thought = false;
+            for b in &m.blocks {
+                match b.kind.as_str() {
+                    "text" => {
+                        text.push(b.text.as_str());
+                        thought = false;
+                    }
+                    "thinking" if !thought => {
+                        if !text.is_empty() {
+                            state.transcript.push(CellKind::Assistant, &text.join("\n"));
+                            text.clear();
+                        }
+                        state.transcript.push(CellKind::Thinking, REPLAYED_THOUGHT);
+                        thought = true;
+                    }
+                    _ => {}
+                }
+            }
             if !text.is_empty() {
                 state.transcript.push(CellKind::Assistant, &text.join("\n"));
             }
@@ -2412,6 +2436,14 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
             continue;
         }
         if m.blocks.len() == 1 && m.blocks[0].kind == "text" && m.blocks[0].host_injected {
+            continue;
+        }
+        if let [only] = m.blocks.as_slice()
+            && only.kind == "text"
+            && let Some((command, result)) = shell_record(&only.text)
+        {
+            state.echo_user(&format!("!{command}"));
+            state.push_result(&shell_output_text(result));
             continue;
         }
         let mut text = String::new();

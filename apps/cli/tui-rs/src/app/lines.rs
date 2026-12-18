@@ -299,6 +299,44 @@ fn one_line(text: &str, max: usize) -> String {
     out
 }
 
+fn full_screen_only(state: &UiState, line: &str) -> Option<String> {
+    use crate::commands::model;
+    let slash = crate::commands::slash(line)?;
+    let alternative = match slash.name {
+        "model" => match model::parse(slash.args) {
+            model::Query::Pick(_) => "Switch with /model use <model-id>, or start metacodes with --model <model-id>.".to_string(),
+            _ => return None,
+        },
+        "login" => match super::login::parse_args(slash.args) {
+            super::login::LoginParse::Ok(_) => "Sign in from a shell with metacodes login, or metacodes login --provider <name> for a provider.".to_string(),
+            _ => return None,
+        },
+        "transcript" => "The conversation is printed above as it happens.".to_string(),
+        "memory" => {
+            let slot = slash.args.strip_prefix("edit")?;
+            if !slot.is_empty() && !slot.starts_with(|c: char| c.is_ascii_whitespace()) {
+                return None;
+            }
+            let home = crate::kernel::home_dir();
+            let path = crate::commands::memory::edit_target(
+                home.as_deref(),
+                &state.info.cwd,
+                crate::commands::trim_line(slot),
+            )
+            .ok()?;
+            return Some(format!(
+                "/memory edit needs the full-screen interface, which is off when input is piped or TERM=dumb. Edit the file directly: {}",
+                path.display()
+            ));
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "/{} needs the full-screen interface, which is off when input is piped or TERM=dumb. {alternative}",
+        slash.name
+    ))
+}
+
 pub struct LineMode<'a, K: Kernel> {
     pub state: &'a mut UiState,
     pub kernel: &'a mut K,
@@ -385,6 +423,12 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 out.write_all(help_report(self.state, self.width).as_bytes())?;
                 continue;
             }
+            if let Some(guidance) = full_screen_only(self.state, trimmed) {
+                self.state.echo_user(trimmed);
+                self.state.transcript.push(CellKind::ResultWarn, &guidance);
+                self.flush_cells(out, false)?;
+                continue;
+            }
             let text = if crate::commands::is_command_line(trimmed) {
                 trimmed.to_string()
             } else {
@@ -400,7 +444,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 acc.finish()
             };
             let quit = self.submit(text, recv);
-            self.flush_cells(out)?;
+            self.flush_cells(out, quit)?;
             if let Some(dialog) = self.state.skills_dialog.take() {
                 let root = self
                     .state
@@ -465,11 +509,13 @@ impl<'a, K: Kernel> LineMode<'a, K> {
         );
     }
 
-    fn flush_cells(&mut self, out: &mut dyn Write) -> io::Result<()> {
+    fn flush_cells(&mut self, out: &mut dyn Write, quitting: bool) -> io::Result<()> {
         let cells = self.state.transcript.cells();
         let mut t = Transcript::new();
         for cell in &cells[self.printed.min(cells.len())..] {
-            if cell.kind == CellKind::User {
+            let goodbye =
+                quitting && cell.kind == CellKind::CommandResult && cell.text == GOODBYE.trim_end();
+            if cell.kind == CellKind::User || goodbye {
                 continue;
             }
             t.push_cell(cell.clone());

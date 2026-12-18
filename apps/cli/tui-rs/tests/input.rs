@@ -1125,12 +1125,7 @@ fn an_absolute_path_at_the_start_of_a_prompt_goes_to_the_model() {
 
 #[test]
 fn a_line_is_a_command_only_where_zig_takes_it_as_one_and_is_sent_whole_otherwise() {
-    for prompt in [
-        "/model\u{3000}glm-5",
-        "/help\nwhat does this do",
-        "/clear\u{a0}",
-        "/model\u{2003}",
-    ] {
+    for prompt in ["/model\u{3000}glm-5", "/clear\u{a0}", "/model\u{2003}"] {
         let mut d = driver("");
         assert!(
             !metacodes_tui::commands::is_command_line(prompt),
@@ -1145,7 +1140,12 @@ fn a_line_is_a_command_only_where_zig_takes_it_as_one_and_is_sent_whole_otherwis
             texts(&d, CellKind::WarnMark)
         );
     }
-    for command in [" \t/help \r\n", "/help\t", "/model\tglm"] {
+    for command in [
+        " \t/help \r\n",
+        "/help\t",
+        "/model\tglm",
+        "/help\nwhat does this do",
+    ] {
         let mut d = driver("");
         assert!(
             metacodes_tui::commands::is_command_line(command),
@@ -1628,17 +1628,15 @@ fn an_unregistered_slash_line_typed_during_a_reply_is_steered_like_text_and_hint
 }
 
 #[test]
-fn a_multi_line_unregistered_slash_line_is_hinted_by_the_name_on_its_first_line() {
+fn a_multi_line_slash_line_is_hinted_or_dispatched_by_the_name_on_its_first_line() {
     let mut d = driver("");
     type_and_enter(&mut d, "/modle\nhello");
+    assert!(d.state.picker.is_none());
     type_and_enter(&mut d, "/model\nhello");
-    assert_eq!(
-        d.kernel.inputs,
-        vec!["/modle\nhello".to_string(), "/model\nhello".to_string()]
-    );
+    assert_eq!(d.kernel.inputs, vec!["/modle\nhello".to_string()]);
     assert_eq!(
         texts(&d, CellKind::WarnMark),
         vec!["/modle is not a registered command or skill, so it was sent as a message. Did you mean /model?".to_string()]
     );
-    assert!(d.state.picker.is_none());
+    assert!(d.state.picker.is_some());
 }
