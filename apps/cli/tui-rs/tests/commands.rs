@@ -1835,3 +1835,22 @@ fn a_live_shell_echo_has_its_control_characters_replaced() {
         .map(|c| c.text.clone());
     assert_eq!(echo.as_deref(), Some("!echo \u{fffd}]52;c;aGk=\u{fffd}"));
 }
+
+#[test]
+fn a_backgrounded_shell_run_without_a_job_id_says_it_is_still_running() {
+    let mut d = driver("");
+    for inner in [
+        serde_json::json!({"auto_backgrounded": true, "partial_stdout": "half\n"}),
+        serde_json::json!({"auto_backgrounded": true, "job_id": ""}),
+    ] {
+        d.event(Event::ShellDone(Ok(
+            serde_json::json!({"result": inner.to_string()}).to_string(),
+        )));
+        let expected = if inner.get("partial_stdout").is_some() {
+            "half\nStill running in the background."
+        } else {
+            "Still running in the background."
+        };
+        assert_eq!(last(&d), (CellKind::CommandResult, expected.to_string()));
+    }
+}

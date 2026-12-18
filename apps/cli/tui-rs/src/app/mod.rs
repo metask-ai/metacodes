@@ -2734,8 +2734,12 @@ pub fn shell_output_text(json: &str) -> String {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str("Still running in the background as ");
-        crate::transcript::tool_card::append_printable(&mut out, &field("job_id"));
+        out.push_str("Still running in the background");
+        let job = field("job_id");
+        if !job.is_empty() {
+            out.push_str(" as ");
+            crate::transcript::tool_card::append_printable(&mut out, &job);
+        }
         out.push('.');
     }
     if out.is_empty() {
