@@ -185,6 +185,11 @@ fn memory_file(dir: &Path) -> PathBuf {
     dir.join("CLAUDE.md")
 }
 
+fn shows_wrapped(s: &Session, text: &str) -> bool {
+    let squeeze = |t: &str| t.split_whitespace().collect::<String>();
+    squeeze(&s.lines().concat()).contains(&squeeze(text))
+}
+
 #[test]
 fn memory_edit_opens_the_editor_on_the_slot_file() {
     let mut s = launch(Setup {
@@ -196,9 +201,7 @@ fn memory_edit_opens_the_editor_on_the_slot_file() {
     s.settle(Duration::from_millis(60));
     s.send(ENTER);
     s.wait_for("edited note", |s| {
-        s.lines()
-            .iter()
-            .any(|l| l.contains("(restart or /clear to reload into context)"))
+        shows_wrapped(s, "CLAUDE.md (restart or /clear to reload into context)")
     });
     let body = std::fs::read_to_string(memory_file(s.dir.path())).unwrap();
     assert_eq!(body, "remember this\n");
@@ -216,9 +219,7 @@ fn memory_edit_reports_an_editor_that_fails() {
     s.settle(Duration::from_millis(60));
     s.send(ENTER);
     s.wait_for("failure note", |s| {
-        s.lines()
-            .iter()
-            .any(|l| l.contains("editor exited non-zero (rc=3); file is at:"))
+        shows_wrapped(s, "editor exited non-zero (rc=3); file is at:")
     });
     assert!(s.dir.path().join("CLAUDE.local.md").exists());
     quit(&mut s);
