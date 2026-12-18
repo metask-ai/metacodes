@@ -9,7 +9,7 @@
 #error "revision 28 must not retain historical callback aliases"
 #endif
 
-#if METASK_AGENTCORE_ABI_REVISION != 35u || \
+#if METASK_AGENTCORE_ABI_REVISION != 36u || \
     METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 != 16384u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1 != 64u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 != 16777216u || \
@@ -534,7 +534,7 @@ static int accept_run_context(const metask_agentcore_run_context_v1 *run) {
         run->session != registered_session || run->run_id != active_run_id ||
         run->session_id.ptr == NULL || run->session_id.len == 0 ||
         run->session_id.len > METASK_AGENTCORE_MAX_SESSION_ID_BYTES_V1 ||
-        run->reserved[0] != 0 || run->reserved[1] != 0) {
+        (run->job_id.len == 0) != (run->job_id.ptr == NULL)) {
         return 0;
     }
     size_t len = (size_t)run->session_id.len;

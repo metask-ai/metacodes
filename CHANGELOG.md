@@ -30,6 +30,13 @@ status, compatibility boundaries, and entry points are defined by
   multi-line paste whose lines are Chinese no longer submits part of itself:
   the Enter that ended a line could arrive after the paste had already been
   flushed and send the lines before it to the model.
+- **`metacodes-tui` takes Ctrl+[ as Esc in terminals that report keys
+  with the Kitty keyboard protocol or xterm's modified-key form:** in such a
+  terminal Ctrl+[ arrives as `CSI 91;5u` or `CSI 27;5;91~` and did nothing,
+  so it neither cleared the prompt, stopped a reply nor closed a menu or
+  dialog. It now does everything Esc does, as the built-in Zig interface
+  did. Plain `[` and `[` with Shift, Alt or a second modifier keep their
+  current behavior.
 - **A session resumed in `metacodes-tui` shows its shell commands and
   thinking:** `--resume <id>` and `/resume <id>` replayed a recorded `!cmd`
   as `[shell] $ <cmd>` followed by its raw `metacodes.bash-result.v2` JSON
@@ -74,6 +81,9 @@ status, compatibility boundaries, and entry points are defined by
   sequence, and anything else, such as Enter, `y` or another Esc, is read
   after a separate Esc key, so Esc then Enter in a permission box still
   denies. A lone Esc acts after 100 ms.
+- **The Rust TUI stops the startup `git` when it exits:** the `git log` that finds the file for the startup suggestion was not stopped when `metacodes` exited: a `git` that was still running then (a cold Xcode shim, a repository on a stalled network disk) went on running, with anything it had started. It now runs in its own process group (a job object on Windows), is left to finish while the TUI runs instead of being killed after 10 seconds, and the whole group is stopped when the TUI exits or is interrupted while it starts.
+- **The first key at the prompt after a reply is no longer lost when the agent list was open:** an agent list opened with `↓` during a reply, or an agent's output opened from it, stayed open after the reply ended and swallowed the first letter typed at the next prompt. The list or the output, and the `?` shortcuts panel opened during the reply, now close when the reply ends.
+- **A pasted text whose lines end in a carriage return is counted and stored by lines in the Rust TUI:** many terminals send a pasted line break as CR. An 80-line paste with CR line ends was put into the prompt line by line instead of as one `[Pasted text #1 +79 lines]` placeholder, and a long one became `[Pasted text #1 +0 lines]` and reached the model with CR in place of line breaks. CR LF and a lone CR in a bracketed paste are now line feeds before the paste is counted and stored, as for typed text.
 
 ### Changed
 
