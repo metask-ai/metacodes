@@ -1017,3 +1017,108 @@ fn csi_u_key_matrix_and_capslock_numlock_bits_work_in_pty() {
 
     quit(&mut s);
 }
+
+const CTRL_R: &[u8] = b"\x12";
+const ESC: &[u8] = b"\x1b";
+
+fn searching(s: &Session) -> bool {
+    s.lines().iter().any(|l| l.contains("(reverse-search)"))
+}
+
+fn viewer_open(s: &Session) -> bool {
+    s.lines()
+        .iter()
+        .any(|l| l.contains("Showing detailed transcript"))
+}
+
+fn open_viewer(s: &mut Session) {
+    type_draft(s, "/transcript");
+    s.send(ENTER);
+    s.wait_for("transcript viewer", viewer_open);
+}
+
+fn split_arrow(s: &mut Session, resize: bool) {
+    s.send(ESC);
+    s.settle(Duration::from_millis(15));
+    if resize {
+        let cols = if s.cols == 80 { 70 } else { 80 };
+        s.parser.screen_mut().set_size(s.rows, cols);
+        s.cols = cols;
+        s.master
+            .resize(portable_pty::PtySize {
+                rows: s.rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("resize");
+    }
+    s.settle(Duration::from_millis(15));
+    s.send(b"[A");
+}
+
+fn arrow_split_in_search_and_viewer(resize: bool) {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(CTRL_R);
+    s.wait_for("reverse search", searching);
+    s.send(b"zz");
+    s.wait_for("query", |s| {
+        s.lines().iter().any(|l| l.contains("(reverse-search)`zz'"))
+    });
+    split_arrow(&mut s, resize);
+    s.wait_for("search ended", |s| !searching(s));
+    s.settle(Duration::from_millis(300));
+    assert_eq!(s.draft_lines(), [""], "{}", s.dump());
+
+    open_viewer(&mut s);
+    split_arrow(&mut s, resize);
+    s.settle(Duration::from_millis(300));
+    assert!(viewer_open(&s), "{}", s.dump());
+    s.send(b"q");
+    s.wait_for("viewer closed by q", |s| !viewer_open(s));
+    s.settle(Duration::from_millis(100));
+    assert_eq!(s.draft_lines(), [""], "{}", s.dump());
+    quit(&mut s);
+}
+
+#[test]
+fn an_arrow_key_split_by_a_resize_does_not_end_search_or_close_the_viewer() {
+    arrow_split_in_search_and_viewer(true);
+}
+
+#[test]
+fn an_arrow_key_split_without_a_resize_does_not_end_search_or_close_the_viewer() {
+    arrow_split_in_search_and_viewer(false);
+}
+
+#[test]
+fn a_lone_esc_still_closes_the_viewer_at_once() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    open_viewer(&mut s);
+    s.settle(Duration::from_millis(100));
+    let sent = std::time::Instant::now();
+    s.send(ESC);
+    s.wait_for("viewer closed by Esc", |s| !viewer_open(s));
+    let took = sent.elapsed();
+    assert!(took < Duration::from_millis(150), "Esc took {took:?}");
+    s.settle(Duration::from_millis(200));
+    assert_eq!(s.draft_lines(), [""], "{}", s.dump());
+    quit(&mut s);
+}
+
+#[test]
+fn esc_and_a_letter_in_one_write_are_still_alt_with_that_letter() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "ab cd");
+    s.settle(Duration::from_millis(100));
+    s.send(b"\x1bb");
+    s.settle(Duration::from_millis(200));
+    s.send(b"X");
+    s.wait_for("X typed before the last word", |s| {
+        s.draft_lines() == ["ab Xcd"]
+    });
+    quit(&mut s);
+}

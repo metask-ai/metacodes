@@ -1,4 +1,8 @@
-use std::{collections::VecDeque, io, time::Duration};
+use std::{
+    collections::VecDeque,
+    io,
+    time::{Duration, Instant},
+};
 
 use mio::{unix::SourceFd, Events, Interest, Poll, Token};
 use signal_hook_mio::v1_0::Signals;
@@ -7,6 +11,7 @@ use signal_hook_mio::v1_0::Signals;
 use crate::event::sys::Waker;
 use crate::event::{
     source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent,
+    KeyCode,
 };
 use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
 
@@ -20,6 +25,8 @@ const WAKE_TOKEN: Token = Token(2);
 // reading on macOS/Linux -> we don't need bigger buffer and 1k of bytes
 // is enough.
 const TTY_BUFFER_SIZE: usize = 1_024;
+
+const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
 
 pub(crate) struct UnixInternalEventSource {
     poll: Poll,
@@ -73,7 +80,11 @@ impl EventSource for UnixInternalEventSource {
         let timeout = PollTimeout::new(timeout);
 
         loop {
-            if let Err(e) = self.poll.poll(&mut self.events, timeout.leftover()) {
+            let wait = match (self.parser.lone_esc_wait(), timeout.leftover()) {
+                (Some(esc), Some(left)) => Some(esc.min(left)),
+                (esc, left) => esc.or(left),
+            };
+            if let Err(e) = self.poll.poll(&mut self.events, wait) {
                 // Mio will throw an interrupted error in case of cursor position retrieval. We need to retry until it succeeds.
                 // Previous versions of Mio (< 0.7) would automatically retry the poll call if it was interrupted (if EINTR was returned).
                 // https://docs.rs/mio/0.7.0/mio/struct.Poll.html#notes
@@ -85,15 +96,20 @@ impl EventSource for UnixInternalEventSource {
             };
 
             if self.events.is_empty() {
-                // No readiness events = timeout
-                return Ok(None);
+                if let Some(event) = self.parser.flush_lone_esc() {
+                    return Ok(Some(event));
+                }
+                if timeout.elapsed() {
+                    return Ok(None);
+                }
+                continue;
             }
 
             for token in self.events.iter().map(|x| x.token()) {
                 match token {
                     TTY_TOKEN => {
                         loop {
-                            match self.tty_fd.read(&mut self.tty_buffer) {
+                            let drained = match self.tty_fd.read(&mut self.tty_buffer) {
                                 Ok(read_count) => {
                                     if read_count > 0 {
                                         self.parser.advance(
@@ -101,6 +117,7 @@ impl EventSource for UnixInternalEventSource {
                                             read_count == TTY_BUFFER_SIZE,
                                         );
                                     }
+                                    read_count < TTY_BUFFER_SIZE
                                 }
                                 Err(e) => {
                                     // No more data to read at the moment. We will receive another event
@@ -111,11 +128,15 @@ impl EventSource for UnixInternalEventSource {
                                     else if e.kind() == io::ErrorKind::Interrupted {
                                         continue;
                                     }
+                                    false
                                 }
                             };
 
                             if let Some(event) = self.parser.next() {
                                 return Ok(Some(event));
+                            }
+                            if drained && self.parser.lone_esc_wait().is_some() {
+                                break;
                             }
                         }
                     }
@@ -168,6 +189,7 @@ impl EventSource for UnixInternalEventSource {
 struct Parser {
     buffer: Vec<u8>,
     internal_events: VecDeque<InternalEvent>,
+    lone_esc_since: Option<Instant>,
 }
 
 impl Default for Parser {
@@ -190,16 +212,19 @@ impl Default for Parser {
             // method implementation, all events are consumed before the next TTY_BUFFER
             // is processed -> events pushed.
             internal_events: VecDeque::with_capacity(128),
+            lone_esc_since: None,
         }
     }
 }
 
 impl Parser {
     fn advance(&mut self, buffer: &[u8], more: bool) {
+        if self.lone_esc_since.take().is_some() && buffer.first() == Some(&b'\x1B') {
+            self.flush_esc();
+        }
         for (idx, byte) in buffer.iter().enumerate() {
-            let more = idx + 1 < buffer.len() || more;
-
             self.buffer.push(*byte);
+            let more = idx + 1 < buffer.len() || more || self.buffer == [b'\x1B'];
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
@@ -217,6 +242,29 @@ impl Parser {
                 }
             }
         }
+        if self.buffer == [b'\x1B'] {
+            self.lone_esc_since = Some(Instant::now());
+        }
+    }
+
+    fn lone_esc_wait(&self) -> Option<Duration> {
+        self.lone_esc_since
+            .map(|since| LONE_ESC_WAIT.saturating_sub(since.elapsed()))
+    }
+
+    fn flush_lone_esc(&mut self) -> Option<InternalEvent> {
+        if self.lone_esc_wait()? > Duration::ZERO {
+            return None;
+        }
+        self.lone_esc_since = None;
+        self.flush_esc();
+        self.internal_events.pop_front()
+    }
+
+    fn flush_esc(&mut self) {
+        self.buffer.clear();
+        self.internal_events
+            .push_back(InternalEvent::Event(Event::Key(KeyCode::Esc.into())));
     }
 }
 
