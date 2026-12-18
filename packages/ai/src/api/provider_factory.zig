@@ -57,7 +57,7 @@ pub const OwnedRoute = struct {
         errdefer if (search_secret) |bytes| secure.free(a, bytes);
         const source: types.WebSearchRoute.Source = if (web_search) |route| switch (route.source) {
             .same_offer => .same_offer,
-            .backend => |backend| .{ .backend = .{ .api_key = search_secret, .auth_scheme = backend.auth_scheme } },
+            .backend => |backend| .{ .backend = .{ .api_key = search_secret, .auth_scheme = backend.auth_scheme, .follows_model = backend.follows_model } },
         } else .same_offer;
         return .{
             .secret = secret_owned,

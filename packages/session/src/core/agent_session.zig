@@ -1184,6 +1184,15 @@ pub fn checkWebSearchBackend(
     if (backend.model == null) return error.WebSearchModelRequired;
 }
 
+fn backendRoute(web_search: ?WebSearchBackend, model: []const u8) ?types.WebSearchRoute {
+    const backend = web_search orelse return null;
+    return .{
+        .url = backend.base_url,
+        .model = backend.model orelse model,
+        .source = .{ .backend = .{ .api_key = backend.api_key, .auth_scheme = backend.auth_scheme, .follows_model = backend.model == null } },
+    };
+}
+
 const OwnedWebSearchBackend = struct {
     base_url: []u8,
     model: ?[]u8,
@@ -2270,12 +2279,7 @@ pub const AgentSession = struct {
         web_search: ?WebSearchBackend = null,
 
         fn webSearchRoute(self: ProviderSpec) ?types.WebSearchRoute {
-            const backend = self.web_search orelse return null;
-            return .{
-                .url = backend.base_url,
-                .model = backend.model orelse self.model,
-                .source = .{ .backend = .{ .api_key = backend.api_key, .auth_scheme = backend.auth_scheme } },
-            };
+            return backendRoute(self.web_search, self.model);
         }
     };
 
@@ -2786,7 +2790,7 @@ pub const AgentSession = struct {
 
     fn agentJobRoute(self: *const AgentSession) AgentJobRegistry.Route {
         return .{
-            .endpoint = self.agentJobEndpoint(self.model, self.base_url, self.provider.kind(), self.openai_protocol, self.auth_scheme, self.dialect),
+            .endpoint = self.agentJobEndpoint(self.model, self.base_url, self.provider.kind(), self.openai_protocol, self.auth_scheme, self.dialect, self.webSearchBackend()),
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .capability_declarations = self.model_capabilities,
             .ask_host_off_run_thread = false,
@@ -2804,6 +2808,7 @@ pub const AgentSession = struct {
         openai_protocol: types.OpenAIProtocol,
         auth_scheme: ?AuthScheme,
         dialect: @import("metacodes-ai").provider.vendor.Declaration,
+        web_search: ?WebSearchBackend,
     ) AgentJobRegistry.Endpoint {
         return .{
             .credential = .{ .replaceable = self.credential },
@@ -2813,6 +2818,7 @@ pub const AgentSession = struct {
             .openai_protocol = openai_protocol,
             .auth_scheme = auth_scheme,
             .dialect = dialect,
+            .web_search = backendRoute(web_search, model),
         };
     }
 
@@ -3090,7 +3096,7 @@ pub const AgentSession = struct {
             return err;
         };
         errdefer model_switch.discard(self.allocator);
-        self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect), self.token_renewal) catch |err| {
+        self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect, self.webSearchBackend()), self.token_renewal) catch |err| {
             self.cancelMutation();
             return err;
         };
@@ -4270,7 +4276,7 @@ pub const AgentSession = struct {
             .replace => |*pending| pending.previous_route = try self.capturePreviousRoute(pending.previous_model),
             .clear, .keep => {},
         }
-        try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect), route.token_renewal);
+        try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect, if (web_search) |*backend| backend.view() else null), route.token_renewal);
 
         self.applyModelSwitch(model_switch);
         self.conversation.invalidateUsageAnchor();

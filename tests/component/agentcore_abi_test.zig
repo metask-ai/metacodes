@@ -34465,10 +34465,19 @@ const SearchFixture = struct {
     session: ?*wire.SessionHandle = null,
     events: SearchEvents = .{},
     diagnostics: std.ArrayList(u8) = .empty,
-    builtins: [1]wire.BytesViewV1 = .{sdk.bytesView("WebSearch")},
+    builtins: [3]wire.BytesViewV1 = .{ sdk.bytesView("WebSearch"), sdk.bytesView("Task"), sdk.bytesView("Agent") },
+    builtin_count: usize = 1,
 
     fn init(self: *SearchFixture) !void {
-        self.* = .{ .auth = undefined };
+        return self.initTools(1);
+    }
+
+    fn initWithSubAgents(self: *SearchFixture) !void {
+        return self.initTools(3);
+    }
+
+    fn initTools(self: *SearchFixture, builtin_count: usize) !void {
+        self.* = .{ .auth = undefined, .builtin_count = builtin_count };
         try self.auth.init();
         errdefer self.auth.deinit();
         var settings = runtimeSettings();
@@ -34477,7 +34486,7 @@ const SearchFixture = struct {
         config.struct_size = @sizeOf(wire.RuntimeConfigV1);
         config.settings = &settings;
         config.builtin_tools = &self.builtins;
-        config.builtin_tool_count = self.builtins.len;
+        config.builtin_tool_count = self.builtin_count;
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.auth.api.bufferRelease()(&diagnostic);
         try std.testing.expectEqual(wire.STATUS_OK, self.auth.api.runtime().create()(&config, null, &self.runtime, &diagnostic));
@@ -34495,7 +34504,7 @@ const SearchFixture = struct {
         host.workspace_root = sdk.bytesView(self.auth.settings.root);
         host.workspace_home = sdk.bytesView(self.auth.settings.root);
         host.allowed_tools = &self.builtins;
-        host.allowed_tool_count = self.builtins.len;
+        host.allowed_tool_count = self.builtin_count;
         host.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
         var config = sessionCreateConfig(&host, route.model);
         const callbacks = eventCallbacks(&self.events, SearchEvents.event);
@@ -34553,13 +34562,17 @@ const SearchFixture = struct {
     }
 
     fn run(self: *SearchFixture, id: u64, gate: ?*SearchGate) !u32 {
+        return self.runTurns(id, gate, 4);
+    }
+
+    fn runTurns(self: *SearchFixture, id: u64, gate: ?*SearchGate, max_turns: u32) !u32 {
         var input = std.mem.zeroes(wire.RunInputV1);
         input.struct_size = @sizeOf(wire.RunInputV1);
         input.kind_code = wire.RUN_INPUT_TEXT;
         input.text = sdk.bytesView("search the web for zig and cite sources");
         var options = std.mem.zeroes(wire.RunOptionsV1);
         options.struct_size = @sizeOf(wire.RunOptionsV1);
-        options.max_turns = 4;
+        options.max_turns = max_turns;
         var result = std.mem.zeroes(wire.RunResultV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.auth.api.bufferRelease()(&diagnostic);
@@ -34958,4 +34971,128 @@ test "L2 #1551 the Zig SDK writes the fixture's set_route request byte for byte,
     try std.testing.expectEqualStrings("https://search.example.com/v1/messages", search.base_url);
     try std.testing.expectEqualStrings("search-model", search.model.?);
     try std.testing.expectEqual(sdk.WebSearchCredential.own, search.credential);
+}
+
+fn offersToolNamed(body: []const u8, comptime name: []const u8) bool {
+    return std.mem.indexOf(u8, body, "\"name\":\"" ++ name ++ "\"") != null;
+}
+
+fn expectSubAgentSearchedBackend(main: *harness.MockServer, backend: *harness.MockServer, child: usize, search: usize) !void {
+    const asked = try requestBody(main, child);
+    try std.testing.expect(std.mem.indexOf(u8, asked, "CHILD") != null);
+    try std.testing.expect(offersToolNamed(asked, "WebSearch"));
+    const request = backend.requestAt(search) orelse return error.MissingProviderRequest;
+    try std.testing.expect(std.mem.startsWith(u8, requestLineOf(request), "POST /v1/messages "));
+    try std.testing.expectEqualStrings("\"" ++ SEARCH_BACKEND_MODEL ++ "\"", request.jsonField("model").?);
+    try expectBearer(backend, search, SEARCH_BACKEND_KEY);
+    try std.testing.expect(std.mem.indexOf(u8, request.raw, SEARCH_ROUTE_KEY) == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(main, child + 1), "Zig is a systems language.") != null);
+}
+
+test "L2 #1551 sub-agents: a foreground Task and a background Agent on an OpenAI route offer WebSearch and search through the Session's backend with its model and key" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: SearchFixture = undefined;
+    try fixture.initWithSubAgents();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    const route = (try searchRoutes(arena))[0];
+    var main = try harness.MockServer.startCassette(&.{
+        openaiToolSse("call_task", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\"}"),
+        SEARCH_CHAT_CALL_SSE,
+        SEARCH_CHAT_FINAL_SSE,
+        SEARCH_CHAT_FINAL_SSE,
+        openaiToolSse("call_agent", "Agent", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"run_in_background\\\":true}"),
+        SEARCH_CHAT_CALL_SSE,
+        SEARCH_CHAT_FINAL_SSE,
+    }, 0);
+    defer main.stop();
+    var backend = try harness.MockServer.startCassette(&.{ SEARCH_BACKEND_SSE, SEARCH_BACKEND_SSE }, 0);
+    defer backend.stop();
+    const main_url = try routeUrl(arena, main, route.path);
+    try fixture.open(route, main_url);
+    defer fixture.close();
+    _ = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(try routeUrl(arena, backend, "/v1/messages"), SEARCH_BACKEND_MODEL, SEARCH_BACKEND_KEY))));
+
+    try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(1, null));
+    try std.testing.expectEqual(@as(usize, 4), main.requestCount());
+    try expectSubAgentSearchedBackend(main, backend, 1, 0);
+
+    _ = try fixture.runTurns(2, null, 1);
+    try awaitProviderRequests(main, 7);
+    try awaitProviderRequests(backend, 2);
+    try expectSubAgentSearchedBackend(main, backend, 5, 1);
+    try std.testing.expectEqual(@as(usize, 0), searchRequestsIn(main));
+}
+
+fn expectSearchWithOverride(server: *harness.MockServer, child: usize) !void {
+    const asked = server.requestAt(child) orelse return error.MissingProviderRequest;
+    try std.testing.expect(std.mem.indexOf(u8, asked.body(), "CHILD") != null);
+    try std.testing.expectEqualStrings("\"override-model\"", asked.jsonField("model").?);
+    try std.testing.expect(offersToolNamed(asked.body(), "WebSearch"));
+    const search = server.requestAt(child + 1) orelse return error.MissingProviderRequest;
+    try std.testing.expect(std.mem.startsWith(u8, requestLineOf(search), "POST /v1/messages "));
+    try std.testing.expect(std.mem.indexOf(u8, search.body(), "web_search_20250305") != null);
+    try std.testing.expectEqualStrings("\"override-model\"", search.jsonField("model").?);
+    try expectBearer(server, child + 1, SEARCH_ROUTE_KEY);
+}
+
+test "L2 #1551 sub-agents: a backend without a model searches with the sub-agent's model override, in the foreground and in the background" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: SearchFixture = undefined;
+    try fixture.initWithSubAgents();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    const route = (try searchRoutes(arena))[0];
+    var server = try harness.MockServer.startCassette(&.{
+        openaiToolSse("call_task", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"model\\\":\\\"override-model\\\"}"),
+        SEARCH_CHAT_CALL_SSE,
+        SEARCH_BACKEND_SSE,
+        SEARCH_CHAT_FINAL_SSE,
+        SEARCH_CHAT_FINAL_SSE,
+        openaiToolSse("call_agent", "Agent", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"model\\\":\\\"override-model\\\",\\\"run_in_background\\\":true}"),
+        SEARCH_CHAT_CALL_SSE,
+        SEARCH_BACKEND_SSE,
+        SEARCH_CHAT_FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    const main_url = try routeUrl(arena, server, route.path);
+    try fixture.open(route, main_url);
+    defer fixture.close();
+    _ = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(try routeUrl(arena, server, "/v1/messages"), null, null))));
+
+    try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(1, null));
+    try std.testing.expectEqual(@as(usize, 5), server.requestCount());
+    try expectSearchWithOverride(server, 1);
+
+    _ = try fixture.runTurns(2, null, 1);
+    try awaitProviderRequests(server, 9);
+    try expectSearchWithOverride(server, 6);
+}
+
+test "L2 #1551 sub-agents: once set_route drops the backend, the next Task's sub-agent has no WebSearch and the old backend gets no request" {
+    var fixture: SearchFixture = undefined;
+    try fixture.initWithSubAgents();
+    defer fixture.deinit();
+    const arena = fixture.auth.arena();
+    const route = (try searchRoutes(arena))[0];
+    const task = openaiToolSse("call_task", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\"}");
+    var main = try harness.MockServer.startCassette(&.{ task, SEARCH_CHAT_FINAL_SSE, SEARCH_CHAT_FINAL_SSE, task, SEARCH_CHAT_FINAL_SSE, SEARCH_CHAT_FINAL_SSE }, 0);
+    defer main.stop();
+    var backend = try harness.MockServer.startCassette(&.{SEARCH_BACKEND_SSE}, 0);
+    defer backend.stop();
+    const main_url = try routeUrl(arena, main, route.path);
+    try fixture.open(route, main_url);
+    defer fixture.close();
+    _ = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, try fixture.backend(try routeUrl(arena, backend, "/v1/messages"), SEARCH_BACKEND_MODEL, SEARCH_BACKEND_KEY))));
+    try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(1, null));
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(main, 1), "CHILD") != null);
+    try std.testing.expect(offersToolNamed(try requestBody(main, 1), "WebSearch"));
+
+    _ = try expectProviderOk(&fixture.auth, try fixture.setRoute(try fixture.routeRequest(route, main_url, null)));
+    try std.testing.expectEqual(wire.STOP_END_TURN, try fixture.run(2, null));
+    try std.testing.expectEqual(@as(usize, 6), main.requestCount());
+    try std.testing.expect(!offersToolNamed(try requestBody(main, 3), "WebSearch"));
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(main, 4), "CHILD") != null);
+    try std.testing.expect(!offersToolNamed(try requestBody(main, 4), "WebSearch"));
+    try std.testing.expectEqual(@as(usize, 0), backend.requestCount());
 }
