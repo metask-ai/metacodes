@@ -148,9 +148,10 @@ class PythonSdkTest(unittest.TestCase):
     def test_mcp_tool_permission_request_from_the_real_library_names_its_server(self) -> None:
         home = Path(tempfile.mkdtemp(prefix="metacodes-py-home-")).resolve()
         self.addCleanup(shutil.rmtree, home, True)
-        mock = Path(__file__).resolve().parents[3] / "zig-out" / "bin" / "mock_mcp_server"
+        mock = Path(__file__).resolve().parent / "mock_mcp_server.py"
         (home / "config.json").write_text(
-            json.dumps({"mcpServers": {"plc": {"command": str(mock), "args": []}}}), encoding="utf-8"
+            json.dumps({"mcpServers": {"plc": {"command": sys.executable, "args": [str(mock)]}}}),
+            encoding="utf-8",
         )
         tests_dir = Path(__file__).resolve().parent
         src_dir = Path(__file__).resolve().parents[1] / "src"

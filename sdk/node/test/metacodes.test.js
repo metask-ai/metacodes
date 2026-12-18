@@ -406,8 +406,8 @@ test('an MCP tool permission request from the real library names its server', { 
   const root = workspace(t);
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'metacodes-node-home-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const mock = path.join(__dirname, '..', '..', '..', 'zig-out', 'bin', 'mock_mcp_server');
-  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ mcpServers: { plc: { command: mock, args: [] } } }));
+  const mock = path.join(__dirname, 'mock_mcp_server.js');
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ mcpServers: { plc: { command: process.execPath, args: [mock] } } }));
   const child = `
 const metacodes = require(${JSON.stringify(path.join(__dirname, '..'))});
 const { startMockProvider } = require(${JSON.stringify(path.join(__dirname, 'mock_provider.js'))});
