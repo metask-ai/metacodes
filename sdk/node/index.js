@@ -211,6 +211,10 @@ class UiRequest {
     this.data = data;
   }
 
+  get reason() {
+    return this.data.reason;
+  }
+
   _permission(choice) {
     if (this.kind !== 'permission') throw new Error('not a permission request');
     const response = {

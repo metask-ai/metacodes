@@ -13,6 +13,7 @@ const shutdown = @import("../core/shutdown.zig");
 const category = @import("category.zig");
 const PermissionChoice = @import("../core/protocol/permission_choice.zig").PermissionChoice;
 const ui_request = @import("../core/protocol/ui_request.zig");
+const credential_store = @import("credential_store.zig");
 const PermissionContext = @import("../permission.zig").PermissionContext;
 
 /// Why a prompt ended with nobody's answer. Every one denies, and the caller
@@ -86,7 +87,8 @@ fn askWith(ctx: *PermissionContext, tool_name: []const u8, args: []const u8, for
         var unanswered: Unanswered = error.PromptNobodyToAsk;
         const choice_opt: ?PermissionChoice = blk: {
             if (ctx.ui_requester) |runner| {
-                const req = ui_request.UiRequest{ .permission = .{ .tool = tool_name, .args = args } };
+                const reason: ?[]const u8 = if (credential_store.classifyCall(arena.allocator(), tool_name, args) == .writes_secret) "credential_to_file" else null;
+                const req = ui_request.UiRequest{ .permission = .{ .tool = tool_name, .args = args, .reason = reason } };
                 var resp: ui_request.UiResponse = undefined;
                 // permission 门是 executeSlots 前的同步门,不支持挂起(out of scope)——
                 // 仅 .answered 读 resp;.pending/.unavailable 落文字 prompt 兜底。

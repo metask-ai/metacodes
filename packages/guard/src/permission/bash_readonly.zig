@@ -146,7 +146,7 @@ fn classifyScript(lexer: *Lexer) Unsupported!bool {
 
 const Unsupported = error{Unsupported};
 
-const Word = struct {
+pub const Word = struct {
     /// Bytes after quote removal and backslash escapes. Expansions stay
     /// verbatim (`$HOME`), their value unseen.
     value: []const u8,
@@ -156,27 +156,33 @@ const Word = struct {
     /// the word into other words, options included.
     pattern: bool = false,
 
-    fn isLiteral(self: Word) bool {
+    pub fn isLiteral(self: Word) bool {
         return !self.expansion and !self.pattern;
     }
 };
 
-const Token = union(enum) {
+pub const Redirect = struct {
+    writes: bool = false,
+    heredoc: bool = false,
+};
+
+pub const Token = union(enum) {
     word: Word,
-    redirect,
+    redirect: Redirect,
     separator,
     end,
 };
 
-const Lexer = struct {
+pub const Lexer = struct {
     src: []const u8,
     pos: usize = 0,
     /// Word values are written here (quote removal only shrinks, so the
     /// command's length bounds them).
     out: []u8,
     out_len: usize = 0,
+    lenient: bool = false,
 
-    fn next(self: *Lexer) Unsupported!Token {
+    pub fn next(self: *Lexer) Unsupported!Token {
         self.skipBlanks();
         if (self.pos >= self.src.len) return .end;
         switch (self.src[self.pos]) {
@@ -206,10 +212,7 @@ const Lexer = struct {
             // Subshells, groups, function bodies and, at the start of a
             // token, comments: nothing a read-only command needs.
             '(', ')', '#' => return error.Unsupported,
-            '<', '>' => {
-                try self.redirect();
-                return .redirect;
-            },
+            '<', '>' => return .{ .redirect = try self.redirect() },
             else => return self.word(),
         }
     }
@@ -253,8 +256,7 @@ const Lexer = struct {
                     if (!quoted and w.isLiteral() and text.len > 0 and allDigits(text)) {
                         // `2>/dev/null`: an IO number, not an argument.
                         self.out_len = start;
-                        try self.redirect();
-                        return .redirect;
+                        return .{ .redirect = try self.redirect() };
                     }
                     // `{fd}>file` opens a named descriptor instead of
                     // passing the word.
@@ -373,13 +375,25 @@ const Lexer = struct {
     }
 
     /// `<` or `>` at `pos`, after an optional IO number.
-    fn redirect(self: *Lexer) Unsupported!void {
+    fn redirect(self: *Lexer) Unsupported!Redirect {
         const op = self.src[self.pos];
         self.pos += 1;
         if (op == '<') {
             if (self.pos < self.src.len) switch (self.src[self.pos]) {
                 // Heredoc and herestring, `<>` (opens for writing), `<(…)`.
-                '<', '>', '(' => return error.Unsupported,
+                '<' => {
+                    if (!self.lenient) return error.Unsupported;
+                    self.pos += 1;
+                    if (self.at(0, '<')) {
+                        self.pos += 1;
+                        _ = try self.redirectTarget();
+                        return .{};
+                    }
+                    if (self.at(0, '-')) self.pos += 1;
+                    _ = try self.redirectTarget();
+                    return .{ .heredoc = true };
+                },
+                '>', '(' => return error.Unsupported,
                 '&' => {
                     self.pos += 1;
                     return self.descriptor();
@@ -388,21 +402,31 @@ const Lexer = struct {
             };
             const file = try self.redirectTarget();
             // Bash opens a socket for these instead of a file.
-            if (std.mem.startsWith(u8, file.value, "/dev/tcp/") or
-                std.mem.startsWith(u8, file.value, "/dev/udp/")) return error.Unsupported;
-            return;
+            if (!self.lenient and (std.mem.startsWith(u8, file.value, "/dev/tcp/") or
+                std.mem.startsWith(u8, file.value, "/dev/udp/"))) return error.Unsupported;
+            return .{};
         }
         if (self.pos < self.src.len) switch (self.src[self.pos]) {
             '(' => return error.Unsupported, // `>(…)`
             '&' => {
                 self.pos += 1;
+                if (self.lenient and !self.at(0, '-') and !self.atDigit()) {
+                    const file = try self.redirectTarget();
+                    return .{ .writes = !isDevNull(file) };
+                }
                 return self.descriptor();
             },
             '>', '|' => self.pos += 1, // `>>`, `>|`
             else => {},
         };
         const file = try self.redirectTarget();
-        if (!file.isLiteral() or !std.mem.eql(u8, file.value, "/dev/null")) return error.Unsupported;
+        if (self.lenient) return .{ .writes = !isDevNull(file) };
+        if (!isDevNull(file)) return error.Unsupported;
+        return .{};
+    }
+
+    fn isDevNull(file: Word) bool {
+        return file.isLiteral() and std.mem.eql(u8, file.value, "/dev/null");
     }
 
     fn redirectTarget(self: *Lexer) Unsupported!Word {
@@ -422,7 +446,11 @@ const Lexer = struct {
 
     /// `&m` / `&-` after `<` or `>`: duplicate or close a descriptor. Bash
     /// reads any other word there as a file name (`>&out` writes `out`).
-    fn descriptor(self: *Lexer) Unsupported!void {
+    fn atDigit(self: *const Lexer) bool {
+        return self.pos < self.src.len and std.ascii.isDigit(self.src[self.pos]);
+    }
+
+    fn descriptor(self: *Lexer) Unsupported!Redirect {
         const start = self.pos;
         if (self.at(0, '-')) {
             self.pos += 1;
@@ -434,6 +462,7 @@ const Lexer = struct {
             ' ', '\t', '\n', ';', '&', '|', '<', '>' => {},
             else => return error.Unsupported,
         };
+        return .{};
     }
 };
 

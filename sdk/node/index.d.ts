@@ -50,6 +50,7 @@ export function tool<Args = Record<string, unknown>>(spec: {
 export class UiRequest {
   readonly kind: 'permission' | 'ask_question';
   readonly data: Record<string, any>;
+  readonly reason: string | undefined;
   allowOnce(): object;
   allowSession(): object;
   denyOnce(): object;

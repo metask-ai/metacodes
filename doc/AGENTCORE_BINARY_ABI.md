@@ -3078,12 +3078,17 @@ name the model sees.
    protected path (`.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.env`, shell
    profiles, ...), however it is spelled (either separator, any ASCII case;
    [doc/API.md](API.md#permission-modes-at-startup)), asks, a
-   `Bash` command that reads a credential store (`security
-   find-generic-password`, `find-internet-password`, `dump-keychain` or
-   `export`, a `security` subcommand the shell computes, or `secret-tool`,
-   matched after quote removal) asks, and MCP arguments that fail the tool's
-   schema deny. Such a prompt never offers
-   `allow_session`.
+   `Bash` or `Monitor` command that writes a stored password out (a
+   credential read whose output goes to a file other than `/dev/null`, a
+   `tee`, `-o`, `dd of=`, `Export-Clixml`, `Out-File` or a heredoc in the same
+   command, `security export`, `security dump-keychain -d`) asks in every
+   permission mode, and MCP arguments that fail the tool's schema deny. Such
+   a prompt never offers `allow_session`. A command that only reads a stored
+   password (`security find-generic-password -w`, `secret-tool lookup`,
+   `Get-StoredCredential`) asks in every mode except full access, and its
+   output is hidden from every Host. Classes are judged after quote removal
+   and on the subcommand the shell computes; a subcommand or argument taken
+   from a variable or a substitution counts as a read.
 4. A matching Session deny grant (`session_deny`).
 5. Any matching **ask** rule (`explicit_ask`).
 6. Any matching **allow** rule (`explicit_allow`).
@@ -5199,7 +5204,13 @@ question over instead of picking an option. A permission request carries
 `hard_to_undo`: true for a `Bash` command that deletes, publishes, escalates,
 formats a disk or reaches the network, through any wrapper or substitution. A
 Host should not offer an "always allow" answer for it and should default to
-deny. The kernel has no plan mode and no plan-approval request, so
+deny. A `Bash` or `Monitor` command that writes a stored password to a file or exports
+a keychain (`security find-generic-password -w > file`, `security export`, a
+credential read piped to `tee`) also sets `hard_to_undo`, and carries
+`"reason":"credential_to_file"`; the field is absent for every other request. A
+Host should show that reason: this prompt asks in every permission mode. A
+command that only reads a password does not prompt in full access, and the tool
+result reports that its output was hidden, not the output. The kernel has no plan mode and no plan-approval request, so
 ABI v1 has neither. KG counts and Workbench plan-progress state are likewise not part
 of this protocol. There is no unversioned `custom` escape hatch. Host tool
 input schemas use the AgentCore object-schema subset: `type`, `properties`,

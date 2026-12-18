@@ -53,6 +53,38 @@ empty `### Migration`.
 
 - The Windows bundle no longer carries `bin/metacodes-fs-helper.exe`; nothing
   on Windows ever ran it (Windows has no sandbox backend).
+- A Bash or Monitor call that reads a stored password no longer asks in full
+  access (`bypassPermissions`), and its output is hidden. The commands are
+  `security find-generic-password` and `find-internet-password` with `-w` or
+  `-g` (also combined, as in `-gw`), `security dump-keychain` without `-d`
+  is an attribute read that does not ask, `secret-tool lookup` and
+  `secret-tool search`, and on Windows `Get-StoredCredential`, the
+  CredentialManager module, `PasswordVault` `.RetrievePassword()` and
+  `.GetNetworkCredential().Password`, in the PowerShell and cmd dialects.
+  A subcommand or argument taken from a variable, a backquote, `$'...'` or
+  `$(...)`, or a password read in a heredoc script, counts as a read too.
+  The output reaches no Host callback, transcript, span or tool-result
+  artifact: the tool result is `Output hidden: this command read a stored
+  password. Exit code N. To use the password, pass it to the target program
+  within the same command.` The hiding holds in every permission mode and
+  after an approval; BashOutput and a background Monitor's end notice say the
+  same. Other attribute reads (`security list-keychains`, `show-keychain-info`,
+  `default-keychain`, `secret-tool store`, `clear`, `lock`, `cmdkey /list`)
+  are not hidden and not asked in full access.
+
+- A call that writes a stored password to a file, or exports a keychain,
+  asks in every permission mode, including full access, and cannot be made
+  "always allow": `security export`, `security dump-keychain -d`, and a read
+  of a password in the same command as a redirection to a file other than
+  `/dev/null`, a `tee`, `-o` or `--output`, `dd of=`, `Export-Clixml`,
+  `Out-File`, or a heredoc.
+
+- Permission requests carry an optional `reason`. It is
+  `credential_to_file` for the calls above that write a password to a file or
+  export a keychain, and absent otherwise.
+
+- AgentCore ABI v1 revision 36. It adds the optional `reason` to permission
+  requests and changes no function table, struct or status code.
 
 ### Migration
 
@@ -78,6 +110,18 @@ empty `### Migration`.
   and Node (`backgroundHostTools: false`) set it by default.
 - A Host tool that checks `RunContextV1` for identity must accept a non-empty
   `job_id` (a background sub-agent's call); an empty one is the Run's own path.
+
+- A Host that pins revision 35 moves to revision 36 (`abi_revision == 36`).
+  Nothing else changes in the function tables.
+
+- A Host that shows a permission request for `Bash` or `Monitor` shows the
+  `reason` when it is present. The request still carries `hard_to_undo: true`
+  for the file-writing calls, so a Host offers no "always allow" for it and
+  defaults to deny.
+
+- A Host that reads a Bash tool result for a password-reading command finds
+  the hidden note instead of the command's output. It does not need the
+  output to decide anything, and the password is no longer in the result.
 
 ## 0.23.0 — 2026-12-17
 

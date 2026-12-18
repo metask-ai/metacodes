@@ -88,6 +88,14 @@ class PythonSdkTest(unittest.TestCase):
         options.setdefault("api_key", "test-key")
         return runtime.session("mock-model", base_url=provider.base_url, **options)
 
+    def test_permission_request_exposes_its_optional_reason(self) -> None:
+        from metacodes._client import UiRequest
+
+        credential = UiRequest("permission", {"request_id": "r1", "policy_generation": 1, "reason": "credential_to_file"})
+        self.assertEqual(credential.reason, "credential_to_file")
+        plain = UiRequest("permission", {"request_id": "r2", "policy_generation": 1})
+        self.assertIsNone(plain.reason)
+
     def test_discovery_validates_the_exact_revision(self) -> None:
         library = _native.load()
         self.assertEqual(library.api.abi_revision, metacodes.ABI_REVISION)

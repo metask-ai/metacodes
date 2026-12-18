@@ -275,6 +275,10 @@ class UiRequest:
     kind: str
     data: Dict[str, Any]
 
+    @property
+    def reason(self) -> Optional[str]:
+        return self.data.get("reason")
+
     def _permission(self, choice: str) -> Dict[str, Any]:
         if self.kind != "permission":
             raise ValueError("not a permission request")

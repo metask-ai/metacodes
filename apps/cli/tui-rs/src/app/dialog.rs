@@ -232,6 +232,22 @@ impl PermissionDialog {
         }
     }
 
+    pub fn reason_text(&self) -> Option<&'static str> {
+        match self.request.reason.as_deref() {
+            Some("credential_to_file") => Some(
+                "Writes a stored password to a file or exports a keychain, so it asks in every mode.",
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn reason_rows(&self, width: usize) -> Vec<String> {
+        match self.reason_text() {
+            Some(text) => answer_rows(text, width),
+            None => Vec::new(),
+        }
+    }
+
     pub fn arg_lines(&self, cols: u16) -> Vec<String> {
         if self.request.arguments_json.is_empty() {
             return Vec::new();
@@ -258,7 +274,8 @@ impl PermissionDialog {
         if arguments_only {
             return shown + hint;
         }
-        2 + 1 + shown + hint + 1 + self.option_rows(width)
+        let reason = self.reason_rows(width).len();
+        2 + 1 + reason + shown + hint + 1 + self.option_rows(width)
     }
 
     pub fn page(&self, cols: u16, rows: u16) -> PermPage {

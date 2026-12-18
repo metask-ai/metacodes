@@ -51,6 +51,9 @@ pub fn permission_lines(d: &PermissionDialog, cols: u16, rows: u16) -> Vec<Line<
             d.request.tool.name.clone(),
             theme::bold(),
         )]);
+        for row in d.reason_rows(width) {
+            content.push(vec![Span::styled(row, theme::dim())]);
+        }
     }
     for line in shown {
         content.push(vec![Span::styled(line.clone(), theme::dim())]);

@@ -1400,6 +1400,7 @@ fn incoming_transcript_stream_and_modal_open_clear_kept_selection() {
             arguments_json: r#"{"command":"ls"}"#.into(),
             responses: vec![PermissionChoice::AllowOnce, PermissionChoice::DenyOnce],
             candidate: None,
+            reason: None,
         }),
     ))));
     assert!(d.state.dialog.is_some());

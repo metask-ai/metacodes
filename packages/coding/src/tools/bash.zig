@@ -17,6 +17,8 @@ const result_budget = @import("metacodes-kernel").result_budget;
 const command_file_changes = @import("../core/command_file_changes.zig");
 const sandbox_fs = @import("../sandbox/filesystem.zig");
 const bash_readonly = @import("metacodes-guard").permission.bash_readonly;
+const credential_store = @import("metacodes-guard").permission.credential_store;
+const hidden_output = @import("../core/hidden_output.zig");
 
 /// nowMs：毫秒时间戳，复用 util/time.zig
 fn nowMs() util_time.Millis {
@@ -811,20 +813,23 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     // `sandbox-exec -f <profile> /bin/bash -c <cmd>` 或 `bwrap ... -- /bin/bash -c <cmd>`。dangerouslyDisableSandbox=true 仅在
     // allowUnsandboxedCommands 允许时跳过(sandbox_exec.escapeHatchHonored,权限链同一判定)。
     // sandbox_wrap 非 null 时持有临时 profile 文件,函数返回前 deinit 清理。
+    const hidden = hidden_output.hides(credential_store.classify(allocator, raw_command));
     const aliased_command = try withAliasExports(allocator, ctx.path_aliases, raw_command);
     defer allocator.free(aliased_command);
+    const shell_command: []const u8 = if (hidden) try hidden_output.wrapCommand(allocator, bash_readonly.hostDialect(), aliased_command) else aliased_command;
+    defer if (hidden) allocator.free(shell_command);
     var sandbox_wrap: ?@import("metacodes-guard").sandbox.exec.ShellWrap = null;
     defer if (sandbox_wrap) |*sw| sw.deinit();
     const command: []const u8 = blk: {
-        const sb = ctx.sandbox orelse break :blk aliased_command;
-        if (!sb.enabled) break :blk aliased_command;
+        const sb = ctx.sandbox orelse break :blk shell_command;
+        if (!sb.enabled) break :blk shell_command;
         const sandbox_exec = @import("metacodes-guard").sandbox.exec;
         const cwd = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else ".";
         // In a linked git worktree, `git commit` writes the main repository's
         // .git, outside the worktree: allow it, as the profile intends.
         const main_git_dir = if (ctx.cwd_abs.len > 0) sandbox_exec.linkedWorktreeGitDir(allocator, ctx.cwd_abs) else null;
         defer if (main_git_dir) |g| allocator.free(g);
-        const maybe = sandbox_exec.wrapAsShellString(allocator, aliased_command, .{
+        const maybe = sandbox_exec.wrapAsShellString(allocator, shell_command, .{
             .cwd = cwd,
             .home = ctx.home_dir,
             .sandbox = sb,
@@ -843,7 +848,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
             sandbox_wrap = sw;
             break :blk sw.command;
         }
-        break :blk aliased_command;
+        break :blk shell_command;
     };
 
     // 显式 run_in_background=true：直接丢 job 表立刻返
@@ -858,6 +863,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
                 else
                     registry.spawnBackgroundOwned(command, cwd_opt, ctx.session);
                 const j = spawned catch |e| return describeSpawnFailure(ctx, e, cwd_opt);
+                if (hidden) registry.hideOutput(j.id[0..]);
                 // Nothing watches what a detached command writes. Say so on
                 // the file-change contract instead of reporting no changes.
                 if (observesFileChanges(ctx, args)) ctx.file_change_sink.?.noteIncomplete();
@@ -910,6 +916,14 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
         }
         break :blk DEFAULT_TIMEOUT_MS;
     };
+
+    if (hidden) {
+        const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
+        if (ctx.jobs) |registry| return runHidden(ctx, command, cwd_opt, timeout_ms, registry);
+        var transient_jobs = try @import("../core/job_registry.zig").JobRegistry.init(allocator);
+        defer transient_jobs.deinit();
+        return runHidden(ctx, command, cwd_opt, timeout_ms, &transient_jobs);
+    }
 
     // 同步路径 + 自动转后台：
     // 短命令（常态）走原 pipe 捕获；长命令达到 AUTO_BACKGROUND_MS 时转为后台 job。
@@ -976,6 +990,39 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
 
     // 无 JobRegistry 也无 artifact root 的兜底路径:管道捕获后按预算做头尾预览。
     return try formatCompletedOutput(allocator, out.stdout, out.stderr, out.exit_code, ctx.artifact_root, out.capture_complete, ctx.result_budget, ctx.tool_result_metrics, attachments);
+}
+
+fn runHidden(
+    ctx: *const ToolContext,
+    command: []const u8,
+    cwd: ?[]const u8,
+    timeout_ms: u64,
+    registry: *@import("../core/job_registry.zig").JobRegistry,
+) anyerror![]u8 {
+    const job = registry.spawnSynchronousOwned(command, cwd, ctx.session) catch |e| return describeSpawnFailure(ctx, e, cwd);
+    const job_id = job.id;
+    const start = nowMs();
+    var polls: u32 = 0;
+    while (true) : (polls +|= 1) {
+        if (ctx.abort) |a| if (a.isAborted()) {
+            registry.kill(job_id[0..]) catch {};
+            registry.releaseSpool(job_id[0..]);
+            return error.Aborted;
+        };
+        registry.reapExited();
+        const j = registry.get(job_id[0..]) orelse return error.JobNotFound;
+        if (j.status != .running) {
+            defer registry.releaseSpool(job_id[0..]);
+            return hidden_output.note(ctx.allocator, if (j.exit_code) |code| .{ .exited = code } else .stopped);
+        }
+        const elapsed: u64 = @intCast(nowMs() - start);
+        if (elapsed >= timeout_ms) {
+            registry.kill(job_id[0..]) catch {};
+            registry.releaseSpool(job_id[0..]);
+            return error.Timeout;
+        }
+        util_time.sleepMs(foregroundPollDelayMs(polls));
+    }
 }
 
 /// Bash already redirects stdout/stderr to JobRegistry files before the child

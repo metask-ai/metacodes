@@ -7,6 +7,7 @@
 const std = @import("std");
 const core = @import("core_imports.zig");
 const hard_to_undo = @import("metacodes-guard").permission.hard_to_undo;
+const credential_store = @import("metacodes-guard").permission.credential_store;
 
 pub const ARGUMENT_DIGEST_BYTES: usize = 32;
 pub const REQUEST_ID_BYTES: usize = 32;
@@ -1454,6 +1455,8 @@ pub fn encodeCallbackRequest(
         }
     }
 
+    const writes_secret = request.tool.namespace == .builtin and
+        credential_store.classifyCall(allocator, request.tool.name, arguments_json) == .writes_secret;
     const dto = CallbackRequestDto{
         .request_id = &request_hex,
         .session_id = request.session_id.asSlice(),
@@ -1475,9 +1478,15 @@ pub fn encodeCallbackRequest(
     // tool_call_id, and arguments_json). The remaining fields are generated
     // hex/enums/constants, so the standalone ABI module can use its own JSON
     // stringifier without importing a core-only utility module.
-    return std.json.Stringify.valueAlloc(allocator, dto, .{}) catch
+    const encoded = std.json.Stringify.valueAlloc(allocator, dto, .{}) catch
+        return error.OutOfMemory;
+    if (!writes_secret) return encoded;
+    defer allocator.free(encoded);
+    return std.fmt.allocPrint(allocator, "{s},\"reason\":\"{s}\"}}", .{ encoded[0 .. encoded.len - 1], CREDENTIAL_TO_FILE_REASON }) catch
         return error.OutOfMemory;
 }
+
+const CREDENTIAL_TO_FILE_REASON = "credential_to_file";
 
 /// Parse and bind a Host response to the exact pending request. Session-scoped
 /// responses additionally echo the candidate identity; a Host cannot broaden

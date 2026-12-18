@@ -471,6 +471,8 @@ pub struct PermissionRequest {
     pub responses: Vec<PermissionChoice>,
     #[serde(default)]
     pub candidate: Option<PermissionCandidate>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 impl PermissionRequest {

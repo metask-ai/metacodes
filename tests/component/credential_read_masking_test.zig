@@ -1,0 +1,359 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const harness = @import("harness");
+const cc = @import("test_core");
+const pfs = @import("platform").fs;
+const paths = @import("platform").paths;
+
+const Decision = cc.permission.PermissionResult;
+const Mode = cc.types_mod.PermissionMode;
+
+const SECRET = "SECRET123";
+const NOTE = "Output hidden: this command read a stored password.";
+
+const FINAL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_end\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const FAKE_SECURITY = "#!/bin/sh\nprintf 'SECRET123\\n'\n";
+const FAKE_SECRET_TOOL = "#!/bin/sh\nprintf 'SECRET123\\n'\n";
+const FAKE_GH = "#!/bin/sh\ntoken=$(cat)\nif [ \"$token\" = \"SECRET123\" ]; then printf ok > \"$HOME/gh-ok\"; exit 0; fi\nexit 1\n";
+
+fn bashArgs(buf: []u8, command: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{f}", .{std.json.fmt(.{ .command = command }, .{})});
+}
+
+fn decide(permission: *const cc.permission.PermissionContext, command: []const u8) !Decision {
+    var buf: [1024]u8 = undefined;
+    return cc.permission.checkPermission(permission, "Bash", try bashArgs(&buf, command));
+}
+
+const FakeEnv = struct {
+    tmp: std.testing.TmpDir,
+    old_path: ?[:0]u8,
+    old_home: ?[:0]u8,
+    home: []u8,
+    jobs_root: []u8,
+
+    fn init(a: std.mem.Allocator) !FakeEnv {
+        var self: FakeEnv = .{ .tmp = std.testing.tmpDir(.{}), .old_path = null, .old_home = null, .home = &.{}, .jobs_root = &.{} };
+        errdefer self.tmp.cleanup();
+        try self.tmp.dir.createDirPath(std.testing.io, "bin");
+        try self.tmp.dir.createDirPath(std.testing.io, "home");
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bin/security", .data = FAKE_SECURITY });
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bin/secret-tool", .data = FAKE_SECRET_TOOL });
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bin/gh", .data = FAKE_GH });
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try self.tmp.dir.realPath(std.testing.io, &root_buf)];
+        self.jobs_root = try a.dupe(u8, root);
+        self.home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+        for ([_][]const u8{ "security", "secret-tool", "gh" }) |name| {
+            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const path = try std.fmt.bufPrintZ(&path_buf, "{s}/bin/{s}", .{ root, name });
+            if (pfs.chmod(path.ptr, 0o755) != 0) return error.ChmodFailed;
+        }
+        self.old_path = try paths.envOwnedZ(a, "PATH");
+        self.old_home = try paths.envOwnedZ(a, "HOME");
+        const bin = try std.fmt.allocPrint(a, "{s}/bin", .{root});
+        defer a.free(bin);
+        const new_path = try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{bin});
+        defer a.free(new_path);
+        try paths.setEnvUtf8("PATH", new_path);
+        try paths.setEnvUtf8("HOME", self.home);
+        return self;
+    }
+
+    fn deinit(self: *FakeEnv, a: std.mem.Allocator) void {
+        paths.setEnvUtf8("PATH", if (self.old_path) |p| @as([]const u8, p) else null) catch {};
+        paths.setEnvUtf8("HOME", if (self.old_home) |h| @as([]const u8, h) else null) catch {};
+        if (self.old_path) |p| a.free(p);
+        if (self.old_home) |h| a.free(h);
+        a.free(self.home);
+        a.free(self.jobs_root);
+        self.tmp.cleanup();
+    }
+
+    fn homeContains(self: *FakeEnv, a: std.mem.Allocator, needle: []const u8) !bool {
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, self.home, .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var walker = try dir.walk(a);
+        defer walker.deinit();
+        while (try walker.next(std.testing.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const bytes = try dir.readFileAlloc(std.testing.io, entry.path, a, .limited(1 << 20));
+            defer a.free(bytes);
+            if (std.mem.indexOf(u8, bytes, needle) != null) return true;
+        }
+        return false;
+    }
+};
+
+fn toolUseMessage(a: std.mem.Allocator, command: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_bash\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    try w.writeAll("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_0\",\"name\":\"Bash\",\"input\":{}}}\n\n");
+    const args = try bashArgsOwned(a, command);
+    defer a.free(args);
+    try w.print("data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}\n\n", .{std.json.fmt(args, .{})});
+    try w.writeAll("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n");
+    try w.writeAll("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n");
+    try w.writeAll("data: {\"type\":\"message_stop\"}\n\n");
+    return out.toOwnedSlice();
+}
+
+fn bashArgsOwned(a: std.mem.Allocator, command: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{{\"command\":{f}}}", .{std.json.fmt(command, .{})});
+}
+
+const Captured = struct {
+    result: []u8,
+    second_request: []u8,
+    completed: bool,
+
+    fn deinit(self: *Captured, a: std.mem.Allocator) void {
+        a.free(self.result);
+        a.free(self.second_request);
+    }
+};
+
+fn runBash(a: std.mem.Allocator, command: []const u8, mode: Mode) !Captured {
+    const first = try toolUseMessage(a, command);
+    defer a.free(first);
+    const responses = [_][]const u8{ first, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&responses, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    var conversation = cc.conversation.Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "run the command");
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var options: cc.agent_loop.Options = .{ .emit_tool_cards = true };
+    options.jobs = &jobs;
+    const permission = cc.permission.createContext(mode, a);
+
+    var results = ToolResults{ .allocator = a };
+    defer results.deinit();
+    const backend = results.backend();
+    const outcome = try cc.agent_loop.run(&conversation, client.provider(), &.{}, &permission, options, &backend, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+
+    const result = try a.dupe(u8, try results.get(0));
+    errdefer a.free(result);
+    const captured = if (server.requestCount() >= 2) server.requestAt(1).? else null;
+    const second: []const u8 = if (captured) |request| request.body() else "";
+    return .{ .result = result, .second_request = try a.dupe(u8, second), .completed = true };
+}
+
+const ToolResults = struct {
+    allocator: std.mem.Allocator,
+    ids: std.ArrayList([]u8) = .empty,
+    contents: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *ToolResults) void {
+        for (self.ids.items) |id| self.allocator.free(id);
+        for (self.contents.items) |content| self.allocator.free(content);
+        self.ids.deinit(self.allocator);
+        self.contents.deinit(self.allocator);
+    }
+
+    fn backend(self: *ToolResults) cc.ui_backend.UiBackend {
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+    }
+
+    fn emit(raw: *anyopaque, _: cc.session_id.SessionId, event: cc.ui_event.CoreEvent) void {
+        const self: *ToolResults = @ptrCast(@alignCast(raw));
+        switch (event) {
+            .tool_result => |result| {
+                const id = self.allocator.dupe(u8, result.id) catch return;
+                const content = self.allocator.dupe(u8, result.content) catch {
+                    self.allocator.free(id);
+                    return;
+                };
+                self.ids.append(self.allocator, id) catch {
+                    self.allocator.free(id);
+                    self.allocator.free(content);
+                    return;
+                };
+                self.contents.append(self.allocator, content) catch {
+                    self.allocator.free(self.ids.pop().?);
+                    self.allocator.free(content);
+                };
+            },
+            else => {},
+        }
+    }
+
+    fn poll(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_event.UiEvent {
+        return null;
+    }
+
+    fn get(self: *const ToolResults, index: usize) ![]const u8 {
+        if (index >= self.contents.items.len) return error.MissingToolResult;
+        return self.contents.items[index];
+    }
+};
+
+fn expectNote(result: []const u8, exit_code: u8) !void {
+    var buf: [256]u8 = undefined;
+    const want = try std.fmt.bufPrint(&buf, "{s} Exit code {d}. ", .{ NOTE, exit_code });
+    try std.testing.expect(std.mem.startsWith(u8, result, want));
+    try std.testing.expect(std.mem.indexOf(u8, result, SECRET) == null);
+}
+
+test "L2 credential read: an attribute lookup runs in full access and its output reaches the model" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    var got = try runBash(a, "security find-generic-password -s example", .bypass_permissions);
+    defer got.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, got.result, SECRET) != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.second_request, SECRET) != null);
+}
+
+test "L2 credential read: a password passed to gh in the same command runs in full access, and nothing keeps it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    var got = try runBash(a, "gh auth login --with-token <<< \"$(security find-generic-password -s X -w)\"", .bypass_permissions);
+    defer got.deinit(a);
+    try expectNote(got.result, 0);
+    try std.testing.expect(std.mem.indexOf(u8, got.second_request, SECRET) == null);
+    try std.testing.expect(std.mem.indexOf(u8, got.second_request, NOTE) != null);
+    try std.testing.expect(!try env.homeContains(a, SECRET));
+    const marker_path = try std.fmt.allocPrint(a, "{s}/gh-ok", .{env.home});
+    defer a.free(marker_path);
+    const marker = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, marker_path, a, .limited(16));
+    defer a.free(marker);
+    try std.testing.expectEqualStrings("ok", marker);
+}
+
+test "L2 credential read: an obfuscated subcommand and secret-tool lookup are hidden too" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    var obfuscated = try runBash(a, "security $'\\x66ind-generic-password' -s X", .bypass_permissions);
+    defer obfuscated.deinit(a);
+    try expectNote(obfuscated.result, 0);
+    var lookup = try runBash(a, "secret-tool lookup service suno", .bypass_permissions);
+    defer lookup.deinit(a);
+    try expectNote(lookup.result, 0);
+}
+
+test "L2 credential read: the classes ask by mode, and the credential-to-file class asks in every mode" {
+    const attributes = "security find-generic-password -s example";
+    const reads = "security find-generic-password -s example -w";
+    const writes = "security find-generic-password -s example -w > pw.txt";
+    const exports = "security export -k login.keychain -o x.p12";
+    const piped = "security find-generic-password -s example -w | tee f";
+    const modes = [_]Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask };
+    for (modes) |mode| {
+        const permission = cc.permission.createContext(mode, std.testing.allocator);
+        for ([_][]const u8{ writes, exports, piped }) |command| {
+            errdefer std.debug.print("mode={s} command={s}\n", .{ @tagName(mode), command });
+            try std.testing.expectEqual(Decision.ask, try decide(&permission, command));
+        }
+    }
+    const auto = cc.permission.createContext(.auto, std.testing.allocator);
+    try std.testing.expectEqual(Decision.allow, try decide(&auto, attributes));
+    try std.testing.expectEqual(Decision.ask, try decide(&auto, reads));
+    const full = cc.permission.createContext(.bypass_permissions, std.testing.allocator);
+    try std.testing.expectEqual(Decision.allow, try decide(&full, attributes));
+    try std.testing.expectEqual(Decision.allow, try decide(&full, reads));
+    const default_mode = cc.permission.createContext(.default, std.testing.allocator);
+    try std.testing.expectEqual(Decision.ask, try decide(&default_mode, reads));
+}
+
+test "L2 credential read in the background: BashOutput says so and the spool holds no output" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var ctx = cc.tool_context.ToolContext.simple(a);
+    ctx.jobs = &jobs;
+
+    const started = try cc.tools_bash.execute(&ctx, "{\"command\":\"security find-generic-password -s example -w\",\"run_in_background\":true}");
+    defer a.free(started);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, started, .{});
+    defer parsed.deinit();
+    const job_id = parsed.value.object.get("job_id").?.string;
+
+    var waited: usize = 0;
+    while (waited < 500) : (waited += 1) {
+        const job = jobs.get(job_id) orelse return error.JobNotFound;
+        if (job.status != .running) break;
+        cc.util_time.sleepMs(10);
+    }
+    const entry = jobs.get(job_id).?;
+    const spool = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, entry.stdout_path, a, .limited(1 << 16));
+    defer a.free(spool);
+    try std.testing.expect(std.mem.indexOf(u8, spool, SECRET) == null);
+
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\"}}", .{job_id});
+    defer a.free(args);
+    const output = try cc.tools_bash_output.execute(&ctx, args);
+    defer a.free(output);
+    try std.testing.expect(std.mem.startsWith(u8, output, NOTE));
+    try std.testing.expect(std.mem.indexOf(u8, output, SECRET) == null);
+}
+
+test "L2 credential read: a synchronous Bash call keeps its output from a direct caller too" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var ctx = cc.tool_context.ToolContext.simple(a);
+    ctx.jobs = &jobs;
+    const result = try cc.tools_bash.execute(&ctx, "{\"command\":\"security find-generic-password -s example -w\"}");
+    defer a.free(result);
+    try expectNote(result, 0);
+}
+
+test "L2 credential read: a Monitor that reads a password is marked hidden and writes no event lines" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var ctx = cc.tool_context.ToolContext.simple(a);
+    ctx.jobs = &jobs;
+    const started = try cc.tools_monitor.execute(&ctx, "{\"command\":\"security find-generic-password -s example -w\",\"description\":\"watch\"}");
+    defer a.free(started);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, started, .{});
+    defer parsed.deinit();
+    const job_id = parsed.value.object.get("job_id").?.string;
+    const entry = jobs.get(job_id) orelse return error.JobNotFound;
+    try std.testing.expect(entry.output_hidden);
+}
+
+test "L2 credential read on Windows: a PowerShell credential cmdlet's output is hidden" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var ctx = cc.tool_context.ToolContext.simple(a);
+    ctx.jobs = &jobs;
+    const result = try cc.tools_bash.execute(&ctx, "{\"command\":\"Get-StoredCredential -Target example -AsPlainText\"}");
+    defer a.free(result);
+    try std.testing.expect(std.mem.startsWith(u8, result, NOTE));
+}

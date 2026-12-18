@@ -4180,6 +4180,7 @@ metacodes-core.job_registry.JobEntry.stdout_read_offset: u64 = 0
 metacodes-core.job_registry.JobEntry.stderr_read_offset: u64 = 0
 metacodes-core.job_registry.JobEntry.poll_streak: PollStreak = .{}
 metacodes-core.job_registry.JobEntry.spool_released: bool = false
+metacodes-core.job_registry.JobEntry.output_hidden: bool = false
 metacodes-core.job_registry.JobEntry.kind: JobKind = .plain
 metacodes-core.job_registry.JobEntry.watchdog: ?Watchdog = null
 metacodes-core.job_registry.JobEntry.stop_in_progress: bool = false
@@ -4216,6 +4217,7 @@ metacodes-core.job_registry.JobRegistry.fail_sweeper_spawn_in_tests: var bool = 
 metacodes-core.job_registry.JobRegistry.spawnBackground: fn spawnBackground(self: *JobRegistry, command: []const u8, cwd: ?[]const u8) !JobEntry
 metacodes-core.job_registry.JobRegistry.spawnBackgroundOwned: fn spawnBackgroundOwned(self: *JobRegistry, command: []const u8, cwd: ?[]const u8, owner: SessionId) !JobEntry
 metacodes-core.job_registry.JobRegistry.spawnBackgroundSupervised: fn spawnBackgroundSupervised(self: *JobRegistry, command: []const u8, cwd: ?[]const u8, owner: SessionId, supervision: Supervision) !JobEntry
+metacodes-core.job_registry.JobRegistry.hideOutput: fn hideOutput(self: *JobRegistry, id: []const u8) void
 metacodes-core.job_registry.JobRegistry.spawnMonitorOwned: fn spawnMonitorOwned(self: *JobRegistry, command: []const u8, cwd: ?[]const u8, owner: SessionId, description: []const u8, timeout_ms: ?u64) !JobEntry
 metacodes-core.job_registry.JobRegistry.spawnSynchronous: fn spawnSynchronous(self: *JobRegistry, command: []const u8, cwd: ?[]const u8) !JobEntry
 metacodes-core.job_registry.JobRegistry.spawnSynchronousOwned: fn spawnSynchronousOwned(self: *JobRegistry, command: []const u8, cwd: ?[]const u8, owner: SessionId) !JobEntry
@@ -13185,7 +13187,7 @@ metacodes-core.protocol.ui_request.PermissionChoice.deny_once
 metacodes-core.protocol.ui_request.PermissionChoice.deny_tool_session
 metacodes-core.protocol.ui_request.UiRequest: union(enum)
 metacodes-core.protocol.ui_request.UiRequest.ask_question: []const AskQuestion
-metacodes-core.protocol.ui_request.UiRequest.permission: struct { tool: []const u8, args: []const u8 }
+metacodes-core.protocol.ui_request.UiRequest.permission: struct { tool: []const u8, args: []const u8, reason: ?[]const u8 = null }
 metacodes-core.protocol.ui_request.UiRequest.custom: struct { kind: []const u8, payload_json: []const u8 }
 metacodes-core.protocol.ui_request.UiResponse: union(enum)
 metacodes-core.protocol.ui_request.UiResponse.answers: []const []const u8

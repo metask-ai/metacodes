@@ -40,6 +40,15 @@ function open(t, runtimeOptions, provider, root, sessionOptions = {}) {
   return { runtime, session };
 }
 
+test('a permission request exposes its optional reason, absent for other requests', () => {
+  const { UiRequest } = metacodes;
+  const credential = new UiRequest('permission', { request_id: 'r1', policy_generation: 1, reason: 'credential_to_file' });
+  assert.equal(credential.reason, 'credential_to_file');
+  assert.equal(credential.allowOnce().permission, 'allow_once');
+  const plain = new UiRequest('permission', { request_id: 'r2', policy_generation: 1 });
+  assert.equal(plain.reason, undefined);
+});
+
 test('permission mode names map to their Revision 36 codes', () => {
   const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
   for (const row of rows) {

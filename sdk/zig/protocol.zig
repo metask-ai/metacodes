@@ -159,6 +159,7 @@ pub const PermissionRequest = struct {
     arguments_json: []const u8,
     responses: []const PermissionChoice,
     candidate: ?PermissionCandidate,
+    reason: ?[]const u8 = null,
 };
 
 /// The response echoes the request and policy generation. Session-scoped

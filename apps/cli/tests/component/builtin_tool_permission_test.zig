@@ -333,8 +333,8 @@ test "L2 with no --permission, an ask rule still asks under the bypass startup" 
     try expectMonitorCase(.{ .settings = ASK_MONITOR, .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
 }
 
-test "L2 with no --permission, a Monitor command that reads a credential store asks under the bypass startup" {
-    try expectMonitorCase(.{ .command = READS_KEYCHAIN, .asks = true, .runs = false, .refusal = DECLINED });
+test "L2 with no --permission, a Monitor command that reads a credential store runs under the bypass startup without asking" {
+    try expectMonitorCase(.{ .command = READS_KEYCHAIN, .asks = false, .runs = true });
 }
 
 test "L2 settings defaultMode default starts asking, with no --permission" {
@@ -392,8 +392,12 @@ test "L2 an /add-dir settings reload keeps the mode the user set" {
     try std.testing.expectEqualStrings("default", @tagName(session.app.permMode()));
 }
 
-test "L2 bypassPermissions still asks before a Monitor command that reads a credential store" {
-    try expectMonitorCase(.{ .mode = "bypassPermissions", .command = READS_KEYCHAIN, .asks = true, .runs = false, .refusal = DECLINED });
+test "L2 bypassPermissions runs a Monitor command that reads a credential store without asking" {
+    try expectMonitorCase(.{ .mode = "bypassPermissions", .command = READS_KEYCHAIN, .asks = false, .runs = true });
+}
+
+test "L2 bypassPermissions still asks before a Monitor command that writes a stored password to a file" {
+    try expectMonitorCase(.{ .mode = "bypassPermissions", .command = ": security find-generic-password -s none -w > <marker>", .asks = true, .runs = false, .refusal = DECLINED });
 }
 
 test "L2 an allow rule for Monitor runs a command that reads no credential store without asking" {
