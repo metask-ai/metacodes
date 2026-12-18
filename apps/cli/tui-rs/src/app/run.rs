@@ -408,7 +408,6 @@ pub fn prepare_state<K: Kernel>(
 ) -> UiState {
     let mut state = UiState::new(kernel.session_info(), width, height);
     let saved = kernel.saved_messages();
-    super::replay(&mut state, &saved);
     let history_path = options
         .state_root
         .as_ref()
@@ -512,6 +511,12 @@ pub fn prepare_state<K: Kernel>(
     }
     let resumed = !saved.is_empty() || kernel.resume_id().is_some();
     if resumed {
+        super::replay(&mut state, &saved);
+        state.transcript.push(
+            crate::transcript::CellKind::Notice,
+            &super::resumed_summary(saved.len()),
+        );
+        state.transcript.scroll_to_bottom();
         seed_resumed_context(&mut state, kernel);
         if let Ok(crate::kernel::Reply::Json(json)) =
             kernel.call(&crate::kernel::Call::Goal(crate::kernel::GoalCall::Get))
