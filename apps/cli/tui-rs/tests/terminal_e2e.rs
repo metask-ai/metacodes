@@ -824,3 +824,195 @@ fn a_fatal_signal_while_the_terminal_is_asked_restores_its_mode() {
     s.wait_exit();
     assert!(cooked(&s), "terminal mode restored");
 }
+
+fn clear_draft(s: &mut Session) {
+    s.send(CTRL_C);
+    s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
+    s.settle(Duration::from_millis(60));
+}
+
+fn draft_after(s: &mut Session, keys: &[&[u8]], want: &[&str]) {
+    for key in keys {
+        s.send(key);
+        s.settle(Duration::from_millis(40));
+    }
+    let want: Vec<String> = want.iter().map(|l| l.to_string()).collect();
+    let what = format!("draft {want:?}");
+    s.wait_for(&what, move |s| s.draft_lines() == want);
+}
+
+fn esc_hint(s: &Session) -> bool {
+    s.lines().iter().any(|l| l.contains("Esc again to clear"))
+}
+
+#[test]
+fn csi_u_key_matrix_and_capslock_numlock_bits_work_in_pty() {
+    let mut s = launch(Setup {
+        script: "pace instant\nawait-input\nassistant one\nend\nawait-input\ntasks {\"tasks\":[{\"id\":\"1\",\"subject\":\"Ship it\",\"status\":\"pending\"}]}\nassistant two\nend\n",
+        ..Setup::default()
+    });
+    ready(&mut s);
+    assert!(
+        find(&s.raw, KITTY_PUSH).is_some(),
+        "the keyboard protocol is on"
+    );
+
+    draft_after(
+        &mut s,
+        &[
+            b"hello world",
+            b"\x1b[1;65D",
+            b"X",
+            b"\x1b[1;129H",
+            b"Y",
+            b"\x1b[1;193F",
+            b"Z",
+            b"\x1b[1;65H",
+            b"\x1b[3;129~",
+        ],
+        &["hello worlXdZ"],
+    );
+    clear_draft(&mut s);
+
+    draft_after(
+        &mut s,
+        &[
+            b"hello worlds",
+            b"\x1b[127;2u",
+            b"\x1b[27;2;127~",
+            b"\x1b[104;5u",
+            b"\x1b[27;5;104~",
+            b"\x1b[127;66u",
+        ],
+        &["hello w"],
+    );
+    clear_draft(&mut s);
+
+    for undo in [
+        &b"\x1b[95;5u"[..],
+        b"\x1b[45;6u",
+        b"\x1b[47;5u",
+        b"\x1b[27;6;45~",
+        b"\x1b[27;5;95~",
+        b"\x1b[95;69u",
+    ] {
+        draft_after(&mut s, &[b"hello", b"\x7f"], &["hell"]);
+        draft_after(&mut s, &[undo], &["hello"]);
+        clear_draft(&mut s);
+    }
+
+    draft_after(
+        &mut s,
+        &[
+            b"a",
+            b"\x1b[27;2;32~",
+            b"b",
+            b"\x1b[32;2u",
+            b"c",
+            b"\x1b[27;66;32~",
+            b"d",
+            b"\x1b[32;130u",
+            b"e",
+        ],
+        &["a b c d e"],
+    );
+    clear_draft(&mut s);
+
+    draft_after(
+        &mut s,
+        &[
+            b"line1",
+            b"\x1b[13;3u",
+            b"line2",
+            b"\x1b[27;3;13~",
+            b"line3",
+            b"\x1b[13;67u",
+            b"line4",
+        ],
+        &["line1", "line2", "line3", "line4"],
+    );
+    clear_draft(&mut s);
+
+    draft_after(
+        &mut s,
+        &[
+            b"line1",
+            b"\x1b[106;5u",
+            b"line2",
+            b"\x1b[27;5;106~",
+            b"line3",
+            b"\x1b[106;133u",
+            b"line4",
+        ],
+        &["line1", "line2", "line3", "line4"],
+    );
+    clear_draft(&mut s);
+
+    for esc in [&b"\x1b[27u"[..], b"\x1b[27;1u", b"\x1b[27;65u"] {
+        draft_after(&mut s, &[b"keep me"], &["keep me"]);
+        s.send(esc);
+        s.wait_for("esc hint", esc_hint);
+        assert_eq!(s.draft_lines(), ["keep me"]);
+        s.send(esc);
+        s.wait_for("second esc clears", |s| s.draft_lines() == [""]);
+        s.settle(Duration::from_millis(60));
+    }
+
+    draft_after(&mut s, &[b"first"], &["first"]);
+    s.send(b"\x1b[109;5u");
+    s.wait_for("ctrl m submits", |s| {
+        s.transcript_rows().iter().any(|l| l == "❯ first")
+            && s.lines().iter().any(|l| l.contains("one"))
+    });
+    s.wait_for("turn over", |s| s.status().contains(";input"));
+    s.send(b"\x1b[1;65A");
+    s.wait_for("up with caps lock recalls history", |s| {
+        s.draft_lines() == ["first"]
+    });
+    clear_draft(&mut s);
+    draft_after(&mut s, &[b"second"], &["second"]);
+    s.send(b"\x1b[27;5;109~");
+    s.wait_for("ctrl m in the xterm form submits", |s| {
+        s.transcript_rows().iter().any(|l| l == "❯ second")
+            && s.lines().iter().any(|l| l.contains("two"))
+    });
+    s.wait_for("turn over", |s| s.status().contains(";input"));
+
+    let task_row = |s: &Session| s.lines().iter().any(|l| l == "  ◻ Ship it");
+    s.wait_for("task list shown", task_row);
+    s.send(b"\x1b[116;5u");
+    s.wait_for("ctrl t hides the task list", |s| !task_row(s));
+    s.send(b"\x1b[116;69u");
+    s.wait_for("ctrl t with caps lock shows it again", task_row);
+
+    s.send(b"\x1b[114;5u");
+    s.wait_for("ctrl r opens the search", |s| {
+        s.footer() == "(reverse-search)`':"
+    });
+    s.send(b"fir");
+    s.wait_for("search match", |s| {
+        s.footer() == "(reverse-search)`fir': first"
+    });
+    s.send(b"\x1b[27u");
+    s.wait_for("csi u esc closes the search", |s| {
+        !s.footer().contains("reverse-search") && s.draft_lines() == [""]
+    });
+    assert!(
+        !s.lines()
+            .iter()
+            .any(|l| l.contains("27u") || l.contains("[27")),
+        "{}",
+        s.dump()
+    );
+
+    s.send(b"\x1b[111;5u");
+    s.wait_for("ctrl o opens the model picker", |s| {
+        s.lines().iter().any(|l| l.contains("esc cancel"))
+    });
+    s.send(b"\x1b[27u");
+    s.wait_for("csi u esc closes the picker", |s| {
+        !s.lines().iter().any(|l| l.contains("esc cancel")) && s.draft_lines() == [""]
+    });
+
+    quit(&mut s);
+}
