@@ -26,6 +26,55 @@ pub const Frontend = struct {
         };
     }
 
+    pub fn startUnjoined(self: *Frontend, gpa: std.mem.Allocator, app: *App) !void {
+        const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
+        const product = app.sessionHost();
+        const launch = product.launch(product.ctx);
+        var mcp: cc.mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = launch.workspace.root };
+        try mcp.connect(gpa, null);
+
+        const resources = try cc.web_abi_host.OwnedBackend.create(gpa);
+        resources.backend.abort = &app.abort;
+        resources.permission_memory = .{ .ctx = product.ctx, .remember = product.remember };
+        var refusal: cc.abi_session.Refusal = .{};
+        var host = resources.callbacks();
+        host.open_refusal = &refusal;
+        var transferred = false;
+        errdefer if (!transferred) host.release(host.callbacks.ctx);
+        const stall = cc.app_run_policy.interactiveStall(launch.stall_gate);
+        const policy_json = try cc.session_open.runPolicyJson(launch.policy, gpa, .{
+            .configured_mcp = true,
+            .stall_gate = if (stall) |mode| @tagName(mode) else null,
+        });
+        defer gpa.free(policy_json);
+        const rules = try cc.session_open.permissionRules(gpa, launch.permissions);
+        defer rules.destroy(gpa);
+        const route = try cc.session_open.route(launch.route);
+        const skills = try cc.session_open.resolveSkills(launch.skills, gpa, kernel, launch.workspace.root, launch.workspace.home);
+        defer skills.destroy(gpa);
+        const team = cc.session_open.leadTeam();
+        const config = cc.session_open.config(launch.workspace, .{
+            .route = route,
+            .session_id = .{ .new = product.id.asSlice() },
+            .permission_mode_code = cc.session_open.permissionCode(launch.mode),
+            .rules = &rules.set,
+            .skills = skills,
+            .team = &team,
+            .policy_json = policy_json,
+        });
+        product.release_writer(product.ctx);
+        transferred = true;
+        const session = try cc.abi_session.Session.open(gpa, kernel.api, kernel.runtime, config, host);
+        errdefer session.close() catch {};
+        self.* = .{
+            .gpa = gpa,
+            .app = app,
+            .resources = resources,
+            .abi = try cc.web_session.WebAbi.init(gpa, session, try product.driver(product.ctx, gpa)),
+            .open = true,
+        };
+    }
+
     pub fn send(self: *Frontend, text: []const u8) !void {
         var lines = std.mem.tokenizeScalar(u8, text, '\n');
         while (lines.next()) |line| {

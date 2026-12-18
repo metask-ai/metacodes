@@ -162,6 +162,24 @@ fn readPid(ws: *Workspace) !?i32 {
     return std.fmt.parseInt(i32, std.mem.trim(u8, bytes, " \n"), 10) catch null;
 }
 
+/// The request's `system`, `tools` and `messages`, each re-serialized.
+fn providerView(a: std.mem.Allocator, body: []const u8) ![3][]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    var out: [3][]u8 = undefined;
+    const keys = [_][]const u8{ "system", "tools", "messages" };
+    for (keys, 0..) |key, i| {
+        const value = parsed.value.object.get(key) orelse return error.MissingField;
+        out[i] = try std.json.Stringify.valueAlloc(a, value, .{});
+    }
+    return out;
+}
+
+fn openGateLater(ws: *Workspace) void {
+    psync.sleepMs(150);
+    ws.openGate() catch {};
+}
+
 fn resetKernelProcess() void {
     @import("agentcore-abi").runtime_settings.resetForTest();
     @import("metacodes-base").util.state_root.resetForTest();
@@ -198,6 +216,24 @@ const KernelSession = struct {
         try self.frontend.send(text);
     }
 
+    fn openUnjoined(self: *KernelSession) !void {
+        try self.frontend.startUnjoined(std.testing.allocator, self.session.app);
+        self.started = true;
+    }
+
+    fn settled(self: *KernelSession) bool {
+        var client = self.frontend.client();
+        return client.settled(std.testing.allocator);
+    }
+
+    fn serverState(self: *KernelSession, name: []const u8) !cc.mcp_status.ServerState {
+        var client = self.frontend.client();
+        var status = try client.read(std.testing.allocator);
+        defer status.deinit();
+        for (status.configured.servers) |server| if (std.mem.eql(u8, server.name, name)) return server.state;
+        return error.ServerNotReported;
+    }
+
     fn deinit(self: *KernelSession) void {
         if (self.started) self.frontend.finish() catch {};
         self.session.deinit();
@@ -205,6 +241,67 @@ const KernelSession = struct {
         std.testing.allocator.free(self.state);
     }
 };
+
+test "REPL: the prompt does not wait for an MCP server; the first request has its tools, byte for byte as when the server was ready first" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    try ws.writeGateServer();
+
+    var background_body: []u8 = undefined;
+    {
+        var srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var kernel_session: KernelSession = undefined;
+        try kernel_session.init(&ws, url);
+        defer kernel_session.deinit();
+
+        try kernel_session.openUnjoined();
+        try std.testing.expect(!kernel_session.settled());
+        try std.testing.expectEqual(.connecting, try kernel_session.serverState("gate"));
+        const opener = try std.Thread.spawn(.{}, openGateLater, .{&ws});
+        try kernel_session.send(PROMPT);
+        opener.join();
+
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        const request = srv.lastRequest().?;
+        try std.testing.expect(std.mem.indexOf(u8, request.body(), GATE_TOOL) != null);
+        try std.testing.expect(std.mem.indexOf(u8, request.body(), "\"ToolSearch\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, request.body(), "\"ScheduleWakeup\"") != null);
+        try std.testing.expectEqual(.connected, try kernel_session.serverState("gate"));
+        background_body = try a.dupe(u8, request.body());
+    }
+    defer a.free(background_body);
+
+    {
+        var srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var kernel_session: KernelSession = undefined;
+        try kernel_session.init(&ws, url);
+        defer kernel_session.deinit();
+        try kernel_session.openUnjoined();
+        var waited: usize = 0;
+        while (!kernel_session.settled()) : (waited += 1) {
+            if (waited >= 1000) return error.ServerNeverReady;
+            psync.sleepMs(10);
+        }
+        try std.testing.expectEqual(.connected, try kernel_session.serverState("gate"));
+        try kernel_session.send(PROMPT);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        const ready_first = try providerView(a, srv.lastRequest().?.body());
+        defer for (ready_first) |part| a.free(part);
+        const background = try providerView(a, background_body);
+        defer for (background) |part| a.free(part);
+        for (ready_first, background) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+    }
+}
 
 test "a session's first request's system prompt names the command it was run by, as the CLI's does" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
