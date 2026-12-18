@@ -218,6 +218,8 @@ test "load: a settings file that does not parse starts in default and bypass sta
     try testing.expectEqual(@as(usize, 1), ms.layers.len);
     try testing.expectEqual(@import("mode.zig").Mode.default, settings.startupMode(&ms));
     try testing.expect(!ms.allowsMode(.bypass_permissions));
+    try testing.expect(!ms.allowsMode(.auto));
+    try testing.expect(ms.isAutoModeDisabled());
 }
 
 test "load: a settings path that cannot be read starts in default and bypass stays off" {

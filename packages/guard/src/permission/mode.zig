@@ -110,6 +110,15 @@ test "parseName: strict names, hyphenated spellings, nothing else" {
     try std.testing.expect(parseName("a" ** 33) == null);
 }
 
+test "full_access and full-access are strict names for bypassPermissions" {
+    try std.testing.expect(parseStrict("full_access") == .bypass_permissions);
+    try std.testing.expect(parseStrict("full-access") == .bypass_permissions);
+    try std.testing.expect(parseName("full-access") == .bypass_permissions);
+    try std.testing.expect(parseStrict("fullaccess") == null);
+    try std.testing.expect(parseStrict("full access") == null);
+    try std.testing.expect(parseStrict("Full_Access") == null);
+}
+
 test "canonical maps aliases" {
     try std.testing.expect(canonical(.prompt) == .default);
     try std.testing.expect(canonical(.bypass) == .bypass_permissions);

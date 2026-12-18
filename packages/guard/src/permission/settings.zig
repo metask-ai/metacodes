@@ -929,6 +929,52 @@ test "startupMode: disableBypassPermissionsMode in any layer falls back to defau
     try std.testing.expect(!clamped.allowsMode(.bypass_permissions));
 }
 
+test "disableBypassPermissionsMode alone disables auto too; neither disable leaves auto allowed" {
+    const alloc = std.testing.allocator;
+    var disabled = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"auto\",\"disableBypassPermissionsMode\":true}}", .{});
+    defer disabled.deinit();
+    var bypass_off = try testMerged(alloc, &.{.user}, &.{disabled.value});
+    defer bypass_off.deinit();
+    try std.testing.expect(!bypass_off.allowsMode(.auto));
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&bypass_off));
+
+    var plain = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"auto\"}}", .{});
+    defer plain.deinit();
+    var neither = try testMerged(alloc, &.{.user}, &.{plain.value});
+    defer neither.deinit();
+    try std.testing.expect(neither.allowsMode(.auto));
+    try std.testing.expectEqual(mode_mod.Mode.auto, startupMode(&neither));
+}
+
+test "defaultMode full_access and full-access start in bypassPermissions; under disableBypassPermissionsMode neither bypass nor auto" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "{\"permissions\":{\"defaultMode\":\"full_access\"}}", "{\"permissions\":{\"defaultMode\":\"full-access\"}}" }) |src| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, src, .{});
+        defer parsed.deinit();
+        var merged = try testMerged(alloc, &.{.user}, &.{parsed.value});
+        defer merged.deinit();
+        try std.testing.expectEqual(mode_mod.Mode.bypass_permissions, startupMode(&merged));
+    }
+    var off = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"full_access\",\"disableBypassPermissionsMode\":true}}", .{});
+    defer off.deinit();
+    var clamped = try testMerged(alloc, &.{.user}, &.{off.value});
+    defer clamped.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&clamped));
+    try std.testing.expect(!clamped.allowsMode(.bypass_permissions));
+    try std.testing.expect(!clamped.allowsMode(.auto));
+    var spaced = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"full access\"}}", .{});
+    defer spaced.deinit();
+    var display = try testMerged(alloc, &.{.user}, &.{spaced.value});
+    defer display.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&display));
+}
+
+test "brokenLayer turns both bypass and auto off" {
+    const layer = brokenLayer(.user);
+    try std.testing.expect(layer.disable_bypass_permissions_mode);
+    try std.testing.expect(layer.disable_auto_mode);
+}
+
 test "startupMode: a disabled auto mode is not started either" {
     const alloc = std.testing.allocator;
     var auto_asked = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"auto\",\"disableAutoMode\":true}}", .{});

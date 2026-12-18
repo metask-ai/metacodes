@@ -12,8 +12,8 @@ bypass	5	5	5	bypassPermissions
 accept-edits	2	0	2	acceptEdits
 dont-ask	4	0	4	dontAsk
 bypass-permissions	5	0	5	bypassPermissions
-full_access	0	0	5	-
-full-access	0	0	5	-
+full_access	5	5	5	bypassPermissions
+full-access	5	5	5	bypassPermissions
 plan	0	0	0	-
 	0	0	0	-
 -	0	0	0	-

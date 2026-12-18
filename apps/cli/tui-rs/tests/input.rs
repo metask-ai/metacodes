@@ -766,6 +766,18 @@ fn mode_command_refuses_bypass_and_auto_before_the_kernel_is_asked_when_settings
         )
     );
     d.state.composer.set_text("");
+    typed(&mut d, "/mode auto");
+    d.event(key(KeyCode::Enter));
+    assert!(d.kernel.modes.is_empty());
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "Permission mode not changed: auto is disabled by settings (disableBypassPermissionsMode)".into()
+        )
+    );
+    d.state.composer.set_text("");
+    d.state.info.bypass_disabled = false;
     d.state.info.auto_disabled = true;
     typed(&mut d, "/mode auto");
     d.event(key(KeyCode::Enter));
