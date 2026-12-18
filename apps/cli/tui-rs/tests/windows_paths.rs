@@ -154,6 +154,9 @@ fn the_rescue_sequence_still_ends_every_mode_it_started() {
 }
 
 #[cfg(windows)]
+mod common;
+
+#[cfg(windows)]
 mod windows {
     use metacodes_tui::kernel::HomeInputs;
     use std::path::Path;
@@ -169,6 +172,216 @@ mod windows {
 
     fn plain(path: &Path) -> bool {
         !path.to_string_lossy().starts_with(r"\\?\")
+    }
+
+    static CONSOLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[derive(Clone, Copy)]
+    struct Key {
+        vk: u16,
+        scan: u16,
+        ch: u16,
+        state: u32,
+    }
+
+    const fn typed_key(vk: u8, scan: u16, ch: u8) -> Key {
+        Key {
+            vk: vk as u16,
+            scan,
+            ch: ch as u16,
+            state: 0,
+        }
+    }
+
+    const fn arrow(vk: u16, scan: u16) -> Key {
+        Key {
+            vk,
+            scan,
+            ch: 0,
+            state: windows_sys::Win32::System::Console::ENHANCED_KEY,
+        }
+    }
+
+    const Y: Key = typed_key(b'Y', 0x15, b'y');
+    const N: Key = typed_key(b'N', 0x31, b'n');
+    const D: Key = typed_key(b'D', 0x20, b'd');
+    const ONE: Key = typed_key(b'1', 0x02, b'1');
+    const TWO: Key = typed_key(b'2', 0x03, b'2');
+    const ENTER: Key = typed_key(0x0d, 0x1c, b'\r');
+    const UP: Key = arrow(0x26, 0x48);
+    const DOWN: Key = arrow(0x28, 0x50);
+    const CTRL_C: Key = Key {
+        vk: b'C' as u16,
+        scan: 0x2e,
+        ch: 0x03,
+        state: windows_sys::Win32::System::Console::LEFT_CTRL_PRESSED,
+    };
+
+    fn key_record(key: Key, down: bool) -> windows_sys::Win32::System::Console::INPUT_RECORD {
+        use windows_sys::Win32::System::Console::INPUT_RECORD;
+        use windows_sys::Win32::System::Console::INPUT_RECORD_0;
+        use windows_sys::Win32::System::Console::KEY_EVENT;
+        use windows_sys::Win32::System::Console::KEY_EVENT_RECORD;
+        use windows_sys::Win32::System::Console::KEY_EVENT_RECORD_0;
+        INPUT_RECORD {
+            EventType: KEY_EVENT as u16,
+            Event: INPUT_RECORD_0 {
+                KeyEvent: KEY_EVENT_RECORD {
+                    bKeyDown: i32::from(down),
+                    wRepeatCount: 1,
+                    wVirtualKeyCode: key.vk,
+                    wVirtualScanCode: key.scan,
+                    uChar: KEY_EVENT_RECORD_0 {
+                        UnicodeChar: key.ch,
+                    },
+                    dwControlKeyState: key.state,
+                },
+            },
+        }
+    }
+
+    fn console_round_trip(keys: &[Key]) -> Vec<crossterm::event::KeyEvent> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::GENERIC_READ;
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::CreateFileW;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING;
+        use windows_sys::Win32::System::Console::AllocConsole;
+        use windows_sys::Win32::System::Console::FlushConsoleInputBuffer;
+        use windows_sys::Win32::System::Console::WriteConsoleInputW;
+
+        unsafe { AllocConsole() };
+        let name: Vec<u16> = "CONIN$\0".encode_utf16().collect();
+        let input = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(input, INVALID_HANDLE_VALUE, "the test has no console input");
+        crossterm::terminal::enable_raw_mode().expect("raw mode");
+        assert_ne!(unsafe { FlushConsoleInputBuffer(input) }, 0);
+        let records: Vec<_> = keys
+            .iter()
+            .flat_map(|key| [key_record(*key, true), key_record(*key, false)])
+            .collect();
+        let mut written = 0u32;
+        assert_ne!(
+            unsafe {
+                WriteConsoleInputW(input, records.as_ptr(), records.len() as u32, &mut written)
+            },
+            0
+        );
+        assert_eq!(written as usize, records.len());
+        let mut events = Vec::new();
+        while events.len() < records.len() {
+            assert!(
+                crossterm::event::poll(std::time::Duration::from_secs(10)).expect("poll"),
+                "only {} of {} key records came back from the console",
+                events.len(),
+                records.len()
+            );
+            if let crossterm::event::Event::Key(key) = crossterm::event::read().expect("read") {
+                events.push(key);
+            }
+        }
+        crossterm::terminal::disable_raw_mode().expect("cooked mode");
+        unsafe { CloseHandle(input) };
+        events
+    }
+
+    #[test]
+    fn win32_console_key_records_drive_permission_and_ask_dialogs() {
+        use metacodes_tui::app::Event;
+        use metacodes_tui::app::dialog::Dialog;
+        use metacodes_tui::kernel::UiResponse;
+        use metacodes_tui::kernel::event::PermissionChoice;
+
+        let _console = CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let open = |script: &str| {
+            let mut d = super::common::Driver::new(script, 80, 24, dir.path());
+            d.advance(2);
+            d
+        };
+        let press = |d: &mut super::common::Driver, keys: &[Key]| {
+            for key in console_round_trip(keys) {
+                d.event(Event::Key(key));
+            }
+        };
+
+        let permission = "user q\npermission Bash {\"command\":\"ls\"}\nend\n";
+        let cases: [(&[Key], PermissionChoice); 6] = [
+            (&[Y], PermissionChoice::AllowOnce),
+            (&[N], PermissionChoice::DenyOnce),
+            (&[D], PermissionChoice::DenySession),
+            (&[DOWN, ENTER], PermissionChoice::DenyOnce),
+            (&[DOWN, DOWN, UP, ENTER], PermissionChoice::DenyOnce),
+            (&[UP, ENTER], PermissionChoice::DenySession),
+        ];
+        for (keys, choice) in cases {
+            let mut d = open(permission);
+            assert!(matches!(d.state.dialog, Some(Dialog::Permission(_))));
+            press(&mut d, keys);
+            assert!(d.state.dialog.is_none());
+            assert!(
+                matches!(
+                    d.kernel.answers.as_slice(),
+                    [UiResponse::Permission { choice: c, .. }] if *c == choice
+                ),
+                "{choice:?}: {:?}",
+                d.kernel.answers
+            );
+        }
+        let mut d = open(permission);
+        press(&mut d, &[CTRL_C]);
+        assert!(d.state.dialog.is_none());
+        assert!(
+            matches!(
+                d.kernel.answers.as_slice(),
+                [UiResponse::Permission {
+                    choice: PermissionChoice::DenyOnce,
+                    ..
+                }]
+            ),
+            "{:?}",
+            d.kernel.answers
+        );
+        assert!(!d.state.is_generating());
+
+        let ask = r#"user q
+ask [{"question":"Pick a layout","header":"Layout","multi":false,"options":[{"label":"Grid","description":"","preview":""},{"label":"List","description":"","preview":""}]}]
+end
+"#;
+        let cases: [(&[Key], &str); 4] = [
+            (&[TWO], "List"),
+            (&[ONE], "Grid"),
+            (&[DOWN, ENTER], "List"),
+            (&[DOWN, UP, ENTER], "Grid"),
+        ];
+        for (keys, label) in cases {
+            let mut d = open(ask);
+            assert!(matches!(d.state.dialog, Some(Dialog::Ask(_))));
+            press(&mut d, keys);
+            assert!(d.state.dialog.is_none());
+            assert_eq!(
+                d.kernel.answers,
+                vec![UiResponse::Answers(vec![vec![label.to_string()]])]
+            );
+        }
+        let mut d = open(ask);
+        press(&mut d, &[CTRL_C]);
+        assert!(d.state.dialog.is_none());
+        assert_eq!(d.kernel.answers, vec![UiResponse::Unavailable]);
+        assert!(!d.state.is_generating());
     }
 
     fn ctrl_j_record(down: bool) -> windows_sys::Win32::System::Console::INPUT_RECORD {
@@ -213,6 +426,7 @@ mod windows {
         use windows_sys::Win32::System::Console::FlushConsoleInputBuffer;
         use windows_sys::Win32::System::Console::WriteConsoleInputW;
 
+        let _console = CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { AllocConsole() };
         let name: Vec<u16> = "CONIN$\0".encode_utf16().collect();
         let input = unsafe {
