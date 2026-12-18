@@ -641,6 +641,7 @@ fn next_term_event(wait: std::time::Duration) -> Option<crossterm::event::Event>
 }
 
 fn interrupt() -> ! {
+    super::startup::stop_running_git();
     crate::term::restore();
     #[cfg(windows)]
     crate::term::console::restore();

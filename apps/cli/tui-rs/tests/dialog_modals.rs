@@ -446,3 +446,35 @@ fn a_paste_with_help_open_over_the_model_picker_does_not_reach_the_picker() {
         "paste leaked to the composer"
     );
 }
+
+fn type_slowly(d: &mut Driver, text: &str) {
+    for c in text.chars() {
+        d.event(key(KeyCode::Char(c), KeyModifiers::NONE));
+        d.state.clock += Duration::from_millis(80);
+        d.event(Event::Tick);
+    }
+}
+
+#[test]
+fn an_agent_list_opened_in_a_reply_does_not_swallow_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = generating_with_agents(dir.path());
+    d.event(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(d.state.switcher.view, AgentView::List);
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    type_slowly(&mut d, "h");
+    assert_eq!(d.state.composer.text(), "h", "{:#?}", d.rows());
+    assert_eq!(d.state.switcher.view, AgentView::Closed);
+}
+
+#[test]
+fn help_opened_in_a_reply_is_closed_at_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = generating_with_agents(dir.path());
+    d.event(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(d.state.help_open);
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    assert!(!d.state.help_open, "{:#?}", d.rows());
+}

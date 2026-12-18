@@ -319,3 +319,108 @@ fn a_long_chinese_file_name_takes_one_row_and_follows_the_width() {
         s.dump()
     );
 }
+
+#[cfg(unix)]
+fn git_blocks_in(dir: &Path) {
+    let git = dir.join(".git");
+    std::fs::create_dir_all(git.join("objects")).unwrap();
+    std::fs::create_dir_all(git.join("refs")).unwrap();
+    let head = std::ffi::CString::new(git.join("HEAD").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(head.as_ptr(), 0o600) }, 0);
+}
+
+#[cfg(unix)]
+fn git_waits_in(dir: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(dir.join(".git").join("HEAD"))
+        .is_ok()
+}
+
+#[cfg(unix)]
+fn behind_a_shell(spec: &mut Spawn<'_>) {
+    let mut args = vec![
+        "-c".to_string(),
+        "\"$0\" \"$@\"; echo; echo tui-ended-$?; sleep 3".to_string(),
+        BIN.to_string(),
+    ];
+    args.append(&mut spec.args);
+    spec.program = "/bin/sh";
+    spec.args = args;
+}
+
+#[cfg(unix)]
+fn slow_git_session() -> Session {
+    let (mut spec, dir) = Spawn::demo("await-input\nassistant hello\nend\n", 80, 24);
+    git_blocks_in(dir.path());
+    behind_a_shell(&mut spec);
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.first_frame_at.is_some());
+    s.wait_for("the empty input box", |s| s.draft_lines() == [""]);
+    s
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_still_waiting_is_stopped_when_the_tui_ends() {
+    if which("git").is_none() {
+        return;
+    }
+    let mut s = slow_git_session();
+    s.send(CTRL_C);
+    s.settle(Duration::from_millis(100));
+    s.send(CTRL_C);
+    s.wait_for("the TUI ended", |s| find(&s.raw, b"tui-ended-0").is_some());
+    s.settle(Duration::from_millis(300));
+    assert!(
+        !git_waits_in(s.dir.path()),
+        "the TUI ended and left its git running"
+    );
+    s.wait_exit();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_the_startup_git_started_is_stopped_with_it_when_the_tui_ends() {
+    let (mut spec, dir) = Spawn::demo("await-input\nassistant hello\nend\n", 80, 24);
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let pid_file = dir.path().join("helper.pid");
+    runnable::script(
+        &bin.join("git"),
+        &format!("sleep 30 &\necho $! > '{}'\nwait\n", pid_file.display()),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    spec.env.push(("PATH".into(), path));
+    behind_a_shell(&mut spec);
+    let mut s = Session::start(spec, dir);
+    s.wait_for("the empty input box", |s| s.draft_lines() == [""]);
+    s.wait_for("the helper started", |s| {
+        std::fs::read_to_string(s.dir.path().join("helper.pid"))
+            .is_ok_and(|t| t.trim().parse::<i32>().is_ok())
+    });
+    let helper: libc::pid_t = std::fs::read_to_string(s.dir.path().join("helper.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    s.send(CTRL_C);
+    s.settle(Duration::from_millis(100));
+    s.send(CTRL_C);
+    s.wait_for("the TUI ended", |s| find(&s.raw, b"tui-ended-0").is_some());
+    s.settle(Duration::from_millis(300));
+    let alive = unsafe { libc::kill(helper, 0) } == 0;
+    if alive {
+        unsafe {
+            libc::kill(helper, libc::SIGKILL);
+        }
+    }
+    assert!(!alive, "the TUI ended and left git's own child running");
+    s.wait_exit();
+}

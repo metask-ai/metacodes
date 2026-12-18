@@ -898,3 +898,43 @@ fn a_resize_that_brings_no_event_still_lays_the_screen_out_again() {
     assert_banner_whole(&s);
     assert_box_after_transcript(&s, 1);
 }
+
+fn pasted_with(separator: &str, filler: usize) -> (Vec<String>, String) {
+    let (mut spec, dir) = Spawn::demo("user hi\n", 80, 24);
+    let state = dir.path().join("state");
+    spec.args.push("--state-dir".into());
+    spec.args.push(state.to_string_lossy().into_owned());
+    let mut s = Session::start(spec, dir);
+    s.wait_step(0);
+    let lines: Vec<String> = (0..80)
+        .map(|i| format!("pasted line {i:02}{}", "x".repeat(filler)))
+        .collect();
+    let mut bytes = b"\x1b[200~".to_vec();
+    bytes.extend_from_slice(lines.join(separator).as_bytes());
+    bytes.extend_from_slice(b"\x1b[201~");
+    s.send(&bytes);
+    s.wait_for("the placeholder", |s| {
+        s.draft_lines()
+            .iter()
+            .any(|l| l.starts_with("[Pasted text #1"))
+    });
+    let stored =
+        std::fs::read_to_string(s.dir.path().join("state").join("pastes").join("1.txt")).unwrap();
+    (
+        s.draft_lines(),
+        stored.replace(&lines.join("\n"), "<the lines joined by LF>"),
+    )
+}
+
+#[test]
+fn a_large_paste_with_carriage_returns_counts_its_lines_and_stores_line_feeds() {
+    for (separator, filler) in [("\r", 0), ("\r\n", 0), ("\r", 60), ("\r\n", 60)] {
+        let (draft, stored) = pasted_with(separator, filler);
+        assert_eq!(
+            draft,
+            ["[Pasted text #1 +79 lines]"],
+            "{separator:?} {filler}"
+        );
+        assert_eq!(stored, "<the lines joined by LF>", "{separator:?} {filler}");
+    }
+}

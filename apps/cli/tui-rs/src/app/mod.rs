@@ -1255,6 +1255,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 search_append(state, &text);
             } else if state.switcher.view != agents::AgentView::Closed {
             } else {
+                let text = paste::with_line_feeds(text);
                 let stored = match &state.state_root {
                     Some(root) if paste::is_large(&text) => paste::store(root, &text),
                     _ => None,
@@ -2071,6 +2072,10 @@ fn fire_cron(state: &mut UiState, prompt: String) -> Vec<Effect> {
 }
 
 fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
+    if state.switcher.view == agents::AgentView::List {
+        state.switcher.close();
+    }
+    state.help_open = false;
     state.collapse_thinking();
     state.close_segment();
     state.continue_cell = None;
