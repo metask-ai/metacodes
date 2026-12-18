@@ -17,7 +17,6 @@ pub fn bind(app: *App) commands.Commands {
         .compact = compact,
         .add_directory = addDirectory,
         .set_effort = setEffort,
-        .state_root = stateRoot,
     };
 }
 
@@ -84,10 +83,6 @@ fn setEffort(ctx: *anyopaque, requested: ?ReasoningEffort) !void {
         if (!levels.contains(effort)) return error.UnsupportedReasoningLevel;
     }
     try app.setReasoningEffort(effort);
-}
-
-fn stateRoot(ctx: *anyopaque) []const u8 {
-    return session(ctx).stateRoot();
 }
 
 pub fn updates(app: *App) Updates {

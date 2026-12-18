@@ -124,6 +124,25 @@ status, compatibility boundaries, and entry points are defined by
   warning that names the file; set the start mode with `--permission` or
   `permissions.defaultMode` in `.claude/settings.json`
   ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+- **`metacodes-tui` has no `/theme` command, and a saved `theme` is ignored:**
+  the colors follow the terminal background, dark or light, as an `auto`
+  theme did. A `theme` key at the top level of `config.json` is ignored with
+  one startup notice that names the file; when it held `mono`, the notice
+  says to start with `--no-theme` or set `NO_COLOR=1`, which still turn the
+  colors off. A typed `/theme` goes to the model as typed, with the note for
+  a line that names no command. The web and daemon interfaces answer
+  `/theme` as unsupported, as they answer `/vim`, and save nothing
+  ([doc/API.md](doc/API.md#cli-surface)).
+- **`metacodes-tui` has no `/kg` command:** a typed `/kg` goes to the model
+  as typed, with the same note. The KG tools the model uses and
+  `metacodes kg` are unchanged.
+- **`metacodes-tui` has no `/cost` command:** a typed `/cost` goes to the
+  model as typed, with the same note. The cost budget stop names the input
+  and output tokens of the session instead of a price the interface worked
+  out on its own; the runtime counts the budget.
+- **`metacodes-tui` has no `/edit` command:** a typed `/edit` goes to the
+  model as typed, with the same note. `/retry` still runs the last message
+  again.
 
 ## 0.18.2 — 2026-12-16
 

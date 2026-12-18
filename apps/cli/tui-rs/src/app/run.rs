@@ -84,7 +84,7 @@ where
         io::stdout().is_terminal(),
     ));
     crate::view::color::set_capability(cap);
-    let variant = startup_variant(options.no_theme, options.state_root.as_deref());
+    let variant = startup_variant(options.no_theme);
     let mut suggestion = match std::env::current_dir() {
         Ok(cwd) if io::stdout().is_terminal() => super::startup::SuggestionGit::start(&cwd),
         _ => super::startup::SuggestionGit::off(),
@@ -396,9 +396,6 @@ pub fn prepare_state<K: Kernel>(
     }
     state.state_root = options.state_root.clone();
     state.preview = options.preview;
-    if let Some(root) = &state.state_root {
-        state.model_prices = super::pricing::load_configured(root);
-    }
     state.permission_places = super::settings::PermissionPlaces::discover(
         std::path::Path::new(&state.info.cwd),
         crate::kernel::home_dir(),
@@ -476,14 +473,12 @@ pub fn prepare_state<K: Kernel>(
     if let Some(text) = options.recovered.as_deref() {
         super::startup::push_recovered_notice(&mut state, text);
     }
-    if let Some(text) = state
-        .state_root
-        .as_deref()
-        .and_then(super::startup::ignored_config_notice)
-    {
-        state
-            .transcript
-            .push(crate::transcript::CellKind::ResultWarn, &text);
+    if let Some(root) = state.state_root.as_deref() {
+        for text in super::startup::ignored_config_notices(root) {
+            state
+                .transcript
+                .push(crate::transcript::CellKind::ResultWarn, &text);
+        }
     }
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);
@@ -746,17 +741,13 @@ fn play_startup_splash(
 
 pub const NO_PROBE_ENV: &str = "METACODES_NO_PROBE";
 
-pub fn startup_variant(
-    no_theme: bool,
-    state_root: Option<&std::path::Path>,
-) -> crate::view::theme::Variant {
+pub fn startup_variant(no_theme: bool) -> crate::view::theme::Variant {
     use crate::view::theme::Variant;
     if no_theme {
-        return Variant::Monochrome;
+        Variant::Monochrome
+    } else {
+        Variant::Auto
     }
-    state_root
-        .and_then(crate::view::theme::persisted_variant)
-        .unwrap_or(Variant::Auto)
 }
 
 pub fn wants_background_probe(
@@ -1076,11 +1067,6 @@ fn apply<K: Kernel>(
         }
         Effect::RefreshTasks => return kernel.list_tasks().map(Event::TaskList),
         Effect::WriteStderr(text) => write_stderr_from_thread(text),
-        Effect::SaveTheme { root, variant } => {
-            let result = crate::view::theme::save_variant(&root, variant)
-                .map_err(|e| format!("{:?}", e.kind()));
-            return Some(Event::ThemeSaved(result));
-        }
         Effect::Panic => panic!("demo script requested a panic"),
         Effect::Suspend
         | Effect::ExternalEdit { .. }

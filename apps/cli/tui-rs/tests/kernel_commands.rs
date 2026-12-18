@@ -31,7 +31,7 @@ fn messages(kernel: &mut RealKernel) -> Vec<metacodes_tui::kernel::event::SavedM
 }
 
 #[test]
-fn retry_and_edit_rewrite_the_history_the_provider_sees() {
+fn retry_and_rewind_rewrite_the_history_the_provider_sees() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let provider = MockProvider::start(vec![
@@ -55,7 +55,7 @@ fn retry_and_edit_rewrite_the_history_the_provider_sees() {
         let history = messages(&mut kernel);
         let prompts: Vec<(usize, String)> = history
             .iter()
-            .filter(|m| metacodes_tui::app::calls::is_user_prompt(m))
+            .filter(|m| m.role == "user" && m.origin == "participant")
             .map(|m| {
                 let text = m
                     .blocks
@@ -66,10 +66,6 @@ fn retry_and_edit_rewrite_the_history_the_provider_sees() {
             .collect();
         assert_eq!(prompts.len(), 2, "{history:#?}");
         assert!(prompts[1].1.contains("second question"), "{prompts:#?}");
-
-        let listing = metacodes_tui::app::calls::editable_messages(&history);
-        assert!(listing.contains("     3  second question\n"), "{listing}");
-        assert!(!listing.contains("system-reminder"), "{listing}");
 
         kernel.call(&Call::Retry).expect("retry");
         ended(&mut inbox);

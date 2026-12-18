@@ -312,65 +312,6 @@ fn retry_reruns_the_last_message() {
 }
 
 #[test]
-fn edit_lists_messages_and_reruns_from_the_chosen_one() {
-    let mut d = driver(
-        "await-input\nassistant one\nend\nawait-input\nassistant two\nend\nawait-input\nassistant three\nend\n",
-    );
-    send(&mut d, "/edit ");
-    assert_eq!(last(&d).1, "No messages of yours to edit yet.");
-    send(&mut d, "first question\nwith a second line");
-    d.advance(2);
-    send(&mut d, "second question");
-    d.advance(2);
-    send(&mut d, "/edit ");
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::CommandResult,
-            "     1  first question …\n     3  second question\nusage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)".into()
-        )
-    );
-
-    send(&mut d, "/edit 2 nope");
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::ResultWarn,
-            "edit refused: that message is not one you wrote; only your own messages can be edited (NotUserMessage)".into()
-        )
-    );
-    send(&mut d, "/edit 9 nope");
-    assert_eq!(
-        last(&d).1,
-        "edit refused: there is no message at that position (PositionOutOfRange)"
-    );
-    send(&mut d, "/edit 0 nope");
-    assert_eq!(
-        last(&d).1,
-        "edit refused: the message number must be a positive whole number (InvalidPosition)"
-    );
-    send(&mut d, "/edit 3");
-    assert_eq!(
-        last(&d).1,
-        "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)"
-    );
-
-    send(&mut d, "/edit 3 better question");
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::ResultDim,
-            "Rewound to your message 3; rerunning with the edited text.".into()
-        )
-    );
-    assert!(d.state.is_generating());
-    assert_eq!(d.kernel.inputs.last().unwrap(), "better question");
-    assert!(d.kernel.calls.contains(&Call::Rewind(3)));
-    assert_eq!(d.kernel.history.len(), 3);
-    assert_eq!(d.kernel.history[2].blocks[0].text, "better question");
-}
-
-#[test]
 fn compact_reports_the_kernel_result_in_the_zig_words() {
     let mut d = driver("");
     d.kernel.compact_report = Some(CompactReport {
@@ -1058,9 +999,7 @@ fn permissions_shows_canonical_mode_and_session_rules() {
 }
 
 #[test]
-fn cost_uses_configured_prices_before_the_builtin_table() {
-    use metacodes_tui::app::model_picker::Offer;
-    use metacodes_tui::app::model_picker::OfferPrice;
+fn configured_model_prices_parse_for_the_kernel() {
     use metacodes_tui::app::pricing;
     let prices = pricing::parse_configured(
         r#"{"model_prices":{"fake-model":{"input":2,"output":10},"x/other":{"input":1,"output":1,"cached_input":0.5,"cache_write":0.25}}}"#,
@@ -1068,87 +1007,13 @@ fn cost_uses_configured_prices_before_the_builtin_table() {
     .unwrap();
     assert_eq!(prices.len(), 2);
     assert_eq!(prices[0].rates.cache_read_per_mtok, 2.0);
+    assert_eq!(prices[1].rates.cache_write_per_mtok, 0.25);
     assert!(pricing::parse_configured(r#"{"model_prices":{"m":{"input":1}}}"#).is_none());
     assert!(
         pricing::parse_configured(r#"{"model_prices":{"m":{"input":1,"output":1,"x":1}}}"#)
             .is_none()
     );
     assert!(pricing::parse_configured(r#"{}"#).unwrap().is_empty());
-    assert_eq!(
-        pricing::rate_for("claude-opus-4").unwrap().input_per_mtok,
-        15.0
-    );
-    assert_eq!(
-        pricing::rate_for("claude-3-haiku").unwrap().output_per_mtok,
-        5.0
-    );
-    assert_eq!(
-        pricing::rate_for("claude-sonnet-4").unwrap().input_per_mtok,
-        3.0
-    );
-    assert_eq!(
-        pricing::rate_for("meta-llama/llama-3:free")
-            .unwrap()
-            .input_per_mtok,
-        0.0
-    );
-    for unknown in [
-        "gpt-4o",
-        "gemini-2.5-pro",
-        "deepseek-chat",
-        "kimi-k2.5",
-        "glm-5.2",
-        "fake-model",
-    ] {
-        assert_eq!(pricing::rate_for(unknown), None, "{unknown}");
-    }
-    assert_eq!(
-        pricing::effective_rates(&prices, "anthropic/fake-model")
-            .unwrap()
-            .input_per_mtok,
-        2.0
-    );
-
-    let mut d = driver("user q\nusage 1000000 100000\nend\n");
-    d.state.model_prices = prices;
-    d.advance(3);
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  $3.0000\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       fake-model"
-    );
-
-    d.state.model_prices.clear();
-    d.state.info.model = "deepseek-chat".into();
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  unknown (no rate configured; set model_prices in config.json)\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       deepseek-chat"
-    );
-
-    d.state.current_offer = Some(Offer {
-        model: "deepseek-chat".into(),
-        price: Some(OfferPrice {
-            input_micros: 500_000,
-            output_micros: 2_000_000,
-            cached_input_micros: Some(100_000),
-            cache_write_micros: None,
-        }),
-        ..Default::default()
-    });
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  $0.7000\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       deepseek-chat"
-    );
-
-    d.state.current_offer = None;
-    d.state.info.model = "openrouter/model:free".into();
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  $0.0000\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       openrouter/model:free"
-    );
 }
 
 #[test]
@@ -1187,11 +1052,6 @@ fn clear_and_resume_reset_usage_tasks_and_agents() {
     );
     assert!(d.state.tasks.is_empty());
     assert!(d.state.agents.is_empty());
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  $0.0000\nUsage:       0 input, 0 output, 0 cache read, 0 cache write\nModel:       claude-sonnet-4"
-    );
 
     let mut d = driver("user q\nusage 500000 100000\nend\n");
     d.state.info.model = "claude-sonnet-4".into();
@@ -1226,11 +1086,6 @@ fn clear_and_resume_reset_usage_tasks_and_agents() {
     );
     assert!(d.state.tasks.is_empty());
     assert!(d.state.agents.is_empty());
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  $0.0000\nUsage:       0 input, 0 output, 0 cache read, 0 cache write\nModel:       claude-sonnet-4"
-    );
 }
 
 #[test]
@@ -1416,18 +1271,6 @@ fn a_slash_command_followed_by_a_newline_parses_its_verb_instead_of_sending_a_pr
     send(&mut d, "/help\r\nme");
     assert_eq!(last(&d).1, "/help takes no arguments");
     assert!(d.state.help_dialog.is_none());
-    assert!(d.kernel.inputs.is_empty(), "{:?}", d.kernel.inputs);
-}
-
-#[test]
-fn cost_without_active_model_names_not_set_and_unknown_rate() {
-    let mut d = driver("");
-    d.state.set_unbound(Some("No model is set up.".into()));
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  unknown (no rate configured; set model_prices in config.json)\nUsage:       0 input, 0 output, 0 cache read, 0 cache write\nModel:       not set"
-    );
     assert!(d.kernel.inputs.is_empty(), "{:?}", d.kernel.inputs);
 }
 

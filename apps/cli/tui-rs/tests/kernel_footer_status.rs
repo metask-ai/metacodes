@@ -49,13 +49,12 @@ fn apply_effects(state: &mut UiState, kernel: &mut RealKernel, effects: Vec<Effe
 }
 
 #[test]
-fn real_kernel_finish_run_resume_edit_and_clear_refresh_footer_cache() {
+fn real_kernel_finish_run_resume_and_clear_refresh_footer_cache() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let provider = MockProvider::start(vec![
             Step::Text("first reply with several words to create tokens".into()),
             Step::Text("second reply with even more words for context growth".into()),
-            Step::Text("edited reply".into()),
         ]);
 
         let session_id = "0123456789abcdef01234568";
@@ -115,26 +114,6 @@ fn real_kernel_finish_run_resume_edit_and_clear_refresh_footer_cache() {
             Some(resumed_tokens),
             calls::describe_context(&mut resumed).map(|r| r.estimated_tokens)
         );
-
-        let fx = submit(&mut resumed_state, "/edit 3 shorter".into());
-        apply_effects(&mut resumed_state, &mut resumed, fx);
-        let after_edit_rewind = resumed_state.context_tokens;
-        assert!(
-            after_edit_rewind < resumed_tokens,
-            "{after_edit_rewind} < {resumed_tokens}"
-        );
-        let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
-        else {
-            unreachable!()
-        };
-        assert_eq!(end.outcome, RunOutcome::Completed);
-        let now = resumed_state.clock;
-        let fx = dispatch(
-            &mut resumed_state,
-            Event::Kernel(KernelMsg::RunEnded(end)),
-            now,
-        );
-        apply_effects(&mut resumed_state, &mut resumed, fx);
 
         let fx = submit(&mut resumed_state, "/clear".into());
         apply_effects(&mut resumed_state, &mut resumed, fx);

@@ -715,64 +715,6 @@ fn mcp_names_why_a_reconnect_target_is_refused_and_shows_unloaded_servers() {
 }
 
 #[test]
-fn kg_shows_status_plan_and_sync() {
-    let mut d = driver("");
-    d.kernel.json.insert(
-        Slot::KgStatus,
-        Ok(r#"{"domain":"work-1","transport":"unconfigured","ready":false,"plan_root_id":null,"degraded":{"kind":"unconfigured","message":"not configured","hint":"metacodes kg install"}}"#.into()),
-    );
-    send(&mut d, "/kg");
-    assert_eq!(
-        last(&d).1,
-        "KG unavailable: unconfigured\nReason: not configured\nFix: metacodes kg install"
-    );
-    d.kernel.json.insert(
-        Slot::KgStatus,
-        Ok(r#"{"domain":"work-1","transport":"daemon","ready":true,"plan_root_id":7,"degraded":null}"#.into()),
-    );
-    send(&mut d, "/kg");
-    assert_eq!(last(&d).1, "KG store: daemon\ndomain:   work-1");
-    d.kernel.json.insert(
-        Slot::KgPlan,
-        Ok(r##"{"root_id":7,"markdown":"# Plan\n- [ ] step\n"}"##.into()),
-    );
-    send(&mut d, "/kg plan");
-    assert_eq!(last(&d).1, "# Plan\n- [ ] step");
-    let (slot, request) = json_calls(&d).pop().unwrap();
-    assert_eq!(slot, Slot::KgPlan);
-    assert_eq!(request["root_id"], 7);
-    d.kernel.json.insert(
-        Slot::KgSync,
-        Ok(r#"{"memory_dir":"/m","synced":2,"failed":0,"skipped":1}"#.into()),
-    );
-    send(&mut d, "/kg sync");
-    assert_eq!(
-        last(&d).1,
-        "Memory sync done: 2 imported, 0 failed, 1 skipped (index or invalid path)."
-    );
-    for stubbed in [
-        "mem",
-        "projects",
-        "gc",
-        "gc!",
-        "merge 1 2",
-        "forget 3",
-        "forget! 3",
-        "refs 4",
-        "confirm 4 uses 5",
-        "correct 4 uses 5 x",
-        "frob",
-    ] {
-        send(&mut d, &format!("/kg {stubbed}"));
-        assert_eq!(
-            last(&d),
-            (CellKind::CommandResult, reports::KG_USAGE.into())
-        );
-    }
-    assert_eq!(reports::KG_USAGE, "Usage: /kg [plan | sync]");
-}
-
-#[test]
 fn memory_lists_slots_and_resolves_edit_targets() {
     use metacodes_tui::commands::memory as memory_slots;
     let dir = tempfile::tempdir().unwrap();

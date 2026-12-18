@@ -309,7 +309,6 @@ pub enum Event {
         result: Result<(), String>,
     },
     AllowRulePersisted(Result<String, String>),
-    ThemeSaved(Result<(), String>),
     AgentOutput {
         id: String,
         text: Result<String, String>,
@@ -389,10 +388,6 @@ pub enum Effect {
     KernelAdvance,
     RefreshTasks,
     WriteStderr(String),
-    SaveTheme {
-        root: std::path::PathBuf,
-        variant: crate::view::theme::Variant,
-    },
     Panic,
     Suspend,
     ExternalEdit {
@@ -503,7 +498,6 @@ pub struct UiState {
     pub loop_remaining: Option<u32>,
     pub goal_status: Option<String>,
     pub session_epoch: u64,
-    pub model_prices: Vec<pricing::ModelPrice>,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
     pub remembered_efforts: BTreeMap<model_picker::ModelKey, String>,
@@ -618,7 +612,6 @@ impl UiState {
             loop_remaining: None,
             goal_status: None,
             session_epoch: 0,
-            model_prices: Vec::new(),
             effort: None,
             effort_levels: None,
             remembered_efforts: BTreeMap::new(),
@@ -1493,15 +1486,6 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             Vec::new()
         }
-        Event::ThemeSaved(result) => {
-            if let Err(err) = result {
-                state
-                    .transcript
-                    .push(CellKind::ResultWarn, &format!("Not saved: {err}"));
-                return vec![Effect::Redraw];
-            }
-            Vec::new()
-        }
         Event::PermissionRulesUpdated(result) => {
             if result.is_ok() {
                 state.rules_dirty = false;
@@ -2051,12 +2035,10 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
         )),
         StopReason::Budget => Some((
             CellKind::Warning,
-            match crate::commands::cost::session_cost(state) {
-                Some(cost) => format!(
-                    "Cost budget reached (${cost:.4} this session); the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET."
-                ),
-                None => "Cost budget reached; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.".to_string(),
-            },
+            format!(
+                "Cost budget reached after {} input and {} output tokens this session; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
+                state.usage.input_tokens, state.usage.output_tokens
+            ),
         )),
         StopReason::CheckpointBudgetExhausted | StopReason::CheckpointResourceLimit => {
             Some((CellKind::Error, format!("Error: {}", stop.name())))

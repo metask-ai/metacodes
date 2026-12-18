@@ -927,7 +927,7 @@ fn a_teamwork_proposal_left_waiting_in_line_mode_is_rejected_with_guidance() {
         approved: None,
     });
     let mut out = Vec::new();
-    let mut reader = std::io::Cursor::new(b"/cost\n/exit\n".to_vec());
+    let mut reader = std::io::Cursor::new(b"/status\n/exit\n".to_vec());
     let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
         Ok(m) => Recv::Msg(m),
         Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,

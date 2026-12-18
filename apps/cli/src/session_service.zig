@@ -3,8 +3,6 @@ const commands = @import("metacodes-base").app.session_commands;
 const PermissionMode = @import("metacodes-base").util.permission_mode.PermissionMode;
 const ReasoningEffort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
 const model_command = @import("repl/model_command.zig");
-const theme_mod = @import("repl/tui/theme.zig");
-const session_theme = @import("repl/tui/session_theme.zig");
 const session_intent = @import("session_intent.zig");
 const history_commands = @import("repl/history_commands.zig");
 
@@ -18,7 +16,6 @@ pub const CommandOutcome = struct {
         model_changed,
         mode_changed,
         dirs_changed,
-        theme_changed,
         reasoning_changed,
         compacted,
         /// 非本命令面负责（纯展示命令 / 未知动词）→ caller 自渲染/兜底。
@@ -36,7 +33,6 @@ pub const CommandOutcome = struct {
         mode: PermissionMode,
         compact: commands.CompactResult,
         dir: []const u8, // 新增目录
-        theme: struct { variant: theme_mod.Variant, persisted: bool },
         err_name: []const u8, // 错误名（借 @errorName，静态）
         text: []const u8, // 通用静态串（提示/回显）
     };
@@ -56,7 +52,6 @@ pub const CommandOutcome = struct {
                 std.fmt.bufPrint(buf, "permission mode → {s}", .{@tagName(m)}) catch "mode changed",
             .compact => |c| std.fmt.bufPrint(buf, "compacted {d} messages ({d} → {d} active)", .{ c.dropped, c.before, c.after }) catch "compacted",
             .dir => |d| std.fmt.bufPrint(buf, "added directory: {s}", .{d}) catch "directory added",
-            .theme => |t| std.fmt.bufPrint(buf, "theme → {s}", .{theme_mod.variantName(t.variant)}) catch "theme changed",
             .err_name => |e| std.fmt.bufPrint(buf, "error: {s}", .{e}) catch "error",
             .text => |t| t,
         };
@@ -74,7 +69,7 @@ pub const SessionService = struct {
     /// （setModel 收集候选做 provider 守卫）;driver 线程的临时分配器。
     /// 只处理 **config 轴 mutation**，以及无参 `/mode`（报告当前模式、不改，.noop）；
     /// 纯展示命令 / 未知动词 / 其余缺参的展示子形式 → .unhandled，
-    /// caller 自渲染（如 /model 无参列候选、/theme 无参列变体）。
+    /// caller 自渲染（如 /model 无参列候选）。
     pub fn exec(self: *SessionService, alloc: std.mem.Allocator, verb: []const u8, args: []const u8) CommandOutcome {
         const eql = std.mem.eql;
         if (eql(u8, verb, "model")) {
@@ -97,10 +92,6 @@ pub const SessionService = struct {
         if (eql(u8, verb, "add-dir")) {
             if (args.len == 0) return .{ .kind = .noop, .ok = false, .data = .{ .text = "usage: /add-dir <path>" } };
             return self.addDirectory(args);
-        }
-        if (eql(u8, verb, "theme")) {
-            if (args.len == 0) return .{ .kind = .unhandled, .ok = true }; // 无参=列变体(展示)→caller
-            return self.setTheme(args);
         }
         return .{ .kind = .unhandled, .ok = true };
     }
@@ -199,17 +190,6 @@ pub const SessionService = struct {
             else => return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(err) } },
         };
         return .{ .kind = .reasoning_changed, .ok = true, .data = .{ .text = if (effort) |level| level.name() else "default" } };
-    }
-
-    pub fn setTheme(self: *SessionService, variant_name: []const u8) CommandOutcome {
-        const variant = theme_mod.parseVariant(variant_name) orelse {
-            return .{ .kind = .err, .ok = false, .data = .{ .text = "unknown theme (try: auto, dark, light, mono)" } };
-        };
-        const persisted = session_theme.set(variant, self.config.state_root(self.config.ctx)) catch |e| {
-            // theme 已切，仅持久化失败 → 仍算 changed，但 ok=false 带错误
-            return .{ .kind = .theme_changed, .ok = false, .data = .{ .err_name = @errorName(e) } };
-        };
-        return .{ .kind = .theme_changed, .ok = true, .data = .{ .theme = .{ .variant = variant, .persisted = persisted } } };
     }
 };
 

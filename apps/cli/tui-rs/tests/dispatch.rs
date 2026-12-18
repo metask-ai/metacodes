@@ -498,13 +498,11 @@ fn spinner_shows_time_and_tokens_after_two_seconds() {
 fn slash_commands_run_from_the_registry() {
     let mut d = driver("user q\nusage 100 20\nend\n");
     d.advance(3);
-    type_and_submit(&mut d, "/cost");
+    type_and_submit(&mut d, "/permissions");
     let cells = d.state.transcript.cells();
-    assert_eq!(cells[cells.len() - 2].text, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  unknown (no rate configured; set model_prices in config.json)\nUsage:       100 input, 20 output, 0 cache read, 0 cache write\nModel:       fake-model"
-    );
+    assert_eq!(cells[cells.len() - 2].text, "/permissions");
+    assert_eq!(cells[cells.len() - 1].kind, CellKind::CommandResult);
+    assert!(d.kernel.inputs.iter().all(|i| i != "/permissions"));
     assert!(!d.state.is_generating());
 
     let fx = type_and_submit(&mut d, "/exit now");
