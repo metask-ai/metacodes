@@ -1664,6 +1664,18 @@ mod pump_tests {
     }
 
     #[test]
+    fn a_chunk_that_arrives_without_a_step_is_handled_before_the_frame_it_makes_due() {
+        let mut pump = FakePump::new();
+        pump.clock += FRAME_WINDOW;
+        let due = pump.clock + Duration::from_secs(1);
+        let mut queued = VecDeque::from([chunk("last")]);
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Open);
+        assert_eq!(pump.log, ["chunk last"]);
+        assert!(queued.is_empty());
+        assert!(pump.frame_ready(pump.now()));
+    }
+
+    #[test]
     fn a_quit_from_a_key_stops_the_round_and_the_tick() {
         let mut pump = FakePump::new();
         pump.quit_on = Some("key q".into());
