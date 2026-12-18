@@ -3415,3 +3415,123 @@ fn a_chat_only_metask_model_chosen_in_the_sign_in_chooser_is_stored_and_sent_to_
         }
     });
 }
+
+fn relay_and_skewed(origin: &str) -> String {
+    json!({"custom_providers": {
+        "relay": {
+            "display_name": "House relay",
+            "env_aliases": [{"name": "RELAY_API_KEY", "kind": "api_key", "canonical": true}],
+            "channels": [{"id": "primary", "base_url": format!("{origin}/v1"), "protocol": {"wire": "openai_chat"}}],
+            "models": [{"request_model_id": "relay-pro"}]
+        },
+        "skewed": {
+            "display_name": "Skewed relay",
+            "env_aliases": [{"name": "SKEWED_API_KEY", "kind": "api_key", "canonical": true}],
+            "channels": [{"id": "primary", "base_url": format!("{origin}/skewed"), "protocol": {"wire": "openai_responses", "path_suffix": "/chat/completions"}}],
+            "models": [{"request_model_id": "skewed-model"}]
+        }
+    }})
+    .to_string()
+}
+
+#[test]
+fn a_session_whose_base_url_ends_in_another_protocols_endpoint_is_refused_with_both_protocols() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
+    locked(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("ok".into())]);
+        let origin = provider.origin();
+        for (kind, path, endpoint, selected) in [
+            (
+                "openai",
+                "/v1/responses",
+                "OpenAI Responses",
+                "OpenAI Chat Completions",
+            ),
+            (
+                "anthropic",
+                "/v1/chat/completions",
+                "OpenAI Chat Completions",
+                "Anthropic Messages",
+            ),
+        ] {
+            let mut config = kernel_support::config(&sandbox, &provider);
+            config.provider = metacodes_tui::kernel::real::Provider::parse(kind).expect("provider");
+            config.base_url = format!("{origin}{path}");
+            let (sink, _inbox) = kernel_support::channel_sink();
+            let Err(err) = RealKernel::start(config, sink) else {
+                panic!("a {kind} Session at {path} was created");
+            };
+            assert_eq!(
+                metacodes_tui::kernel::real::status_name(err.status),
+                "InvalidArgument",
+                "{err}"
+            );
+            let diagnostic = format!(
+                "base_url ends in the {endpoint} endpoint path, but provider_kind_code and protocol_kind_code select {selected}"
+            );
+            assert!(err.detail.contains(&diagnostic), "{err}");
+        }
+        assert!(provider.seen().is_empty());
+    });
+}
+
+#[test]
+fn a_route_switch_to_another_protocols_endpoint_is_refused_and_the_session_keeps_its_route() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
+    locked(|| {
+        let mut boot = Boot::new()
+            .env("RELAY_API_KEY", "sk-workspace-4444")
+            .env("SKEWED_API_KEY", "sk-stored-new-7777");
+        let origin = boot.provider.origin();
+        boot.flags.provider = Some("relay".into());
+        boot.flags.model = Some("relay-pro".into());
+        boot.flags.reasoning_effort = Some("high".into());
+        let mut s = boot.file("config.json", &relay_and_skewed(&origin)).start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert_eq!(body["model"], "relay-pro");
+        assert_eq!(body["reasoning_effort"], "high");
+
+        let offer = s.offers("skewed").into_iter().next().expect("skewed offer");
+        assert_eq!(offer["protocol"], "openai_responses");
+        let commit = Commit {
+            offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+            revision: offer["revision"].as_u64().unwrap_or(0),
+            display_name: "skewed-model".into(),
+            controls: Vec::new(),
+            effort_label: None,
+            scope: Scope::Session,
+        };
+        let refused = s
+            .kernel()
+            .select_offer(&commit)
+            .expect_err("the skewed route was taken");
+        assert!(
+            refused.contains("base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind_code and protocol_kind_code select OpenAI Responses"),
+            "{refused}"
+        );
+        no_secret_in(&refused);
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "relay");
+        assert_eq!(route.model, "relay-pro");
+
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert!(carries(&head, "sk-workspace-4444"), "{head:?}");
+        assert!(leaks(&head, &body, "sk-workspace-4444").is_empty());
+        assert_eq!(body["model"], "relay-pro");
+        assert_eq!(body["reasoning_effort"], "high");
+        assert!(
+            s.boot
+                .provider
+                .seen()
+                .iter()
+                .all(|h| !h.path.starts_with("/skewed"))
+        );
+    });
+}
