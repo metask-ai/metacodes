@@ -397,6 +397,7 @@ pub const tools = struct {
     pub const ask_user = @import("metacodes-coding").tools.ask_user;
     pub const bash = @import("metacodes-coding").tools.bash;
     pub const bash_output = @import("metacodes-coding").tools.bash_output;
+    pub const kill_shell = @import("metacodes-coding").tools.kill_shell;
     pub const call_tool = @import("metacodes-coding").tools.call_tool;
     pub const code_map = @import("metacodes-coding").tools.code_map;
     pub const common = @import("metacodes-guard").tools.common;
