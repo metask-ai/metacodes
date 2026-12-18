@@ -460,11 +460,10 @@ fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
         find(&s.raw, KITTY_PUSH).is_some(),
         "the keyboard protocol is on"
     );
-    let hint = |s: &Session| s.lines().iter().any(|l| l.contains("Esc again to clear"));
     for esc in [&b"\x1b[91;5u"[..], b"\x1b[27;5;91~", b"\x1b[91;69u"] {
-        type_draft(&mut s, "keep me");
+        draft_after(&mut s, &[b"keep me"], &["keep me"]);
         s.send(esc);
-        s.wait_for("esc hint", hint);
+        s.wait_for("esc hint", esc_hint);
         assert_eq!(s.draft_lines(), ["keep me"]);
         s.send(esc);
         s.wait_for("second esc clears", |s| s.draft_lines() == [""]);
