@@ -45,6 +45,9 @@ empty `### Migration`.
 
 ### Changed
 
+- The Zig SDK's `PermissionMode.parseName` accepts `full_access` and
+  `full-access` for `PERMISSION_FULL_ACCESS`, as the kernel, the CLI and the
+  Python, Node and Rust SDKs do.
 - A metacodes install or `metacodes update` without an SDK now removes the
   AgentCore SDK an earlier install left in `<prefix>/sdk/agentcore`, unless a
   link or a running process uses it. The Node and Python SDKs' "library not

@@ -92,7 +92,8 @@ extern "C" {
  * its canonical spelling, as snake_case ("accept_edits", "dont_ask",
  * "bypass_permissions") and with hyphens for the underscores
  * ("accept-edits", "dont-ask", "bypass-permissions"); the historical names
- * "prompt" and "bypass" mean DEFAULT and FULL_ACCESS. Matching is exact and
+ * "prompt" and "bypass" mean DEFAULT and FULL_ACCESS, and "full_access"
+ * ("full-access") means FULL_ACCESS. Matching is exact and
  * case-sensitive; any other name, "plan" included, is not a mode. */
 
 /* Revision 30: RuntimeSettingsV1 codes. */
