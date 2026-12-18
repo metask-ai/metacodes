@@ -61,10 +61,9 @@ model and credential; on another origin both are required. `auth_scheme`
 takes the values `set_route`'s `auth_scheme` takes; without it an own key is
 sent as `authorization: Bearer`. The Session passes it to AgentCore with
 `set_route` right after creation, so it needs `api_key`.
-`describe()["web_search"]` reports it without the key. Sub-agents do not use
-the backend yet: on an Anthropic route they still search on that route, and on
-any other route they have no `WebSearch`; a later release gives them the
-backend.
+`describe()["web_search"]` reports it without the key. Sub-agents (`Task`,
+`Agent`, `TaskBatch`) search at the same backend; without `model` they search
+with their own model.
 
 ```python
 session = runtime.session(
