@@ -116,6 +116,10 @@ cargo run --features kernel -- --state-dir /absolute/state/dir
 
 Without the feature the crate builds and tests without any bundle.
 `scripts/release-build.sh` builds the release executable for a target.
+`scripts/first-frame.sh <metacodes-tui>` starts the given executable in a
+pseudo terminal with a fake kernel, waits for its first frame and exits it
+with `exit`; the release job runs it on the installed executable, and the
+`TUI (Rust, …)` jobs of `ci.yml` on the one `cargo test` built.
 
 ### Fake script format
 
