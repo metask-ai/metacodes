@@ -319,3 +319,68 @@ fn a_long_chinese_file_name_takes_one_row_and_follows_the_width() {
         s.dump()
     );
 }
+
+#[cfg(unix)]
+fn git_blocks_in(dir: &Path) {
+    let git = dir.join(".git");
+    std::fs::create_dir_all(git.join("objects")).unwrap();
+    std::fs::create_dir_all(git.join("refs")).unwrap();
+    let head = std::ffi::CString::new(git.join("HEAD").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(head.as_ptr(), 0o600) }, 0);
+}
+
+#[cfg(unix)]
+fn git_waits_in(dir: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(dir.join(".git").join("HEAD"))
+        .is_ok()
+}
+
+#[cfg(unix)]
+fn behind_a_shell(spec: &mut Spawn<'_>) {
+    let mut args = vec![
+        "-c".to_string(),
+        "\"$0\" \"$@\"; echo; echo tui-ended-$?; sleep 3".to_string(),
+        BIN.to_string(),
+    ];
+    args.append(&mut spec.args);
+    spec.program = "/bin/sh";
+    spec.args = args;
+}
+
+#[cfg(unix)]
+fn slow_git_session() -> Session {
+    let (mut spec, dir) = Spawn::demo("await-input\nassistant hello\nend\n", 80, 24);
+    git_blocks_in(dir.path());
+    behind_a_shell(&mut spec);
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.first_frame_at.is_some());
+    s.wait_for("the empty input box", |s| s.draft_lines() == [""]);
+    s
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_git_does_not_hold_back_the_first_prompt() {
+    if which("git").is_none() {
+        return;
+    }
+    let mut s = slow_git_session();
+    let first = s.first_frame_at.unwrap();
+    assert!(first < Duration::from_millis(1500), "{first:?}");
+    s.send(b"typed");
+    s.wait_for("typing", |s| s.draft_lines() == ["typed"]);
+    s.settle(Duration::from_millis(1800).saturating_sub(s.started.elapsed()));
+    assert!(
+        !s.lines().iter().any(|l| l.contains("suggestion:")),
+        "{}",
+        s.dump()
+    );
+    assert!(
+        git_waits_in(s.dir.path()),
+        "git was stopped when the prompt gave up on it"
+    );
+}
