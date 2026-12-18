@@ -1280,10 +1280,16 @@ enum Round {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handled {
+    Done,
+    Stepped,
+}
+
 trait Pump {
     fn now(&self) -> Instant;
     fn take(&mut self, queued: &mut VecDeque<Incoming>);
-    fn handle(&mut self, incoming: Incoming);
+    fn handle(&mut self, incoming: Incoming) -> Handled;
     fn quit(&self) -> bool;
     fn frame_ready(&self, now: Instant) -> bool;
     fn tick(&mut self);
@@ -1299,7 +1305,10 @@ fn pump_round(pump: &mut impl Pump, queued: &mut VecDeque<Incoming>, due: Instan
         if matches!(incoming, Incoming::InputClosed | Incoming::Ending) {
             return Round::Closed;
         }
-        pump.handle(incoming);
+        if pump.handle(incoming) == Handled::Stepped {
+            pump.take(queued);
+            continue;
+        }
         let now = pump.now();
         if now.saturating_duration_since(started) >= FRAME_WINDOW || pump.frame_ready(now) {
             break;
@@ -1337,13 +1346,14 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
         take_waiting(self.rx, queued);
     }
 
-    fn handle(&mut self, incoming: Incoming) {
+    fn handle(&mut self, incoming: Incoming) -> Handled {
         if let (Some(keys), Incoming::Term(crossterm::event::Event::Key(key), _)) =
             (self.keys.as_deref_mut(), &incoming)
             && key.kind == crossterm::event::KeyEventKind::Press
         {
             keys.push(key_mark(key));
         }
+        let steps = self.kernel.debug_steps();
         let (event, at) = match incoming {
             Incoming::Term(ev, read_at) => {
                 (translate(ev, crossterm::terminal::size), Some(read_at))
@@ -1359,6 +1369,11 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
         if let Some(event) = event {
             let fx = dispatch(self.state, event, at.unwrap_or_else(Instant::now));
             apply_all(self.state, fx, self.kernel, self.pending);
+        }
+        if self.kernel.debug_steps() == steps {
+            Handled::Done
+        } else {
+            Handled::Stepped
         }
     }
 
@@ -1454,6 +1469,7 @@ mod pump_tests {
     use crossterm::event::KeyModifiers;
 
     use super::FRAME_WINDOW;
+    use super::Handled;
     use super::Incoming;
     use super::Pump;
     use super::Round;
@@ -1471,6 +1487,7 @@ mod pump_tests {
         quit_on: Option<String>,
         quit_on_tick: bool,
         quit: bool,
+        steps_on: Option<(String, Vec<Incoming>)>,
         log: Vec<String>,
     }
 
@@ -1487,6 +1504,7 @@ mod pump_tests {
                 quit_on: None,
                 quit_on_tick: false,
                 quit: false,
+                steps_on: None,
                 log: Vec::new(),
             }
         }
@@ -1523,16 +1541,26 @@ mod pump_tests {
             queued.extend(self.waiting.drain(..));
         }
 
-        fn handle(&mut self, incoming: Incoming) {
+        fn handle(&mut self, incoming: Incoming) -> Handled {
             let name = name(&incoming);
             self.clock += self.cost;
             self.dirty_since.get_or_insert(self.clock);
             if self.quit_on.as_deref() == Some(name.as_str()) {
                 self.quit = true;
             }
-            self.log.push(name);
+            self.log.push(name.clone());
             if self.waiting.is_empty() {
                 self.waiting.extend(self.arrive_at_tick_check.drain(..));
+            }
+            match self.steps_on.take() {
+                Some((on, sent)) if on == name => {
+                    self.waiting.extend(sent);
+                    Handled::Stepped
+                }
+                other => {
+                    self.steps_on = other;
+                    Handled::Done
+                }
             }
         }
 
@@ -1601,8 +1629,8 @@ mod pump_tests {
                     queued.push_back(key('l'));
                 }
             }
-            fn handle(&mut self, incoming: Incoming) {
-                self.0.handle(incoming);
+            fn handle(&mut self, incoming: Incoming) -> Handled {
+                self.0.handle(incoming)
             }
             fn quit(&self) -> bool {
                 self.0.quit()
@@ -1621,6 +1649,18 @@ mod pump_tests {
         assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Open);
         assert_eq!(pump.0.log, ["chunk slow"]);
         assert!(matches!(queued.front(), Some(Incoming::Term(..))));
+    }
+
+    #[test]
+    fn a_kernel_step_is_drawn_together_with_what_it_sent() {
+        let mut pump = FakePump::new();
+        pump.clock += FRAME_WINDOW;
+        pump.steps_on = Some(("key s".into(), vec![chunk("stepped")]));
+        let due = pump.clock + Duration::from_secs(1);
+        let mut queued = VecDeque::from([key('s')]);
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Open);
+        assert_eq!(pump.log, ["key s", "chunk stepped"]);
+        assert!(queued.is_empty());
     }
 
     #[test]
