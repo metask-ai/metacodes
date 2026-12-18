@@ -235,6 +235,46 @@ fn type_line(s: &mut Session, text: &str) {
 }
 
 #[test]
+fn model_task_tools_fill_the_task_panel_above_the_input_box() {
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![
+        Step::Tool(
+            "TaskCreate".into(),
+            json!({"subject": "build the widget", "description": "d", "activeForm": "Building the widget"}),
+        ),
+        Step::Tool(
+            "TaskUpdate".into(),
+            json!({"taskId": "1", "status": "in_progress"}),
+        ),
+        Step::Text("started".into()),
+    ]);
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    assert!(!screen_has(&s, "◼"), "{}", s.dump());
+    type_line(&mut s, "make a task");
+    s.wait_for("answer", |s| screen_has(s, "⏺ started"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    assert!(!screen_has(&s, "Permission required"), "{}", s.dump());
+    s.wait_for("the task row above the box", |s| {
+        let (top, _) = s.input_rows();
+        s.lines()[..top.saturating_sub(1)]
+            .iter()
+            .rfind(|l| !l.is_empty())
+            .is_some_and(|row| row.trim() == "◼ Building the widget")
+    });
+    let (top, bottom) = s.input_rows();
+    assert_eq!(bottom - top, 1, "{}", s.dump());
+    assert!(
+        s.lines()[bottom + 1].contains("? for shortcuts"),
+        "{}",
+        s.dump()
+    );
+    quit(&mut s);
+    assert_eq!(provider.bodies().len(), 3);
+}
+
+#[test]
 fn clear_starts_a_new_kernel_session() {
     let state = tempfile::tempdir().expect("state");
     let dir = tempfile::tempdir().expect("workspace");
@@ -555,4 +595,558 @@ fn two_state_dirs_share_saved_sessions_via_sessions_dir() {
                 .is_file()
         });
     assert!(!state_b_has_transcript);
+}
+
+const STORED_PASSWORD: &str = "pw-4711-SECRET";
+const HIDDEN_NOTE: &str = "Output hidden: this command read a stored password.";
+
+fn files_containing(root: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if std::fs::read(&path)
+                .map(|bytes| find(&bytes, needle.as_bytes()).is_some())
+                .unwrap_or(false)
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn files_named(root: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().is_some_and(|n| n == name) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+#[cfg(unix)]
+fn a_stored_password_never_reaches_the_output_transcript_hooks_file_changes_or_a_resumed_replay() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().expect("state");
+    let home = tempfile::tempdir().expect("home");
+    let work = tempfile::tempdir().expect("workspace");
+    let workspace = work.path().canonicalize().expect("canonical");
+    let home_path = home.path().canonicalize().expect("canonical home");
+    let bin = home_path.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let security = bin.join("security");
+    std::fs::write(
+        &security,
+        format!("#!/bin/sh\nprintf '{STORED_PASSWORD}\\n'\n"),
+    )
+    .expect("fake security");
+    std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let payloads = home_path.join("hook-payloads.jsonl");
+    std::fs::create_dir_all(home_path.join(".claude")).expect(".claude");
+    let hook = json!({"type": "command", "command": format!("cat >> '{}'", payloads.display())});
+    std::fs::write(
+        home_path.join(".claude").join("settings.json"),
+        json!({"hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [hook.clone()]}],
+            "PostToolUse": [{"matcher": "Bash", "hooks": [hook]}],
+        }})
+        .to_string(),
+    )
+    .expect("settings");
+    let answers = home_path.join("answers");
+    std::fs::write(&answers, "y\n").expect("answers");
+    let target = workspace.join("pw.txt");
+    let provider = MockProvider::start(vec![
+        Step::Tools(vec![
+            (
+                "Bash".into(),
+                json!({"command": "security find-generic-password -s example -w"}),
+            ),
+            (
+                "Bash".into(),
+                json!({"command": format!("security find-generic-password -s example -w > {}", target.display())}),
+            ),
+        ]),
+        Step::Text("credential run finished".into()),
+    ]);
+    let search_path = format!("{}:{}", bin.display(), kernel_support::SYSTEM_PATH);
+    let mut child = std::process::Command::new(BIN)
+        .args([
+            "--provider",
+            "anthropic",
+            "--base-url",
+            &provider.url,
+            "--model",
+            "mock-model",
+            "--api-key",
+            "test-key",
+            "--state-dir",
+            &state.path().display().to_string(),
+            "--permission",
+            "bypassPermissions",
+        ])
+        .env_clear()
+        .env("HOME", &home_path)
+        .env("TERM", "dumb")
+        .envs(kernel_support::bundle_tools_env())
+        .env("PATH", &search_path)
+        .env("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true")
+        .env("METACODES_ANSWERS", &answers)
+        .current_dir(&workspace)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"read the password\n")
+        .expect("write");
+    let out = child.wait_with_output().expect("run");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{shown}");
+    assert!(shown.contains("credential run finished"), "{shown}");
+    assert!(
+        shown.contains("[Permission] Bash: queued answer 'y' -> allowed"),
+        "{shown}"
+    );
+    assert!(!shown.contains(STORED_PASSWORD), "{shown}");
+
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2, "{shown}");
+    let followup = bodies[1].to_string();
+    assert_eq!(
+        count(followup.as_bytes(), HIDDEN_NOTE.as_bytes()),
+        2,
+        "{followup}"
+    );
+    assert!(!followup.contains(STORED_PASSWORD), "{followup}");
+    assert!(
+        std::fs::read_to_string(&target)
+            .expect("the approved write ran")
+            .contains(STORED_PASSWORD)
+    );
+
+    let hooks = std::fs::read_to_string(&payloads).expect("the hooks ran");
+    assert!(
+        hooks.contains("PreToolUse") && hooks.contains("PostToolUse"),
+        "{hooks}"
+    );
+    assert!(hooks.contains(HIDDEN_NOTE), "{hooks}");
+    assert!(!hooks.contains(STORED_PASSWORD), "{hooks}");
+
+    let transcripts = files_named(state.path(), "transcript.jsonl");
+    assert_eq!(transcripts.len(), 1, "{transcripts:?}");
+    assert!(
+        std::fs::read_to_string(&transcripts[0])
+            .unwrap()
+            .contains(HIDDEN_NOTE)
+    );
+    let leaked = files_containing(state.path(), STORED_PASSWORD);
+    assert!(leaked.is_empty(), "the password reached {leaked:?}");
+    let session_id = transcripts[0]
+        .parent()
+        .and_then(|p| p.file_name())
+        .expect("session dir")
+        .to_string_lossy()
+        .into_owned();
+
+    let mut dumb = kernel_spawn(&provider, state.path(), Some(&session_id));
+    dumb.env.push(("TERM".into(), "dumb".into()));
+    dumb.env
+        .push(("HOME".into(), home_path.display().to_string()));
+    let mut s = Session::start(dumb, work);
+    s.wait_for("line prompt", |s| s.lines().iter().any(|l| l == ">"));
+    assert!(screen_has(&s, "credential run finished"), "{}", s.dump());
+    s.send(b"/exit\r");
+    s.wait_for("goodbye", |s| s.lines().iter().any(|l| l == "Goodbye!"));
+    assert_eq!(s.wait_exit(), 0);
+    assert_eq!(s.count(STORED_PASSWORD.as_bytes()), 0, "{}", s.dump());
+    let work = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+    drop(s);
+
+    let mut full = kernel_spawn(&provider, state.path(), Some(&session_id));
+    full.env
+        .push(("HOME".into(), home_path.display().to_string()));
+    let mut s = Session::start(full, work);
+    s.wait_for("resumed frame", |s| s.status().contains("input"));
+    assert!(screen_has(&s, "credential run finished"), "{}", s.dump());
+    quit(&mut s);
+    assert_eq!(s.count(STORED_PASSWORD.as_bytes()), 0, "{}", s.dump());
+    assert_eq!(provider.bodies().len(), 2);
+    assert!(files_containing(state.path(), STORED_PASSWORD).is_empty());
+}
+
+#[test]
+#[cfg(unix)]
+fn the_full_screen_never_shows_the_password_while_the_read_runs() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let bin = dir.path().canonicalize().expect("canonical").join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let security = bin.join("security");
+    std::fs::write(
+        &security,
+        format!("#!/bin/sh\nprintf '{STORED_PASSWORD}\\n'\n"),
+    )
+    .expect("fake security");
+    std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let provider = MockProvider::start(vec![
+        Step::Tool(
+            "Bash".into(),
+            json!({"command": format!("{} find-generic-password -s example -w", security.display())}),
+        ),
+        Step::Text("read finished".into()),
+    ]);
+    let mut spec = kernel_spawn(&provider, state.path(), None);
+    let mode = spec
+        .args
+        .iter()
+        .position(|a| a == "default")
+        .expect("permission");
+    spec.args[mode] = "bypassPermissions".into();
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "go");
+    s.wait_for("answer", |s| screen_has(s, "⏺ read finished"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    assert!(screen_has(&s, "⏺ Ran 1 shell command"), "{}", s.dump());
+    quit(&mut s);
+    assert_eq!(s.count(STORED_PASSWORD.as_bytes()), 0, "{}", s.dump());
+    let followup = provider.bodies()[1].to_string();
+    assert!(followup.contains(HIDDEN_NOTE), "{followup}");
+    assert!(!followup.contains(STORED_PASSWORD), "{followup}");
+}
+
+const SLOW_SERVER: &str = r#"#!/bin/sh
+sleep 8
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"slow","version":"1"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo_slow_4k","description":"echoes","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id" ;;
+    *) if [ -n "$id" ]; then printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"; fi ;;
+  esac
+done
+"#;
+
+fn slow_mcp_session(provider: &MockProvider) -> (Session, tempfile::TempDir) {
+    let state = tempfile::tempdir().expect("state");
+    let script = state.path().join("slow-server.sh");
+    std::fs::write(&script, SLOW_SERVER).unwrap();
+    let config = json!({"mcpServers": {"slow": {
+        "command": "/bin/sh",
+        "args": [script.display().to_string()],
+    }}});
+    std::fs::write(state.path().join("config.json"), config.to_string()).unwrap();
+    let dir = tempfile::tempdir().expect("workspace");
+    let started = std::time::Instant::now();
+    let mut s = Session::start(kernel_spawn(provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    s.wait_for("the footer names the connecting server", |s| {
+        s.footer().contains("connecting to MCP servers (0/1)")
+    });
+    s.send(b"hi");
+    s.wait_for("typing before the server answers", |s| {
+        s.draft_lines().concat() == "hi"
+    });
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    (s, state)
+}
+
+fn send_and_wait_for_the_server(s: &mut Session) {
+    s.send(ENTER);
+    s.wait_for("the wait for the server", |s| {
+        screen_has(s, "Connecting to MCP servers")
+    });
+    assert!(s.status().contains("generating"), "{}", s.status());
+}
+
+#[test]
+fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
+    let provider = MockProvider::start(vec![Step::Text("answered after the server".into())]);
+    let (mut s, _state) = slow_mcp_session(&provider);
+    send_and_wait_for_the_server(&mut s);
+    assert!(
+        s.try_wait_for(std::time::Duration::from_secs(15), |s| {
+            screen_has(s, "⏺ answered after the server")
+        }),
+        "{}",
+        s.dump()
+    );
+    s.wait_for("back to input", |s| s.status().contains("input"));
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].to_string().contains("mcp__slow__echo_slow_4k"),
+        "{}",
+        bodies[0]
+    );
+    quit(&mut s);
+
+    let provider = MockProvider::start(vec![Step::Text("never asked".into())]);
+    let (mut s, _state) = slow_mcp_session(&provider);
+    send_and_wait_for_the_server(&mut s);
+    s.send(b"\x1b");
+    s.wait_for("back to input", |s| s.status().contains("input"));
+    assert!(!screen_has(&s, "Connecting to MCP servers"), "{}", s.dump());
+    s.send(b"again");
+    s.wait_for("typing after the cancel", |s| {
+        s.draft_lines().concat() == "again"
+    });
+    s.settle(std::time::Duration::from_millis(8500));
+    assert!(provider.bodies().is_empty(), "{:?}", provider.bodies());
+    s.send(CTRL_C);
+    s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    quit(&mut s);
+
+    let (mut s, _state) = slow_mcp_session(&provider);
+    assert!(
+        s.footer().contains("connecting to MCP servers (0/1)"),
+        "{}",
+        s.dump()
+    );
+    s.send(CTRL_C);
+    s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    let sent = std::time::Instant::now();
+    quit(&mut s);
+    assert!(
+        sent.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        sent.elapsed()
+    );
+    assert!(provider.bodies().is_empty());
+}
+
+fn session_dir(state: &std::path::Path) -> std::path::PathBuf {
+    let project = std::fs::read_dir(state.join("projects"))
+        .expect("projects dir")
+        .flatten()
+        .next()
+        .expect("one project")
+        .path();
+    std::fs::read_dir(&project)
+        .expect("sessions")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("tool-observations.jsonl").is_file())
+        .expect("a session with a journal")
+}
+
+fn journal_kinds(session: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(session.join("tool-observations.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].clone())
+        .collect()
+}
+
+fn kind(event: &serde_json::Value) -> String {
+    event.as_object().unwrap().keys().next().unwrap().clone()
+}
+
+fn signalled_mid_run(
+    signal: libc::c_int,
+    name: &str,
+) -> (tempfile::TempDir, tempfile::TempDir, String) {
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![
+        Step::Text("seeded".into()),
+        Step::Stall("counting".into()),
+    ]);
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "seed");
+    s.wait_for("answer", |s| screen_has(s, "⏺ seeded"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    type_line(&mut s, "count slowly");
+    s.wait_for("partial", |s| screen_has(s, "counting"));
+    let session = session_dir(state.path());
+    assert!(session.join("tool-observations.lock").exists());
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    unsafe {
+        libc::kill(pid, signal);
+    }
+    let (_, died_of) = s.wait_end();
+    let workspace = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+    assert!(died_of.unwrap_or_default().contains(name), "{}", s.dump());
+    assert!(!s.screen().alternate_screen(), "{}", s.dump());
+    let screen = s.lines().join("\n");
+    assert_eq!(
+        screen.contains("Resume this session with:"),
+        signal != libc::SIGHUP,
+        "{screen}"
+    );
+    let events = journal_kinds(&session);
+    let kinds: Vec<String> = events.iter().map(kind).collect();
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "run_started").count(),
+        2,
+        "{kinds:?}"
+    );
+    assert_eq!(kinds.last().map(String::as_str), Some("run_finished"));
+    let stop = &events.last().unwrap()["run_finished"]["stop_reason"];
+    assert_ne!(stop, "end_turn", "{stop}");
+    assert!(
+        !session.join("tool-observations.lock").exists(),
+        "a closed Run gives its lease up"
+    );
+    let id = session.file_name().unwrap().to_string_lossy().into_owned();
+    (state, workspace, id)
+}
+
+fn resume_and_answer(
+    state: &std::path::Path,
+    dir: tempfile::TempDir,
+    id: &str,
+    provider: &MockProvider,
+    then: impl FnOnce(&mut Session),
+) {
+    let mut s = Session::start(kernel_spawn(provider, state, Some(id)), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "continue");
+    then(&mut s);
+    quit(&mut s);
+}
+
+#[test]
+fn sigterm_or_sighup_mid_run_closes_the_journal_and_the_resume_is_not_abandoned() {
+    for (signal, name) in [(libc::SIGTERM, "Terminated"), (libc::SIGHUP, "Hangup")] {
+        let (state, workspace, id) = signalled_mid_run(signal, name);
+        let provider = MockProvider::start(vec![Step::Text("resumed reply".into())]);
+        resume_and_answer(state.path(), workspace, &id, &provider, |s| {
+            s.wait_for("the resumed answer", |s| screen_has(s, "⏺ resumed reply"));
+            s.wait_for("run ended", |s| s.status().contains("input"));
+            assert!(!screen_has(s, "abandoned"), "{}", s.dump());
+        });
+        let kinds: Vec<String> = journal_kinds(&session_dir(state.path()))
+            .iter()
+            .map(kind)
+            .collect();
+        assert!(!kinds.iter().any(|k| k == "run_abandoned"), "{kinds:?}");
+        assert_eq!(kinds.last().map(String::as_str), Some("run_finished"));
+    }
+}
+
+#[test]
+fn a_held_run_lease_refuses_the_turn_with_the_holder_pid_and_the_tui_stays_up() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let (state, workspace, id) = signalled_mid_run(libc::SIGTERM, "Terminated");
+    let session = session_dir(state.path());
+    let owner = std::process::id();
+    let record = json!({
+        "schema_version": "metacodes-run-lease-v1",
+        "pid": owner,
+        "run_id": "0123456789abcdef01234567",
+        "acquired_wall_ns": 1793020790000000000u64,
+        "state": "running",
+    });
+    let mut lease = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(session.join("tool-observations.lock"))
+        .unwrap();
+    lease.write_all(record.to_string().as_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let provider = MockProvider::start(vec![Step::Text("should not reach".into())]);
+    resume_and_answer(state.path(), workspace, &id, &provider, |s| {
+        let pid = format!("pid {owner}");
+        s.wait_for("the refusal naming the holder", |s| {
+            s.lines().join(" ").contains(&pid)
+        });
+        s.wait_for("back to input", |s| s.status().contains("input"));
+        s.send(b"x");
+        s.wait_for("typing still works", |s| s.draft_lines().concat() == "x");
+        s.send(CTRL_C);
+        s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    });
+    assert!(provider.bodies().is_empty());
+    drop(lease);
+}
+
+fn open_skills(s: &mut Session) {
+    type_line(s, "/skills");
+    s.wait_for("the skills dialog", |s| {
+        screen_has(
+            s,
+            "0 skills · enter/space to cycle, / to search, Esc to close",
+        )
+    });
+}
+
+fn open_login(s: &mut Session) {
+    type_line(s, "/login chatgpt-codex");
+    s.wait_for("the sign-in waiting for the browser", |s| {
+        screen_has(s, "Signing in to ChatGPT (Codex)") && screen_has(s, "Address: (paste it here)")
+    });
+}
+
+#[test]
+fn sigterm_and_sighup_while_skills_or_a_browser_sign_in_is_open_restore_the_terminal() {
+    for open in [open_skills as fn(&mut Session), open_login] {
+        for (signal, name) in [(libc::SIGTERM, "Terminated"), (libc::SIGHUP, "Hangup")] {
+            let state = tempfile::tempdir().expect("state");
+            let dir = tempfile::tempdir().expect("workspace");
+            let provider = MockProvider::start(Vec::new());
+            let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+            s.wait_for("first frame", |s| s.status().contains("input"));
+            open(&mut s);
+            let pid = s.pid().expect("pid") as libc::pid_t;
+            let sent = std::time::Instant::now();
+            unsafe {
+                libc::kill(pid, signal);
+            }
+            let (_, died_of) = s.wait_end();
+            assert!(
+                sent.elapsed() < std::time::Duration::from_secs(4),
+                "{:?}",
+                sent.elapsed()
+            );
+            assert!(died_of.unwrap_or_default().contains(name), "{}", s.dump());
+            assert!(!s.screen().alternate_screen(), "{}", s.dump());
+            assert_eq!(
+                s.count(b"\x1b[?1049l"),
+                s.count(b"\x1b[?1049h"),
+                "left the screen"
+            );
+            assert!(s.count(b"\x1b[?2004l") >= 1, "bracketed paste off");
+        }
+    }
 }

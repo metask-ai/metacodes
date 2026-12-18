@@ -452,6 +452,26 @@ fn answers_that_arrive_long_after_the_probe_never_reach_the_draft() {
     assert!(!opened, "the BEL that ends an answer is not Ctrl+G");
 }
 
+#[test]
+fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    assert!(
+        find(&s.raw, KITTY_PUSH).is_some(),
+        "the keyboard protocol is on"
+    );
+    for esc in [&b"\x1b[91;5u"[..], b"\x1b[27;5;91~", b"\x1b[91;69u"] {
+        draft_after(&mut s, &[b"keep me"], &["keep me"]);
+        s.send(esc);
+        s.wait_for("esc hint", esc_hint);
+        assert_eq!(s.draft_lines(), ["keep me"]);
+        s.send(esc);
+        s.wait_for("second esc clears", |s| s.draft_lines() == [""]);
+        s.settle(Duration::from_millis(60));
+    }
+    quit(&mut s);
+}
+
 fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     let mut s = launch(Setup {
         env,
@@ -824,6 +844,86 @@ fn a_fatal_signal_while_the_terminal_is_asked_restores_its_mode() {
     }
     s.wait_exit();
     assert!(cooked(&s), "terminal mode restored");
+}
+
+fn open_help(s: &mut Session) {
+    s.send(b"/help\r");
+    s.wait_for("help", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains("←/→ or tab to switch · ↑/↓ to scroll · Esc to close"))
+    });
+}
+
+fn open_transcript(s: &mut Session) {
+    s.send(b"/transcript\r");
+    s.wait_for("the transcript viewer", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains("Showing detailed transcript"))
+    });
+}
+
+fn open_search(s: &mut Session) {
+    s.send(b"\x12");
+    s.wait_for("reverse search", |s| {
+        s.lines().iter().any(|l| l.contains("(reverse-search)"))
+    });
+}
+
+fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    open(&mut s);
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    let sent = std::time::Instant::now();
+    unsafe {
+        libc::kill(pid, signal);
+    }
+    let (_, died_of) = s.wait_end();
+    assert!(
+        sent.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        sent.elapsed()
+    );
+    assert_eq!(s.count(ALT_OFF), s.count(ALT_ON), "left the screen");
+    assert!(!s.screen().alternate_screen(), "{}", s.dump());
+    assert_eq!(
+        s.count(b"\x1b[<1u"),
+        s.count(KITTY_PUSH),
+        "every push popped"
+    );
+    assert_eq!(s.count(MOUSE_OFF), s.count(MOUSE_ON), "mouse reporting off");
+    assert!(s.count(b"\x1b[?2004l") >= 1, "bracketed paste off");
+    assert!(cooked(&s), "terminal mode restored");
+    let died_of = died_of.unwrap_or_default();
+    assert!(died_of.contains(name), "ends like the signal: {died_of:?}");
+}
+
+#[test]
+fn sigterm_and_sighup_while_help_the_viewer_or_search_is_open_restore_the_terminal() {
+    for open in [open_help, open_transcript, open_search] {
+        signalled_with_open(open, libc::SIGTERM, "Terminated");
+        signalled_with_open(open, libc::SIGHUP, "Hangup");
+    }
+}
+
+#[test]
+fn a_lone_esc_closes_the_transcript_viewer_without_another_key() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    open_transcript(&mut s);
+    s.send(b"\x1b");
+    s.wait_for("the viewer closed", |s| {
+        !s.lines()
+            .iter()
+            .any(|l| l.contains("Showing detailed transcript"))
+    });
+    s.settle(Duration::from_millis(100));
+    assert_eq!(s.draft_lines(), [""]);
+    s.send(b"x");
+    s.wait_for("typing reaches the box", |s| s.draft_lines() == ["x"]);
+    quit(&mut s);
 }
 
 fn clear_draft(s: &mut Session) {

@@ -52,6 +52,7 @@ pub enum Step {
         tool: String,
         args: String,
         hard: bool,
+        reason: Option<String>,
     },
     Ask(Vec<AskQuestion>),
     AwaitInput,
@@ -132,12 +133,14 @@ impl Script {
                         _ => return Err(err("usage needs two numbers")),
                     }
                 }
-                "permission" | "permission-hard" => {
+                "permission" | "permission-hard" | "permission-credential" => {
                     let (tool, args) = rest.split_once(' ').unwrap_or((rest, ""));
                     Step::Permission {
                         tool: tool.to_string(),
                         args: unescape(args),
-                        hard: word == "permission-hard",
+                        hard: word != "permission",
+                        reason: (word == "permission-credential")
+                            .then(|| "credential_to_file".to_string()),
                     }
                 }
                 "ask" => Step::Ask(
@@ -322,6 +325,7 @@ pub struct FakeKernel {
     pub saved_goals: std::collections::HashMap<String, Option<serde_json::Value>>,
     pub saved_messages: Vec<super::event::SavedMessage>,
     pub resume_id: Option<String>,
+    pub first_start: bool,
     pub compact_report: Option<super::CompactReport>,
     pub goal: Option<serde_json::Value>,
     pub refuse_goal: Option<String>,
@@ -407,6 +411,7 @@ impl FakeKernel {
             saved_goals: std::collections::HashMap::new(),
             saved_messages: Vec::new(),
             resume_id: None,
+            first_start: false,
             compact_report: None,
             goal: None,
             refuse_goal: None,
@@ -660,7 +665,12 @@ impl FakeKernel {
                 output_tokens: output,
                 ..Usage::default()
             }))),
-            Step::Permission { tool, args, hard } => {
+            Step::Permission {
+                tool,
+                args,
+                hard,
+                reason,
+            } => {
                 self.close_segment(Disposition::Commentary);
                 let request = PermissionRequest {
                     request_id: format!("perm_{}", self.steps_run),
@@ -670,6 +680,7 @@ impl FakeKernel {
                         namespace: "builtin".into(),
                         name: tool,
                         binding: String::new(),
+                        server: None,
                     },
                     policy_generation: 1,
                     arguments_json: args,
@@ -680,6 +691,7 @@ impl FakeKernel {
                         PermissionChoice::DenySession,
                     ],
                     candidate: None,
+                    reason,
                 };
                 self.pending_request = Some(request.clone());
                 self.blocked = Blocked::Answer;
@@ -808,7 +820,7 @@ impl Kernel for FakeKernel {
             auto_disabled: false,
             unbound: self.unbound.clone(),
             started_without_metask_sign_in: false,
-            first_start: false,
+            first_start: self.first_start,
             model_choice_pending: self.model_choice_pending,
             notices: Vec::new(),
             banner_alerts: self.banner_alerts.clone(),

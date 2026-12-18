@@ -39,6 +39,35 @@ DEFAULT_MAX_TURNS = 400
 # close the parent Session either.
 _CALLBACK = threading.local()
 
+_TOOL_CALLS = threading.local()
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    session_id: str
+    run_id: int
+    job_id: Optional[str]
+
+
+class _InToolCall:
+    def __init__(self, context: Optional[ToolContext]) -> None:
+        self._context = context
+
+    def __enter__(self) -> None:
+        if not hasattr(_TOOL_CALLS, "stack"):
+            _TOOL_CALLS.stack = []
+        _TOOL_CALLS.stack.append(self._context)
+
+    def __exit__(self, *_: Any) -> None:
+        _TOOL_CALLS.stack.pop()
+
+
+def current_tool_context() -> ToolContext:
+    stack = getattr(_TOOL_CALLS, "stack", ())
+    if not stack or stack[-1] is None:
+        raise RuntimeError("current_tool_context() is only valid inside a Python tool handler")
+    return stack[-1]
+
 
 class _InCallback:
     def __init__(self, handle: Optional[int]) -> None:
@@ -245,6 +274,15 @@ class UiRequest:
 
     kind: str
     data: Dict[str, Any]
+
+    @property
+    def reason(self) -> Optional[str]:
+        return self.data.get("reason")
+
+    @property
+    def tool_server(self) -> Optional[str]:
+        tool = self.data.get("tool")
+        return tool.get("server") if isinstance(tool, dict) else None
 
     def _permission(self, choice: str) -> Dict[str, Any]:
         if self.kind != "permission":
@@ -469,7 +507,15 @@ class Runtime:
 
     def _make_execute(self, host_tool: Tool) -> Callable[..., int]:
         def execute(_ctx: Any, run: Any, arguments: n.BytesView, out: Any) -> int:
-            with _InCallback(run.contents.session if run else None):
+            context = None
+            if run:
+                job = n.view_bytes(run.contents.job_id)
+                context = ToolContext(
+                    session_id=n.view_bytes(run.contents.session_id).decode("utf-8"),
+                    run_id=run.contents.run_id,
+                    job_id=job.decode("utf-8") if job else None,
+                )
+            with _InCallback(run.contents.session if run else None), _InToolCall(context):
                 return run_tool(arguments, out)
 
         def run_tool(arguments: n.BytesView, out: Any) -> int:
@@ -650,6 +696,7 @@ class Session:
         persist_transcript: bool = False,
         diagnostic_events: bool = False,
         extended_events: bool = False,
+        background_host_tools: bool = True,
         has_pending_input: Optional[Callable[[Dict[str, Any]], bool]] = None,
         tools: Optional[Sequence[str]] = None,
         permission_mode: str = "default",
@@ -667,6 +714,8 @@ class Session:
             raise TypeError("persist_transcript must be a boolean")
         if not isinstance(diagnostic_events, bool) or not isinstance(extended_events, bool):
             raise TypeError("diagnostic_events and extended_events must be booleans")
+        if not isinstance(background_host_tools, bool):
+            raise TypeError("background_host_tools must be a boolean")
         if has_pending_input is not None and not callable(has_pending_input):
             raise TypeError("has_pending_input must be callable")
         if provider not in n.PROVIDERS:
@@ -762,6 +811,7 @@ class Session:
         callbacks.flags = (
             (n.CALLBACK_FLAG_DIAGNOSTIC_EVENTS if diagnostic_events else 0)
             | (n.CALLBACK_FLAG_EXTENDED_EVENTS if extended_events else 0)
+            | (n.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS if background_host_tools else 0)
         )
         handle = ctypes.c_void_p()
         diagnostic = n.OwnedBytes()

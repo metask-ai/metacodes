@@ -182,6 +182,19 @@ pub fn answer_rows(label: &str, width: usize) -> Vec<String> {
     rows
 }
 
+pub fn permission_tool_label(tool: &crate::kernel::event::PermissionTool) -> String {
+    let name = crate::transcript::tool_card::printable_text(&tool.name);
+    match tool.server.as_deref() {
+        Some(server) if tool.namespace == "mcp" => {
+            format!(
+                "mcp__{}__{name}",
+                crate::transcript::tool_card::printable_text(server)
+            )
+        }
+        _ => name,
+    }
+}
+
 impl PermissionDialog {
     pub fn new(request: PermissionRequest, always_comes_back: bool) -> Self {
         let offered =
@@ -219,7 +232,7 @@ impl PermissionDialog {
     }
 
     pub fn label(&self, choice: PermissionChoice) -> String {
-        let tool = &self.request.tool.name;
+        let tool = &permission_tool_label(&self.request.tool);
         match choice {
             PermissionChoice::AllowOnce => "Yes, once".to_string(),
             PermissionChoice::AllowSession | PermissionChoice::AllowTool => {
@@ -229,6 +242,22 @@ impl PermissionDialog {
             PermissionChoice::DenySession | PermissionChoice::DenyTool => {
                 format!("No, and deny {tool} for the rest of this session")
             }
+        }
+    }
+
+    pub fn reason_text(&self) -> Option<&'static str> {
+        match self.request.reason.as_deref() {
+            Some("credential_to_file") => Some(
+                "Writes a stored password to a file or exports a keychain, so it asks in every mode.",
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn reason_rows(&self, width: usize) -> Vec<String> {
+        match self.reason_text() {
+            Some(text) => answer_rows(text, width),
+            None => Vec::new(),
         }
     }
 
@@ -258,7 +287,8 @@ impl PermissionDialog {
         if arguments_only {
             return shown + hint;
         }
-        2 + 1 + shown + hint + 1 + self.option_rows(width)
+        let reason = self.reason_rows(width).len();
+        2 + 1 + reason + shown + hint + 1 + self.option_rows(width)
     }
 
     pub fn page(&self, cols: u16, rows: u16) -> PermPage {

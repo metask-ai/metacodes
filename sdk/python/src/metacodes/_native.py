@@ -17,7 +17,7 @@ from typing import Optional
 
 ABI_V1 = 1
 ABI_V1_EXTENSIONS = 0x00010001
-ABI_REVISION = 35
+ABI_REVISION = 36
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -152,7 +152,8 @@ TRANSCRIPT_ERRORS = {
 RUN_INPUT_TEXT = 1
 CALLBACK_FLAG_DIAGNOSTIC_EVENTS = 1
 CALLBACK_FLAG_EXTENDED_EVENTS = 2
-CALLBACK_FLAGS_ALL = 3
+CALLBACK_FLAG_BACKGROUND_HOST_TOOLS = 4
+CALLBACK_FLAGS_ALL = 7
 
 EVENT_CONTINUE = 0
 EVENT_FATAL = 1
@@ -207,7 +208,7 @@ class RunContext(ctypes.Structure):
         ("session", ctypes.c_void_p),
         ("run_id", ctypes.c_uint64),
         ("session_id", BytesView),
-        ("reserved", ctypes.c_uint64 * 2),
+        ("job_id", BytesView),
     ]
 
 

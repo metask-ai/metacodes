@@ -52,6 +52,7 @@ pub const Entry = struct {
             .binding = self.tool.identity.permissionBinding(
                 &self.server.configuration_fingerprint,
             ),
+            .server = self.server.namespace,
         };
     }
 
