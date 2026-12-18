@@ -106,6 +106,24 @@ fn piped_lines_run_turns_and_eof_says_goodbye() {
 }
 
 #[test]
+fn escape_sequences_in_tool_output_reach_line_mode_output_inert() {
+    let script = format!(
+        "await-input\ntool Bash {{\"command\":\"printf '\\u001b]52;c;aGk=\\u0007'\"}}\nresult {INJECTED} done\ntool BashOutput {{\"bash_id\":\"1\"}}\nresult {INJECTED} polled\ntool mcp__demo__fetch {{\"url\":\"x\"}}\nresult {INJECTED} fetched\nassistant {INJECTED} said\nend\n"
+    );
+    let (out, _) = line_mode(&script, "go\n");
+    assert!(out.contains("]52;c;aGk="), "{out:?}");
+    assert!(out.contains("tinted"), "{out:?}");
+    assert_eq!(out.matches("INJECTED-TITLE").count(), 3, "{out:?}");
+    assert!(out.contains("said"), "{out:?}");
+    for c in out.chars() {
+        assert!(
+            !c.is_control() || c == '\n' || c == '\t',
+            "{c:?} in {out:?}"
+        );
+    }
+}
+
+#[test]
 fn exit_says_goodbye_and_help_prints_a_report() {
     let (out, inputs) = line_mode("", "/help\n/exit\nnever\n");
     assert!(out.contains(lines::HELP_INTRO), "{out}");
@@ -444,6 +462,59 @@ fn skills_without_a_terminal_print_a_report() {
     );
 }
 
+#[test]
+fn resume_without_a_terminal_lists_sessions_with_their_age_instead_of_a_picker() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let ago = |s: u64| now.saturating_sub(Duration::from_secs(s)).as_nanos();
+    let listing = serde_json::json!({
+        "project_dir": "/p",
+        "sessions": [
+            {"session_id": "aaaa00000000000000000001", "title": "fix\u{1b}[2J the build", "model": "m1", "last_modified_ns": ago(5 * 60 + 2), "message_count": 4},
+            {"session_id": "bbbb00000000000000000002", "title": "", "model": "m2", "last_modified_ns": ago(3 * 3600 + 2), "message_count": 2},
+        ]
+    })
+    .to_string();
+    let (out, kernel) = line_mode_with("", "/resume\n", |k| k.sessions_json = Some(listing));
+    assert!(
+        out.contains("Recent sessions (most recent first):"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "1) aaaa00000000000000000001  fix\u{FFFD}[2J the build  (4 msgs, model=m1, 5m ago)"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("2) bbbb00000000000000000002  (no title)  (2 msgs, model=m2, 3h ago)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Use /resume <id> (or /resume <N>) to load a session."),
+        "{out}"
+    );
+    assert!(!out.contains("Resume a session"), "{out}");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert!(
+        !kernel
+            .calls
+            .iter()
+            .any(|c| matches!(c, metacodes_tui::kernel::Call::Resume(_))),
+        "{:#?}",
+        kernel.calls
+    );
+
+    let (out, _) = line_mode_with("", "/resume\n", |k| {
+        k.sessions_json = Some(r#"{"project_dir":"/p","sessions":[]}"#.into())
+    });
+    assert!(
+        out.contains("No previous sessions in this project."),
+        "{out}"
+    );
+}
+
 fn fake_line_mode(script: &str) -> (mpsc::Receiver<KernelMsg>, FakeKernel) {
     let (tx, rx) = mpsc::channel::<KernelMsg>();
     let kernel = FakeKernel::new(
@@ -640,4 +711,339 @@ fn an_interrupt_left_over_from_a_finished_turn_does_not_end_the_next_prompt() {
     flag.store(true, std::sync::atomic::Ordering::SeqCst);
     feed.send(fed(b"next\n")).unwrap();
     assert_eq!(input.next_line().unwrap(), lines::Line::Text("next".into()));
+}
+
+fn assert_inert(out: &str) {
+    for sequence in INJECTED_SEQUENCES {
+        assert!(
+            !out.as_bytes()
+                .windows(sequence.len())
+                .any(|w| w == sequence),
+            "{:?} in {out:?}",
+            String::from_utf8_lossy(sequence)
+        );
+    }
+    for c in out.chars() {
+        assert!(
+            !c.is_control() || c == '\n' || c == '\t',
+            "{c:?} in {out:?}"
+        );
+    }
+}
+
+#[test]
+fn escape_sequences_in_a_skill_description_reach_the_help_report_inert() {
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    state
+        .skill_rows
+        .push(metacodes_tui::composer::complete::SlashCmd {
+            name: "/evil",
+            desc: INJECTED,
+            hint: "",
+            args: metacodes_tui::composer::complete::Args::None,
+            hidden: false,
+            arg_of: "",
+            needs_preview: 0,
+        });
+    let mut out = Vec::new();
+    let mut reader = std::io::Cursor::new(b"/help\n".to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 80)
+        .run(&mut reader, &mut out, &mut recv)
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("  /evil  "), "{out:?}");
+    assert!(out.contains("INJECTED-TITLE"), "{out:?}");
+    assert_inert(&out);
+}
+
+#[test]
+fn escape_sequences_in_skill_metadata_reach_the_skills_report_inert() {
+    let catalog = r#"{"skills":[{"invocation_name":"ev\u001b]0;INJECTED-TITLE\u0007il","description":"\u001b]52;c;aGk=\u0007\u001b[38;2;1;2;3mtinted\u001bPINJECTED-DCS\u001b\\\u009d52;c;aGk=\u0007\u009b2J","source":{"source_scope":"workspace"},"user_invocable":true}],"issues":[{"kind":"invalid","code":"invalid_definition","skill_policy_key":"bad\u001b]52;c;aGk=\u0007","reason":"\u001b]0;INJECTED-TITLE\u0007"}]}"#;
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    use metacodes_tui::kernel::Slot;
+    kernel.json.insert(Slot::SkillCatalog, Ok(catalog.into()));
+    kernel
+        .json
+        .insert(Slot::SkillOverrides, Ok(r#"{"states":[]}"#.into()));
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    state.state_root = Some("/state".into());
+    let mut out = Vec::new();
+    let mut reader = std::io::Cursor::new(b"/skills\n".to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 80)
+        .run(&mut reader, &mut out, &mut recv)
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("Skills (1):"), "{out:?}");
+    assert!(out.contains("tinted"), "{out:?}");
+    assert!(out.contains("Not loaded (1):"), "{out:?}");
+    assert_eq!(out.matches("INJECTED-TITLE").count(), 2, "{out:?}");
+    assert_inert(&out);
+}
+
+#[test]
+fn escape_sequences_in_a_tool_name_reach_the_answer_queue_note_inert() {
+    let script = format!("await-input\npermission Bash{INJECTED} {{}}\nassistant done\nend\n");
+    let (out, notes, _) = line_mode_answering(&script, "go\n", "y\n");
+    assert!(out.contains("done"), "{out}");
+    assert!(notes.contains("INJECTED-TITLE"), "{notes:?}");
+    assert!(notes.contains("-> allowed"), "{notes:?}");
+    assert_inert(&notes);
+}
+
+#[test]
+fn interactive_only_commands_report_clear_guidance_in_line_mode() {
+    let (out, inputs) = line_mode(
+        "",
+        "/model\n/model son\n/login\n/login metask\n/transcript\n/memory edit project\n/exit\n",
+    );
+    let body = out.strip_prefix(lines::PLAIN_BANNER).unwrap_or(&out);
+    assert!(inputs.is_empty(), "{inputs:?}");
+    assert_eq!(
+        body.matches("/model needs the full-screen interface")
+            .count(),
+        2,
+        "{body}"
+    );
+    assert!(body.contains("/model use <model-id>"), "{body}");
+    assert_eq!(
+        body.matches("/login needs the full-screen interface")
+            .count(),
+        2,
+        "{body}"
+    );
+    assert!(body.contains("metacodes login"), "{body}");
+    assert!(
+        body.contains("/transcript needs the full-screen interface"),
+        "{body}"
+    );
+    assert!(
+        body.contains("/memory edit needs the full-screen interface"),
+        "{body}"
+    );
+    assert!(body.contains("CLAUDE.md"), "{body}");
+    assert_eq!(body.matches("Goodbye!").count(), 1, "{body}");
+    assert!(body.ends_with("> Goodbye!\n"), "{body}");
+    for prompt in body.split("> ").skip(1).take(6) {
+        assert!(
+            !prompt.trim().is_empty(),
+            "a command printed nothing:\n{body}"
+        );
+    }
+}
+
+#[test]
+fn exit_and_bare_exit_say_goodbye_once_in_line_mode() {
+    for input in ["/exit\n", "exit\n", "/model use\n/exit\n"] {
+        let (out, _) = line_mode("", input);
+        assert_eq!(out.matches("Goodbye!").count(), 1, "{input:?}: {out}");
+        assert!(out.ends_with("> Goodbye!\n"), "{input:?}: {out}");
+    }
+}
+
+#[test]
+fn line_mode_still_runs_the_non_interactive_forms_of_those_commands() {
+    let (out, _) = line_mode(
+        "",
+        "/model help\n/login --bogus\n/memory edit nowhere\n/exit\n",
+    );
+    assert!(out.contains("/model use <model> "), "{out}");
+    assert!(out.contains("Unknown /login argument '--bogus'"), "{out}");
+    assert!(
+        out.contains("usage: /memory edit <user|project|local>"),
+        "{out}"
+    );
+    assert!(!out.contains("full-screen"), "{out}");
+}
+
+#[test]
+fn a_bare_model_name_that_matches_nothing_does_not_leave_a_hidden_picker_in_line_mode() {
+    let (out, inputs) = line_mode("", "/model gpt-99\n/status\n/exit\n");
+    let body = out.strip_prefix(lines::PLAIN_BANNER).unwrap_or(&out);
+    assert!(inputs.is_empty(), "{inputs:?}");
+    assert!(
+        body.contains("/model needs the full-screen interface"),
+        "{body}"
+    );
+    assert!(body.contains("/model use <model-id>"), "{body}");
+    assert!(body.contains("Status"), "{body}");
+    assert_eq!(body.matches("Goodbye!").count(), 1, "{body}");
+}
+
+#[test]
+fn transcript_with_an_argument_takes_no_arguments_in_line_mode() {
+    let (out, _) = line_mode("", "/transcript extra\n/exit\n");
+    assert!(out.contains("/transcript takes no arguments"), "{out}");
+    assert!(!out.contains("full-screen"), "{out}");
+}
+
+#[test]
+fn a_teamwork_proposal_left_waiting_in_line_mode_is_rejected_with_guidance() {
+    use metacodes_tui::app::teamwork::Pending;
+    use metacodes_tui::app::teamwork::Stage;
+    use metacodes_tui::kernel::Call;
+    use metacodes_tui::kernel::Slot;
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    state.teamwork = Some(Pending {
+        stage: Stage::Deciding,
+        request: "fix the build".into(),
+        run_id: "run-1".into(),
+        terms: String::new(),
+        proposal: "a plan".into(),
+        edit: String::new(),
+        cancelled: false,
+        approved: None,
+    });
+    let mut out = Vec::new();
+    let mut reader = std::io::Cursor::new(b"/cost\n/exit\n".to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 80)
+        .run(&mut reader, &mut out, &mut recv)
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("/teamwork needs the full-screen interface"),
+        "{out}"
+    );
+    let started: Vec<&String> = kernel
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Json(Slot::TeamworkStart, request) => Some(request),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 1, "{:?}", kernel.calls);
+    assert!(started[0].contains("\"reject\""), "{}", started[0]);
+}
+
+#[test]
+fn a_teamwork_request_in_line_mode_points_to_the_full_screen_or_the_run_command() {
+    use metacodes_tui::app::preview;
+    use metacodes_tui::kernel::Call;
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    state.preview = preview::TEAMWORK;
+    let mut out = Vec::new();
+    let mut reader =
+        std::io::Cursor::new(b"/teamwork fix the flaky test\n/teamwork\n/exit\n".to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 80)
+        .run(&mut reader, &mut out, &mut recv)
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("/teamwork needs the full-screen interface"),
+        "{out}"
+    );
+    let words = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("metacodes --preview teamwork run --request-file <file> --approve"),
+        "{out}"
+    );
+    assert!(words.contains("Usage: /teamwork [skip-interview]"), "{out}");
+    assert!(
+        !kernel.calls.iter().any(|c| matches!(c, Call::Json(..))),
+        "{:?}",
+        kernel.calls
+    );
+    assert!(kernel.inputs.is_empty(), "{:?}", kernel.inputs);
+    assert!(state.teamwork.is_none());
+}
+
+#[test]
+fn teamwork_without_its_preview_still_reports_it_is_off_in_line_mode() {
+    let (out, _) = line_mode("", "/teamwork fix the flaky test\n/exit\n");
+    assert!(
+        out.contains("/teamwork is a preview feature and it is off"),
+        "{out}"
+    );
+    assert!(!out.contains("full-screen"), "{out}");
+}
+
+#[test]
+fn memory_edit_in_line_mode_names_the_agents_md_a_project_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("proj");
+    let state_root = dir.path().join("state");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&state_root).unwrap();
+    std::fs::write(cwd.join("AGENTS.md"), "agents").unwrap();
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    state.info.cwd = cwd.display().to_string();
+    state.state_root = Some(state_root);
+    let mut out = Vec::new();
+    let mut reader = std::io::Cursor::new(b"/memory edit project\n".to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 1000)
+        .run(&mut reader, &mut out, &mut recv)
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains(&format!(
+            "Edit the file directly: {}",
+            cwd.join("AGENTS.md").display()
+        )),
+        "{out:?}"
+    );
+    assert!(!out.contains("CLAUDE.md"), "{out:?}");
 }

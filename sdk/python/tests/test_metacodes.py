@@ -423,6 +423,89 @@ class PythonSdkTest(unittest.TestCase):
         self.assertIn("disk on fire", result.text)
         self.assertEqual(result.stop_reason, "end_turn")
 
+    def test_background_task_sub_agent_calls_a_host_tool_after_its_run_returned(self) -> None:
+        seen = []
+
+        @metacodes.tool(
+            description="Echo a value.",
+            input_schema={"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+        )
+        def echo(arguments):
+            seen.append(metacodes.current_tool_context())
+            return "host-ok"
+
+        script = [
+            ("tool", "Task", {"description": "echo", "prompt": "Echo one", "run_in_background": True}),
+            ("tool", "echo", {"text": "hello"}),
+            ("echo",),
+        ]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=("Task",), host_tools=[echo]) as runtime:
+                session = self.session(runtime, provider, permission_mode="auto")
+                session.run("PARENT delegate", max_turns=1)
+                agents = []
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    agents = session.list_jobs().get("agent", [])
+                    if agents and agents[0]["status"] != "running":
+                        break
+                    time.sleep(0.01)
+                session.close()
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].run_id, 1)
+        self.assertEqual(seen[0].job_id, agents[0]["id"])
+        self.assertEqual(agents[0]["status"], "done")
+        self.assertIn("host-ok", json.dumps(provider.requests[2]))
+
+    def test_background_host_tools_flag_off_hides_the_host_tool_from_the_sub_agent(self) -> None:
+        @metacodes.tool(description="Echo a value.")
+        def echo(_arguments):
+            raise AssertionError("the sub-agent must not reach the Host tool")
+
+        script = [
+            ("tool", "Task", {"description": "echo", "prompt": "Echo one", "run_in_background": True}),
+            ("text", "child done"),
+        ]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=("Task",), host_tools=[echo]) as runtime:
+                session = self.session(runtime, provider, permission_mode="auto", background_host_tools=False)
+                session.run("PARENT delegate", max_turns=1)
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    agents = session.list_jobs().get("agent", [])
+                    if agents and agents[0]["status"] != "running":
+                        break
+                    time.sleep(0.01)
+                session.close()
+        self.assertIn("echo", [tool["name"] for tool in provider.requests[0].get("tools", [])])
+        self.assertNotIn("echo", [tool["name"] for tool in provider.requests[1].get("tools", [])])
+
+    def test_close_returns_while_a_background_host_call_is_pending(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        @metacodes.tool(description="Waits until released.")
+        def hold(_arguments):
+            entered.set()
+            release.wait(10)
+            return "late"
+
+        script = [
+            ("tool", "Task", {"description": "hold", "prompt": "Hold", "run_in_background": True}),
+            ("tool", "hold", {}),
+            ("text", "done"),
+        ]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=("Task",), host_tools=[hold]) as runtime:
+                session = self.session(runtime, provider, permission_mode="auto")
+                session.run("PARENT delegate", max_turns=1)
+                self.assertTrue(entered.wait(10))
+                releaser = threading.Timer(0.3, release.set)
+                releaser.start()
+                session.close(timeout=10)
+                releaser.join()
+                self.assertTrue(release.is_set())
+
     def test_builtin_read_tool_reads_the_workspace(self) -> None:
         (self.root / "notes.txt").write_text("the secret is 42\n", encoding="utf-8")
         script = [("tool", "Read", {"file_path": "notes.txt"}), ("echo",)]

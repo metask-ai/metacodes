@@ -16,6 +16,7 @@ pub enum AbiError {
     UnsupportedAbi,
     InvalidOwnedBytes,
     LengthOverflow,
+    InvalidUtf8,
 }
 
 /// Validated root at exactly `METASK_AGENTCORE_ABI_REVISION`, plus its
@@ -1262,6 +1263,18 @@ pub unsafe fn release_host_bytes(
     Ok(())
 }
 
+impl raw::metask_agentcore_run_context_v1 {
+    pub fn job_id(&self) -> Result<Option<&str>, AbiError> {
+        let bytes = unsafe { borrowed_bytes(self.job_id) }?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        std::str::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| AbiError::InvalidUtf8)
+    }
+}
+
 impl raw::metask_agentcore_session_callbacks_v1 {
     pub fn empty() -> Self {
         Self {
@@ -1355,8 +1368,9 @@ mod tests {
     fn callback_flags_are_public_u64_constants() {
         let diagnostic: u64 = super::METASK_AGENTCORE_CALLBACK_FLAG_DIAGNOSTIC_EVENTS;
         let extended: u64 = super::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
+        let background: u64 = super::METASK_AGENTCORE_CALLBACK_FLAG_BACKGROUND_HOST_TOOLS;
         let all: u64 = super::METASK_AGENTCORE_CALLBACK_FLAGS_ALL;
-        assert_eq!((diagnostic, extended, all), (1, 2, 3));
+        assert_eq!((diagnostic, extended, background, all), (1, 2, 4, 7));
     }
 
     #[test]
@@ -1466,7 +1480,7 @@ mod tests {
 
     #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 35);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 36);
         assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
         assert_eq!(
             std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(),

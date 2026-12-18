@@ -772,6 +772,18 @@ fn mode_command_refuses_bypass_and_auto_before_the_kernel_is_asked_when_settings
         )
     );
     d.state.composer.set_text("");
+    typed(&mut d, "/mode auto");
+    d.event(key(KeyCode::Enter));
+    assert!(d.kernel.modes.is_empty());
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "Permission mode not changed: auto is disabled by settings (disableBypassPermissionsMode)".into()
+        )
+    );
+    d.state.composer.set_text("");
+    d.state.info.bypass_disabled = false;
     d.state.info.auto_disabled = true;
     typed(&mut d, "/mode auto");
     d.event(key(KeyCode::Enter));
@@ -1125,12 +1137,7 @@ fn an_absolute_path_at_the_start_of_a_prompt_goes_to_the_model() {
 
 #[test]
 fn a_line_is_a_command_only_where_zig_takes_it_as_one_and_is_sent_whole_otherwise() {
-    for prompt in [
-        "/model\u{3000}glm-5",
-        "/help\nwhat does this do",
-        "/clear\u{a0}",
-        "/model\u{2003}",
-    ] {
+    for prompt in ["/model\u{3000}glm-5", "/clear\u{a0}", "/model\u{2003}"] {
         let mut d = driver("");
         assert!(
             !metacodes_tui::commands::is_command_line(prompt),
@@ -1145,7 +1152,12 @@ fn a_line_is_a_command_only_where_zig_takes_it_as_one_and_is_sent_whole_otherwis
             texts(&d, CellKind::WarnMark)
         );
     }
-    for command in [" \t/help \r\n", "/help\t", "/model\tglm"] {
+    for command in [
+        " \t/help \r\n",
+        "/help\t",
+        "/model\tglm",
+        "/help\nwhat does this do",
+    ] {
         let mut d = driver("");
         assert!(
             metacodes_tui::commands::is_command_line(command),
@@ -1507,6 +1519,81 @@ fn page_keys_while_a_slash_menu_is_open_do_not_scroll_the_conversation() {
     assert!(!d.state.slash_menu().is_empty());
 }
 
+#[test]
+fn ascii_then_cjk_typed_in_one_fast_stream_keeps_the_typed_order() {
+    for text in [
+        "/你好",
+        "a你好",
+        "a你b好c世",
+        "你a好b",
+        "ab你好",
+        "/你帮我查看一下这个电脑上有什么skill",
+    ] {
+        let mut d = driver("");
+        console_records(&mut d, text, std::time::Duration::from_micros(100));
+        settle_burst(&mut d);
+        assert_eq!(d.state.composer.text(), text, "{text}");
+        assert!(texts(&d, CellKind::User).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn an_input_method_commit_after_typed_text_lands_after_it() {
+    let mut d = driver("");
+    console_records(&mut d, "x", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    console_records(&mut d, "你好世界", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "x你好世界");
+
+    let mut d = driver("");
+    console_records(&mut d, "a", std::time::Duration::from_micros(100));
+    d.event(Event::Paste("你好".into()));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "a你好");
+}
+
+#[test]
+fn a_fast_ascii_and_cjk_line_ending_in_enter_submits_it_in_order() {
+    let mut d = driver("");
+    console_records(&mut d, "a你好\r", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert_eq!(texts(&d, CellKind::User), vec!["a你好".to_string()]);
+    assert_eq!(d.kernel.inputs, vec!["a你好".to_string()]);
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn a_fast_all_chinese_multiline_paste_longer_than_the_idle_timeout_submits_nothing() {
+    let source: Vec<char> = "中文多行粘贴测试内容".chars().cycle().take(120).collect();
+    for len in 1..=source.len() {
+        let line: String = source[..len].iter().collect();
+        let pasted = format!("{line}\r{line}\r{line}");
+        let mut d = driver("");
+        console_records(&mut d, &pasted, std::time::Duration::from_micros(500));
+        settle_burst(&mut d);
+        assert_eq!(
+            d.state.composer.text(),
+            format!("{line}\n{line}\n{line}"),
+            "{len}"
+        );
+        assert!(texts(&d, CellKind::User).is_empty(), "{len}");
+        assert!(d.kernel.inputs.is_empty(), "{len}");
+    }
+}
+
+#[test]
+fn a_fast_ascii_and_cjk_stream_typed_mid_draft_lands_at_the_cursor_in_order() {
+    let mut d = driver("");
+    console_records(&mut d, "前后", std::time::Duration::from_millis(50));
+    settle_burst(&mut d);
+    d.event(key(KeyCode::Left));
+    console_records(&mut d, "a你好", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "前a你好后");
+    assert!(texts(&d, CellKind::User).is_empty());
+}
+
 const CHINESE_LINE: &str = "/你帮我查看一下这个电脑上有什么skill";
 
 #[test]
@@ -1628,17 +1715,83 @@ fn an_unregistered_slash_line_typed_during_a_reply_is_steered_like_text_and_hint
 }
 
 #[test]
-fn a_multi_line_unregistered_slash_line_is_hinted_by_the_name_on_its_first_line() {
+fn a_multi_line_slash_line_is_hinted_or_dispatched_by_the_name_on_its_first_line() {
     let mut d = driver("");
     type_and_enter(&mut d, "/modle\nhello");
+    assert!(d.state.picker.is_none());
     type_and_enter(&mut d, "/model\nhello");
-    assert_eq!(
-        d.kernel.inputs,
-        vec!["/modle\nhello".to_string(), "/model\nhello".to_string()]
-    );
+    assert_eq!(d.kernel.inputs, vec!["/modle\nhello".to_string()]);
     assert_eq!(
         texts(&d, CellKind::WarnMark),
         vec!["/modle is not a registered command or skill, so it was sent as a message. Did you mean /model?".to_string()]
     );
-    assert!(d.state.picker.is_none());
+    assert!(d.state.picker.is_some());
+}
+
+fn unbracketed_burst(d: &mut Driver, text: &str) {
+    for ch in text.chars() {
+        let code = match ch {
+            '\r' => KeyCode::Enter,
+            c => KeyCode::Char(c),
+        };
+        d.event(key(code));
+        d.state.clock += std::time::Duration::from_micros(100);
+    }
+}
+
+#[test]
+fn space_dismisses_plain_slash_menu_and_unbracketed_slash_paste_runs_no_command() {
+    let dir = project();
+    let mut d = Driver::new("", 80, 24, dir.path());
+    typed(&mut d, "/he");
+    let rows = menu_rows(&d);
+    assert!(
+        rows.iter().any(|r| r.trim_start().starts_with("/help")),
+        "{rows:#?}"
+    );
+    typed(&mut d, " ");
+    assert!(menu_rows(&d).is_empty(), "{:#?}", d.rows());
+    assert_eq!(d.state.composer.text(), "/he ");
+    typed(&mut d, "x");
+    assert!(menu_rows(&d).is_empty(), "{:#?}", d.rows());
+    d.state.composer.set_text("");
+    typed(&mut d, "/mode ");
+    assert_eq!(
+        menu_rows(&d).iter().filter(|r| !r.is_empty()).count(),
+        5,
+        "{:#?}",
+        d.rows()
+    );
+    d.state.composer.set_text("");
+
+    let senders: [fn(&mut Driver, &str); 2] = [unbracketed_burst, |d, text| {
+        console_records(d, text, std::time::Duration::from_micros(100))
+    }];
+    for send in senders {
+        let mut d = Driver::new("", 80, 24, dir.path());
+        send(&mut d, "/help\rfoo");
+        settle_burst(&mut d);
+        assert_eq!(d.state.composer.text(), "/help\nfoo");
+        assert!(texts(&d, CellKind::User).is_empty());
+        assert!(d.kernel.inputs.is_empty());
+        let rows = d.rows();
+        assert!(
+            !rows.iter().any(|r| r.contains("List available subagents")),
+            "{rows:#?}"
+        );
+
+        let mut d = Driver::new("", 80, 24, dir.path());
+        send(&mut d, "/he\r");
+        settle_burst(&mut d);
+        assert_eq!(texts(&d, CellKind::User), vec!["/he".to_string()]);
+        assert_eq!(d.kernel.inputs, vec!["/he".to_string()]);
+        assert_eq!(
+            texts(&d, CellKind::WarnMark),
+            vec![
+                "/he is not a registered command or skill, so it was sent as a message."
+                    .to_string()
+            ]
+        );
+        assert!(d.state.composer.is_empty());
+    }
 }

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const ABI_REVISION = 35;
+const ABI_REVISION = 36;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -194,7 +194,7 @@ function once(handle, fallbackStatus) {
   };
 }
 
-/** Define a tool implemented in JavaScript. `handler(args)` may be async. */
+/** Define a tool implemented in JavaScript. `handler(args, context)` may be async; context is { sessionId, runId, jobId }, jobId null unless a background sub-agent made the call. */
 function tool({ name, description, inputSchema, handler }) {
   if (!name || typeof handler !== 'function') throw new TypeError('tool needs a name and a handler');
   return {
@@ -307,16 +307,21 @@ class Runtime {
       description: hostTool.description,
       schema: JSON.stringify(hostTool.inputSchema),
     }));
-    this._handle = this._native.runtimeCreate(this.tools, specs, (kind, handle, index, args) => {
-      this._dispatchTool(handle, index, args);
+    this._handle = this._native.runtimeCreate(this.tools, specs, (kind, handle, index, args, sessionId, runId, jobId) => {
+      this._dispatchTool(handle, index, args, { sessionId, runId, jobId: jobId === '' ? null : jobId });
     }, preview, resolvedSessionsDir);
   }
 
-  _dispatchTool(handle, index, args) {
+  _dispatchTool(handle, index, args, context) {
     const finish = once(handle, HOST_FAILED);
     const hostTool = this.hostTools[index];
-    Promise.resolve()
-      .then(() => hostTool.handler(args ? JSON.parse(args) : {}))
+    let started;
+    try {
+      started = Promise.resolve(hostTool.handler(args ? JSON.parse(args) : {}, context));
+    } catch (error) {
+      started = Promise.reject(error);
+    }
+    started
       .then((value) => (typeof value === 'string' ? value : toJson(value, `${hostTool.name} result`)))
       .then(
         (text) => finish(HOST_OK, text),
@@ -363,6 +368,7 @@ class Session {
       persistTranscript = false,
       diagnosticEvents = false,
       extendedEvents = false,
+      backgroundHostTools = true,
       hasPendingInput,
       tools,
       permissionMode = 'default',
@@ -383,6 +389,9 @@ class Session {
     }
     if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
       throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
+    }
+    if (typeof backgroundHostTools !== 'boolean') {
+      throw new TypeError('backgroundHostTools must be a boolean');
     }
     if (hasPendingInput !== undefined && typeof hasPendingInput !== 'function') {
       throw new TypeError('hasPendingInput must be a function');
@@ -435,7 +444,7 @@ class Session {
         newSessionId,
         initialGoalJson,
         persistTranscript: persistTranscript ? 1 : 0,
-        callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0),
+        callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0) | (backgroundHostTools ? 4 : 0),
         pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,
         tools: selected,

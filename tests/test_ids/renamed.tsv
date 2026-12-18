@@ -126,3 +126,4 @@ zig:REPL: the first request's system prompt names the command the REPL was run b
 zig:L2 REPL a server added outside the working directories connects before the next turn	zig:L2 a server added outside the working directories connects before the next turn
 zig:L2 REPL a server removed from the configuration is reaped and the next turn is told	zig:L2 a server removed from the configuration is reaped and the next turn is told
 zig:L2 REPL a server that changes its tool list is announced on the next turn	zig:L2 a server that changes its tool list is announced on the next turn
+zig:Env.fromProcess reads METACODES_NO_KEYBOARD_ENHANCEMENT the way the REPL does	zig:Env.fromProcess takes METACODES_NO_KEYBOARD_ENHANCEMENT as set whatever its value

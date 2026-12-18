@@ -378,6 +378,19 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     // 后续用 TaskOutput(agent_job_id) 轮询增量输出 / TaskStop(agent_job_id) 终止。
     if (bg) {
         const reg = ctx.agent_jobs orelse return error.AgentJobsUnavailable;
+        var background_tool_defs_owned: ?[]@import("metacodes-ai").json.ToolDefinition = null;
+        defer if (background_tool_defs_owned) |owned| ctx.allocator.free(owned);
+        if (ctx.host_run) |host| {
+            if (!host.background_host_tools) {
+                var kept: std.ArrayList(@import("metacodes-ai").json.ToolDefinition) = .empty;
+                errdefer kept.deinit(ctx.allocator);
+                for (effective_tool_defs) |definition| {
+                    if (host.hostMeta(definition.name) == null) try kept.append(ctx.allocator, definition);
+                }
+                background_tool_defs_owned = try kept.toOwnedSlice(ctx.allocator);
+            }
+        }
+        const background_tool_defs = background_tool_defs_owned orelse effective_tool_defs;
         const background_worktree = agent_worktree;
         const background_worktree_path: ?[]u8 = if (background_worktree) |wt| try ctx.allocator.dupe(u8, wt.path) else null;
         defer if (background_worktree_path) |path| ctx.allocator.free(path);
@@ -386,7 +399,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .prompt = prompt,
             .system_prompt = sys_prompt,
             .session = ctx.session,
-            .tool_defs = effective_tool_defs,
+            .tool_defs = background_tool_defs,
+            .host_run = ctx.host_run,
             .permission_ctx = effective_perm,
             .agents = ctx.agents,
             .dyn_registry = ctx.dyn_registry,
@@ -484,7 +498,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         // slotSafe 只在 agent_jobs 非空时把同步 Task 标成可并发；因此独立 client
         // 是 correctness 前提，不是 best-effort 优化。创建失败必须让本 slot 失败，
         // 不能退回共享 http.Client 制造数据竞争。
-        owned_prov = try reg.makeProvider();
+        owned_prov = try reg.makeProviderFor(model_override);
     }
     const call_prov: @import("metacodes-ai").api.provider.Provider =
         if (owned_prov) |*o| o.provider() else (ctx.provider orelse api_client.?.provider());

@@ -595,6 +595,16 @@ metacodes-core.agent_session.RunIdentity.run_id: u64
 metacodes-core.agent_session.HostRunIdentity: struct
 metacodes-core.agent_session.HostRunIdentity.identity: RunIdentity
 metacodes-core.agent_session.HostRunIdentity.host_session_ctx: *anyopaque
+metacodes-core.agent_session.HostRunIdentity.job_id: ?[]const u8 = null
+metacodes-core.agent_session.HostRunIdentity.session_tools: ?ToolDispatcher = null
+metacodes-core.agent_session.HostRunIdentity.background_host_tools: bool = false
+metacodes-core.agent_session.HostRunIdentity.hostMeta: fn hostMeta(self: HostRunIdentity, name: []const u8) ?ToolMeta
+metacodes-core.agent_session.ClosingReason: enum
+metacodes-core.agent_session.ClosingReason.destroy
+metacodes-core.agent_session.ClosingReason.stop_background
+metacodes-core.agent_session.ClosingHook: struct
+metacodes-core.agent_session.ClosingHook.ctx: *anyopaque
+metacodes-core.agent_session.ClosingHook.notify: *const fn (ctx: *anyopaque, reason: ClosingReason) void
 metacodes-core.agent_session.StaticPlugin = metacodes-core.plugin.runtime.StaticPlugin
 metacodes-core.agent_session.CoreProfile = metacodes-core.plugin.first_party.Profile
 metacodes-core.agent_session.ProcessPlugin = metacodes-core.plugin.runtime.PackageSource
@@ -710,6 +720,7 @@ metacodes-core.agent_session.SessionConfig.allowed_tools: []const []const u8
 metacodes-core.agent_session.SessionConfig.ui_requester: ?UiRequester = null
 metacodes-core.agent_session.SessionConfig.run_ui_requester: ?AgentSessionUiRequester = null
 metacodes-core.agent_session.SessionConfig.host_identity_ctx: ?*anyopaque = null
+metacodes-core.agent_session.SessionConfig.background_host_tools: bool = false
 metacodes-core.agent_session.SessionConfig.prompt_profile: prompt_sections.Profile = .{}
 metacodes-core.agent_session.SessionConfig.reasoning_effort: ?types.ReasoningEffort = null
 metacodes-core.agent_session.SessionConfig.team: ?TeamConfig = null
@@ -899,6 +910,8 @@ metacodes-core.agent_session.AgentSession.permission_ctx: permission.PermissionC
 metacodes-core.agent_session.AgentSession.host_ui_requester: ?UiRequester
 metacodes-core.agent_session.AgentSession.host_run_ui_requester: ?AgentSessionUiRequester
 metacodes-core.agent_session.AgentSession.host_identity_ctx: ?*anyopaque = null
+metacodes-core.agent_session.AgentSession.background_host_tools: bool = false
+metacodes-core.agent_session.AgentSession.closing_hook: ?ClosingHook = null
 metacodes-core.agent_session.AgentSession.prompt_profile: prompt_sections.OwnedProfile = .{}
 metacodes-core.agent_session.AgentSession.last_prompt_manifest: ?prompt_sections.OwnedManifest = null
 metacodes-core.agent_session.AgentSession.goal_state: goal_mod.State
@@ -4335,6 +4348,7 @@ metacodes-core.agent_job_registry.SpawnParams.parent_model: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.desc: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.agent_type: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.host_services: ?@import("context.zig").HostServices = null
+metacodes-core.agent_job_registry.SpawnParams.host_run: ?@import("context.zig").HostRunIdentity = null
 metacodes-core.agent_job_registry.SpawnParams.mcp_sessions: []const @import("mcp_session.zig").McpSessionEntry = &.{}
 metacodes-core.agent_job_registry.SpawnParams.worktree: ?@import("isolation.zig").Worktree = null
 metacodes-core.agent_job_registry.SpawnParams.prebuilt_conversation: ?Conversation = null
@@ -4344,11 +4358,13 @@ metacodes-core.agent_job_registry.AgentJobRegistry.list_mutex: sync.Mutex = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.entries: std.ArrayList(*JobEntry) = .empty
 metacodes-core.agent_job_registry.AgentJobRegistry.closing: bool = false
 metacodes-core.agent_job_registry.AgentJobRegistry.starting: usize = 0
+metacodes-core.agent_job_registry.AgentJobRegistry.test_publish_gate: if (@import("builtin").is_test) ?*const fn (registry: *AgentJobRegistry) void else void = if (@import("builtin").is_test) null else {}
 metacodes-core.agent_job_registry.AgentJobRegistry.index: std.AutoHashMap([16]u8, *JobEntry)
 metacodes-core.agent_job_registry.AgentJobRegistry.api_key: []u8
 metacodes-core.agent_job_registry.AgentJobRegistry.base_url: ?[]u8
 metacodes-core.agent_job_registry.AgentJobRegistry.web_search_url: ?[]u8 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.web_search_model: ?[]u8 = null
+metacodes-core.agent_job_registry.AgentJobRegistry.web_search_backend: ?WebSearchBackend = null
 metacodes-core.agent_job_registry.AgentJobRegistry.model: []u8
 metacodes-core.agent_job_registry.AgentJobRegistry.provider_kind: types_mod.ProviderKind = .anthropic
 metacodes-core.agent_job_registry.AgentJobRegistry.openai_protocol: types_mod.OpenAIProtocol = .chat_completions
@@ -4443,6 +4459,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.abortInScope: fn abortInScope
 metacodes-core.agent_job_registry.AgentJobRegistry.abortAllRunning: fn abortAllRunning(self: *AgentJobRegistry) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.abortAllRunningForSession: fn abortAllRunningForSession(self: *AgentJobRegistry, session: SessionId) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.makeProvider: fn makeProvider(self: *AgentJobRegistry) !pf.OwnedProvider
+metacodes-core.agent_job_registry.AgentJobRegistry.makeProviderFor: fn makeProviderFor(self: *AgentJobRegistry, model_override: ?[]const u8) !pf.OwnedProvider
 metacodes-core.agent_job_registry.AgentJobRegistry.providerFactory: fn providerFactory(self: *AgentJobRegistry) pf.Factory
 metacodes-core.agent_job_registry.AgentJobRegistry.registerForeground: fn registerForeground(self: *AgentJobRegistry, agent_type: []const u8, desc: []const u8, prompt: []const u8) ?*JobEntry
 metacodes-core.agent_job_registry.AgentJobRegistry.registerForegroundForSession: fn registerForegroundForSession( self: *AgentJobRegistry, agent_type: []const u8, desc: []const u8, prompt: []const u8, session: SessionId, ) ?*JobEntry
@@ -4453,6 +4470,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.copyTranscriptForSession: fn 
 metacodes-core.agent_job_registry.AgentJobRegistry.copyOutputBuf: fn copyOutputBuf(self: *AgentJobRegistry, id: []const u8, allocator: std.mem.Allocator) !?[]u8
 metacodes-core.agent_job_registry.AgentJobRegistry.copyOutputBufForSession: fn copyOutputBufForSession(self: *AgentJobRegistry, id: []const u8, allocator: std.mem.Allocator, session: ?SessionId) !?[]u8
 metacodes-core.agent_job_registry.AgentJobRegistry.copyOutputBufInScope: fn copyOutputBufInScope(self: *AgentJobRegistry, id: []const u8, allocator: std.mem.Allocator, scope: ?SessionScope) !?[]u8
+metacodes-core.agent_job_registry.AgentJobRegistry.beginClosing: fn beginClosing(self: *AgentJobRegistry) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.stop: fn stop(self: *AgentJobRegistry) void
 metacodes-core.agent_job_registry.AgentJobRegistry.deinit: fn deinit(self: *AgentJobRegistry) void
 metacodes-core.cron_registry: file
@@ -9671,6 +9689,7 @@ metacodes-core.types.WebSearchRoute.Source.backend: Backend
 metacodes-core.types.WebSearchRoute.Backend: struct
 metacodes-core.types.WebSearchRoute.Backend.api_key: ?[]const u8 = null
 metacodes-core.types.WebSearchRoute.Backend.auth_scheme: ?@import("credential.zig").AuthScheme = null
+metacodes-core.types.WebSearchRoute.Backend.follows_model: bool = false
 metacodes-core.types.OpenAIProtocol: enum
 metacodes-core.types.OpenAIProtocol.chat_completions
 metacodes-core.types.OpenAIProtocol.responses
@@ -9751,7 +9770,6 @@ metacodes-core.types.App.addMessage: fn addMessage(app: *App, role: MessageRole,
 metacodes-core.config: file
 metacodes-core.config.FileConfig: struct
 metacodes-core.config.FileConfig.model: ?[]const u8 = null
-metacodes-core.config.FileConfig.permission_mode: ?[]const u8 = null
 metacodes-core.config.FileConfig.max_turns: ?u32 = null
 metacodes-core.config.FileConfig.verbose: ?bool = null
 metacodes-core.config.FileConfig.no_theme: ?bool = null
@@ -9763,6 +9781,7 @@ metacodes-core.config.resolvePreview: fn resolvePreview(gpa: std.mem.Allocator, 
 metacodes-core.config.loadFromFile: fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !FileConfig
 metacodes-core.config.saveToHome: fn saveToHome(config: FileConfig, allocator: std.mem.Allocator, state_root: []const u8) !void
 metacodes-core.config.saveToFile: fn saveToFile(config: FileConfig, allocator: std.mem.Allocator, path: []const u8) !void
+metacodes-core.config.ignoredNotice: fn ignoredNotice(gpa: std.mem.Allocator, state_root: []const u8) error{OutOfMemory}!?[]u8
 metacodes-core.version_info: file
 metacodes-core.version_info.BuildInfo: struct
 metacodes-core.version_info.BuildInfo.commit: []const u8

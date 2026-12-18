@@ -121,8 +121,7 @@ pub const Host = union(enum) {
 };
 
 /// Terminals metacodes turns the Kitty keyboard protocol on for from their
-/// environment alone (`input.classifyKittyKeyboard`'s allow-list), with the
-/// names people know them by.
+/// environment alone, with the names people know them by.
 const native_term_programs = [_]struct { []const u8, []const u8 }{
     .{ "iTerm.app", "iTerm2" },
     .{ "WezTerm", "WezTerm" },
@@ -137,7 +136,7 @@ pub fn detect(env: Env) Host {
         .none => {},
     }
     // TERM is the terminal's own; TERM_PROGRAM may be inherited from the one
-    // that started it (kitty opened from Terminal.app), as in input.zig.
+    // that started it (kitty opened from Terminal.app).
     if (env.terminal.term) |term| {
         if (std.mem.indexOf(u8, term, "kitty") != null) return .{ .native = "kitty" };
         if (std.mem.eql(u8, term, "xterm-ghostty")) return .{ .native = "Ghostty" };
@@ -1458,7 +1457,7 @@ test "run: with METACODES_NO_KEYBOARD_ENHANCEMENT set the report names it and no
     try testing.expect(std.mem.indexOf(u8, h.report(), "already inserts a newline") != null);
 }
 
-test "Env.fromProcess reads METACODES_NO_KEYBOARD_ENHANCEMENT the way the REPL does" {
+test "Env.fromProcess takes METACODES_NO_KEYBOARD_ENHANCEMENT as set whatever its value" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const previous = if (std.c.getenv(terminal_env.no_keyboard_enhancement_env)) |raw| try arena_state.allocator().dupeZ(u8, std.mem.span(raw)) else null;
