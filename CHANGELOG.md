@@ -27,6 +27,14 @@ status, compatibility boundaries, and entry points are defined by
   instead of waiting, as the built-in Zig interface did. The loop now says
   `[loop continuation waits for the scheduled wakeup]`, keeps its remaining
   count, and continues after the wakeup's own turn ends.
+- **`metacodes-tui` stays responsive while a fast reply streams:** when a
+  model sent its reply in chunks less than about 9 ms apart, keys typed
+  during the reply did not appear and the spinner stopped until the reply
+  paused, and on a long reply the screen could stop at one frame, with Esc
+  doing nothing, until the reply ended. Typed keys now show up, the screen
+  keeps drawing new lines and Esc stops the reply. A long reply printed in
+  line mode (piped input or `TERM=dumb`) no longer slows down as it grows.
+
 - **`metacodes-tui` keeps the order of an ASCII character followed at once by
   Chinese or other non-ASCII text:** in a fast stream of key events, such as
   an input method committing several characters or a terminal that delivers
@@ -36,6 +44,22 @@ status, compatibility boundaries, and entry points are defined by
   multi-line paste whose lines are Chinese no longer submits part of itself:
   the Enter that ended a line could arrive after the paste had already been
   flushed and send the lines before it to the model.
+- **`/init` asks for a CLAUDE.md written for metacodes:** the instructions
+  `/init` gives the model named another product as the reader of the file and
+  in the header it puts at the top of the file. They now name metacodes, in
+  `metacodes-tui`, the built-in interface, `metacodes --web` and
+  `metacodes serve`.
+- **`/memory` in `metacodes-tui` lists the instruction files the session
+  loads:** it used to list only `CLAUDE.md` and `CLAUDE.local.md` in the
+  working directory and `~/.claude/CLAUDE.md`, and marked `CLAUDE.md` as new
+  in a project that keeps its instructions in `AGENTS.md`. It now lists every
+  file the session reads, in the order it reads them: `~/.claude/CLAUDE.md`
+  and `AGENTS.md` in the state directory, then `CLAUDE.md`,
+  `.claude/CLAUDE.md`, `AGENTS.md` and `.metacodes/AGENTS.md` in each
+  directory from the root down to the working directory, then
+  `CLAUDE.local.md` in each of them. `/memory edit project` and
+  `/memory edit user` open the file that is there, such as `AGENTS.md`, and
+  create `CLAUDE.md` only when there is none.
 - **`metacodes-tui` takes Ctrl+[ as Esc in terminals that report keys
   with the Kitty keyboard protocol or xterm's modified-key form:** in such a
   terminal Ctrl+[ arrives as `CSI 91;5u` or `CSI 27;5;91~` and did nothing,
@@ -78,8 +102,21 @@ status, compatibility boundaries, and entry points are defined by
 - **On Windows, an install or update that drops the AgentCore SDK keeps it in place while a program has its DLL loaded.** A loaded `metask_agentcore.dll` or executable from `<prefix>\sdk\agentcore` now counts as in use, and the SDK is kept with the reason in the `--verbose` output. Previously the SDK was moved to `<prefix>\sdk\.agentcore-removing` and left there, so the program could no longer load files from the original folder. If removing the SDK fails part way on any platform, what is left now goes back to `<prefix>/sdk/agentcore` and the output names the file that could not be removed.
 - **Copying text in the Rust TUI on Windows and macOS no longer makes the terminal ask about its clipboard:** when the system clipboard takes the copy, the TUI no longer also sends the terminal an OSC 52 clipboard write, which a terminal can answer with a warning such as "A terminal program tried to write to your clipboard". Over SSH, or when the system clipboard refuses the copy, the TUI still sends the text through the terminal as before.
 - **Escape sequences in command output or Skill metadata no longer reach the terminal from the Rust TUI:** the conversation the full-screen TUI prints when it exits, line mode (piped input or `TERM=dumb`) with its `/help` and `/skills` reports, and the notes of `METACODES_ANSWERS` print control characters as `�`, the way tool cards already show them. Before, a command's output, an answer or a Skill description could write to the clipboard, retitle the window or recolor the terminal there; the full-screen view itself already dropped them.
+- **The Rust TUI stops the startup `git` when it exits:** the `git log` that finds the file for the startup suggestion was not stopped when `metacodes` exited: a `git` that was still running then (a cold Xcode shim, a repository on a stalled network disk) went on running, with anything it had started. It now runs in its own process group (a job object on Windows), is left to finish while the TUI runs instead of being killed after 10 seconds, and the whole group is stopped when the TUI exits or is interrupted while it starts.
+- **The first key at the prompt after a reply is no longer lost when the agent list was open:** an agent list opened with `↓` during a reply, or an agent's output opened from it, stayed open after the reply ended and swallowed the first letter typed at the next prompt. The list or the output, and the `?` shortcuts panel opened during the reply, now close when the reply ends.
+- **A pasted text whose lines end in a carriage return is counted and stored by lines in the Rust TUI:** many terminals send a pasted line break as CR. An 80-line paste with CR line ends was put into the prompt line by line instead of as one `[Pasted text #1 +79 lines]` placeholder, and a long one became `[Pasted text #1 +0 lines]` and reached the model with CR in place of line breaks. CR LF and a lone CR in a bracketed paste are now line feeds before the paste is counted and stored, as for typed text.
 
 ### Changed
+
+- **`/resume` without an argument opens a session picker in
+  `metacodes-tui`:** instead of printing a numbered list to retype, it shows
+  the saved sessions of the directory, newest first, each with its title or
+  first prompt, how long ago it was last used and its model. `↑`/`↓` and
+  `Enter` resume the selected session, `Esc` closes the picker, and an empty
+  directory says `No previous sessions in this project.` A session picked
+  during a reply is resumed when the reply ends. Piped input and `TERM=dumb`
+  still print the list, now with each session's age. `/resume <id>` and
+  `/resume <N>` are unchanged.
 
 - **`metacodes-tui` continues a line only on a typed `\` at its end:** Enter
   right after a `\` you typed at the end of a line still starts a new line

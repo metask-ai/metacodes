@@ -15,6 +15,14 @@ fn count_lines(text: &str) -> usize {
     }
 }
 
+pub fn with_line_feeds(text: String) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    }
+}
+
 pub fn is_large(text: &str) -> bool {
     text.len() > BYTE_THRESHOLD || count_lines(text) > LINE_THRESHOLD
 }

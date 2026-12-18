@@ -5,11 +5,11 @@
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
 pub const ABI_V1_EXTENSIONS: u32 = 0x00010001;
-pub const ABI_REVISION: u32 = 35;
+pub const ABI_REVISION: u32 = 36;
 
 comptime {
     if (@sizeOf(usize) != 8)
-        @compileError("AgentCore ABI v1 revision 35 requires a 64-bit pointer ABI");
+        @compileError("AgentCore ABI v1 revision 36 requires a 64-bit pointer ABI");
 }
 
 pub const Status = enum(u32) {
@@ -319,6 +319,7 @@ pub const MAX_HOST_STREAM_ARTIFACT_BYTES_V1: u64 = 128 * 1024 * 1024;
 pub const MAX_MCP_TOOL_RESPONSE_BYTES_V1: u64 = 129 * 1024 * 1024;
 pub const MAX_TOOL_ERROR_PAYLOAD_BYTES_V1: u64 = 1024 * 1024;
 pub const MAX_SESSION_ID_BYTES_V1: u64 = 64;
+pub const MAX_JOB_ID_BYTES_V1: u64 = 32;
 pub const MAX_METADATA_STRING_BYTES_V1: u64 = 1024 * 1024;
 pub const MAX_RUNTIME_METADATA_BYTES_V1: u64 = 16 * 1024 * 1024;
 pub const MAX_SESSION_METADATA_BYTES_V1: u64 = 4 * 1024 * 1024;
@@ -526,7 +527,8 @@ pub const CHECKPOINT_IO_FATAL: u32 = 2;
 
 pub const CALLBACK_FLAG_DIAGNOSTIC_EVENTS: u64 = 1;
 pub const CALLBACK_FLAG_EXTENDED_EVENTS: u64 = 2;
-pub const CALLBACK_FLAGS_ALL: u64 = CALLBACK_FLAG_DIAGNOSTIC_EVENTS | CALLBACK_FLAG_EXTENDED_EVENTS;
+pub const CALLBACK_FLAG_BACKGROUND_HOST_TOOLS: u64 = 4;
+pub const CALLBACK_FLAGS_ALL: u64 = CALLBACK_FLAG_DIAGNOSTIC_EVENTS | CALLBACK_FLAG_EXTENDED_EVENTS | CALLBACK_FLAG_BACKGROUND_HOST_TOOLS;
 
 pub const EVENT_CONTINUE: u32 = 0;
 pub const EVENT_FATAL: u32 = 1;
@@ -576,7 +578,7 @@ pub const RunContextV1 = extern struct {
     session: ?*SessionHandle,
     run_id: u64,
     session_id: BytesViewV1,
-    reserved: [2]u64,
+    job_id: BytesViewV1,
 };
 
 /// Canonical empty has no release token. Every other Host callback descriptor
@@ -2085,6 +2087,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RunContextV1, "session"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(RunContextV1, "run_id"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RunContextV1, "session_id"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(RunContextV1, "job_id"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(HostToolV1, "ctx"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(HostResultSinkV1, "ctx"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(HostStreamToolV1, "ctx"));
@@ -2287,9 +2290,9 @@ test "permission mode names parse to their codes" {
     try std.testing.expect(PermissionMode.fromCode(0) == null);
 }
 
-test "Revision 35 keeps MCP wire codes stable" {
+test "Revision 36 keeps MCP wire codes stable" {
     const std = @import("std");
-    try std.testing.expectEqual(@as(u32, 35), ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 36), ABI_REVISION);
     try std.testing.expectEqual(@as(u32, 1), MCP_NEGOTIATION_AUTO);
     try std.testing.expectEqual(@as(u32, 2), MCP_NEGOTIATION_MODERN_ONLY);
     try std.testing.expectEqual(@as(u32, 3), MCP_NEGOTIATION_LEGACY_ONLY);
