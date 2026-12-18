@@ -21,6 +21,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **A Messages address ending in `/v1` no longer sends requests to
+  `/v1/v1/messages`:** `--base-url` on an Anthropic Messages channel (a
+  built-in one such as `--provider deepseek --channel anthropic`, or Metask's),
+  and a `base_url` written by hand into `config.json` for an
+  `anthropic_messages` channel, drop the extra `/v1` before `/v1/messages`, as
+  `metacodes providers add` already stored it. This holds in `metacodes -p`,
+  the Rust TUI and AgentCore's offers alike.
 - **`metacodes-tui` keeps the order of an ASCII character followed at once by
   Chinese or other non-ASCII text:** in a fast stream of key events, such as
   an input method committing several characters or a terminal that delivers
@@ -36,6 +43,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **An explicit OpenAI protocol on a route that speaks Anthropic Messages is
+  no longer ignored:** with `--openai-protocol` or `METACODES_OPENAI_PROTOCOL`,
+  a provider whose route would be Messages (or another wire that is not
+  OpenAI's) moves to its OpenAI route, and the start says so in one line
+  naming the endpoint (`note: the OpenAI protocol chat_completions moves …`).
+  A provider with no OpenAI route, or a `--channel` or `--offer` that names
+  its Messages route, stops with exit code 2 and the reason before any request
+  is sent. Metask keeps its own rule.
+- **`--response-format` on an Anthropic Messages route warns once instead of
+  being dropped without a word:** Messages has no `response_format` field, so
+  the request still goes without it, and the session says so in one warning
+  line (on stderr for `-p`, under the banner in the built-in interface).
 - **`--permission` and `permissions.defaultMode` accept `full_access` and
   `full-access`** for `bypassPermissions`, the mode the Rust TUI shows as full
   access. The other names are unchanged

@@ -622,7 +622,11 @@ fn a_messages_base_url_ending_in_v1_drops_it_before_v1_messages() {
         case.chosen().route.unwrap().base_url,
         "http://127.0.0.1:9/v1/messages"
     );
-    for url in ["http://h/anthropic/v1", "http://h/anthropic/v1/", "http://h/anthropic"] {
+    for url in [
+        "http://h/anthropic/v1",
+        "http://h/anthropic/v1/",
+        "http://h/anthropic",
+    ] {
         assert_eq!(
             overridden(
                 "https://api.deepseek.example/anthropic/v1/messages",

@@ -345,7 +345,7 @@ pub const ChannelDescriptor = struct {
         const base_raw = override orelse self.base_url;
         if (override != null)
             try EndpointPolicy.validateBoth(profile_policy, selected.policy, base_raw);
-        const base = std.mem.trimEnd(u8, base_raw, "/");
+        const base = routeBase(protocol, base_raw);
         const suffix = switch (protocol.shape()) {
             .base_origin => "",
             .absolute_request_url => selected.suffix(),
@@ -354,6 +354,14 @@ pub const ChannelDescriptor = struct {
         @memcpy(buffer[0..base.len], base);
         @memcpy(buffer[base.len..][0..suffix.len], suffix);
         return buffer[0 .. base.len + suffix.len];
+    }
+
+    fn routeBase(protocol: Protocol, base_raw: []const u8) []const u8 {
+        const base = std.mem.trimEnd(u8, base_raw, "/");
+        return switch (protocol) {
+            .anthropic_messages => if (std.mem.endsWith(u8, base, "/v1")) base[0 .. base.len - "/v1".len] else base,
+            else => base,
+        };
     }
 };
 

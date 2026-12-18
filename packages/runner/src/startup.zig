@@ -339,6 +339,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     //   7. none: the historical path stops at credential resolution.
     // A file that simply fed the environment would put its
     // METACODES_PROVIDER in level 1, above a stored default and a sign-in.
+    const channel_named = config.provider_channel != null or config.provider_offer != null;
     const inputs = routing.prepareStartup(allocator, &config, &local_config, .run);
     const preset_facts = inputs.presets;
     const local_metask_key = inputs.local_metask_key;
@@ -493,6 +494,11 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         std.debug.print("error: Metask exposes the OpenAI chat/completions route, not Responses API\n", .{});
         platform_term.exitProcess(2);
     }
+    const protocol_notice: ?[]const u8 = if (pending_model == null) routing.applyExplicitOpenAiProtocol(&config, allocator, .{
+        .requested_base_url = requested_base_url,
+        .channel_named = channel_named,
+    }) else null;
+    if (protocol_notice) |notice| if (!interactive_tui) std.debug.print("note: {s}\n", .{notice});
 
     if (teammate_key) |key| {
         try applyMetaskWire(&config, allocator);
@@ -776,6 +782,8 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         else => null,
     };
     if (skipped_default_notice) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
+    const response_format_notice: ?[]const u8 = if (unbound == null) try responseFormatNotice(allocator, config) else null;
+    if (response_format_notice) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
     const startup_alert: ?[]const u8 = joinNotices(allocator, &.{
         if (preset_unavailable) |unavailable| unavailablePresetAlert(allocator, unavailable) else null,
         switch (stored_default) {
@@ -820,7 +828,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             else => null,
         };
     };
-    const startup_notice: ?[]const u8 = joinNotices(allocator, &.{ preset_notice, skipped_default_notice, shadowed_local_notice, unchosen_local_notice });
+    const startup_notice: ?[]const u8 = joinNotices(allocator, &.{ preset_notice, skipped_default_notice, protocol_notice, response_format_notice, shadowed_local_notice, unchosen_local_notice });
 
     // The session runs on the general-purpose allocator, never on the process
     // arena `allocator` above: an arena frees nothing, and a session allocates
@@ -1224,6 +1232,12 @@ const warnLocalConfig = configuration.warnLocalConfig;
 const warnIgnoredConfig = configuration.warnIgnoredConfig;
 const printLocalConfigHint = configuration.printLocalConfigHint;
 const joinNotices = configuration.joinNotices;
+
+fn responseFormatNotice(allocator: std.mem.Allocator, config: types.Config) !?[]const u8 {
+    if (config.provider_kind != .anthropic) return null;
+    const format = config.response_format orelse return null;
+    return try std.fmt.allocPrint(allocator, "--response-format {s} is not sent: Anthropic Messages has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).", .{format});
+}
 const unchosenLocalNotice = configuration.unchosenLocalNotice;
 
 /// A preset this start was asked for that config.json does not define
