@@ -10,24 +10,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Fixed
-
-- **`metacodes-tui` follows a Metask model to Chat Completions and says
-  so:** every kernel notification is now shown in the transcript as it
-  arrives, the notice AgentCore gives when it moves a session refused with
-  `unsupported_endpoint` to Chat Completions (#1571) included. After a turn
-  that brought a notification, the TUI reads the offer list again; when it
-  offers the session's Metask model on Chat Completions only, the TUI binds
-  that route itself and adds its own line, `Switched <model> to Chat
-  Completions: the Metask gateway now offers it only there.`, once per
-  switch. `/status` shows the new endpoint, and a new session, a renewed
-  sign-in and the return from a model or effort chosen for one turn no
-  longer send the model back to `/v1/messages`. A switch that fails keeps
-  the current route, says so, and is tried again before the next turn. Line
-  mode (a pipe, `TERM=dumb`) prints the switch line at the end of the turn
-  too. A control character in a kernel notification or warning (a
-  `PushNotification` message, say) is shown as `U+FFFD` instead of reaching
-  the terminal.
 ### Security
 
 - **`disableBypassPermissionsMode` turns `auto` off too, and so does a settings
@@ -83,6 +65,23 @@ status, compatibility boundaries, and entry points are defined by
 - **On Windows, an install or update that drops the AgentCore SDK keeps it in place while a program has its DLL loaded.** A loaded `metask_agentcore.dll` or executable from `<prefix>\sdk\agentcore` now counts as in use, and the SDK is kept with the reason in the `--verbose` output. Previously the SDK was moved to `<prefix>\sdk\.agentcore-removing` and left there, so the program could no longer load files from the original folder. If removing the SDK fails part way on any platform, what is left now goes back to `<prefix>/sdk/agentcore` and the output names the file that could not be removed.
 - **Copying text in the Rust TUI on Windows and macOS no longer makes the terminal ask about its clipboard:** when the system clipboard takes the copy, the TUI no longer also sends the terminal an OSC 52 clipboard write, which a terminal can answer with a warning such as "A terminal program tried to write to your clipboard". Over SSH, or when the system clipboard refuses the copy, the TUI still sends the text through the terminal as before.
 - **Escape sequences in command output or Skill metadata no longer reach the terminal from the Rust TUI:** the conversation the full-screen TUI prints when it exits, line mode (piped input or `TERM=dumb`) with its `/help` and `/skills` reports, and the notes of `METACODES_ANSWERS` print control characters as `�`, the way tool cards already show them. Before, a command's output, an answer or a Skill description could write to the clipboard, retitle the window or recolor the terminal there; the full-screen view itself already dropped them.
+
+- **`metacodes-tui` follows a Metask model to Chat Completions and says
+  so:** every kernel notification is now shown in the transcript as it
+  arrives, the notice AgentCore gives when it moves a session refused with
+  `unsupported_endpoint` to Chat Completions (#1571) included. After a turn
+  that brought a notification, the TUI reads the offer list again; when it
+  offers the session's Metask model on Chat Completions only, the TUI binds
+  that route itself and adds its own line, `Switched <model> to Chat
+  Completions: the Metask gateway now offers it only there.`, once per
+  switch. `/status` shows the new endpoint, and a new session, a renewed
+  sign-in and the return from a model or effort chosen for one turn no
+  longer send the model back to `/v1/messages`. A switch that fails keeps
+  the current route, says so, and is tried again before the next turn. Line
+  mode (a pipe, `TERM=dumb`) prints the switch line at the end of the turn
+  too. A control character in a kernel notification or warning (a
+  `PushNotification` message, say) is shown as `U+FFFD` instead of reaching
+  the terminal.
 
 ### Changed
 
