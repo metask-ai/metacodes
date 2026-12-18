@@ -2841,9 +2841,8 @@ pub const AgentSession = struct {
     }
 
     fn noteClosing(self: *AgentSession, reason: ClosingReason) void {
-        const running = if (self.agent_jobs) |*registry| registry.runningCount() != 0 else false;
-        if (self.agent_jobs) |*registry| _ = registry.abortAllRunning();
-        if (running) {
+        const active = if (self.agent_jobs) |*registry| registry.beginClosing() else 0;
+        if (active != 0) {
             if (self.closing_hook) |hook| hook.notify(hook.ctx, reason);
         }
     }

@@ -14835,6 +14835,7 @@ const BackgroundHostProbe = struct {
     hold_entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     release_hold: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     notices: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    reject_notice: bool = false,
     destroy_status: u32 = 0,
     stop_all_status: u32 = 0,
 
@@ -14902,6 +14903,7 @@ const BackgroundHostProbe = struct {
         if (std.mem.indexOf(u8, bytes, "background_host_calls_closing") != null) {
             _ = self.notices.fetchAdd(1, .acq_rel);
             self.release_echo.store(true, .release);
+            if (self.reject_notice) return wire.EVENT_FATAL;
         }
         return wire.EVENT_CONTINUE;
     }
@@ -15103,6 +15105,68 @@ test "L2 a destroy admitted while a background Host call is pending: the closing
     bg.session = null;
     try std.testing.expectEqual(@as(u32, 1), bg.probe.notices.load(.acquire));
     try std.testing.expect(bg.probe.echo_returned.load(.acquire));
+}
+
+test "L2 a Host that rejects the closing notice does not stop destroy, which returns OK after its cleanup" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ teamToolSse("t1", "Task", BACKGROUND_HOST_TASK), HOST_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var bg: BackgroundHostSession = undefined;
+    try bg.open(&fixture, url, wire.PERMISSION_AUTO, null, wire.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS, .gate);
+    defer bg.close();
+    try bg.runOnce(1, "PARENT delegate");
+    try awaitProviderRequests(server, 2);
+    var waited: u32 = 0;
+    while (!bg.probe.echo_entered.load(.acquire) and waited < 5000) : (waited += 1) core.util_time.sleepMs(1);
+    try std.testing.expect(bg.probe.echo_entered.load(.acquire));
+    bg.probe.reject_notice = true;
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().destroy()(bg.session, &diagnostic));
+    bg.session = null;
+    try std.testing.expectEqual(@as(u32, 1), bg.probe.notices.load(.acquire));
+    try std.testing.expect(bg.probe.echo_returned.load(.acquire));
+}
+
+test "L2 a Host that rejects the closing notice fails stop_all with the callback status and poisons the Session after its cleanup" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ teamToolSse("t1", "Task", BACKGROUND_HOST_TASK), HOST_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var bg: BackgroundHostSession = undefined;
+    try bg.open(&fixture, url, wire.PERMISSION_AUTO, null, wire.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS, .gate);
+    defer bg.close();
+    try bg.runOnce(1, "PARENT delegate");
+    try awaitProviderRequests(server, 2);
+    var waited: u32 = 0;
+    while (!bg.probe.echo_entered.load(.acquire) and waited < 5000) : (waited += 1) core.util_time.sleepMs(1);
+    try std.testing.expect(bg.probe.echo_entered.load(.acquire));
+    bg.probe.reject_notice = true;
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_CALLBACK_FAILED, fixture.api.jobs().stopAll()(bg.session, &diagnostic));
+    try std.testing.expect(bg.probe.echo_returned.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), bg.probe.notices.load(.acquire));
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, fixture.api.session().runText(bg.session, 2, sdk.bytesView("after"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().destroy()(bg.session, &diagnostic));
+    bg.session = null;
 }
 
 test "L2 a destroy refused while a Run is active notifies no closing and leaves the pending background Host call unanswered" {

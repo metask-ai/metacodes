@@ -4419,9 +4419,13 @@ in `jobs->list` across `set_model` and a route change, and the next one runs on
 the new model and route. Destroying the Session stops every sub-agent it
 started.
 
-A `destroy` or `stop_all` that AgentCore admits sends a closing notice before it
-waits for the background jobs' threads. Once the Session is admitted and its
-background jobs are aborted, AgentCore calls the Session's `on_event` on the
+A `destroy` or `stop_all` that AgentCore admits, while the Session has a background
+job that is starting or running, sends a closing notice before it waits for the
+background jobs' threads. Admission and the count of active jobs are one step in
+the job registry: the registry refuses any new job, aborts the running ones, and
+reports how many jobs were active, under one lock, so a job that is being
+published at that moment is either counted or refused. A Session with no active
+background job sends no notice. AgentCore then calls the Session's `on_event` on the
 thread that made the call, with a null `RunContextV1` and the JSON
 `{"background_host_calls_closing":{"reason":"destroy"}}` (or
 `{"background_host_calls_closing":{"reason":"stop_background"}}` for `stop_all`).
@@ -4432,9 +4436,14 @@ callback is still blocked, so a Host whose callback thread waits for that wait t
 end (a JavaScript thread blocked inside `destroy`, for example) must answer those
 calls in `on_event` on this notice. The Node addon does that on the calling
 thread and refuses later calls with `session closing`; a Host with no such calls
-ignores the notice, and the C, Python and Rust SDKs need no change. The notice is
-a Host-visible event, so Hosts that switch on the extended events see it as an
-ordinary unknown event kind.
+ignores the notice, and the C, Python and Rust SDKs need no change. The notice
+does not depend on any callback flag and does not go through `poll_events`.
+If the Host's `on_event` returns anything other than `EVENT_CONTINUE` for the
+notice, the cleanup still runs to its end. `stop_all` then returns
+`STATUS_CALLBACK_FAILED` and the Session is poisoned, as for any failed callback.
+`destroy` is the one exception: it was admitted and its cleanup has run, so it
+returns `STATUS_OK` and the handle is gone; the failed callback is not reported by
+`destroy`.
 
 ### Knowledge graph
 

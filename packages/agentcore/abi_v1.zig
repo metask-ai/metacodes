@@ -1064,7 +1064,10 @@ const AbiSession = struct {
             .destroy => "{\"background_host_calls_closing\":{\"reason\":\"destroy\"}}",
             .stop_background => "{\"background_host_calls_closing\":{\"reason\":\"stop_background\"}}",
         };
-        _ = callback(self.callbacks.ctx, null, view(json));
+        if (callback(self.callbacks.ctx, null, view(json)) != wire.EVENT_CONTINUE) {
+            self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+            self.facade_poisoned.store(true, .release);
+        }
     }
 
     fn constraintFailed(raw: *anyopaque) void {
@@ -9745,9 +9748,13 @@ fn sessionStopBackground(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBy
     defer runtime_call.deinit();
     if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
     defer self.finishMutation();
+    const callback_status_before = self.callback_status.load(.acquire);
     self.core_session.stopBackgroundWork() catch |err|
         return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
     self.teamwork.stopBackground();
+    if (callback_status_before == wire.STATUS_OK and self.callback_status.load(.acquire) != wire.STATUS_OK) {
+        return self.failOnRecordedCallbackFailure(out_error);
+    }
     return wire.STATUS_OK;
 }
 

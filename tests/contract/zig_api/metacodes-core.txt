@@ -4358,6 +4358,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.list_mutex: sync.Mutex = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.entries: std.ArrayList(*JobEntry) = .empty
 metacodes-core.agent_job_registry.AgentJobRegistry.closing: bool = false
 metacodes-core.agent_job_registry.AgentJobRegistry.starting: usize = 0
+metacodes-core.agent_job_registry.AgentJobRegistry.test_publish_gate: if (@import("builtin").is_test) ?*const fn (registry: *AgentJobRegistry) void else void = if (@import("builtin").is_test) null else {}
 metacodes-core.agent_job_registry.AgentJobRegistry.index: std.AutoHashMap([16]u8, *JobEntry)
 metacodes-core.agent_job_registry.AgentJobRegistry.api_key: []u8
 metacodes-core.agent_job_registry.AgentJobRegistry.base_url: ?[]u8
@@ -4467,6 +4468,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.copyTranscriptForSession: fn 
 metacodes-core.agent_job_registry.AgentJobRegistry.copyOutputBuf: fn copyOutputBuf(self: *AgentJobRegistry, id: []const u8, allocator: std.mem.Allocator) !?[]u8
 metacodes-core.agent_job_registry.AgentJobRegistry.copyOutputBufForSession: fn copyOutputBufForSession(self: *AgentJobRegistry, id: []const u8, allocator: std.mem.Allocator, session: ?SessionId) !?[]u8
 metacodes-core.agent_job_registry.AgentJobRegistry.copyOutputBufInScope: fn copyOutputBufInScope(self: *AgentJobRegistry, id: []const u8, allocator: std.mem.Allocator, scope: ?SessionScope) !?[]u8
+metacodes-core.agent_job_registry.AgentJobRegistry.beginClosing: fn beginClosing(self: *AgentJobRegistry) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.stop: fn stop(self: *AgentJobRegistry) void
 metacodes-core.agent_job_registry.AgentJobRegistry.deinit: fn deinit(self: *AgentJobRegistry) void
 metacodes-core.cron_registry: file

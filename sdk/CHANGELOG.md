@@ -33,11 +33,14 @@ empty `### Migration`.
   `true`. `session.close()` answers the Host calls still waiting for a handler
   with `session closing` before it destroys the Session, and only once AgentCore
   has admitted the close.
-- A `destroy` or `stop_all` that AgentCore admits calls `on_event` with the
-  null-context JSON `{"background_host_calls_closing":{"reason":"destroy"}}` (or
+- A `destroy` or `stop_all` that AgentCore admits, while a background job is
+  starting or running, calls `on_event` with the null-context JSON
+  `{"background_host_calls_closing":{"reason":"destroy"}}` (or
   `"stop_background"`) on the calling thread, after it aborts the background jobs
-  and before it waits for their threads. A refused call sends nothing. See the
-  binary ABI document, the sub-agents section.
+  and before it waits for their threads. A Session with no active background job,
+  and a refused call, send nothing. A non-`EVENT_CONTINUE` result makes `stop_all`
+  return `STATUS_CALLBACK_FAILED` and poisons the Session; `destroy` returns OK
+  (see the binary ABI document, the sub-agents section).
 
 ### Changed
 
