@@ -30,6 +30,13 @@ status, compatibility boundaries, and entry points are defined by
   multi-line paste whose lines are Chinese no longer submits part of itself:
   the Enter that ended a line could arrive after the paste had already been
   flushed and send the lines before it to the model.
+- **`metacodes-tui` takes Ctrl+[ as Esc in terminals that report keys
+  with the Kitty keyboard protocol or xterm's modified-key form:** in such a
+  terminal Ctrl+[ arrives as `CSI 91;5u` or `CSI 27;5;91~` and did nothing,
+  so it neither cleared the prompt, stopped a reply nor closed a menu or
+  dialog. It now does everything Esc does, as the built-in Zig interface
+  did. Plain `[` and `[` with Shift, Alt or a second modifier keep their
+  current behavior.
 - **A session resumed in `metacodes-tui` shows its shell commands and
   thinking:** `--resume <id>` and `/resume <id>` replayed a recorded `!cmd`
   as `[shell] $ <cmd>` followed by its raw `metacodes.bash-result.v2` JSON
