@@ -186,10 +186,22 @@ pub fn pipe_to(program: &Path, text: &str) -> bool {
 }
 
 pub fn copy(text: &str, env: &super::env::TerminalEnv, out: &mut impl Write) -> Option<CopyNotice> {
-    let _ = out.write_all(osc52(text).as_bytes());
-    let _ = out.flush();
-    let native = env.copies_natively() && copy_natively(text);
-    NonZeroUsize::new(text.chars().count()).map(|chars| notice_for(native, known_tmux(), chars))
+    let native = env.copies_natively().then_some(copy_natively);
+    copy_with(text, native, known_tmux(), out)
+}
+
+pub fn copy_with(
+    text: &str,
+    native: Option<impl FnOnce(&str) -> bool>,
+    tmux: TmuxClipboard,
+    out: &mut impl Write,
+) -> Option<CopyNotice> {
+    let copied_natively = native.is_some_and(|copy| copy(text));
+    if !copied_natively {
+        let _ = out.write_all(osc52(text).as_bytes());
+        let _ = out.flush();
+    }
+    NonZeroUsize::new(text.chars().count()).map(|chars| notice_for(copied_natively, tmux, chars))
 }
 
 #[cfg(not(windows))]

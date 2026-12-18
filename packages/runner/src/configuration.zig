@@ -205,6 +205,15 @@ pub fn warnLocalConfig(allocator: std.mem.Allocator, local: *const state_env_mod
     if (quiet) log.warn("config", "{s}", .{summary}) else std.debug.print("warning: {s}\n", .{summary});
 }
 
+pub fn warnIgnoredConfig(allocator: std.mem.Allocator, state_root: []const u8, to: enum { stderr, log }) void {
+    const notice = (@import("metacodes-internal").core.file_config.ignoredNotice(allocator, state_root) catch null) orelse return;
+    defer allocator.free(notice);
+    if (to == .log)
+        @import("metacodes-internal").util.log.warn("config", "{s}", .{notice})
+    else
+        std.debug.print("warning: {s}\n", .{notice});
+}
+
 /// Level 7's other way in, after the sign-in hint: where this install's
 /// `.env` is, the template beside it when an install wrote one, and which
 /// providers' keys the file holds when it names none of them.

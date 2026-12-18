@@ -6285,12 +6285,8 @@ pub const App = struct {
         // 而当前正处于该模式,降级到 default + 警告(对齐官方:这两个开关是硬约束)。
         // U2 S2:读走 permMode()(单一源),降级只写 ctx。init 时 ctx 已由 createContext 播种。
         const canon = @import("metacodes-internal").permission.mode.canonical(app.permMode());
-        if (app.settings.?.isBypassDisabled() and canon == .bypass_permissions) {
-            @import("metacodes-internal").util.log.warn("permission", "bypassPermissions disabled by settings → downgraded to default", .{});
-            app.permission_ctx.setMode(.default);
-        }
-        if (app.settings.?.isAutoModeDisabled() and canon == .auto) {
-            @import("metacodes-internal").util.log.warn("permission", "auto mode disabled by settings → downgraded to default", .{});
+        if (!app.settings.?.allowsMode(canon)) {
+            @import("metacodes-internal").util.log.warn("permission", "{s} → downgraded to default", .{@import("metacodes-internal").permission.mode.disabledReason(canon)});
             app.permission_ctx.setMode(.default);
         }
 

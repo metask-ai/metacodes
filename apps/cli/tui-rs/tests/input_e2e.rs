@@ -8,6 +8,9 @@ use common::Session;
 use common::Spawn;
 
 const UP: &[u8] = b"\x1b[A";
+const ESC: &[u8] = b"\x1b";
+const ESC_CR: &[u8] = b"\x1b\r";
+const CTRL_R: &[u8] = b"\x12";
 
 fn start_with_state(dir: tempfile::TempDir, state: &std::path::Path) -> Session {
     let script = dir.path().join("demo.script");
@@ -92,6 +95,129 @@ fn legacy_key_sequences_edit_the_input_box() {
     s.send(ENTER);
     s.wait_for("rxvt home and end", |s| {
         s.lines().iter().any(|l| l == "❯ !ab?")
+    });
+    quit(&mut s);
+}
+
+fn echoed(s: &Session, line: &str) -> bool {
+    s.transcript_rows().iter().any(|l| l == line)
+}
+
+#[test]
+fn esc_cr_together_vs_esc_then_enter_apart_in_prompt_and_reverse_search() {
+    let state = tempfile::tempdir().unwrap();
+    let mut s = start_with_state(tempfile::tempdir().unwrap(), state.path());
+    s.send(b"abc");
+    s.wait_for("draft abc", |s| s.draft_lines() == ["abc"]);
+    s.send(ESC_CR);
+    s.settle(Duration::from_millis(150));
+    s.send(b"def");
+    s.wait_for("esc cr in one write is a line break", |s| {
+        s.draft_lines() == ["abc", "def"]
+    });
+    assert!(!echoed(&s, "❯ abc"), "{}", s.dump());
+    s.send(CTRL_C);
+    s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
+    s.send(b"ghi");
+    s.wait_for("draft ghi", |s| s.draft_lines() == ["ghi"]);
+    s.send(ESC);
+    s.settle(Duration::from_millis(100));
+    s.send(ENTER);
+    s.wait_for("esc then enter apart submits", |s| {
+        echoed(s, "❯ ghi") && s.draft_lines() == [""]
+    });
+    quit(&mut s);
+
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(state.path().join("history"), "\"hello\"\n").unwrap();
+    let mut s = start_with_state(tempfile::tempdir().unwrap(), state.path());
+    let search_hel = |s: &mut Session| {
+        s.send(CTRL_R);
+        s.wait_for("reverse search", |s| s.footer() == "(reverse-search)`':");
+        s.send(b"hel");
+        s.wait_for("match", |s| s.footer() == "(reverse-search)`hel': hello");
+        s.settle(Duration::from_millis(100));
+    };
+    search_hel(&mut s);
+    s.send(ESC_CR);
+    s.wait_for("esc cr in one write takes the match", |s| {
+        s.draft_lines() == ["hello"] && !s.footer().contains("reverse-search")
+    });
+    s.settle(Duration::from_millis(150));
+    assert!(!echoed(&s, "❯ hello"), "{}", s.dump());
+    assert_eq!(s.draft_lines(), ["hello"]);
+    s.send(CTRL_C);
+    s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
+    search_hel(&mut s);
+    s.send(ESC);
+    s.settle(Duration::from_millis(100));
+    s.send(ENTER);
+    s.wait_for("esc apart cancels the search", |s| {
+        !s.footer().contains("reverse-search")
+    });
+    s.settle(Duration::from_millis(200));
+    assert_eq!(s.draft_lines(), [""], "{}", s.dump());
+    assert!(!echoed(&s, "❯ hello"), "{}", s.dump());
+    quit(&mut s);
+}
+
+#[test]
+fn reverse_search_cycles_older_matches_on_repeated_ctrl_r_and_accepts_paste() {
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(
+        state.path().join("history"),
+        "\"HIST older 中文\"\n\"plain\"\n\"HIST newer\"\n",
+    )
+    .unwrap();
+    let mut s = start_with_state(tempfile::tempdir().unwrap(), state.path());
+    s.send(CTRL_R);
+    s.wait_for("reverse search", |s| s.footer() == "(reverse-search)`':");
+    s.send(b"\x1b[200~HIST\x1b[201~");
+    s.wait_for("pasted query finds the newest match", |s| {
+        s.footer() == "(reverse-search)`HIST': HIST newer"
+    });
+    s.send(CTRL_R);
+    s.wait_for("ctrl r again steps to the older match", |s| {
+        s.footer() == "(reverse-search)`HIST': HIST older 中文"
+    });
+    s.send(ENTER);
+    s.wait_for("enter takes the older match", |s| {
+        s.draft_lines() == ["HIST older 中文"]
+    });
+    s.settle(Duration::from_millis(150));
+    assert!(
+        !s.transcript_rows().iter().any(|l| l.starts_with("❯ HIST")),
+        "{}",
+        s.dump()
+    );
+
+    s.send(CTRL_C);
+    s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
+    s.send(CTRL_R);
+    s.wait_for("reverse search", |s| s.footer() == "(reverse-search)`':");
+    s.send("\x1b[200~中文x\x1b[201~".as_bytes());
+    s.wait_for("pasted multibyte query", |s| {
+        s.footer() == "(reverse-search)`中文x':"
+    });
+    s.send(b"\x7f");
+    s.wait_for("backspace drops the ascii letter", |s| {
+        s.footer() == "(reverse-search)`中文': HIST older 中文"
+    });
+    s.send(b"\x7f");
+    s.wait_for("backspace drops one whole multibyte character", |s| {
+        s.footer() == "(reverse-search)`中': HIST older 中文"
+    });
+    s.send("文".as_bytes());
+    s.wait_for("typed multibyte character", |s| {
+        s.footer() == "(reverse-search)`中文': HIST older 中文"
+    });
+    s.send(b"\x7f\x7f");
+    s.wait_for("query emptied", |s| s.footer() == "(reverse-search)`':");
+    s.send(b"\x7f");
+    s.settle(Duration::from_millis(150));
+    s.send(ESC);
+    s.wait_for("search closed", |s| {
+        !s.footer().contains("reverse-search") && s.draft_lines() == [""]
     });
     quit(&mut s);
 }

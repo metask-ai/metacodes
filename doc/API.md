@@ -106,7 +106,8 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
 underscore and hyphenated spellings, historical aliases and `full_access`.
-Their SDK aliases do not extend the CLI vocabulary; see
+The kernel and the CLI accept `full_access` and `full-access` too, for
+`bypassPermissions`; see
 [AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
 
 Beyond the endpoints and access rules of
@@ -1021,7 +1022,16 @@ removable by running uninstall again), and 2 means a usage error.
   numbers for one that allows several, or the line as its answer. Once the
   answers run out a permission request is denied and a question takes its
   first option. A file it cannot read is a warning on stderr; without the
-  variable it refuses every request.
+  variable it refuses every request. Commands that need the full screen print what to
+  do instead and change nothing: `/model` without a model id, or with a
+  name that matches no model, names `/model use <model-id>` and `--model`,
+  `/login` names `metacodes login`,
+  `/transcript` says the conversation is already printed, and `/memory edit
+  <slot>` names the file. `/teamwork <request>` names a full-screen
+  terminal and `metacodes --preview teamwork run --request-file <file>
+  --approve`, and a `/teamwork` proposal waiting for approval is rejected
+  with a note. `/exit`, `exit` and the end of the input print
+  `Goodbye!` once.
 - **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, or `/providers`, the `/kg` subcommands other than `plan` and `sync`, or `/memory edit auto`. A `/kg` or `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills.
 - **Input during a reply (`metacodes-tui`):** while a reply is being
   generated the slash menu and `Tab` completion work as they do at the idle
@@ -1031,8 +1041,9 @@ removable by running uninstall again), and 2 means a usage error.
   shell line waits for the reply to end. A line is a slash command by the
   idle prompt's rule: without the blanks around it, it is `/`, a name
   (letters, digits and `_`, with `:` or `-` after the first character, or
-  characters outside ASCII), and then a blank or the end of the line, and
-  the name is a command or a Skill the user can invoke. Any other line,
+  characters outside ASCII), and then a space, tab, line break or the end of
+  the line, and the name is a command or a Skill the user can invoke; what
+  follows the name, later lines included, is its arguments. Any other line,
   `/usr/bin is missing`, `/tmp is full` or `/modle hello` alike, is plain
   text, at the idle prompt as during a reply: it goes to the model exactly
   as typed, and when it has a name of that shape a note under the echoed
@@ -1084,7 +1095,10 @@ typed prompt, after a dim count of the rest; `/transcript` shows all of it). Wha
 live view never showed stays out: messages the runtime wrote itself
 (`Message.origin = host`, recorded as `"origin":"host"` in `transcript.jsonl`;
 a record without the key is the user's or the model's) and text blocks that
-ride along with tool results. `/resume <id>` clears the screen and does the
+ride along with tool results. A recorded `!cmd` shows as its echo and its output,
+and an assistant message's thinking as a dim `✻ Thought`. `metacodes-tui`
+writes the conversation under the startup notices and ends it with
+`Resumed session (<n> messages). Continue by sending a message.` `/resume <id>` clears the screen and does the
 same, then shows the command and what it restored. An id that names no session exits 1 before the REPL starts;
 `--resume` beside `-p`/`-`, `--web`, `serve`, `--resume-response`, `--session`,
 `--agent-name` or `--dump-*` is a usage error. When an interactive session whose
@@ -1913,9 +1927,10 @@ on macOS and `/etc/claude-code/managed-settings.json` on Linux. Windows has no
 managed layer yet: it is not read there.
 
 A settings file that exists but cannot be read or parsed counts as a layer that
-sets `default` and turns bypass off. The start is `default`, `/mode` and
-Shift+Tab refuse `bypassPermissions` for that run, and a warning names the file
-without printing its contents. A file that is empty, starts with a byte-order
+sets `default` and turns bypass and auto off. The start is `default`, `/mode`
+and Shift+Tab refuse `bypassPermissions`, `/mode` and `--permission` refuse
+`auto` for that run, and a warning names the file without printing its
+contents. A file that is empty, starts with a byte-order
 mark, or holds comments (JSONC) is unparsable and counts the same way: write
 plain JSON. A file named by `--settings` that does not exist counts the same
 way; a settings file that is simply absent elsewhere is no layer.
@@ -1924,8 +1939,10 @@ A `disableBypassPermissionsMode` or `disableAutoMode` key that is present but
 not `false` (for example `"true"`, `1` or `null`) disables that mode.
 
 `disableBypassPermissionsMode: true` in any layer turns a `bypassPermissions`
-start into `default`, and Shift+Tab and `/mode` refuse it. `disableAutoMode`
-does the same to an `auto` start. An explicit `--permission bypassPermissions`
+start into `default`, and Shift+Tab and `/mode` refuse it. It disables `auto`
+as well, since `auto` has no classifier and runs what `bypassPermissions` runs:
+an `auto` start becomes `default` and `/mode auto` is refused. `disableAutoMode`
+does the same to an `auto` start alone. An explicit `--permission bypassPermissions`
 or `--permission auto` under the matching disable starts in `default` too. The
 Rust TUI shows a startup notice that says why; the Zig runtime writes a warning
 to its log, which a default run does not show (the default log level is `err`;
@@ -1957,7 +1974,16 @@ it apart. `/mode <name>` takes those names and every spelling it took before
 between the words (`full access`, `Full-Access`, `full_access`, `fullaccess`),
 and sends the session the canonical name; any other name is answered with the
 five names and changes nothing. `--permission` and `permissions.defaultMode`
-keep their stricter names.
+keep their stricter names, plus `full_access` and `full-access` for
+`bypassPermissions`; `full access` with a space, `fullaccess` and
+`allow rules only` are not among them (a `defaultMode` holding one starts in
+`default`).
+
+`config.json` in the state root does not set the permission mode. A
+`permission_mode` key at the top level there is ignored, and the start names
+the file in one warning: a startup notice in the Rust TUI, a line on stderr
+for `-p`, `--web` and `serve`, and the log while the built-in Zig interface
+owns the terminal.
 
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare ASCII case-insensitively, so `.ENV`,
@@ -1993,7 +2019,8 @@ and `disableAutoMode` do not apply to them; the host decides which modes it offe
 
 `disableBypassPermissionsMode` and `disableAutoMode`, in any settings layer,
 are hard constraints on the mode work runs under, not only on what `/mode`
-accepts:
+accepts. `disableBypassPermissionsMode`, and a settings file that cannot be
+read or parsed, disable `auto` too:
 
 - **Mode switches are refused.** A session that starts in such a mode is
   downgraded to `default` when the settings load. `/mode` on every surface

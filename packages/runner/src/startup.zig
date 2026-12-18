@@ -316,7 +316,10 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     defer local_config.deinit();
     // The TUI gets its warning in the log, once it owns the terminal (below).
     const tui_owns_stderr = interactive_tui and !config.verbose and platform_term.isatty(2);
-    if (!tui_owns_stderr) warnLocalConfig(allocator, &local_config, .stderr);
+    if (!tui_owns_stderr) {
+        warnLocalConfig(allocator, &local_config, .stderr);
+        warnIgnoredConfig(allocator, config.state_root, .stderr);
+    }
 
     // --- provider 选择 ---
     // issue #16:命名一个 provider profile 时走 registry 解析出**真实路由**
@@ -543,7 +546,10 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     } else {
         configureNativeKernel(config.state_root);
     }
-    if (quiet_stderr) warnLocalConfig(allocator, &local_config, .log);
+    if (quiet_stderr) {
+        warnLocalConfig(allocator, &local_config, .log);
+        warnIgnoredConfig(allocator, config.state_root, .log);
+    }
     // The REPL shows its prompt while MCP servers connect and TinyKG comes
     // up, and joins both before its first request. The REPL, --web and serve
     // run on an AgentCore Session, which connects the configured MCP servers
@@ -1215,6 +1221,7 @@ pub const checkProviders = routing.checkProviders;
 pub const loadLocalConfig = configuration.loadLocalConfig;
 pub const localConfigAllowlist = configuration.localConfigAllowlist;
 const warnLocalConfig = configuration.warnLocalConfig;
+const warnIgnoredConfig = configuration.warnIgnoredConfig;
 const printLocalConfigHint = configuration.printLocalConfigHint;
 const joinNotices = configuration.joinNotices;
 const unchosenLocalNotice = configuration.unchosenLocalNotice;
