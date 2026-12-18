@@ -1055,13 +1055,13 @@ fn burst_stream_coalesces_redraws_and_keeps_every_line_through_resize_and_esc() 
     });
     let frames_before = s.count(b"\x1b[?2026h");
     let steps_before = steps_run(&s);
-    s.settle(Duration::from_millis(400));
+    s.wait_for("25 more chunks", |s| steps_run(s) >= steps_before + 25);
     assert!(s.status().contains("generating"), "\n{}", s.dump());
     assert_one_whole_box(&s);
     s.resize(60, 24);
     assert!(s.status().contains("generating"), "\n{}", s.dump());
     assert_one_whole_box(&s);
-    s.settle(Duration::from_millis(400));
+    s.wait_for("50 more chunks", |s| steps_run(s) >= steps_before + 50);
 
     let frames = s.count(b"\x1b[?2026h") - frames_before;
     let steps = steps_run(&s) - steps_before;
