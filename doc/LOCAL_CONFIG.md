@@ -513,14 +513,17 @@ tools and commands that metacodes runs do not see its values.
 
 `.claude/settings.json` is not this file, and it is read for permissions only.
 Its `permissions.defaultMode` names the mode a start runs in when `--permission`
-is not given, and a `permissions.disableBypassPermissionsMode: true` in any of
-its layers keeps the start and `/mode` out of `bypassPermissions`. Without
-either, a start runs in `bypassPermissions`. The Rust TUI shows
+is not given (`full_access` and `full-access` name `bypassPermissions` there
+and in `--permission`), and a `permissions.disableBypassPermissionsMode: true`
+in any of its layers keeps the start and `/mode` out of `bypassPermissions` and
+out of `auto`, which runs what `bypassPermissions` runs. Without either, a
+start runs in `bypassPermissions`. `config.json` does not set the mode: a
+`permission_mode` key in it is ignored with a one-line warning at startup. The Rust TUI shows
 `bypassPermissions` as full access and `dontAsk` as allow rules only. A managed file
 (`/Library/Application Support/ClaudeCode/managed-settings.json` on macOS,
 `/etc/claude-code/managed-settings.json` on Linux) is the highest layer; Windows
 has no managed layer yet. A settings file that cannot be parsed starts in
-`default` with bypass off; an empty file, a file with a byte-order mark, or one
+`default` with bypass and auto off; an empty file, a file with a byte-order mark, or one
 with comments counts the same way, so write plain JSON. The order, and the rules
 that still apply in every mode, are in [doc/API.md](API.md#permission-modes-at-startup).
 
