@@ -112,6 +112,7 @@ comptime {
     _ = @import("component/swarm_process_test.zig");
     _ = @import("component/session_api_parity_test.zig");
     _ = @import("component/slash_command_fixes_test.zig");
+    _ = @import("component/job_spool_dir_test.zig");
     _ = @import("component/config_diagnostics_test.zig");
     _ = @import("component/workspace_root_refresh_test.zig");
     _ = @import("component/worktree_root_test.zig");
