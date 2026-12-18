@@ -480,6 +480,9 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                     .map(|p| p.to_string_lossy().into_owned());
                 out.write_all(inert(&skills_report(&dialog, root.as_deref())).as_bytes())?;
             }
+            if let Some(picker) = self.state.resume_picker.take() {
+                out.write_all(inert(&super::sessions::report(&picker)).as_bytes())?;
+            }
             if quit {
                 out.write_all(GOODBYE.as_bytes())?;
                 return Ok(Ended::Goodbye);
