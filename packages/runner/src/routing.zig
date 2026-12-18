@@ -683,10 +683,12 @@ pub fn storedPin(arena: std.mem.Allocator, target: provider_selection.SelectionT
     };
 }
 
-/// `METACODES_AUTH_PRECEDENCE`, which overrides `--auth-precedence`. A start
-/// applies it before the startup order; `login status` (#537) does too, so
-/// both judge an empty `METASK_API_KEY` the same way under `oauth-first`.
+/// `METACODES_AUTH_PRECEDENCE`, which applies when `--auth-precedence` was not
+/// given. A start applies it before the startup order; `login status` (#537)
+/// does too, so both judge an empty `METASK_API_KEY` the same way under
+/// `oauth-first`.
 pub fn applyAuthPrecedenceEnv(config: *types.Config) void {
+    if (config.auth_precedence_explicit) return;
     if (std.c.getenv("METACODES_AUTH_PRECEDENCE")) |c| {
         if (auth.parsePrecedence(std.mem.span(c))) |p| config.auth_precedence = p;
     }

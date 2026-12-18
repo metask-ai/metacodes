@@ -475,16 +475,19 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         };
     }
 
-    // --- OpenAI wire 协议:env METACODES_OPENAI_PROTOCOL 显式覆盖 CLI(同 auth_precedence 约定)。
+    // --- OpenAI wire 协议:CLI --openai-protocol 优先,env METACODES_OPENAI_PROTOCOL 兜底(同 auth_precedence 约定)。
     // 词表 responses | chat | chat_completions;词表外 fail-closed(不许静默落默认端点)。
     // **绝不从 base_url/model 推断**——协议选择是显式配置。
     if (std.c.getenv("METACODES_OPENAI_PROTOCOL")) |c| {
         const value = std.mem.span(c);
-        config.openai_protocol_explicit = true;
-        config.openai_protocol = types.OpenAIProtocol.parse(value) orelse {
+        const from_env = types.OpenAIProtocol.parse(value) orelse {
             std.debug.print("error: invalid METACODES_OPENAI_PROTOCOL '{s}'\n", .{value});
             platform_term.exitProcess(2);
         };
+        if (!config.openai_protocol_explicit) {
+            config.openai_protocol_explicit = true;
+            config.openai_protocol = from_env;
+        }
     }
     if (std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask") and config.openai_protocol_explicit and config.openai_protocol == .responses) {
         std.debug.print("error: Metask exposes the OpenAI chat/completions route, not Responses API\n", .{});

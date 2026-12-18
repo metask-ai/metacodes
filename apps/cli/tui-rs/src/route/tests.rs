@@ -1176,19 +1176,24 @@ fn the_openai_protocol_flag_takes_the_route_the_provider_lists_on_that_wire() {
 }
 
 #[test]
-fn the_openai_protocol_variable_overrides_the_flag() {
-    for (value, want) in [
-        ("responses", "openai_responses"),
-        ("chat", "openai_chat"),
-        ("chat_completions", "openai_chat"),
+fn the_openai_protocol_flag_wins_over_the_variable_and_the_variable_fills_in_without_it() {
+    for (flag, value, want) in [
+        (
+            Some(OpenAiProtocol::ChatCompletions),
+            "responses",
+            "openai_chat",
+        ),
+        (Some(OpenAiProtocol::Responses), "chat", "openai_responses"),
+        (
+            Some(OpenAiProtocol::Responses),
+            "chat_completions",
+            "openai_responses",
+        ),
+        (None, "responses", "openai_responses"),
+        (None, "chat", "openai_chat"),
     ] {
-        let case =
-            on_openai(Some(OpenAiProtocol::Responses)).env("METACODES_OPENAI_PROTOCOL", value);
-        let chosen = case.chosen();
-        assert_eq!(wire(&chosen).0, want, "{value}");
-        let case = on_openai(Some(OpenAiProtocol::ChatCompletions))
-            .env("METACODES_OPENAI_PROTOCOL", value);
-        assert_eq!(wire(&case.chosen()).0, want, "{value}");
+        let case = on_openai(flag).env("METACODES_OPENAI_PROTOCOL", value);
+        assert_eq!(wire(&case.chosen()).0, want, "{flag:?} {value}");
     }
 }
 
@@ -1327,14 +1332,15 @@ fn the_auth_precedence_flag_puts_the_metask_sign_in_before_the_key() {
 }
 
 #[test]
-fn the_auth_precedence_variable_overrides_the_flag_and_an_unknown_one_is_ignored() {
+fn the_auth_precedence_flag_wins_over_the_variable_and_an_unknown_variable_is_ignored() {
     let key = ("sk-unit-metask", Origin::Metask);
     let sign_in = ("sk-unit-stored", Origin::MetaskSignIn);
     for (flag, value, want) in [
-        (Some(AuthPrecedence::OAuthFirst), "api-key-first", key),
-        (Some(AuthPrecedence::OAuthFirst), "api_key_first", key),
-        (Some(AuthPrecedence::ApiKeyFirst), "oauth-first", sign_in),
+        (Some(AuthPrecedence::OAuthFirst), "api-key-first", sign_in),
+        (Some(AuthPrecedence::OAuthFirst), "api_key_first", sign_in),
+        (Some(AuthPrecedence::ApiKeyFirst), "oauth-first", key),
         (None, "oauth_first", sign_in),
+        (None, "api-key-first", key),
         (Some(AuthPrecedence::OAuthFirst), "token-first", sign_in),
         (Some(AuthPrecedence::OAuthFirst), "", sign_in),
         (None, "token-first", key),

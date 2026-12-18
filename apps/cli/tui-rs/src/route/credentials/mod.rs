@@ -482,11 +482,11 @@ impl Credentials {
     }
 
     pub fn api_key_first(&self) -> bool {
-        let precedence = self
-            .env
-            .non_empty(AUTH_PRECEDENCE_ENV)
-            .and_then(AuthPrecedence::parse)
-            .or(self.precedence);
+        let precedence = self.precedence.or_else(|| {
+            self.env
+                .non_empty(AUTH_PRECEDENCE_ENV)
+                .and_then(AuthPrecedence::parse)
+        });
         precedence != Some(AuthPrecedence::OAuthFirst)
     }
 

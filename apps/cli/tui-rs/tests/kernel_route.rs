@@ -3453,12 +3453,19 @@ fn the_openai_protocol_flag_sends_the_turn_on_that_wire() {
 }
 
 #[test]
-fn the_openai_protocol_variable_overrides_the_flag_on_the_wire() {
+fn the_openai_protocol_flag_wins_over_the_variable_on_the_wire() {
     use metacodes_tui::route::OpenAiProtocol;
     locked(|| {
         let mut s = on_openai(OpenAiProtocol::ChatCompletions)
             .env("METACODES_OPENAI_PROTOCOL", "responses")
             .start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert!(body.get("messages").is_some(), "{body}");
+        let mut boot = on_openai(OpenAiProtocol::ChatCompletions)
+            .env("METACODES_OPENAI_PROTOCOL", "responses");
+        boot.flags.openai_protocol = None;
+        let mut s = boot.start();
         let (head, body) = s.first_request();
         assert_eq!(head.path, "/v1/responses");
         assert!(body.get("input").is_some(), "{body}");
@@ -3550,11 +3557,17 @@ fn the_auth_precedence_flag_decides_between_the_metask_key_and_the_sign_in() {
             (
                 Some(AuthPrecedence::OAuthFirst),
                 Some("api-key-first"),
+                "tok-session-8888",
+                Origin::MetaskSignIn,
+            ),
+            (
+                Some(AuthPrecedence::ApiKeyFirst),
+                Some("oauth-first"),
                 "sk-shell-metask-2222",
                 Origin::Metask,
             ),
             (
-                Some(AuthPrecedence::ApiKeyFirst),
+                None,
                 Some("oauth-first"),
                 "tok-session-8888",
                 Origin::MetaskSignIn,

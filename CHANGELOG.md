@@ -41,13 +41,24 @@ status, compatibility boundaries, and entry points are defined by
   not read METACODES_OPENAI_PROTOCOL`). The full-screen and line-mode TUI now
   sends an OpenAI-wire route on the chosen protocol (`chat`,
   `chat_completions` or `responses`), taking the provider's route on that
-  wire when it lists one, and puts a Metask sign-in before a Metask key under
-  `oauth-first`. The rules are the built-in interface's: the variables
-  override the flags, a bad flag value or a `METACODES_OPENAI_PROTOCOL` that
-  is not one of those three words exits 2, Metask takes `chat_completions`
-  only (`responses` exits 2 with `Metask exposes the OpenAI chat/completions
-  route, not Responses API`), and a `/model` switch takes the protocol of
-  the route it switches to ([doc/API.md](doc/API.md#cli-surface)).
+  wire when it lists one and otherwise moving the route's endpoint to that
+  wire, and puts a Metask sign-in before a Metask key under `oauth-first`.
+  A bad flag value or a `METACODES_OPENAI_PROTOCOL` that is not one of those
+  three words exits 2, Metask takes `chat_completions` only (`responses`
+  exits 2 with `Metask exposes the OpenAI chat/completions route, not
+  Responses API`), and a `/model` switch takes the protocol of the route it
+  switches to. Under `oauth-first` the OAuth token in `auth.json` also comes
+  before a Metask key from the shell, as it already did in `metacodes -p`
+  ([doc/API.md](doc/API.md#cli-surface)).
+- **`--openai-protocol` and `--auth-precedence` now win over
+  `METACODES_OPENAI_PROTOCOL` and `METACODES_AUTH_PRECEDENCE`, in
+  `metacodes -p`, the built-in interface and `metacodes-tui` alike.** The
+  variables used to override the flags; they now apply only when the flag
+  is not given. This changes only a start that sets both a flag and its
+  variable to different values; a start that sets only one is unchanged,
+  and so are the benchmark runs, which set only the variables. A
+  `METACODES_OPENAI_PROTOCOL` outside `chat`, `chat_completions` and
+  `responses` still exits 2 even when the flag is given.
 
 ## 0.18.2 — 2026-12-16
 

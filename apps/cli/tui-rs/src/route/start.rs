@@ -437,7 +437,8 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     let config = read_config(&input.state_root);
     let allowlist = providers.allowlist(config.other_env.clone());
     let flags = input.flags;
-    let protocol = OpenAiProtocol::from_env(&input.env)?.or(flags.openai_protocol);
+    let from_env = OpenAiProtocol::from_env(&input.env)?;
+    let protocol = flags.openai_protocol.or(from_env);
     let mut credentials = Credentials::load(
         input.state_root.clone(),
         input.env.clone(),

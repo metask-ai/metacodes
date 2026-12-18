@@ -53,8 +53,8 @@ runs the `metacodes` beside it with the same arguments and `METACODES_TUI=zig`.
 `METACODES_RECORD_DIR` and `METACODES_LONG_HORIZON_ARM` do the same when
 set, since only the built-in interface reads them. With no `metacodes`
 beside the TUI, both exit 2. `METACODES_OPENAI_PROTOCOL` and
-`METACODES_AUTH_PRECEDENCE` are read here and override their flags, as in
-the built-in interface.
+`METACODES_AUTH_PRECEDENCE` are read here and apply when their flag is not
+given, as in `metacodes -p` and the built-in interface.
 
 The state root is `--state-dir`, else `METACODES_HOME`, else the one the
 install's `etc/metacodes/install.json` records, else `~/.metacodes`. The

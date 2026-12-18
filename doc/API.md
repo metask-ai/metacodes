@@ -1010,18 +1010,19 @@ removable by running uninstall again), and 2 means a usage error.
   `metacodes-tui` takes `--openai-protocol` (`chat`, `chat_completions` or
   `responses`), `METACODES_OPENAI_PROTOCOL`, `--auth-precedence`
   (`api-key-first` or `oauth-first`, also spelled with `_`) and
-  `METACODES_AUTH_PRECEDENCE` itself, by the built-in interface's rules: a
-  variable overrides its flag, a `METACODES_OPENAI_PROTOCOL` outside those
-  three words (an empty one included) exits 2 with `error: invalid
-  METACODES_OPENAI_PROTOCOL '<value>'`, and a `METACODES_AUTH_PRECEDENCE`
-  outside its words is ignored. The protocol applies to the start's route
+  `METACODES_AUTH_PRECEDENCE` itself, by the rules `metacodes -p` and the
+  built-in interface follow: a flag wins over its variable, which applies
+  only when the flag is not given; a `METACODES_OPENAI_PROTOCOL` outside
+  those three words (an empty one included) exits 2 with `error: invalid
+  METACODES_OPENAI_PROTOCOL '<value>'` even next to the flag; and a
+  `METACODES_AUTH_PRECEDENCE` outside its words is ignored. The protocol applies to the start's route
   when that route is on an OpenAI wire or on Metask: the route the provider
   lists for the model on that wire is taken when there is one, otherwise the
   route's endpoint moves to `/chat/completions` or `/responses` (Metask:
   `<gateway origin>/v1/chat/completions`). Metask with `responses` exits 2
   with `error: Metask exposes the OpenAI chat/completions route, not
-  Responses API`. `oauth-first` puts a stored Metask sign-in before a Metask
-  key from the shell or `.env`; both settings stay for the session, and a
+  Responses API`. `oauth-first` puts a stored Metask sign-in, or the OAuth
+  token in `auth.json`, before a Metask key from the shell or `.env`; both settings stay for the session, and a
   `/model` switch takes the protocol of the route it switches to.
   A missing or bad value for an argument it takes is refused with exit 2
   (`error: missing value for <flag>`), before any hand-back, and so is an
