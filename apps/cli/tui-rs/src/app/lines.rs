@@ -405,7 +405,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
             rows.pop();
         }
         for line in rows {
-            writeln!(out, "{line}")?;
+            writeln!(out, "{}", inert(&line))?;
         }
         writeln!(out)
     }
@@ -446,7 +446,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 continue;
             }
             if trimmed == "/help" {
-                out.write_all(help_report(self.state, self.width).as_bytes())?;
+                out.write_all(inert(&help_report(self.state, self.width)).as_bytes())?;
                 continue;
             }
             if let Some(guidance) = full_screen_only(self.state, trimmed) {
@@ -478,7 +478,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                     .state_root
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned());
-                out.write_all(skills_report(&dialog, root.as_deref()).as_bytes())?;
+                out.write_all(inert(&skills_report(&dialog, root.as_deref())).as_bytes())?;
             }
             if quit {
                 out.write_all(GOODBYE.as_bytes())?;
@@ -552,7 +552,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
             Some((queue, notes)) => {
                 let answered = queue.answer(&dialog);
                 if let Some(note) = answered.note {
-                    let _ = writeln!(notes, "{note}").and_then(|()| notes.flush());
+                    let _ = writeln!(notes, "{}", inert(&note)).and_then(|()| notes.flush());
                 }
                 answered.response
             }
@@ -579,10 +579,16 @@ impl<'a, K: Kernel> LineMode<'a, K> {
         }
         self.printed = cells.len();
         for line in t.plain_lines(self.width) {
-            writeln!(out, "{}", line.trim_end())?;
+            writeln!(out, "{}", inert(line.trim_end()))?;
         }
         out.flush()
     }
+}
+
+pub(crate) fn inert(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    crate::transcript::tool_card::append_printable(&mut out, line);
+    out
 }
 
 fn read_line<R: BufRead + ?Sized>(input: &mut R) -> io::Result<Option<String>> {
