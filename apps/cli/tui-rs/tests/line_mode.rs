@@ -779,3 +779,58 @@ fn a_teamwork_proposal_left_waiting_in_line_mode_is_rejected_with_guidance() {
     assert_eq!(started.len(), 1, "{:?}", kernel.calls);
     assert!(started[0].contains("\"reject\""), "{}", started[0]);
 }
+
+#[test]
+fn a_teamwork_request_in_line_mode_points_to_the_full_screen_or_the_run_command() {
+    use metacodes_tui::app::preview;
+    use metacodes_tui::kernel::Call;
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    state.preview = preview::TEAMWORK;
+    let mut out = Vec::new();
+    let mut reader =
+        std::io::Cursor::new(b"/teamwork fix the flaky test\n/teamwork\n/exit\n".to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 80)
+        .run(&mut reader, &mut out, &mut recv)
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("/teamwork needs the full-screen interface"),
+        "{out}"
+    );
+    let words = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("metacodes --preview teamwork run --request-file <file> --approve"),
+        "{out}"
+    );
+    assert!(words.contains("Usage: /teamwork [skip-interview]"), "{out}");
+    assert!(
+        !kernel.calls.iter().any(|c| matches!(c, Call::Json(..))),
+        "{:?}",
+        kernel.calls
+    );
+    assert!(kernel.inputs.is_empty(), "{:?}", kernel.inputs);
+    assert!(state.teamwork.is_none());
+}
+
+#[test]
+fn teamwork_without_its_preview_still_reports_it_is_off_in_line_mode() {
+    let (out, _) = line_mode("", "/teamwork fix the flaky test\n/exit\n");
+    assert!(
+        out.contains("/teamwork is a preview feature and it is off"),
+        "{out}"
+    );
+    assert!(!out.contains("full-screen"), "{out}");
+}

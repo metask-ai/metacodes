@@ -2356,11 +2356,14 @@ fn shell_record(text: &str) -> Option<(&str, &str)> {
     let value: serde_json::Value = serde_json::from_str(result).ok()?;
     let fields = value.as_object()?;
     let text_field = |name: &str| fields.get(name).is_some_and(serde_json::Value::is_string);
+    let flag = |name: &str| fields.get(name) == Some(&serde_json::Value::Bool(true));
     (text_field("stdout")
         || text_field("stderr")
         || fields
             .get("exit_code")
-            .is_some_and(serde_json::Value::is_i64))
+            .is_some_and(serde_json::Value::is_i64)
+        || flag("interrupted")
+        || flag("auto_backgrounded"))
     .then_some((command, result))
 }
 
@@ -2584,7 +2587,9 @@ fn submit_input(state: &mut UiState, text: String, parts: &[String]) -> Vec<Effe
     state.paste_hint = false;
     let expanded = paste::expand(state.state_root.as_deref(), &text, &state.session_pastes);
     if let Some(command) = shell_command(&expanded) {
-        state.echo_user(&text);
+        let mut echo = String::new();
+        crate::transcript::tool_card::append_printable(&mut echo, &text);
+        state.echo_user(&echo);
         return vec![Effect::RunShell(command), Effect::RedrawNow];
     }
     if let Some(fx) = skills::dispatch(state, &text) {
@@ -2711,14 +2716,35 @@ pub fn shell_output_text(json: &str) -> String {
             .unwrap_or("")
             .to_string()
     };
+    let flag = |name: &str| inner.get(name) == Some(&serde_json::Value::Bool(true));
+    if flag("interrupted") {
+        return SHELL_INTERRUPTED.to_string();
+    }
+    let backgrounded = flag("auto_backgrounded");
+    let (stdout, stderr) = if backgrounded {
+        ("partial_stdout", "partial_stderr")
+    } else {
+        ("stdout", "stderr")
+    };
     let mut out = String::new();
-    crate::transcript::tool_card::append_printable(&mut out, &field("stdout"));
-    crate::transcript::tool_card::append_printable(&mut out, &field("stderr"));
+    crate::transcript::tool_card::append_printable(&mut out, &field(stdout));
+    crate::transcript::tool_card::append_printable(&mut out, &field(stderr));
+    let mut out = out.trim_end_matches('\n').to_string();
+    if backgrounded {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("Still running in the background as ");
+        crate::transcript::tool_card::append_printable(&mut out, &field("job_id"));
+        out.push('.');
+    }
     if out.is_empty() {
         return "(No output)".to_string();
     }
-    out.trim_end_matches('\n').to_string()
+    out
 }
+
+const SHELL_INTERRUPTED: &str = "Interrupted";
 
 pub fn steerable(text: &str, registered: impl FnOnce(&str) -> bool) -> bool {
     let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));

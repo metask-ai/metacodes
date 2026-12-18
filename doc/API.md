@@ -1026,8 +1026,10 @@ removable by running uninstall again), and 2 means a usage error.
   name that matches no model, names `/model use <model-id>` and `--model`,
   `/login` names `metacodes login`,
   `/transcript` says the conversation is already printed, and `/memory edit
-  <slot>` names the file. A `/teamwork` proposal waiting for approval is
-  rejected with a note. `/exit`, `exit` and the end of the input print
+  <slot>` names the file. `/teamwork <request>` names a full-screen
+  terminal and `metacodes --preview teamwork run --request-file <file>
+  --approve`, and a `/teamwork` proposal waiting for approval is rejected
+  with a note. `/exit`, `exit` and the end of the input print
   `Goodbye!` once.
 - **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, or `/providers`, the `/kg` subcommands other than `plan` and `sync`, or `/memory edit auto`. A `/kg` or `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills.
 - **Input during a reply (`metacodes-tui`):** while a reply is being

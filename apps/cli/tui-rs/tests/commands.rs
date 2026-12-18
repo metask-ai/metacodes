@@ -1745,3 +1745,93 @@ fn a_resumed_session_with_no_messages_reports_zero() {
         )
     );
 }
+
+#[test]
+fn interrupted_and_backgrounded_shell_records_replay_as_shell_runs() {
+    let interrupted = r#"{"interrupted":true}"#;
+    let backgrounded = serde_json::json!({
+        "auto_backgrounded": true,
+        "job_id": "bash_7",
+        "partial_stdout": "building\u{1b}[1m\r\nstep 1\n",
+        "partial_stderr": "warn\u{7}\n",
+        "note": "Command exceeded 15s; moved to background.",
+    })
+    .to_string();
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        r#"{"project_dir":"/p","sessions":[
+            {"session_id":"aaaa00000000000000000001","title":"demo","model":"m1","last_modified_ns":2,"message_count":2}]}"#
+            .into(),
+    );
+    d.kernel.saved_sessions.insert(
+        "aaaa00000000000000000001".into(),
+        vec![
+            saved("user", &format!("[shell] $ sleep 100\n{interrupted}")),
+            saved("user", &format!("[shell] $ make\n{backgrounded}")),
+        ],
+    );
+    send(&mut d, "/resume aaaa00000000000000000001");
+    let cells = kinds_and_texts(d.state.transcript.cells());
+    let first = cells
+        .iter()
+        .position(|(kind, _)| *kind == CellKind::User)
+        .expect("the replayed shell echo");
+    assert_eq!(
+        cells[first..first + 4].to_vec(),
+        vec![
+            (CellKind::User, "!sleep 100".to_string()),
+            (CellKind::CommandResult, "Interrupted".to_string()),
+            (CellKind::User, "!make".to_string()),
+            (
+                CellKind::CommandResult,
+                "building\u{fffd}[1m\nstep 1\nwarn\u{fffd}\nStill running in the background as bash_7."
+                    .to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_live_shell_run_that_was_interrupted_or_backgrounded_says_so() {
+    let mut d = driver("");
+    d.event(Event::ShellDone(Ok(
+        serde_json::json!({"result": r#"{"interrupted":true}"#}).to_string(),
+    )));
+    assert_eq!(
+        last(&d),
+        (CellKind::CommandResult, "Interrupted".to_string())
+    );
+    let inner = serde_json::json!({
+        "auto_backgrounded": true,
+        "job_id": "bash_8",
+        "partial_stdout": "",
+        "partial_stderr": "",
+    })
+    .to_string();
+    d.event(Event::ShellDone(Ok(
+        serde_json::json!({"result": inner}).to_string()
+    )));
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Still running in the background as bash_8.".to_string()
+        )
+    );
+}
+
+#[test]
+fn a_live_shell_echo_has_its_control_characters_replaced() {
+    let mut d = driver("");
+    d.event(Event::Paste("!echo \u{1b}]52;c;aGk=\u{7}".into()));
+    d.event(key(KeyCode::Enter));
+    let echo = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .find(|c| c.kind == CellKind::User)
+        .map(|c| c.text.clone());
+    assert_eq!(echo.as_deref(), Some("!echo \u{fffd}]52;c;aGk=\u{fffd}"));
+}

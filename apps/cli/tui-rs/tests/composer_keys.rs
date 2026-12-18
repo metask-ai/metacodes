@@ -808,3 +808,17 @@ fn an_unbracketed_paste_keeps_a_backslash_at_the_end_of_its_lines() {
     assert!(sent(&submitted).is_none());
     assert_eq!(d.state.composer.text(), "one \\\ntwo \\\nthree");
 }
+
+#[test]
+fn a_quick_backslash_enter_that_settles_alone_continues_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    press(&mut d.state, KeyCode::Char('a'), KeyModifiers::NONE);
+    press(&mut d.state, KeyCode::Char('\\'), KeyModifiers::NONE);
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx), None);
+    settle(&mut d.state);
+    press(&mut d.state, KeyCode::Char('b'), KeyModifiers::NONE);
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "a\nb");
+}

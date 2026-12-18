@@ -307,6 +307,7 @@ const MODEL_INSTEAD: &str =
     "Switch with /model use <model-id>, or start metacodes with --model <model-id>.";
 const LOGIN_INSTEAD: &str = "Sign in from a shell with metacodes login, or metacodes login --provider <name> for a provider.";
 const TRANSCRIPT_INSTEAD: &str = "The conversation is printed above as it happens.";
+const TEAMWORK_REQUEST_INSTEAD: &str = "Run it from a full-screen terminal, or run metacodes --preview teamwork run --request-file <file> --approve.";
 const TEAMWORK_INSTEAD: &str =
     "Its proposal was rejected; start it again where the full screen can show the proposal.";
 
@@ -328,6 +329,16 @@ fn full_screen_only(state: &UiState, line: &str) -> Option<String> {
             super::login::LoginParse::Ok(_) => Some(needs_full_screen("/login", LOGIN_INSTEAD)),
             _ => None,
         },
+        "teamwork"
+            if state.preview & super::preview::TEAMWORK != 0
+                && !slash.args.is_empty()
+                && matches!(
+                    crate::commands::teamwork::parse(slash.args),
+                    crate::commands::teamwork::Invocation::Request(_)
+                ) =>
+        {
+            Some(needs_full_screen("/teamwork", TEAMWORK_REQUEST_INSTEAD))
+        }
         "transcript" if slash.args.is_empty() => {
             Some(needs_full_screen("/transcript", TRANSCRIPT_INSTEAD))
         }
@@ -500,6 +511,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
         if self.state.picker.take().is_some() {
             said.push(needs_full_screen("/model", MODEL_INSTEAD));
         }
+        self.state.metask_kept = None;
         let login = self.state.login_dialog.take().is_some();
         if self.state.metask_dialog.take().is_some() || login {
             said.push(needs_full_screen("/login", LOGIN_INSTEAD));

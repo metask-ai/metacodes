@@ -38,14 +38,19 @@ status, compatibility boundaries, and entry points are defined by
   prints `Goodbye!` once on `/exit` instead of twice, and `/model` without a
   model id or with a name that matches no model, `/login`, `/transcript` and
   `/memory edit <slot>` say what to use instead (`/model use <model-id>` or
-  `--model`, `metacodes login`, the file's path) instead of printing nothing;
-  a `/teamwork` proposal waiting for approval is rejected with a note.
+  `--model`, `metacodes login`, the file's path) instead of printing nothing.
+  `/teamwork <request>` points to a full-screen terminal or `metacodes
+  --preview teamwork run --request-file <file> --approve` instead of
+  starting a run it cannot finish, and a `/teamwork` proposal waiting for
+  approval is rejected with a note.
 - **Shell output in `metacodes-tui` no longer carries terminal control
   sequences:** the output of a `!cmd`, live or replayed from a resumed
   session, shows escape sequences, `\r` and other control characters as `�`
   as tool output does, so an OSC 52 sequence in it cannot reach the
-  terminal. A message of yours that merely starts with `[shell] $ ` replays
-  as you typed it.
+  terminal. A `!cmd` you interrupted shows `Interrupted`, and one moved to
+  the background after 15 seconds shows its output so far and the job it
+  still runs as, live and on resume. A message of yours that merely starts
+  with `[shell] $ ` replays as you typed it.
 - **`/cost` in `metacodes-tui` shows `Model: not set`** when no model is set
   up, instead of an empty value.
 
