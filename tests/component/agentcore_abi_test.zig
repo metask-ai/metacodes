@@ -4928,7 +4928,7 @@ test "L2 public MCP checkpoint restore facade preserves Conversation under narro
 
     var abi_revision_bytes: [4]u8 = undefined;
     @memcpy(&abi_revision_bytes, checkpoint.bytes.items[20..24]);
-    try std.testing.expectEqual(@as(u32, 35), wire.ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 36), wire.ABI_REVISION);
     // A Session without a prompt profile keeps the marker-8 envelope across
     // ABI revisions; the marker is independent of the table revision.
     try std.testing.expectEqual(
@@ -14810,6 +14810,342 @@ test "L2 a foreground Task sub-agent under auto or full_access runs a Host tool"
         try std.testing.expectEqual(@as(u32, 0), allowed.ui_calls);
         try std.testing.expect(std.mem.indexOf(u8, allowed.worker_result, "host-ok") != null);
     }
+}
+
+const BACKGROUND_HOST_TASK = "{\\\"description\\\":\\\"echo\\\",\\\"prompt\\\":\\\"Echo one\\\",\\\"run_in_background\\\":true}";
+
+const BackgroundHostProbe = struct {
+    const Mode = enum { echo, block, reenter, fatal };
+
+    api: sdk.Api,
+    session: ?*wire.SessionHandle = null,
+    mode: Mode = .echo,
+    run_returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    run_returned_at_callback: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    host_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    ui_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    run_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    job_id_buf: [64]u8 = undefined,
+    job_id_len: usize = 0,
+    entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    destroy_status: u32 = 0,
+    stop_all_status: u32 = 0,
+
+    fn jobId(self: *const BackgroundHostProbe) []const u8 {
+        return self.job_id_buf[0..self.job_id_len];
+    }
+
+    fn host(raw: ?*anyopaque, run_ptr: ?*const wire.RunContextV1, args: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const self: *BackgroundHostProbe = @ptrCast(@alignCast(raw orelse return wire.HOST_FATAL));
+        const run = sdk.validateRunContext(run_ptr) catch return wire.HOST_FATAL;
+        if (run.job_id.len == 0 or run.job_id.len > self.job_id_buf.len) return wire.HOST_FATAL;
+        if (std.mem.indexOf(u8, sdk.borrowedBytes(args) catch return wire.HOST_FAILED, "hello") == null) return wire.HOST_FAILED;
+        var waited: u32 = 0;
+        while (!self.run_returned.load(.acquire) and waited < 5000) : (waited += 1) core.util_time.sleepMs(1);
+        self.run_returned_at_callback.store(self.run_returned.load(.acquire), .release);
+        @memcpy(self.job_id_buf[0..run.job_id.len], run.job_id);
+        self.job_id_len = run.job_id.len;
+        self.run_id.store(run.run_id, .release);
+        _ = self.host_calls.fetchAdd(1, .acq_rel);
+        switch (self.mode) {
+            .echo => {},
+            .block => {
+                self.entered.store(true, .release);
+                core.util_time.sleepMs(300);
+                self.returned.store(true, .release);
+            },
+            .reenter => {
+                var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+                defer self.api.bufferRelease()(&diagnostic);
+                self.destroy_status = self.api.session().destroy()(self.session, &diagnostic);
+                self.stop_all_status = self.api.jobs().stopAll()(self.session, &diagnostic);
+            },
+            .fatal => return wire.HOST_FATAL,
+        }
+        const result = "host-ok";
+        (out orelse return wire.HOST_FAILED).* = .{ .ptr = @constCast(result.ptr), .len = result.len };
+        return wire.HOST_OK;
+    }
+
+    fn hostRelease(_: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
+        if (out) |value| value.* = .{ .ptr = null, .len = 0 };
+    }
+
+    fn ui(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const self: *BackgroundHostProbe = @ptrCast(@alignCast(raw orelse return wire.UI_FATAL));
+        _ = self.ui_calls.fetchAdd(1, .acq_rel);
+        return wire.UI_FATAL;
+    }
+
+    fn releaseUi(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+};
+
+const BackgroundHostSession = struct {
+    fixture: *AuthFixture,
+    probe: BackgroundHostProbe,
+    runtime: ?*wire.RuntimeHandle = null,
+    session: ?*wire.SessionHandle = null,
+
+    fn open(
+        self: *BackgroundHostSession,
+        fixture: *AuthFixture,
+        url: []const u8,
+        permission_mode: u32,
+        rules: ?*const wire.PermissionRuleSetV1,
+        flags: u64,
+        mode: BackgroundHostProbe.Mode,
+    ) !void {
+        self.fixture = fixture;
+        self.probe = .{ .api = fixture.api, .mode = mode };
+        var host_tool = std.mem.zeroes(wire.HostToolV1);
+        host_tool.struct_size = @sizeOf(wire.HostToolV1);
+        host_tool.ctx = &self.probe;
+        host_tool.name = sdk.bytesView("HostEcho");
+        host_tool.description = sdk.bytesView("Echo a value through the Host");
+        host_tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}");
+        host_tool.execute = BackgroundHostProbe.host;
+        host_tool.release_result = BackgroundHostProbe.hostRelease;
+        const host_tools = [_]wire.HostToolV1{host_tool};
+        const builtin = [_]wire.BytesViewV1{sdk.bytesView("Task")};
+        var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+        runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        runtime_config.host_tools = &host_tools;
+        runtime_config.host_tool_count = host_tools.len;
+        runtime_config.builtin_tools = &builtin;
+        runtime_config.builtin_tool_count = builtin.len;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &self.runtime, &diagnostic));
+        const allowed = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("HostEcho") };
+        var host = std.mem.zeroes(wire.SessionHostConfigV1);
+        host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host.permission_mode_code = permission_mode;
+        host.shell_policy_code = wire.SHELL_DISABLED;
+        host.api_key = sdk.bytesView("test-key");
+        host.base_url = sdk.bytesView(url);
+        host.workspace_root = sdk.bytesView(fixture.settings.root);
+        host.workspace_home = sdk.bytesView(fixture.settings.root);
+        host.allowed_tools = &allowed;
+        host.allowed_tool_count = allowed.len;
+        host.permission_rules = rules;
+        var config = sessionCreateConfig(&host, "test-model");
+        var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+        callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+        callbacks.ctx = &self.probe;
+        callbacks.on_event = acceptEvent;
+        callbacks.on_ui_request = BackgroundHostProbe.ui;
+        callbacks.release_response = BackgroundHostProbe.releaseUi;
+        callbacks.flags = flags;
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(self.runtime, &config, &callbacks, &self.session, &diagnostic));
+        self.probe.session = self.session;
+    }
+
+    fn runOnce(self: *BackgroundHostSession, run_id: u64, prompt: []const u8) !void {
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 1;
+        var result = std.mem.zeroes(wire.RunResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.fixture.api.session().runText(self.session, run_id, sdk.bytesView(prompt), &options, &result, &diagnostic));
+        self.probe.run_returned.store(true, .release);
+    }
+
+    fn close(self: *BackgroundHostSession) void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        if (self.session) |handle| {
+            _ = self.fixture.api.session().destroy()(handle, &diagnostic);
+            self.session = null;
+        }
+        if (self.runtime) |handle| {
+            _ = self.fixture.api.runtime().destroy()(handle, &diagnostic);
+            self.runtime = null;
+        }
+    }
+};
+
+fn awaitBackgroundAgent(fixture: *AuthFixture, session: ?*wire.SessionHandle, id_out: []u8) ![]const u8 {
+    var waited: u32 = 0;
+    while (waited < 1000) : (waited += 1) {
+        const listed = try expectProviderOk(fixture, try sessionJson(fixture, fixture.api.jobs().list(), session, "{}"));
+        if (listed.get("agent")) |agents| {
+            if (agents.array.items.len == 1) {
+                const job = agents.array.items[0].object;
+                if (!std.mem.eql(u8, job.get("status").?.string, "running")) {
+                    const id = job.get("id").?.string;
+                    @memcpy(id_out[0..id.len], id);
+                    return id_out[0..id.len];
+                }
+            }
+        }
+        core.util_time.sleepMs(10);
+    }
+    return error.BackgroundAgentNotFinished;
+}
+
+fn describeBackgroundAgent(fixture: *AuthFixture, session: ?*wire.SessionHandle, id: []const u8) !std.json.ObjectMap {
+    const request = try std.fmt.allocPrint(fixture.arena(), "{{\"kind\":\"agent\",\"id\":\"{s}\"}}", .{id});
+    return expectProviderOk(fixture, try sessionJson(fixture, fixture.api.jobs().describe(), session, request));
+}
+
+test "L2 background Task sub-agent calls a Host tool after its Run has returned, with the Run and the listed job identity" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ teamToolSse("t1", "Task", BACKGROUND_HOST_TASK), HOST_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var bg: BackgroundHostSession = undefined;
+    try bg.open(&fixture, url, wire.PERMISSION_AUTO, null, wire.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS, .echo);
+    defer bg.close();
+    try bg.runOnce(1, "PARENT delegate");
+    var id_buf: [64]u8 = undefined;
+    const id = try awaitBackgroundAgent(&fixture, bg.session, &id_buf);
+    try awaitProviderRequests(server, 3);
+
+    try std.testing.expectEqual(@as(u32, 1), bg.probe.host_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), bg.probe.ui_calls.load(.acquire));
+    try std.testing.expect(bg.probe.run_returned_at_callback.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), bg.probe.run_id.load(.acquire));
+    try std.testing.expectEqualStrings(id, bg.probe.jobId());
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "host-ok") != null);
+    const described = try describeBackgroundAgent(&fixture, bg.session, id);
+    try std.testing.expectEqualStrings("done", described.get("job").?.object.get("status").?.string);
+}
+
+test "L2 background Task sub-agent without the background Host tools flag is not offered the Host tool" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ teamToolSse("t1", "Task", BACKGROUND_HOST_TASK), FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var bg: BackgroundHostSession = undefined;
+    try bg.open(&fixture, url, wire.PERMISSION_AUTO, null, 0, .echo);
+    defer bg.close();
+    try bg.runOnce(1, "PARENT delegate");
+    var id_buf: [64]u8 = undefined;
+    _ = try awaitBackgroundAgent(&fixture, bg.session, &id_buf);
+    try awaitProviderRequests(server, 2);
+
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "HostEcho") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "HostEcho") == null);
+    try std.testing.expectEqual(@as(u32, 0), bg.probe.host_calls.load(.acquire));
+}
+
+test "L2 background Task sub-agent under default mode is refused a Host tool that has an ask rule, without asking the Host" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ teamToolSse("t1", "Task", BACKGROUND_HOST_TASK), HOST_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const ask = [_]wire.BytesViewV1{sdk.bytesView("HostEcho")};
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.ask = &ask;
+    rules.ask_count = ask.len;
+    var bg: BackgroundHostSession = undefined;
+    try bg.open(&fixture, url, wire.PERMISSION_DEFAULT, &rules, wire.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS, .echo);
+    defer bg.close();
+    try bg.runOnce(1, "PARENT delegate");
+    var id_buf: [64]u8 = undefined;
+    _ = try awaitBackgroundAgent(&fixture, bg.session, &id_buf);
+    try awaitProviderRequests(server, 3);
+
+    try std.testing.expectEqual(@as(u32, 0), bg.probe.host_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), bg.probe.ui_calls.load(.acquire));
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "permission") != null);
+}
+
+test "L2 background Host tool callback blocks destroy: destroy returns after the callback and no callback follows" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ teamToolSse("t1", "Task", BACKGROUND_HOST_TASK), HOST_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var bg: BackgroundHostSession = undefined;
+    try bg.open(&fixture, url, wire.PERMISSION_AUTO, null, wire.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS, .block);
+    defer bg.close();
+    try bg.runOnce(1, "PARENT delegate");
+    var waited: u32 = 0;
+    while (!bg.probe.entered.load(.acquire) and waited < 5000) : (waited += 1) core.util_time.sleepMs(1);
+    try std.testing.expect(bg.probe.entered.load(.acquire));
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().destroy()(bg.session, &diagnostic));
+    bg.session = null;
+    try std.testing.expect(bg.probe.returned.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), bg.probe.host_calls.load(.acquire));
+}
+
+test "L2 destroy and stop_all called from a background Host callback return BUSY" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ teamToolSse("t1", "Task", BACKGROUND_HOST_TASK), HOST_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var bg: BackgroundHostSession = undefined;
+    try bg.open(&fixture, url, wire.PERMISSION_AUTO, null, wire.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS, .reenter);
+    defer bg.close();
+    try bg.runOnce(1, "PARENT delegate");
+    var id_buf: [64]u8 = undefined;
+    const id = try awaitBackgroundAgent(&fixture, bg.session, &id_buf);
+    try awaitProviderRequests(server, 3);
+
+    try std.testing.expectEqual(wire.STATUS_BUSY, bg.probe.destroy_status);
+    try std.testing.expectEqual(wire.STATUS_BUSY, bg.probe.stop_all_status);
+    const described = try describeBackgroundAgent(&fixture, bg.session, id);
+    try std.testing.expectEqualStrings("done", described.get("job").?.object.get("status").?.string);
+}
+
+test "L2 background Host tool HOST_FATAL ends its sub-agent without another request and poisons the Session" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ teamToolSse("t1", "Task", BACKGROUND_HOST_TASK), HOST_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var bg: BackgroundHostSession = undefined;
+    try bg.open(&fixture, url, wire.PERMISSION_AUTO, null, wire.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS, .fatal);
+    defer bg.close();
+    try bg.runOnce(1, "PARENT delegate");
+    try awaitProviderRequests(server, 2);
+    core.util_time.sleepMs(300);
+
+    try std.testing.expectEqual(@as(u32, 1), bg.probe.host_calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, fixture.api.session().runText(bg.session, 2, sdk.bytesView("after"), &options, &result, &diagnostic));
 }
 
 test "L2 Revision 20 input submitted during the stream and during a Permission wait joins the next request in order (#270)" {

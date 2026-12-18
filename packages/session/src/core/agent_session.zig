@@ -1025,6 +1025,7 @@ pub const SessionConfig = struct {
     /// (admission 校验,不留"理论上不可能"的运行期空态)。owner 为创建方,须活到
     /// destroy 成功。
     host_identity_ctx: ?*anyopaque = null,
+    background_host_tools: bool = false,
     /// Session prompt profile (#184): Host edits of the kernel prompt sections.
     /// Borrowed for `create`, which refuses an invalid profile
     /// (`system_prompt.validateProfile` names the broken rule) and keeps a copy
@@ -2116,6 +2117,7 @@ pub const AgentSession = struct {
     host_run_ui_requester: ?AgentSessionUiRequester,
     /// Host tool 身份锚点(SessionConfig.host_identity_ctx,core 只透传)。
     host_identity_ctx: ?*anyopaque = null,
+    background_host_tools: bool = false,
     /// The validated prompt profile every Run renders from (#184). Replaced
     /// only by `setPromptProfile` while idle.
     prompt_profile: prompt_sections.OwnedProfile = .{},
@@ -2582,6 +2584,7 @@ pub const AgentSession = struct {
             .host_ui_requester = config.ui_requester,
             .host_run_ui_requester = config.run_ui_requester,
             .host_identity_ctx = config.host_identity_ctx,
+            .background_host_tools = config.background_host_tools,
             .prompt_profile = prompt_profile,
             .goal_state = goal_state,
             .swarm = swarm_ctx,
@@ -4860,6 +4863,8 @@ pub const AgentSession = struct {
             .host_run = if (self.host_identity_ctx) |hctx| .{
                 .identity = identity,
                 .host_session_ctx = hctx,
+                .session_tools = self.tools.dispatcher(),
+                .background_host_tools = self.background_host_tools,
             } else null,
             .ui_requester = self.permission_ctx.ui_requester,
             .response_observer = self.response_observer,

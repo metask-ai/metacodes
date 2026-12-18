@@ -84,6 +84,11 @@ const lookupOrder = metacodes.tool({
 const runtime = new metacodes.Runtime({ tools: ['Read'], hostTools: [lookupOrder] });
 ```
 
+A handler gets a second argument, the call's context `{ sessionId, runId, jobId }`:
+`jobId` is the background sub-agent job that made the call, and `null` on the
+Run's own path. A background sub-agent's call needs the Session's
+`backgroundHostTools: true` (the default).
+
 Handlers may be async. A thrown error or rejected promise is returned to the
 model as an ordinary tool error, and the run goes on. So is a result
 `JSON.stringify` cannot encode, such as a BigInt, a cycle or a function. An
@@ -127,7 +132,11 @@ everything after it, and the next `run()` takes its place; a refused position
 throws with code `NOT_USER_MESSAGE`, `MESSAGE_POSITION_OUT_OF_RANGE` or
 `MESSAGE_POSITION_COMPACTED` and changes nothing. Separate sessions run concurrently; one session runs one prompt at a
 time. `session.close()` throws while a run is active, and the session stays
-open; await the run, or `abort()` it, first.
+open; await the run, or `abort()` it, first. Host tool calls still waiting for a
+handler, such as a background sub-agent's, are answered `session closing` before
+the Session is destroyed, so `close()` returns even if a handler never does; a
+handler's late answer is ignored. A call still open when the process exits gets
+`runtime closed`.
 
 A gateway stream sometimes breaks off mid-answer, and a reasoning model has
 usually shown thinking by then. Every request is sent again once by itself when

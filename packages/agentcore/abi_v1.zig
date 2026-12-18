@@ -166,12 +166,15 @@ const AbiHostTool = struct {
     fn execute(raw: *anyopaque, identity: core.agent_session.HostRunIdentity, args: []const u8) error{OutOfMemory}!core.agent_session.HostToolOutcome {
         const self: *AbiHostTool = @ptrCast(@alignCast(raw));
         const session: *wire.SessionHandle = @ptrCast(identity.host_session_ctx);
-        const run = makeRunContext(session, &identity.identity);
+        const run = makeRunContext(session, &identity.identity, identity.job_id orelse "");
         var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+        const scope = BackgroundCallbackScope.enter(identity);
         const status = self.execute_fn(self.ctx, &run, view(args), &out);
+        scope.leave();
         if (status == wire.HOST_FATAL or
             (status != wire.HOST_OK and status != wire.HOST_FAILED and status != wire.HOST_REJECTED))
         {
+            poisonForBackgroundFatal(identity);
             if (hasReleaseToken(out)) self.release_fn(self.ctx, &out);
             return .fatal;
         }
@@ -236,6 +239,32 @@ const AbiHostTool = struct {
     }
 };
 
+threadlocal var background_host_session: ?*anyopaque = null;
+
+const BackgroundCallbackScope = struct {
+    previous: ?*anyopaque,
+
+    fn enter(identity: core.agent_session.HostRunIdentity) BackgroundCallbackScope {
+        const previous = background_host_session;
+        if (identity.job_id != null) background_host_session = identity.host_session_ctx;
+        return .{ .previous = previous };
+    }
+
+    fn leave(self: BackgroundCallbackScope) void {
+        background_host_session = self.previous;
+    }
+};
+
+fn inBackgroundHostCallback(session: *anyopaque) bool {
+    return background_host_session == session;
+}
+
+fn poisonForBackgroundFatal(identity: core.agent_session.HostRunIdentity) void {
+    if (identity.job_id == null) return;
+    const session: *AbiSession = @ptrCast(@alignCast(identity.host_session_ctx));
+    session.facade_poisoned.store(true, .release);
+}
+
 const AbiHostResultSink = struct {
     sink: *const core.agent_session.HostResultSink,
 
@@ -267,7 +296,7 @@ const AbiHostStreamTool = struct {
     ) core.agent_session.HostStreamExecuteError!core.agent_session.HostStreamOutcome {
         const self: *AbiHostStreamTool = @ptrCast(@alignCast(raw));
         const session: *wire.SessionHandle = @ptrCast(identity.host_session_ctx);
-        const run = makeRunContext(session, &identity.identity);
+        const run = makeRunContext(session, &identity.identity, identity.job_id orelse "");
         var sink_bridge = AbiHostResultSink{ .sink = sink };
         const public_sink = wire.HostResultSinkV1{
             .struct_size = @sizeOf(wire.HostResultSinkV1),
@@ -279,6 +308,7 @@ const AbiHostStreamTool = struct {
         };
         var media_code: u32 = 0;
         var detail = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+        const scope = BackgroundCallbackScope.enter(identity);
         const status = self.execute_fn(
             self.ctx,
             &run,
@@ -287,9 +317,11 @@ const AbiHostStreamTool = struct {
             &media_code,
             &detail,
         );
+        scope.leave();
         if (status == wire.HOST_FATAL or
             (status != wire.HOST_OK and status != wire.HOST_FAILED and status != wire.HOST_REJECTED))
         {
+            poisonForBackgroundFatal(identity);
             if (hasReleaseToken(detail)) self.release_fn(self.ctx, &detail);
             return .fatal;
         }
@@ -1737,7 +1769,7 @@ const AbiSession = struct {
     }
 
     fn runContext(self: *AbiSession, identity: *const core.agent_session.RunIdentity) wire.RunContextV1 {
-        return makeRunContext(self.handle(), identity);
+        return makeRunContext(self.handle(), identity, "");
     }
 
     fn emitRunStateSnapshot(self: *AbiSession, session_id: core.session_id.SessionId, run_id: u64) bool {
@@ -5602,14 +5634,14 @@ fn invokeTestEpilogueHook(run_id: u64) void {
     }
 }
 
-fn makeRunContext(session: *wire.SessionHandle, identity: *const core.agent_session.RunIdentity) wire.RunContextV1 {
+fn makeRunContext(session: *wire.SessionHandle, identity: *const core.agent_session.RunIdentity, job_id: []const u8) wire.RunContextV1 {
     return .{
         .struct_size = @sizeOf(wire.RunContextV1),
         .reserved0 = 0,
         .session = session,
         .run_id = identity.run_id,
         .session_id = view(identity.session_id.asSlice()),
-        .reserved = [_]u64{0} ** 2,
+        .job_id = view(job_id),
     };
 }
 
@@ -8258,6 +8290,7 @@ fn buildAbiSession(
         // process-stdin fallback or an answered deny.
         .run_ui_requester = .{ .ctx = self, .requestFn = AbiSession.requestUi },
         .host_identity_ctx = self,
+        .background_host_tools = (self.callbacks.flags & wire.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS) != 0,
         .prompt_profile = config.prompt_profile,
         .model_capabilities = config.model_capabilities,
         .team = config.team,
@@ -9627,6 +9660,7 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
 fn sessionDestroy(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
     emptyError(out_error);
     const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    if (inBackgroundHostCallback(self)) return fail(wire.STATUS_BUSY, "Session cannot be destroyed from its background Host callback", out_error);
     const runtime = self.runtime orelse
         return fail(wire.STATUS_INVALID_STATE, "Session has no owning Runtime", out_error);
     var runtime_call = runtime.catalogs.enterCall() catch |err|
@@ -9692,6 +9726,7 @@ fn sessionPollEvents(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV
 fn sessionStopBackground(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
     emptyError(out_error);
     const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    if (inBackgroundHostCallback(self)) return fail(wire.STATUS_BUSY, "Session cannot stop its background jobs from their Host callback", out_error);
     const runtime = self.runtime orelse
         return fail(wire.STATUS_INVALID_STATE, "Session has no owning Runtime", out_error);
     var runtime_call = runtime.catalogs.enterCall() catch |err|
@@ -11947,7 +11982,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 35), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 36), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);

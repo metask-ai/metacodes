@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 35.
+C ABI v1 revision 36.
 
 The negotiated Session Control table is 176 bytes. Its optional `initialize` slot takes a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
@@ -46,7 +46,10 @@ Call it after synchronous work returns; a concurrent Run returns `BUSY`.
 
 Session callbacks append a zero-defaulted `flags` word: diagnostics and other
 extended events can be enabled independently. Python uses `diagnostic_events`
-and `extended_events`, Node `diagnosticEvents` and `extendedEvents`. Pump
+and `extended_events`, Node `diagnosticEvents` and `extendedEvents`.
+`CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` lets background sub-agents call Host
+tools (Python `background_host_tools` and Node `backgroundHostTools` default to
+on). Pump
 `session_control.poll_events` while idle for completed agents and coalesced
 task changes. These events have a null RunContext; mode changes arrive during
 the mode mutation. Python exposes `session.poll_events()`, Node

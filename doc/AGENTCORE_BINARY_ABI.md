@@ -9,7 +9,7 @@ ABI v1 is an experimental in-process embedding contract for synchronous,
 stateful AgentSession execution. It does not expose or define a host product
 model.
 
-**Status: experimental.** Revision 35 is one exact hard-cut Agent Runtime wire
+**Status: experimental.** Revision 36 is one exact hard-cut Agent Runtime wire
 shape. It keeps the existing checkpoint/restore, durable budget, MCP
 Runtime/Session seams, Workspace Skill source/identity/policy binding,
 hash-pinned process-tool packages, Host/MCP byte-zero Tool Result streaming,
@@ -150,15 +150,17 @@ and treat a different revision as incompatible. Layouts, numeric values,
 function-table order, and semantics may change only through another explicit
 revision cut while v1 remains experimental.
 
-The current experimental bundle is **ABI v1 revision 35**. Revision 35 is a
-hard-cut replacement for every earlier revision. The root is no longer a
+The current experimental bundle is **ABI v1 revision 36**. Revision 36 is a
+hard-cut replacement for every earlier revision. Against Revision 35 it changes
+the last two words of `RunContextV1`, which carry the background sub-agent job
+id, and adds the `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` callback flag. The root is no longer a
 capability-tagged flat table. It is a 144-byte exact layout containing the
 stable 16-byte discovery prefix, `buffer_release`, and fifteen non-null typed
 table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 35`;
+- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 36`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
   40, 72, 144, 40, 112, 40, 48, 80, 56, 40, 16, 56, 56, 32, and 48 bytes;
@@ -264,7 +266,7 @@ optional-capability negotiation, or compatibility shim:
   144. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
-Revision 35 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
+Revision 36 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
 table layout. Consumers update the header, SDK, manifest, and library
 atomically, validate the stable
 `struct_size`/`abi_version` prefix before reading later fields, then validate
@@ -290,7 +292,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 |---:|---|---|
 | 0 | `struct_size` | exactly 144 |
 | 4 | `abi_version` | exactly 1 |
-| 8 | `abi_revision` | exactly 35 |
+| 8 | `abi_revision` | exactly 36 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
@@ -722,10 +724,14 @@ show for a reason is the Host's.
 `SessionCallbacksV1` is 88 bytes. Its appended `flags` word at offset 72
 defaults to zero. `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` (1) enables `diag_*`;
 `CALLBACK_FLAG_EXTENDED_EVENTS` (2) enables the other kernel observations.
-The bits are independent; unknown bits are `INVALID_ARGUMENT` at create and
-restore. With zero flags the existing event kinds and encoded bytes stay the
-same. Python exposes `diagnostic_events` and `extended_events`, Node
-`diagnosticEvents` and `extendedEvents`; Zig and Rust set the callback flags.
+`CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4) lets a background sub-agent call the
+Session's Host tools; without it those tools are left out of the background
+sub-agent's tool list. `CALLBACK_FLAGS_ALL` is 7. The bits are independent;
+unknown bits are `INVALID_ARGUMENT` at create and restore. With zero flags the
+existing event kinds and encoded bytes stay the same. Python exposes
+`diagnostic_events`, `extended_events` and `background_host_tools`, Node
+`diagnosticEvents`, `extendedEvents` and `backgroundHostTools`; the last one
+defaults to on in both. Zig and Rust set the callback flags.
 
 Both flags provide a projection for every CoreEvent kind. Each new tagged
 payload matches the `data` bytes from `core/protocol/wire.zig`; the ABI wraps
@@ -1178,6 +1184,13 @@ the bytes; pointer identity across callbacks is never promised. A shared Host
 registry must bind the first observed ID and compare all later IDs atomically
 under the same per-Session lock. A missing/invalid ID, unknown Session handle,
 wrong active Run ID, or binding mismatch is a fatal callback-channel failure.
+
+`RunContextV1.job_id` is a `bytes_view` at offset 40, after `session_id`. It is
+empty for every callback except a Host tool `execute` (and
+`execute_stream`) called by a background sub-agent: there it is the agent job's
+`id`, the same string `jobs->list` reports for that job. Its bytes have the same
+lifetime as the context. A Host that uses a Host tool's context for identity
+treats an empty `job_id` as a call from the Run's own path.
 
 Run admission is the `run_id` lifecycle boundary. Validation failures
 (`METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` /
@@ -2953,7 +2966,7 @@ Tools to the current catalog's, and the permission section's grants restore
 only where their binding names that connection. MCP grants in checkpoints
 exported before #389 carry the earlier connection-free binding, so restore
 invalidates them.
-The outer AgentCore ABI Revision 35 remains the sole compatibility boundary.
+The outer AgentCore ABI Revision 36 remains the sole compatibility boundary.
 
 ### Model-visible MCP diagnostics
 
@@ -4377,8 +4390,27 @@ without asking the Host. These sub-agents decide under the Session's mode,
 rules and Core safety exactly as the Run does, and only an ask becomes a
 deny: under `auto` or `full_access` a `TaskBatch` or foreground sub-agent's
 Host Tool call runs, under `default` a `TaskBatch` sub-agent's is denied. A
-background sub-agent or a teammate cannot call a Host Tool at all, because it
-can outlive the Run that started it: such a call fails as an unknown tool.
+background sub-agent calls a Host Tool only when the Session has
+`CALLBACK_FLAG_BACKGROUND_HOST_TOOLS`, and then the call outlives the Run that
+started the job. Its callback gets that Run's `run_id` (the Run may have
+returned already) and the job's `id` in `RunContextV1.job_id`, which is the `id`
+`jobs->list` reports for it. The sub-agent decides under the Session's mode as
+it was when the job was spawned, and an ask is denied without asking the Host,
+as for a `TaskBatch` sub-agent; the mode is not followed while the job runs.
+Without the flag the Host tools are left out of a background sub-agent's tool
+list, so the model never sees them and its provider requests carry different
+bytes. A Host tool that returns `HOST_FATAL` ends its job `failed` and poisons
+the Session. `destroy` and `stop_all` first abort every background job, so no
+new Host call starts and the sub-agent gets an aborted result, then wait for
+each job's thread. A Host callback already running cannot be interrupted, so
+`destroy` returns only after it has returned. Called from a background Host
+callback of the same Session, `destroy` and `stop_all` return `BUSY`. A
+teammate cannot call a Host Tool: AgentCore runs no in-process teammate, since a
+Session is pinned to the host scheduler (`packages/session/src/core/agent_session.zig`).
+Teams members are the Host's own Sessions, and their Runs can call Host tools
+as any Run does. A Teamwork seat gets only the built-in tools of its role
+(`toolsFor` in `packages/teamwork/src/drivers/write_scope.zig`, `seatToolDefs`
+in `packages/teamwork/src/drivers/metacodes.zig`).
 While one runs, `set_model`, changing
 the route, `update_permission_rules` and `reload_hooks` are BUSY, since the
 sub-agent runs on that model and route and decides with those rules and
@@ -4991,7 +5023,8 @@ These user-visible differences are retained for this migration:
 
 | Behavior | ABI behavior | Reason and Host action |
 |---|---|---|
-| Approval in a background, `TaskBatch` or parallel foreground sub-agent | a call requiring approval is denied without asking the Host; already allowed calls still run, and under `auto` a Host or MCP Tool call is allowed (a background sub-agent calls no Host Tool) | `on_ui_request` belongs to the synchronous Run stack; there is no asynchronous approval protocol. The Host can stop background jobs with `jobs->cancel`. |
+| Approval in a background, `TaskBatch` or parallel foreground sub-agent | a call requiring approval is denied without asking the Host; already allowed calls still run, and under `auto` a Host or MCP Tool call is allowed (a background sub-agent calls a Host Tool only with `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS`) | `on_ui_request` belongs to the synchronous Run stack; there is no asynchronous approval protocol. The Host can stop background jobs with `jobs->cancel`. |
+| Background sub-agent Host tools with `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` clear | the Host tools are absent from a background sub-agent's tool list, so its provider requests differ from Revision 35's; its Host tool calls fail as unknown tools if they are made anyway | the flag is part of the Session's callbacks. Set it (Python and Node do by default) to keep the Revision 35 behavior's Host Tool access. |
 | Stateful configuration MCP servers | Sessions in one Runtime share connections | connection ownership belongs to the Runtime. A Host needing isolation uses one Runtime per isolated state boundary. |
 
 ### Teamwork
@@ -5080,7 +5113,7 @@ start an ordinary Run or prepare a new proposal on the same Session.
 | Path | Concurrency/ordering | Failure semantics |
 |---|---|---|
 | `on_event` | Serialized within one Session; different Sessions may call shared Host state concurrently; an idle observation has a null RunContext | Any value other than `METASK_AGENTCORE_EVENT_CONTINUE` poisons the Session and fails the driving Run, mutation or poll |
-| Host tool `execute` | Different Sessions and parallel tool calls in one Session may invoke it concurrently | `METASK_AGENTCORE_HOST_FAILED`/`METASK_AGENTCORE_HOST_REJECTED` becomes a normal tool result; `METASK_AGENTCORE_HOST_FATAL` aborts and poisons without a model-visible tool result |
+| Host tool `execute` | Different Sessions and parallel tool calls in one Session may invoke it concurrently. A background sub-agent's call comes from that job's own thread, outside any Run: `run_id` is the Run that started the job, which may already have returned, and a non-empty `job_id` marks the call | `METASK_AGENTCORE_HOST_FAILED`/`METASK_AGENTCORE_HOST_REJECTED` becomes a normal tool result; `METASK_AGENTCORE_HOST_FATAL` fails that background job and poisons the Session (the next call is refused) without a model-visible tool result, and in the Run's own path aborts and poisons as before |
 | `on_ui_request` | Synchronous in the Run path | `METASK_AGENTCORE_UI_UNAVAILABLE` and `METASK_AGENTCORE_UI_UNRENDERABLE` are ordinary reusable outcomes; fatal/unknown status or invalid, mismatched, or oversized response aborts and poisons |
 | release callbacks | Exactly once for every accepted Host-owned buffer; no thread affinity | Must not re-enter Run or destroy |
 | `session_abort` | May run concurrently with the matching synchronous Run, including from a callback | Cooperative; callback or provider code that blocks can delay completion |
@@ -5369,7 +5402,7 @@ reliable automatic classification.
 ### ABI evolution
 
 All v1 POD descriptors and the API table require their exact documented
-`struct_size`; every reserved field must be zero. While Revision 35 remains
+`struct_size`; every reserved field must be zero. While Revision 36 remains
 unreleased and experimental, an explicitly approved hard cut may replace its
 wire shape in place only when the library, headers, SDKs, consumers, tests, and
 documentation move atomically; the replaced bundle is void and no compatibility
@@ -5399,7 +5432,7 @@ names the script or test enforcing each rule):
 - A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
   branch (§4 of the release design).
 
-Revision 35's published POD offsets and sizes require a 64-bit pointer ABI.
+Revision 36's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 

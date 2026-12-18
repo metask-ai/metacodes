@@ -1136,6 +1136,12 @@ fn dispatchInto(out: *ToolDispatchOutcome, ctx: *const ToolContext, name: []cons
         out.* = try dispatcher.dispatch(ctx, name, args);
         return;
     }
+    if (ctx.host_run) |host| {
+        if (host.hostMeta(name) != null) {
+            out.* = try host.session_tools.?.dispatch(ctx, name, args);
+            return;
+        }
+    }
     if (getTool(name)) |t| {
         try validateRequired(name, args); // schema 层:缺 required 字段 → 早拦
         try validateTypes(name, args); // schema 层:字段类型不匹配 → 早拦

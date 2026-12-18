@@ -360,6 +360,7 @@ pub const SpawnParams = struct {
     agent_type: []const u8 = "",
     /// L5:后台 subagent 的宿主能力(通常 skillOnly 投影)。见 HostServices。
     host_services: ?@import("../tools/context.zig").HostServices = null,
+    host_run: ?@import("../tools/context.zig").HostRunIdentity = null,
     /// AgentDef.mcpServers 过滤后的 session 视图；registry 复制外层 slice，entry 本体借 App。
     mcp_sessions: []const @import("mcp_session.zig").McpSessionEntry = &.{},
     /// AgentDef.isolation=worktree 所有权；spawnBackground consume-on-call。
@@ -404,6 +405,7 @@ const JobInput = struct {
     request_gate: ?@import("request_gate.zig").Gate = null,
     skills: ?*const SkillSet,
     host_services: ?@import("../tools/context.zig").HostServices,
+    host_run: ?@import("../tools/context.zig").HostRunIdentity,
     memdir_owned: []u8,
     mcp_sessions_owned: []@import("mcp_session.zig").McpSessionEntry,
     worktree: ?@import("../agents/isolation.zig").Worktree,
@@ -1042,6 +1044,7 @@ pub const AgentJobRegistry = struct {
             .request_gate = p.request_gate,
             .skills = p.skills,
             .host_services = p.host_services,
+            .host_run = p.host_run,
             .memdir_owned = memdir_owned,
             .mcp_sessions_owned = mcp_sessions_owned,
             .worktree = p.worktree,
@@ -1812,6 +1815,12 @@ fn freeEntry(e: *JobEntry) void {
     e.allocator.destroy(e);
 }
 
+fn backgroundHostRun(host: ?@import("../tools/context.zig").HostRunIdentity, job_id: []const u8) ?@import("../tools/context.zig").HostRunIdentity {
+    var identity = host orelse return null;
+    identity.job_id = job_id;
+    return identity;
+}
+
 /// 后台线程主函数:跑 subagent,结果偷进 entry,cleanup input(不碰 entry 释放)。
 fn jobThreadMain(input: *JobInput) void {
     const e = input.entry;
@@ -1849,6 +1858,7 @@ fn jobThreadMain(input: *JobInput) void {
         .reasoning_effort_override = input.reasoning_effort_override,
         .overrides_override = input.overrides_override,
         .host_services = input.host_services,
+        .host_run = backgroundHostRun(input.host_run, e.idSlice()),
         .project_dir = input.project_dir,
         .agent_jobs = input.registry, // 允许嵌套后台
         .mcp_sessions = &input.mcp_sessions_owned,

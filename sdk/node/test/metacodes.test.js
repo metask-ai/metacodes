@@ -40,14 +40,14 @@ function open(t, runtimeOptions, provider, root, sessionOptions = {}) {
   return { runtime, session };
 }
 
-test('permission mode names map to their Revision 35 codes', () => {
+test('permission mode names map to their Revision 36 codes', () => {
   const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
   for (const row of rows) {
     const [name, kernelCode, , code, canonical] = row.split('\t');
     assert.equal(metacodes.permissionModeCode(name), Number(code) || null, name);
     if (Number(kernelCode)) assert.equal(metacodes.PERMISSION_MODE_NAMES[kernelCode], canonical, name);
   }
-  assert.equal(metacodes.ABI_REVISION, 35);
+  assert.equal(metacodes.ABI_REVISION, 36);
   assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
   assert.equal(metacodes.permissionModeCode('bypass'), 5);
   assert.equal(metacodes.permissionModeCode('prompt'), 1);
@@ -637,6 +637,72 @@ test('submit hands the active Run more input', { skip, timeout: TIMEOUT }, async
   assert.equal(result.inputAccepted, 1);
   assert.equal(result.inputAdopted, 1);
   assert.match(JSON.stringify(provider.requests[1].messages), /and mention the weather/);
+});
+
+const BACKGROUND_TASK = { description: 'echo', prompt: 'Echo one', run_in_background: true };
+
+async function waitForAgentJob(session) {
+  for (let attempt = 0; attempt < 1000; attempt += 1) {
+    const agents = (session.listJobs().agent || []);
+    if (agents.length === 1 && agents[0].status !== 'running') return agents[0];
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('the background sub-agent did not finish');
+}
+
+test('a background sub-agent calls a Host tool after its Run returned, with the Run and the listed job', { skip, timeout: TIMEOUT }, async (t) => {
+  const seen = [];
+  const echo = metacodes.tool({
+    name: 'echo',
+    description: 'Echo a value.',
+    inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+    handler: (args, context) => {
+      seen.push(context);
+      return 'host-ok';
+    },
+  });
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'echo', { text: 'hello' }], ['echo']]);
+  const { session } = open(t, { tools: ['Task'], hostTools: [echo] }, provider, workspace(t), { permissionMode: 'auto' });
+  await session.run('PARENT delegate', { maxTurns: 1 });
+  const job = await waitForAgentJob(session);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].runId, 1);
+  assert.equal(seen[0].jobId, job.id);
+  assert.ok(seen[0].sessionId.length > 0);
+  assert.equal(job.status, 'done');
+  assert.match(JSON.stringify(provider.requests[2].messages), /host-ok/);
+  session.close();
+});
+
+test('background Host tools off hides the Host tool from the background sub-agent', { skip, timeout: TIMEOUT }, async (t) => {
+  const echo = metacodes.tool({ name: 'echo', description: 'Echo a value.', handler: () => { throw new Error('must not run'); } });
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['text', 'child done']]);
+  const { session } = open(t, { tools: ['Task'], hostTools: [echo] }, provider, workspace(t), { permissionMode: 'auto', backgroundHostTools: false });
+  await session.run('PARENT delegate', { maxTurns: 1 });
+  await waitForAgentJob(session);
+  session.close();
+  assert.ok(provider.requests[0].tools.some((advertised) => advertised.name === 'echo'));
+  assert.ok(!provider.requests[1].tools.some((advertised) => advertised.name === 'echo'));
+});
+
+test('close returns while a background Host call is pending, and the background sub-agent makes no further request', { skip, timeout: TIMEOUT }, async (t) => {
+  let entered;
+  const enteredPromise = new Promise((resolve) => { entered = resolve; });
+  const hold = metacodes.tool({
+    name: 'hold',
+    description: 'Never answers.',
+    handler: () => {
+      entered();
+      return new Promise(() => {});
+    },
+  });
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['text', 'never sent']]);
+  const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'auto' });
+  await session.run('PARENT delegate', { maxTurns: 1 });
+  await enteredPromise;
+  session.close();
+  assert.equal(session._handle, null);
+  assert.equal(provider.requests.length, 2);
 });
 
 test('updateCredential from a tool changes the next request', { skip, timeout: TIMEOUT }, async (t) => {

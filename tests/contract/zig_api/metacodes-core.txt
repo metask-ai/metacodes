@@ -595,6 +595,10 @@ metacodes-core.agent_session.RunIdentity.run_id: u64
 metacodes-core.agent_session.HostRunIdentity: struct
 metacodes-core.agent_session.HostRunIdentity.identity: RunIdentity
 metacodes-core.agent_session.HostRunIdentity.host_session_ctx: *anyopaque
+metacodes-core.agent_session.HostRunIdentity.job_id: ?[]const u8 = null
+metacodes-core.agent_session.HostRunIdentity.session_tools: ?ToolDispatcher = null
+metacodes-core.agent_session.HostRunIdentity.background_host_tools: bool = false
+metacodes-core.agent_session.HostRunIdentity.hostMeta: fn hostMeta(self: HostRunIdentity, name: []const u8) ?ToolMeta
 metacodes-core.agent_session.StaticPlugin = metacodes-core.plugin.runtime.StaticPlugin
 metacodes-core.agent_session.CoreProfile = metacodes-core.plugin.first_party.Profile
 metacodes-core.agent_session.ProcessPlugin = metacodes-core.plugin.runtime.PackageSource
@@ -710,6 +714,7 @@ metacodes-core.agent_session.SessionConfig.allowed_tools: []const []const u8
 metacodes-core.agent_session.SessionConfig.ui_requester: ?UiRequester = null
 metacodes-core.agent_session.SessionConfig.run_ui_requester: ?AgentSessionUiRequester = null
 metacodes-core.agent_session.SessionConfig.host_identity_ctx: ?*anyopaque = null
+metacodes-core.agent_session.SessionConfig.background_host_tools: bool = false
 metacodes-core.agent_session.SessionConfig.prompt_profile: prompt_sections.Profile = .{}
 metacodes-core.agent_session.SessionConfig.reasoning_effort: ?types.ReasoningEffort = null
 metacodes-core.agent_session.SessionConfig.team: ?TeamConfig = null
@@ -899,6 +904,7 @@ metacodes-core.agent_session.AgentSession.permission_ctx: permission.PermissionC
 metacodes-core.agent_session.AgentSession.host_ui_requester: ?UiRequester
 metacodes-core.agent_session.AgentSession.host_run_ui_requester: ?AgentSessionUiRequester
 metacodes-core.agent_session.AgentSession.host_identity_ctx: ?*anyopaque = null
+metacodes-core.agent_session.AgentSession.background_host_tools: bool = false
 metacodes-core.agent_session.AgentSession.prompt_profile: prompt_sections.OwnedProfile = .{}
 metacodes-core.agent_session.AgentSession.last_prompt_manifest: ?prompt_sections.OwnedManifest = null
 metacodes-core.agent_session.AgentSession.goal_state: goal_mod.State
@@ -4335,6 +4341,7 @@ metacodes-core.agent_job_registry.SpawnParams.parent_model: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.desc: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.agent_type: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.host_services: ?@import("context.zig").HostServices = null
+metacodes-core.agent_job_registry.SpawnParams.host_run: ?@import("context.zig").HostRunIdentity = null
 metacodes-core.agent_job_registry.SpawnParams.mcp_sessions: []const @import("mcp_session.zig").McpSessionEntry = &.{}
 metacodes-core.agent_job_registry.SpawnParams.worktree: ?@import("isolation.zig").Worktree = null
 metacodes-core.agent_job_registry.SpawnParams.prebuilt_conversation: ?Conversation = null
