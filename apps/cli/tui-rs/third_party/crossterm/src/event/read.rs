@@ -39,6 +39,13 @@ impl InternalEventReader {
         self.source.as_ref().expect("reader source not set").waker()
     }
 
+    pub(crate) fn release_held_escape(&mut self) -> bool {
+        match self.source.as_mut() {
+            Some(source) => source.release_held_escape(),
+            None => false,
+        }
+    }
+
     pub(crate) fn poll<F>(&mut self, timeout: Option<Duration>, filter: &F) -> io::Result<bool>
     where
         F: Filter,

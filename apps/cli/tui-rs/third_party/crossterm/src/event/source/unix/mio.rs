@@ -1,4 +1,8 @@
-use std::{collections::VecDeque, io, time::Duration};
+use std::{
+    collections::VecDeque,
+    io,
+    time::{Duration, Instant},
+};
 
 use mio::{unix::SourceFd, Events, Interest, Poll, Token};
 use signal_hook_mio::v1_0::Signals;
@@ -7,6 +11,7 @@ use signal_hook_mio::v1_0::Signals;
 use crate::event::sys::Waker;
 use crate::event::{
     source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent,
+    KeyCode,
 };
 use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
 
@@ -20,6 +25,8 @@ const WAKE_TOKEN: Token = Token(2);
 // reading on macOS/Linux -> we don't need bigger buffer and 1k of bytes
 // is enough.
 const TTY_BUFFER_SIZE: usize = 1_024;
+
+const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
 
 pub(crate) struct UnixInternalEventSource {
     poll: Poll,
@@ -62,6 +69,26 @@ impl UnixInternalEventSource {
             waker,
         })
     }
+
+    fn input_waiting(&self) -> bool {
+        matches!(rustix::io::ioctl_fionread(&self.tty_fd), Ok(count) if count > 0)
+    }
+
+    fn expire_held_esc(&mut self) -> Option<InternalEvent> {
+        if self.parser.lone_esc_wait()? > Duration::ZERO {
+            return None;
+        }
+        if self.input_waiting() {
+            if let Ok(read_count @ 1..) = self.tty_fd.read(&mut self.tty_buffer) {
+                self.parser.advance(
+                    &self.tty_buffer[..read_count],
+                    read_count == TTY_BUFFER_SIZE,
+                );
+                return self.parser.next();
+            }
+        }
+        self.parser.flush_lone_esc()
+    }
 }
 
 impl EventSource for UnixInternalEventSource {
@@ -69,11 +96,18 @@ impl EventSource for UnixInternalEventSource {
         if let Some(event) = self.parser.next() {
             return Ok(Some(event));
         }
+        if let Some(event) = self.expire_held_esc() {
+            return Ok(Some(event));
+        }
 
         let timeout = PollTimeout::new(timeout);
 
         loop {
-            if let Err(e) = self.poll.poll(&mut self.events, timeout.leftover()) {
+            let wait = match (self.parser.lone_esc_wait(), timeout.leftover()) {
+                (Some(esc), Some(left)) => Some(esc.min(left)),
+                (esc, left) => esc.or(left),
+            };
+            if let Err(e) = self.poll.poll(&mut self.events, wait) {
                 // Mio will throw an interrupted error in case of cursor position retrieval. We need to retry until it succeeds.
                 // Previous versions of Mio (< 0.7) would automatically retry the poll call if it was interrupted (if EINTR was returned).
                 // https://docs.rs/mio/0.7.0/mio/struct.Poll.html#notes
@@ -85,8 +119,13 @@ impl EventSource for UnixInternalEventSource {
             };
 
             if self.events.is_empty() {
-                // No readiness events = timeout
-                return Ok(None);
+                if let Some(event) = self.expire_held_esc() {
+                    return Ok(Some(event));
+                }
+                if timeout.elapsed() {
+                    return Ok(None);
+                }
+                continue;
             }
 
             for token in self.events.iter().map(|x| x.token()) {
@@ -94,13 +133,18 @@ impl EventSource for UnixInternalEventSource {
                     TTY_TOKEN => {
                         loop {
                             match self.tty_fd.read(&mut self.tty_buffer) {
-                                Ok(read_count) => {
-                                    if read_count > 0 {
-                                        self.parser.advance(
-                                            &self.tty_buffer[..read_count],
-                                            read_count == TTY_BUFFER_SIZE,
-                                        );
+                                Ok(0) => {
+                                    self.parser.flush_held_esc();
+                                    if let Some(event) = self.parser.next() {
+                                        return Ok(Some(event));
                                     }
+                                    break;
+                                }
+                                Ok(read_count) => {
+                                    self.parser.advance(
+                                        &self.tty_buffer[..read_count],
+                                        read_count == TTY_BUFFER_SIZE,
+                                    );
                                 }
                                 Err(e) => {
                                     // No more data to read at the moment. We will receive another event
@@ -116,6 +160,9 @@ impl EventSource for UnixInternalEventSource {
 
                             if let Some(event) = self.parser.next() {
                                 return Ok(Some(event));
+                            }
+                            if self.parser.lone_esc_wait().is_some() && !self.input_waiting() {
+                                break;
                             }
                         }
                     }
@@ -152,6 +199,10 @@ impl EventSource for UnixInternalEventSource {
         }
     }
 
+    fn release_held_escape(&mut self) -> bool {
+        self.parser.flush_held_esc()
+    }
+
     #[cfg(feature = "event-stream")]
     fn waker(&self) -> Waker {
         self.waker.clone()
@@ -168,6 +219,7 @@ impl EventSource for UnixInternalEventSource {
 struct Parser {
     buffer: Vec<u8>,
     internal_events: VecDeque<InternalEvent>,
+    lone_esc_since: Option<Instant>,
 }
 
 impl Default for Parser {
@@ -190,16 +242,19 @@ impl Default for Parser {
             // method implementation, all events are consumed before the next TTY_BUFFER
             // is processed -> events pushed.
             internal_events: VecDeque::with_capacity(128),
+            lone_esc_since: None,
         }
     }
 }
 
 impl Parser {
     fn advance(&mut self, buffer: &[u8], more: bool) {
+        if self.lone_esc_since.take().is_some() && !matches!(buffer.first(), Some(b'[' | b'O')) {
+            self.flush_esc();
+        }
         for (idx, byte) in buffer.iter().enumerate() {
-            let more = idx + 1 < buffer.len() || more;
-
             self.buffer.push(*byte);
+            let more = idx + 1 < buffer.len() || more || self.buffer == b"\x1B";
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
@@ -217,6 +272,36 @@ impl Parser {
                 }
             }
         }
+        if self.buffer == b"\x1B" {
+            self.lone_esc_since = Some(Instant::now());
+        }
+    }
+
+    fn lone_esc_wait(&self) -> Option<Duration> {
+        self.lone_esc_since
+            .map(|since| LONE_ESC_WAIT.saturating_sub(since.elapsed()))
+    }
+
+    fn flush_lone_esc(&mut self) -> Option<InternalEvent> {
+        if self.lone_esc_wait()? > Duration::ZERO {
+            return None;
+        }
+        self.flush_held_esc();
+        self.internal_events.pop_front()
+    }
+
+    fn flush_held_esc(&mut self) -> bool {
+        let held = self.lone_esc_since.take().is_some();
+        if held {
+            self.flush_esc();
+        }
+        held
+    }
+
+    fn flush_esc(&mut self) {
+        self.buffer.clear();
+        self.internal_events
+            .push_back(InternalEvent::Event(Event::Key(KeyCode::Esc.into())));
     }
 }
 
@@ -225,5 +310,164 @@ impl Iterator for Parser {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.internal_events.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Write,
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
+
+    use super::{Parser, UnixInternalEventSource, LONE_ESC_WAIT};
+    use crate::event::{
+        source::EventSource, Event, InternalEvent, KeyCode, KeyEvent, KeyModifiers,
+    };
+    use crate::terminal::sys::file_descriptor::FileDesc;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> InternalEvent {
+        InternalEvent::Event(Event::Key(KeyEvent::new(code, modifiers)))
+    }
+
+    fn plain(code: KeyCode) -> InternalEvent {
+        key(code, KeyModifiers::NONE)
+    }
+
+    fn after_lone_esc(chunk: &[u8]) -> Vec<InternalEvent> {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B", false);
+        assert_eq!(parser.next(), None);
+        parser.advance(chunk, false);
+        parser.collect()
+    }
+
+    #[test]
+    fn a_held_esc_joins_a_csi_or_ss3_sequence_that_follows_in_time() {
+        assert_eq!(after_lone_esc(b"[A"), [plain(KeyCode::Up)]);
+        assert_eq!(after_lone_esc(b"OA"), [plain(KeyCode::Up)]);
+    }
+
+    #[test]
+    fn a_held_esc_is_esc_before_any_other_byte() {
+        assert_eq!(
+            after_lone_esc(b"\r"),
+            [plain(KeyCode::Esc), plain(KeyCode::Enter)]
+        );
+        assert_eq!(
+            after_lone_esc(b"y"),
+            [plain(KeyCode::Esc), plain(KeyCode::Char('y'))]
+        );
+        assert_eq!(
+            after_lone_esc(b"\x7F"),
+            [plain(KeyCode::Esc), plain(KeyCode::Backspace)]
+        );
+        assert_eq!(
+            after_lone_esc(b"\x1B[A"),
+            [plain(KeyCode::Esc), plain(KeyCode::Up)]
+        );
+    }
+
+    #[test]
+    fn a_held_esc_past_its_wait_is_flushed_without_more_input() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B", false);
+        assert_eq!(parser.flush_lone_esc(), None);
+        parser.lone_esc_since = Instant::now().checked_sub(LONE_ESC_WAIT);
+        assert_eq!(parser.flush_lone_esc(), Some(plain(KeyCode::Esc)));
+        assert_eq!(parser.lone_esc_wait(), None);
+        parser.advance(b"[A", false);
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            [
+                plain(KeyCode::Char('[')),
+                key(KeyCode::Char('A'), KeyModifiers::SHIFT)
+            ]
+        );
+    }
+
+    #[test]
+    fn esc_and_a_letter_in_one_read_stay_alt_with_that_letter() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1Bb", false);
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            [key(KeyCode::Char('b'), KeyModifiers::ALT)]
+        );
+    }
+
+    fn source_with_peer() -> (UnixInternalEventSource, UnixStream) {
+        let (ours, peer) = UnixStream::pair().unwrap();
+        let source =
+            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(ours.into())).unwrap();
+        (source, peer)
+    }
+
+    fn hold_esc(source: &mut UnixInternalEventSource, peer: &mut UnixStream) {
+        peer.write_all(b"\x1B").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        assert!(source.parser.lone_esc_wait().is_some());
+    }
+
+    fn expire(source: &mut UnixInternalEventSource) {
+        source.parser.lone_esc_since = Instant::now().checked_sub(LONE_ESC_WAIT);
+    }
+
+    fn next(source: &mut UnixInternalEventSource) -> Option<InternalEvent> {
+        source.try_read(Some(Duration::from_millis(200))).unwrap()
+    }
+
+    fn bracket_then_shift_a() -> [Option<InternalEvent>; 2] {
+        [
+            Some(plain(KeyCode::Char('['))),
+            Some(key(KeyCode::Char('A'), KeyModifiers::SHIFT)),
+        ]
+    }
+
+    #[test]
+    fn a_held_esc_past_its_wait_joins_a_sequence_that_already_arrived() {
+        let (mut source, mut peer) = source_with_peer();
+        hold_esc(&mut source, &mut peer);
+        peer.write_all(b"[A").unwrap();
+        expire(&mut source);
+        assert_eq!(
+            source.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(plain(KeyCode::Up))
+        );
+    }
+
+    #[test]
+    fn a_held_esc_past_its_wait_with_nothing_arrived_is_esc_and_joins_nothing_later() {
+        let (mut source, mut peer) = source_with_peer();
+        hold_esc(&mut source, &mut peer);
+        expire(&mut source);
+        assert_eq!(
+            source.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(plain(KeyCode::Esc))
+        );
+        peer.write_all(b"[A").unwrap();
+        assert_eq!(
+            [next(&mut source), next(&mut source)],
+            bracket_then_shift_a()
+        );
+    }
+
+    #[test]
+    fn a_held_esc_released_before_a_pause_never_joins_what_follows() {
+        let (mut source, mut peer) = source_with_peer();
+        hold_esc(&mut source, &mut peer);
+        assert!(source.release_held_escape());
+        assert!(!source.release_held_escape());
+        assert_eq!(source.parser.lone_esc_wait(), None);
+        peer.write_all(b"[A").unwrap();
+        assert_eq!(next(&mut source), Some(plain(KeyCode::Esc)));
+        assert_eq!(
+            [next(&mut source), next(&mut source)],
+            bracket_then_shift_a()
+        );
     }
 }
