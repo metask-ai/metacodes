@@ -58,23 +58,23 @@ fn unknown_command_suggests_the_closest_name_within_two_edits() {
 
     let mut d = driver("");
     type_and_enter(&mut d, "/clera now");
+    type_and_enter(&mut d, "/nothinglikeit");
     assert_eq!(
-        last(&d),
-        (
-            CellKind::WarnMark,
-            "Unknown command: /clera. Did you mean /clear?".into()
-        )
+        texts(&d, CellKind::WarnMark),
+        vec![
+            "/clera is not a registered command or skill, so it was sent as a message. Did you mean /clear?".to_string(),
+            "/nothinglikeit is not a registered command or skill, so it was sent as a message.".to_string(),
+        ]
     );
     let rows = d.rows();
     assert!(
         rows.iter()
-            .any(|r| r == "⏺ Unknown command: /clera. Did you mean /clear?"),
+            .any(|r| r.starts_with("⏺ /clera is not a registered command or skill")),
         "{rows:#?}"
     );
-    type_and_enter(&mut d, "/nothinglikeit");
     assert_eq!(
-        last(&d),
-        (CellKind::WarnMark, "Unknown command: /nothinglikeit".into())
+        d.kernel.inputs,
+        vec!["/clera now".to_string(), "/nothinglikeit".to_string()]
     );
 }
 
@@ -139,15 +139,19 @@ fn input_not_adopted_before_the_run_ends_becomes_the_next_run_joined_by_blank_li
 }
 
 #[test]
-fn steerable_matches_the_zig_intent_parser() {
+fn steerable_holds_back_only_registered_commands_and_skills() {
     use metacodes_tui::app::steerable;
-    assert!(steerable("fix it"));
-    assert!(steerable("/"));
-    assert!(steerable("   "));
-    assert!(!steerable("/model x"));
-    assert!(!steerable("!ls"));
-    assert!(!steerable("exit"));
-    assert!(!steerable(" ? "));
+    let registered = |name: &str| name == "model" || name == "部署";
+    assert!(steerable("fix it", registered));
+    assert!(steerable("/", registered));
+    assert!(steerable("   ", registered));
+    assert!(!steerable("/model x", registered));
+    assert!(!steerable("/部署 prod", registered));
+    assert!(steerable("/modle x", registered));
+    assert!(steerable(CHINESE_LINE, registered));
+    assert!(!steerable("!ls", registered));
+    assert!(!steerable("exit", registered));
+    assert!(!steerable(" ? ", registered));
 }
 
 #[test]
@@ -310,9 +314,10 @@ fn esc_closes_the_menu_keeps_the_draft_and_the_next_edit_reopens_it() {
     assert!(d.state.above_box_notice().is_none());
     d.event(key(KeyCode::Enter));
     assert_eq!(
-        last(&d),
-        (CellKind::WarnMark, "Unknown command: /co".into())
+        texts(&d, CellKind::WarnMark),
+        vec!["/co is not a registered command or skill, so it was sent as a message.".to_string()]
     );
+    assert_eq!(d.kernel.inputs, vec!["/co".to_string()]);
     typed(&mut d, "/co");
     d.event(key(KeyCode::Esc));
     typed(&mut d, "s");
@@ -366,7 +371,8 @@ fn menus_open_while_a_reply_streams_and_tab_completes() {
 #[test]
 fn unknown_command_suggestions_cover_the_whole_zig_table() {
     assert_eq!(closest_command("/hlep", 0).as_deref(), Some("/help"));
-    assert_eq!(closest_command("/modle", 0).as_deref(), Some("/mode"));
+    assert_eq!(closest_command("/modle", 0).as_deref(), Some("/model"));
+    assert_eq!(closest_command("/mdoe", 0).as_deref(), Some("/mode"));
     assert_eq!(closest_command("/alais", 0), None);
 }
 
@@ -1499,4 +1505,140 @@ fn page_keys_while_a_slash_menu_is_open_do_not_scroll_the_conversation() {
     assert_eq!(d.state.transcript.top_index(80, 10), before);
     assert_eq!(d.state.composer.text(), "/");
     assert!(!d.state.slash_menu().is_empty());
+}
+
+const CHINESE_LINE: &str = "/你帮我查看一下这个电脑上有什么skill";
+
+#[test]
+fn an_unregistered_chinese_slash_line_goes_to_the_model_verbatim_with_a_local_hint() {
+    let mut d = driver("");
+    type_and_enter(&mut d, CHINESE_LINE);
+    assert_eq!(d.kernel.inputs, vec![CHINESE_LINE.to_string()]);
+    let tail: Vec<(CellKind, String)> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .take(2)
+        .rev()
+        .map(|c| (c.kind, c.text.clone()))
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            (CellKind::User, CHINESE_LINE.to_string()),
+            (
+                CellKind::WarnMark,
+                format!(
+                    "{CHINESE_LINE} is not a registered command or skill, so it was sent as a message."
+                )
+            ),
+        ]
+    );
+    assert_eq!(d.state.history.last().unwrap(), CHINESE_LINE);
+}
+
+#[test]
+fn an_unregistered_english_slash_line_goes_to_the_model_and_the_hint_names_the_closest_command() {
+    let mut d = driver("");
+    type_and_enter(&mut d, "/modle hello");
+    assert_eq!(d.kernel.inputs, vec!["/modle hello".to_string()]);
+    assert_eq!(texts(&d, CellKind::User), vec!["/modle hello".to_string()]);
+    assert_eq!(
+        texts(&d, CellKind::WarnMark),
+        vec!["/modle is not a registered command or skill, so it was sent as a message. Did you mean /model?".to_string()]
+    );
+    assert!(
+        texts(&d, CellKind::WarnMark)
+            .iter()
+            .all(|t| !d.kernel.inputs.concat().contains(t))
+    );
+}
+
+#[test]
+fn a_registered_command_still_runs_and_reaches_no_model() {
+    let mut d = driver("");
+    type_and_enter(&mut d, "/model");
+    assert!(d.state.picker.is_some());
+    assert!(d.kernel.inputs.is_empty());
+    assert!(texts(&d, CellKind::WarnMark).is_empty());
+}
+
+#[test]
+fn a_lone_slash_is_still_sent_as_a_message_without_a_hint() {
+    let mut d = driver("");
+    let fx = metacodes_tui::app::submit(&mut d.state, "/".into());
+    d.apply_effects(fx);
+    assert_eq!(d.kernel.inputs, vec!["/".to_string()]);
+    assert_eq!(texts(&d, CellKind::User), vec!["/".to_string()]);
+    assert!(texts(&d, CellKind::WarnMark).is_empty());
+}
+
+#[test]
+fn an_unregistered_slash_line_without_a_model_is_refused_and_not_sent() {
+    let mut d = driver("");
+    d.state.info.unbound = Some("No model is set up.".into());
+    type_and_enter(&mut d, "/modle hello");
+    assert!(d.kernel.inputs.is_empty());
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDanger, "No model is set up.".into())
+    );
+    assert_eq!(texts(&d, CellKind::User), vec!["/modle hello".to_string()]);
+    assert!(texts(&d, CellKind::WarnMark).is_empty());
+}
+
+#[test]
+fn an_unregistered_slash_line_typed_during_a_reply_is_steered_like_text_and_hinted_when_adopted() {
+    let mut d = driver("user q\nassistant a\nadopt\nassistant b\nend\n");
+    d.advance(2);
+    type_and_enter(&mut d, "/modle hello");
+    assert_eq!(d.state.queued.len(), 1);
+    assert!(d.state.queued[0].sent);
+    assert_eq!(d.kernel.submitted, vec![(1, "/modle hello".to_string())]);
+    assert!(texts(&d, CellKind::WarnMark).is_empty());
+
+    d.advance(1);
+    assert!(d.state.queued.is_empty());
+    let tail: Vec<(CellKind, String)> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .take(2)
+        .rev()
+        .map(|c| (c.kind, c.text.clone()))
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            (CellKind::User, "/modle hello".to_string()),
+            (
+                CellKind::WarnMark,
+                "/modle is not a registered command or skill, so it was sent as a message. Did you mean /model?".to_string()
+            ),
+        ]
+    );
+    assert_eq!(d.state.history.last().unwrap(), "/modle hello");
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    assert_eq!(d.kernel.inputs, vec!["q".to_string()]);
+}
+
+#[test]
+fn a_multi_line_unregistered_slash_line_is_hinted_by_the_name_on_its_first_line() {
+    let mut d = driver("");
+    type_and_enter(&mut d, "/modle\nhello");
+    type_and_enter(&mut d, "/model\nhello");
+    assert_eq!(
+        d.kernel.inputs,
+        vec!["/modle\nhello".to_string(), "/model\nhello".to_string()]
+    );
+    assert_eq!(
+        texts(&d, CellKind::WarnMark),
+        vec!["/modle is not a registered command or skill, so it was sent as a message. Did you mean /model?".to_string()]
+    );
+    assert!(d.state.picker.is_none());
 }

@@ -193,7 +193,7 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
     }
     assert_eq!(during_reply(&d.state, "exit"), Some(AfterReply));
     assert_eq!(during_reply(&d.state, "?"), Some(Now));
-    assert_eq!(during_reply(&d.state, "/nosuchcommand"), Some(Now));
+    assert_eq!(during_reply(&d.state, "/nosuchcommand"), None);
     assert_eq!(during_reply(&d.state, "/status extra"), Some(Now));
     assert_eq!(during_reply(&d.state, "fix the tests"), None);
     assert_eq!(during_reply(&d.state, "!ls"), None);
@@ -518,20 +518,18 @@ fn commands_that_start_or_replace_the_turn_wait_for_the_reply() {
 }
 
 #[test]
-fn an_unknown_command_typed_during_a_reply_is_answered_at_once() {
+fn an_unregistered_command_typed_during_a_reply_is_handed_to_the_run_like_text() {
     let mut d = replying(REPLY);
     send(&mut d, "/clera");
-    assert_eq!(
-        texts(&d, CellKind::WarnMark),
-        vec!["Unknown command: /clera. Did you mean /clear?"]
-    );
+    assert!(texts(&d, CellKind::WarnMark).is_empty());
+    assert_eq!(queued(&d), vec!["/clera"]);
+    assert_eq!(d.kernel.submitted, vec![(1, "/clera".to_string())]);
     send(&mut d, "/status now");
     assert_eq!(
         d.state.transcript.cells().last().unwrap().text,
         "/status takes no arguments"
     );
-    assert!(d.state.queued.is_empty());
-    assert!(d.kernel.submitted.is_empty());
+    assert_eq!(queued(&d), vec!["/clera"]);
     assert!(d.state.is_generating());
 }
 
@@ -876,5 +874,64 @@ fn skill_changes_made_at_the_idle_prompt_are_saved_at_once() {
     assert_eq!(
         d.state.transcript.cells().last().unwrap().text,
         "Updated 1 skill override"
+    );
+}
+
+const MODLE_HINT: &str = "/modle is not a registered command or skill, so it was sent as a message. Did you mean /model?";
+const VIMX_HINT: &str = "/vimx is not a registered command or skill, so it was sent as a message.";
+
+#[test]
+fn unregistered_slash_lines_queued_behind_a_held_command_each_get_a_hint() {
+    let mut d = replying(REPLY);
+    d.kernel.compact_report = Some(CompactReport::default());
+    send(&mut d, "/compact");
+    send(&mut d, "/modle a");
+    send(&mut d, "/vimx\nmore");
+    assert_eq!(queued(&d), vec!["/compact", "/modle a", "/vimx\nmore"]);
+    assert!(d.kernel.submitted.is_empty());
+    assert!(texts(&d, CellKind::WarnMark).is_empty());
+    d.advance(2);
+    assert_eq!(session_calls(&d), vec![Call::Compact]);
+    d.event(Event::Tick);
+    assert!(d.state.queued.is_empty());
+    let joined = "/modle a\n\n/vimx\nmore";
+    assert_eq!(d.kernel.inputs.last().unwrap(), joined);
+    assert_eq!(texts(&d, CellKind::User).last().unwrap(), joined);
+    assert_eq!(texts(&d, CellKind::WarnMark), vec![MODLE_HINT, VIMX_HINT]);
+}
+
+#[test]
+fn unregistered_slash_lines_queued_behind_an_unsent_line_each_get_a_hint() {
+    let mut d = replying(REPLY);
+    send(&mut d, "!ls");
+    send(&mut d, "/vimx\nmore");
+    send(&mut d, "hello");
+    send(&mut d, "/modle a");
+    assert!(d.state.queued.iter().all(|q| !q.sent));
+    assert!(d.kernel.submitted.is_empty());
+    d.advance(2);
+    assert_eq!(d.kernel.shell, vec!["ls".to_string()]);
+    assert!(texts(&d, CellKind::WarnMark).is_empty());
+    d.event(Event::Tick);
+    assert!(d.state.queued.is_empty());
+    let joined = "/vimx\nmore\n\nhello\n\n/modle a";
+    assert_eq!(d.kernel.inputs.last().unwrap(), joined);
+    let tail: Vec<(CellKind, String)> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .take(3)
+        .rev()
+        .map(|c| (c.kind, c.text.clone()))
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            (CellKind::User, joined.to_string()),
+            (CellKind::WarnMark, VIMX_HINT.to_string()),
+            (CellKind::WarnMark, MODLE_HINT.to_string()),
+        ]
     );
 }
