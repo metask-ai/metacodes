@@ -241,7 +241,7 @@ fn a_listing_without_the_wakeup_mark_or_with_two_wakeups_is_refused() {
 #[test]
 fn loop_continuation_waits_while_a_wakeup_is_scheduled() {
     let mut d = driver(
-        "assistant step\nend\nawait-input\nassistant step\nend\nawait-input\nassistant step\nend\n",
+        "assistant step\nend\nawait-input\nassistant step\nend\nawait-input\nassistant step\nend\nawait-input\nassistant step\nend\n",
     );
     send(&mut d, "/goal set Ship");
     send(&mut d, "/goal run 3");
@@ -267,6 +267,20 @@ fn loop_continuation_waits_while_a_wakeup_is_scheduled() {
     assert_eq!(continuations(&d), 2);
     assert!(d.state.is_generating());
     assert_eq!(d.state.loop_remaining, Some(1));
+    d.advance(2);
+    assert_eq!(continuations(&d), 3);
+    assert_eq!(d.state.loop_remaining, Some(0));
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    assert_eq!(continuations(&d), 3);
+    assert_eq!(d.state.loop_remaining, None);
+    assert_eq!(
+        cells(&d).last().unwrap(),
+        &(
+            CellKind::ResultDim,
+            "[loop continuation stopped: limit reached]".to_string()
+        )
+    );
 }
 
 fn continuations(d: &Driver) -> usize {
