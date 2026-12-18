@@ -487,6 +487,7 @@ pub struct UiState {
     pub offer_in_use: Option<String>,
     pub help_dialog: Option<help::HelpDialog>,
     pub skills_dialog: Option<skills::SkillsDialog>,
+    pub resume_picker: Option<sessions::Picker>,
     pub login_dialog: Option<login::LoginDialog>,
     pub metask_dialog: Option<metask::MetaskDialog>,
     pub metask_kept: Option<metask::KeptBox>,
@@ -601,6 +602,7 @@ impl UiState {
             offer_in_use: None,
             help_dialog: None,
             skills_dialog: None,
+            resume_picker: None,
             login_dialog: None,
             metask_dialog: None,
             metask_kept: None,
@@ -965,6 +967,9 @@ impl UiState {
         if self.skills_dialog.is_some() {
             return OverlaySignature::Skills;
         }
+        if let Some(picker) = &self.resume_picker {
+            return OverlaySignature::Resume(picker.sessions.len());
+        }
         if self.teamwork.as_ref().is_some_and(|p| p.shows_dialog()) {
             return OverlaySignature::Teamwork;
         }
@@ -1044,6 +1049,7 @@ enum OverlaySignature {
         offers: usize,
     },
     Skills,
+    Resume(usize),
     Teamwork,
     Picker {
         status: model_picker::Status,
@@ -1227,7 +1233,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 if !dialog.paste(&text) {
                     state.gate.close(now);
                 }
-            } else if state.help_dialog.is_some() {
+            } else if state.help_dialog.is_some() || state.resume_picker.is_some() {
             } else if let Some(dialog) = &mut state.login_dialog {
                 let action = dialog.paste(&text);
                 calls::scrub(&mut text);
@@ -2279,6 +2285,7 @@ fn takes_queued(state: &UiState) -> bool {
         && state.picker.is_none()
         && state.help_dialog.is_none()
         && state.skills_dialog.is_none()
+        && state.resume_picker.is_none()
         && state.login_dialog.is_none()
         && state.metask_dialog.is_none()
         && state.metask_kept.is_none()
@@ -3367,6 +3374,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         && key.code == KeyCode::Char('x')
         && state.help_dialog.is_none()
         && state.skills_dialog.is_none()
+        && state.resume_picker.is_none()
         && state.login_dialog.is_none()
         && state.metask_dialog.is_none()
         && state.metask_kept.is_none()
@@ -3418,6 +3426,9 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             skills::Step::Redraw => vec![Effect::Redraw],
             skills::Step::Done => reports::close_skills(state),
         };
+    }
+    if state.resume_picker.is_some() {
+        return sessions::key(state, key);
     }
     if let Some(fx) = teamwork::key(state, key) {
         return fx;

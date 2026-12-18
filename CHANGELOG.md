@@ -68,6 +68,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`/resume` without an argument opens a session picker in
+  `metacodes-tui`:** instead of printing a numbered list to retype, it shows
+  the saved sessions of the directory, newest first, each with its title or
+  first prompt, how long ago it was last used and its model. `↑`/`↓` and
+  `Enter` resume the selected session, `Esc` closes the picker, and an empty
+  directory says `No previous sessions in this project.` A session picked
+  during a reply is resumed when the reply ends. Piped input and `TERM=dumb`
+  still print the list, now with each session's age. `/resume <id>` and
+  `/resume <N>` are unchanged.
+
 - **`metacodes-tui` continues a line only on a typed `\` at its end:** Enter
   right after a `\` you typed at the end of a line still starts a new line
   and drops the `\`, but a `\` in the middle of a line, as in `C:\dir` with

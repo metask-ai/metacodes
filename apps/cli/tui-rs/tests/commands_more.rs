@@ -1266,25 +1266,16 @@ fn commands_this_interface_does_not_list_go_to_the_model_with_a_hint() {
 }
 
 #[test]
-fn resume_lists_at_most_ten_sessions() {
+fn resume_lists_at_most_ten_sessions_without_a_terminal() {
     let mut d = driver("");
     let sessions: Vec<serde_json::Value> = (1..=12)
         .map(|i| serde_json::json!({"session_id": format!("s-{i:02}"), "title": format!("t{i}")}))
         .collect();
     let json = serde_json::json!({ "sessions": sessions }).to_string();
     metacodes_tui::app::sessions::listed(&mut d.state, "", &json);
-    let cell = d.state.transcript.cells().last().unwrap();
-    let text: String = cell
-        .lines
-        .iter()
-        .map(|l| {
-            l.spans
-                .iter()
-                .map(|s| s.content.to_string())
-                .collect::<String>()
-                + "\n"
-        })
-        .collect();
+    let picker = d.state.resume_picker.as_ref().expect("picker");
+    assert_eq!(picker.sessions.len(), 12);
+    let text = metacodes_tui::app::sessions::report(picker);
     assert!(text.contains("10) "), "{text}");
     assert!(!text.contains("11) "), "{text}");
 }
