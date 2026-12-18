@@ -1544,3 +1544,34 @@ fn a_fast_ascii_and_cjk_line_ending_in_enter_submits_it_in_order() {
     assert_eq!(d.kernel.inputs, vec!["a你好".to_string()]);
     assert_eq!(d.state.composer.text(), "");
 }
+
+#[test]
+fn a_fast_all_chinese_multiline_paste_longer_than_the_idle_timeout_submits_nothing() {
+    let source: Vec<char> = "中文多行粘贴测试内容".chars().cycle().take(120).collect();
+    for len in 1..=source.len() {
+        let line: String = source[..len].iter().collect();
+        let pasted = format!("{line}\r{line}\r{line}");
+        let mut d = driver("");
+        console_records(&mut d, &pasted, std::time::Duration::from_micros(500));
+        settle_burst(&mut d);
+        assert_eq!(
+            d.state.composer.text(),
+            format!("{line}\n{line}\n{line}"),
+            "{len}"
+        );
+        assert!(texts(&d, CellKind::User).is_empty(), "{len}");
+        assert!(d.kernel.inputs.is_empty(), "{len}");
+    }
+}
+
+#[test]
+fn a_fast_ascii_and_cjk_stream_typed_mid_draft_lands_at_the_cursor_in_order() {
+    let mut d = driver("");
+    console_records(&mut d, "前后", std::time::Duration::from_millis(50));
+    settle_burst(&mut d);
+    d.event(key(KeyCode::Left));
+    console_records(&mut d, "a你好", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "前a你好后");
+    assert!(texts(&d, CellKind::User).is_empty());
+}

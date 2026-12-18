@@ -17,8 +17,10 @@ status, compatibility boundaries, and entry points are defined by
   an input method committing several characters or a terminal that delivers
   a paste as keys, `/你好` used to land in the prompt as `你好/` and `a你好` as
   `你好a`, and Enter sent the reordered text. The held first ASCII character
-  is now placed before the non-ASCII character that follows it; paste-burst
-  detection, including Enter inside a paste, is unchanged.
+  is now placed before the non-ASCII character that follows it. A fast
+  multi-line paste whose lines are Chinese no longer submits part of itself:
+  the Enter that ended a line could arrive after the paste had already been
+  flushed and send the lines before it to the model.
 
 ## 0.18.2 — 2026-12-16
 

@@ -435,6 +435,7 @@ impl PasteBurst {
     /// Returns true when the char was captured into the existing burst, false otherwise.
     pub fn try_append_char_if_active(&mut self, ch: char, now: Instant) -> bool {
         if self.active || !self.buffer.is_empty() {
+            self.note_plain_char(now);
             self.append_char_to_buffer(ch, now);
             true
         } else {
