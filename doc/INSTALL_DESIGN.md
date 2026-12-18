@@ -167,11 +167,16 @@ run from an extracted release unit or one staged from source (`release:verify`):
 Before it writes anything the installer stops this install's TinyKG service
 (`update.stopServices`, as `metacodes update` does): on Windows `tinykgd.exe`
 keeps running after the last window closes (#1241) and would hold its file.
-A file the installer still cannot replace ends the install with
-`ReplaceRefused` and a plain hint instead of a bare `AccessDenied`: on
-Windows that is a metacodes session still running from the install, or a
-service that would not stop, and the hint asks to close every metacodes
-window and run the installer again.
+A file the installer still cannot replace or remove ends the install with
+`ReplaceRefused` and a plain hint instead of a bare `AccessDenied`,
+`FileBusy` or `Unexpected`. Each file is copied beside its destination and
+then renamed over it through `platform.fs.replaceFile`, which reports a
+Windows sharing or lock violation (another handle holds the file without
+delete sharing) as `InUse` and a denied access as `AccessDenied`; Zig's own
+rename reports the sharing violation only as `Unexpected`. On Windows that
+is a metacodes session still running from the install, or a service that
+would not stop, and the hint asks to close every metacodes window and run
+the installer again.
 
 What it prints depends on who installs. A release install (no `--checkout`
 in its record) is for everyday users: it prints `metacodes <version> is

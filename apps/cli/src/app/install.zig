@@ -284,18 +284,12 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         const destination = try std.fs.path.join(arena, &.{ prefix, file.path });
         if (!in_place) {
             const source = try std.fs.path.join(arena, &.{ source_root, file.path });
-            cwd.copyFile(source, cwd, destination, io, .{ .make_path = true }) catch |err| return replaceError(err);
+            try placeFile(arena, io, source, destination);
         }
         try expectDigest(arena, io, destination, file.sha256);
     }
     if (!in_place) {
-        cwd.copyFile(
-            try std.fs.path.join(arena, &.{ source_root, "manifest.json" }),
-            cwd,
-            try std.fs.path.join(arena, &.{ prefix, "manifest.json" }),
-            io,
-            .{},
-        ) catch |err| return replaceError(err);
+        try placeFile(arena, io, try std.fs.path.join(arena, &.{ source_root, "manifest.json" }), try std.fs.path.join(arena, &.{ prefix, "manifest.json" }));
     }
     if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, detail_log);
     try detail_log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
@@ -367,10 +361,42 @@ fn recoverOrphanedState(arena: std.mem.Allocator, io: std.Io, legacy_root: []con
     return report;
 }
 
+fn placeFile(arena: std.mem.Allocator, io: std.Io, source: []const u8, destination: []const u8) !void {
+    const pfs = @import("platform").fs;
+    const cwd = std.Io.Dir.cwd();
+    const staged = try std.fmt.allocPrintSentinel(arena, "{s}.metacodes-new", .{destination}, 0);
+    cwd.copyFile(source, cwd, staged, io, .{ .make_path = true }) catch |err| return replaceError(err);
+    pfs.replaceFile(staged.ptr, (try arena.dupeZ(u8, destination)).ptr) catch |err| {
+        cwd.deleteFile(io, staged) catch {};
+        return replaceError(err);
+    };
+}
+
 fn replaceError(err: anyerror) anyerror {
     return switch (err) {
-        error.AccessDenied, error.PermissionDenied => error.ReplaceRefused,
+        error.AccessDenied, error.PermissionDenied, error.InUse, error.FileBusy => error.ReplaceRefused,
         else => err,
+    };
+}
+
+pub fn failureHint(err: anyerror) []const u8 {
+    return switch (err) {
+        error.NotAReleaseUnit => "run `metacodes install` from an unpacked release archive, or stage one from source: `zig build kernels:stage --prefix <u>` then `zig build release:verify -Drelease-layout=true --prefix <u> $(python3 scripts/kernel_pins.py <u>)`",
+        error.UnsupportedManifest => "the unit's manifest.json is not a metacodes-cli schema 2 release manifest",
+        error.PrefixOccupied => "the prefix holds files that are not a metacodes install; choose another or pass --force",
+        error.DifferentVersionInstalled => "another metacodes version is installed there; pass --upgrade to replace it (its state is kept), or choose another prefix",
+        error.NewerVersionInstalled => "a newer metacodes version is installed there (above); pass --allow-downgrade to replace it with this older one (install.sh --allow-downgrade, install.ps1 -AllowDowngrade), or choose another prefix",
+        error.DigestMismatch => "a file does not match the release manifest; the unit is damaged",
+        error.InvalidSdkBundle => "--sdk must name an unpacked AgentCore bundle (its manifest.json says \"agentcore\")",
+        error.LinkOccupied => "the launcher name is taken by something else; pass --link-name or --force",
+        error.LinkOwnedByAnotherInstall => "that launcher belongs to another metacodes install (above). Update that install instead (a development install: scripts/install.sh --dev from its checkout; a release: --prefix <its prefix>), install this one beside it with --link-name <another name>, or pass --force to point the launcher here",
+        error.NoHomeDirectory => "--shared-state needs an absolute home directory; set HOME (or USERPROFILE on Windows) or pass --state-dir",
+        error.SelfCheckFailed => "the installed metacodes failed its self-check (details above); run the installer again, and if it fails again, report it with those details",
+        error.ReplaceRefused => if (is_windows)
+            "metacodes is still running from this install, so its files cannot be replaced; close every metacodes window and run the installer again, and if it still fails, restart Windows first"
+        else
+            "a file in the install folder could not be replaced; make sure you may write to it, then run the installer again",
+        else => "",
     };
 }
 
@@ -833,7 +859,7 @@ fn removeDropped(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, old: 
         const path = try std.fs.path.join(arena, &.{ prefix, file.path });
         cwd.deleteFile(io, path) catch |err| switch (err) {
             error.FileNotFound => continue,
-            else => return err,
+            else => return replaceError(err),
         };
         try log.print("removed {s} (not part of this version)\n", .{file.path});
     }
