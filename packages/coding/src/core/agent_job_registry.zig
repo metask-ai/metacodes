@@ -38,6 +38,7 @@ const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const util_time = @import("metacodes-base").util.time;
 const utf8 = @import("metacodes-base").util.utf8;
 const log = @import("metacodes-base").util.log;
+const secure = @import("metacodes-base").util.secure;
 const AgentSet = @import("../agents/set.zig").AgentSet;
 const DynRegistry = @import("../tools/dynamic.zig").DynRegistry;
 const SkillSet = @import("../skills/skill.zig").SkillSet;
@@ -471,6 +472,7 @@ pub const AgentJobRegistry = struct {
     base_url: ?[]u8,
     web_search_url: ?[]u8 = null,
     web_search_model: ?[]u8 = null,
+    web_search_backend: ?WebSearchBackend = null,
     model: []u8,
     /// P0.5:parent 的 provider 协议 → per-job provider 据此造对应具体 client(子继承父 provider)。
     provider_kind: types_mod.ProviderKind = .anthropic,
@@ -523,6 +525,41 @@ pub const AgentJobRegistry = struct {
         ask_host_off_run_thread: bool = true,
     };
 
+    const WebSearchBackend = struct {
+        secret: ?[]u8,
+        auth_scheme: ?@import("metacodes-ai").provider.credential.AuthScheme,
+        follows_model: bool,
+    };
+
+    const WebSearchCopy = struct {
+        url: ?[]u8 = null,
+        model: ?[]u8 = null,
+        backend: ?WebSearchBackend = null,
+
+        fn init(allocator: std.mem.Allocator, route: ?types_mod.WebSearchRoute) error{OutOfMemory}!WebSearchCopy {
+            const search = route orelse return .{};
+            const url = try allocator.dupe(u8, search.url);
+            errdefer allocator.free(url);
+            const model = try allocator.dupe(u8, search.model);
+            errdefer allocator.free(model);
+            const backend: ?WebSearchBackend = switch (search.source) {
+                .same_offer => null,
+                .backend => |backend| .{
+                    .secret = if (backend.api_key) |key| try allocator.dupe(u8, key) else null,
+                    .auth_scheme = backend.auth_scheme,
+                    .follows_model = backend.follows_model,
+                },
+            };
+            return .{ .url = url, .model = model, .backend = backend };
+        }
+
+        fn deinit(self: WebSearchCopy, allocator: std.mem.Allocator) void {
+            if (self.url) |url| allocator.free(url);
+            if (self.model) |name| allocator.free(name);
+            if (self.backend) |backend| if (backend.secret) |key| secure.free(allocator, key);
+        }
+    };
+
     const ProviderRoute = struct {
         provider_kind: types_mod.ProviderKind,
         credential: credential_mod.Credential,
@@ -552,10 +589,7 @@ pub const AgentJobRegistry = struct {
         errdefer registry.deinit();
         if (route.limits) |limits| try registry.installLimits(limits);
         try registry.installRequestOverrides(route.request_overrides);
-        if (endpoint.web_search) |search| {
-            registry.web_search_url = try registry.allocator.dupe(u8, search.url);
-            registry.web_search_model = try registry.allocator.dupe(u8, search.model);
-        }
+        registry.installWebSearch(try WebSearchCopy.init(registry.allocator, endpoint.web_search));
         registry.auth_scheme = endpoint.auth_scheme;
         registry.dialect = endpoint.dialect;
         registry.credential_cell = credentialCell(endpoint.credential);
@@ -678,7 +712,7 @@ pub const AgentJobRegistry = struct {
         self.request_overrides = try cloneOverrides(self.override_strings.allocator(), inherited);
     }
 
-    fn providerRouteLocked(self: *const AgentJobRegistry) ProviderRoute {
+    fn providerRouteLocked(self: *const AgentJobRegistry, model_override: ?[]const u8) ProviderRoute {
         var limits = self.limits;
         if (limits) |*value| value.catalog = if (self.catalog_snapshot) |*catalog| catalog else null;
         return .{
@@ -688,7 +722,7 @@ pub const AgentJobRegistry = struct {
             .base_url = self.base_url,
             .openai_protocol = self.openai_protocol,
             .dialect_resolver = self.dialect_resolver,
-            .options = .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations, .web_search = self.webSearch() },
+            .options = .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations, .web_search = self.webSearch(model_override orelse self.model) },
             .request_overrides = self.request_overrides,
         };
     }
@@ -735,10 +769,8 @@ pub const AgentJobRegistry = struct {
         }
         const url_owned: ?[]u8 = if (endpoint.base_url) |url| try self.allocator.dupe(u8, url) else null;
         errdefer if (url_owned) |url| self.allocator.free(url);
-        const search_url: ?[]u8 = if (endpoint.web_search) |search| try self.allocator.dupe(u8, search.url) else null;
-        errdefer if (search_url) |url| self.allocator.free(url);
-        const search_model: ?[]u8 = if (endpoint.web_search) |search| try self.allocator.dupe(u8, search.model) else null;
-        errdefer if (search_model) |name| self.allocator.free(name);
+        const search = try WebSearchCopy.init(self.allocator, endpoint.web_search);
+        errdefer search.deinit(self.allocator);
         const model_owned = try self.allocator.dupe(u8, endpoint.model);
         errdefer self.allocator.free(model_owned);
 
@@ -750,14 +782,12 @@ pub const AgentJobRegistry = struct {
         defer self.listUnlock();
         const old_key = self.api_key;
         const old_url = self.base_url;
-        const old_search_url = self.web_search_url;
-        const old_search_model = self.web_search_model;
+        const old_search = self.webSearchCopy();
         const old_model = self.model;
         self.api_key = key_owned;
         self.credential_cell = credentialCell(endpoint.credential);
         self.base_url = url_owned;
-        self.web_search_url = search_url;
-        self.web_search_model = search_model;
+        self.installWebSearch(search);
         self.model = model_owned;
         self.provider_kind = endpoint.provider_kind;
         self.openai_protocol = endpoint.openai_protocol;
@@ -767,13 +797,29 @@ pub const AgentJobRegistry = struct {
         @memset(old_key, 0);
         self.allocator.free(old_key);
         if (old_url) |url| self.allocator.free(url);
-        if (old_search_url) |url| self.allocator.free(url);
-        if (old_search_model) |name| self.allocator.free(name);
+        old_search.deinit(self.allocator);
         self.allocator.free(old_model);
     }
 
-    fn webSearch(self: *const AgentJobRegistry) ?types_mod.WebSearchRoute {
-        return .{ .url = self.web_search_url orelse return null, .model = self.web_search_model orelse return null };
+    fn installWebSearch(self: *AgentJobRegistry, search: WebSearchCopy) void {
+        self.web_search_url = search.url;
+        self.web_search_model = search.model;
+        self.web_search_backend = search.backend;
+    }
+
+    fn webSearchCopy(self: *const AgentJobRegistry) WebSearchCopy {
+        return .{ .url = self.web_search_url, .model = self.web_search_model, .backend = self.web_search_backend };
+    }
+
+    fn webSearch(self: *const AgentJobRegistry, model: []const u8) ?types_mod.WebSearchRoute {
+        const url = self.web_search_url orelse return null;
+        const named = self.web_search_model orelse return null;
+        const backend = self.web_search_backend orelse return .{ .url = url, .model = named };
+        return .{
+            .url = url,
+            .model = if (backend.follows_model) model else named,
+            .source = .{ .backend = .{ .api_key = backend.secret, .auth_scheme = backend.auth_scheme, .follows_model = backend.follows_model } },
+        };
     }
 
     fn listLock(self: *AgentJobRegistry) void {
@@ -944,7 +990,7 @@ pub const AgentJobRegistry = struct {
         // construction so setRoute/setApiKey/setModel cannot free or replace
         // these slices mid-call.
         self.listLock();
-        var owned = self.providerRouteLocked().build(self.allocator) catch |err| {
+        var owned = self.providerRouteLocked(p.model_override).build(self.allocator) catch |err| {
             self.listUnlock();
             return err;
         };
@@ -1505,6 +1551,10 @@ pub const AgentJobRegistry = struct {
     /// 堆分配,所有权归调用者)。供同步前台 Task 并发执行时每个 spawn 用独立 provider,避免跨线程
     /// 共享 App 的单例 client。调用者用完 `.deinit()`。P0.5:构造路径 provider-neutral。
     pub fn makeProvider(self: *AgentJobRegistry) !pf.OwnedProvider {
+        return self.makeProviderFor(null);
+    }
+
+    pub fn makeProviderFor(self: *AgentJobRegistry, model_override: ?[]const u8) !pf.OwnedProvider {
         // **线程安全铁律**:makeProvider 造的 Client 会在 **worker 线程**做 HTTP(后台 subagent /
         // TaskBatch 并发 worker),且主线程造它时可能与 App 的 io_runtime worker 线程并发。App 的
         // gpa(self.allocator)非线程安全并发访问会损坏(假 OOM/unreachable → SIGABRT,真机实测)。
@@ -1512,7 +1562,7 @@ pub const AgentJobRegistry = struct {
         self.listLock();
         defer self.listUnlock();
         if (self.closing) return error.RegistryClosed;
-        return self.providerRouteLocked().build(std.heap.c_allocator);
+        return self.providerRouteLocked(model_override).build(std.heap.c_allocator);
     }
 
     fn makeProviderForTool(raw: *anyopaque) anyerror!pf.OwnedProvider {
@@ -1793,8 +1843,7 @@ pub const AgentJobRegistry = struct {
         self.override_strings.deinit();
         self.allocator.free(self.api_key);
         if (self.base_url) |u| self.allocator.free(u);
-        if (self.web_search_url) |u| self.allocator.free(u);
-        if (self.web_search_model) |m| self.allocator.free(m);
+        self.webSearchCopy().deinit(self.allocator);
         self.allocator.free(self.model);
     }
 };
@@ -2387,7 +2436,7 @@ test "AgentJobRegistry builds foreground and background providers from one route
         var foreground = try reg.makeProvider();
         defer foreground.deinit();
         reg.listLock();
-        var background = reg.providerRouteLocked().build(a) catch |err| {
+        var background = reg.providerRouteLocked(null).build(a) catch |err| {
             reg.listUnlock();
             return err;
         };
@@ -2452,4 +2501,60 @@ test "child providers carry the registry's token renewal" {
     const client = child.anthropicClient().?;
     try std.testing.expect(client.token_refresh.pre_send_renewal.?.run == &Fake.renew);
     try std.testing.expect(client.token_refresh.refresh_fn.? == &Fake.refresh);
+}
+
+test "#1551 a Session's search backend reaches every job provider, follows a job's model override when it names no model, and setRoute replaces or clears it" {
+    const a = std.testing.allocator;
+    var reg = try AgentJobRegistry.init(a, "route-key", "http://127.0.0.1:9/v1/chat/completions", "route-model", .openai);
+    defer reg.deinit();
+    const following: types_mod.WebSearchRoute = .{ .url = "http://127.0.0.1:10/v1/messages", .model = "route-model", .source = .{ .backend = .{ .api_key = "search-key", .follows_model = true } } };
+    try reg.setRoute(.{ .credential = .{ .fixed = "route-key" }, .base_url = "http://127.0.0.1:9/v1/chat/completions", .model = "route-model", .provider_kind = .openai, .web_search = following });
+
+    for ([_]?[]const u8{ null, "override-model" }) |model_override| {
+        var owned = try reg.makeProviderFor(model_override);
+        defer owned.deinit();
+        const search = owned.webSearchClient().?;
+        try std.testing.expectEqualStrings(model_override orelse "route-model", search.model);
+        try std.testing.expectEqualStrings("http://127.0.0.1:10/v1/messages", search.base_url);
+        const header = try search.credential.header(a, null);
+        defer a.free(header.value);
+        try std.testing.expectEqualStrings("Bearer search-key", header.value);
+        try std.testing.expect(owned.provider().supportsForModel(.web_search, model_override orelse "route-model"));
+    }
+
+    for (0..6) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        reg.allocator = failing.allocator();
+        try std.testing.expectError(error.OutOfMemory, reg.setRoute(.{
+            .credential = .{ .fixed = "next-key" },
+            .base_url = "http://127.0.0.1:9/v1/chat/completions",
+            .model = "next-model",
+            .provider_kind = .openai,
+            .web_search = .{ .url = "http://127.0.0.1:11/v1/messages", .model = "named-model", .source = .{ .backend = .{ .api_key = "next-search-key" } } },
+        }));
+        reg.allocator = a;
+        try std.testing.expectEqualStrings("http://127.0.0.1:10/v1/messages", reg.web_search_url.?);
+        try std.testing.expectEqualStrings("search-key", reg.web_search_backend.?.secret.?);
+    }
+
+    try reg.setRoute(.{
+        .credential = .{ .fixed = "route-key" },
+        .base_url = "http://127.0.0.1:9/v1/chat/completions",
+        .model = "route-model",
+        .provider_kind = .openai,
+        .web_search = .{ .url = "http://127.0.0.1:11/v1/messages", .model = "named-model", .source = .{ .backend = .{ .api_key = "next-search-key" } } },
+    });
+    {
+        var owned = try reg.makeProviderFor("override-model");
+        defer owned.deinit();
+        try std.testing.expectEqualStrings("named-model", owned.webSearchClient().?.model);
+        try std.testing.expectEqualStrings("http://127.0.0.1:11/v1/messages", owned.webSearchClient().?.base_url);
+    }
+
+    try reg.setRoute(.{ .credential = .{ .fixed = "route-key" }, .base_url = "http://127.0.0.1:9/v1/chat/completions", .model = "route-model", .provider_kind = .openai });
+    try std.testing.expect(reg.web_search_backend == null);
+    var cleared = try reg.makeProvider();
+    defer cleared.deinit();
+    try std.testing.expect(cleared.webSearchClient() == null);
+    try std.testing.expect(!cleared.provider().supportsForModel(.web_search, "route-model"));
 }
