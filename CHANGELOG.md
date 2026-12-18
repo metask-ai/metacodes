@@ -29,8 +29,12 @@ status, compatibility boundaries, and entry points are defined by
   creating the folder first. A `metacodes-jobs-<uid>` that is not your own
   private directory, such as one created by someone else or a symbolic
   link, is left alone, and the session uses a new private directory of its
-  own instead. The old `metacodes-jobs/<uid>` folder is no longer used and
-  can be deleted.
+  own instead. The directory is kept open while the session runs, so
+  renaming it away and putting another one in its place does not redirect
+  the output. On Windows every session makes a new directory that only you,
+  SYSTEM and Administrators can open, also when `TEMP` and `TMP` are unset,
+  and removes it when the session ends. The old `metacodes-jobs/<uid>`
+  folder is no longer used and can be deleted.
 
 ### Fixed
 
