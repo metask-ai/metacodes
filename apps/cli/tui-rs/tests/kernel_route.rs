@@ -1484,6 +1484,38 @@ fn a_rejected_key_names_its_variable_and_the_env_file_to_check() {
 }
 
 #[test]
+fn a_messages_base_ending_in_v1_sends_to_v1_messages_once() {
+    locked(|| {
+        let boot = Boot::new().env("RELAY_API_KEY", "sk-shell-relay-6666");
+        let origin = boot.provider.origin();
+        let config = json!({"custom_providers": {"relay": {
+            "display_name": "House relay",
+            "env_aliases": [{"name": "RELAY_API_KEY", "kind": "api_key", "canonical": true}],
+            "channels": [{"id": "primary", "base_url": format!("{origin}/relay/v1"), "protocol": {"wire": "anthropic_messages"}}],
+            "models": [{"request_model_id": "relay-pro"}]
+        }}});
+        let mut boot = boot.file("config.json", &config.to_string());
+        boot.flags.provider = Some("relay".into());
+        boot.flags.model = Some("relay-pro".into());
+        let mut s = boot.start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/relay/v1/messages");
+        assert_eq!(body["model"], "relay-pro");
+        drop(s);
+
+        let mut boot = Boot::new().env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555");
+        let origin = boot.provider.origin();
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.model = Some("deepseek-v4-pro".into());
+        boot.flags.base_url = Some(format!("{origin}/anthropic/v1"));
+        let mut s = boot.start();
+        let (head, _) = s.first_request();
+        assert_eq!(head.path, "/anthropic/v1/messages");
+    });
+}
+
+#[test]
 fn a_rejected_key_after_a_model_switch_names_the_provider_switched_to() {
     use metacodes_tui::app::Event;
     locked(|| {

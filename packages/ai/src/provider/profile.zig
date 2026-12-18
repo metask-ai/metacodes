@@ -932,6 +932,43 @@ test "endpoint policy requires TLS except on loopback" {
     try std.testing.expectEqualStrings("http://127.0.0.1:8123/v1/chat/completions", loopback);
 }
 
+test "a Messages base ending in /v1 drops it before the route appends /v1/messages, as providers add stores it" {
+    const routes = [_]ProtocolRoute{.{ .protocol = .anthropic_messages }};
+    const channels = [_]ChannelDescriptor{.{
+        .id = Slug.lit("default"),
+        .display_name = "Default",
+        .base_url = "https://relay.example/anthropic/v1/",
+        .routes = &routes,
+    }};
+    const profile = testProfile(&channels, .{});
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "https://relay.example/anthropic/v1/messages",
+        try channels[0].endpointFor(profile.endpoint_policy, .anthropic_messages, null, &buffer),
+    );
+    for ([_][]const u8{ "http://127.0.0.1:8123/v1", "http://127.0.0.1:8123/v1/", "http://127.0.0.1:8123" }) |override| {
+        try std.testing.expectEqualStrings(
+            "http://127.0.0.1:8123/v1/messages",
+            try channels[0].endpointFor(profile.endpoint_policy, .anthropic_messages, override, &buffer),
+        );
+    }
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:8123/relay/v12/v1/messages",
+        try channels[0].endpointFor(profile.endpoint_policy, .anthropic_messages, "http://127.0.0.1:8123/relay/v12", &buffer),
+    );
+    const chat = [_]ProtocolRoute{.{ .protocol = .openai_chat }};
+    const openai = [_]ChannelDescriptor{.{
+        .id = Slug.lit("default"),
+        .display_name = "Default",
+        .base_url = "https://relay.example/v1",
+        .routes = &chat,
+    }};
+    try std.testing.expectEqualStrings(
+        "https://relay.example/v1/chat/completions",
+        try openai[0].endpointFor(profile.endpoint_policy, .openai_chat, null, &buffer),
+    );
+}
+
 test "endpoint policy can pin allowed hosts" {
     const hosts = [_][]const u8{"api.z.ai"};
     const routes = [_]ProtocolRoute{.{ .protocol = .openai_chat }};
