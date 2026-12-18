@@ -126,6 +126,7 @@ pub const PermissionTool = struct {
     namespace: PermissionToolNamespace,
     name: []const u8,
     binding: []const u8,
+    server: ?[]const u8 = null,
 };
 
 /// How far a Session answer reaches. `exact_arguments`: the same Tool and the
@@ -144,8 +145,10 @@ pub const PermissionCandidate = struct {
     target: ?[]const u8,
 };
 
-/// Exact Revision 22 Permission callback request. Unlike AskUserQuestion this
-/// is a flat typed object, identified by `type == "permission"`.
+/// Exact Revision 36 Permission callback request. Unlike AskUserQuestion this
+/// is a flat typed object, identified by `type == "permission"`. `reason` is
+/// present only as "credential_to_file" for a call that writes a stored
+/// password out.
 pub const PermissionRequest = struct {
     type: []const u8,
     request_id: []const u8,
@@ -159,6 +162,7 @@ pub const PermissionRequest = struct {
     arguments_json: []const u8,
     responses: []const PermissionChoice,
     candidate: ?PermissionCandidate,
+    reason: ?[]const u8 = null,
 };
 
 /// The response echoes the request and policy generation. Session-scoped

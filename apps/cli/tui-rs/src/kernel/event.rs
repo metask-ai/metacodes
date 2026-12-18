@@ -443,6 +443,8 @@ pub struct PermissionTool {
     pub name: String,
     #[serde(default)]
     pub binding: String,
+    #[serde(default)]
+    pub server: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -471,6 +473,8 @@ pub struct PermissionRequest {
     pub responses: Vec<PermissionChoice>,
     #[serde(default)]
     pub candidate: Option<PermissionCandidate>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 impl PermissionRequest {
