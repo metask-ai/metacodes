@@ -34,6 +34,9 @@ fn bang_command_runs_in_the_workspace_and_lands_in_the_next_request() {
 #[cfg(unix)]
 #[test]
 fn a_bang_command_that_reads_a_stored_password_returns_and_sends_only_the_note() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();

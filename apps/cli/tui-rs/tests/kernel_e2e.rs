@@ -638,6 +638,9 @@ fn files_named(root: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
 #[test]
 #[cfg(unix)]
 fn a_stored_password_never_reaches_the_output_transcript_hooks_file_changes_or_a_resumed_replay() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let state = tempfile::tempdir().expect("state");
@@ -799,6 +802,9 @@ fn a_stored_password_never_reaches_the_output_transcript_hooks_file_changes_or_a
 #[test]
 #[cfg(unix)]
 fn the_full_screen_never_shows_the_password_while_the_read_runs() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let state = tempfile::tempdir().expect("state");
     let dir = tempfile::tempdir().expect("workspace");

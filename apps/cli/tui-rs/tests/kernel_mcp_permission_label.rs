@@ -85,6 +85,9 @@ fn asked(
 
 #[test]
 fn the_permission_dialog_for_an_mcp_tool_names_the_server_and_the_tool() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let script = sandbox.dir.path().join("srv.sh");
