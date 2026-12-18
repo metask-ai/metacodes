@@ -200,6 +200,7 @@ pub const PermissionMode = enum(u32) {
         .{ .name = "bypass_permissions", .mode = .full_access },
         .{ .name = "prompt", .mode = .default },
         .{ .name = "bypass", .mode = .full_access },
+        .{ .name = "full_access", .mode = .full_access },
     };
 
     pub fn parseName(name: []const u8) ?PermissionMode {

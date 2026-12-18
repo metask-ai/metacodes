@@ -97,7 +97,7 @@ fn pushBroken(
     path: []const u8,
     reason: anyerror,
 ) !void {
-    log.err("settings", "{s} cannot be read or parsed ({s}): the start is default and bypassPermissions is off", .{ path, @errorName(reason) });
+    log.err("settings", "{s} cannot be read or parsed ({s}): the start is default, and bypassPermissions and auto are off", .{ path, @errorName(reason) });
     try layers.append(alloc, settings.brokenLayer(source));
 }
 

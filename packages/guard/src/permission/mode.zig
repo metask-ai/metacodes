@@ -14,6 +14,7 @@ pub const Mode = types.PermissionMode;
 /// 接受:default/acceptEdits/auto/dontAsk/bypassPermissions(官方驼峰)
 ///   + accept_edits/dont_ask/bypass_permissions(下划线变体)
 ///   + prompt/bypass(历史 cc-zig 名)
+///   + full_access/full-access(bypassPermissions 的显示名)
 pub fn parseStrict(s: []const u8) ?Mode {
     // 官方驼峰
     if (std.mem.eql(u8, s, "default")) return .default;
@@ -28,6 +29,8 @@ pub fn parseStrict(s: []const u8) ?Mode {
     // 历史别名
     if (std.mem.eql(u8, s, "prompt")) return .default;
     if (std.mem.eql(u8, s, "bypass")) return .bypass_permissions;
+    if (std.mem.eql(u8, s, "full_access")) return .bypass_permissions;
+    if (std.mem.eql(u8, s, "full-access")) return .bypass_permissions;
     return null;
 }
 

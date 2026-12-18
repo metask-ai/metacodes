@@ -107,14 +107,15 @@ pub const MergedSettings = struct {
 
     /// Whether these settings let anything run in mode `m`.
     /// `disableBypassPermissionsMode` and `disableAutoMode` (any layer) are
-    /// hard constraints; historical aliases are judged by what they mean
+    /// hard constraints, and `disableBypassPermissionsMode` (or a broken
+    /// layer) refuses `auto` too; historical aliases are judged by what they mean
     /// (`bypass` is bypass_permissions). The single rule behind both
     /// `PermissionContext.modeAllowed` (setters refuse such a mode) and
     /// `decision.effectiveMode` (a decision never runs under it).
     pub fn allowsMode(self: *const MergedSettings, m: mode_mod.Mode) bool {
         return switch (mode_mod.canonical(m)) {
             .bypass_permissions => !self.isBypassDisabled(),
-            .auto => !self.isAutoModeDisabled(),
+            .auto => !self.isAutoModeDisabled() and !self.isBypassDisabled(),
             else => true,
         };
     }
@@ -456,6 +457,7 @@ pub fn brokenLayer(source: Source) Layer {
         .ask = &.{},
         .deny = &.{},
         .disable_bypass_permissions_mode = true,
+        .disable_auto_mode = true,
         .default_mode = .default,
     };
 }
