@@ -879,12 +879,27 @@ fn terminal_setup_runs_the_cli_subcommand() {
 fn vim_and_test_hooks_are_unknown_commands() {
     let mut d = driver("");
     send(&mut d, "/vim");
-    assert_eq!(
-        last(&d),
-        (CellKind::WarnMark, "Unknown command: /vim".into())
-    );
     send(&mut d, "/md-test");
-    assert_eq!(last(&d).0, CellKind::WarnMark);
+    let hints: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::WarnMark)
+        .map(|c| c.text.clone())
+        .collect();
+    assert_eq!(
+        hints,
+        vec![
+            "/vim is not a registered command or skill, so it was sent as a message.".to_string(),
+            "/md-test is not a registered command or skill, so it was sent as a message."
+                .to_string(),
+        ]
+    );
+    assert_eq!(
+        d.kernel.inputs,
+        vec!["/vim".to_string(), "/md-test".to_string()]
+    );
 }
 
 fn key(d: &mut Driver, code: KeyCode) {
@@ -1211,7 +1226,7 @@ fn logout_names_the_key_variables_and_unbinds_a_session_left_without_a_key() {
 }
 
 #[test]
-fn commands_this_interface_does_not_list_answer_as_unknown() {
+fn commands_this_interface_does_not_list_go_to_the_model_with_a_hint() {
     for line in [
         "/btw what is this file for",
         "/recap",
@@ -1228,20 +1243,24 @@ fn commands_this_interface_does_not_list_answer_as_unknown() {
         "/providers refresh",
     ] {
         let mut d = driver("");
-        let before = d.state.transcript.cells().len();
         send(&mut d, line);
         let head = line.split_whitespace().next().unwrap();
-        assert_eq!(
-            d.state.transcript.cells().len(),
-            before + 1,
-            "{line}: {:?}",
-            texts(&d)
-        );
-        let (kind, text) = last(&d);
-        assert_eq!(kind, CellKind::WarnMark, "{line}");
+        assert_eq!(d.kernel.inputs, vec![line.to_string()], "{line}");
+        let hints: Vec<String> = d
+            .state
+            .transcript
+            .cells()
+            .iter()
+            .filter(|c| c.kind == CellKind::WarnMark)
+            .map(|c| c.text.clone())
+            .collect();
+        assert_eq!(hints.len(), 1, "{line}: {:?}", texts(&d));
         assert!(
-            text.starts_with(&format!("Unknown command: {head}")),
-            "{line}: {text}"
+            hints[0].starts_with(&format!(
+                "{head} is not a registered command or skill, so it was sent as a message."
+            )),
+            "{line}: {}",
+            hints[0]
         );
     }
 }

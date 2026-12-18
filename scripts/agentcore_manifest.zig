@@ -137,7 +137,6 @@ pub fn main(init: std.process.Init) !void {
         &no_link_inputs;
     const system_frameworks: []const []const u8 = &no_link_inputs;
     const ripgrep_rel: []const u8 = if (std.mem.eql(u8, os, "windows")) "bin/rg.exe" else "bin/rg";
-    const sandbox_helper_rel: []const u8 = if (std.mem.eql(u8, os, "windows")) "bin/metacodes-fs-helper.exe" else "bin/metacodes-fs-helper";
     const ripgrep_pin = try loadRipgrepPin(allocator, init.io);
     const readme = try renderReadme(
         allocator,
@@ -174,10 +173,11 @@ pub fn main(init: std.process.Init) !void {
         .limited(1024 * 1024 * 1024),
     );
     const shared_image = try binary.read(allocator, shared_bytes);
-    const target_paths = [_][]const u8{ library_rel, shared_rel, ripgrep_rel, sandbox_helper_rel };
+    const target_paths = [_][]const u8{ library_rel, shared_rel, ripgrep_rel };
     var relative_paths: std.ArrayList([]const u8) = .empty;
     try relative_paths.appendSlice(allocator, &target_paths);
     try relative_paths.appendSlice(allocator, &contract.fixed_artifact_files);
+    try relative_paths.appendSlice(allocator, contract.sandboxHelperFiles(os));
     try relative_paths.appendSlice(allocator, contract.runnerRuntimeFiles(os));
     if (has_lean_kernels) try relative_paths.appendSlice(allocator, contract.leanKernelFiles(os));
     const digests = try allocator.alloc([64]u8, relative_paths.items.len);
@@ -396,12 +396,13 @@ fn renderReadme(
         \\`runtime_assets` in `manifest.json`). Hosts can invoke the bundled executable directly; installations
         \\on `PATH` also resolve.
         \\
-        \\`bin/metacodes-fs-helper` (`.exe` on Windows) is the trusted native filesystem
+        \\On Linux and macOS, `bin/metacodes-fs-helper` is the trusted native filesystem
         \\executor, built from this same revision and pinned in `files`. For sandboxed
-        \\file tools on Linux/macOS, deploy it next to the Host executable or set
+        \\file tools, deploy it next to the Host executable or set
         \\`METACODES_SANDBOX_HELPER` to its absolute path. An enabled sandbox refuses
         \\the operation if the helper or platform backend cannot run; it never opens
-        \\the target on the Host as a fallback. Windows has no sandbox backend.
+        \\the target on the Host as a fallback. Windows has no sandbox backend, and its
+        \\bundle carries no helper.
         \\
         \\`bin/metacodes-runner` (`.exe` on Windows) is the headless runner built
         \\from this source commit with the release layout. Keep the complete bundle

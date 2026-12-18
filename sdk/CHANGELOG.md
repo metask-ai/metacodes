@@ -41,6 +41,11 @@ empty `### Migration`.
   so its searches go to that backend with the backend's model and key. A
   member of a lead without a backend still has none.
 
+### Removed
+
+- The Windows bundle no longer carries `bin/metacodes-fs-helper.exe`; nothing
+  on Windows ever ran it (Windows has no sandbox backend).
+
 ### Migration
 
 - A Host that loads the library from a metacodes install
@@ -49,6 +54,7 @@ empty `### Migration`.
   an AgentCore bundle of its own, or reinstalls the SDK with
   `scripts/install.sh --sdk <AgentCore bundle>` and updates with
   `metacodes update --no-sdk`.
+- Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
 
 ## 0.23.0 — 2026-12-17
 
