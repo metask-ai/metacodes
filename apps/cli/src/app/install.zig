@@ -284,18 +284,12 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         const destination = try std.fs.path.join(arena, &.{ prefix, file.path });
         if (!in_place) {
             const source = try std.fs.path.join(arena, &.{ source_root, file.path });
-            cwd.copyFile(source, cwd, destination, io, .{ .make_path = true }) catch |err| return replaceError(err);
+            try placeFile(arena, io, source, destination);
         }
         try expectDigest(arena, io, destination, file.sha256);
     }
     if (!in_place) {
-        cwd.copyFile(
-            try std.fs.path.join(arena, &.{ source_root, "manifest.json" }),
-            cwd,
-            try std.fs.path.join(arena, &.{ prefix, "manifest.json" }),
-            io,
-            .{},
-        ) catch |err| return replaceError(err);
+        try placeFile(arena, io, try std.fs.path.join(arena, &.{ source_root, "manifest.json" }), try std.fs.path.join(arena, &.{ prefix, "manifest.json" }));
     }
     if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, detail_log);
     try detail_log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
@@ -367,10 +361,42 @@ fn recoverOrphanedState(arena: std.mem.Allocator, io: std.Io, legacy_root: []con
     return report;
 }
 
+fn placeFile(arena: std.mem.Allocator, io: std.Io, source: []const u8, destination: []const u8) !void {
+    const pfs = @import("platform").fs;
+    const cwd = std.Io.Dir.cwd();
+    const staged = try std.fmt.allocPrintSentinel(arena, "{s}.metacodes-new", .{destination}, 0);
+    cwd.copyFile(source, cwd, staged, io, .{ .make_path = true }) catch |err| return replaceError(err);
+    pfs.replaceFile(staged.ptr, (try arena.dupeZ(u8, destination)).ptr) catch |err| {
+        cwd.deleteFile(io, staged) catch {};
+        return replaceError(err);
+    };
+}
+
 fn replaceError(err: anyerror) anyerror {
     return switch (err) {
-        error.AccessDenied, error.PermissionDenied => error.ReplaceRefused,
+        error.AccessDenied, error.PermissionDenied, error.InUse, error.FileBusy => error.ReplaceRefused,
         else => err,
+    };
+}
+
+pub fn failureHint(err: anyerror) []const u8 {
+    return switch (err) {
+        error.NotAReleaseUnit => "run `metacodes install` from an unpacked release archive, or stage one from source: `zig build kernels:stage --prefix <u>` then `zig build release:verify -Drelease-layout=true --prefix <u> $(python3 scripts/kernel_pins.py <u>)`",
+        error.UnsupportedManifest => "the unit's manifest.json is not a metacodes-cli schema 2 release manifest",
+        error.PrefixOccupied => "the prefix holds files that are not a metacodes install; choose another or pass --force",
+        error.DifferentVersionInstalled => "another metacodes version is installed there; pass --upgrade to replace it (its state is kept), or choose another prefix",
+        error.NewerVersionInstalled => "a newer metacodes version is installed there (above); pass --allow-downgrade to replace it with this older one (install.sh --allow-downgrade, install.ps1 -AllowDowngrade), or choose another prefix",
+        error.DigestMismatch => "a file does not match the release manifest; the unit is damaged",
+        error.InvalidSdkBundle => "--sdk must name an unpacked AgentCore bundle (its manifest.json says \"agentcore\")",
+        error.LinkOccupied => "the launcher name is taken by something else; pass --link-name or --force",
+        error.LinkOwnedByAnotherInstall => "that launcher belongs to another metacodes install (above). Update that install instead (a development install: scripts/install.sh --dev from its checkout; a release: --prefix <its prefix>), install this one beside it with --link-name <another name>, or pass --force to point the launcher here",
+        error.NoHomeDirectory => "--shared-state needs an absolute home directory; set HOME (or USERPROFILE on Windows) or pass --state-dir",
+        error.SelfCheckFailed => "the installed metacodes failed its self-check (details above); run the installer again, and if it fails again, report it with those details",
+        error.ReplaceRefused => if (is_windows)
+            "metacodes is still running from this install, so its files cannot be replaced; close every metacodes window and run the installer again, and if it still fails, restart Windows first"
+        else
+            "a file in the install folder could not be replaced; make sure you may write to it, then run the installer again",
+        else => "",
     };
 }
 
@@ -833,7 +859,7 @@ fn removeDropped(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, old: 
         const path = try std.fs.path.join(arena, &.{ prefix, file.path });
         cwd.deleteFile(io, path) catch |err| switch (err) {
             error.FileNotFound => continue,
-            else => return err,
+            else => return replaceError(err),
         };
         try log.print("removed {s} (not part of this version)\n", .{file.path});
     }
@@ -2268,6 +2294,50 @@ test "a file the install cannot replace is refused as such, not as a bare Access
     try testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(bin.ptr, 0o500));
     defer _ = @import("platform").fs.chmod(bin.ptr, 0o700);
     try testing.expectError(error.ReplaceRefused, run(arena, testing.io, newer, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer));
+}
+
+test "a .metacodes-new copy an interrupted install left beside a file does not stop the next install" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .self_check = false }, &log.writer);
+    try fixture.tmp.dir.deleteTree(testing.io, "unit");
+    const newer = try fixture.unit(arena, "0.4.0", &[_][2][]const u8{ .{ "bin/metacodes", "exe 0.4" }, unit_files[1], unit_files[2] });
+    const leftovers = [_][]const u8{ "opt/mc/bin/metacodes.metacodes-new", "opt/mc/manifest.json.metacodes-new" };
+    for (leftovers) |rel| try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "half a copy" });
+
+    const outcome = try run(arena, testing.io, newer, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer);
+    try testing.expectEqualStrings("0.4.0", outcome.version);
+    try testing.expect((try measure(arena, testing.io, prefix)).intact());
+    try testing.expectEqualStrings("exe 0.4", try read(arena, try fixture.path(arena, "opt/mc/bin/metacodes")));
+    for (leftovers) |rel| try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, rel, .{}));
+}
+
+test "a replace that fails removes the copy it staged beside the file" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .self_check = false }, &log.writer);
+    try fixture.tmp.dir.deleteTree(testing.io, "unit");
+    const newer = try fixture.unit(arena, "0.4.0", &[_][2][]const u8{ .{ "bin/metacodes", "exe 0.4" }, unit_files[1], unit_files[2] });
+    try fixture.tmp.dir.deleteFile(testing.io, "opt/mc/vendor/tinykg/tinykgd");
+    try fixture.tmp.dir.createDirPath(testing.io, "opt/mc/vendor/tinykg/tinykgd/occupied");
+
+    try testing.expectError(error.ReplaceFailed, run(arena, testing.io, newer, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer));
+    try testing.expectEqualStrings("exe 0.4", try read(arena, try fixture.path(arena, "opt/mc/bin/metacodes")));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/vendor/tinykg/tinykgd.metacodes-new", .{}));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "opt/mc/bin/metacodes.metacodes-new", .{}));
 }
 
 test "a marker naming the legacy root does not adopt a shared root entry it never listed (#1238)" {
