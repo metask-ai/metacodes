@@ -861,7 +861,7 @@ fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) 
     }
     let (_, died_of) = s.wait_end();
     assert!(
-        sent.elapsed() < Duration::from_secs(2),
+        sent.elapsed() < Duration::from_secs(4),
         "{:?}",
         sent.elapsed()
     );

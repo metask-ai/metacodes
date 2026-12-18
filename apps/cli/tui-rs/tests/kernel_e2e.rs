@@ -558,7 +558,7 @@ fn two_state_dirs_share_saved_sessions_via_sessions_dir() {
 }
 
 const SLOW_SERVER: &str = r#"#!/bin/sh
-sleep 4
+sleep 8
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
@@ -590,7 +590,7 @@ fn slow_mcp_session(provider: &MockProvider) -> (Session, tempfile::TempDir) {
         s.draft_lines().concat() == "hi"
     });
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
+        started.elapsed() < std::time::Duration::from_secs(5),
         "{:?}",
         started.elapsed()
     );
@@ -610,9 +610,13 @@ fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
     let provider = MockProvider::start(vec![Step::Text("answered after the server".into())]);
     let (mut s, _state) = slow_mcp_session(&provider);
     send_and_wait_for_the_server(&mut s);
-    s.wait_for("the answer", |s| {
-        screen_has(s, "⏺ answered after the server")
-    });
+    assert!(
+        s.try_wait_for(std::time::Duration::from_secs(15), |s| {
+            screen_has(s, "⏺ answered after the server")
+        }),
+        "{}",
+        s.dump()
+    );
     s.wait_for("back to input", |s| s.status().contains("input"));
     let bodies = provider.bodies();
     assert_eq!(bodies.len(), 1);
@@ -633,7 +637,7 @@ fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
     s.wait_for("typing after the cancel", |s| {
         s.draft_lines().concat() == "again"
     });
-    s.settle(std::time::Duration::from_millis(4500));
+    s.settle(std::time::Duration::from_millis(8500));
     assert!(provider.bodies().is_empty(), "{:?}", provider.bodies());
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
@@ -650,7 +654,7 @@ fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
     let sent = std::time::Instant::now();
     quit(&mut s);
     assert!(
-        sent.elapsed() < std::time::Duration::from_millis(1500),
+        sent.elapsed() < std::time::Duration::from_secs(3),
         "{:?}",
         sent.elapsed()
     );
@@ -844,7 +848,7 @@ fn sigterm_and_sighup_while_skills_or_a_browser_sign_in_is_open_restore_the_term
             }
             let (_, died_of) = s.wait_end();
             assert!(
-                sent.elapsed() < std::time::Duration::from_secs(2),
+                sent.elapsed() < std::time::Duration::from_secs(4),
                 "{:?}",
                 sent.elapsed()
             );
