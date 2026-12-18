@@ -5326,6 +5326,8 @@ const ForkExecutorContext = struct {
             if (self.session.host_identity_ctx) |host_ctx| .{
                 .identity = identity,
                 .host_session_ctx = host_ctx,
+                .session_tools = self.session.tools.dispatcher(),
+                .background_host_tools = self.session.background_host_tools,
             } else null;
         const child_depth = try childDepth(self.activation.parent_agent_depth);
         const binding = if (self.facade.skill_binding) |*value| value else return error.InvalidSessionState;

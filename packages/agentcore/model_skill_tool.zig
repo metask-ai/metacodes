@@ -546,6 +546,8 @@ pub const Environment = struct {
             if (self.session.host_identity_ctx) |host_ctx| .{
                 .identity = self.identity,
                 .host_session_ctx = host_ctx,
+                .session_tools = self.session.tools.dispatcher(),
+                .background_host_tools = self.session.background_host_tools,
             } else null;
 
         // Child scope is transient (session_budget.DurableScope): the child's
