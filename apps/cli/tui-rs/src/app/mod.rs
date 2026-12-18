@@ -1438,10 +1438,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             context,
         } => {
             for notice in &notices {
-                state.transcript.push(
-                    CellKind::Warning,
-                    &crate::transcript::tool_card::printable(notice),
-                );
+                state
+                    .transcript
+                    .push(CellKind::Warning, &lines::inert(notice));
             }
             run_reverted(state, reverted, context)
         }
@@ -1695,10 +1694,9 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::Warning(text) => {
-            state.transcript.push(
-                CellKind::Warning,
-                &crate::transcript::tool_card::printable(&text),
-            );
+            state
+                .transcript
+                .push(CellKind::Warning, &lines::inert(&text));
             vec![Effect::Redraw]
         }
         KernelMsg::Script(action) => match action {
@@ -1898,10 +1896,9 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             }
         }
         CoreEvent::Notification(n) => {
-            state.transcript.push(
-                CellKind::Warning,
-                &crate::transcript::tool_card::printable(&n.message),
-            );
+            state
+                .transcript
+                .push(CellKind::Warning, &lines::inert(&n.message));
         }
         CoreEvent::AutoCompact(c) => {
             let text = if c.cause.starts_with("context_window_exceeded") {
