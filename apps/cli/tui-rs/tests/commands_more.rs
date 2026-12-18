@@ -82,10 +82,16 @@ fn macro_commands_run_their_prompt_and_replay_as_the_command() {
     assert!(macros::COMMIT_PROMPT.starts_with(
         "Please help create a git commit for the current working tree.\n\nSteps you should follow:\n"
     ));
+    assert!(macros::INIT_PROMPT.contains(
+        "     This file provides guidance to metacodes when working with code in this repository.\n"
+    ));
     assert!(
         macros::INIT_PROMPT
-            .contains("     This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.\n")
+            .contains("create a CLAUDE.md file in the repository root, which will be\nprovided to future metacodes sessions as project memory.\n")
     );
+    for other in ["Claude Code", "claude.ai"] {
+        assert!(!macros::INIT_PROMPT.contains(other), "{other}");
+    }
 
     let mut d = driver("");
     let saved = vec![SavedMessage {
@@ -781,22 +787,26 @@ fn memory_lists_slots_and_resolves_edit_targets() {
     std::fs::create_dir_all(home.join(".claude")).unwrap();
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(cwd.join("CLAUDE.md"), "x").unwrap();
-    let listing = memory_slots::listing(Some(&home), &cwd.display().to_string());
+    let listing = memory_slots::listing(Some(&home), None, &cwd.display().to_string())
+        .text()
+        .to_string();
+    let head = format!(
+        "Memory files (edit with: /memory edit <slot>):\n  user     (new)  {}\n    your global instructions for all projects\n",
+        home.join(".claude").join("CLAUDE.md").display()
+    );
+    let tail = format!(
+        "\n  project         {}\n    project instructions, checked into the repo\n  local    (new)  {}\n    private project instructions, gitignored",
+        cwd.join("CLAUDE.md").display(),
+        cwd.join("CLAUDE.local.md").display()
+    );
+    assert!(listing.starts_with(&head), "{listing}");
+    assert!(listing.ends_with(&tail), "{listing}");
     assert_eq!(
-        listing.text(),
-        format!(
-            "Memory files (edit with: /memory edit <slot>):\n  user     (new)  {}\n    your global instructions for all projects\n  project         {}\n    project instructions, checked into the repo\n  local    (new)  {}\n    private project instructions, gitignored",
-            home.join(".claude/CLAUDE.md").display(),
-            cwd.join("CLAUDE.md").display(),
-            cwd.join("CLAUDE.local.md").display()
-        )
+        memory_slots::edit_target(Some(&home), None, "/c", "local").unwrap(),
+        Path::new("/c").join("CLAUDE.local.md")
     );
     assert_eq!(
-        memory_slots::edit_target(Some(&home), "/c", "local").unwrap(),
-        Path::new("/c/CLAUDE.local.md")
-    );
-    assert_eq!(
-        memory_slots::edit_target(None, "/c", "user").unwrap_err(),
+        memory_slots::edit_target(None, None, "/c", "user").unwrap_err(),
         "HOME not set"
     );
     let mut d = driver("");
@@ -808,6 +818,207 @@ fn memory_lists_slots_and_resolves_edit_targets() {
     assert_eq!(last(&d).1, "Usage: /memory [edit <user|project|local>]");
     send(&mut d, "/memory add bar");
     assert_eq!(last(&d).1, "Usage: /memory [edit <user|project|local>]");
+}
+
+struct MemoryTree {
+    dir: tempfile::TempDir,
+}
+
+impl MemoryTree {
+    fn new() -> Self {
+        let tree = MemoryTree {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        for sub in [
+            "home/.claude",
+            "state",
+            "outer/proj/.claude",
+            "outer/proj/.metacodes",
+        ] {
+            std::fs::create_dir_all(tree.dir.path().join(sub)).unwrap();
+        }
+        tree
+    }
+
+    fn path(&self, rel: &str) -> std::path::PathBuf {
+        self.dir.path().join(rel)
+    }
+
+    fn write(&self, rel: &str, body: &str) {
+        std::fs::write(self.path(rel), body).unwrap();
+    }
+
+    fn cwd(&self) -> String {
+        self.path("outer/proj").display().to_string()
+    }
+
+    fn rows(&self) -> Vec<(Option<&'static str>, String, bool)> {
+        use metacodes_tui::commands::memory as memory_slots;
+        let home = self.path("home");
+        let state = self.path("state");
+        memory_slots::rows(Some(&home), Some(&state), &self.cwd())
+            .into_iter()
+            .filter_map(|r| {
+                let rel = r.path.strip_prefix(self.dir.path()).ok()?;
+                Some((
+                    r.slot,
+                    rel.display().to_string().replace('\\', "/"),
+                    r.exists,
+                ))
+            })
+            .collect()
+    }
+
+    fn target(&self, slot: &str) -> String {
+        use metacodes_tui::commands::memory as memory_slots;
+        let home = self.path("home");
+        let state = self.path("state");
+        memory_slots::edit_target(Some(&home), Some(&state), &self.cwd(), slot)
+            .unwrap()
+            .strip_prefix(self.dir.path())
+            .unwrap()
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    }
+}
+
+fn row(
+    slot: Option<&'static str>,
+    rel: &str,
+    exists: bool,
+) -> (Option<&'static str>, String, bool) {
+    (slot, rel.to_string(), exists)
+}
+
+#[test]
+fn memory_lists_only_agents_md_without_a_new_claude_md() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/AGENTS.md", "agents");
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "home/.claude/CLAUDE.md", false),
+            row(Some("project"), "outer/proj/AGENTS.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", false),
+        ]
+    );
+    assert_eq!(t.target("project"), "outer/proj/AGENTS.md");
+}
+
+#[test]
+fn memory_lists_only_claude_md() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/CLAUDE.md", "claude");
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "home/.claude/CLAUDE.md", false),
+            row(Some("project"), "outer/proj/CLAUDE.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", false),
+        ]
+    );
+    assert_eq!(t.target("project"), "outer/proj/CLAUDE.md");
+}
+
+#[test]
+fn memory_lists_every_project_file_in_load_order() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/AGENTS.md", "agents");
+    t.write("outer/proj/CLAUDE.md", "claude");
+    t.write("outer/proj/.claude/CLAUDE.md", "dot claude");
+    t.write("outer/proj/.metacodes/AGENTS.md", "native");
+    t.write("outer/AGENTS.md", "outer agents");
+    t.write("outer/CLAUDE.local.md", "outer local");
+    t.write("outer/proj/CLAUDE.local.md", "local");
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "home/.claude/CLAUDE.md", false),
+            row(None, "outer/AGENTS.md", true),
+            row(Some("project"), "outer/proj/CLAUDE.md", true),
+            row(None, "outer/proj/.claude/CLAUDE.md", true),
+            row(None, "outer/proj/AGENTS.md", true),
+            row(None, "outer/proj/.metacodes/AGENTS.md", true),
+            row(None, "outer/CLAUDE.local.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", true),
+        ]
+    );
+    let home = t.path("home");
+    let state = t.path("state");
+    let listing = metacodes_tui::commands::memory::listing(Some(&home), Some(&state), &t.cwd())
+        .text()
+        .to_string();
+    let unlabeled = format!(
+        "\n                  {}\n    project instructions, checked into the repo\n",
+        t.path("outer").join("AGENTS.md").display()
+    );
+    assert!(listing.contains(&unlabeled), "{listing}");
+}
+
+#[test]
+fn memory_lists_the_native_project_and_user_files() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/.metacodes/AGENTS.md", "native");
+    t.write("state/AGENTS.md", "state agents");
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "state/AGENTS.md", true),
+            row(Some("project"), "outer/proj/.metacodes/AGENTS.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", false),
+        ]
+    );
+    assert_eq!(t.target("user"), "state/AGENTS.md");
+    assert_eq!(t.target("project"), "outer/proj/.metacodes/AGENTS.md");
+
+    t.write("home/.claude/CLAUDE.md", "home claude");
+    assert_eq!(
+        t.rows()[..2],
+        [
+            row(Some("user"), "home/.claude/CLAUDE.md", true),
+            row(None, "state/AGENTS.md", true),
+        ]
+    );
+}
+
+#[test]
+fn memory_leaves_out_files_the_loader_skips() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/AGENTS.md", " \n\t\r\n");
+    t.write("outer/proj/.claude/CLAUDE.md", "dot claude");
+    t.write("outer/CLAUDE.md", "\n");
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "home/.claude/CLAUDE.md", false),
+            row(Some("project"), "outer/proj/.claude/CLAUDE.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", false),
+        ]
+    );
+
+    let t = MemoryTree::new();
+    t.write("outer/proj/AGENTS.md", "\n");
+    assert_eq!(
+        t.rows()[1],
+        row(Some("project"), "outer/proj/AGENTS.md", true)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn memory_lists_a_claude_md_linked_to_agents_md_once() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/AGENTS.md", "agents");
+    std::os::unix::fs::symlink("AGENTS.md", t.path("outer/proj/CLAUDE.md")).unwrap();
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "home/.claude/CLAUDE.md", false),
+            row(Some("project"), "outer/proj/AGENTS.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", false),
+        ]
+    );
 }
 
 #[test]
