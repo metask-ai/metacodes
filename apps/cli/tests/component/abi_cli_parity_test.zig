@@ -1610,6 +1610,8 @@ test "L2 revision 36 from the producer: a configured stdio MCP server's permissi
     try ws.write(".metacodes/config.json", try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"plc\":{{\"command\":\"{s}\",\"args\":[]}}}}}}", .{mock}));
     try ws.write("bin/security", "#!/bin/sh\nprintf 'SECRET123\\n'\n");
     try ws.tmp.dir.createDirPath(std.testing.io, "out");
+    const git = try @import("platform").process.capture(&.{ "/usr/bin/env", "git", "init", "-q", null }, arena, .{ .cwd = ws.root, .timeout_ms = 30_000, .max_bytes = 4096 });
+    try std.testing.expectEqual(@as(i32, 0), git.exit_code);
     const security = try arena.dupeZ(u8, try std.fs.path.join(arena, &.{ ws.root, "bin", "security" }));
     try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(security.ptr, 0o755));
     const search_path = try arena.dupeZ(u8, try std.fmt.allocPrint(arena, "{s}/bin:/usr/bin:/bin", .{ws.root}));
@@ -1687,6 +1689,7 @@ test "L2 revision 36 from the producer: a configured stdio MCP server's permissi
     try std.testing.expect(std.mem.indexOf(u8, host.events.written(), CREDENTIAL_NOTE) != null);
     try std.testing.expect(std.mem.indexOf(u8, host.events.written(), CREDENTIAL_SECRET) == null);
 
+    try std.testing.expect(std.mem.indexOf(u8, host.events.written(), "\"file_changes\":{\"id\":\"call-1\",\"name\":\"Bash\",\"changes\":[],\"overflow\":false,\"lost\":true}") != null);
     var spans_seen: usize = 0;
     var notes_in_spans: usize = 0;
     var transcripts_seen: usize = 0;
