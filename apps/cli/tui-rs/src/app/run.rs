@@ -278,51 +278,17 @@ where
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            take_waiting(&rx, &mut queued);
-            let mut closed = false;
-            let drain_started = Instant::now();
-            while !pending.quit && !closed {
-                let Some(incoming) = queued.pop_front() else {
-                    break;
-                };
-                let (event, at) = match incoming {
-                    Incoming::Term(ev, read_at) => {
-                        (translate(ev, crossterm::terminal::size), Some(read_at))
-                    }
-                    Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
-                    Incoming::Advance => {
-                        kernel.debug_advance();
-                        pending.dirty = true;
-                        (None, None)
-                    }
-                    Incoming::InputClosed | Incoming::Ending => {
-                        closed = true;
-                        (None, None)
-                    }
-                };
-                if let Some(event) = event {
-                    let fx = dispatch(&mut state, event, at.unwrap_or_else(Instant::now));
-                    apply_all(&mut state, fx, &mut kernel, &mut pending);
-                }
-                if drain_started.elapsed() >= FRAME_WINDOW
-                    || (pending.dirty && last_frame.elapsed() >= FRAME_WINDOW)
-                {
-                    break;
-                }
-                if queued.is_empty() {
-                    take_waiting(&rx, &mut queued);
-                }
-            }
-            if closed {
-                break;
-            }
-            if !pending.quit
-                && Instant::now() >= due
-                && !queued.iter().any(|q| matches!(q, Incoming::Term(..)))
-            {
-                tick_at = None;
-                let fx = dispatch(&mut state, Event::Tick, Instant::now());
-                apply_all(&mut state, fx, &mut kernel, &mut pending);
+            let mut pump = LoopPump {
+                rx: &rx,
+                state: &mut state,
+                kernel: &mut kernel,
+                pending: &mut pending,
+                last_frame,
+            };
+            match pump_round(&mut pump, &mut queued, due) {
+                Round::Closed => break,
+                Round::Ticked => tick_at = None,
+                Round::Open => {}
             }
             if crate::term::take_continued() {
                 guard.reconcile()?;
@@ -1270,6 +1236,102 @@ fn run_terminal_job(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Round {
+    Open,
+    Ticked,
+    Closed,
+}
+
+trait Pump {
+    fn now(&self) -> Instant;
+    fn take(&mut self, queued: &mut VecDeque<Incoming>);
+    fn handle(&mut self, incoming: Incoming);
+    fn quit(&self) -> bool;
+    fn frame_ready(&self, now: Instant) -> bool;
+    fn tick(&mut self);
+}
+
+fn pump_round(pump: &mut impl Pump, queued: &mut VecDeque<Incoming>, due: Instant) -> Round {
+    let started = pump.now();
+    pump.take(queued);
+    while !pump.quit() {
+        let Some(incoming) = queued.pop_front() else {
+            break;
+        };
+        if matches!(incoming, Incoming::InputClosed | Incoming::Ending) {
+            return Round::Closed;
+        }
+        pump.handle(incoming);
+        let now = pump.now();
+        if now.saturating_duration_since(started) >= FRAME_WINDOW || pump.frame_ready(now) {
+            break;
+        }
+        if queued.is_empty() {
+            pump.take(queued);
+        }
+    }
+    if pump.quit() || pump.now() < due {
+        return Round::Open;
+    }
+    pump.take(queued);
+    if queued.iter().any(|q| matches!(q, Incoming::Term(..))) {
+        return Round::Open;
+    }
+    pump.tick();
+    Round::Ticked
+}
+
+struct LoopPump<'a, K: Kernel> {
+    rx: &'a mpsc::Receiver<Incoming>,
+    state: &'a mut UiState,
+    kernel: &'a mut K,
+    pending: &'a mut Pending,
+    last_frame: Instant,
+}
+
+impl<K: Kernel> Pump for LoopPump<'_, K> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn take(&mut self, queued: &mut VecDeque<Incoming>) {
+        take_waiting(self.rx, queued);
+    }
+
+    fn handle(&mut self, incoming: Incoming) {
+        let (event, at) = match incoming {
+            Incoming::Term(ev, read_at) => {
+                (translate(ev, crossterm::terminal::size), Some(read_at))
+            }
+            Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
+            Incoming::Advance => {
+                self.kernel.debug_advance();
+                self.pending.dirty = true;
+                (None, None)
+            }
+            Incoming::InputClosed | Incoming::Ending => (None, None),
+        };
+        if let Some(event) = event {
+            let fx = dispatch(self.state, event, at.unwrap_or_else(Instant::now));
+            apply_all(self.state, fx, self.kernel, self.pending);
+        }
+    }
+
+    fn quit(&self) -> bool {
+        self.pending.quit
+    }
+
+    fn frame_ready(&self, now: Instant) -> bool {
+        self.pending.dirty && now.saturating_duration_since(self.last_frame) >= FRAME_WINDOW
+    }
+
+    fn tick(&mut self) {
+        let fx = dispatch(self.state, Event::Tick, Instant::now());
+        apply_all(self.state, fx, self.kernel, self.pending);
+    }
+}
+
 const TAKE_LIMIT: usize = 1024;
 const JOIN_LIMIT: usize = 256 * 1024;
 
@@ -1334,4 +1396,226 @@ fn print_transcript(state: &UiState, width: u16) -> io::Result<()> {
         writeln!(out, "{}", super::lines::inert(line.trim_end()))?;
     }
     out.flush()
+}
+
+#[cfg(test)]
+mod pump_tests {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use crossterm::event::Event as Ce;
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+
+    use super::FRAME_WINDOW;
+    use super::Incoming;
+    use super::Pump;
+    use super::Round;
+    use super::pump_round;
+    use crate::kernel::CoreEvent;
+    use crate::kernel::KernelMsg;
+
+    struct FakePump {
+        clock: Instant,
+        waiting: VecDeque<Incoming>,
+        arrive_at_tick_check: Vec<Incoming>,
+        cost: Duration,
+        dirty_since: Option<Instant>,
+        last_frame: Instant,
+        quit_on: Option<String>,
+        quit_on_tick: bool,
+        quit: bool,
+        log: Vec<String>,
+    }
+
+    impl FakePump {
+        fn new() -> Self {
+            let start = Instant::now();
+            Self {
+                clock: start,
+                waiting: VecDeque::new(),
+                arrive_at_tick_check: Vec::new(),
+                cost: Duration::from_millis(1),
+                dirty_since: None,
+                last_frame: start,
+                quit_on: None,
+                quit_on_tick: false,
+                quit: false,
+                log: Vec::new(),
+            }
+        }
+    }
+
+    fn key(c: char) -> Incoming {
+        Incoming::Term(
+            Ce::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)),
+            Instant::now(),
+        )
+    }
+
+    fn chunk(text: &str) -> Incoming {
+        Incoming::Kernel(KernelMsg::Event(CoreEvent::TextChunk(text.into())))
+    }
+
+    fn name(incoming: &Incoming) -> String {
+        match incoming {
+            Incoming::Term(Ce::Key(k), _) => match k.code {
+                KeyCode::Char(c) => format!("key {c}"),
+                _ => "key".into(),
+            },
+            Incoming::Kernel(KernelMsg::Event(CoreEvent::TextChunk(t))) => format!("chunk {t}"),
+            _ => "other".into(),
+        }
+    }
+
+    impl Pump for FakePump {
+        fn now(&self) -> Instant {
+            self.clock
+        }
+
+        fn take(&mut self, queued: &mut VecDeque<Incoming>) {
+            queued.extend(self.waiting.drain(..));
+        }
+
+        fn handle(&mut self, incoming: Incoming) {
+            let name = name(&incoming);
+            self.clock += self.cost;
+            self.dirty_since.get_or_insert(self.clock);
+            if self.quit_on.as_deref() == Some(name.as_str()) {
+                self.quit = true;
+            }
+            self.log.push(name);
+            if self.waiting.is_empty() {
+                self.waiting.extend(self.arrive_at_tick_check.drain(..));
+            }
+        }
+
+        fn quit(&self) -> bool {
+            self.quit
+        }
+
+        fn frame_ready(&self, now: Instant) -> bool {
+            self.dirty_since.is_some()
+                && now.saturating_duration_since(self.last_frame) >= FRAME_WINDOW
+        }
+
+        fn tick(&mut self) {
+            self.log.push("tick".into());
+            if self.quit_on_tick {
+                self.quit = true;
+            }
+        }
+    }
+
+    #[test]
+    fn a_due_tick_runs_after_the_keys_already_queued() {
+        let mut pump = FakePump::new();
+        let due = pump.clock;
+        let mut queued = VecDeque::from([key('a'), key('b')]);
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Ticked);
+        assert_eq!(pump.log, ["key a", "key b", "tick"]);
+    }
+
+    #[test]
+    fn a_frame_break_leaves_the_queued_key_ahead_of_the_due_tick() {
+        let mut pump = FakePump::new();
+        pump.cost = FRAME_WINDOW + Duration::from_millis(4);
+        let due = pump.clock;
+        let mut queued = VecDeque::from([chunk("slow"), key('a')]);
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Open);
+        assert_eq!(pump.log, ["chunk slow"]);
+        assert_eq!(queued.len(), 1);
+        pump.last_frame = pump.clock;
+        pump.dirty_since = None;
+        pump.cost = Duration::from_millis(1);
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Ticked);
+        assert_eq!(pump.log, ["chunk slow", "key a", "tick"]);
+    }
+
+    #[test]
+    fn a_key_that_arrives_while_the_round_drains_goes_before_the_tick() {
+        let mut pump = FakePump::new();
+        pump.arrive_at_tick_check.push(key('z'));
+        let due = pump.clock;
+        let mut queued = VecDeque::from([chunk("one")]);
+        let round = pump_round(&mut pump, &mut queued, due);
+        assert_eq!(pump.log, ["chunk one", "key z", "tick"], "{round:?}");
+    }
+
+    #[test]
+    fn a_key_taken_at_the_tick_check_holds_the_tick_back() {
+        struct Late(FakePump);
+        impl Pump for Late {
+            fn now(&self) -> Instant {
+                self.0.now()
+            }
+            fn take(&mut self, queued: &mut VecDeque<Incoming>) {
+                self.0.take(queued);
+                if self.0.log.len() == 1 && queued.is_empty() {
+                    queued.push_back(key('l'));
+                }
+            }
+            fn handle(&mut self, incoming: Incoming) {
+                self.0.handle(incoming);
+            }
+            fn quit(&self) -> bool {
+                self.0.quit()
+            }
+            fn frame_ready(&self, now: Instant) -> bool {
+                self.0.frame_ready(now)
+            }
+            fn tick(&mut self) {
+                self.0.tick();
+            }
+        }
+        let mut pump = Late(FakePump::new());
+        pump.0.cost = FRAME_WINDOW + Duration::from_millis(4);
+        let due = pump.0.clock;
+        let mut queued = VecDeque::from([chunk("slow")]);
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Open);
+        assert_eq!(pump.0.log, ["chunk slow"]);
+        assert!(matches!(queued.front(), Some(Incoming::Term(..))));
+    }
+
+    #[test]
+    fn a_quit_from_a_key_stops_the_round_and_the_tick() {
+        let mut pump = FakePump::new();
+        pump.quit_on = Some("key q".into());
+        let due = pump.clock;
+        let mut queued = VecDeque::from([key('q'), chunk("after")]);
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Open);
+        assert_eq!(pump.log, ["key q"]);
+    }
+
+    #[test]
+    fn a_quit_from_the_tick_stops_the_next_round() {
+        let mut pump = FakePump::new();
+        pump.quit_on_tick = true;
+        let due = pump.clock;
+        let mut queued = VecDeque::new();
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Ticked);
+        queued.push_back(key('x'));
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Open);
+        assert_eq!(pump.log, ["tick"]);
+    }
+
+    #[test]
+    fn a_tick_that_is_not_due_does_not_run() {
+        let mut pump = FakePump::new();
+        let due = pump.clock + Duration::from_secs(1);
+        let mut queued = VecDeque::from([key('a')]);
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Open);
+        assert_eq!(pump.log, ["key a"]);
+    }
+
+    #[test]
+    fn closing_input_ends_the_round_without_a_tick() {
+        let mut pump = FakePump::new();
+        let due = pump.clock;
+        let mut queued = VecDeque::from([key('a'), Incoming::InputClosed, key('b')]);
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Closed);
+        assert_eq!(pump.log, ["key a"]);
+    }
 }
