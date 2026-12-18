@@ -297,6 +297,12 @@ fn unit(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u32> {
     Some(code)
 }
 
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    append_printable(&mut out, text);
+    out
+}
+
 fn append_printable(out: &mut String, text: &str) {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {

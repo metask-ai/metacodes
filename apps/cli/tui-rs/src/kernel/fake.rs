@@ -307,6 +307,7 @@ pub struct FakeKernel {
     pub selections: Vec<crate::app::model_picker::Commit>,
     pub restore_offer: Option<String>,
     pub runs_finished: usize,
+    pub route_notices: Vec<String>,
     pub refuse_selection: Option<String>,
     pub unbound: Option<String>,
     pub rebinds: Vec<(String, Option<String>, Option<String>)>,
@@ -392,6 +393,7 @@ impl FakeKernel {
             selections: Vec::new(),
             restore_offer: None,
             runs_finished: 0,
+            route_notices: Vec::new(),
             refuse_selection: None,
             unbound: None,
             rebinds: Vec::new(),
@@ -1159,6 +1161,10 @@ impl Kernel for FakeKernel {
         self.unbound = None;
         self.preset = None;
         Ok(())
+    }
+
+    fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.route_notices)
     }
 
     fn run_finished(&mut self) -> bool {

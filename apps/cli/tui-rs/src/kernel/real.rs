@@ -796,6 +796,7 @@ pub struct RealKernel {
     skill_query: Option<String>,
     interview: Option<JoinHandle<()>>,
     once: Option<OnceRoute>,
+    notices: Vec<String>,
     failure_route: Option<crate::app::next_step::Route>,
     refresher: Option<(super::OffersAsk, JoinHandle<()>)>,
     offers_asked: u64,
@@ -865,6 +866,7 @@ impl RealKernel {
             skill_query: None,
             interview: None,
             once: None,
+            notices: Vec::new(),
             failure_route: None,
             refresher: None,
             offers_asked: 0,
@@ -1243,6 +1245,12 @@ impl RealKernel {
         self.switch_route(once.previous).is_ok() || followed
     }
 
+    fn send_notices(&mut self) {
+        for notice in std::mem::take(&mut self.notices) {
+            (self.bridge.sink)(KernelMsg::Warning(notice));
+        }
+    }
+
     fn follow_chat_completions_move(&mut self) -> bool {
         if self.is_running() {
             return false;
@@ -1281,16 +1289,16 @@ impl RealKernel {
             .route_for(None, Some(&offer_id), None, current.effort.clone())
             .ok()?;
         if let Err(err) = self.switch_route(moved.clone()) {
-            (self.bridge.sink)(KernelMsg::Warning(format!(
+            self.notices.push(format!(
                 "Metask serves {} on Chat Completions now, but this session could not switch to it ({err}); it is tried again before the next turn.",
                 current.model
-            )));
+            ));
             return None;
         }
-        (self.bridge.sink)(KernelMsg::Warning(format!(
+        self.notices.push(format!(
             "Switched {} to Chat Completions: the Metask gateway now offers it only there.",
             current.model
-        )));
+        ));
         if let Some(once) = self.once.as_mut()
             && once.previous.provider == current.provider
             && once.previous.model == current.model
@@ -1753,6 +1761,7 @@ impl RealKernel {
         })?;
         self.renew_metask_sign_in();
         self.settle_once();
+        self.send_notices();
         self.join_worker();
         let mcp_describe = self
             .follow_mcp()
@@ -2090,6 +2099,10 @@ impl Kernel for RealKernel {
         self.settle_once()
     }
 
+    fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
     fn interview_finished(&mut self) {
         if !self.is_running() {
             self.join_interview();
@@ -2198,6 +2211,7 @@ impl Kernel for RealKernel {
             .find(|(id, _)| id == "reasoning_effort")
             .map(|(_, v)| v.clone());
         self.settle_once();
+        self.send_notices();
         let route = self.route_for(None, Some(&commit.offer_id), None, effort.clone())?;
         let previous = self.config.route.clone();
         self.switch_route(route)?;

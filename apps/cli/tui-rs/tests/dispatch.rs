@@ -150,6 +150,48 @@ fn a_kernel_notification_is_shown_in_the_transcript_as_it_arrives() {
 }
 
 #[test]
+fn a_kernel_notification_with_control_characters_reaches_the_transcript_printable() {
+    let mut d = driver(&format!(
+        "user q\nevent {}\nassistant ok\nend\n",
+        serde_json::json!({ "notification": { "message": "done\u{1b}[2J\u{7}" } })
+    ));
+    d.advance(2);
+    let (kind, text) = last(&d);
+    assert_eq!(kind, CellKind::Warning);
+    assert_eq!(text, "done\u{FFFD}[2J\u{FFFD}");
+}
+
+const SWITCHED: &str =
+    "Switched GLM-5.3-Flash-Nice to Chat Completions: the Metask gateway now offers it only there.";
+
+#[test]
+fn a_route_switch_the_kernel_reports_when_the_turn_ends_is_shown_once() {
+    let mut d = driver("user q\nassistant ok\nend\nuser r\nassistant again\nend\n");
+    d.advance(2);
+    d.kernel.route_notices.push(format!("{SWITCHED}\u{1b}]0;x"));
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    let shown: Vec<_> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::Warning)
+        .map(|c| c.text.clone())
+        .collect();
+    assert_eq!(shown, [format!("{SWITCHED}\u{FFFD}]0;x")]);
+    d.advance(3);
+    let count = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.text.starts_with("Switched "))
+        .count();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn thinking_shows_live_then_collapses_when_the_answer_starts() {
     let mut d = driver("user q\nthink 先想想\nthink \\n再想想\nassistant 答\n");
     d.advance(3);

@@ -3520,7 +3520,7 @@ fn a_metask_route_the_kernel_moves_to_chat_completions_is_announced_and_followed
         );
         assert!(!s.kernel().run_finished(), "the route is followed once");
         expect_moved_turn(&mut s, "tok-session-8888", "next turn");
-        assert_eq!(switched_notices(&mut s), [SWITCHED_FLASH], "said once");
+        assert_eq!(switched_notices(&mut s), Vec::<String>::new(), "said once");
     });
 }
 
@@ -3611,14 +3611,14 @@ fn an_effort_used_for_the_turn_that_moved_to_chat_completions_goes_back_on_chat_
 }
 
 fn switched_notices(s: &mut Started) -> Vec<String> {
-    s.inbox
-        .drain()
-        .iter()
-        .filter_map(|m| match m {
-            KernelMsg::Warning(text) if text.starts_with("Switched ") => Some(text.clone()),
-            _ => None,
-        })
-        .collect()
+    let mut notices = s.kernel().take_notices();
+    let seen = s.inbox.seen.len();
+    notices.extend(s.inbox.drain()[seen..].iter().filter_map(|m| match m {
+        KernelMsg::Warning(text) => Some(text.clone()),
+        _ => None,
+    }));
+    notices.retain(|text| text.starts_with("Switched "));
+    notices
 }
 
 const SWITCHED_FLASH: &str =
@@ -3706,7 +3706,7 @@ fn a_push_notification_with_a_list_offering_the_model_on_chat_completions_only_s
         let (head, body) = s.first_request();
         assert_eq!(head.path, "/v1/chat/completions");
         assert_eq!(body["model"], FLASH_NICE);
-        assert_eq!(switched_notices(&mut s), [SWITCHED_FLASH], "said once");
+        assert_eq!(switched_notices(&mut s), Vec::<String>::new(), "said once");
     });
 }
 
@@ -3738,10 +3738,12 @@ fn a_move_the_session_cannot_switch_to_keeps_both_routes_says_so_and_is_tried_ag
             route.effort, None,
             "the one-turn route went back to the one before it"
         );
-        s.inbox.wait_for(|m| {
-            matches!(m, KernelMsg::Warning(text)
-                if text.contains("Chat Completions") && text.contains("tried again"))
-        });
+        let notices = s.kernel().take_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("could not switch") && notices[0].contains("tried again"),
+            "{notices:?}"
+        );
 
         let mut renewed = signed_in_to(&s.boot.provider);
         renewed["access_token"] = json!("tok-renewed-1212");
