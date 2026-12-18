@@ -159,9 +159,8 @@ def make_dist(root: Path) -> Path:
     dist = root / "dist"
     dist.mkdir(parents=True)
     entries = []
-    for target in cdn.ARCHIVE_TARGETS:
-        name = cdn.archive_name(VERSION, target)
-        payload = f"archive for {target}\n".encode("ascii")
+    for name in cdn.release_archives(VERSION):
+        payload = f"archive {name}\n".encode("ascii")
         (dist / name).write_bytes(payload)
         digest = sha(payload)
         (dist / (name + ".sha256")).write_bytes(f"{digest}  {name}\n".encode("ascii"))
@@ -216,14 +215,40 @@ class StageTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), (self.tmp / "two" / relative).read_bytes(), str(relative))
         names = sorted(path.name for path in (self.tmp / "one" / f"v{VERSION}").iterdir())
         self.assertEqual(names, sorted(cdn.bundle_files(VERSION)))
-        self.assertEqual(len(names), 13)
+        self.assertEqual(len(names), 21)
         latest = (self.tmp / "one" / "metacodes" / "latest.txt").read_text(encoding="utf-8")
         self.assertEqual(cdn.render_latest(VERSION, CI_PUBLISHED, second.digests), latest)
 
+    def test_latest_keeps_the_gz_and_zip_rows_and_adds_an_xz_row_after_them(self) -> None:
+        cdn.stage_bundle(VERSION, self.dist, INSTALLERS, self.tmp / "out", CI_PUBLISHED)
+        lines = (self.tmp / "out" / "metacodes" / "latest.txt").read_text(encoding="utf-8").splitlines()
+        rows = [line.split("\t") for line in lines[3:]]
+        url = f"{cdn.DOWNLOADS_BASE}/v{VERSION}"
+        self.assertEqual([(key, address) for key, address, _ in rows], [
+            ("installer-sh", f"{url}/install.sh"),
+            ("installer-ps1", f"{url}/install.ps1"),
+            ("aarch64-macos", f"{url}/metacodes-{VERSION}-aarch64-macos.tar.gz"),
+            ("x86_64-macos", f"{url}/metacodes-{VERSION}-x86_64-macos.tar.gz"),
+            ("aarch64-linux-gnu", f"{url}/metacodes-{VERSION}-aarch64-linux-gnu.tar.gz"),
+            ("x86_64-linux-gnu", f"{url}/metacodes-{VERSION}-x86_64-linux-gnu.tar.gz"),
+            ("x86_64-windows-gnu", f"{url}/metacodes-{VERSION}-x86_64-windows-gnu.zip"),
+            ("aarch64-macos-xz", f"{url}/metacodes-{VERSION}-aarch64-macos.tar.xz"),
+            ("x86_64-macos-xz", f"{url}/metacodes-{VERSION}-x86_64-macos.tar.xz"),
+            ("aarch64-linux-gnu-xz", f"{url}/metacodes-{VERSION}-aarch64-linux-gnu.tar.xz"),
+            ("x86_64-linux-gnu-xz", f"{url}/metacodes-{VERSION}-x86_64-linux-gnu.tar.xz"),
+        ])
+        for (_, address, digest) in rows:
+            self.assertEqual(digest, sha((self.tmp / "out" / f"v{VERSION}" / address.rsplit("/", 1)[1]).read_bytes()))
+        sums = (self.tmp / "out" / f"v{VERSION}" / cdn.sums_name(VERSION)).read_text(encoding="ascii")
+        self.assertIn(f"  metacodes-{VERSION}-x86_64-linux-gnu.tar.xz\n", sums)
+
     def test_stage_refuses_each_bad_input(self) -> None:
         archive = cdn.archive_name(VERSION, "aarch64-macos")
+        xz = cdn.xz_archive_name(VERSION, "x86_64-linux-gnu")
         scenarios = {
             "missing-archive": (lambda dist: (dist / archive).unlink(), INSTALLERS),
+            "missing-xz": (lambda dist: (dist / xz).unlink(), INSTALLERS),
+            "tampered-xz": (lambda dist: (dist / xz).write_bytes(b"tampered"), INSTALLERS),
             "tampered-sidecar": (
                 lambda dist: (dist / (archive + ".sha256")).write_bytes(f"{'0' * 64}  {archive}\n".encode("ascii")),
                 INSTALLERS,
@@ -278,21 +303,22 @@ class StageTests(unittest.TestCase):
 
 
 def write_cli_archive(dest: Path, coordinate: str, target: str, abi_revision: int = 26) -> Path:
-    suffix = "zip" if target == "x86_64-windows-gnu" else "tar.gz"
     stem = f"metacodes-{coordinate}-{target}"
-    archive = dest / f"{stem}.{suffix}"
     manifest = json.dumps({"contract": {"binary_abi_revision": abi_revision}}).encode("utf-8")
-    if suffix == "zip":
-        with zipfile.ZipFile(archive, "w") as handle:
-            handle.writestr(f"{stem}/manifest.json", manifest)
-    else:
-        with tarfile.open(archive, "w:gz") as handle:
-            info = tarfile.TarInfo(f"{stem}/manifest.json")
-            info.size = len(manifest)
-            handle.addfile(info, io.BytesIO(manifest))
-    digest = sha(archive.read_bytes())
-    (dest / f"{archive.name}.sha256").write_bytes(f"{digest}  {archive.name}\n".encode("ascii"))
-    return archive
+    suffixes = ["zip"] if target == "x86_64-windows-gnu" else ["tar.gz", "tar.xz"]
+    for suffix in suffixes:
+        archive = dest / f"{stem}.{suffix}"
+        if suffix == "zip":
+            with zipfile.ZipFile(archive, "w") as handle:
+                handle.writestr(f"{stem}/manifest.json", manifest)
+        else:
+            with tarfile.open(archive, f"w:{suffix[4:]}") as handle:
+                info = tarfile.TarInfo(f"{stem}/manifest.json")
+                info.size = len(manifest)
+                handle.addfile(info, io.BytesIO(manifest))
+        digest = sha(archive.read_bytes())
+        (dest / f"{archive.name}.sha256").write_bytes(f"{digest}  {archive.name}\n".encode("ascii"))
+    return dest / f"{stem}.{suffixes[0]}"
 
 
 def eval_workflow_if(expr: str, *, event_name: str, product: str, dry_run: bool) -> bool:
@@ -428,8 +454,8 @@ class RehearseTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in dist.iterdir()), before_dist)
         cdn_dist_names = sorted(path.name for path in (work / "cdn-dist").iterdir())
         expected_dist = sorted(
-            [cdn.archive_name(VERSION, t) for t in cdn.ARCHIVE_TARGETS]
-            + [cdn.archive_name(VERSION, t) + ".sha256" for t in cdn.ARCHIVE_TARGETS]
+            cdn.release_archives(VERSION)
+            + [name + ".sha256" for name in cdn.release_archives(VERSION)]
             + [cdn.sums_name(VERSION)]
         )
         self.assertEqual(cdn_dist_names, expected_dist)
@@ -534,6 +560,8 @@ class PublishTests(unittest.TestCase):
         self.server.fallback = False
         self.server.forced = {}
         self.server.stale = {}
+        self.server.old = {}
+        self.server.requests = []
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -721,6 +749,14 @@ class PublishTests(unittest.TestCase):
         self.assertIn(name, err)
         self.assertEqual(self.calls("npx"), [])
 
+    def test_refuses_an_xz_archive_that_differs_from_the_published_release(self) -> None:
+        name = cdn.xz_archive_name(VERSION, "aarch64-macos")
+        (self.fake_root / "gh" / "assets" / name).write_bytes(b"not the built archive")
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn(name, err)
+        self.assertEqual(self.calls("npx"), [])
+
     def test_refuses_a_sums_file_that_differs_from_the_published_release(self) -> None:
         sums = self.fake_root / "gh" / "assets" / cdn.sums_name(VERSION)
         sums.write_bytes(sums.read_bytes() + b"0" * 64 + b"  extra\n")
@@ -786,6 +822,32 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual((self.fake_root / "site" / "metacodes" / "install.ps1").read_bytes()[:2], b"<#")
         self.assertIn(f"version={VERSION}\n", self.live_latest())
+
+    def test_a_site_installer_that_serves_its_old_bytes_twice_passes_on_the_third_try(self) -> None:
+        original_deploy = cdn.deploy_site
+
+        def deploy_then_serve_old_bytes(site: Path) -> None:
+            original_deploy(site)
+            self.server.requests.clear()
+            self.server.old["site/metacodes/install.sh"] = [2, b"#!/bin/sh\necho the previous installer\n"]
+
+        with mock.patch.object(cdn, "deploy_site", deploy_then_serve_old_bytes):
+            code, _, err = self.publish()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.server.old["site/metacodes/install.sh"][0], 0)
+        installer_gets = [path for path in self.server.requests if urllib.parse.urlsplit(path).path.endswith("/site/metacodes/install.sh")]
+        self.assertEqual(len(installer_gets), 3, installer_gets)
+        for path in installer_gets:
+            self.assertRegex(urllib.parse.urlsplit(path).query, r"^t=[0-9]+$")
+
+    def test_live_installers_are_fetched_past_the_cache(self) -> None:
+        code, _, err = self.publish()
+        self.assertEqual(code, 0, err)
+        for name in cdn.INSTALLERS:
+            gets = [path for path in self.server.requests if urllib.parse.urlsplit(path).path == f"/site/metacodes/{name}"]
+            self.assertTrue(gets, name)
+            for path in gets:
+                self.assertRegex(urllib.parse.urlsplit(path).query, r"^t=[0-9]+$", path)
 
     def test_a_live_installer_that_stays_an_html_page_fails_live_verification(self) -> None:
         original_deploy = cdn.deploy_site
@@ -1067,11 +1129,15 @@ class LoopbackHandler(http.server.BaseHTTPRequestHandler):
         if relative == "" or relative.endswith("/"):
             relative += "index.html"
         target = self.server.root / relative
+        self.server.requests.append(self.path)
         if relative in self.server.forced:
             status, body = self.server.forced[relative], b"unavailable"
         elif self.server.stale.get(relative, 0) > 0:
             self.server.stale[relative] -= 1
             status, body = 200, b"<!DOCTYPE html><html>tcb-spa-fallback</html>"
+        elif self.server.old.get(relative, [0])[0] > 0:
+            self.server.old[relative][0] -= 1
+            status, body = 200, self.server.old[relative][1]
         elif target.is_file():
             status, body = 200, target.read_bytes()
         elif self.server.fallback:

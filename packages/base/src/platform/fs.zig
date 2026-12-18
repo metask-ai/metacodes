@@ -1433,6 +1433,45 @@ pub fn exists(path: [*:0]const u8) bool {
 extern "kernel32" fn GetFileAttributesW(lpFileName: [*:0]const u16) callconv(.winapi) u32;
 extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 
+pub const Presence = enum { present, absent, unknown };
+
+pub fn presence(path: [*:0]const u8) Presence {
+    if (is_windows) {
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(std.mem.span(path), &wbuf) catch return .unknown;
+        if (windowsAttributes(wide) != null) return .present;
+        const code = GetLastError();
+        return if (code == 2 or code == 3) .absent else .unknown;
+    }
+    if (std.c.access(path, std.c.F_OK) == 0) return .present;
+    return if (lastErrnoIs(.NOENT) or lastErrnoIs(.NOTDIR)) .absent else .unknown;
+}
+
+test "presence tells a path that is gone from one that cannot be looked up" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "guarded");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "guarded/file", .data = "x" });
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const file = try std.fmt.bufPrintZ(&file_buf, "{s}/guarded/file", .{root});
+    var gone_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const gone = try std.fmt.bufPrintZ(&gone_buf, "{s}/guarded/gone", .{root});
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&dir_buf, "{s}/guarded", .{root});
+
+    try std.testing.expectEqual(Presence.present, presence(file));
+    try std.testing.expectEqual(Presence.present, presence(dir));
+    try std.testing.expectEqual(Presence.absent, presence(gone));
+    if (is_windows) return;
+    if (std.c.geteuid() == 0) return;
+    try std.testing.expectEqual(@as(c_int, 0), chmod(dir, 0));
+    defer _ = chmod(dir, 0o700);
+    try std.testing.expectEqual(Presence.unknown, presence(file));
+    try std.testing.expectEqual(Presence.unknown, presence(gone));
+}
+
 /// 路径存在**且不是目录**(跟随 symlink)。PATH 查找用:POSIX 上可搜索目录的
 /// `access(X_OK)` 也返 0,裸判会把一个叫 `zls` 的目录当成 server 二进制交给 spawn。
 /// 跟随 symlink 是必须的——PATH 里的可执行文件常是软链(homebrew/npm/rustup 全这么装)。

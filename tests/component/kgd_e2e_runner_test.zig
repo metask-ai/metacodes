@@ -156,6 +156,10 @@ const InProcessService = struct {
     launches: u32 = 0,
     /// Why the last launch failed, for the test's own failure message.
     last_error: ?anyerror = null,
+    watch_interval_ms: ?u32 = null,
+    service_executable: ?[]const u8 = null,
+    watched: ?core.kgd_runtime_exports.ServiceWatch = null,
+    finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn launcher(self: *InProcessService) core.kg_autostart.Autostart.Launcher {
         return .{ .ctx = self, .launch = launch };
@@ -175,6 +179,7 @@ const InProcessService = struct {
         errdefer config.deinit(self.allocator);
         const staging = try core.kgd_runtime_exports.stagingDir(self.allocator, state_root);
         errdefer self.allocator.free(staging);
+        if (self.watch_interval_ms != null) self.watched = core.kgd_runtime_exports.watchOf(&config, self.service_executable);
         const supervisor = try Supervisor.start(self.allocator, .{
             .store_path = config.store_path,
             .cli_path = config.cli_path,
@@ -182,12 +187,27 @@ const InProcessService = struct {
             .api_key = config.api_key,
             .port = config.port,
             .staging_dir = staging,
+            .watch = if (self.watched) |*watched| watched.watch(self.watch_interval_ms.?) else .{},
         });
         errdefer supervisor.deinit();
-        self.thread = try std.Thread.spawn(.{}, Supervisor.serveForever, .{supervisor});
+        self.thread = try std.Thread.spawn(.{}, serveAndSignal, .{ supervisor, &self.finished });
         self.supervisor = supervisor;
         self.config = config;
         self.staging = staging;
+    }
+
+    fn serveAndSignal(supervisor: *Supervisor, finished: *std.atomic.Value(bool)) void {
+        supervisor.serveForever();
+        finished.store(true, .release);
+    }
+
+    fn exitedWithin(self: *InProcessService, limit_ms: i64) bool {
+        const deadline = core.util_time.nowMs() + limit_ms;
+        while (core.util_time.nowMs() < deadline) {
+            if (self.finished.load(.acquire)) return true;
+            platform.sync.sleepMs(20);
+        }
+        return self.finished.load(.acquire);
     }
 
     fn deinit(self: *InProcessService) void {
@@ -515,4 +535,79 @@ test "Kgd: a stale pin in a METACODES_KG_CONFIG file is reported, never rewritte
     const now = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, config_path, a, .limited(64 << 10));
     defer a.free(now);
     try std.testing.expectEqualStrings(written, now);
+}
+
+const WatchedChange = enum { configuration, store, tinykg, service_executable };
+
+fn expectServiceNotices(change: WatchedChange) !void {
+    const a = std.testing.allocator;
+    const cli = tinykg_binary.find(a) orelse return error.SkipZigTest;
+    defer a.free(cli);
+    const daemon = daemonPath(a) orelse return error.SkipZigTest;
+    defer a.free(daemon);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const exe_suffix = if (@import("builtin").os.tag == .windows) ".exe" else "";
+    try std.Io.Dir.cwd().copyFile(cli, tmp.dir, "tinykg" ++ exe_suffix, std.testing.io, .{});
+    const cli_copy = try std.fmt.allocPrintSentinel(a, "{s}/tinykg{s}", .{ root, exe_suffix }, 0);
+    defer a.free(cli_copy);
+    const daemon_z = try a.dupeZ(u8, daemon);
+    defer a.free(daemon_z);
+    var env = try staleEnv(a, cli_copy.ptr, daemon_z.ptr);
+    defer for (&env) |*entry| entry.restore(a);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "service-exe", .data = "first build\n" });
+    const service_exe = try std.fmt.allocPrint(a, "{s}/service-exe", .{root});
+    defer a.free(service_exe);
+
+    var installed = try core.kgd_install.run(a, root, .{});
+    defer installed.deinit(a);
+    var service = InProcessService{ .allocator = a, .watch_interval_ms = 100, .service_executable = service_exe };
+    defer service.deinit();
+    try service.start(root, null);
+    try std.testing.expect(!service.exitedWithin(300));
+
+    const expected: core.kgd_server.WorldChange = switch (change) {
+        .configuration => blk: {
+            try std.Io.Dir.cwd().deleteFile(std.testing.io, installed.config_path);
+            break :blk .path_gone;
+        },
+        .store => blk: {
+            std.Io.Dir.cwd().deleteTree(std.testing.io, service.config.?.store_path) catch |err| {
+                if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+                return err;
+            };
+            break :blk .path_gone;
+        },
+        .tinykg => blk: {
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tinykg.next", .data = "another build\n" });
+            try tmp.dir.rename("tinykg.next", tmp.dir, "tinykg" ++ exe_suffix, std.testing.io);
+            break :blk .executable_changed;
+        },
+        .service_executable => blk: {
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "service-exe.next", .data = "second build\n" });
+            try tmp.dir.rename("service-exe.next", tmp.dir, "service-exe", std.testing.io);
+            break :blk .executable_changed;
+        },
+    };
+    if (!service.exitedWithin(5_000)) return error.TestExpectedServiceExit;
+    try std.testing.expectEqual(@as(?core.kgd_server.WorldChange, expected), service.supervisor.?.worldChanged());
+}
+
+test "Kgd: `metacodes kgd` stops once the daemon.json it serves is gone" {
+    try expectServiceNotices(.configuration);
+}
+
+test "Kgd: `metacodes kgd` stops once the store it serves is gone" {
+    try expectServiceNotices(.store);
+}
+
+test "Kgd: `metacodes kgd` stops once the TinyKG binaries it runs are replaced" {
+    try expectServiceNotices(.tinykg);
+}
+
+test "Kgd: `metacodes kgd` stops once its own executable is replaced" {
+    try expectServiceNotices(.service_executable);
 }

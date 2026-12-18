@@ -1066,7 +1066,7 @@ fn permissions_shows_canonical_mode_and_session_rules() {
     send(&mut d, "/permissions");
     assert_eq!(
         last(&d).1,
-        "Permission mode: acceptEdits · Shift+Tab to cycle\nRules: none · add permissions.allow/ask/deny to .claude/settings.json\nSession rules (2):\n  allow: Bash(git status)\n  deny:  Write(.env)"
+        "Permission mode: accept edits · Shift+Tab to cycle\nRules: none · add permissions.allow/ask/deny to .claude/settings.json\nSession rules (2):\n  allow: Bash(git status)\n  deny:  Write(.env)"
     );
     d.state.info.permission_mode = "full_access".into();
     d.state.session_rules.allow.clear();
@@ -1075,7 +1075,7 @@ fn permissions_shows_canonical_mode_and_session_rules() {
     assert!(
         last(&d)
             .1
-            .starts_with("Permission mode: bypassPermissions · Shift+Tab to cycle\n"),
+            .starts_with("Permission mode: full access · Shift+Tab to cycle\n"),
         "{}",
         last(&d).1
     );

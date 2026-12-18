@@ -5,8 +5,8 @@
 //! whose `bin/metacodes` is `zig-out/bin/update_unit_probe`: its `install`
 //! runs the real installer (apps/cli/src/app/install.zig, no doctor), every other call
 //! is only recorded. The mirror serves `latest` as a 302 to `…/tag/<v>`, the
-//! release's SHA256SUMS and its archive (`.tar.gz`, `.zip` on Windows), and
-//! records every request. Under `/cb` it stands in for CloudBase instead:
+//! release's SHA256SUMS and its archive (`.tar.gz` or `.tar.xz`, `.zip` on
+//! Windows), and records every request. Under `/cb` it stands in for CloudBase instead:
 //! `latest.txt` names the version, and `/files/v<v>/` holds the release's
 //! files. So each test sees what update sent over the wire, what it ran, and
 //! what the install looks like afterwards.
@@ -348,6 +348,27 @@ const Env = struct {
         try self.mirror.route(.{ .path = try std.fmt.allocPrint(a, "/files/v{s}/metacodes-{s}-SHA256SUMS", .{ release.version, release.version }), .body = sums });
     }
 
+    fn publishCloudBaseWithXz(self: *Env, release: Release) !void {
+        const a = self.arena();
+        const staged = try self.stage(release);
+        const archives: []const struct { ext: []const u8, bytes: []const u8 } = if (is_windows)
+            &.{.{ .ext = ".zip", .bytes = try archive_fixture.zip(a, staged.members) }}
+        else
+            &.{
+                .{ .ext = ".tar.gz", .bytes = try archive_fixture.tarGz(a, staged.members) },
+                .{ .ext = ".tar.xz", .bytes = try archive_fixture.tarXz(a, staged.members) },
+            };
+        var sums: std.ArrayList(u8) = .empty;
+        for (archives) |archive| {
+            const asset = try std.fmt.allocPrint(a, "metacodes-{s}-{s}{s}", .{ release.version, update.hostTargetId(), archive.ext });
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(archive.bytes, &digest, .{});
+            try sums.print(a, "{s}  {s}\n", .{ &std.fmt.bytesToHex(digest, .lower), asset });
+            try self.mirror.route(.{ .path = try std.fmt.allocPrint(a, "/files/v{s}/{s}", .{ release.version, asset }), .body = archive.bytes });
+        }
+        try self.mirror.route(.{ .path = try std.fmt.allocPrint(a, "/files/v{s}/metacodes-{s}-SHA256SUMS", .{ release.version, release.version }), .body = sums.items });
+    }
+
     fn setLatestManifest(self: *Env, version: []const u8) !void {
         const a = self.arena();
         const files = try std.fmt.allocPrint(a, "{s}/files/v{s}", .{ try self.base(), version });
@@ -403,6 +424,23 @@ const Env = struct {
 
     fn clearProbeLog(self: *Env) void {
         std.Io.Dir.cwd().deleteFile(testing.io, self.log_path) catch {};
+    }
+
+    fn leaveSdk(self: *Env) !void {
+        const a = self.arena();
+        const lib = try std.fs.path.join(a, &.{ self.prefix, "sdk", "agentcore", "lib", "libagentcore.a" });
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(lib).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = lib, .data = "library" });
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("library", &digest, .{});
+        const manifest = try std.fmt.allocPrint(a, "{{\"name\": \"agentcore\", \"files\": [{{\"path\": \"lib/libagentcore.a\", \"sha256\": \"{s}\"}}]}}\n", .{&std.fmt.bytesToHex(digest, .lower)});
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ self.prefix, "sdk", "agentcore", "manifest.json" }), .data = manifest });
+    }
+
+    fn sdkLeft(self: *Env) bool {
+        const manifest = std.fs.path.join(self.arena(), &.{ self.prefix, "sdk", "agentcore", "manifest.json" }) catch return true;
+        std.Io.Dir.cwd().access(testing.io, manifest, .{}) catch return false;
+        return true;
     }
 
     fn noStaging(self: *Env) !void {
@@ -1118,6 +1156,31 @@ test "update: the default base is CloudBase: an install moves to the version lat
     try testing.expect(!env.mirror.requested("/download/"));
 }
 
+test "update: a release that lists a .tar.xz beside its .tar.gz installs from the .tar.xz on macOS and Linux, from the zip on Windows" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    env.default_base = try env.cloudBase();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    try env.publishCloudBaseWithXz(.{ .version = "1.1.0" });
+    try env.setLatestManifest("1.1.0");
+
+    const outcome = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    try testing.expectEqualStrings("1.1.0", outcome.to);
+    const stem = try std.fmt.allocPrint(env.arena(), "/files/v1.1.0/metacodes-1.1.0-{s}", .{update.hostTargetId()});
+    if (is_windows) {
+        try testing.expect(env.mirror.requested(try std.fmt.allocPrint(env.arena(), "{s}.zip", .{stem})));
+    } else {
+        try testing.expect(env.mirror.requested(try std.fmt.allocPrint(env.arena(), "{s}.tar.xz", .{stem})));
+        try testing.expect(!env.mirror.requested(".tar.gz"));
+    }
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
+    const measured = try install.measure(env.arena(), testing.io, env.prefix);
+    try testing.expect(measured.intact());
+    try testing.expectEqualStrings("1.1.0", measured.manifest.?.release.version);
+}
+
 test "update: --release-base names CloudBase over a releases-page default, and nothing is recorded" {
     var env: Env = undefined;
     try env.init();
@@ -1357,12 +1420,67 @@ test "install: --shared-state after install --help moves the legacy state, also 
     }
 }
 
+test "update: a release without an SDK removes the SDK an earlier install left once nothing uses it" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    try env.leaveSdk();
+    env.clearProbeLog();
+    _ = try env.run(.{ .no_sdk = true });
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
+    try testing.expect(env.sdkLeft());
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    platform.paths.setEnv(HELP_ENV, "usage: metacodes install --prefix <dir> [--sdk <agentcore-bundle-dir>] [--upgrade]\n");
+    env.clearProbeLog();
+    _ = try env.run(.{});
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
+    try testing.expect(env.sdkLeft());
+    platform.paths.unsetEnv(HELP_ENV);
+
+    if (!is_windows) {
+        try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+        const held = try std.fs.path.join(env.arena(), &.{ env.prefix, "sdk", "agentcore", "lib", "libagentcore.a" });
+        var child = try std.process.spawn(testing.io, .{
+            .argv = &.{ "/bin/sh", "-c", "exec 3<\"$0\"; exec sleep 60", held },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var tries: usize = 0;
+        while (tries < 200) : (tries += 1) {
+            if (try platform.process_scan.heldOpenByOthers(try env.arena().dupeZ(u8, held))) break;
+            try std.Io.sleep(testing.io, .fromMilliseconds(10), .awake);
+        }
+        env.clearProbeLog();
+        const kept = env.run(.{});
+        child.kill(testing.io);
+        try testing.expectEqual(update.Action.upgrade, (try kept).action);
+        try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--no-sdk" });
+        try testing.expect(env.sdkLeft());
+    }
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    env.clearProbeLog();
+    const removed = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, removed.action);
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--no-sdk" });
+    try testing.expect(!env.sdkLeft());
+    const measured = try install.measure(env.arena(), testing.io, env.prefix);
+    try testing.expect(measured.intact());
+    try testing.expect(measured.sdk == null);
+}
+
 test "update: the real installer names every option update passes to a release unit" {
     const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);
     const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ cli, "install", "--help" } });
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
-    for ([_][]const u8{ "--prefix", "--upgrade", "--sdk", "--allow-downgrade", "--release-base", "--checkout" }) |flag| {
+    for ([_][]const u8{ "--prefix", "--upgrade", "--sdk", "--no-sdk", "--allow-downgrade", "--release-base", "--checkout" }) |flag| {
         if (std.mem.indexOf(u8, result.stdout, flag) == null) {
             std.debug.print("`metacodes install --help` no longer names {s}:\n{s}\n", .{ flag, result.stdout });
             return error.TestExpectedEqual;

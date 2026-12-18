@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const time = @import("time.zig");
 const sync = @import("platform").sync;
 
@@ -95,7 +96,9 @@ fn initFromEnvLocked() void {
         parseLogSpec(spec) catch {};
     }
 
-    if (std.c.getenv("METACODES_LOG_FILE")) |path_c| {
+    var log_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var log_path_fba = std.heap.FixedBufferAllocator.init(&log_path_buf);
+    if (platform_paths.envOwnedZ(log_path_fba.allocator(), "METACODES_LOG_FILE") catch null) |path_c| {
         const fd = pfs.open(path_c, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
         if (fd >= 0) {
             g_log_file_fd = fd;

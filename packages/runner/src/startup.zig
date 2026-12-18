@@ -1,6 +1,7 @@
 const std = @import("std");
 const model_name = @import("metacodes-internal").api.model_name;
 const platform_term = @import("metacodes-internal").platform.terminal;
+const platform_paths = @import("metacodes-internal").platform.paths;
 const pfs = @import("metacodes-internal").platform.fs;
 const types = @import("metacodes-internal").types;
 const app_mod = @import("app.zig");
@@ -45,7 +46,6 @@ const swarm_context = @import("metacodes-internal").swarm.context;
 const swarm_teammate_process = @import("metacodes-internal").swarm.teammate_process;
 const launch = @import("metacodes-base").app.startup;
 const state_recovery = @import("metacodes-base").app.state_recovery;
-const platform_paths = @import("metacodes-internal").platform.paths;
 const abort = @import("metacodes-internal").util.abort;
 const tool_result_metrics = @import("metacodes-internal").core.tool_result_metrics;
 const transcript = @import("metacodes-internal").core.transcript;
@@ -108,7 +108,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .terminal => |ui| try ui.command(init, allocator, directories, commands(init.io)),
         .headless => |runner| runner.command(init, allocator, directories),
     };
-    if (exit_code) |code| std.process.exit(code);
+    if (exit_code) |code| platform_term.exitProcess(code);
 
     var teamwork_host_config: types.Config = .{};
     const teamwork_request = try maybePrepareTeamwork(init, allocator, directories.consumed, &teamwork_host_config);
@@ -119,7 +119,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
 
     if (config.parse_error) |parse_err| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{parse_err});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     }
     if (config.show_version) {
         // `--json` is the headless output flag; with `--version` it selects the
@@ -136,7 +136,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 version_info.writeShort;
         render(&out.writer, VERSION, info) catch |err| {
             std.debug.print("error: cannot render --version ({s})\n", .{@errorName(err)});
-            std.process.exit(1);
+            platform_term.exitProcess(1);
         };
         dumpWrite(out.written());
         return;
@@ -148,7 +148,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .token = if (std.c.getenv("METACODES_WEB_TOKEN")) |c| std.mem.span(c) else null,
     }, allocator)) |refusal| {
         std.debug.print("error: {s}\n", .{refusal});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     }
     // The learning turn's print-mode environment and its verdict-source rule.
     if (resolveLearningTurn(&config, .{
@@ -156,7 +156,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .host_check_armed = host_check.endOfRunArmedFromEnv(),
     }, allocator)) |refusal| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{refusal});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     }
     // The isolated verifier's print-mode environment and its pinned-check rule.
     if (resolveVerifier(&config, .{
@@ -164,7 +164,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .host_check_armed = host_check.endOfRunArmedFromEnv(),
     }, allocator)) |refusal| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{refusal});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     }
     directories.applyRemaining(config.state_dir, config.sessions_dir);
 
@@ -174,26 +174,26 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // child id, then leave those snapshots stale after the writer switch.
     if (config.teammate_name.len > 0 and (config.teammate_parent_session.len == 0 or config.teammate_lease_id.len == 0)) {
         std.debug.print("error: --agent-name requires --parent-session-id and --teammate-lease-id\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     }
     if (config.teammate_name.len > 0 and config.teammate_parent_session.len > 0) {
         const parent = @import("metacodes-internal").core.session_id.SessionId.fromSlice(config.teammate_parent_session) orelse {
             std.debug.print("error: invalid --parent-session-id\n", .{});
-            std.process.exit(2);
+            platform_term.exitProcess(2);
         };
         if (@import("metacodes-internal").core.session_id.SessionId.fromSlice(config.teammate_lease_id) == null) {
             std.debug.print("error: invalid --teammate-lease-id\n", .{});
-            std.process.exit(2);
+            platform_term.exitProcess(2);
         }
         if (config.session_id) |explicit| {
             if (!std.mem.eql(u8, explicit, parent.asSlice())) {
                 std.debug.print("error: --session and --parent-session-id must match for a teammate\n", .{});
-                std.process.exit(2);
+                platform_term.exitProcess(2);
             }
         } else {
             config.session_id = allocator.dupe(u8, parent.asSlice()) catch {
                 std.debug.print("error: out of memory while binding teammate session\n", .{});
-                std.process.exit(2);
+                platform_term.exitProcess(2);
             };
         }
     }
@@ -201,31 +201,31 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     defer if (teammate_key) |key| std.crypto.secureZero(u8, key);
     if ((config.teammate_key_fd != null) != (config.teammate_key_route != null)) {
         std.debug.print("error: a teammate key requires its descriptor and route together\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     }
     if (config.teammate_key_fd) |fd| {
         if (config.teammate_name.len == 0) {
             std.debug.print("error: --teammate-key-fd is only for a teammate process\n", .{});
-            std.process.exit(2);
+            platform_term.exitProcess(2);
         }
         if (config.api_key != null or std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) {
             std.debug.print("error: --teammate-key-fd cannot be combined with --api-key or METACODES_API_KEY_FD\n", .{});
-            std.process.exit(2);
+            platform_term.exitProcess(2);
         }
         teammate_key = teammate_route_mod.takeHandedKey(allocator, fd) catch |err| {
             std.debug.print("error: the key handed on --teammate-key-fd cannot be used: {s}\n", .{@errorName(err)});
-            std.process.exit(2);
+            platform_term.exitProcess(2);
         };
         if (config.provider_profile == null or config.provider_channel == null) {
             std.debug.print("error: a teammate key requires a named provider and channel\n", .{});
-            std.process.exit(2);
+            platform_term.exitProcess(2);
         }
     }
 
     // The state root, after `--version` (which needs no state) and before
     // anything that reads or writes some.
-    config.state_root = hostStateRoot() catch std.process.exit(2);
-    config.sessions_root = hostSessionsRoot() catch std.process.exit(2);
+    config.state_root = hostStateRoot() catch platform_term.exitProcess(2);
+    config.sessions_root = hostSessionsRoot() catch platform_term.exitProcess(2);
     // The CLI does not take the built-in System-One advisor service (#474):
     // a session's request and memory excerpts leave the machine for the
     // advisor only when config.json or METACODES_JEV_URL names one. `doctor`
@@ -254,7 +254,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // the transcript writer start as that session, and no new session
     // directory is made. The conversation loads once the App exists.
     if (config.resume_session) |query| {
-        config.session_id = resolveResumeSession(allocator, config.sessions_root, query) catch std.process.exit(1);
+        config.session_id = resolveResumeSession(allocator, config.sessions_root, query) catch platform_term.exitProcess(1);
     }
 
     // 初始化日志：读 METACODES_LOG / METACODES_LOG_FILE 环境变量
@@ -269,13 +269,13 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     }
     applyAuthPrecedenceEnv(&config);
     if (config.record_dir == null) {
-        if (std.c.getenv("METACODES_RECORD_DIR")) |c| config.record_dir = std.mem.span(c);
+        if (try platform_paths.envOwned(allocator, "METACODES_RECORD_DIR")) |c| config.record_dir = c;
     }
     if (std.c.getenv("METACODES_LONG_HORIZON_ARM")) |c| {
         const value = std.mem.span(c);
         config.long_horizon_arm = types.LongHorizonArm.parse(value) orelse {
             std.debug.print("error: invalid METACODES_LONG_HORIZON_ARM '{s}'\n", .{value});
-            std.process.exit(2);
+            platform_term.exitProcess(2);
         };
     }
 
@@ -284,7 +284,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // request URL is built, which is exactly when a bad definition should be
     // explained.
     if (config.check_providers) {
-        std.process.exit(checkProviders(allocator));
+        platform_term.exitProcess(checkProviders(allocator));
     }
 
     const mode = sessionMode(config);
@@ -294,7 +294,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .headless => |runner| blk: {
             if (teamwork_request == null and mode != null) {
                 std.debug.print("error: {s}\n", .{runner.unsupportedSession(mode.?)});
-                std.process.exit(2);
+                platform_term.exitProcess(2);
             }
             break :blk null;
         },
@@ -386,7 +386,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                     std.debug.print("error: {s}={s} in {s} names no provider this install has; `{s} --check-providers` lists them\n", .{
                         state_env_mod.provider_variable, chosen.name, local_config.path, invokedCommand(allocator),
                     });
-                    std.process.exit(2);
+                    platform_term.exitProcess(2);
                 }
                 config.provider_profile = chosen.name;
                 if (!config.model_explicit) if (local_config.get(state_env_mod.model_variable)) |model| {
@@ -410,7 +410,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     if (preset_unavailable) |unavailable| if (stops_unbound) failUnavailablePreset(allocator, unavailable);
     if (startup_decision == .directory_unchosen and stops_unbound) {
         std.debug.print("{s}", .{unchosenDirectoryError(allocator, &preset_facts)});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     }
     if (metask_session_sign_in) {
         config.provider_profile = "metask";
@@ -431,6 +431,9 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     if (infer_metask_gateway and std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")) {
         const session = try loadStartupMetask(&startup_metask, init.gpa, config.state_root);
         config.base_url = if (try startupMetaskGateway(allocator, session)) |gateway| try allocator.dupe(u8, gateway) else null;
+    } else if (requested_base_url) |url| {
+        const base = routing.providerBaseUrl(allocator, config.provider_profile, url);
+        if (base.len != url.len) config.base_url = try allocator.dupe(u8, base);
     }
     // Whether level 4 decided the route: a stored Metask default then also
     // takes the browser sign-in's key (`browserSignInKey`).
@@ -480,12 +483,12 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         config.openai_protocol_explicit = true;
         config.openai_protocol = types.OpenAIProtocol.parse(value) orelse {
             std.debug.print("error: invalid METACODES_OPENAI_PROTOCOL '{s}'\n", .{value});
-            std.process.exit(2);
+            platform_term.exitProcess(2);
         };
     }
     if (std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask") and config.openai_protocol_explicit and config.openai_protocol == .responses) {
         std.debug.print("error: Metask exposes the OpenAI chat/completions route, not Responses API\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     }
 
     if (teammate_key) |key| {
@@ -493,7 +496,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         const actual = teammate_route_mod.startupKeyRoute(&config);
         if (actual == null or !std.mem.eql(u8, &actual.?, config.teammate_key_route.?)) {
             std.debug.print("error: the teammate route differs from the route that owns its key\n", .{});
-            std.process.exit(2);
+            platform_term.exitProcess(2);
         }
         config.api_key = key;
     }
@@ -631,7 +634,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 std.debug.print(metask_session_hint, .{ .command = invokedCommand(allocator) });
             } else if (err == error.RefreshFailed) {
                 std.debug.print("error: the Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Check the connection and start again, or pass --provider/--model to use another provider.\n", .{});
-                std.process.exit(2);
+                platform_term.exitProcess(2);
             } else {
                 std.debug.print("Metask OAuth refresh failed: {s}\n", .{@errorName(err)});
             }
@@ -894,7 +897,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         // 所有 run-mode 路径统一:process.exit 跳过 defer app.deinit → MCP/LSP 子进程变孤儿,
         // exit 前显式 deinit(此时 mailbox 循环已退出,App quiescent)。
         app.deinit();
-        std.process.exit(code);
+        platform_term.exitProcess(code);
     }
 
     if (terminal) |ui| {
@@ -906,7 +909,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             }
         }
         if (config.serve_port orelse config.web_port) |port| {
-            std.process.exit(runService(ui, app, &config, api_key, port));
+            platform_term.exitProcess(runService(ui, app, &config, api_key, port));
         }
     }
 
@@ -917,7 +920,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             break :blk 1;
         };
         app.deinit(); // 同上:reap MCP/LSP 子进程(恢复运行已结束,quiescent)
-        std.process.exit(code);
+        platform_term.exitProcess(code);
     }
 
     // Headless 模式：`-p "..."` / stdin pipe → 跑单次 prompt 后退出，不进 REPL。
@@ -929,7 +932,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         };
         if (model_failure) |*failure| printNextStep(app, allocator, failure);
         app.deinit(); // 同上:headless 一样跑 MCP/LSP,同款孤儿病(agent loop 已结束,quiescent)
-        std.process.exit(code);
+        platform_term.exitProcess(code);
     }
 
     const ui = terminal orelse return error.NoPrompt;
@@ -959,7 +962,7 @@ fn sessionOpenFailure(app: *const app_mod.App, buf: []u8) ?[]const u8 {
 fn sessionFailure(app: *app_mod.App, operation: []const u8, reason: []const u8) noreturn {
     std.debug.print("error: cannot {s} session {s}: {s}\n", .{ operation, app.session_id.asSlice(), reason });
     app.deinit();
-    std.process.exit(1);
+    platform_term.exitProcess(1);
 }
 
 fn resumeLoadFailure(err: anyerror) []const u8 {
@@ -1230,7 +1233,7 @@ fn presetNotice(
     const report = (presets_mod.unknownReport(allocator, facts, unknown, env_path) catch presetFactsOutOfMemory()) orelse return null;
     if (!(interactiveRepl(config) and platform_term.isatty(0))) {
         std.debug.print("error: {s}\n", .{report});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     }
     return std.fmt.allocPrint(allocator, "{s}\nStarted without it.", .{report}) catch report;
 }
@@ -1421,7 +1424,7 @@ fn dumpPromptAndExit(app: *app_mod.App) noreturn {
         dumpWrite("\n");
     }
     dumpWrite("\n");
-    std.process.exit(0);
+    platform_term.exitProcess(0);
 }
 
 /// `--dump-prompt --sections` (#184): the named sections the system prompt joins,
@@ -1432,7 +1435,7 @@ fn dumpPromptSectionsAndExit(app: *app_mod.App) noreturn {
     const listing = app.cliPromptInput(cwd).list(app.allocator) catch |err| {
         var buf: [96]u8 = undefined;
         dumpWrite(std.fmt.bufPrint(&buf, "prompt sections unavailable: {s}\n", .{@errorName(err)}) catch "prompt sections unavailable\n");
-        std.process.exit(1);
+        platform_term.exitProcess(1);
     };
     var line: [256]u8 = undefined;
     dumpWrite("========== SYSTEM PROMPT SECTIONS ==========\n");
@@ -1454,17 +1457,17 @@ fn dumpPromptSectionsAndExit(app: *app_mod.App) noreturn {
         &std.fmt.bytesToHex(listing.sha256, .lower),
         if (matches) "matches the built prompt" else "differs from the built prompt",
     }) catch "\n");
-    std.process.exit(if (matches) 0 else 1);
+    platform_term.exitProcess(if (matches) 0 else 1);
 }
 
 fn dumpPluginsAndExit(app: *app_mod.App) noreturn {
     const inventory = app.describePlugins(app.allocator) catch {
         dumpWrite("{\"error\":\"plugin inventory unavailable\"}\n");
-        std.process.exit(1);
+        platform_term.exitProcess(1);
     };
     dumpWrite(inventory);
     dumpWrite("\n");
-    std.process.exit(0);
+    platform_term.exitProcess(0);
 }
 
 /// The id of the stored session of the working directory that `--resume
@@ -1512,30 +1515,30 @@ fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leadin
     if (!std.mem.eql(u8, name, "teamwork")) return null;
     var options = teamwork_command.parse(arena, &args) catch |err| {
         std.debug.print("error: teamwork: {s}\n{s}", .{ @errorName(err), teamwork_command.help });
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     if (options.action == .help) {
         dumpWrite(teamwork_command.help);
-        std.process.exit(0);
+        platform_term.exitProcess(0);
     }
-    const state_root = hostStateRoot() catch std.process.exit(2);
+    const state_root = hostStateRoot() catch platform_term.exitProcess(2);
     if (options.action == .status) {
         teamwork_command.status(arena, state_root, options.id.?) catch |err| {
             std.debug.print("error: teamwork status: {s}\n", .{@errorName(err)});
-            std.process.exit(1);
+            platform_term.exitProcess(1);
         };
-        std.process.exit(0);
+        platform_term.exitProcess(0);
     }
     const cwd = try @import("metacodes-internal").util.fs.getCwd(arena);
     options.host_config.preview = leading_preview.overlay(options.host_config.preview);
     if (options.approve) options.host_config.preview = try @import("metacodes-internal").core.file_config.resolvePreview(arena, state_root, options.host_config.preview);
     const prepared = teamwork_command.prepare(arena, options, state_root, cwd) catch |err| {
         std.debug.print("error: teamwork: {s}\n", .{@errorName(err)});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     if (options.action == .mcp and teamwork_mcp_host == null) {
         std.debug.print("error: teamwork: McpHostUnavailable\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     }
     const workspace_z = try arena.dupeZ(u8, prepared.workspace);
     if (@import("metacodes-internal").platform.fs.chdir(workspace_z) != 0) return error.WorkingDirectoryUnavailable;

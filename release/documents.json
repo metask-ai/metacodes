@@ -11,6 +11,6 @@
     {"source": "vendor/lean-runtime/libuv-LICENSE", "destination": "share/licenses/libuv-LICENSE"},
     {"source": "vendor/lean-runtime/libuv-LICENSE-extra", "destination": "share/licenses/libuv-LICENSE-extra"},
     {"source": "README.md", "destination": "share/doc/README.md"},
-    {"source": "CHANGELOG.md", "destination": "share/doc/CHANGELOG-{version}.md"}
+    {"source": "CHANGELOG.md", "destination": "share/doc/CHANGELOG-{version}.md", "section": "version"}
   ]
 }

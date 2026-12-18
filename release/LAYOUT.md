@@ -48,7 +48,7 @@ metacodes-<version>-<target-id>/
 │   └── THIRD_PARTY_NOTICES.md          rendered by scripts/gen_third_party_notices.py
 ├── share/doc/
 │   ├── README.md                       the repository README
-│   └── CHANGELOG-<version>.md          the repository CHANGELOG at this version
+│   └── CHANGELOG-<version>.md          this version's section of the repository CHANGELOG
 └── manifest.json                       release/manifest.schema.json; not listed in its own files[]
 ```
 
@@ -112,7 +112,12 @@ missing `share/licenses/metacodes-LICENSE` is a warning rather than an error.
 `zig build release:archive` (after `release:verify`, or `release:check` for a
 cross target) writes `metacodes-<version>-<target-id>.tar.gz` (`.zip` on
 Windows) plus `<archive>.sha256` into `-Drelease-archive-dir` (default `dist/`,
-never inside the prefix). The archive holds exactly the manifest's files plus
+never inside the prefix). On macOS and Linux it also writes
+`metacodes-<version>-<target-id>.tar.xz` and its `.sha256`: the same tar,
+compressed with xz `-9e` (CRC64 check). `metacodes update` and `install.sh`
+take the `.tar.xz` when the release lists it and the machine can unpack it;
+installed versions before it, and machines without xz, read the `.tar.gz`,
+which every release keeps. The archive holds exactly the manifest's files plus
 `manifest.json` under a `metacodes-<version>-<target-id>/` root; members carry
 no owner, group, timestamp or host name, so two runs over the same prefix are
 byte-identical — CI compares them, and re-running `release:archive` into a

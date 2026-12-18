@@ -2,6 +2,7 @@ const std = @import("std");
 const model_name = @import("metacodes-base").api.model_name;
 const builtin = @import("builtin");
 const platform_term = @import("platform").terminal;
+const platform_paths = @import("platform").paths;
 const terminal_prompt = @import("app/terminal_prompt.zig");
 const pfs = @import("platform").fs;
 const process_startup = @import("metacodes-base").app.startup;
@@ -118,7 +119,7 @@ pub fn prepare(init: std.process.Init) !process_startup.Directories {
     process_startup.initializeProcess(argv, null, printHelp);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "--help-all")) {
         printHelpAll();
-        std.process.exit(0);
+        platform_term.exitProcess(0);
     }
     return directories;
 }
@@ -163,8 +164,8 @@ fn startKernel(input: process_startup.KernelStart) void {
         .enable_teams = if (input.session) |session| session.enable_teams else false,
         .progress_updates = if (input.session) |session| session.progress_updates else false,
         .telemetry_on = uses_session,
-        .kg_service_executable = if (uses_session) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
-    }) catch std.process.exit(2);
+        .kg_service_executable = if (uses_session) kernel_runtime.ownServiceExecutable(&exe_buf) else "",
+    }) catch platform_term.exitProcess(2);
 }
 
 fn host(service: process_startup.Service, surface: http_surface.Surface) !u8 {
@@ -193,15 +194,17 @@ fn metaskUsesDeviceFlow(mode: LoginMode) bool {
 /// too, so every later argument was already ignored.
 const install_usage =
     \\usage: metacodes install --prefix <dir> [--state-dir <dir>] [--shared-state]
-    \\                         [--sdk <agentcore-bundle-dir>]
+    \\                         [--sdk <agentcore-bundle-dir> | --no-sdk]
     \\                         [--link <bin-dir> [--link-name <name>]] [--upgrade]
     \\                         [--allow-downgrade] [--force]
     \\                         [--release-base <url> | --checkout <dir>] [--verbose]
     \\
     \\Installs the release unit this executable belongs to at <dir> as one isolated
     \\install: its own state root (default <dir>/state), kernels, TinyKG and, with
-    \\--sdk, the AgentCore SDK under <dir>/sdk/agentcore. --link writes a launcher
-    \\into a directory on PATH. Ends with the installed `doctor --strict`.
+    \\--sdk, the AgentCore SDK under <dir>/sdk/agentcore. --no-sdk removes the SDK
+    \\a previous install left there, unless a link or a running process uses it.
+    \\--link writes a launcher into a directory on PATH. Ends with the installed
+    \\`doctor --strict`.
     \\A release install prints only its version, how to run it, whether
     \\--shared-state moved earlier state, what it copied back from <dir>/state
     \\into the home .metacodes directory an earlier script switched to (one line;
@@ -243,8 +246,15 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
             options.state_dir = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
         } else if (std.mem.eql(u8, arg, "--shared-state")) {
             options.shared_state = true;
-        } else if (std.mem.eql(u8, arg, "--sdk")) {
-            options.sdk = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
+        } else if (std.mem.eql(u8, arg, "--sdk") or std.mem.eql(u8, arg, "--no-sdk")) {
+            if (options.sdk != .keep) {
+                std.debug.print("error: give --sdk or --no-sdk once\n{s}", .{install_usage});
+                return 2;
+            }
+            options.sdk = if (std.mem.eql(u8, arg, "--no-sdk"))
+                .drop
+            else
+                .{ .install = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2 };
         } else if (std.mem.eql(u8, arg, "--link")) {
             options.link_dir = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
         } else if (std.mem.eql(u8, arg, "--link-name")) {
@@ -554,7 +564,7 @@ fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root:
         var answer_buf: [16]u8 = undefined;
         const len = terminal_prompt.readLine(&answer_buf) catch 0;
         switch (update_notice.parseChoice(answer_buf[0..len])) {
-            .update => if (installOfferedUpdate(init, allocator, found.prefix, state_root)) std.process.exit(0),
+            .update => if (installOfferedUpdate(init, allocator, found.prefix, state_root)) platform_term.exitProcess(0),
             .skip_version => {
                 cache.skipped = latest;
                 update_notice.writeCache(allocator, state_root, cache);
@@ -1717,8 +1727,8 @@ const readLine = terminal_prompt.readLine;
 fn logoutThroughKernel(account: AccountCommand, provider: []const u8) u8 {
     const allocator = account.allocator;
     const state_dir = account.state_dir;
-    if (std.ascii.eqlIgnoreCase(provider, "metask") and state_dir.len == 0 and std.c.getenv("METACODES_AUTH_FILE") == null and std.c.getenv("METACODES_OAUTH_DIR") == null) {
-        std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
+    if (metaskStateRootMissing(provider, state_dir)) {
+        std.debug.print("{s}", .{noStateRootMessage(builtin.os.tag == .windows)});
         return 1;
     }
     const gateway_default = account.services.prepare_logout(allocator, account.io, state_dir, provider);
@@ -1728,7 +1738,7 @@ fn logoutThroughKernel(account: AccountCommand, provider: []const u8) u8 {
     };
     defer answer.deinit();
     if (answer.lacksStateRoot()) {
-        std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
+        std.debug.print("{s}", .{noStateRootMessage(builtin.os.tag == .windows)});
         return 1;
     }
     if (!answer.ok()) {
@@ -2273,4 +2283,31 @@ test {
     _ = &@import("daemon/serve.zig"); // U10-D
     _ = &@import("daemon/serve_multi.zig"); // U10-C:强制编译分析(否则死代码藏编译错)
     _ = &@import("daemon/uds.zig"); // U10-B:UDS+NDJSON 绑定
+}
+
+fn noStateRootMessage(comptime windows: bool) []const u8 {
+    return if (windows)
+        "No state root (set HOME or USERPROFILE, or --state-dir); no credentials cleared.\n"
+    else
+        "No state root (set HOME or --state-dir); no credentials cleared.\n";
+}
+
+fn metaskStateRootMissing(provider: []const u8, state_dir: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(provider, "metask") and state_dir.len == 0 and !platform_paths.envIsSet("METACODES_AUTH_FILE") and !platform_paths.envIsSet("METACODES_OAUTH_DIR");
+}
+
+test "logout: an empty METACODES_AUTH_FILE or METACODES_OAUTH_DIR is unset, a set one names a credential location" {
+    const paths = @import("platform").paths;
+    try paths.setEnvUtf8("METACODES_AUTH_FILE", "");
+    try paths.setEnvUtf8("METACODES_OAUTH_DIR", "");
+    defer paths.unsetEnv("METACODES_AUTH_FILE");
+    defer paths.unsetEnv("METACODES_OAUTH_DIR");
+    try std.testing.expect(metaskStateRootMissing("metask", ""));
+    try paths.setEnvUtf8("METACODES_AUTH_FILE", "/custom/auth.json");
+    try std.testing.expect(!metaskStateRootMissing("metask", ""));
+}
+
+test "logout: the no-state-root hint names USERPROFILE on Windows and HOME elsewhere" {
+    try std.testing.expect(std.mem.indexOf(u8, noStateRootMessage(true), "USERPROFILE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, noStateRootMessage(false), "USERPROFILE") == null);
 }

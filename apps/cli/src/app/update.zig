@@ -391,7 +391,6 @@ fn runRelease(
     const target_id = if (measurement.manifest) |manifest| (if (manifest.target.id.len > 0) manifest.target.id else hostTargetId()) else hostTargetId();
     const want_sdk = measurement.sdk != null and !options.no_sdk;
     const assets = try release_fetch.selectAssets(arena, sums, plan.tag, target_id, want_sdk);
-    if (assets.sdk_missing) log.detail("release {s} carries no AgentCore SDK for {s}; the installed SDK stays", .{ plan.tag, target_id });
 
     const staging = try stagingDir(arena, io, update_dir);
     defer std.Io.Dir.cwd().deleteTree(io, staging) catch {};
@@ -410,9 +409,16 @@ fn runRelease(
     const exe_name = if (is_windows) "metacodes.exe" else "metacodes";
     const unit_exe = try std.fs.path.join(arena, &.{ unit_root, "bin", exe_name });
     const help = try commandHelp(arena, unit_exe, &.{ "install", "--help" });
+    const drops_sdk = assets.sdk_missing and std.mem.indexOf(u8, help, "--no-sdk") != null;
+    if (assets.sdk_missing) log.detail("release {s} carries no AgentCore SDK for {s}; {s}", .{
+        plan.tag,
+        target_id,
+        if (drops_sdk) "the installed SDK is removed unless something still uses it" else "the installed SDK stays",
+    });
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ unit_exe, "install", "--prefix", prefix, "--upgrade" });
     if (sdk_root) |root| try argv.appendSlice(arena, &.{ "--sdk", root });
+    if (drops_sdk) try argv.append(arena, "--no-sdk");
     if (install.isOlder(plan.tag, first_unrecorded_base_release) and std.mem.indexOf(u8, help, "--release-base") != null)
         try argv.appendSlice(arena, &.{ "--release-base", release_source.cloudbase_release_base });
     const older_than_installed = install.isOlder(plan.tag, installed);
@@ -717,11 +723,12 @@ fn repinTinyKg(arena: std.mem.Allocator, io: std.Io, options: Options, old: ?ins
     }
     const exe = try std.fs.path.join(arena, &.{ options.prefix, "bin", if (is_windows) "metacodes.exe" else "metacodes" });
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
     const resolved = state_root.resolveFrom(.{
         .flag = options.state_dir,
         .env = envValue(options.environ, state_root.env_variable),
         .exe_path = exe,
-        .home = envValue(options.environ, if (is_windows) "USERPROFILE" else "HOME"),
+        .home = homeValueFor(is_windows, options.environ, &home_buf),
     }, &root_buf) catch return;
     const daemon_config = try std.fmt.allocPrint(arena, "{s}/kg/daemon.json", .{resolved.path});
     std.Io.Dir.cwd().access(io, daemon_config, .{}) catch return; // never provisioned
@@ -777,6 +784,11 @@ fn envValue(environ: ?*const std.process.Environ.Map, name: []const u8) ?[]const
     const map = environ orelse return null;
     const value = map.get(name) orelse return null;
     return if (value.len == 0) null else value;
+}
+
+fn homeValueFor(comptime windows: bool, environ: ?*const std.process.Environ.Map, out: []u8) ?[]const u8 {
+    if (!windows) return envValue(environ, "HOME");
+    return @import("platform").paths.windowsHomeFrom(envValue(environ, "HOME"), envValue(environ, "USERPROFILE"), envValue(environ, "HOMEDRIVE"), envValue(environ, "HOMEPATH"), out);
 }
 
 fn envSet(environ: ?*const std.process.Environ.Map, name: []const u8) bool {
@@ -865,6 +877,18 @@ test "update classify: the service is tinykgd, the process that hosts it and on 
     for (classes.sessions, 0..) |s, i| session_pids[i] = s.pid;
     const sessions: []const Pid = if (is_windows) &.{ 20, 21, 70, 100 } else &.{ 20, 21, 60, 70, 100 };
     try testing.expectEqualSlices(Pid, sessions, session_pids[0..classes.sessions.len]);
+}
+
+test "update repin: the home is the shared Windows home rule, and HOME alone elsewhere" {
+    var map = std.process.Environ.Map.init(std.testing.allocator);
+    defer map.deinit();
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    try map.put("USERPROFILE", "C:\\profile\\u");
+    try std.testing.expectEqualStrings("C:\\profile\\u", homeValueFor(true, &map, &out).?);
+    try std.testing.expect(homeValueFor(false, &map, &out) == null);
+    try map.put("HOME", "/c/home/h");
+    try std.testing.expectEqualStrings("C:\\home\\h", homeValueFor(true, &map, &out).?);
+    try std.testing.expectEqualStrings("/c/home/h", homeValueFor(false, &map, &out).?);
 }
 
 test "update hostTargetId" {

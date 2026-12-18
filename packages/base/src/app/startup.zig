@@ -41,7 +41,7 @@ pub fn initializeProcess(argv: []const [:0]const u8, release_layout: ?bool, prin
     }
     if (argv.len > 1 and (std.mem.eql(u8, argv[1], "--help") or std.mem.eql(u8, argv[1], "-h"))) {
         print_help();
-        std.process.exit(0);
+        platform.terminal.exitProcess(0);
     }
 }
 
@@ -104,7 +104,7 @@ pub const Directories = struct {
 
 fn missingDirectory(flag: []const u8) noreturn {
     std.debug.print("error: {s} needs a directory (metacodes {s} <dir> [command ...])\n", .{ flag, flag });
-    std.process.exit(2);
+    platform.terminal.exitProcess(2);
 }
 
 fn applyDirectory(kind: enum { state, sessions }, dir: []const u8) void {
@@ -114,12 +114,12 @@ fn applyDirectory(kind: enum { state, sessions }, dir: []const u8) void {
     const absolute = if (std.fs.path.isAbsolute(dir)) dir else blk: {
         const cwd = platform.fs.getCwd(&cwd_buf) orelse {
             std.debug.print("error: {s} {s}: cannot read the current directory\n", .{ flag, dir });
-            std.process.exit(2);
+            platform.terminal.exitProcess(2);
         };
         var fba = std.heap.FixedBufferAllocator.init(&join_buf);
         break :blk std.fs.path.join(fba.allocator(), &.{ cwd, dir }) catch {
             std.debug.print("error: {s} {s}: path too long\n", .{ flag, dir });
-            std.process.exit(2);
+            platform.terminal.exitProcess(2);
         };
     };
     const result = switch (kind) {
@@ -128,7 +128,7 @@ fn applyDirectory(kind: enum { state, sessions }, dir: []const u8) void {
     };
     result catch |err| {
         std.debug.print("error: {s} {s}: {s}\n", .{ flag, dir, @errorName(err) });
-        std.process.exit(2);
+        platform.terminal.exitProcess(2);
     };
 }
 

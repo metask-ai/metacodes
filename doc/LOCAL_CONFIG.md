@@ -515,7 +515,8 @@ tools and commands that metacodes runs do not see its values.
 Its `permissions.defaultMode` names the mode a start runs in when `--permission`
 is not given, and a `permissions.disableBypassPermissionsMode: true` in any of
 its layers keeps the start and `/mode` out of `bypassPermissions`. Without
-either, a start runs in `bypassPermissions`. A managed file
+either, a start runs in `bypassPermissions`. The Rust TUI shows
+`bypassPermissions` as full access and `dontAsk` as allow rules only. A managed file
 (`/Library/Application Support/ClaudeCode/managed-settings.json` on macOS,
 `/etc/claude-code/managed-settings.json` on Linux) is the highest layer; Windows
 has no managed layer yet. A settings file that cannot be parsed starts in
