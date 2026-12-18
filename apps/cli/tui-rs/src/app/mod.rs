@@ -2072,7 +2072,7 @@ fn fire_cron(state: &mut UiState, prompt: String) -> Vec<Effect> {
 }
 
 fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
-    if state.switcher.view == agents::AgentView::List {
+    if state.switcher.view != agents::AgentView::Closed {
         state.switcher.close();
     }
     state.help_open = false;

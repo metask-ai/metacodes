@@ -158,18 +158,39 @@ impl RunningGit {
 
     fn exited_by(&mut self, deadline: std::time::Instant) -> Option<std::process::ExitStatus> {
         loop {
-            match self.process.try_wait() {
-                Ok(Some(status)) => {
-                    self.reaped = true;
+            match self.leader_exited() {
+                Some(true) => {
                     self.stop_group();
+                    let status = self.process.wait().ok()?;
+                    self.reaped = true;
                     return Some(status);
                 }
-                Ok(None) if std::time::Instant::now() < deadline => {
+                Some(false) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 _ => return None,
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn leader_exited(&self) -> Option<bool> {
+        let pid = libc::id_t::try_from(self.process.id()).ok()?;
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let found = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        (found == 0).then(|| unsafe { info.si_pid() } != 0)
+    }
+
+    #[cfg(not(unix))]
+    fn leader_exited(&mut self) -> Option<bool> {
+        self.process.try_wait().ok().map(|status| status.is_some())
     }
 
     fn stop_group(&mut self) {
