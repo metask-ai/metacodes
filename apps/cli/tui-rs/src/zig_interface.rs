@@ -11,11 +11,7 @@ pub const CHOICE_ENV: &str = "METACODES_TUI";
 pub const ZIG_CHOICE: &str = "zig";
 pub const UPDATE_CHECK_OFF_ENV: &str = "METACODES_NO_UPDATE_CHECK";
 pub const TERMINAL_SETUP_OFFER_OFF_ENV: &str = "METACODES_NO_TERMINAL_SETUP_OFFER";
-pub const ZIG_ONLY_ENVS: [&str; 3] = [
-    "METACODES_OPENAI_PROTOCOL",
-    "METACODES_RECORD_DIR",
-    "METACODES_LONG_HORIZON_ARM",
-];
+pub const ZIG_ONLY_ENVS: [&str; 2] = ["METACODES_RECORD_DIR", "METACODES_LONG_HORIZON_ARM"];
 
 pub struct HandBack {
     pub program: PathBuf,

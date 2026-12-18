@@ -4,11 +4,13 @@ use std::path::PathBuf;
 use serde_json::Value;
 use serde_json::json;
 
+use super::OpenAiProtocol;
 use super::Origin;
 use super::Secret;
 use super::Unbound;
 use super::catalog::Catalog;
 use super::catalog::overridden;
+use super::credentials::AuthPrecedence;
 use super::credentials::Env;
 use super::credentials::dotenv;
 use super::order::Decision;
@@ -50,6 +52,12 @@ fn providers_json(default: &Value) -> String {
                     {"id": "anthropic", "base_url": "https://api.deepseek.example/anthropic", "routes": [{"protocol": "anthropic_messages"}]}
                 ],
                 "key": {"env": [{"name": "DEEPSEEK_API_KEY"}]}
+            },
+            {
+                "id": "openai", "display_name": "OpenAI", "aliases": [],
+                "auth": {"scheme": "bearer"}, "credential_kinds": ["api_key"],
+                "channels": [{"id": "default", "base_url": "https://api.openai.example/v1", "routes": [{"protocol": "openai_chat"}, {"protocol": "openai_responses"}]}],
+                "key": {"env": [{"name": "OPENAI_API_KEY"}]}
             },
             {
                 "id": "kimi", "display_name": "Moonshot Kimi", "aliases": ["moonshot"],
@@ -117,6 +125,38 @@ fn all_offers() -> Vec<Value> {
             "deepseek-flash",
             "anthropic_messages",
             "https://api.deepseek.example/anthropic/v1/messages",
+        ),
+        offer(
+            "o-m3",
+            "metask",
+            "default",
+            "glm-5.3",
+            "openai_chat",
+            "https://napi.example/v1/chat/completions",
+        ),
+        offer(
+            "o-m4",
+            "metask",
+            "default",
+            "glm-5.3",
+            "anthropic_messages",
+            "https://napi.example/v1/messages",
+        ),
+        offer(
+            "o-c1",
+            "openai",
+            "default",
+            "gpt-6",
+            "openai_chat",
+            "https://api.openai.example/v1/chat/completions",
+        ),
+        offer(
+            "o-r1",
+            "openai",
+            "default",
+            "gpt-6",
+            "openai_responses",
+            "https://api.openai.example/v1/responses",
         ),
         offer(
             "o-k1",
@@ -1089,4 +1129,253 @@ fn a_metask_model_listed_on_both_wires_starts_on_its_messages_offer() {
 fn another_provider_listing_a_model_on_two_wires_of_one_channel_still_asks_which() {
     let refused = pick_two_wire("deepseek", "glm-5.3-flash").expect_err("ambiguous");
     assert!(refused.contains("several routes"), "{refused}");
+}
+
+fn on_openai(protocol: Option<OpenAiProtocol>) -> Case {
+    let mut case = Case::new().env("OPENAI_API_KEY", "sk-unit-workspace");
+    case.flags.provider = Some("openai".into());
+    case.flags.model = Some("gpt-6".into());
+    case.flags.openai_protocol = protocol;
+    case
+}
+
+fn wire(chosen: &Chosen) -> (&str, &str, Option<&str>, u32) {
+    let route = chosen.route.as_ref().expect("a route");
+    (
+        route.protocol.as_str(),
+        route.base_url.as_str(),
+        route.offer_id.as_deref(),
+        route.protocol_kind_code(),
+    )
+}
+
+#[test]
+fn the_openai_protocol_flag_takes_the_route_the_provider_lists_on_that_wire() {
+    let unchosen = on_openai(None).choose().expect_err("two wires");
+    assert!(unchosen.contains("several routes"), "{unchosen}");
+    let responses = on_openai(Some(OpenAiProtocol::Responses)).chosen();
+    assert_eq!(
+        wire(&responses),
+        (
+            "openai_responses",
+            "https://api.openai.example/v1/responses",
+            Some("o-r1"),
+            super::OPENAI_PROTOCOL_RESPONSES
+        )
+    );
+    let chat = on_openai(Some(OpenAiProtocol::ChatCompletions)).chosen();
+    assert_eq!(
+        wire(&chat),
+        (
+            "openai_chat",
+            "https://api.openai.example/v1/chat/completions",
+            Some("o-c1"),
+            super::PROTOCOL_DEFAULT
+        )
+    );
+}
+
+#[test]
+fn the_openai_protocol_variable_overrides_the_flag() {
+    for (value, want) in [
+        ("responses", "openai_responses"),
+        ("chat", "openai_chat"),
+        ("chat_completions", "openai_chat"),
+    ] {
+        let case =
+            on_openai(Some(OpenAiProtocol::Responses)).env("METACODES_OPENAI_PROTOCOL", value);
+        let chosen = case.chosen();
+        assert_eq!(wire(&chosen).0, want, "{value}");
+        let case = on_openai(Some(OpenAiProtocol::ChatCompletions))
+            .env("METACODES_OPENAI_PROTOCOL", value);
+        assert_eq!(wire(&case.chosen()).0, want, "{value}");
+    }
+}
+
+#[test]
+fn an_openai_protocol_variable_outside_its_words_is_refused() {
+    for value in ["", "completions", "Responses"] {
+        let refused = on_openai(Some(OpenAiProtocol::Responses))
+            .env("METACODES_OPENAI_PROTOCOL", value)
+            .choose()
+            .expect_err("refused");
+        assert_eq!(
+            refused,
+            format!("invalid METACODES_OPENAI_PROTOCOL '{value}'")
+        );
+    }
+}
+
+#[test]
+fn a_route_with_no_offer_on_the_chosen_wire_moves_its_endpoint_to_that_wire() {
+    let mut case = Case::new().env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell");
+    case.flags.provider = Some("deepseek".into());
+    case.flags.model = Some("deepseek-flash".into());
+    case.flags.openai_protocol = Some(OpenAiProtocol::Responses);
+    let chosen = case.chosen();
+    assert_eq!(
+        wire(&chosen),
+        (
+            "openai_responses",
+            "https://api.deepseek.example/responses",
+            None,
+            super::OPENAI_PROTOCOL_RESPONSES
+        )
+    );
+    case.flags.channel = Some("anthropic".into());
+    let messages = case.chosen();
+    assert_eq!(
+        wire(&messages),
+        (
+            "anthropic_messages",
+            "https://api.deepseek.example/anthropic/v1/messages",
+            Some("o-d3"),
+            super::PROTOCOL_DEFAULT
+        )
+    );
+}
+
+#[test]
+fn metask_on_chat_completions_takes_its_chat_route_or_the_gateway_chat_endpoint() {
+    let mut case = Case::new().env("METASK_API_KEY", "sk-unit-metask");
+    case.flags.openai_protocol = Some(OpenAiProtocol::ChatCompletions);
+    case.flags.model = Some("glm-5.3".into());
+    let listed = case.chosen();
+    assert_eq!(listed.decision, Decision::MetaskKey);
+    assert_eq!(
+        wire(&listed),
+        (
+            "openai_chat",
+            "https://napi.example/v1/chat/completions",
+            Some("o-m3"),
+            super::PROTOCOL_DEFAULT
+        )
+    );
+    assert_eq!(
+        listed.route.as_ref().unwrap().provider_kind_code(),
+        super::PROVIDER_OPENAI
+    );
+    case.flags.model = Some("claude-opus".into());
+    let moved = case.chosen();
+    assert_eq!(
+        wire(&moved),
+        (
+            "openai_chat",
+            "https://napi.example/v1/chat/completions",
+            None,
+            super::PROTOCOL_DEFAULT
+        )
+    );
+    let case = case.env("METACODES_BASE_URL", "http://127.0.0.1:9");
+    assert_eq!(
+        wire(&case.chosen()).1,
+        "http://127.0.0.1:9/v1/chat/completions"
+    );
+}
+
+#[test]
+fn metask_on_the_responses_wire_is_refused_like_the_built_in_interface() {
+    let mut named = Case::new().env("METASK_API_KEY", "sk-unit-metask");
+    named.flags.provider = Some("metask".into());
+    named.flags.openai_protocol = Some(OpenAiProtocol::Responses);
+    assert_eq!(
+        named.choose().expect_err("refused"),
+        super::start::METASK_RESPONSES_REFUSED
+    );
+    let by_key = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .env("METACODES_OPENAI_PROTOCOL", "responses");
+    assert_eq!(
+        by_key.choose().expect_err("refused"),
+        super::start::METASK_RESPONSES_REFUSED
+    );
+}
+
+fn key_and_sign_in(flag: Option<AuthPrecedence>) -> Case {
+    let expires = 1_000_000 + 3600;
+    let mut case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .state_file(
+            "oauth/metask.json",
+            &json!({"schema_version": 1, "access_token": "sk-unit-stored", "refresh_token": "r", "expires_at": expires, "gateway_url": "https://gw.example"}).to_string(),
+        );
+    case.flags.provider = Some("metask".into());
+    case.flags.model = Some("glm-5".into());
+    case.flags.auth_precedence = flag;
+    case
+}
+
+#[test]
+fn the_auth_precedence_flag_puts_the_metask_sign_in_before_the_key() {
+    let key_first = key_and_sign_in(Some(AuthPrecedence::ApiKeyFirst)).chosen();
+    assert_eq!(
+        bound(&key_first),
+        ("metask", "glm-5", "sk-unit-metask", Origin::Metask)
+    );
+    assert!(key_first.metask_key_requested);
+    let oauth_first = key_and_sign_in(Some(AuthPrecedence::OAuthFirst)).chosen();
+    assert_eq!(oauth_first.decision, Decision::Named);
+    assert_eq!(
+        bound(&oauth_first),
+        ("metask", "glm-5", "sk-unit-stored", Origin::MetaskSignIn)
+    );
+    assert_eq!(
+        oauth_first.route.as_ref().unwrap().base_url,
+        "https://gw.example/v1/messages"
+    );
+    assert!(!oauth_first.metask_key_requested);
+}
+
+#[test]
+fn the_auth_precedence_variable_overrides_the_flag_and_an_unknown_one_is_ignored() {
+    let key = ("sk-unit-metask", Origin::Metask);
+    let sign_in = ("sk-unit-stored", Origin::MetaskSignIn);
+    for (flag, value, want) in [
+        (Some(AuthPrecedence::OAuthFirst), "api-key-first", key),
+        (Some(AuthPrecedence::OAuthFirst), "api_key_first", key),
+        (Some(AuthPrecedence::ApiKeyFirst), "oauth-first", sign_in),
+        (None, "oauth_first", sign_in),
+        (Some(AuthPrecedence::OAuthFirst), "token-first", sign_in),
+        (Some(AuthPrecedence::OAuthFirst), "", sign_in),
+        (None, "token-first", key),
+    ] {
+        let chosen = key_and_sign_in(flag)
+            .env("METACODES_AUTH_PRECEDENCE", value)
+            .chosen();
+        let (_, _, secret, origin) = bound(&chosen);
+        assert_eq!((secret, origin), want, "{flag:?} {value:?}");
+    }
+}
+
+#[test]
+fn oauth_first_puts_the_stored_metask_oauth_token_before_the_shell_key() {
+    let auth = r#"{"oauth":{"access_token":"sk-unit-stored","refresh_token":"r","token_type":"Bearer","expires_at":99999999999}}"#;
+    let mut case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .state_file("auth.json", auth);
+    let key_first = case.chosen();
+    assert_eq!(key_first.decision, Decision::MetaskKey);
+    assert_eq!(bound(&key_first).2, "sk-unit-metask");
+    case.flags.auth_precedence = Some(AuthPrecedence::OAuthFirst);
+    let oauth_first = case.chosen();
+    assert_eq!(oauth_first.decision, Decision::MetaskKey);
+    assert_eq!(bound(&oauth_first).2, "sk-unit-stored");
+    case.flags.api_key = Some(Secret::new("sk-unit-flag"));
+    assert_eq!(bound(&case.chosen()).2, "sk-unit-flag");
+}
+
+#[test]
+fn a_sign_out_keeps_the_session_wide_flags_and_drops_the_route_flags() {
+    let flags = Flags {
+        provider: Some("metask".into()),
+        model: Some("glm-5".into()),
+        api_key: Some(Secret::new("sk-unit-flag")),
+        openai_protocol: Some(OpenAiProtocol::ChatCompletions),
+        auth_precedence: Some(AuthPrecedence::OAuthFirst),
+        ..Flags::default()
+    };
+    let kept = flags.session_wide();
+    assert_eq!(kept.openai_protocol, Some(OpenAiProtocol::ChatCompletions));
+    assert_eq!(kept.auth_precedence, Some(AuthPrecedence::OAuthFirst));
+    assert!(kept.provider.is_none() && kept.model.is_none() && kept.api_key.is_none());
 }

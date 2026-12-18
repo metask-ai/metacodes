@@ -17,6 +17,47 @@ pub const PROVIDER_GEMINI: u32 = 3;
 pub const PROVIDER_BEDROCK: u32 = 4;
 pub const PROTOCOL_DEFAULT: u32 = 0;
 pub const OPENAI_PROTOCOL_RESPONSES: u32 = 1;
+pub const OPENAI_PROTOCOL_ENV: &str = "METACODES_OPENAI_PROTOCOL";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAiProtocol {
+    ChatCompletions,
+    Responses,
+}
+
+impl OpenAiProtocol {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "responses" => Some(OpenAiProtocol::Responses),
+            "chat" | "chat_completions" => Some(OpenAiProtocol::ChatCompletions),
+            _ => None,
+        }
+    }
+
+    pub fn of_wire(wire: &str) -> Option<Self> {
+        match wire {
+            "openai_chat" => Some(OpenAiProtocol::ChatCompletions),
+            "openai_responses" => Some(OpenAiProtocol::Responses),
+            _ => None,
+        }
+    }
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            OpenAiProtocol::ChatCompletions => "openai_chat",
+            OpenAiProtocol::Responses => "openai_responses",
+        }
+    }
+
+    pub fn from_env(env: &credentials::Env) -> Result<Option<Self>, String> {
+        match env.value(OPENAI_PROTOCOL_ENV) {
+            None => Ok(None),
+            Some(text) => OpenAiProtocol::parse(text)
+                .map(Some)
+                .ok_or_else(|| format!("invalid {OPENAI_PROTOCOL_ENV} '{text}'")),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {

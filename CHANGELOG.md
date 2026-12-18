@@ -35,6 +35,19 @@ status, compatibility boundaries, and entry points are defined by
   Skills (Chinese names included) and a lone `/` work as before, and without
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
+- **`metacodes-tui` takes `--openai-protocol`, `METACODES_OPENAI_PROTOCOL`
+  and `--auth-precedence` itself:** each used to hand the session to the
+  built-in interface with `note: metacodes-tui does not take ...` (or `does
+  not read METACODES_OPENAI_PROTOCOL`). The full-screen and line-mode TUI now
+  sends an OpenAI-wire route on the chosen protocol (`chat`,
+  `chat_completions` or `responses`), taking the provider's route on that
+  wire when it lists one, and puts a Metask sign-in before a Metask key under
+  `oauth-first`. The rules are the built-in interface's: the variables
+  override the flags, a bad flag value or a `METACODES_OPENAI_PROTOCOL` that
+  is not one of those three words exits 2, Metask takes `chat_completions`
+  only (`responses` exits 2 with `Metask exposes the OpenAI chat/completions
+  route, not Responses API`), and a `/model` switch takes the protocol of
+  the route it switches to ([doc/API.md](doc/API.md#cli-surface)).
 
 ## 0.18.2 — 2026-12-16
 

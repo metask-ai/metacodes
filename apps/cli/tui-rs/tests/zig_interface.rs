@@ -199,11 +199,7 @@ fn a_non_utf8_argument_is_handed_back_unchanged() {
 #[cfg(unix)]
 #[test]
 fn an_environment_setting_only_the_zig_interface_reads_hands_the_session_back_like_its_flag() {
-    for name in [
-        "METACODES_OPENAI_PROTOCOL",
-        "METACODES_RECORD_DIR",
-        "METACODES_LONG_HORIZON_ARM",
-    ] {
+    for name in ["METACODES_RECORD_DIR", "METACODES_LONG_HORIZON_ARM"] {
         for value in ["responses", ""] {
             let install = install(true);
             let (code, out, err) = run(&install.tui, &["--model", "m"], &[(name, value)]);
@@ -293,4 +289,92 @@ fn a_zig_interface_that_cannot_start_says_so_and_exits_2() {
         "{err}"
     );
     assert_eq!(lines.next(), None, "{err}");
+}
+
+#[test]
+fn the_openai_protocol_and_auth_precedence_flags_start_the_tui_without_a_hand_back() {
+    for args in [
+        [
+            "--openai-protocol",
+            "responses",
+            "--auth-precedence",
+            "oauth-first",
+        ],
+        [
+            "--openai-protocol",
+            "chat",
+            "--auth-precedence",
+            "api-key-first",
+        ],
+        [
+            "--openai-protocol",
+            "chat_completions",
+            "--auth-precedence",
+            "oauth_first",
+        ],
+        [
+            "--auth-precedence",
+            "api_key_first",
+            "--openai-protocol",
+            "responses",
+        ],
+    ] {
+        let install = install(true);
+        let mut argv = args.to_vec();
+        argv.push("--demo");
+        let (code, out, err) = run(&install.tui, &argv, &[]);
+        assert_eq!(code, 0, "{argv:?}: {out}{err}");
+        assert!(!out.contains("zig-interface-ran"), "{argv:?}: {out}");
+        assert!(!err.contains("built-in interface"), "{argv:?}: {err}");
+        assert!(!install.bin.join("seen").exists(), "{argv:?}");
+    }
+}
+
+#[test]
+fn the_openai_protocol_variable_starts_the_tui_without_a_hand_back() {
+    for value in ["responses", "chat", "chat_completions"] {
+        let install = install(true);
+        let (code, out, err) = run(
+            &install.tui,
+            &["--demo"],
+            &[("METACODES_OPENAI_PROTOCOL", value)],
+        );
+        assert_eq!(code, 0, "{value}: {out}{err}");
+        assert!(!out.contains("zig-interface-ran"), "{value}: {out}");
+        assert!(!err.contains("built-in interface"), "{value}: {err}");
+        assert!(!install.bin.join("seen").exists(), "{value}");
+    }
+}
+
+#[test]
+fn an_openai_protocol_variable_the_zig_interface_would_refuse_exits_2() {
+    for value in ["completions", "Responses", ""] {
+        let install = install(true);
+        let (code, out, err) = run(
+            &install.tui,
+            &["--demo", "--openai-protocol", "chat"],
+            &[("METACODES_OPENAI_PROTOCOL", value)],
+        );
+        assert_eq!(code, 2, "{value:?}: {out}{err}");
+        assert_eq!(
+            err,
+            format!("error: invalid METACODES_OPENAI_PROTOCOL '{value}'\n")
+        );
+        assert!(!install.bin.join("seen").exists(), "{value:?}");
+    }
+}
+
+#[test]
+fn an_auth_precedence_variable_starts_the_tui_without_a_hand_back() {
+    for value in ["oauth-first", "api-key-first", "unknown"] {
+        let install = install(true);
+        let (code, out, err) = run(
+            &install.tui,
+            &["--demo", "--auth-precedence", "oauth-first"],
+            &[("METACODES_AUTH_PRECEDENCE", value)],
+        );
+        assert_eq!(code, 0, "{value}: {out}{err}");
+        assert!(!err.contains("built-in interface"), "{value}: {err}");
+        assert!(!install.bin.join("seen").exists(), "{value}");
+    }
 }

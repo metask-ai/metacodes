@@ -1,6 +1,7 @@
 use serde_json::Value;
 use serde_json::json;
 
+use super::OpenAiProtocol;
 use super::Route;
 use super::credentials::Found;
 use super::credentials::dotenv::AllowKey;
@@ -237,6 +238,7 @@ pub struct Want<'a> {
     pub channel: Option<&'a str>,
     pub offer_id: Option<&'a str>,
     pub model: Option<&'a str>,
+    pub protocol: Option<OpenAiProtocol>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,25 +275,87 @@ pub fn pick(
         ));
     }
     let offers = parse_offers(&catalog.offers(&json!({ "provider": entry.id }).to_string())?);
-    let on_channel = |o: &&OfferRef| want.channel.is_none_or(|c| o.channel == c);
-    if let Some(id) = want.offer_id {
-        let found = offers
-            .iter()
-            .find(|o| o.offer_id == id)
-            .ok_or_else(|| format!("offer '{id}' is not in the current catalog"))?;
-        if let Some(wanted) = want.channel
-            && found.channel != wanted
-        {
-            return Err(format!(
-                "--offer names a route on channel '{}' but --channel says '{wanted}'; drop one",
-                found.channel
-            ));
-        }
-        return Ok(Picked {
-            model: found.model.clone(),
-            offer: found.clone(),
-        });
+    let picked = match want.offer_id {
+        Some(id) => pinned(&offers, id, want.channel)?,
+        None => pick_among(entry, on_wire(offers, want.protocol), want)?,
+    };
+    Ok(match want.protocol {
+        Some(protocol) => onto_wire(picked, protocol, entry.id == super::start::METASK),
+        None => picked,
+    })
+}
+
+fn on_wire(offers: Vec<OfferRef>, protocol: Option<OpenAiProtocol>) -> Vec<OfferRef> {
+    let Some(wire) = protocol.map(OpenAiProtocol::wire) else {
+        return offers;
+    };
+    if offers.iter().any(|o| o.protocol == wire) {
+        offers.into_iter().filter(|o| o.protocol == wire).collect()
+    } else {
+        offers
     }
+}
+
+fn onto_wire(mut picked: Picked, protocol: OpenAiProtocol, on_metask: bool) -> Picked {
+    let wire = protocol.wire();
+    let offer = &mut picked.offer;
+    let openai_wire = matches!(offer.protocol.as_str(), "openai_chat" | "openai_responses");
+    if offer.protocol == wire
+        || !(openai_wire || on_metask)
+        || (on_metask && protocol == OpenAiProtocol::Responses)
+    {
+        return picked;
+    }
+    offer.endpoint = wire_endpoint(&offer.endpoint, protocol, on_metask);
+    offer.protocol = wire.to_string();
+    offer.offer_id.clear();
+    picked
+}
+
+pub fn wire_endpoint(endpoint: &str, protocol: OpenAiProtocol, on_metask: bool) -> String {
+    let url = endpoint.trim_end_matches('/');
+    if url.is_empty() {
+        return endpoint.to_string();
+    }
+    if on_metask {
+        return format!("{}/v1/chat/completions", origin_of(url).0);
+    }
+    let path = match protocol {
+        OpenAiProtocol::ChatCompletions => "/chat/completions",
+        OpenAiProtocol::Responses => "/responses",
+    };
+    ["/chat/completions", "/responses"]
+        .into_iter()
+        .find_map(|old| url.strip_suffix(old))
+        .map(|base| format!("{base}{path}"))
+        .unwrap_or_else(|| endpoint.to_string())
+}
+
+fn pinned(offers: &[OfferRef], id: &str, channel: Option<&str>) -> Result<Picked, String> {
+    let found = offers
+        .iter()
+        .find(|o| o.offer_id == id)
+        .ok_or_else(|| format!("offer '{id}' is not in the current catalog"))?;
+    if let Some(wanted) = channel
+        && found.channel != wanted
+    {
+        return Err(format!(
+            "--offer names a route on channel '{}' but --channel says '{wanted}'; drop one",
+            found.channel
+        ));
+    }
+    Ok(Picked {
+        model: found.model.clone(),
+        offer: found.clone(),
+    })
+}
+
+fn pick_among(
+    entry: &ProviderEntry,
+    offers: Vec<OfferRef>,
+    want: &Want<'_>,
+) -> Result<Picked, String> {
+    let on_channel = |o: &&OfferRef| want.channel.is_none_or(|c| o.channel == c);
     let default_channel = want.channel.or(entry.default_channel());
     let default_offer = || {
         offers
@@ -418,7 +482,8 @@ pub fn build(
             entry.display_name.clone()
         },
         channel: offer.channel.clone(),
-        offer_id: (picked.model == offer.model).then(|| offer.offer_id.clone()),
+        offer_id: (picked.model == offer.model && !offer.offer_id.is_empty())
+            .then(|| offer.offer_id.clone()),
         protocol: offer.protocol.clone(),
         base_url,
         model: picked.model.clone(),

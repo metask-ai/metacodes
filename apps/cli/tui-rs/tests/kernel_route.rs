@@ -3415,3 +3415,187 @@ fn a_chat_only_metask_model_chosen_in_the_sign_in_chooser_is_stored_and_sent_to_
         }
     });
 }
+
+fn on_openai(protocol: metacodes_tui::route::OpenAiProtocol) -> Boot {
+    let mut boot = Boot::new();
+    let origin = boot.provider.origin();
+    boot.flags = Flags {
+        provider: Some("openai".into()),
+        model: Some("gpt-4o".into()),
+        api_key: Some(Secret::new("sk-flag-1111")),
+        base_url: Some(format!("{origin}/v1")),
+        openai_protocol: Some(protocol),
+        ..Flags::default()
+    };
+    boot
+}
+
+#[test]
+fn the_openai_protocol_flag_sends_the_turn_on_that_wire() {
+    use metacodes_tui::route::OpenAiProtocol;
+    locked(|| {
+        for (protocol, path, field) in [
+            (OpenAiProtocol::Responses, "/v1/responses", "input"),
+            (
+                OpenAiProtocol::ChatCompletions,
+                "/v1/chat/completions",
+                "messages",
+            ),
+        ] {
+            let mut s = on_openai(protocol).start();
+            let (head, body) = s.first_request();
+            assert_eq!(head.path, path, "{protocol:?}");
+            assert!(body.get(field).is_some(), "{protocol:?}: {body}");
+            assert!(carries(&head, "sk-flag-1111"), "{head:?}");
+            shows_no_secret(s.kernel());
+        }
+    });
+}
+
+#[test]
+fn the_openai_protocol_variable_overrides_the_flag_on_the_wire() {
+    use metacodes_tui::route::OpenAiProtocol;
+    locked(|| {
+        let mut s = on_openai(OpenAiProtocol::ChatCompletions)
+            .env("METACODES_OPENAI_PROTOCOL", "responses")
+            .start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/responses");
+        assert!(body.get("input").is_some(), "{body}");
+    });
+}
+
+#[test]
+fn metask_on_chat_completions_sends_the_turn_to_its_chat_endpoint() {
+    use metacodes_tui::route::OpenAiProtocol;
+    locked(|| {
+        let mut boot = Boot::new();
+        let origin = boot.provider.origin();
+        boot.flags = Flags {
+            provider: Some("metask".into()),
+            model: Some("flag-model".into()),
+            api_key: Some(Secret::new("sk-flag-1111")),
+            base_url: Some(origin),
+            openai_protocol: Some(OpenAiProtocol::ChatCompletions),
+            ..Flags::default()
+        };
+        let mut s = boot.start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert_eq!(body["model"], "flag-model");
+        assert!(body.get("messages").is_some(), "{body}");
+        assert!(carries(&head, "sk-flag-1111"), "{head:?}");
+    });
+}
+
+#[test]
+fn metask_on_the_responses_wire_stops_the_start() {
+    use metacodes_tui::route::OpenAiProtocol;
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        boot.flags.provider = Some("metask".into());
+        boot.flags.openai_protocol = Some(OpenAiProtocol::Responses);
+        let s = boot.start();
+        let Err(err) = s.kernel else {
+            panic!("the start was not refused");
+        };
+        assert_eq!(
+            err.detail,
+            "Metask exposes the OpenAI chat/completions route, not Responses API"
+        );
+        assert!(s.boot.provider.seen().is_empty());
+    });
+}
+
+fn metask_key_and_sign_in(
+    precedence: Option<metacodes_tui::route::credentials::AuthPrecedence>,
+) -> Boot {
+    let boot = Boot::new();
+    let gateway = boot.provider.origin();
+    let expires = metacodes_tui::route::start::now_seconds() + 3600;
+    let mut boot = boot
+        .aimed_at_mock()
+        .env("METASK_API_KEY", "sk-shell-metask-2222")
+        .file(
+            "oauth/metask.json",
+            &json!({
+                "schema_version": 1,
+                "access_token": "tok-session-8888",
+                "refresh_token": "refresh",
+                "expires_at": expires,
+                "gateway_url": gateway,
+            })
+            .to_string(),
+        );
+    boot.flags.provider = Some("metask".into());
+    boot.flags.model = Some("session-model".into());
+    boot.flags.auth_precedence = precedence;
+    boot
+}
+
+#[test]
+fn the_auth_precedence_flag_decides_between_the_metask_key_and_the_sign_in() {
+    use metacodes_tui::route::credentials::AuthPrecedence;
+    locked(|| {
+        for (precedence, env, wanted, origin) in [
+            (None, None, "sk-shell-metask-2222", Origin::Metask),
+            (
+                Some(AuthPrecedence::OAuthFirst),
+                None,
+                "tok-session-8888",
+                Origin::MetaskSignIn,
+            ),
+            (
+                Some(AuthPrecedence::OAuthFirst),
+                Some("api-key-first"),
+                "sk-shell-metask-2222",
+                Origin::Metask,
+            ),
+            (
+                Some(AuthPrecedence::ApiKeyFirst),
+                Some("oauth-first"),
+                "tok-session-8888",
+                Origin::MetaskSignIn,
+            ),
+        ] {
+            let mut boot = metask_key_and_sign_in(precedence);
+            if let Some(value) = env {
+                boot = boot.env("METACODES_AUTH_PRECEDENCE", value);
+            }
+            let mut s = boot.start();
+            let route = s.kernel().route_summary().expect("route");
+            assert_eq!(route.origin, origin, "{precedence:?} {env:?}");
+            let (head, body) = s.first_request();
+            assert!(carries(&head, wanted), "{precedence:?} {env:?}: {head:?}");
+            assert!(
+                leaks(&head, &body, wanted).is_empty(),
+                "{precedence:?} {env:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_login_keeps_a_route_the_openai_protocol_moved_to_another_wire() {
+    use metacodes_tui::route::OpenAiProtocol;
+    locked(|| {
+        let mut boot = on_openai(OpenAiProtocol::ChatCompletions)
+            .file("keys/openai.json", r#"{"key":"sk-stored-old-6666"}"#);
+        boot.flags.api_key = None;
+        let mut s = boot.start();
+        let (head, _) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert!(carries(&head, "sk-stored-old-6666"));
+        write(
+            &s.boot.sandbox.state.join("keys/openai.json"),
+            r#"{"key":"sk-stored-new-7777"}"#,
+        );
+        assert!(s.kernel().adopt_login("openai").expect("adopt"));
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert!(carries(&head, "sk-stored-new-7777"), "{head:?}");
+        assert_eq!(body["model"], "gpt-4o");
+    });
+}

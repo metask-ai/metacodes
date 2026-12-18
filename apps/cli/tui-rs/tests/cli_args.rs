@@ -98,6 +98,22 @@ fn flag_values_are_checked_with_the_zig_wording() {
             vec!["--max-tokens", "-3"],
             "invalid value '-3' for --max-tokens",
         ),
+        (
+            vec!["--openai-protocol"],
+            "missing value for --openai-protocol",
+        ),
+        (
+            vec!["--openai-protocol", "completions"],
+            "invalid value 'completions' for --openai-protocol (chat|chat_completions|responses)",
+        ),
+        (
+            vec!["--auth-precedence"],
+            "missing value for --auth-precedence",
+        ),
+        (
+            vec!["--auth-precedence", "token-first"],
+            "invalid value 'token-first' for --auth-precedence (api-key-first|oauth-first)",
+        ),
     ] {
         let (code, _, err) = run(&args);
         assert_eq!(code, 2, "{args:?}");
@@ -153,6 +169,8 @@ fn help_lists_the_zig_flags() {
         "--temperature",
         "--top-p",
         "--max-tokens",
+        "--openai-protocol",
+        "--auth-precedence",
         "--version",
         "--demo",
     ] {
