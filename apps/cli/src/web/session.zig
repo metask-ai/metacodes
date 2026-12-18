@@ -328,6 +328,12 @@ fn journalShellResult(wb: *WebBackend, web_alloc: std.mem.Allocator, command: []
     defer msg_buf.deinit(web_alloc);
     msg_buf.appendSlice(web_alloc, "$ ") catch return;
     msg_buf.appendSlice(web_alloc, command) catch return;
+    if (std.mem.startsWith(u8, result, "Output hidden:")) {
+        msg_buf.appendSlice(web_alloc, "\n") catch return;
+        msg_buf.appendSlice(web_alloc, result) catch return;
+        wb.journalHost(.{ .command_result = .{ .command = "shell", .ok = true, .message = msg_buf.items } });
+        return;
+    }
     inline for (.{ "stdout", "stderr" }) |stream| {
         // parity-correct 提取 + 一次解码(util/json 单源;旧 extractJsonArg 的闭引号
         // 扫描对结尾反斜杠的内容会误判边界)。

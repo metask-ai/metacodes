@@ -344,10 +344,12 @@ reaches something it builds or reads:
 - **The launcher that hands over.** Changes affecting `runner`, the executable
   entry `apps/metacodes/main.zig` or either side of the handoff in
   `apps/cli/src/main.zig` and `apps/cli/src/tui_handoff.zig` select this job.
-- **The fixtures its tests read** outside that tree:
-  `apps/cli/src/repl/tui/char_width.zig`, `tests/tty/screen.py` and
-  `tests/tty/terminal_width.py` (`TUI_KERNEL_FILES`; the version file is
-  `base`).
+- **The files its tests read** outside that tree: none besides the version
+  file, which is `base`. The terminal model its screen replay reads,
+  `apps/cli/tui-rs/tests/support/screen.py` and `terminal_width.py`, is inside
+  the tree; the TTY suite loads the same files through `tests/tty/screen.py`,
+  so a change to them also runs the suites and the TTY suite
+  (`TTY_SCREEN_MODEL`).
 - **The job itself.** A changed step of `tui-kernel`, and the build domains
   it runs (`build/agentcore*.zig`, `build/spawn_serial.zig`).
 

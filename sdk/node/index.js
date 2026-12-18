@@ -211,6 +211,14 @@ class UiRequest {
     this.data = data;
   }
 
+  get reason() {
+    return this.data.reason;
+  }
+
+  get toolServer() {
+    return this.data.tool ? this.data.tool.server : undefined;
+  }
+
   _permission(choice) {
     if (this.kind !== 'permission') throw new Error('not a permission request');
     const response = {

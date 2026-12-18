@@ -18,8 +18,28 @@ status, compatibility boundaries, and entry points are defined by
   reached the same powers. An `auto` start becomes `default` and `/mode auto`
   is refused, in the Rust TUI and the Zig runtime alike
   ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+- **A command that reads a stored password runs in full access with its
+  output hidden, and one that writes a password to a file asks in every
+  mode:** a `Bash` or `Monitor` call such as `security find-generic-password
+  -w`, `secret-tool lookup` or `Get-StoredCredential` no longer asks in full
+  access, and in every mode its output reaches neither the model, the screen,
+  the transcript, the spans, the hooks nor the file-change report; the result
+  says `Output hidden: this command read a stored password.` with the exit
+  code. In `default`, `acceptEdits` and `auto` such a read still asks. A call
+  that writes the password to a file or exports a keychain asks even in full
+  access and cannot be allowed for the session. Sub-agents, `TaskBatch`
+  workers, teammates and the `!` shell command behave the same
+  ([doc/API.md](doc/API.md#stored-password-reads-and-writes)).
 
 ### Fixed
+
+- **`metacodes-tui` stays responsive while a fast reply streams:** when a
+  model sent its reply in chunks less than about 9 ms apart, keys typed
+  during the reply did not appear and the spinner stopped until the reply
+  paused, and on a long reply the screen could stop at one frame, with Esc
+  doing nothing, until the reply ended. Typed keys now show up, the screen
+  keeps drawing new lines and Esc stops the reply. A long reply printed in
+  line mode (piped input or `TERM=dumb`) no longer slows down as it grows.
 
 - **`metacodes-tui` keeps the order of an ASCII character followed at once by
   Chinese or other non-ASCII text:** in a fast stream of key events, such as
@@ -30,6 +50,22 @@ status, compatibility boundaries, and entry points are defined by
   multi-line paste whose lines are Chinese no longer submits part of itself:
   the Enter that ended a line could arrive after the paste had already been
   flushed and send the lines before it to the model.
+- **`/init` asks for a CLAUDE.md written for metacodes:** the instructions
+  `/init` gives the model named another product as the reader of the file and
+  in the header it puts at the top of the file. They now name metacodes, in
+  `metacodes-tui`, the built-in interface, `metacodes --web` and
+  `metacodes serve`.
+- **`/memory` in `metacodes-tui` lists the instruction files the session
+  loads:** it used to list only `CLAUDE.md` and `CLAUDE.local.md` in the
+  working directory and `~/.claude/CLAUDE.md`, and marked `CLAUDE.md` as new
+  in a project that keeps its instructions in `AGENTS.md`. It now lists every
+  file the session reads, in the order it reads them: `~/.claude/CLAUDE.md`
+  and `AGENTS.md` in the state directory, then `CLAUDE.md`,
+  `.claude/CLAUDE.md`, `AGENTS.md` and `.metacodes/AGENTS.md` in each
+  directory from the root down to the working directory, then
+  `CLAUDE.local.md` in each of them. `/memory edit project` and
+  `/memory edit user` open the file that is there, such as `AGENTS.md`, and
+  create `CLAUDE.md` only when there is none.
 - **`metacodes-tui` takes Ctrl+[ as Esc in terminals that report keys
   with the Kitty keyboard protocol or xterm's modified-key form:** in such a
   terminal Ctrl+[ arrives as `CSI 91;5u` or `CSI 27;5;91~` and did nothing,
@@ -87,6 +123,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`/resume` without an argument opens a session picker in
+  `metacodes-tui`:** instead of printing a numbered list to retype, it shows
+  the saved sessions of the directory, newest first, each with its title or
+  first prompt, how long ago it was last used and its model. `↑`/`↓` and
+  `Enter` resume the selected session, `Esc` closes the picker, and an empty
+  directory says `No previous sessions in this project.` A session picked
+  during a reply is resumed when the reply ends. Piped input and `TERM=dumb`
+  still print the list, now with each session's age. `/resume <id>` and
+  `/resume <N>` are unchanged.
+
 - **`metacodes-tui` continues a line only on a typed `\` at its end:** Enter
   right after a `\` you typed at the end of a line still starts a new line
   and drops the `\`, but a `\` in the middle of a line, as in `C:\dir` with
@@ -97,6 +143,10 @@ status, compatibility boundaries, and entry points are defined by
   `full-access`** for `bypassPermissions`, the mode the Rust TUI shows as full
   access. The other names are unchanged
   ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+- **The Rust TUI's permission dialog for an MCP tool names its server:** it
+  shows `mcp__<server>__<tool>`, the name the model calls, instead of the bare
+  tool name. AgentCore permission requests carry the server as
+  `tool.server` (ABI revision 36, [sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **`metacodes-tui` sends a `/` line that names no command or Skill to the
   model:** a line such as `/你帮我查看一下这个电脑上有什么skill` or
   `/modle hello` used to stop at `Unknown command`. It now goes to the model

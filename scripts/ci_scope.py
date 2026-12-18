@@ -192,9 +192,10 @@ TUI_KERNEL_FILES = (
     CLI_MODULE,
     TTY_BINARY,
     "apps/cli/src/tui_handoff.zig",
-    "apps/cli/src/repl/tui/char_width.zig",
-    "tests/tty/screen.py",
-    "tests/tty/terminal_width.py",
+)
+TTY_SCREEN_MODEL = (
+    "apps/cli/tui-rs/tests/support/screen.py",
+    "apps/cli/tui-rs/tests/support/terminal_width.py",
 )
 MIGRATION_LABEL = "migration"
 SUITE_ROOTS = ("tests/integration_suite.zig", "apps/cli/tests/suite.zig")
@@ -707,6 +708,8 @@ def path_kind(path: str, layout: Optional[Layout], release_sources: Sequence[str
         return "script-test" if "/" not in name and name.startswith("test_") and name.endswith(".py") else "full"
     if is_ci(path):
         return "ci"
+    if path in TTY_SCREEN_MODEL:
+        return "suite-test"
     if is_rust_tui(path):
         return "rust-tui"
     if layout is None:

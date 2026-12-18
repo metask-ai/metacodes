@@ -1064,7 +1064,7 @@ removable by running uninstall again), and 2 means a usage error.
 
   | During a reply | Commands |
   |---|---|
-  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/cost`, `/permissions`, `/transcript`, `/theme [name]`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/kg`, `/kg plan`, `/memory` (list), `/resume` and `/edit` without arguments (lists), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
+  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/cost`, `/permissions`, `/transcript`, `/theme [name]`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/kg`, `/kg plan`, `/memory` (list), `/edit` without arguments (lists), `/resume` without arguments (lists; `metacodes-tui` opens its session picker, and a session chosen there during a reply waits as `/resume <id>` does), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
   | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
   | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/edit <n> <text>`, `/commit`, `/init`, `/review`, `/resume <id>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/kg sync`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
 
@@ -1108,7 +1108,17 @@ ride along with tool results. A recorded `!cmd` shows as its echo and its output
 and an assistant message's thinking as a dim `✻ Thought`. `metacodes-tui`
 writes the conversation under the startup notices and ends it with
 `Resumed session (<n> messages). Continue by sending a message.` `/resume <id>` clears the screen and does the
-same, then shows the command and what it restored. An id that names no session exits 1 before the REPL starts;
+same, then shows the command and what it restored. In `metacodes-tui`,
+`/resume` without an argument opens a picker of the directory's saved sessions,
+newest first: each row shows the session's title (its first prompt) or
+`(no title)`, how long ago it was last written and its model, with control
+characters replaced. `↑`/`↓` select, `Enter` resumes the selected session as
+`/resume <id>` does, and `Esc` or `Ctrl+C` closes it (`Resume picker
+dismissed`). With no saved session it says `No previous sessions in this
+project.` Without a full-screen terminal (piped input or `TERM=dumb`),
+`/resume` prints the ten newest sessions with their number, id, title, message
+count, model and age instead, for `/resume <id>` or `/resume <N>`.
+An id that names no session exits 1 before the REPL starts;
 `--resume` beside `-p`/`-`, `--web`, `serve`, `--resume-response`, `--session`,
 `--agent-name` or `--dump-*` is a usage error. When an interactive session whose
 transcript is on disk exits (`/exit`, Ctrl+C or Ctrl+D twice, EOF), the REPL
@@ -1916,7 +1926,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 35 does not carry them.
+AgentCore revision 36 does not carry them.
 
 ### Permission modes at startup
 
@@ -2023,6 +2033,21 @@ spelled path asks instead.
 
 AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
 and `disableAutoMode` do not apply to them; the host decides which modes it offers.
+
+### Stored-password reads and writes
+
+A `Bash` or `Monitor` call that reads a password from a credential store
+(`security find-generic-password -w` or `-g`, `secret-tool lookup`,
+`Get-StoredCredential`, and similar) runs without a prompt in full access.
+Its output is hidden from every Host, the transcript, the tool-results
+artifacts and the hooks: the tool result is `Output hidden: this command read a
+stored password. Exit code N. To use the password, pass it to the target program
+within the same command.` The same note reaches `BashOutput`, a background
+`Monitor`'s end notice, the `!` shell command and the web journal. In the other
+permission modes such a read asks first. A call that writes a password to a file
+or exports a keychain asks in every mode, including full access, and offers no
+"always allow". Its permission request carries `"reason":"credential_to_file"`
+(also on the wire v1 `permission` request); every other request has no `reason`.
 
 ### Permission modes the settings disable
 

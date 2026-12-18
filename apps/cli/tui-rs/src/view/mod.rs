@@ -8,6 +8,7 @@ pub mod metask;
 pub mod model_picker;
 pub mod pane;
 pub mod panel;
+pub mod sessions;
 pub mod skills;
 pub mod splash;
 pub mod teamwork;
@@ -87,6 +88,9 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
     if let Some(dialog) = &state.skills_dialog {
         return Some(skills::lines(dialog, width, state.height));
     }
+    if let Some(picker) = &state.resume_picker {
+        return Some(sessions::lines(picker, width, state.height));
+    }
     if let Some(p) = state.teamwork.as_ref().filter(|p| p.shows_dialog()) {
         return Some(teamwork::dialog_lines(p, width));
     }
@@ -106,7 +110,10 @@ pub fn overlay_cursor(state: &UiState, width: u16) -> Option<(u16, u16)> {
     if let Some(dialog) = &state.metask_dialog {
         return metask::cursor_pos_for(dialog, width, state.theme.unicode());
     }
-    if state.skills_dialog.is_some() || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog()) {
+    if state.skills_dialog.is_some()
+        || state.resume_picker.is_some()
+        || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
+    {
         return None;
     }
     state

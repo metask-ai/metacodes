@@ -160,7 +160,7 @@ PY
 只改它的 PR 由 `scripts/ci_scope.py` 算作 cli 包的改动,跑 `test:cli`。
 
 TUI 渲染的组件测试断言"终端最后显示什么",不断言字节序:`apps/cli/tests/component/vterm.zig` 是
-`tty/screen.py` 的 Zig 移植(行列网格、光标、SGR、ED/EL、autowrap pending-wrap、DEC 2026 帧、
+`apps/cli/tui-rs/tests/support/screen.py` 的 Zig 移植(行列网格、光标、SGR、ED/EL、autowrap pending-wrap、DEC 2026 帧、
 alt-screen、宽字符、底部滚入 scrollback,外加有界的 scrollback 内容缓冲),
 `apps/cli/tests/component/region_harness.zig` 把真实 `RenderRegion` 的输出(`RenderRegion.sink`)经 tty 的
 ONLCR 回放进去。只走公共入口驱动 render_region,只读屏幕/scrollback,不读内部字段。

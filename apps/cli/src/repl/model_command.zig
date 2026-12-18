@@ -4,8 +4,6 @@ const std = @import("std");
 const model_name = @import("metacodes-base").api.model_name;
 const models = @import("metacodes-base").app.session_models;
 
-pub const unavailable_reason = "model not available for current provider";
-
 pub const Query = union(enum) {
     help,
     use_model: []const u8,
