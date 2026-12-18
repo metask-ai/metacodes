@@ -647,6 +647,16 @@ margin. The renewal before a request follows the session's arming, so a child
 left on an OAuth route after the session's clients moved to a key is renewed
 only by the 401 replay (Metask).
 
+An in-process teammate is built from the route a subagent is built from
+(`AgentJobRegistry.makeTeammateProvider`, wired through
+`SwarmContext.agent_jobs`), when it is spawned: the route, key, model listing
+limits, request overrides and search route in force at that moment, on the
+teammate's own model, which without a `model` override is the lead's model at
+that moment. A route switch or `/model` therefore moves the teammates spawned
+after it, while a running teammate keeps the route it was built on and only
+renews its token. `TeammateRegistry` still keeps the key `replaceKeyIfHeld`
+moves, but builds from it only when no registry is wired.
+
 The renewal and the 401 replay run on the request's thread, while a pick made
 during a reply binds on the key thread and can replace the process's session
 (`oauthAccessToken`). Every replacement of `App.oauth_session` and every use

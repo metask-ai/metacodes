@@ -110,6 +110,11 @@ pub struct InputAdopted {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Notification {
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RetryNotice {
     pub attempt: u32,
     pub max: u32,
@@ -335,6 +340,7 @@ pub enum CoreEvent {
     ToolResult(ToolResult),
     Usage(Usage),
     RetryNotice(RetryNotice),
+    Notification(Notification),
     RunState(RunState),
     ModelError(ModelError),
     StreamDone,
@@ -377,6 +383,7 @@ impl CoreEvent {
             "tool_result" => CoreEvent::ToolResult(de(data)?),
             "usage" => CoreEvent::Usage(de(data)?),
             "retry_notice" => CoreEvent::RetryNotice(de(data)?),
+            "notification" => CoreEvent::Notification(de(data)?),
             "run_state" => CoreEvent::RunState(de(data)?),
             "model_error" => CoreEvent::ModelError(de(data)?),
             "stream_done" => CoreEvent::StreamDone,

@@ -14,7 +14,6 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
 const cli_args = @import("cli_arguments.zig");
 const startup = @import("metacodes-runner").startup;
 const routing = @import("metacodes-runner").routing;
@@ -22,10 +21,10 @@ const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const App = @import("metacodes-runner").app_root.App;
+const model_select = @import("../helpers/model_select.zig");
 const Slug = core.provider_ids.Slug;
 const provider_login = core.api_provider_login;
 const key_store = core.provider_api_key_store;
-const picker_host = cc.repl_picker_host;
 
 const GOOD_KEY = "plan-key-good";
 const MODELS_OK = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5.3\"}]}";
@@ -316,50 +315,25 @@ test "L2 key login (#488): /model takes no key and does not list a provider with
     const argv = [_][*:0]const u8{"metacodes"};
     const app = try App.init(std.testing.allocator, io_runtime.io(), try case.config(&argv), "metask-key");
     defer app.deinit();
-    var rows = cc.repl_model_picker.Picker.RowBuffer.init(std.testing.allocator);
-    defer rows.deinit();
+    const routes = app.modelRoutes();
 
-    // No key: the plan is not listed, so typing its name finds nothing, and
-    // Enter neither commits nor shows a setup. No key stage, no worker, no
-    // request.
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    const picker = &ui.picker;
-    picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    for ("zai-coding-plan") |byte| _ = picker_host.onKey(app.modelRoutes(), &ui, .{ .char = byte }, .unguarded);
-    try std.testing.expectEqual(@as(usize, 0), (try picker.rows(&rows)).len);
-    for ([_]picker_host.Key{ .enter, .right }) |key| {
-        try std.testing.expectEqual(picker_host.Result.ignored, picker_host.onKey(app.modelRoutes(), &ui, key, .unguarded));
-    }
-    try std.testing.expectEqual(cc.repl_model_picker.Stage.list, picker.stage);
-    try std.testing.expect(picker.setup == null);
+    try std.testing.expectError(error.OfferMissing, model_select.commit(routes, std.testing.allocator, "zai-coding-plan", "glm-5.3", .session));
     const env_path = try std.fs.path.join(allocator, &.{ case.root, ".env" });
-    try std.testing.expectEqualStrings(env_path, picker.localConfigPath());
+    try std.testing.expectEqualStrings(env_path, routes.guide(routes.ctx, allocator).path);
     try std.testing.expectEqual(@as(usize, 0), check.requestCount());
     try std.testing.expect(try key_store.load(std.testing.allocator, case.root, Slug.lit("zai-coding-plan")) == null);
     // The session stays on the route it started on.
     try std.testing.expectEqualStrings("metask-key", app.api_key);
-    picker_host.close(&ui, .unguarded);
 
     // The key `/login zai-coding-plan` would store: the next /model lists
     // the plan, and a pick applies its route with that key.
     try key_store.save(std.testing.allocator, case.root, Slug.lit("zai-coding-plan"), .zai_coding_plan_api_key, GOOD_KEY, null, 1);
-    picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    for ("zai-coding-plan") |byte| _ = picker_host.onKey(app.modelRoutes(), &ui, .{ .char = byte }, .unguarded);
-    const configured = try picker.rows(&rows);
-    try std.testing.expect(configured.len > 1);
-    try std.testing.expect(picker.snapshot.offers[configured[0].heading.offer_index].provider_id.eqlText("zai-coding-plan"));
-    try std.testing.expect(configured[1] == .model);
-    try std.testing.expect(picker.snapshot.offers[configured[1].model.offer_index].provider_id.eqlText("zai-coding-plan"));
-    // The cursor is on GLM-5.3, listed first; Enter applies its preferred
-    // route, the first (cn-anthropic).
-    const focused = picker.focusedOffer() orelse return error.NoFocusedOffer;
-    try std.testing.expectEqualStrings("glm-5.3", focused.request_model_id);
-    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
+    const outcome = try model_select.commit(routes, std.testing.allocator, "zai-coding-plan", "glm-5.3", .session);
+    if (outcome != .committed) return error.NotCommitted;
     try std.testing.expectEqualStrings("glm-5.3", app.activeModel());
     try std.testing.expectEqualStrings(GOOD_KEY, app.api_key);
-    // Another provider bills the session from here, and the notice says so.
-    try std.testing.expect(std.mem.indexOf(u8, picker.notice(), "from now on billed to your Z.AI GLM Coding Plan account") != null);
+    const billing = outcome.committed.billing orelse return error.NoBillingChange;
+    try std.testing.expectEqualStrings("Z.AI GLM Coding Plan", billing.slice());
     try std.testing.expectEqual(@as(usize, 0), check.requestCount());
 }
 
@@ -400,11 +374,7 @@ test "L2 key login: /model lists only the region a stored key was made for; a ke
     }
 
     try key_store.save(std.testing.allocator, case.root, Slug.lit("zai-coding-plan"), .zai_coding_plan_api_key, GOOD_KEY, "global-team", 1);
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    for ("glm-5.3") |byte| _ = picker_host.onKey(app.modelRoutes(), &ui, .{ .char = byte }, .unguarded);
-    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
+    try std.testing.expect(try model_select.commit(app.modelRoutes(), std.testing.allocator, "zai-coding-plan", "glm-5.3", .session) == .committed);
     try std.testing.expectEqualStrings(GOOD_KEY, app.api_key);
     try std.testing.expect(std.mem.indexOf(u8, app.api_client.base_url, "z.ai") != null);
     try std.testing.expectEqual(@as(usize, 0), check.requestCount());
