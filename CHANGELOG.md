@@ -36,18 +36,27 @@ status, compatibility boundaries, and entry points are defined by
   instead of going to the model as a message.
 - **`metacodes-tui` without the full screen (piped input or `TERM=dumb`)**
   prints `Goodbye!` once on `/exit` instead of twice, and `/model` without a
-  model id, `/login`, `/transcript` and `/memory edit <slot>` say what to
-  use instead (`/model use <model-id>` or `--model`, `metacodes login`, the
-  file's path) instead of printing nothing.
+  model id or with a name that matches no model, `/login`, `/transcript` and
+  `/memory edit <slot>` say what to use instead (`/model use <model-id>` or
+  `--model`, `metacodes login`, the file's path) instead of printing nothing;
+  a `/teamwork` proposal waiting for approval is rejected with a note.
+- **Shell output in `metacodes-tui` no longer carries terminal control
+  sequences:** the output of a `!cmd`, live or replayed from a resumed
+  session, shows escape sequences, `\r` and other control characters as `�`
+  as tool output does, so an OSC 52 sequence in it cannot reach the
+  terminal. A message of yours that merely starts with `[shell] $ ` replays
+  as you typed it.
 - **`/cost` in `metacodes-tui` shows `Model: not set`** when no model is set
   up, instead of an empty value.
 
 ### Changed
 
-- **`metacodes-tui` continues a line only on a `\` at its end:** Enter
-  right after a `\` at the end of a line still starts a new line and drops
-  the `\`, but a `\` in the middle of a line, as in `C:\dir` with the cursor
-  after the `\`, now stays as typed and Enter sends the prompt.
+- **`metacodes-tui` continues a line only on a typed `\` at its end:** Enter
+  right after a `\` you typed at the end of a line still starts a new line
+  and drops the `\`, but a `\` in the middle of a line, as in `C:\dir` with
+  the cursor after the `\`, now stays as typed and Enter sends the prompt.
+  Pasted text keeps a `\` at the end of its lines, whether or not the
+  terminal marks the paste.
 - **`metacodes-tui` sends a `/` line that names no command or Skill to the
   model:** a line such as `/你帮我查看一下这个电脑上有什么skill` or
   `/modle hello` used to stop at `Unknown command`. It now goes to the model

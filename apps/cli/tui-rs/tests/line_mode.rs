@@ -706,3 +706,76 @@ fn line_mode_still_runs_the_non_interactive_forms_of_those_commands() {
     );
     assert!(!out.contains("full-screen"), "{out}");
 }
+
+#[test]
+fn a_bare_model_name_that_matches_nothing_does_not_leave_a_hidden_picker_in_line_mode() {
+    let (out, inputs) = line_mode("", "/model gpt-99\n/status\n/exit\n");
+    let body = out.strip_prefix(lines::PLAIN_BANNER).unwrap_or(&out);
+    assert!(inputs.is_empty(), "{inputs:?}");
+    assert!(
+        body.contains("/model needs the full-screen interface"),
+        "{body}"
+    );
+    assert!(body.contains("/model use <model-id>"), "{body}");
+    assert!(body.contains("Status"), "{body}");
+    assert_eq!(body.matches("Goodbye!").count(), 1, "{body}");
+}
+
+#[test]
+fn transcript_with_an_argument_takes_no_arguments_in_line_mode() {
+    let (out, _) = line_mode("", "/transcript extra\n/exit\n");
+    assert!(out.contains("/transcript takes no arguments"), "{out}");
+    assert!(!out.contains("full-screen"), "{out}");
+}
+
+#[test]
+fn a_teamwork_proposal_left_waiting_in_line_mode_is_rejected_with_guidance() {
+    use metacodes_tui::app::teamwork::Pending;
+    use metacodes_tui::app::teamwork::Stage;
+    use metacodes_tui::kernel::Call;
+    use metacodes_tui::kernel::Slot;
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    state.teamwork = Some(Pending {
+        stage: Stage::Deciding,
+        request: "fix the build".into(),
+        run_id: "run-1".into(),
+        terms: String::new(),
+        proposal: "a plan".into(),
+        edit: String::new(),
+        cancelled: false,
+        approved: None,
+    });
+    let mut out = Vec::new();
+    let mut reader = std::io::Cursor::new(b"/cost\n/exit\n".to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 80)
+        .run(&mut reader, &mut out, &mut recv)
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("/teamwork needs the full-screen interface"),
+        "{out}"
+    );
+    let started: Vec<&String> = kernel
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Json(Slot::TeamworkStart, request) => Some(request),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 1, "{:?}", kernel.calls);
+    assert!(started[0].contains("\"reject\""), "{}", started[0]);
+}

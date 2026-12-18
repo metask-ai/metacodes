@@ -803,3 +803,101 @@ fn resumed_session_replays_shell_records_and_thinking_summaries_cleanly() {
         assert_eq!(replayed(state.transcript.cells()), expected);
     });
 }
+
+#[test]
+fn resumed_shell_records_replay_as_they_ran_live_whatever_their_output() {
+    use metacodes_tui::app::run::RunOptions;
+    use metacodes_tui::app::run::prepare_state;
+    use metacodes_tui::app::settings::CliPermissions;
+    use metacodes_tui::app::shell_output_text;
+    use metacodes_tui::app::startup::SuggestionGit;
+    use metacodes_tui::transcript::CellKind;
+
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("seen".into())]);
+        let options = RunOptions {
+            auto_interval: None,
+            probe_kitty: false,
+            debug_keys: false,
+            verbose: false,
+            state_dir: None,
+            sessions_dir: None,
+            state_root: Some(sandbox.state.clone()),
+            preview: 0,
+            no_theme: true,
+            cli_permissions: CliPermissions::default(),
+            add_dirs: Vec::new(),
+            newline: None,
+            first_choice_allowed: false,
+            recovered: None,
+        };
+        let commands = [
+            "true",
+            "echo to-stderr 1>&2",
+            "echo before-exit; exit 3",
+            "printf 'ok\\033]52;c;aGk=\\007\\r\\nred\\033[31m\\n'",
+        ];
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.new_session_id = Some(SESSION_ID.into());
+        let mut first = RealKernel::start(cfg, sink).expect("start first");
+        let mut live = Vec::new();
+        for command in commands {
+            let result = first.run_shell(command).expect("run_shell");
+            live.push(shell_output_text(&result));
+        }
+        first.run_input("what happened").expect("run");
+        let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed, "{:#?}", inbox.seen);
+        drop(first);
+        assert_eq!(
+            live[..3].to_vec(),
+            vec![
+                "(No output)".to_string(),
+                "to-stderr".to_string(),
+                "before-exit".to_string(),
+            ]
+        );
+        assert!(live[3].starts_with("ok"), "{:?}", live[3]);
+
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.resume_session_id = Some(SESSION_ID.into());
+        let mut second = RealKernel::start(cfg, sink).expect("resume startup");
+        let state = prepare_state(&mut second, &options, 100, 30, &mut SuggestionGit::off());
+        let cells: Vec<(CellKind, String)> = state
+            .transcript
+            .cells()
+            .iter()
+            .map(|c| (c.kind, c.text.clone()))
+            .collect();
+        let first_prompt = cells
+            .iter()
+            .position(|(kind, _)| *kind == CellKind::User)
+            .expect("a replayed prompt");
+        let mut expected = Vec::new();
+        for (command, output) in commands.iter().zip(&live) {
+            let mut echo = String::from("!");
+            metacodes_tui::transcript::tool_card::append_printable(&mut echo, command);
+            expected.push((CellKind::User, echo));
+            expected.push((CellKind::CommandResult, output.clone()));
+        }
+        expected.push((CellKind::User, "what happened".to_string()));
+        expected.push((CellKind::Assistant, "seen".to_string()));
+        assert_eq!(cells[first_prompt..cells.len() - 1].to_vec(), expected);
+        for (_, text) in &cells {
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| (c < ' ' && c != '\n' && c != '\t')
+                        || ('\u{7f}'..'\u{a0}').contains(&c)),
+                "{text:?}"
+            );
+        }
+    });
+}

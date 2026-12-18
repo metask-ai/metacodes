@@ -299,10 +299,6 @@ impl Composer {
         }
         let _ = self.paste_burst.take_newline(now);
         let before = self.snapshot();
-        if self.backslash_ends_cursor_line() {
-            let cursor = self.textarea.cursor();
-            self.textarea.replace_range(cursor - 1..cursor, "");
-        }
         self.textarea.insert_str("\n");
         self.record(before, false);
     }

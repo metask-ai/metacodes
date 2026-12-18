@@ -5,6 +5,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+
 use super::Event;
 use super::UiState;
 use super::answer_queue::AnswerQueue;
@@ -299,22 +303,37 @@ fn one_line(text: &str, max: usize) -> String {
     out
 }
 
+const MODEL_INSTEAD: &str =
+    "Switch with /model use <model-id>, or start metacodes with --model <model-id>.";
+const LOGIN_INSTEAD: &str = "Sign in from a shell with metacodes login, or metacodes login --provider <name> for a provider.";
+const TRANSCRIPT_INSTEAD: &str = "The conversation is printed above as it happens.";
+const TEAMWORK_INSTEAD: &str =
+    "Its proposal was rejected; start it again where the full screen can show the proposal.";
+
+fn needs_full_screen(what: &str, instead: &str) -> String {
+    format!(
+        "{what} needs the full-screen interface, which is off when input is piped or TERM=dumb. {instead}"
+    )
+}
+
 fn full_screen_only(state: &UiState, line: &str) -> Option<String> {
     use crate::commands::model;
     let slash = crate::commands::slash(line)?;
-    let alternative = match slash.name {
+    match slash.name {
         "model" => match model::parse(slash.args) {
-            model::Query::Pick(_) => "Switch with /model use <model-id>, or start metacodes with --model <model-id>.".to_string(),
-            _ => return None,
+            model::Query::Pick(_) => Some(needs_full_screen("/model", MODEL_INSTEAD)),
+            _ => None,
         },
         "login" => match super::login::parse_args(slash.args) {
-            super::login::LoginParse::Ok(_) => "Sign in from a shell with metacodes login, or metacodes login --provider <name> for a provider.".to_string(),
-            _ => return None,
+            super::login::LoginParse::Ok(_) => Some(needs_full_screen("/login", LOGIN_INSTEAD)),
+            _ => None,
         },
-        "transcript" => "The conversation is printed above as it happens.".to_string(),
+        "transcript" if slash.args.is_empty() => {
+            Some(needs_full_screen("/transcript", TRANSCRIPT_INSTEAD))
+        }
         "memory" => {
             let slot = slash.args.strip_prefix("edit")?;
-            if !slot.is_empty() && !slot.starts_with(|c: char| c.is_ascii_whitespace()) {
+            if !slot.is_empty() && !slot.starts_with(crate::commands::NAME_END) {
                 return None;
             }
             let home = crate::kernel::home_dir();
@@ -324,17 +343,13 @@ fn full_screen_only(state: &UiState, line: &str) -> Option<String> {
                 crate::commands::trim_line(slot),
             )
             .ok()?;
-            return Some(format!(
-                "/memory edit needs the full-screen interface, which is off when input is piped or TERM=dumb. Edit the file directly: {}",
-                path.display()
-            ));
+            Some(needs_full_screen(
+                "/memory edit",
+                &format!("Edit the file directly: {}", path.display()),
+            ))
         }
-        _ => return None,
-    };
-    Some(format!(
-        "/{} needs the full-screen interface, which is off when input is piped or TERM=dumb. {alternative}",
-        slash.name
-    ))
+        _ => None,
+    }
 }
 
 pub struct LineMode<'a, K: Kernel> {
@@ -444,6 +459,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 acc.finish()
             };
             let quit = self.submit(text, recv);
+            self.close_full_screen();
             self.flush_cells(out, quit)?;
             if let Some(dialog) = self.state.skills_dialog.take() {
                 let root = self
@@ -476,6 +492,35 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 Recv::Closed => return true,
             };
             self.apply(fx, &mut pending);
+        }
+    }
+
+    fn close_full_screen(&mut self) {
+        let mut said = Vec::new();
+        if self.state.picker.take().is_some() {
+            said.push(needs_full_screen("/model", MODEL_INSTEAD));
+        }
+        let login = self.state.login_dialog.take().is_some();
+        if self.state.metask_dialog.take().is_some() || login {
+            said.push(needs_full_screen("/login", LOGIN_INSTEAD));
+        }
+        if self.state.viewer.take().is_some() {
+            said.push(needs_full_screen("/transcript", TRANSCRIPT_INSTEAD));
+        }
+        if self
+            .state
+            .teamwork
+            .as_ref()
+            .is_some_and(super::teamwork::Pending::shows_dialog)
+        {
+            let reject = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            if let Some(fx) = super::teamwork::key(self.state, reject) {
+                self.apply(fx, &mut Pending::default());
+            }
+            said.push(needs_full_screen("/teamwork", TEAMWORK_INSTEAD));
+        }
+        for text in said {
+            self.state.transcript.push(CellKind::ResultWarn, &text);
         }
     }
 

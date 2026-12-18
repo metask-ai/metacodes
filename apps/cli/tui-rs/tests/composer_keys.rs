@@ -430,7 +430,7 @@ fn undo_after_leaving_shell_mode_restores_the_shell_mode() {
 }
 
 #[test]
-fn quick_backslash_enter_then_text_continues_the_line() {
+fn quick_backslash_enter_then_text_is_pasted_text_and_keeps_the_backslash() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = driver(dir.path());
     press(&mut d.state, KeyCode::Char('a'), KeyModifiers::NONE);
@@ -438,6 +438,17 @@ fn quick_backslash_enter_then_text_continues_the_line() {
     tap(&mut d.state, KeyCode::Enter);
     press(&mut d.state, KeyCode::Char('b'), KeyModifiers::NONE);
     settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "a\\\nb");
+}
+
+#[test]
+fn a_typed_backslash_then_a_later_enter_continues_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "a\\");
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx), None);
+    type_str(&mut d.state, "b");
     assert_eq!(d.state.composer.text(), "a\nb");
 }
 
@@ -769,4 +780,31 @@ fn a_blocked_menu_enter_keeps_the_selected_row_and_the_menu_open() {
     assert_eq!(d.state.composer.cursor(), cursor);
     assert_eq!(d.state.composer.undo_depth(), depth);
     assert!(effects.iter().all(|fx| matches!(fx, Effect::Redraw)));
+}
+
+#[test]
+fn a_bracketed_paste_keeps_a_backslash_at_the_end_of_its_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    paste(&mut d.state, "one \\\ntwo \\\nthree");
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "one \\\ntwo \\\nthree");
+}
+
+#[test]
+fn an_unbracketed_paste_keeps_a_backslash_at_the_end_of_its_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    let mut submitted = Vec::new();
+    for (i, line) in ["one \\", "two \\", "three"].iter().enumerate() {
+        for ch in line.chars() {
+            press(&mut d.state, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        if i < 2 {
+            submitted.extend(tap(&mut d.state, KeyCode::Enter));
+        }
+    }
+    settle(&mut d.state);
+    assert!(sent(&submitted).is_none());
+    assert_eq!(d.state.composer.text(), "one \\\ntwo \\\nthree");
 }

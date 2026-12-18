@@ -1591,3 +1591,157 @@ fn slash_resume_replays_shell_records_and_thinking_then_reports_the_count() {
         ]
     );
 }
+
+fn printable(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| (c < ' ' && c != '\n' && c != '\t') || ('\u{7f}'..'\u{a0}').contains(&c))
+}
+
+#[test]
+fn replayed_shell_output_has_its_control_sequences_replaced() {
+    let stdout = "\u{1b}[31mred\u{1b}[0m\r\nline\u{1b}]52;c;aGk=\u{7}\r\u{9b}2J\n";
+    let result = serde_json::json!({
+        "schema_version": "metacodes.bash-result.v2",
+        "stdout": stdout,
+        "stderr": "warn\u{1b}[2K\n",
+        "exit_code": 3,
+    });
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        r#"{"project_dir":"/p","sessions":[
+            {"session_id":"aaaa00000000000000000001","title":"demo","model":"m1","last_modified_ns":2,"message_count":1}]}"#
+            .into(),
+    );
+    d.kernel.saved_sessions.insert(
+        "aaaa00000000000000000001".into(),
+        vec![saved(
+            "user",
+            &format!("[shell] $ printf '\u{1b}]52;c;aGk=\u{7}'\n{result}"),
+        )],
+    );
+    send(&mut d, "/resume aaaa00000000000000000001");
+    let cells = kinds_and_texts(d.state.transcript.cells());
+    let first = cells
+        .iter()
+        .position(|(kind, _)| *kind == CellKind::User)
+        .expect("the replayed shell echo");
+    assert_eq!(
+        cells[first..first + 2].to_vec(),
+        vec![
+            (CellKind::User, "!printf '\u{fffd}]52;c;aGk=\u{fffd}'".to_string()),
+            (
+                CellKind::CommandResult,
+                "\u{fffd}[31mred\u{fffd}[0m\nline\u{fffd}]52;c;aGk=\u{fffd}\u{fffd}\u{fffd}2J\nwarn\u{fffd}[2K"
+                    .to_string()
+            ),
+        ]
+    );
+    for (_, text) in &cells {
+        assert!(printable(text), "{text:?}");
+    }
+}
+
+#[test]
+fn live_shell_output_has_its_control_sequences_replaced() {
+    let mut d = driver("");
+    let inner = serde_json::json!({
+        "stdout": "ok\u{1b}]52;c;aGk=\u{7}\r\nnext\u{1b}[1A",
+        "stderr": "",
+        "exit_code": 0,
+    })
+    .to_string();
+    d.event(Event::ShellDone(Ok(
+        serde_json::json!({"result": inner}).to_string()
+    )));
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "ok\u{fffd}]52;c;aGk=\u{fffd}\nnext\u{fffd}[1A".to_string()
+        )
+    );
+}
+
+#[test]
+fn a_user_message_that_starts_like_a_shell_record_replays_as_typed() {
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        r#"{"project_dir":"/p","sessions":[
+            {"session_id":"aaaa00000000000000000001","title":"demo","model":"m1","last_modified_ns":2,"message_count":3}]}"#
+            .into(),
+    );
+    let typed = [
+        "[shell] $ ls\nwhat does this print?",
+        "[shell] $ ls\n[1, 2]",
+        "[shell] $ ls\n{\"note\": \"not a shell result\"}",
+    ];
+    d.kernel.saved_sessions.insert(
+        "aaaa00000000000000000001".into(),
+        typed.iter().map(|t| saved("user", t)).collect(),
+    );
+    send(&mut d, "/resume aaaa00000000000000000001");
+    let users: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::User)
+        .map(|c| c.text.clone())
+        .collect();
+    let mut expected: Vec<String> = typed.iter().map(|t| t.to_string()).collect();
+    expected.push("/resume aaaa00000000000000000001".into());
+    assert_eq!(users, expected);
+    assert!(
+        !d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.text == "(No output)")
+    );
+}
+
+#[test]
+fn a_resumed_session_with_no_messages_reports_zero() {
+    use metacodes_tui::app::run::RunOptions;
+    use metacodes_tui::app::run::prepare_state;
+    use metacodes_tui::app::settings::CliPermissions;
+    use metacodes_tui::app::startup::SuggestionGit;
+    use metacodes_tui::kernel::fake::FakeKernel;
+    use metacodes_tui::kernel::fake::Pace;
+    use metacodes_tui::kernel::fake::Script;
+
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Manual,
+        std::sync::Arc::new(|_| {}),
+    );
+    kernel.resume_id = Some("aaaa00000000000000000001".into());
+    let options = RunOptions {
+        auto_interval: None,
+        probe_kitty: false,
+        debug_keys: false,
+        verbose: false,
+        state_dir: None,
+        sessions_dir: None,
+        state_root: None,
+        preview: 0,
+        no_theme: true,
+        cli_permissions: CliPermissions::default(),
+        add_dirs: Vec::new(),
+        newline: None,
+        first_choice_allowed: false,
+        recovered: None,
+    };
+    let state = prepare_state(&mut kernel, &options, 100, 30, &mut SuggestionGit::off());
+    let cells = state.transcript.cells();
+    assert!(!cells.iter().any(|c| c.kind == CellKind::User));
+    let last = cells.last().expect("the summary");
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (
+            CellKind::Notice,
+            "Resumed session (0 messages). Continue by sending a message."
+        )
+    );
+}

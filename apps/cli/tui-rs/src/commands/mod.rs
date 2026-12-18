@@ -200,8 +200,10 @@ pub struct Slash<'a> {
     pub args: &'a str,
 }
 
+pub const NAME_END: [char; 4] = [' ', '\t', '\r', '\n'];
+
 pub fn trim_line(line: &str) -> &str {
-    line.trim_matches([' ', '\t', '\r', '\n'])
+    line.trim_matches(NAME_END)
 }
 
 pub fn slash(line: &str) -> Option<Slash<'_>> {
@@ -220,8 +222,7 @@ pub fn slash(line: &str) -> Option<Slash<'_>> {
 }
 
 fn name_end(rest: &str) -> usize {
-    rest.find(|c: char| c.is_ascii_whitespace())
-        .unwrap_or(rest.len())
+    rest.find(NAME_END).unwrap_or(rest.len())
 }
 
 pub fn is_command_line(line: &str) -> bool {

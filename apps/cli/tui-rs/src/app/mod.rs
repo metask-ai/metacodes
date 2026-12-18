@@ -2352,7 +2352,16 @@ const REPLAYED_THOUGHT: &str = "✻ Thought";
 const SHELL_RECORD_PREFIX: &str = "[shell] $ ";
 
 fn shell_record(text: &str) -> Option<(&str, &str)> {
-    text.strip_prefix(SHELL_RECORD_PREFIX)?.split_once('\n')
+    let (command, result) = text.strip_prefix(SHELL_RECORD_PREFIX)?.split_once('\n')?;
+    let value: serde_json::Value = serde_json::from_str(result).ok()?;
+    let fields = value.as_object()?;
+    let text_field = |name: &str| fields.get(name).is_some_and(serde_json::Value::is_string);
+    (text_field("stdout")
+        || text_field("stderr")
+        || fields
+            .get("exit_code")
+            .is_some_and(serde_json::Value::is_i64))
+    .then_some((command, result))
 }
 
 pub fn resumed_summary(messages: usize) -> String {
@@ -2442,7 +2451,9 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
             && only.kind == "text"
             && let Some((command, result)) = shell_record(&only.text)
         {
-            state.echo_user(&format!("!{command}"));
+            let mut echo = String::from("!");
+            crate::transcript::tool_card::append_printable(&mut echo, command);
+            state.echo_user(&echo);
             state.push_result(&shell_output_text(result));
             continue;
         }
@@ -2700,8 +2711,9 @@ pub fn shell_output_text(json: &str) -> String {
             .unwrap_or("")
             .to_string()
     };
-    let mut out = field("stdout");
-    out.push_str(&field("stderr"));
+    let mut out = String::new();
+    crate::transcript::tool_card::append_printable(&mut out, &field("stdout"));
+    crate::transcript::tool_card::append_printable(&mut out, &field("stderr"));
     if out.is_empty() {
         return "(No output)".to_string();
     }
