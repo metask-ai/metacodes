@@ -287,7 +287,6 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
 /// the REPL prints it into the open command block, a replayed session feeds
 /// it through a `Shaper`.
 pub fn shellOutputText(allocator: std.mem.Allocator, dim: []const u8, reset: []const u8, result: []const u8) error{OutOfMemory}![]u8 {
-    if (std.mem.startsWith(u8, result, "Output hidden:")) return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ dim, result, reset });
     // Decoded once, parity-correct (the web's shellCommandResult reads it the
     // same way); the old closing-quote scan misread a trailing backslash.
     const json_util = @import("metacodes-base").util.json;
@@ -435,11 +434,4 @@ test "notice: wraps at a word and indents later rows under the text" {
     out.clearRetainingCapacity();
     try noticeInto(&out, testing.allocator, 80, "\x1b[33m*\x1b[0m", "short");
     try testing.expectEqualStrings("\x1b[33m*\x1b[0m short\n", out.items);
-}
-
-test "a hidden shell command shows its note, dimmed, instead of a blank output" {
-    const note = "Output hidden: this command read a stored password. Exit code 0. To use the password, pass it to the target program within the same command.";
-    const out = try shellOutputText(std.testing.allocator, "<d>", "<r>", note);
-    defer std.testing.allocator.free(out);
-    try std.testing.expectEqualStrings("<d>" ++ note ++ "<r>", out);
 }

@@ -453,13 +453,13 @@ pub const TuiBackend = struct {
         terminal_title.setPhase(cwd, .working);
     }
 
-    pub fn askPermission(self: *TuiBackend, tool: []const u8, args: []const u8, hard: bool, reason: ?[]const u8) PermissionChoice {
+    pub fn askPermission(self: *TuiBackend, tool: []const u8, args: []const u8, hard: bool) PermissionChoice {
         const host = self.input_host orelse return .deny_once;
         const choice = prompt: {
             const snap = self.takeTerminal(host.cwd) orelse return .deny_once;
             defer self.releaseTerminal(snap, host.cwd);
             const th = if (self.theme) |t| t.* else theme_mod.dark;
-            break :prompt perm_dialog.promptLoop(snap.alloc, th, snap.fd, 2, tool, args, hard, host.persists, perm_dialog.reasonText(reason)) orelse .deny_once;
+            break :prompt perm_dialog.promptLoop(snap.alloc, th, snap.fd, 2, tool, args, hard, host.persists) orelse .deny_once;
         };
         host.permission_memory.remember(host.permission_memory.ctx, tool, choice);
         return choice;

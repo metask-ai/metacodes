@@ -571,21 +571,6 @@ fn wrapPoint(s: []const u8, start: usize, max_w: usize) usize {
     return i;
 }
 
-const HIDDEN_OUTPUT_PREFIX = "Output hidden: this command read a stored password.";
-
-fn hiddenOutputLine(alloc: std.mem.Allocator, text: []const u8) !?[]u8 {
-    if (!std.mem.startsWith(u8, text, HIDDEN_OUTPUT_PREFIX)) return null;
-    const rest = text[HIDDEN_OUTPUT_PREFIX.len..];
-    const exit_marker = " Exit code ";
-    if (std.mem.startsWith(u8, rest, exit_marker)) {
-        const tail = rest[exit_marker.len..];
-        const end = std.mem.indexOfScalar(u8, tail, '.') orelse tail.len;
-        return try std.fmt.allocPrint(alloc, "Output hidden: read a stored password (exit {s})", .{tail[0..end]});
-    }
-    if (std.mem.indexOf(u8, rest, "It was stopped") != null) return try alloc.dupe(u8, "Output hidden: read a stored password (stopped)");
-    return try alloc.dupe(u8, "Output hidden: read a stored password (running)");
-}
-
 /// 按工具名分发结果体渲染。专用渲染器(Edit diff / 搜索摘要 / Read 摘要 / WebFetch 摘要)
 /// 各自决定折叠/着色;未命中工具走 renderGenericFold(现有逐行折叠,Bash 等用)。
 fn renderResultBody(
@@ -598,13 +583,6 @@ fn renderResultBody(
     kind: ResultKind,
     elapsed_ms: u64,
 ) !void {
-    if (kind != .err) {
-        if (try hiddenOutputLine(alloc, output_text)) |line| {
-            defer alloc.free(line);
-            try appendLine(alloc, out, th.dim, line, th.reset);
-            return;
-        }
-    }
     const policy = classifyCard(tool_name);
     switch (policy) {
         .mcp => return renderMcpResult(alloc, th, output_text, out, opts, kind),
@@ -3167,12 +3145,4 @@ test "control characters in a tool's arguments or result never reach the termina
     const failed = try renderResult(a, theme_mod.monochrome, "CodeMap", "{}", "bad\x1b[31m path", .err, 0, .{});
     defer a.free(failed);
     try testing.expect(std.mem.indexOf(u8, failed, "\x1b[31m path") == null);
-}
-
-test "a hidden credential result is one line with its exit code, and other output is not one" {
-    const alloc = std.testing.allocator;
-    const line = (try hiddenOutputLine(alloc, "Output hidden: this command read a stored password. Exit code 3. To use the password, pass it to the target program within the same command.")).?;
-    defer alloc.free(line);
-    try std.testing.expectEqualStrings("Output hidden: read a stored password (exit 3)", line);
-    try std.testing.expectEqual(@as(?[]u8, null), try hiddenOutputLine(alloc, "{\"stdout\":\"ok\"}"));
 }
