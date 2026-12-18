@@ -162,8 +162,8 @@ fn try_lock_internal_event_reader_for(
     ))
 }
 
-pub fn release_held_escape() {
-    lock_internal_event_reader().release_held_escape();
+pub fn release_held_escape() -> bool {
+    lock_internal_event_reader().release_held_escape()
 }
 
 /// Checks if there is an [`Event`](enum.Event.html) available.

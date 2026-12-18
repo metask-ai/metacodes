@@ -73,16 +73,17 @@ and `examples/README.md`, plus these patches:
   came in time; if not, the ESC is yielded as Esc and joins nothing read
   later. End of input yields it as well. The new public function
   `crossterm::event::release_held_escape` (a no-op `EventSource` default,
-  implemented by this source) yields a held ESC as Esc at once; the TUI's
-  input thread calls it before it lends the terminal (Ctrl+G editor, Ctrl+Z),
+  implemented by this source) yields a held ESC as Esc at once and tells
+  whether there was one; the TUI's input thread calls it before it lends the
+  terminal (Ctrl+G editor, Ctrl+Z) and reads that Esc only when there was one,
   so nothing typed after the terminal comes back joins it. While an ESC is
   held, the source reads again only when `FIONREAD` reports waiting bytes and
   otherwise goes back to poll, because the terminal fd is blocking. crossterm
   0.29.0 yields Esc whenever a read ends right after the ESC of a sequence,
   which ended Ctrl+R search and closed the transcript viewer and typed the
   rest of the sequence into the prompt. The tests in `mio.rs` cover the parser
-  and the source; the split-key tests in `tests/terminal_e2e.rs` cover the
-  TUI end to end.
+  and the source; the split-key tests in `tests/terminal_e2e.rs` cover the TUI
+  end to end.
 
 Drop the directory and the `[patch.crates-io]` entry when an upgrade to a
 crossterm that parses this form on its own and no longer panics on an unknown

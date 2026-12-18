@@ -39,9 +39,10 @@ impl InternalEventReader {
         self.source.as_ref().expect("reader source not set").waker()
     }
 
-    pub(crate) fn release_held_escape(&mut self) {
-        if let Some(source) = self.source.as_mut() {
-            source.release_held_escape();
+    pub(crate) fn release_held_escape(&mut self) -> bool {
+        match self.source.as_mut() {
+            Some(source) => source.release_held_escape(),
+            None => false,
         }
     }
 

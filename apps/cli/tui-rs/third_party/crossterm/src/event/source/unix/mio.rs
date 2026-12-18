@@ -199,8 +199,8 @@ impl EventSource for UnixInternalEventSource {
         }
     }
 
-    fn release_held_escape(&mut self) {
-        self.parser.flush_held_esc();
+    fn release_held_escape(&mut self) -> bool {
+        self.parser.flush_held_esc()
     }
 
     #[cfg(feature = "event-stream")]
@@ -290,10 +290,12 @@ impl Parser {
         self.internal_events.pop_front()
     }
 
-    fn flush_held_esc(&mut self) {
-        if self.lone_esc_since.take().is_some() {
+    fn flush_held_esc(&mut self) -> bool {
+        let held = self.lone_esc_since.take().is_some();
+        if held {
             self.flush_esc();
         }
+        held
     }
 
     fn flush_esc(&mut self) {
@@ -333,39 +335,36 @@ mod tests {
         key(code, KeyModifiers::NONE)
     }
 
-    fn after_lone_esc(age: Duration, chunk: &[u8]) -> Vec<InternalEvent> {
+    fn after_lone_esc(chunk: &[u8]) -> Vec<InternalEvent> {
         let mut parser = Parser::default();
         parser.advance(b"\x1B", false);
         assert_eq!(parser.next(), None);
-        parser.lone_esc_since = Instant::now().checked_sub(age);
         parser.advance(chunk, false);
         parser.collect()
     }
 
     #[test]
     fn a_held_esc_joins_a_csi_or_ss3_sequence_that_follows_in_time() {
-        let fresh = Duration::from_millis(10);
-        assert_eq!(after_lone_esc(fresh, b"[A"), [plain(KeyCode::Up)]);
-        assert_eq!(after_lone_esc(fresh, b"OA"), [plain(KeyCode::Up)]);
+        assert_eq!(after_lone_esc(b"[A"), [plain(KeyCode::Up)]);
+        assert_eq!(after_lone_esc(b"OA"), [plain(KeyCode::Up)]);
     }
 
     #[test]
     fn a_held_esc_is_esc_before_any_other_byte() {
-        let fresh = Duration::from_millis(10);
         assert_eq!(
-            after_lone_esc(fresh, b"\r"),
+            after_lone_esc(b"\r"),
             [plain(KeyCode::Esc), plain(KeyCode::Enter)]
         );
         assert_eq!(
-            after_lone_esc(fresh, b"y"),
+            after_lone_esc(b"y"),
             [plain(KeyCode::Esc), plain(KeyCode::Char('y'))]
         );
         assert_eq!(
-            after_lone_esc(fresh, b"\x7F"),
+            after_lone_esc(b"\x7F"),
             [plain(KeyCode::Esc), plain(KeyCode::Backspace)]
         );
         assert_eq!(
-            after_lone_esc(fresh, b"\x1B[A"),
+            after_lone_esc(b"\x1B[A"),
             [plain(KeyCode::Esc), plain(KeyCode::Up)]
         );
     }
@@ -461,7 +460,8 @@ mod tests {
     fn a_held_esc_released_before_a_pause_never_joins_what_follows() {
         let (mut source, mut peer) = source_with_peer();
         hold_esc(&mut source, &mut peer);
-        source.release_held_escape();
+        assert!(source.release_held_escape());
+        assert!(!source.release_held_escape());
         assert_eq!(source.parser.lone_esc_wait(), None);
         peer.write_all(b"[A").unwrap();
         assert_eq!(next(&mut source), Some(plain(KeyCode::Esc)));
