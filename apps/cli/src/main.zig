@@ -76,6 +76,7 @@ pub const app_uninstall = @import("app/uninstall.zig");
 pub const app_release_source = @import("app/release_source.zig");
 pub const app_archive_fixture = @import("app/archive_fixture.zig");
 pub const app_run_policy = @import("app/run_policy.zig");
+pub const mcp_status = @import("mcp_status.zig");
 pub const tui_render_region = @import("repl/tui/render_region.zig");
 pub const tui_backend = @import("repl/tui/tui_backend.zig");
 pub const repl_msg_queue = @import("repl/msg_queue.zig");
