@@ -725,7 +725,10 @@ typedef uint32_t (*metask_agentcore_on_pending_input_fn_v1)(
     void *, const metask_agentcore_run_context_v1 *);
 
 /* Permission UI requests are the exact flat agentcore Permission v1 JSON
- * shape. Revision 36 adds one optional member, "reason": it is present only
+ * shape. Revision 36 adds to "tool" one optional member, "server": the MCP
+ * server's name, present only for namespace "mcp" (the Tool's model name is
+ * mcp__<server>__<name>). It is not part of the binding. Revision 36 adds one
+ * optional member, "reason": it is present only
  * as "credential_to_file" for a Bash or Monitor call that writes a stored
  * password to a file or exports a keychain (that request also has
  * hard_to_undo true and offers no always answer); every other request omits

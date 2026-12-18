@@ -81,6 +81,10 @@ empty `### Migration`.
   `credential_to_file` for the calls above that write a password to a file or
   export a keychain, and absent otherwise.
 
+- A permission request's `tool` carries an optional `server`, the MCP server's
+  name, for an MCP tool (`namespace` `mcp`). The Tool is `mcp__<server>__<name>`;
+  `binding`, the request id and the grants are unchanged.
+
 ### Removed
 
 - The Windows bundle no longer carries `bin/metacodes-fs-helper.exe`; nothing
@@ -109,6 +113,9 @@ empty `### Migration`.
   and Node (`backgroundHostTools: false`) set it by default.
 - A Host tool that checks `RunContextV1` for identity must accept a non-empty
   `job_id` (a background sub-agent's call); an empty one is the Run's own path.
+
+- A Host that shows an MCP tool's permission request names it
+  `mcp__<server>__<name>` from `tool.server` and `tool.name`.
 
 - A Host that shows a permission request for `Bash` or `Monitor` shows the
   `reason` when it is present. The request still carries `hard_to_undo: true`

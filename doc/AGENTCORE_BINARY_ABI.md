@@ -5216,6 +5216,13 @@ of this protocol. There is no unversioned `custom` escape hatch. Host tool
 input schemas use the AgentCore object-schema subset: `type`, `properties`,
 and `required`.
 
+A permission request's `tool` object carries an optional `server`: for an MCP tool
+(`namespace` `"mcp"`) it is the MCP server's name, and the Tool's model name is
+`mcp__<server>__<name>`. The field is absent for other namespaces. It is not part
+of `binding`, of the request id or of a Session grant, so a grant earned before
+Revision 36 still matches. A Host shows `mcp__<server>__<name>` from these two
+fields and sanitizes both before it prints them.
+
 Session permission modes are `default`, `accept_edits`, `auto`, `dont_ask`,
 and `full_access`, represented by the corresponding public constants. A
 Session starts with the mode in its Host configuration and changes it only

@@ -126,6 +126,7 @@ pub const PermissionTool = struct {
     namespace: PermissionToolNamespace,
     name: []const u8,
     binding: []const u8,
+    server: ?[]const u8 = null,
 };
 
 /// How far a Session answer reaches. `exact_arguments`: the same Tool and the

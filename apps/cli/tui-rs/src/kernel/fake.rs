@@ -678,6 +678,7 @@ impl FakeKernel {
                         namespace: "builtin".into(),
                         name: tool,
                         binding: String::new(),
+                        server: None,
                     },
                     policy_generation: 1,
                     arguments_json: args,

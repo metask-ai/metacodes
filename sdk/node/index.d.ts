@@ -51,6 +51,7 @@ export class UiRequest {
   readonly kind: 'permission' | 'ask_question';
   readonly data: Record<string, any>;
   readonly reason: string | undefined;
+  readonly toolServer: string | undefined;
   allowOnce(): object;
   allowSession(): object;
   denyOnce(): object;

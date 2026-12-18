@@ -443,6 +443,8 @@ pub struct PermissionTool {
     pub name: String,
     #[serde(default)]
     pub binding: String,
+    #[serde(default)]
+    pub server: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

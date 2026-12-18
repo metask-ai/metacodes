@@ -1238,4 +1238,3 @@ fn a_hidden_shell_command_shows_its_note_not_a_blank_output() {
     assert_eq!(metacodes_tui::app::shell_output_text(&wrapped), note);
     assert_eq!(metacodes_tui::app::shell_output_text(note), note);
 }
-
