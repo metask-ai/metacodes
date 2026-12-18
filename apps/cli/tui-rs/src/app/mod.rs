@@ -331,6 +331,7 @@ pub enum Event {
     },
     RunReverted {
         reverted: Option<String>,
+        notices: Vec<String>,
         context: Option<calls::ContextReading>,
     },
     KernelReply {
@@ -1431,7 +1432,18 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         }
         Event::OpenRouterStarted(result) => openrouter::started(state, result),
         Event::ModelSelected { commit, result } => model_selected(state, commit, result),
-        Event::RunReverted { reverted, context } => run_reverted(state, reverted, context),
+        Event::RunReverted {
+            reverted,
+            notices,
+            context,
+        } => {
+            for notice in &notices {
+                state
+                    .transcript
+                    .push(CellKind::Warning, &lines::inert(notice));
+            }
+            run_reverted(state, reverted, context)
+        }
         Event::AgentStopped { desc, result } => {
             let (kind, text) = match result {
                 Err(err) if !err.contains("already ended") => (
@@ -1673,7 +1685,9 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::Warning(text) => {
-            state.transcript.push(CellKind::Warning, &text);
+            state
+                .transcript
+                .push(CellKind::Warning, &lines::inert(&text));
             vec![Effect::Redraw]
         }
         KernelMsg::Script(action) => match action {
@@ -1871,6 +1885,11 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             } else {
                 return Vec::new();
             }
+        }
+        CoreEvent::Notification(n) => {
+            state
+                .transcript
+                .push(CellKind::Warning, &lines::inert(&n.message));
         }
         CoreEvent::AutoCompact(c) => {
             let text = if c.cause.starts_with("context_window_exceeded") {
@@ -2696,6 +2715,15 @@ pub fn shell_command(text: &str) -> Option<String> {
 
 pub fn shell_output_text(json: &str) -> String {
     let outer: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    let hidden = |text: &str| text.starts_with(crate::transcript::tool_card::HIDDEN_OUTPUT_PREFIX);
+    if let Some(serde_json::Value::String(text)) = outer.get("result")
+        && hidden(text)
+    {
+        return text.clone();
+    }
+    if hidden(json) {
+        return json.to_string();
+    }
     let inner: serde_json::Value = match outer.get("result") {
         Some(serde_json::Value::String(s)) => {
             serde_json::from_str(s).unwrap_or(serde_json::Value::Null)

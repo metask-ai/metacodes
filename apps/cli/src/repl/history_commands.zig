@@ -1,12 +1,13 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const abi_session = @import("../abi_session.zig");
+const session_service = @import("../session_service.zig");
 const Session = abi_session.Session;
 const wire = sdk.types;
 
-pub const edit_usage = "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)";
+pub const edit_usage = session_service.EDIT_USAGE;
 
-pub const EditError = error{ MissingEditText, InvalidPosition, PositionOutOfRange, NotUserMessage, PositionCompacted, Busy, Refused, OutOfMemory };
+pub const EditError = session_service.EditError;
 
 pub const Edit = struct {
     position: u64,
@@ -23,18 +24,7 @@ pub const Edit = struct {
     }
 };
 
-pub fn editRefusal(err: EditError) []const u8 {
-    return switch (err) {
-        error.MissingEditText => edit_usage,
-        error.InvalidPosition => "edit refused: the message number must be a positive whole number (InvalidPosition)",
-        error.PositionOutOfRange => "edit refused: there is no message at that position (PositionOutOfRange)",
-        error.NotUserMessage => "edit refused: that message is not one you wrote; only your own messages can be edited (NotUserMessage)",
-        error.PositionCompacted => "edit refused: that message was compacted into a summary, so the context before it cannot be reconstructed (PositionCompacted)",
-        error.Busy => "edit refused: the session is busy (Busy)",
-        error.Refused => "edit refused by the session (Refused)",
-        error.OutOfMemory => "edit refused: out of memory (OutOfMemory)",
-    };
-}
+pub const editRefusal = session_service.editRefusal;
 
 pub fn rewind(session: *Session, position: u64) EditError!void {
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);

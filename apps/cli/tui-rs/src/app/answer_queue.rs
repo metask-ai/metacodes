@@ -54,7 +54,7 @@ impl AnswerQueue {
     pub fn answer(&mut self, dialog: &Dialog) -> Answered {
         match dialog {
             Dialog::Permission(d) => {
-                let tool = &d.request.tool.name;
+                let tool = &super::dialog::permission_tool_label(&d.request.tool);
                 let (choice, note) = match self.pop() {
                     Some(answer) => {
                         let allowed =

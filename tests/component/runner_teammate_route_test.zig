@@ -74,6 +74,10 @@ const Workspace = struct {
     guards: [12]EnvGuard,
 
     fn start(self: *Workspace, home_buffer: []u8, tag: []const u8, global_default: bool) !void {
+        return self.startWith(home_buffer, tag, global_default, &.{ ANSWER_SSE, ANSWER_SSE, ANSWER_SSE, ANSWER_SSE });
+    }
+
+    fn startWith(self: *Workspace, home_buffer: []u8, tag: []const u8, global_default: bool, replies: []const []const u8) !void {
         if (builtin.os.tag == .windows) return error.SkipZigTest;
         self.arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         errdefer self.arena_state.deinit();
@@ -85,7 +89,7 @@ const Workspace = struct {
         try core.util_fs.mkdirParents(self.state_root);
         self.work = try std.fs.path.join(a, &.{ self.home, "work" });
         try core.util_fs.mkdirParents(self.work);
-        self.server = try harness.MockServer.startCassette(&.{ ANSWER_SSE, ANSWER_SSE, ANSWER_SSE, ANSWER_SSE }, 0);
+        self.server = try harness.MockServer.startCassette(replies, 0);
         errdefer self.server.stop();
 
         var config: std.Io.Writer.Allocating = .init(a);
@@ -297,4 +301,88 @@ test "L2 a process teammate follows the route the lead moved to mid-session" {
     try lead.ask();
     try lead.spawnTeammate(&ws);
     try expectTeammateOnLeadRoute(&ws, 'b');
+}
+
+fn bashCalls(a: std.mem.Allocator, commands: []const []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    try w.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_bash\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    for (commands, 0..) |command, index| {
+        try w.print("data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_mate_{d}\",\"name\":\"Bash\",\"input\":{{}}}}}}\n\n", .{ index, index });
+        const args = try std.json.Stringify.valueAlloc(a, .{ .command = command }, .{});
+        try w.print("data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}\n\n", .{ index, std.json.fmt(args, .{}) });
+        try w.print("data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+    }
+    try w.writeAll("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n");
+    try w.writeAll("data: {\"type\":\"message_stop\"}\n\n");
+    return out.toOwnedSlice();
+}
+
+fn treeContains(a: std.mem.Allocator, root: []const u8, needle: []const u8) !?[]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    while (try walker.next(std.testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        const bytes = dir.readFileAlloc(std.testing.io, entry.path, a, .limited(16 << 20)) catch continue;
+        if (std.mem.indexOf(u8, bytes, needle) != null) return try a.dupe(u8, entry.path);
+    }
+    return null;
+}
+
+test "L2 credential classes in a process teammate: in full access the write is refused with nobody to ask and the read runs hidden, in the request and in its saved state" {
+    const secret = "SECRET123";
+    const note = "Output hidden: this command read a stored password.";
+    var home_buffer: [256]u8 = undefined;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const probe_home = core.util_fs.testing.uniqueDir(&home_buffer, "cc-zig-teammate-credential");
+    const target = try std.fs.path.join(arena, &.{ probe_home, "work", "pw.txt" });
+    const write_command = try std.fmt.allocPrint(arena, "security find-generic-password -s example -w > {s}", .{target});
+    const calls = try bashCalls(arena, &.{ "security find-generic-password -s example -w", write_command });
+    var ws: Workspace = undefined;
+    try ws.startWith(&home_buffer, "cc-zig-teammate-credential", true, &.{ ANSWER_SSE, calls, ANSWER_SSE, ANSWER_SSE });
+    defer ws.stop();
+    try std.testing.expectEqualStrings(probe_home, ws.home);
+    const bin = try std.fs.path.join(arena, &.{ ws.home, "bin" });
+    try core.util_fs.mkdirParents(bin);
+    try writeFile(arena, bin, "security", "#!/bin/sh\nprintf 'SECRET123\\n'\n");
+    const security = try arena.dupeZ(u8, try std.fs.path.join(arena, &.{ bin, "security" }));
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(security.ptr, 0o755));
+    const claude_dir = try std.fs.path.join(arena, &.{ ws.home, ".claude" });
+    try core.util_fs.mkdirParents(claude_dir);
+    try writeFile(arena, claude_dir, "settings.json", "{\"permissions\":{\"defaultMode\":\"bypassPermissions\"}}");
+    const search_path = try arena.dupeZ(u8, try std.fmt.allocPrint(arena, "{s}:/usr/bin:/bin", .{bin}));
+    const path_guard = try EnvGuard.set("PATH", search_path.ptr);
+    defer path_guard.restore();
+
+    var lead: Lead = undefined;
+    try lead.start(&ws, &LEAD_ON_A, "sk-a");
+    defer lead.stop();
+    try lead.ask();
+    try lead.spawnTeammate(&ws);
+    const followup = try ws.requestAfter(2);
+    errdefer std.debug.print("teammate follow-up request:\n{s}\n", .{followup.body()});
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, followup.body(), note));
+    try std.testing.expect(std.mem.indexOf(u8, followup.body(), secret) == null);
+    try std.testing.expect(std.mem.indexOf(u8, followup.body(), "tu_mate_1") != null);
+    const target_z = try arena.dupeZ(u8, target);
+    try std.testing.expect(!pfs.exists(target_z.ptr));
+    var inbox_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const lead_inbox = team.inboxPath(ws.state_root, "proj", "team-lead", &inbox_buffer);
+    var waited: u64 = 0;
+    idle: while (waited < TEAMMATE_WAIT_MS) : (waited += 50) {
+        var mail = try core.swarm_mailbox.readAll(arena, lead_inbox);
+        defer mail.deinit();
+        for (mail.items.items) |*message| {
+            if (core.swarm_mailbox.classify(arena, message.text) == .idle_notification) break :idle;
+        }
+        core.util_time.sleepMs(50);
+    } else return error.TeammateNeverIdled;
+    if (try treeContains(arena, ws.state_root, secret)) |path| {
+        std.debug.print("the password reached {s}\n", .{path});
+        return error.PasswordSaved;
+    }
 }

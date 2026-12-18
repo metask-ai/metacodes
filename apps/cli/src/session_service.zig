@@ -2,9 +2,7 @@ const std = @import("std");
 const commands = @import("metacodes-base").app.session_commands;
 const PermissionMode = @import("metacodes-base").util.permission_mode.PermissionMode;
 const ReasoningEffort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
-const model_command = @import("repl/model_command.zig");
 const session_intent = @import("session_intent.zig");
-const history_commands = @import("repl/history_commands.zig");
 
 pub const CommandOutcome = struct {
     kind: Kind,
@@ -122,7 +120,7 @@ pub const SessionService = struct {
     fn modelRefusal(err: commands.ModelError) CommandOutcome {
         const reason = switch (err) {
             error.OutOfMemory => "model catalog unavailable",
-            error.ModelUnavailable => model_command.unavailable_reason,
+            error.ModelUnavailable => "model not available for current provider",
         };
         return .{ .kind = .err, .ok = false, .data = .{ .text = reason } };
     }
@@ -294,8 +292,22 @@ pub const EditArgs = struct {
     }
 };
 
-pub const EDIT_USAGE = history_commands.edit_usage;
-pub const editRefusal = history_commands.editRefusal;
+pub const EDIT_USAGE = "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)";
+
+pub const EditError = error{ MissingEditText, InvalidPosition, PositionOutOfRange, NotUserMessage, PositionCompacted, Busy, Refused, OutOfMemory };
+
+pub fn editRefusal(err: EditError) []const u8 {
+    return switch (err) {
+        error.MissingEditText => EDIT_USAGE,
+        error.InvalidPosition => "edit refused: the message number must be a positive whole number (InvalidPosition)",
+        error.PositionOutOfRange => "edit refused: there is no message at that position (PositionOutOfRange)",
+        error.NotUserMessage => "edit refused: that message is not one you wrote; only your own messages can be edited (NotUserMessage)",
+        error.PositionCompacted => "edit refused: that message was compacted into a summary, so the context before it cannot be reconstructed (PositionCompacted)",
+        error.Busy => "edit refused: the session is busy (Busy)",
+        error.Refused => "edit refused by the session (Refused)",
+        error.OutOfMemory => "edit refused: out of memory (OutOfMemory)",
+    };
+}
 
 pub const service_intent = session_intent;
 

@@ -2420,6 +2420,19 @@ class RustTuiTest(unittest.TestCase):
                 self.assertEqual((outputs["suites"], outputs["tty"], outputs["units"], outputs["product"]),
                                  ("true", "false", "false", "false"))
 
+    def test_the_screen_model_the_tty_suite_shares_runs_the_suites_the_tty_suite_and_the_tui_kernel_job(self) -> None:
+        for path in ci_scope.TTY_SCREEN_MODEL:
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file(), path)
+                self.assertTrue(path.startswith(ci_scope.RUST_TUI_PREFIX), path)
+                self.assertEqual(ci_scope.path_kind(path, self.layout), "suite-test")
+                changes = [("M", path)]
+                scope, reason = self.decide(changes)
+                self.assertEqual(scope, "tests", reason)
+                chosen = ci_scope.select(scope, changes, self.layout)
+                self.assertTrue(chosen.units and chosen.tty and chosen.tui_kernel and chosen.tui_rs, chosen)
+                self.assertEqual(chosen.tty_domains, ())
+
     def test_a_workflow_of_its_own_for_the_rust_tui_takes_the_full_scope(self) -> None:
         self.assertFalse((ROOT / REMOVED_TUI_WORKFLOW).exists())
         self.assertFalse(ci_scope.is_ci(REMOVED_TUI_WORKFLOW))

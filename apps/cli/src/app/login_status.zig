@@ -1,6 +1,6 @@
 const std = @import("std");
 const view = @import("metacodes-base").app.startup_view;
-const sign_in = @import("../repl/sign_in.zig");
+const sign_in = @import("sign_in.zig");
 
 pub fn print(arena: std.mem.Allocator, status: sign_in.Status, preview: *const view.Preview, command: []const u8) !void {
     const metask = status.metask;

@@ -1,6 +1,6 @@
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const model_select = @import("../helpers/model_select.zig");
 const cli_args = @import("cli_arguments.zig");
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
@@ -532,7 +532,7 @@ test "L2 token renewal: a route on an API key never renews or sends the sign-in'
     defer app.deinit();
     try std.testing.expect(app.oauth_renewal_route.load(.acquire) != null);
 
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), "relay-model") == .switched);
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 30 };
     const outcome = try runOneTurn(app, &wait);
 
@@ -1280,6 +1280,29 @@ test "L2 token renewal: a turn-boundary refresh moves the team's key to the rene
     try std.testing.expectEqualStrings(ACCESS_2, app.swarm.teammates.?.api_key);
 }
 
+test "L2 token renewal: a teammate spawned after a turn-boundary refresh sends the renewed token (#1580)" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, MESSAGES_FINAL }, 0);
+    defer gateway.stop();
+    var site = try harness.MockServer.startCassette(&.{TOKEN_ANSWER}, 0);
+    defer site.stop();
+    const app = try case.metaskAppWithSite(gateway, site, .messages);
+    defer app.deinit();
+    _ = try app.providerHost();
+    var ctx = childToolContext(app);
+    app.allocator.free(try core.swarm_tools.executeTeamCreate(&ctx, "{\"name\":\"renewal\"}"));
+
+    leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
+    try std.testing.expect(try app.refreshRouteCredential());
+    app.allocator.free(try core.agent_tool.execute(&ctx, TEAMMATE_TASK));
+    try waitUntil("the teammate's request", RequestsReached{ .server = gateway, .count = 2 });
+
+    try std.testing.expectEqual(@as(usize, 1), site.requestCount());
+    try expectRequest(gateway, 1, "/v1/messages", ACCESS_2);
+}
+
 test "L2 token renewal: a subagent on an API-key route never renews or sends the sign-in's token" {
     var case: Case = undefined;
     try case.init();
@@ -1296,7 +1319,7 @@ test "L2 token renewal: a subagent on an API-key route never renews or sends the
     const app = try case.metaskApp(metask, .messages);
     defer app.deinit();
 
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), "relay-model") == .switched);
     leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };
     _ = try runOneTurn(app, &wait);
@@ -1467,7 +1490,7 @@ test "L2 shared sign-in: a route on an API key that the gateway rejects is not s
     try case.setEnv("RELAY_TOKEN", RELAY_KEY);
     const app = try case.metaskApp(metask, .messages);
     defer app.deinit();
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), "relay-model") == .switched);
     try storeSignInMadeElsewhere(&case, try originOf(case.arena.allocator(), metask));
 
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };

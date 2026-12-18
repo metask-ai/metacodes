@@ -36,7 +36,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const model_select = @import("../helpers/model_select.zig");
 const cli_args = @import("cli_arguments.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const core = @import("test_core");
@@ -337,7 +337,7 @@ test "L2 credential scope: one provider's pool never authenticates another provi
     defer app.deinit();
 
     // relay-b accepts a plain API key, the kind relay-a's member is.
-    const outcome = cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-b-model");
+    const outcome = model_select.select(app.modelRoutes(), "relay-b-model");
     try sendOneTurn(app);
 
     try expectNeverSent(relay_b, POOL_WORK_KEY);
@@ -415,7 +415,7 @@ test "L2 credential scope: a route that names an account uses that account or no
     defer app.deinit();
 
     const work = try offerIdText(app, "relay-a", "relay-a-model", "work");
-    const refused = cc.repl_picker_host.useSelector(app.modelRoutes(), &work);
+    const refused = model_select.select(app.modelRoutes(), &work);
     try sendOneTurn(app);
     // Neither stands in for `work`: the route would bill an account it does
     // not name.
@@ -427,8 +427,8 @@ test "L2 credential scope: a route that names an account uses that account or no
 
     // The account whose key is there is used, for its own route.
     const personal = try offerIdText(app, "relay-a", "relay-a-model", "personal");
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &personal) == .switched);
-    const ambiguous = cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-a-model");
+    try std.testing.expect(model_select.select(app.modelRoutes(), &personal) == .switched);
+    const ambiguous = model_select.select(app.modelRoutes(), "relay-a-model");
     try std.testing.expect(ambiguous == .ambiguous);
     try std.testing.expectEqual(@as(usize, 2), ambiguous.ambiguous.total);
     var routes = try app.liveModelRoutes(null);
@@ -467,8 +467,8 @@ test "L2 credential scope: a variant follows the current channel even when the s
     defer app.deinit();
 
     try commitIn(app, "relay-a", "primary-model", null, .global);
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "other-model") == .switched);
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "shared-variant") == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), "other-model") == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), "shared-variant") == .switched);
     try std.testing.expectEqualStrings("secondary-model", app.activeModel());
     var routes = try app.liveModelRoutes("shared-variant");
     var count: usize = 0;
@@ -546,7 +546,7 @@ test "L2 credential scope: a switch that cannot bind leaves the kernel and the O
     const before = host.kernel.currentOfferId();
 
     // The refresh fails, the provider has no other credential: refused.
-    const outcome = cc.repl_picker_host.useSelector(app.modelRoutes(), "oauth-model");
+    const outcome = model_select.select(app.modelRoutes(), "oauth-model");
     // The next turn boundary, the token endpoint answering again.
     const replaced = try app.refreshRouteCredential();
     try sendOneTurn(app);
@@ -1145,7 +1145,7 @@ test "L2 credential scope: another provider's expired-token answer is never retr
     try std.testing.expect(app.oauth_session_provider.?.eqlText("metask"));
     try std.testing.expect(app.api_client.token_refresh.refresh_fn != null);
 
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), "relay-model") == .switched);
     const turn = sendOneTurn(app);
 
     try expectNeverSent(relay, METASK_ACCESS);
@@ -1155,7 +1155,7 @@ test "L2 credential scope: another provider's expired-token answer is never retr
 
     // Back on the sign-in's route, its token refreshes as before.
     const metask_offer = try offerIdText(app, "metask", "glm-5.3-flash", null);
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &metask_offer) == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), &metask_offer) == .switched);
     try std.testing.expect(app.api_client.token_refresh.refresh_fn != null);
 }
 
@@ -1261,7 +1261,7 @@ test "L2 credential scope: the account's key list is asked for only on the Metas
 
     // `/model` typed on another provider's route, before the menu ever
     // loaded the list (Ctrl+O first, then `/model`).
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), "relay-model") == .switched);
     try std.testing.expect(!app.onMetaskKeyRoute());
     app.ensureApiKeyCatalog();
     try expectNeverSent(relay, LOGIN_TOKEN);
@@ -1270,7 +1270,7 @@ test "L2 credential scope: the account's key list is asked for only on the Metas
 
     // Back on the Metask gateway, the menu loads it from there.
     const metask_offer = try offerIdText(app, "metask", "glm-5.3-flash", null);
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &metask_offer) == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), &metask_offer) == .switched);
     try std.testing.expect(app.onMetaskKeyRoute());
     try loadApiKeyCatalog(app);
     try std.testing.expectEqual(@as(usize, 2), gateway.requestCount());
@@ -1279,7 +1279,7 @@ test "L2 credential scope: the account's key list is asked for only on the Metas
     try std.testing.expectEqual(@as(usize, 2), app.api_key_catalog.entries.items.len);
 
     // Leaving the route drops the list; it is the Metask account's.
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), "relay-model") == .switched);
     try std.testing.expectEqual(@as(usize, 0), app.api_key_catalog.entries.items.len);
     app.ensureApiKeyCatalog();
     try std.testing.expectEqual(@as(usize, 0), relay.requestCount());
@@ -1350,10 +1350,10 @@ test "L2 credential scope: /models is offered only on the Metask route with an a
     try case.storeMetaskLogin();
     try std.testing.expect(app.hasAccountKeyList());
 
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), "relay-model") == .switched);
     try std.testing.expect(!app.hasAccountKeyList());
     const metask_offer = try offerIdText(app, "metask", "glm-5.3-flash", null);
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &metask_offer) == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), &metask_offer) == .switched);
     try std.testing.expect(app.hasAccountKeyList());
 
     try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
@@ -1466,7 +1466,7 @@ test "L2 credential scope: a key picked in /models stays on the Metask route" {
     try std.testing.expect(sentBearer(gateway, 4, KEY_DEV));
     try std.testing.expectEqualStrings(KEY_PROD, app.retired_api_key orelse return error.PreviousKeyNotRetired);
 
-    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
+    try std.testing.expect(model_select.select(app.modelRoutes(), "relay-model") == .switched);
     // A list left from the Metask route, picked from on the relay's.
     try app.api_key_catalog.addCurrentKeyFallback(KEY_DEV);
     try std.testing.expectError(error.NotOnMetaskKeyRoute, app.selectApiKeyForModels(0));
@@ -1494,23 +1494,18 @@ test "L2 credential scope: a locked default does not hide a live route change" {
     const app = try deviceSessionApp(&case, try originOf(a, metask), io_runtime.io());
     defer app.deinit();
     try app.setSessionSelectionDir(case.root);
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    const picker = cc.repl_picker_host;
-    picker.open(app.modelRoutes(), &ui, .unguarded);
-    picker.onPaste(&ui, "relay-model", .unguarded);
-    ui.picker.presetScope(.global);
     {
         const lock = try case.tmp.dir.createFile(std.testing.io, "config.json.lock", .{ .exclusive = true });
         defer lock.close(std.testing.io);
         const future = std.Io.Timestamp.now(std.testing.io, .real).addDuration(.fromSeconds(3600));
         try lock.setTimestamps(std.testing.io, .{ .modify_timestamp = .{ .new = future } });
     }
-    const result = picker.onKey(app.modelRoutes(), &ui, .enter, .unguarded);
+    const result = try model_select.commit(app.modelRoutes(), std.testing.allocator, "relay", "relay-model", .global);
     try std.testing.expectEqualStrings("relay-model", app.activeModel());
-    try std.testing.expect(result == .committed);
-    try std.testing.expect(std.mem.indexOf(u8, picker.lastNotice(&ui), "not saved") != null);
-    try std.testing.expect(std.mem.indexOf(u8, picker.lastNotice(&ui), "LockBusy") != null);
+    if (result != .committed) return error.NotCommitted;
+    const failure = result.committed.save_failure orelse return error.DefaultSaved;
+    try std.testing.expect(failure.target == .default);
+    try std.testing.expect(failure.reason == error.LockBusy);
     const host = try app.providerHost();
     const relay_id = try offerIdText(app, "relay", "relay-model", null);
     try std.testing.expectEqualStrings(&relay_id, &host.kernel.currentOfferId().?.render());
@@ -1521,13 +1516,13 @@ test "L2 credential scope: a locked default does not hide a live route change" {
 
     try std.testing.expect(app.modelRoutes().runAlias("pin active").pin.result == .pinned);
     try case.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "runtime-selection.json", .data = "{" });
-    const selected = picker.useSelector(app.modelRoutes(), "relay-model");
+    const selected = model_select.select(app.modelRoutes(), "relay-model");
     try std.testing.expect(selected == .switched);
     try std.testing.expect(selected.switched.?.target == .session);
     const alias = app.modelRoutes().runAlias("use active").use.result.switched;
     try std.testing.expect(alias.save_failure.?.target == .session);
     try case.tmp.dir.deleteFile(std.testing.io, "runtime-selection.json");
-    try std.testing.expect(picker.useSelector(app.modelRoutes(), "relay-model").switched == null);
+    try std.testing.expect(model_select.select(app.modelRoutes(), "relay-model").switched == null);
 
     try (try app.providerSettings("relay")).change(.disable);
     const other = try app.providerSettings("deepseek");
@@ -1536,4 +1531,189 @@ test "L2 credential scope: a locked default does not hide a live route change" {
     const active = try app.providerSettings("relay");
     try std.testing.expect(active.in_use);
     try active.change(.enable);
+}
+
+const TEAMMATE_GLOB_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_g\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_glob\",\"name\":\"Glob\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pattern\\\":\\\"*.none\\\"}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const CHAT_WEB_SEARCH_CALL_SSE =
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_ws\",\"type\":\"function\",\"function\":{\"name\":\"WebSearch\",\"arguments\":\"\"}}]}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"query\\\":\\\"zig language\\\"}\"}}]}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+const CHAT_FINAL_SSE =
+    "data: {\"choices\":[{\"delta\":{\"content\":\"See the Zig site.\"}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+const SEARCH_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srv_1\",\"name\":\"web_search\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srv_1\",\"content\":[{\"type\":\"web_search_result\",\"title\":\"Zig Lang\",\"url\":\"https://ziglang.org\"}]}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Zig is a systems language.\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+fn teammateContext(app: *App) core.tool_context.ToolContext {
+    return .{
+        .allocator = app.allocator,
+        .session_id = app.session_id.asSlice(),
+        .session = app.session_id,
+        .api_client = &app.api_client,
+        .provider = app.provider(),
+        .tool_defs = app.tool_defs,
+        .permission_ctx = &app.permission_ctx,
+        .agents = &app.agents,
+        .agent_jobs = &app.agent_jobs.?,
+        .swarm = &app.swarm,
+        .parent_model = app.config.model,
+        .cwd_abs = app.cwdAbs(),
+        .project_dir = app.cwdAbs(),
+        .home_dir = app.homeDir(),
+        .state_root = app.stateRoot(),
+    };
+}
+
+fn createTeam(app: *App) !void {
+    var ctx = teammateContext(app);
+    app.allocator.free(try core.swarm_tools.executeTeamCreate(&ctx, "{\"name\":\"crew\"}"));
+}
+
+fn spawnTeammate(app: *App, comptime name: []const u8, comptime prompt: []const u8) !void {
+    var ctx = teammateContext(app);
+    app.allocator.free(try core.agent_tool.execute(&ctx, "{\"subagent_type\":\"general-purpose\",\"prompt\":\"" ++ prompt ++ "\",\"name\":\"" ++ name ++ "\"}"));
+}
+
+fn awaitRequests(server: *harness.MockServer, count: usize) !void {
+    const started = core.util_time.nowMs();
+    while (server.requestCount() < count) {
+        if (core.util_time.nowMs() - started >= 20_000) {
+            std.debug.print("{d} of {d} requests arrived\n", .{ server.requestCount(), count });
+            return error.Timeout;
+        }
+        core.util_time.sleepMs(10);
+    }
+}
+
+fn bodyHas(server: *harness.MockServer, index: usize, needle: []const u8) bool {
+    const captured = server.requestAt(index) orelse return false;
+    return std.mem.indexOf(u8, captured.body(), needle) != null;
+}
+
+test "L2 credential scope: an in-process teammate on the Metask route sends the max_tokens the gateway's model listing gives (#1580)" {
+    var metask = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_END_TURN_SSE }, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startCassette(&.{ANTHROPIC_END_TURN_SSE}, 0);
+    defer relay.stop();
+
+    var setup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup.deinit();
+    var io_runtime = @import("platform").signal.threadedIo(setup.allocator(), .{});
+    defer io_runtime.deinit();
+    var case: Case = undefined;
+    try case.init(try deviceSessionConfig(setup.allocator(), try originOf(setup.allocator(), relay)));
+    defer case.deinit();
+    const app = try deviceSessionApp(&case, try originOf(setup.allocator(), metask), io_runtime.io());
+    defer app.deinit();
+
+    try createTeam(app);
+    try spawnTeammate(app, "helper", "MEMBER");
+    try awaitRequests(metask, 2);
+    try std.testing.expect(bodyHas(metask, 1, "MEMBER"));
+    try std.testing.expect(bodyHas(metask, 1, "\"max_tokens\":8192"));
+}
+
+test "L2 credential scope: a teammate spawned after a route switch runs on the new route, and one spawned before keeps the old route (#1580)" {
+    var metask = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, TEAMMATE_GLOB_SSE, ANTHROPIC_END_TURN_SSE }, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startCassette(&.{ANTHROPIC_END_TURN_SSE}, 0);
+    defer relay.stop();
+
+    var setup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup.deinit();
+    var io_runtime = @import("platform").signal.threadedIo(setup.allocator(), .{});
+    defer io_runtime.deinit();
+    var case: Case = undefined;
+    try case.init(try deviceSessionConfig(setup.allocator(), try originOf(setup.allocator(), relay)));
+    defer case.deinit();
+    const app = try deviceSessionApp(&case, try originOf(setup.allocator(), metask), io_runtime.io());
+    defer app.deinit();
+
+    try createTeam(app);
+    metask.gateResponseAt(1);
+    var gate_open = false;
+    defer if (!gate_open) metask.releaseGatedResponse();
+    try spawnTeammate(app, "first", "FIRST");
+    try metask.waitUntilResponseGated();
+
+    try commitIn(app, "relay", "relay-model", null, .session);
+    try spawnTeammate(app, "second", "SECOND");
+    try awaitRequests(relay, 1);
+    try std.testing.expect(bodyHas(relay, 0, "SECOND"));
+    try std.testing.expect(bodyHas(relay, 0, "\"model\":\"relay-model\""));
+    try std.testing.expect(sentBearer(relay, 0, RELAY_KEY));
+
+    metask.releaseGatedResponse();
+    gate_open = true;
+    try awaitRequests(metask, 3);
+    for (1..3) |index| {
+        try std.testing.expect(bodyHas(metask, index, "FIRST"));
+        try std.testing.expect(bodyHas(metask, index, "\"model\":\"glm-5.3-flash\""));
+        try std.testing.expect(sentBearer(metask, index, METASK_ACCESS));
+    }
+    try std.testing.expectEqual(@as(usize, 1), relay.requestCount());
+    try expectNeverSent(relay, METASK_ACCESS);
+    try expectNeverSent(metask, RELAY_KEY);
+}
+
+test "L2 credential scope: an in-process teammate on the Metask sign-in's Chat route searches through the gateway's Messages endpoint (#1582)" {
+    const models =
+        \\{"object":"list","data":[
+        \\{"id":"qwen3.8-max","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}
+        \\]}
+    ;
+    var metask = try harness.MockServer.startCassette(&.{ models, CHAT_WEB_SEARCH_CALL_SSE, SEARCH_SSE, CHAT_FINAL_SSE }, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startCassette(&.{ANTHROPIC_END_TURN_SSE}, 0);
+    defer relay.stop();
+
+    var setup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup.deinit();
+    var io_runtime = @import("platform").signal.threadedIo(setup.allocator(), .{});
+    defer io_runtime.deinit();
+    var case: Case = undefined;
+    try case.init(try deviceSessionConfig(setup.allocator(), try originOf(setup.allocator(), relay)));
+    defer case.deinit();
+    const app = try deviceSessionApp(&case, try originOf(setup.allocator(), metask), io_runtime.io());
+    defer app.deinit();
+    try commitChatRoute(app, "qwen3.8-max");
+
+    try createTeam(app);
+    try spawnTeammate(app, "searcher", "MEMBER");
+    try awaitRequests(metask, 4);
+    const asked = metask.requestAt(1).?;
+    try std.testing.expect(std.mem.startsWith(u8, requestLine(asked), "POST /v1/chat/completions"));
+    try std.testing.expect(bodyHas(metask, 1, "MEMBER"));
+    try std.testing.expect(bodyHas(metask, 1, "\"name\":\"WebSearch\""));
+    const search = metask.requestAt(2).?;
+    try std.testing.expect(std.mem.startsWith(u8, requestLine(search), "POST /v1/messages"));
+    try std.testing.expect(bodyHas(metask, 2, "web_search_20250305"));
+    try std.testing.expect(bodyHas(metask, 2, "\"model\":\"qwen3.8-max\""));
+    try std.testing.expect(sentBearer(metask, 2, METASK_ACCESS));
+    try std.testing.expect(std.mem.startsWith(u8, requestLine(metask.requestAt(3).?), "POST /v1/chat/completions"));
+    try std.testing.expect(bodyHas(metask, 3, "Zig is a systems language."));
+    for (0..metask.requestCount()) |index| {
+        if (std.mem.startsWith(u8, requestLine(metask.requestAt(index).?), "POST /v1/chat/completions"))
+            try std.testing.expect(!bodyHas(metask, index, "web_search_20250305"));
+    }
 }

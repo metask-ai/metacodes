@@ -131,6 +131,7 @@ const requests = [_]UiRequest{
     .{ .permission = .{ .tool = "Bash", .args = "{\"command\":\"rm -r build\"}" } },
     .{ .ask_question = &questions },
     .{ .custom = .{ .kind = "video_timeline", .payload_json = "{\"clips\":[]}" } },
+    .{ .permission = .{ .tool = "Bash", .args = "{\"command\":\"security find-generic-password -s x -w > pw.txt\"}", .reason = "credential_to_file" } },
 };
 
 fn fixtureLines(fixture: []const u8) []const u8 {

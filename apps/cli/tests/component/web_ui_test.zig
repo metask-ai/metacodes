@@ -20,7 +20,6 @@ const agent_loop = core.agent_loop;
 const EventJournal = core.event_journal.EventJournal;
 const WebBackend = cc.web_backend.WebBackend;
 const WebServer = cc.web_server.WebServer;
-const MsgQueue = cc.repl_msg_queue.MsgQueue;
 const SubmissionQueue = cc.web_submission.SubmissionQueue;
 
 /// 单 turn 纯文本回复。
@@ -261,16 +260,16 @@ test "L2 web: /command 端点经 commandFn 入队 + extractStringKey" {
     defer wb.deinit();
     var inbox = SubmissionQueue.init(a);
     defer inbox.deinit();
-    var cmdbox = MsgQueue.init(a);
+    var cmdbox = SubmissionQueue.init(a);
     defer cmdbox.deinit();
     var sig = core.util_abort.AbortSignal.init();
     const S = struct {
-        var box: *MsgQueue = undefined;
+        var box: *SubmissionQueue = undefined;
         fn state(_: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
             return allocator.dupe(u8, "{}");
         }
         fn command(_: *anyopaque, allocator: std.mem.Allocator, c: []const u8) anyerror![]u8 {
-            _ = box.push(c);
+            try box.pushCommand(c);
             return std.json.Stringify.valueAlloc(allocator, .{ .ok = true, .message = "queued" }, .{});
         }
     };
@@ -293,7 +292,7 @@ test "L2 web: /command 端点经 commandFn 入队 + extractStringKey" {
     try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp, "queued") != null);
     // 命令真进了队列(HTTP 线程只入队,不执行)
-    const queued = cmdbox.popFront().?;
+    const queued = cmdbox.popCommand().?;
     defer a.free(queued);
     try std.testing.expectEqualStrings("/mode", queued);
 }

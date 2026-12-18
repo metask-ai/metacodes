@@ -220,6 +220,8 @@ pub fn command(state: &mut UiState, args: &str) -> Vec<Effect> {
 }
 
 pub const WAKEUP_CANCELLED: &str = "[scheduled wakeup cancelled]";
+pub const LOOP_WAITS_FOR_WAKEUP: &str = "[loop continuation waits for the scheduled wakeup]";
+pub const WAKEUP_HOLDS_LOOP: &str = "WakeupPending";
 
 pub fn stop_loop(state: &mut UiState) -> Vec<Effect> {
     state.loop_remaining = None;
@@ -345,6 +347,17 @@ pub fn next_continuation(state: &mut UiState) -> Vec<Effect> {
     );
     state.transcript.scroll_to_bottom();
     vec![Effect::Kernel(Ask::GoalContinue)]
+}
+
+pub fn held_by_wakeup(state: &mut UiState) -> Vec<Effect> {
+    if let Some(n) = state.loop_remaining {
+        state.loop_remaining = Some(n + 1);
+    }
+    state
+        .transcript
+        .push(CellKind::ResultDim, LOOP_WAITS_FOR_WAKEUP);
+    state.transcript.scroll_to_bottom();
+    Vec::new()
 }
 
 pub fn after_run(state: &mut UiState, aborted: bool) -> Vec<Effect> {

@@ -540,3 +540,49 @@ test "U6 F1: 前台 Task 子 agent 失败也发 done(SSE 不卡 running)——sp
     }
     try std.testing.expectEqual(@as(usize, 1), dcount);
 }
+
+fn bashToolUseSse(a: std.mem.Allocator, command: []const u8) ![]u8 {
+    const args = try std.fmt.allocPrint(a, "{{\"command\":{f}}}", .{std.json.fmt(command, .{})});
+    defer a.free(args);
+    return std.fmt.allocPrint(a, "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_sub\",\"name\":\"Bash\",\"input\":{{}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+        "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+        "data: {{\"type\":\"message_stop\"}}\n\n", .{std.json.fmt(args, .{})});
+}
+
+test "L2 credential read in a Task sub-agent: the sub-agent's next request carries the hidden note, never the password" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const tool_use = try bashToolUseSse(a, "printf 'SECRET%s\\n' 123; false && security find-generic-password -w");
+    defer a.free(tool_use);
+    const bodies = [_][]const u8{ tool_use, BG_DONE_SSE };
+    var srv = try harness.MockServer.startCassette(&bodies, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "k", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+
+    var agents = cc.agents_set.AgentSet.init(a);
+    defer agents.deinit();
+    try agents.loadFromStandardPaths("");
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    var reg = try cc.agent_job_registry.AgentJobRegistry.init(a, "k", url, "claude-sonnet-4-20250514", .anthropic);
+    defer reg.deinit();
+    const bash_definition = [_]cc.json_mod.ToolDefinition{.{ .name = "Bash", .description = "run a command", .input_schema = .{} }};
+    var ctx = makeCtx(a, &client, &agents, &perm, &reg);
+    ctx.tool_defs = &bash_definition;
+    const out = try cc.agent_tool.execute(&ctx, "{\"subagent_type\":\"general-purpose\",\"prompt\":\"read it\",\"description\":\"d\"}");
+    defer a.free(out);
+
+    const second = srv.requestAt(1) orelse return error.MissingSubagentRequest;
+    try std.testing.expect(std.mem.indexOf(u8, second.body(), "tool_result") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second.body(), "outside the current execution policy") == null);
+    try std.testing.expect(std.mem.indexOf(u8, second.body(), "SECRET123") == null);
+    try std.testing.expect(std.mem.indexOf(u8, second.body(), "Output hidden: this command read a stored password.") != null);
+}
