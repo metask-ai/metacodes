@@ -149,6 +149,17 @@ where
         }
         loop {
             if PAUSED.load(Ordering::SeqCst) {
+                if !IDLE.load(Ordering::SeqCst)
+                    && crossterm::event::release_held_escape()
+                    && let Ok(true) = crossterm::event::poll(Duration::ZERO)
+                    && let Ok(ev) = crossterm::event::read()
+                {
+                    for ev in taken(&mut filter, ev) {
+                        if !deliver(Read::Event(ev)) {
+                            return;
+                        }
+                    }
+                }
                 IDLE.store(true, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(5));
                 continue;

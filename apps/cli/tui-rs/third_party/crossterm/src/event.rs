@@ -162,6 +162,10 @@ fn try_lock_internal_event_reader_for(
     ))
 }
 
+pub fn release_held_escape() -> bool {
+    lock_internal_event_reader().release_held_escape()
+}
+
 /// Checks if there is an [`Event`](enum.Event.html) available.
 ///
 /// Returns `Ok(true)` if an [`Event`](enum.Event.html) is available otherwise it returns `Ok(false)`.
