@@ -1150,3 +1150,100 @@ fn sigterm_and_sighup_while_skills_or_a_browser_sign_in_is_open_restore_the_term
         }
     }
 }
+
+fn transcripts_on_disk(state: &std::path::Path) -> usize {
+    let Ok(projects) = std::fs::read_dir(state.join("projects")) else {
+        return 0;
+    };
+    projects
+        .flatten()
+        .filter_map(|p| std::fs::read_dir(p.path()).ok())
+        .flat_map(|sessions| sessions.flatten())
+        .filter(|s| s.path().join("transcript.jsonl").is_file())
+        .count()
+}
+
+#[test]
+fn no_resume_hint_for_a_session_without_a_transcript() {
+    const HINT: &str = "Resume this session with:";
+    let state = tempfile::tempdir().expect("state");
+    let provider = MockProvider::start(vec![Step::Text("PELICAN_ACK".into())]);
+
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    quit(&mut s);
+    assert_eq!(s.count(HINT.as_bytes()), 0, "{}", s.dump());
+    assert_eq!(transcripts_on_disk(state.path()), 0);
+    let dir = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+    drop(s);
+
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "remember the word PELICAN");
+    s.wait_for("answer", |s| screen_has(s, "⏺ PELICAN_ACK"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    type_line(&mut s, "/clear");
+    s.wait_for("cleared", |s| !screen_has(s, "⏺ PELICAN_ACK"));
+    s.wait_for("input", |s| s.status().contains("input"));
+    type_line(&mut s, "/exit");
+    s.wait_for("goodbye", |s| screen_has(s, "Goodbye!"));
+    assert_eq!(s.wait_exit(), 0);
+    assert_eq!(s.count(HINT.as_bytes()), 0, "{}", s.dump());
+    assert_eq!(transcripts_on_disk(state.path()), 1);
+    assert_eq!(provider.bodies().len(), 1);
+}
+
+#[test]
+fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
+    const TURNS: usize = 6;
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut steps: Vec<Step> = (0..TURNS)
+        .map(|i| Step::Text(format!("ANSWER-{i}")))
+        .collect();
+    steps.push(Step::After(
+        std::time::Duration::from_secs(2),
+        Box::new(Step::Text("SUMMARY".into())),
+    ));
+    steps[TURNS - 1] = Step::Usage(120_000, format!("ANSWER-{}", TURNS - 1));
+    let provider = MockProvider::start(steps);
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    let long = (0..120)
+        .map(|i| format!("line {i} of an early message that is long enough to be worth compacting"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.send(b"\x1b[200~");
+    s.send(long.as_bytes());
+    s.send(b"\x1b[201~");
+    s.wait_for("pasted", |s| {
+        s.draft_lines().concat().contains("[Pasted text")
+    });
+    s.send(ENTER);
+    s.wait_for("first answer", |s| screen_has(s, "⏺ ANSWER-0"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    for i in 1..TURNS {
+        type_line(&mut s, &format!("q{i}"));
+        let answer = format!("⏺ ANSWER-{i}");
+        s.wait_for("answer", move |s| screen_has(s, &answer));
+        s.wait_for("run ended", |s| s.status().contains("input"));
+    }
+    assert!(s.footer().contains("? for shortcuts"), "{}", s.dump());
+
+    type_line(&mut s, "/compact");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while provider.bodies().len() <= TURNS {
+        assert!(std::time::Instant::now() < deadline, "{}", s.dump());
+        s.settle(std::time::Duration::from_millis(20));
+    }
+    s.send(b"\x1b[Z");
+    s.wait_for("compacted", |s| screen_has(s, "Compacted the conversation"));
+    s.wait_for("mode in force", |s| s.footer().contains("accept edits on"));
+    s.settle(std::time::Duration::from_millis(300));
+    let footer = s.footer();
+    assert!(footer.contains("accept edits on"), "{}", s.dump());
+    assert!(!footer.contains("once this turn ends"), "{}", s.dump());
+    quit(&mut s);
+    assert_eq!(provider.bodies().len(), TURNS + 1);
+}

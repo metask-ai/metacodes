@@ -33,6 +33,23 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`metacodes-tui` takes Ctrl+I as Tab in terminals that report keys with
+  the Kitty keyboard protocol or xterm's modified-key form:** there Ctrl+I
+  arrives as `CSI 105;5u` or `CSI 27;5;105~` and did nothing, so `@R` with
+  the file menu open stayed `@R` where Tab completes it to `@README.md`. It
+  now does everything Tab does, as the built-in Zig interface did. Plain `i`
+  and `i` with Alt, Shift or a second modifier keep their current behavior.
+- **A Tab inside a paste that arrives without bracketed-paste markers stays
+  in the text in `metacodes-tui`:** pasting `col1<Tab>col2` into a terminal
+  that delivers a paste as keys sent `col1col2`, because the Tab was taken
+  for completion. It is now kept and sent as written, as with a bracketed
+  paste. A Tab typed on its own still completes.
+- **A Skill call reads as the line you typed when `metacodes-tui` shows the
+  conversation again:** after `/alpha-skill one two`, `/edit` listed the
+  call as its `metask.skill-invocation/v1` JSON record followed by the
+  Skill's body as a second message, and Ctrl+O and `/resume` or `--resume`
+  showed the same. They now show `/alpha-skill one two`, as the built-in Zig
+  interface did, and the Skill's body stays hidden.
 - **`metacodes-tui` no longer runs another `/goal run` turn while a scheduled
   wakeup is pending:** when a turn ended with a wakeup scheduled (the model
   asked to be woken later), the loop started its next continuation at once
