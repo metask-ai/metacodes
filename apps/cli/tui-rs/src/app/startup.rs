@@ -17,6 +17,17 @@ pub const NOT_SET_LINE: &str = "not set — /login, or configure .env";
 pub const GUIDE_URL: &str = "https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md";
 pub const SUGGESTION_WAIT: Duration = Duration::from_millis(250);
 pub const SUGGESTION_GIT_LIMIT: Duration = Duration::from_secs(10);
+pub const RECOVERED_ENV: &str = "METACODES_RECOVERED_STATE";
+
+pub fn take_recovered_from_process() -> Option<String> {
+    let handed = std::env::var(RECOVERED_ENV).ok();
+    unsafe { std::env::remove_var(RECOVERED_ENV) };
+    handed.filter(|text| !text.trim().is_empty())
+}
+
+pub fn push_recovered_notice(state: &mut UiState, text: &str) {
+    state.transcript.push(CellKind::Notice, text);
+}
 
 pub fn model_line(model: &str, origin: Option<&str>, bound: bool) -> String {
     if !bound {

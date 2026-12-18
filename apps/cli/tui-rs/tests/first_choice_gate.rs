@@ -27,6 +27,7 @@ fn options(first_choice_allowed: bool) -> RunOptions {
         add_dirs: Vec::new(),
         newline: None,
         first_choice_allowed,
+        recovered: None,
     }
 }
 

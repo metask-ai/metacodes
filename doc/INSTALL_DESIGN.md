@@ -262,6 +262,65 @@ Windows). That split is kept as designed
 ([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
 0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358).
 
+The 0.17.0 and 0.18.0 units switched such an install to `~/.metacodes`
+without moving `<prefix>/state` ([#1615](https://github.com/metask-ai/metacodes/issues/1615)),
+and the move above never runs for a record that already names the shared
+root. The base module `app/state_recovery.zig` copies back what the shared
+root lacks. It runs when the root in use is `<home>/.metacodes`, the install
+record names that root, and `<prefix>/state` is a directory (not a link)
+holding `auth.json`, `config.json`, `oauth/`, `projects/` or `history`. It
+copies a fixed list of user entries the shared root does not have at all;
+`projects/` is filled per project and per session directory, `pastes/` and
+`agentcore/sessions/` per entry, and `kg/` leaves out `daemon.json`, the
+service log and its lock, so the next autostart provisions a configuration
+for the copied store. An entry the shared root has is never replaced or
+merged, with one exception taken from the move above: a `models.toml` byte
+for byte the bundled default (the caller passes `model_context.BUNDLED`) gives
+way to the legacy root's, an edited one is kept, and a legacy one that is
+itself the bundled default is not copied. Every models.toml path ends in one
+of three ways: the legacy file is in place, an edited file in the shared root
+is kept, or the run records a failure and writes no marker, so the next start
+tries again. The replacement first moves the shared root's file aside with
+`renameNoReplace` (a filesystem without that rename is a failure) and checks
+the moved copy. Only when it is still the default does the legacy file go in,
+again without replacing. A file someone writes there meanwhile stays: an
+edited one is kept, while a bundled default written again is a failure. A
+moved copy that changed goes back; one that cannot be read goes back and is
+a failure. When its name is taken by then, it goes to
+`models.toml.kept-<staging name>` and that is a failure; when even that fails,
+it stays in the staging directory, which the run then keeps and names in the
+line. For `kg/` and `ledger/` the line names the earlier one, unless
+`.metacodes-recovered` in the shared root shows the copy came from here. Each
+entry is copied into a staging directory of its own run,
+`.metacodes-recovering-<pid>-<random>/` in the shared root (created only
+when the run copies something, never reused, and never removed by another
+run), files 0600 and directories 0700, links and other special files
+skipped, and moved into place with `platform.fs.renameNoReplace` (`renameat2`
+with `RENAME_NOREPLACE` on Linux, `renamex_np` with `RENAME_EXCL` on macOS,
+`MoveFileExW` without replace on Windows), so a name another process creates
+first is never replaced and an entry moved this way is whole. Where the
+filesystem has no such rename, a file is hard-linked into place and a
+directory is created with `mkdir` and filled the same way: a name another
+process creates inside it meanwhile stays theirs, and an error part way
+leaves the part already placed (only an empty directory is removed), which
+a later run takes as present unless the entry is filled per child
+(`projects/`, `pastes/`, `agentcore/sessions/`). The run removes its staging
+directory at the end unless it holds a `models.toml` that could not be put
+back. Only a missing name counts as missing: a `stat`
+that fails for any other reason, in either root or on the startup marker, is
+a failure, never "no data", "already there" or "already checked". `install.zig` calls it after the files are installed, for `install.sh`,
+`install.ps1` and `metacodes update` alike, and prints one line
+(`recovered sign-in, settings and 23 sessions from <prefix>/state (left in
+place)`), the entries under it with `--verbose`; a failure is named in that
+line and never fails the install. The runner calls it once at startup,
+before `--resume` is resolved, and writes `.metacodes-recovery-checked` in
+the shared root after a run without failures, so later starts stat only that
+file; an install whose record names `state` resolves another root and skips
+it without any filesystem access. The line goes to stderr, or, for an
+interactive start that hands over to `metacodes-tui`, through
+`METACODES_RECOVERED_STATE`, which the TUI removes from its environment and
+shows as a notice. `<prefix>/state` is never changed.
+
 For a 0.16 default install (default prefix, record `state_root` `state`, no
 `--state-dir` / `-StateDir`), the two paths end in different places:
 

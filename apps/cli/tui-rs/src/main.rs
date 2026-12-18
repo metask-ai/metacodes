@@ -285,6 +285,7 @@ fn hand_back(unsupported: Unsupported, argv: Vec<OsString>) -> ExitCode {
 
 fn main() -> ExitCode {
     let newline = metacodes_tui::term::newline::take_from_process();
+    let recovered = metacodes_tui::app::startup::take_recovered_from_process();
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     let args = match parse_os(&argv) {
         Parsed::Run(args) => args,
@@ -310,9 +311,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let code = if !args.demo && args.script_path.is_none() {
-        run_kernel(*args, newline)
+        run_kernel(*args, newline, recovered)
     } else {
-        run_fake(*args, newline)
+        run_fake(*args, newline, recovered)
     };
     if let Some(sig) = metacodes_tui::term::ended_by() {
         metacodes_tui::term::end_like(sig);
@@ -321,7 +322,7 @@ fn main() -> ExitCode {
     code
 }
 
-fn run_fake(args: Args, newline: Option<Newline>) -> ExitCode {
+fn run_fake(args: Args, newline: Option<Newline>, recovered: Option<String>) -> ExitCode {
     let (script, default_pace) = match &args.script_path {
         Some(path) => match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
@@ -359,6 +360,7 @@ fn run_fake(args: Args, newline: Option<Newline>) -> ExitCode {
             newline,
             first_choice_allowed: std::io::IsTerminal::is_terminal(&std::io::stdin())
                 && std::io::IsTerminal::is_terminal(&std::io::stdout()),
+            recovered,
         },
         move |sink| {
             if let Some(wait) = script.startup {
@@ -376,7 +378,7 @@ fn run_fake(args: Args, newline: Option<Newline>) -> ExitCode {
 }
 
 #[cfg(not(feature = "kernel"))]
-fn run_kernel(_: Args, _: Option<Newline>) -> ExitCode {
+fn run_kernel(_: Args, _: Option<Newline>, _: Option<String>) -> ExitCode {
     eprintln!(
         "metacodes-tui: built without the kernel feature; use --demo or --fake-script <file>"
     );
@@ -384,7 +386,7 @@ fn run_kernel(_: Args, _: Option<Newline>) -> ExitCode {
 }
 
 #[cfg(feature = "kernel")]
-fn run_kernel(args: Args, newline: Option<Newline>) -> ExitCode {
+fn run_kernel(args: Args, newline: Option<Newline>, recovered: Option<String>) -> ExitCode {
     use metacodes_tui::kernel::real::RealConfig;
     use metacodes_tui::kernel::real::RealKernel;
     use metacodes_tui::route::credentials::Env;
@@ -487,6 +489,7 @@ fn run_kernel(args: Args, newline: Option<Newline>) -> ExitCode {
             newline,
             first_choice_allowed: std::io::IsTerminal::is_terminal(&std::io::stdin())
                 && std::io::IsTerminal::is_terminal(&std::io::stdout()),
+            recovered,
         },
         |sink| {
             RealKernel::start(config, sink).map_err(|e| {

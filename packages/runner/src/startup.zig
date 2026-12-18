@@ -45,6 +45,7 @@ const provider_host = @import("metacodes-internal").provider.host;
 const swarm_context = @import("metacodes-internal").swarm.context;
 const swarm_teammate_process = @import("metacodes-internal").swarm.teammate_process;
 const launch = @import("metacodes-base").app.startup;
+const state_recovery = @import("metacodes-base").app.state_recovery;
 const abort = @import("metacodes-internal").util.abort;
 const tool_result_metrics = @import("metacodes-internal").core.tool_result_metrics;
 const transcript = @import("metacodes-internal").core.transcript;
@@ -244,6 +245,9 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             std.debug.print("warning: cannot create the sessions root {s} ({s}); sessions will not persist\n", .{ config.sessions_root, @errorName(err) });
         };
     }
+    const recovered_state = recoverOrphanedState(allocator, init.io, config.state_root);
+    const hands_recovered_over = recovered_state != null and !config.check_providers and frontend.host == .terminal and sessionMode(config) == .interactive;
+    if (!hands_recovered_over) if (recovered_state) |text| std.debug.print("{s}\n", .{text});
 
     // `--resume <id>` binds the App to the stored session before it is built,
     // as the daemon's restore does (#254): KG summary, permission routing and
@@ -295,7 +299,14 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             break :blk null;
         },
     };
-    if (interactive_tui) if (terminal) |ui| ui.offerUpdate(init, allocator, config.state_root);
+    if (interactive_tui) if (terminal) |ui| {
+        if (hands_recovered_over) platform_paths.setEnv(state_recovery.notice_env, recovered_state.?.ptr);
+        ui.offerUpdate(init, allocator, config.state_root);
+        if (hands_recovered_over) {
+            platform_paths.unsetEnv(state_recovery.notice_env);
+            std.debug.print("{s}\n", .{recovered_state.?});
+        }
+    };
 
     // --- <state root>/.env (#486) ---
     // The install's local configuration, read once: a layer below the process
@@ -1153,6 +1164,19 @@ pub fn storedDefaultOn(
 }
 pub const baseUrlFollowsFlag = routing.baseUrlFollowsFlag;
 pub const applyAuthPrecedenceEnv = routing.applyAuthPrecedenceEnv;
+fn recoverOrphanedState(arena: std.mem.Allocator, io: std.Io, state_root: []const u8) ?[:0]const u8 {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const report = state_recovery.atStartup(arena, io, .{
+        .exe_path = platform_paths.selfExeRealPath(&exe_buf),
+        .home = platform_paths.homeDir(),
+        .state_root = state_root,
+        .bundled_models = state_env_mod.bundled_models_toml,
+    }) orelse return null;
+    if (!report.worthSaying()) return null;
+    const text = report.line(arena) catch return null;
+    return arena.dupeZ(u8, text) catch null;
+}
+
 pub fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, local_metask_key: ?[]const u8, presets: *const presets_mod.Facts) startup_view.Facts {
     return routing.startupFacts(allocator, config, local, local_metask_key, presets, invokedCommand);
 }

@@ -25,6 +25,7 @@ pub const app = struct {
     pub const skill_sources = @import("app/skill_sources.zig");
     pub const startup = @import("app/startup.zig");
     pub const startup_view = @import("app/startup_view.zig");
+    pub const state_recovery = @import("app/state_recovery.zig");
 };
 pub const highlight = struct {
     pub const highlight = @import("highlight/highlight.zig");
