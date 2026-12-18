@@ -6,6 +6,7 @@ const agent_session = @import("metacodes-session").core.agent_session;
 const AgentSession = agent_session.AgentSession;
 const job_registry = @import("metacodes-coding").core.job_registry;
 const cron_registry = @import("metacodes-coding").core.cron_registry;
+const pfs = @import("platform").fs;
 
 const allocator = std.heap.c_allocator;
 const Failure = auth.Failure;
@@ -316,18 +317,48 @@ fn writeShellDetail(out: *Writer, arena: std.mem.Allocator, job: BackgroundView,
     try out.raw("{\"job\":");
     try writeShell(out, job);
     try out.raw(",\"stdout\":");
-    try writeTail(out, arena, job.stdout_path, max);
+    try writeTail(out, arena, job.stdout, max);
     try out.raw(",\"stderr\":");
-    try writeTail(out, arena, job.stderr_path, max);
+    try writeTail(out, arena, job.stderr, max);
     try out.raw("}");
 }
 
-fn writeTail(out: *Writer, arena: std.mem.Allocator, path: ?[]const u8, max: usize) !void {
-    const spool = path orelse return out.raw("null");
-    const tail = job_registry.readSpoolTailAlloc(arena, spool, max) catch return out.raw("null");
+fn writeTail(out: *Writer, arena: std.mem.Allocator, source: ?pfs.FileRef, max: usize) !void {
+    const spool = source orelse return out.raw("null");
+    const tail = job_registry.readSpoolTailAt(arena, spool, max) catch return out.raw("null");
     try out.raw("{\"total_bytes\":");
     try out.number(tail.total);
     try out.raw(",\"tail\":");
     try out.string(tail.bytes);
     try out.raw("}");
+}
+
+test "the shell job detail reads its tail from the original spool after the spool directory is swapped" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var registry = try job_registry.JobRegistry.initIn(a, root);
+    defer registry.deinit();
+    const job = try registry.spawnBackground("printf 'ORIGINAL OUTPUT'", null);
+    var attempts: usize = 0;
+    while (attempts < 500) : (attempts += 1) {
+        registry.reapExited();
+        if ((registry.get(job.idSlice()) orelse return error.JobNotFound).status != .running) break;
+        @import("metacodes-base").util.time.sleepMs(10);
+    }
+    const moved = try job_registry.testSwapSpoolDir(a, registry.base_dir, "DECOY FROM THE REPLACEMENT DIRECTORY");
+    defer a.free(moved);
+    const view = registry.backgroundJobForOwner(job.idSlice(), job.owner) orelse return error.JobNotFound;
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var out = Writer.init();
+    defer out.deinit();
+    try writeShellDetail(&out, arena_state.allocator(), view, 1024);
+    const detail = out.buf.written();
+    try std.testing.expect(std.mem.indexOf(u8, detail, "\"tail\":\"ORIGINAL OUTPUT\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "DECOY") == null);
 }

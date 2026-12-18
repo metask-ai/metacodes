@@ -141,9 +141,18 @@ pub const JobEntry = struct {
     watchdog: ?Watchdog = null,
     stop_in_progress: bool = false,
     supervision: Supervision = .unwatched,
+    spool_dir: pfs.DirRef,
 
     pub fn idSlice(self: *const JobEntry) []const u8 {
         return self.id[0..];
+    }
+
+    pub fn stdoutSpool(self: *const JobEntry) pfs.FileRef {
+        return .{ .dir = self.spool_dir, .path = self.stdout_path };
+    }
+
+    pub fn stderrSpool(self: *const JobEntry) pfs.FileRef {
+        return .{ .dir = self.spool_dir, .path = self.stderr_path };
     }
 };
 
@@ -180,6 +189,7 @@ pub const JobRegistry = struct {
     index: std.AutoHashMap([12]u8, usize),
     base_dir: []const u8, // owned，<tmp>/metacodes-jobs-<uid>[-XXXXXX]
     base_origin: SpoolOrigin,
+    spool_dir: pfs.PinnedDir,
     /// 线程安全锁:并发工具线程(executeSlots 并发批 + stream_prefetch 边流边执行的只读 Bash/
     /// BashOutput)会并发 spawnBackground(append+put)/get/reapExited/kill → 无锁则 ArrayList/HashMap
     /// 数据竞争 + 堆损坏(Linus HIGH-1)。全仓惯例 std.c.pthread_*(裁剪 std 无 Thread.Mutex)。
@@ -199,6 +209,12 @@ pub const JobRegistry = struct {
         return initAt(allocator, ppaths.tempDir(), ppaths.uid(), effectiveOwner());
     }
 
+    pub fn initIn(allocator: std.mem.Allocator, temp_dir: []const u8) !JobRegistry {
+        if (comptime !@import("builtin").is_test)
+            @compileError("choosing the spool parent directory is test-only");
+        return initAt(allocator, temp_dir, ppaths.uid(), effectiveOwner());
+    }
+
     fn initAt(allocator: std.mem.Allocator, temp_dir: []const u8, uid: u32, owner: u32) !JobRegistry {
         const spool = try openSpoolDir(allocator, temp_dir, uid, owner);
         return .{
@@ -207,6 +223,7 @@ pub const JobRegistry = struct {
             .index = std.AutoHashMap([12]u8, usize).init(allocator),
             .base_dir = spool.path,
             .base_origin = spool.origin,
+            .spool_dir = spool.pinned,
         };
     }
 
@@ -240,6 +257,7 @@ pub const JobRegistry = struct {
         }
         self.index.deinit();
         self.jobs.deinit(self.allocator);
+        self.spool_dir.close();
         if (self.base_origin == .unique) removeEmptyDir(self.base_dir);
         self.allocator.free(self.base_dir);
     }
@@ -471,11 +489,15 @@ pub const JobRegistry = struct {
         // 这两条 errdefer 是 issue #37 的另一半:spawn 在文件创建之后失败
         // (第二个 open、shell wrap OOM、spawnToFiles、registerEntry) 时,
         // 只释放路径字符串会把两个空文件永远留在临时目录里。
-        const out_fd = createFile(stdout_path) orelse return error.OpenFailed;
-        errdefer unlinkPath(stdout_path);
+        const stdout_spool: pfs.FileRef = .{ .dir = self.spool_dir.ref(), .path = stdout_path };
+        const stderr_spool: pfs.FileRef = .{ .dir = self.spool_dir.ref(), .path = stderr_path };
+        const out_fd = stdout_spool.createAt();
+        if (out_fd < 0) return error.OpenFailed;
+        errdefer stdout_spool.unlinkAt() catch {};
         defer _ = pfs.close(out_fd);
-        const err_fd = createFile(stderr_path) orelse return error.OpenFailed;
-        errdefer unlinkPath(stderr_path);
+        const err_fd = stderr_spool.createAt();
+        if (err_fd < 0) return error.OpenFailed;
+        errdefer stderr_spool.unlinkAt() catch {};
         defer _ = pfs.close(err_fd);
 
         // 走可移植 platform/process.spawnToFiles(POSIX fork+dup2 / Windows CreateProcessW NO_WINDOW
@@ -524,6 +546,7 @@ pub const JobRegistry = struct {
             .retention = retention,
             .kind = kind,
             .supervision = supervision,
+            .spool_dir = self.spool_dir.ref(),
         };
         try self.registerEntry(entry);
         log.info("job", "bg spawn id={s} cmd={s}", .{ id[0..], preview });
@@ -581,6 +604,8 @@ pub const JobRegistry = struct {
         command_preview: []const u8,
         stdout_path: ?[]const u8,
         stderr_path: ?[]const u8,
+        stdout: ?pfs.FileRef,
+        stderr: ?pfs.FileRef,
     };
 
     pub fn backgroundJobsForOwner(self: *JobRegistry, allocator: std.mem.Allocator, owner: SessionId) ![]BackgroundView {
@@ -616,6 +641,8 @@ pub const JobRegistry = struct {
             .command_preview = entry.command_preview,
             .stdout_path = if (entry.spool_released) null else entry.stdout_path,
             .stderr_path = if (entry.spool_released) null else entry.stderr_path,
+            .stdout = if (entry.spool_released) null else entry.stdoutSpool(),
+            .stderr = if (entry.spool_released) null else entry.stderrSpool(),
         };
     }
 
@@ -831,8 +858,8 @@ pub const JobRegistry = struct {
             if (!std.mem.eql(u8, &entry.owner.bytes, &owner.bytes)) continue;
             const command_preview = try allocator.dupe(u8, entry.command_preview);
             errdefer allocator.free(command_preview);
-            const stdout_size = spoolFileSize(entry.stdout_path) catch 0;
-            const stderr_size = spoolFileSize(entry.stderr_path) catch 0;
+            const stdout_size = spoolFileSize(.{ .ref = entry.stdoutSpool() }) catch 0;
+            const stderr_size = spoolFileSize(.{ .ref = entry.stderrSpool() }) catch 0;
             try events.append(allocator, .{
                 .id = entry.id,
                 .status = entry.status,
@@ -850,9 +877,9 @@ pub const JobRegistry = struct {
             if (!std.mem.eql(u8, &entry.owner.bytes, &owner.bytes)) continue;
             const watchdog = if (entry.watchdog) |*w| w else continue;
             if (watchdog.input_notice_sent) continue;
-            const stdout_size = spoolFileSize(entry.stdout_path) catch 0;
-            const stderr_size = spoolFileSize(entry.stderr_path) catch 0;
-            if (!awaitsInput(watchdog, entry.stdout_path, entry.stderr_path, stdout_size + stderr_size, now_ms)) continue;
+            const stdout_size = spoolFileSize(.{ .ref = entry.stdoutSpool() }) catch 0;
+            const stderr_size = spoolFileSize(.{ .ref = entry.stderrSpool() }) catch 0;
+            if (!awaitsInput(watchdog, entry.stdoutSpool(), entry.stderrSpool(), stdout_size + stderr_size, now_ms)) continue;
             const command_preview = try allocator.dupe(u8, entry.command_preview);
             errdefer allocator.free(command_preview);
             try events.append(allocator, .{
@@ -924,7 +951,7 @@ pub const JobRegistry = struct {
                 continue;
             }
             var next = current;
-            const chunk = try readSpoolFrom(allocator, entry.stdout_path, next.stdout_cursor, monitor_stream.READ_MAX_BYTES);
+            const chunk = try readSpoolFrom(allocator, .{ .ref = entry.stdoutSpool() }, next.stdout_cursor, monitor_stream.READ_MAX_BYTES);
             defer allocator.free(chunk);
             const mode: monitor_stream.Mode = if (ended and chunk.len < monitor_stream.READ_MAX_BYTES) .final else .streaming;
             const batch = try monitor_stream.take(allocator, &next, chunk, mode, now);
@@ -1103,8 +1130,8 @@ pub const JobRegistry = struct {
 /// cleanup error must never turn into a failed Bash result.
 fn unlinkSpool(entry: *JobEntry) void {
     if (entry.spool_released) return;
-    const stdout_removed = removePath(entry.stdout_path);
-    const stderr_removed = removePath(entry.stderr_path);
+    const stdout_removed = removeSpool(entry.stdoutSpool());
+    const stderr_removed = removeSpool(entry.stderrSpool());
     entry.spool_released = stdout_removed and stderr_removed;
 }
 
@@ -1113,30 +1140,26 @@ fn endedKind(entry: *const JobEntry) JobEventKind {
     return if (watchdog.expired) .{ .time_limit = watchdog.limit_ms } else .ended;
 }
 
-fn awaitsInput(watchdog: *Watchdog, stdout_path: []const u8, stderr_path: []const u8, output_bytes: u64, now_ms: util_time.Millis) bool {
+fn awaitsInput(watchdog: *Watchdog, stdout_spool: pfs.FileRef, stderr_spool: pfs.FileRef, output_bytes: u64, now_ms: util_time.Millis) bool {
     if (output_bytes != watchdog.output_bytes) {
         watchdog.output_bytes = output_bytes;
         watchdog.output_changed_ms = now_ms;
         return false;
     }
     if (now_ms - watchdog.output_changed_ms < @as(util_time.Millis, @intCast(INPUT_STALL_QUIET_MS))) return false;
-    return spoolEndsWithPrompt(stdout_path) or spoolEndsWithPrompt(stderr_path);
+    return spoolEndsWithPrompt(stdout_spool) or spoolEndsWithPrompt(stderr_spool);
 }
 
 const PROMPT_TAIL_BYTES = 512;
 
-fn spoolEndsWithPrompt(path: []const u8) bool {
+fn spoolEndsWithPrompt(spool: pfs.FileRef) bool {
     var buf: [PROMPT_TAIL_BYTES]u8 = undefined;
-    const tail = readSpoolTail(path, &buf) catch return false;
+    const tail = readSpoolTail(spool, &buf) catch return false;
     return looksLikeInteractivePrompt(tail);
 }
 
-fn readSpoolTail(path: []const u8, buf: *[PROMPT_TAIL_BYTES]u8) ![]const u8 {
-    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= path_buf.len) return error.PathTooLong;
-    @memcpy(path_buf[0..path.len], path);
-    path_buf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&path_buf), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+fn readSpoolTail(spool: pfs.FileRef, buf: *[PROMPT_TAIL_BYTES]u8) ![]const u8 {
+    const fd = spool.openAt(.{ .ACCMODE = .RDONLY }, 0);
     if (fd < 0) return error.OpenFailed;
     defer _ = pfs.close(fd);
     const total = pfs.lseek(fd, 0, .end);
@@ -1184,6 +1207,7 @@ const SpoolOrigin = enum { per_user, unique };
 const SpoolDir = struct {
     path: []u8,
     origin: SpoolOrigin,
+    pinned: pfs.PinnedDir,
 };
 
 fn effectiveOwner() u32 {
@@ -1193,10 +1217,12 @@ fn effectiveOwner() u32 {
 
 fn openSpoolDir(allocator: std.mem.Allocator, temp_dir: []const u8, uid: u32, owner: u32) !SpoolDir {
     var name_buffer: [SPOOL_DIR_PREFIX.len + 10 + 1 + UNIQUE_SUFFIX_LEN]u8 = undefined;
-    const per_user_name = std.fmt.bufPrint(&name_buffer, SPOOL_DIR_PREFIX ++ "{d}", .{uid}) catch unreachable;
-    const per_user = try std.fs.path.join(allocator, &.{ temp_dir, per_user_name });
-    if (claimPrivateDir(per_user, owner)) return .{ .path = per_user, .origin = .per_user };
-    allocator.free(per_user);
+    if (@import("builtin").os.tag != .windows) {
+        const per_user_name = std.fmt.bufPrint(&name_buffer, SPOOL_DIR_PREFIX ++ "{d}", .{uid}) catch unreachable;
+        const per_user = try std.fs.path.join(allocator, &.{ temp_dir, per_user_name });
+        if (claimPrivateDir(per_user, owner, .reuse)) |pinned| return .{ .path = per_user, .origin = .per_user, .pinned = pinned };
+        allocator.free(per_user);
+    }
 
     var attempt: usize = 0;
     while (attempt < UNIQUE_ATTEMPTS) : (attempt += 1) {
@@ -1205,52 +1231,32 @@ fn openSpoolDir(allocator: std.mem.Allocator, temp_dir: []const u8, uid: u32, ow
         for (&suffix) |*byte| byte.* = UNIQUE_SUFFIX_ALPHABET[byte.* % UNIQUE_SUFFIX_ALPHABET.len];
         const unique_name = std.fmt.bufPrint(&name_buffer, SPOOL_DIR_PREFIX ++ "{d}-{s}", .{ uid, suffix }) catch unreachable;
         const unique = try std.fs.path.join(allocator, &.{ temp_dir, unique_name });
-        switch (createDir(unique)) {
-            .created => return .{ .path = unique, .origin = .unique },
-            .exists => allocator.free(unique),
-            .failed => {
-                allocator.free(unique);
-                break;
-            },
-        }
+        if (claimPrivateDir(unique, owner, .fresh_only)) |pinned| return .{ .path = unique, .origin = .unique, .pinned = pinned };
+        allocator.free(unique);
     }
     log.err("job", "no private spool directory could be created under {s}", .{temp_dir});
     return error.SpoolDirUnavailable;
 }
 
-fn claimPrivateDir(path: []const u8, owner: u32) bool {
-    return switch (createDir(path)) {
-        .created => true,
-        .exists => isPrivateDirOf(path, owner),
-        .failed => false,
-    };
-}
+const ExistingDir = enum { reuse, fresh_only };
 
-fn createDir(path: []const u8) enum { created, exists, failed } {
+fn claimPrivateDir(path: []const u8, owner: u32, existing: ExistingDir) ?pfs.PinnedDir {
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= buf.len) return .failed;
-    @memcpy(buf[0..path.len], path);
-    buf[path.len] = 0;
-    if (pfs.mkdir(@ptrCast(&buf), 0o700) == 0) return .created;
-    return if (pfs.lastErrnoIs(.EXIST)) .exists else .failed;
-}
-
-fn isPrivateDirOf(path: []const u8, owner: u32) bool {
-    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= buf.len) return false;
+    if (path.len >= buf.len) return null;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     const path_z: [*:0]const u8 = @ptrCast(&buf);
-    if (@import("builtin").os.tag == .windows) {
-        const stat = pfs.statNoFollow(path_z) catch return false;
-        return stat.kind == .directory;
-    } else {
-        const fd = pfs.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
-        if (fd < 0) return false;
-        defer _ = pfs.close(fd);
-        const info = pfs.fileInfo(fd) catch return false;
-        return info.is_dir and info.uid == owner and (info.mode & 0o077) == 0;
+    switch (pfs.mkdirPrivate(path_z)) {
+        .created => {},
+        .exists => if (existing == .fresh_only) return null,
+        .failed => return null,
     }
+    const pinned = pfs.pinDir(path_z) catch return null;
+    if (!pinned.ownedPrivately(owner)) {
+        pinned.close();
+        return null;
+    }
+    return pinned;
 }
 
 fn removeEmptyDir(path: []const u8) void {
@@ -1259,6 +1265,11 @@ fn removeEmptyDir(path: []const u8) void {
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     _ = pfs.rmdir(@ptrCast(&buf));
+}
+
+fn removeSpool(spool: pfs.FileRef) bool {
+    spool.unlinkAt() catch |err| return err == error.NotFound;
+    return true;
 }
 
 fn unlinkPath(path: []const u8) void {
@@ -1296,12 +1307,26 @@ fn monitorEnd(entry: *const JobEntry, state: monitor_stream.State) monitor_strea
     return .killed;
 }
 
-fn readSpoolFrom(allocator: std.mem.Allocator, path: []const u8, offset: u64, max: usize) ![]u8 {
-    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= buf.len) return error.PathTooLong;
-    @memcpy(buf[0..path.len], path);
-    buf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&buf), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+const SpoolSource = union(enum) {
+    path: []const u8,
+    ref: pfs.FileRef,
+
+    fn open(self: SpoolSource) error{PathTooLong}!pfs.Fd {
+        return switch (self) {
+            .ref => |spool| spool.openAt(.{ .ACCMODE = .RDONLY }, 0),
+            .path => |path| {
+                var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+                if (path.len >= buf.len) return error.PathTooLong;
+                @memcpy(buf[0..path.len], path);
+                buf[path.len] = 0;
+                return pfs.open(@ptrCast(&buf), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+            },
+        };
+    }
+};
+
+fn readSpoolFrom(allocator: std.mem.Allocator, source: SpoolSource, offset: u64, max: usize) ![]u8 {
+    const fd = try source.open();
     if (fd < 0) return allocator.alloc(u8, 0);
     defer _ = pfs.close(fd);
     if (pfs.lseek(fd, @intCast(offset), .set) < 0) return error.SeekFailed;
@@ -1322,20 +1347,45 @@ pub const SpoolTail = struct {
 };
 
 pub fn readSpoolTailAlloc(allocator: std.mem.Allocator, path: []const u8, max: usize) !SpoolTail {
-    const total = spoolFileSize(path) catch |err| switch (err) {
+    return readTail(allocator, .{ .path = path }, max);
+}
+
+pub fn readSpoolTailAt(allocator: std.mem.Allocator, spool: pfs.FileRef, max: usize) !SpoolTail {
+    return readTail(allocator, .{ .ref = spool }, max);
+}
+
+pub fn testSwapSpoolDir(allocator: std.mem.Allocator, base_dir: []const u8, decoy: []const u8) ![]u8 {
+    if (comptime !@import("builtin").is_test)
+        @compileError("swapping a spool directory is test-only");
+    const io = std.testing.io;
+    const moved = try std.fmt.allocPrint(allocator, "{s}.moved", .{base_dir});
+    errdefer allocator.free(moved);
+    const from_z = try allocator.dupeZ(u8, base_dir);
+    defer allocator.free(from_z);
+    const to_z = try allocator.dupeZ(u8, moved);
+    defer allocator.free(to_z);
+    if (pfs.renameReplace(from_z.ptr, to_z.ptr) != 0) return error.RenameFailed;
+    if (pfs.mkdir(from_z.ptr, 0o700) != 0) return error.MkdirFailed;
+    var original = try std.Io.Dir.openDirAbsolute(io, moved, .{ .iterate = true });
+    defer original.close(io);
+    var replacement = try std.Io.Dir.openDirAbsolute(io, base_dir, .{});
+    defer replacement.close(io);
+    var entries = original.iterate();
+    while (try entries.next(io)) |entry| try replacement.writeFile(io, .{ .sub_path = entry.name, .data = decoy });
+    return moved;
+}
+
+fn readTail(allocator: std.mem.Allocator, source: SpoolSource, max: usize) !SpoolTail {
+    const total = spoolFileSize(source) catch |err| switch (err) {
         error.OpenFailed => return .{ .bytes = try allocator.alloc(u8, 0), .total = 0 },
         else => return err,
     };
     const start = total -| max;
-    return .{ .bytes = try readSpoolFrom(allocator, path, start, @intCast(total - start)), .total = total };
+    return .{ .bytes = try readSpoolFrom(allocator, source, start, @intCast(total - start)), .total = total };
 }
 
-fn spoolFileSize(path: []const u8) !u64 {
-    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= buf.len) return error.PathTooLong;
-    @memcpy(buf[0..path.len], path);
-    buf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&buf), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+fn spoolFileSize(source: SpoolSource) !u64 {
+    const fd = try source.open();
     if (fd < 0) return error.OpenFailed;
     defer _ = pfs.close(fd);
     const total = pfs.lseek(fd, 0, .end);
@@ -1661,6 +1711,7 @@ test "get returns correct entry across many registrations" {
             // released keeps teardown from issuing an unlink for a relative
             // pathname in whatever directory the test happens to run in.
             .spool_released = true,
+            .spool_dir = r.spool_dir.ref(),
         });
     }
 
@@ -1768,7 +1819,7 @@ fn waitForOutput(r: *JobRegistry, id: []const u8, bytes: u64) !void {
     var attempts: usize = 0;
     while (attempts < 500) : (attempts += 1) {
         const entry = r.get(id) orelse return error.JobNotFound;
-        if ((spoolFileSize(entry.stdout_path) catch 0) >= bytes) return;
+        if ((spoolFileSize(.{ .ref = entry.stdoutSpool() }) catch 0) >= bytes) return;
         util_time.sleepMs(10);
     }
     return error.NoOutput;
@@ -2081,7 +2132,7 @@ fn monitorIndex(r: *JobRegistry, id: []const u8) usize {
 fn waitForStdout(r: *JobRegistry, id: []const u8) !void {
     var attempts: usize = 0;
     while (attempts < 500) : (attempts += 1) {
-        if ((spoolFileSize(r.get(id).?.stdout_path) catch 0) > 0) return;
+        if ((spoolFileSize(.{ .path = r.get(id).?.stdout_path }) catch 0) > 0) return;
         util_time.sleepMs(10);
     }
     return error.NoMonitorOutput;
@@ -2166,7 +2217,7 @@ test "a monitor that resumes with one line after a dropped batch and silence is 
     const gate = try tmp.dir.createFile(std.testing.io, "go", .{});
     gate.close(std.testing.io);
     var attempts: usize = 0;
-    while (attempts < 500 and (spoolFileSize(r.get(j.idSlice()).?.stdout_path) catch 0) <= cursor) : (attempts += 1) util_time.sleepMs(10);
+    while (attempts < 500 and (spoolFileSize(.{ .path = r.get(j.idSlice()).?.stdout_path }) catch 0) <= cursor) : (attempts += 1) util_time.sleepMs(10);
 
     const resumed = try r.takeMonitorEvents(owner, a, t0 + monitor_stream.OVER_BUDGET_STOP_MS + 1_000);
     defer monitor_stream.freeNotices(a, resumed);
@@ -2269,7 +2320,7 @@ test "a monitor that keeps flooding past the budget for 30 s is stopped with a n
     try std.testing.expectEqual(@as(usize, 0), dropped.len);
     const cursor = r.get(j.idSlice()).?.kind.monitor.stdout_cursor;
     var attempts: usize = 0;
-    while (attempts < 500 and (spoolFileSize(r.get(j.idSlice()).?.stdout_path) catch 0) <= cursor) : (attempts += 1) util_time.sleepMs(10);
+    while (attempts < 500 and (spoolFileSize(.{ .path = r.get(j.idSlice()).?.stdout_path }) catch 0) <= cursor) : (attempts += 1) util_time.sleepMs(10);
 
     const stopping = try r.takeMonitorEvents(owner, a, t0 + monitor_stream.OVER_BUDGET_STOP_MS);
     defer monitor_stream.freeNotices(a, stopping);
@@ -2591,6 +2642,7 @@ fn expectSpoolWorks(r: *JobRegistry) !void {
 }
 
 test "the spool directory is a private metacodes-jobs-<uid> directly under the temp dir, shared by the user's registries" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var fixture: SpoolFixture = .{ .tmp = undefined };
     try fixture.init();
@@ -2714,4 +2766,177 @@ test "a per-user spool path others can write to, or that is a file or a FIFO, is
         try expectUniqueSpoolDir(a, &fixture, &r);
         try expectSpoolWorks(&r);
     }
+}
+
+fn countEntries(path: []const u8) !usize {
+    var dir = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var entries = dir.iterate();
+    var count: usize = 0;
+    while (try entries.next(std.testing.io)) |_| count += 1;
+    return count;
+}
+
+fn fileIn(allocator: std.mem.Allocator, dir: []const u8, spool_path: []const u8) ![:0]u8 {
+    return std.fs.path.joinZ(allocator, &.{ dir, std.fs.path.basename(spool_path) });
+}
+
+const DECOY = "DECOY FROM THE REPLACEMENT DIRECTORY";
+
+test "a swapped spool directory receives no new spool and no teardown unlink" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const moved = blk: {
+        var r = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner());
+        defer r.deinit();
+        const before = try r.spawnSynchronous("printf before", null);
+        try waitUntilExited(&r, before.idSlice());
+        r.promoteToBackground(before.idSlice());
+        const moved = try testSwapSpoolDir(a, r.base_dir, DECOY);
+        errdefer a.free(moved);
+        try std.testing.expectEqual(@as(usize, 2), try countEntries(r.base_dir));
+
+        const after = try r.spawnSynchronous("printf after", null);
+        try waitUntilExited(&r, after.idSlice());
+        try std.testing.expectEqual(@as(usize, 2), try countEntries(r.base_dir));
+        const after_in_original = try fileIn(a, moved, after.stdout_path);
+        defer a.free(after_in_original);
+        try std.testing.expect(spoolExists(after_in_original));
+        r.releaseSpool(after.idSlice());
+        try std.testing.expect(!spoolExists(after_in_original));
+        try std.testing.expectEqual(@as(usize, 2), try countEntries(r.base_dir));
+        break :blk moved;
+    };
+    defer a.free(moved);
+    try std.testing.expectEqual(@as(usize, 0), try countEntries(moved));
+    const replacement = try fixture.path(a, "metacodes-jobs-4242");
+    defer a.free(replacement);
+    try std.testing.expectEqual(@as(usize, 2), try countEntries(replacement));
+}
+
+test "after a spool directory swap the tail, size, prompt and monitor reads still see the original files" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    var r = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner());
+    defer r.deinit();
+    const owner = @import("metacodes-kernel").session_id.gen();
+    const job = try r.spawnBackgroundOwned("printf 'ORIGINAL OUTPUT\\nContinue? (y/n) '; exit 3", null, owner);
+    try waitUntilExited(&r, job.idSlice());
+    const moved = try testSwapSpoolDir(a, r.base_dir, DECOY);
+    defer a.free(moved);
+
+    const view = r.backgroundJobForOwner(job.idSlice(), owner) orelse return error.JobNotFound;
+    const tail = try readSpoolTailAt(a, view.stdout.?, 1024);
+    defer a.free(tail.bytes);
+    try std.testing.expectEqualStrings("ORIGINAL OUTPUT\nContinue? (y/n) ", tail.bytes);
+    try std.testing.expectEqual(@as(u64, 32), tail.total);
+    try std.testing.expect(spoolEndsWithPrompt(job.stdoutSpool()));
+    try std.testing.expectEqual(@as(u64, 32), try spoolFileSize(.{ .ref = job.stdoutSpool() }));
+
+    const events = try r.takeUnannouncedExits(owner, a);
+    defer freeJobExitEvents(a, events);
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqual(@as(u64, 32), events[0].stdout_unread);
+}
+
+test "after a spool directory swap a monitor still streams the original output" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    var r = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner());
+    defer r.deinit();
+    const owner = @import("metacodes-kernel").session_id.gen();
+    const job = try r.spawnMonitorOwned("printf 'original line\\n'", null, owner, "swap", null);
+    try waitUntilExited(&r, job.idSlice());
+    const moved = try testSwapSpoolDir(a, r.base_dir, "decoy line\n");
+    defer a.free(moved);
+    const notices = try r.takeMonitorEvents(owner, a, util_time.nowMs());
+    defer monitor_stream.freeNotices(a, notices);
+    var seen: std.ArrayList(u8) = .empty;
+    defer seen.deinit(a);
+    for (notices) |notice| try seen.appendSlice(a, notice.event);
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "original line") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "decoy") == null);
+}
+
+test "Windows keeps the spool directory from being renamed while the registry holds it" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    var r = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner());
+    defer r.deinit();
+    try expectUniqueSpoolDir(a, &fixture, &r);
+    try std.testing.expect(r.spool_dir.ownedPrivately(effectiveOwner()));
+    const from = try a.dupeZ(u8, r.base_dir);
+    defer a.free(from);
+    const to = try std.fmt.allocPrintSentinel(a, "{s}.moved", .{r.base_dir}, 0);
+    defer a.free(to);
+    try std.testing.expect(pfs.renameReplace(from.ptr, to.ptr) != 0);
+    try expectSpoolWorks(&r);
+}
+
+test "Windows never adopts an existing spool directory and only trusts one it created private" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "metacodes-jobs-4242");
+    const planted = try fixture.path(a, "metacodes-jobs-4242");
+    defer a.free(planted);
+    const inherited = try pfs.pinDir(planted.ptr);
+    defer inherited.close();
+    try std.testing.expect(!inherited.ownedPrivately(effectiveOwner()));
+
+    var unique_path: ?[:0]u8 = null;
+    defer if (unique_path) |p| a.free(p);
+    {
+        var r = try JobRegistry.initAt(a, fixture.root, TEST_UID, effectiveOwner());
+        defer r.deinit();
+        try expectUniqueSpoolDir(a, &fixture, &r);
+        try std.testing.expect(r.spool_dir.ownedPrivately(effectiveOwner()));
+        try expectSpoolWorks(&r);
+        unique_path = try a.dupeZ(u8, r.base_dir);
+    }
+    try std.testing.expectError(error.NotFound, pfs.statNoFollow(unique_path.?.ptr));
+    try std.testing.expectEqual(pfs.PathStat.Kind.directory, (try pfs.statNoFollow(planted.ptr)).kind);
+}
+
+test "Windows with neither TEMP nor TMP set still gets a private spool directory it removes at teardown" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var saved: [2]?[:0]u8 = .{ null, null };
+    const names = [_][*:0]const u8{ "TEMP", "TMP" };
+    for (names, 0..) |name, i| {
+        saved[i] = try ppaths.envOwnedZ(a, std.mem.span(name));
+        ppaths.unsetEnv(name);
+    }
+    defer for (names, 0..) |name, i| if (saved[i]) |value| {
+        ppaths.setEnv(name, value.ptr);
+        a.free(value);
+    };
+    try std.testing.expectEqualStrings("C:\\Windows\\Temp", ppaths.tempDir());
+
+    var base: ?[:0]u8 = null;
+    defer if (base) |p| a.free(p);
+    {
+        var r = try JobRegistry.init(a);
+        defer r.deinit();
+        try std.testing.expect(std.ascii.startsWithIgnoreCase(r.base_dir, "C:\\Windows\\Temp\\metacodes-jobs-"));
+        try std.testing.expectEqual(SpoolOrigin.unique, r.base_origin);
+        try std.testing.expect(r.spool_dir.ownedPrivately(effectiveOwner()));
+        try expectSpoolWorks(&r);
+        base = try a.dupeZ(u8, r.base_dir);
+    }
+    try std.testing.expectError(error.NotFound, pfs.statNoFollow(base.?.ptr));
 }
