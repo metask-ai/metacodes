@@ -2,6 +2,7 @@ use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -30,6 +31,7 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 static LEFT_ON_STOP: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicBool = AtomicBool::new(false);
+static ERASE: AtomicU8 = AtomicU8::new(0);
 static LEN: AtomicUsize = AtomicUsize::new(0);
 static ENDED_BY: AtomicI32 = AtomicI32::new(0);
 static WAKE_READ: AtomicI32 = AtomicI32::new(-1);
@@ -48,14 +50,21 @@ pub fn keep_mode() {
         return;
     }
     unsafe {
+        ERASE.store(mode.assume_init_ref().c_cc[libc::VERASE], Ordering::Release);
         *MODE.0.get() = mode;
     }
     SAVED.store(true, Ordering::Release);
 }
 
-pub fn arm(mouse: bool, kitty: bool) {
+pub fn erase_char() -> Option<u8> {
+    SAVED
+        .load(Ordering::Acquire)
+        .then(|| ERASE.load(Ordering::Acquire))
+}
+
+pub fn arm(mouse: bool, kitty: bool, title: bool) {
     ARMED.store(false, Ordering::Release);
-    let bytes = sequence(mouse, kitty);
+    let bytes = super::undo::rescue_bytes(mouse, kitty, title);
     let len = bytes.len().min(CAPACITY);
     unsafe {
         let slot = &mut *BYTES.0.get();

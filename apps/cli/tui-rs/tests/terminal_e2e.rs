@@ -1423,3 +1423,115 @@ fn esc_then_enter_in_separate_writes_denies_the_permission_and_enter_reaches_the
     s.wait_for("enter took the draft", |s| s.draft_lines() == [""]);
     quit(&mut s);
 }
+
+const TITLE_SAVE: &[u8] = b"\x1b[22;0t";
+const TITLE_RESTORE: &[u8] = b"\x1b]0;\x07\x1b[23;0t";
+const TITLE_SET: &[u8] = b"\x1b]0;";
+
+fn title_set_after_last_save(s: &Session) -> bool {
+    let Some(at) = s
+        .raw
+        .windows(TITLE_SAVE.len())
+        .rposition(|w| w == TITLE_SAVE)
+    else {
+        return false;
+    };
+    let tail = &s.raw[at + TITLE_SAVE.len()..];
+    tail.windows(TITLE_SET.len() + 1)
+        .any(|w| w.starts_with(TITLE_SET) && w[TITLE_SET.len()] != 0x07)
+}
+
+#[test]
+fn ctrl_z_gives_the_title_back_while_stopped_and_sets_it_again_on_resume() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    assert_eq!(s.count(TITLE_SAVE), 1);
+    assert!(title_set_after_last_save(&s));
+    let mark = s.raw.len();
+    s.send(CTRL_Z);
+    s.wait_for("left the screen", |s| {
+        find(&s.raw[mark..], ALT_OFF).is_some()
+    });
+    s.settle(Duration::from_millis(200));
+    assert!(
+        find(&s.raw[mark..], TITLE_RESTORE).is_some(),
+        "{:?}",
+        String::from_utf8_lossy(&s.raw[mark..])
+    );
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    unsafe {
+        libc::kill(pid, libc::SIGCONT);
+    }
+    s.wait_for("alternate screen entered again", |s| s.count(ALT_ON) == 2);
+    s.wait_for("title saved and set again", |s| {
+        s.count(TITLE_SAVE) == 2 && title_set_after_last_save(s)
+    });
+    quit(&mut s);
+    assert_eq!(s.count(TITLE_RESTORE), 2);
+}
+
+#[test]
+fn a_stop_signal_from_outside_gives_the_title_back_until_continued() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "abc");
+    let mark = s.raw.len();
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    unsafe {
+        libc::kill(pid, libc::SIGTSTP);
+    }
+    let want = metacodes_tui::term::rescue::sequence(true, true);
+    s.wait_for("rescue bytes", |s| {
+        find(&s.raw[mark..], want.as_bytes()).is_some()
+    });
+    s.settle(Duration::from_millis(100));
+    assert!(
+        find(&s.raw[mark..], TITLE_RESTORE).is_some(),
+        "{:?}",
+        String::from_utf8_lossy(&s.raw[mark..])
+    );
+    unsafe {
+        libc::kill(pid, libc::SIGCONT);
+    }
+    s.wait_for("alternate screen entered again", |s| s.count(ALT_ON) == 2);
+    s.wait_for("title saved and set again", |s| {
+        s.count(TITLE_SAVE) == 2 && title_set_after_last_save(s)
+    });
+    quit(&mut s);
+    assert_eq!(s.count(TITLE_RESTORE), 2);
+}
+
+#[test]
+fn ctrl_z_writes_no_title_when_titles_are_off() {
+    let mut s = launch(Setup {
+        env: vec![("METACODES_NO_TERMINAL_TITLE", "1".to_string())],
+        ..Setup::default()
+    });
+    ready(&mut s);
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    let mark = s.raw.len();
+    s.send(CTRL_Z);
+    s.wait_for("left the screen", |s| {
+        find(&s.raw[mark..], ALT_OFF).is_some()
+    });
+    s.settle(Duration::from_millis(200));
+    unsafe {
+        libc::kill(pid, libc::SIGCONT);
+    }
+    s.wait_for("back after ctrl z", |s| s.count(ALT_ON) == 2);
+    let mark = s.raw.len();
+    unsafe {
+        libc::kill(pid, libc::SIGTSTP);
+    }
+    s.wait_for("left on the outside stop", |s| {
+        find(&s.raw[mark..], ALT_OFF).is_some()
+    });
+    s.settle(Duration::from_millis(100));
+    unsafe {
+        libc::kill(pid, libc::SIGCONT);
+    }
+    s.wait_for("back after the outside stop", |s| s.count(ALT_ON) == 3);
+    quit(&mut s);
+    assert_eq!(s.count(TITLE_SAVE), 0);
+    assert_eq!(s.count(TITLE_SET), 0);
+}

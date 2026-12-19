@@ -332,7 +332,7 @@ build_from_source() { # <checkout> <unit-dir> <target>
   command -v zig >/dev/null 2>&1 || die "--dev needs zig 0.16 on PATH"
   command -v python3 >/dev/null 2>&1 || die "--dev needs python3 on PATH"
   if ! command -v lake >/dev/null 2>&1; then
-    [ -x "$HOME/.elan/bin/lake" ] || die "--dev needs elan (lake) for the Lean kernels: https://github.com/leanprover/elan"
+    [ -n "${HOME:-}" ] && [ -x "$HOME/.elan/bin/lake" ] || die "--dev needs elan (lake) for the Lean kernels: https://github.com/leanprover/elan"
     PATH="$HOME/.elan/bin:$PATH"; export PATH
   fi
   want_tui=0
@@ -504,7 +504,8 @@ uninstall() {
 
 main() {
   prefix=""
-  link="${HOME}/.local/bin"
+  link=""
+  link_given=0
   link_name=""
   state_dir=""
   sdk=""
@@ -527,9 +528,9 @@ main() {
       --sdk) [ $# -ge 2 ] || die "--sdk needs an archive or directory"; sdk=$2; shift 2 ;;
       --with-sdk) want_sdk=1; shift ;;
       --no-sdk) want_sdk=0; shift ;;
-      --link) [ $# -ge 2 ] || die "--link needs a directory"; link=$2; shift 2 ;;
+      --link) [ $# -ge 2 ] || die "--link needs a directory"; link=$2; link_given=1; shift 2 ;;
       --link-name) [ $# -ge 2 ] || die "--link-name needs a name"; link_name=$2; shift 2 ;;
-      --no-link) link=""; shift ;;
+      --no-link) link=""; link_given=1; shift ;;
       --force) force="--force"; shift ;;
       --allow-downgrade) allow_downgrade="--allow-downgrade"; shift ;;
       --version) [ $# -ge 2 ] || die "--version needs X.Y.Z"; version=$2; shift 2 ;;
@@ -563,6 +564,11 @@ main() {
   else
     default_name="metacodes"
   fi
+  if [ -z "${HOME:-}" ]; then
+    [ -n "$prefix" ] && [ "$link_given" = 1 ] ||
+      die "HOME is not set, so there is no default install directory or launcher directory; set HOME, or pass --prefix <dir> and --link <dir> (or --no-link)"
+  fi
+  [ "$link_given" = 1 ] || link="$HOME/.local/bin"
   link_name_given=${link_name:+1}
   : "${link_name:=$default_name}"
   # A development install is the checkout's: its prefix follows the checkout,
@@ -661,7 +667,7 @@ main() {
   set -- install --prefix "$prefix" --upgrade
   if [ -n "$state_dir" ]; then
     set -- "$@" --state-dir "$state_dir"
-  elif [ "$dev" = 0 ] && [ "$link_name" = metacodes ] && [ "$prefix" = "$HOME/.local/opt/metacodes" ]; then
+  elif [ "$dev" = 0 ] && [ "$link_name" = metacodes ] && [ -n "${HOME:-}" ] && [ "$prefix" = "$HOME/.local/opt/metacodes" ]; then
     case "$unit_help" in *--shared-state*) set -- "$@" --shared-state ;; esac
   fi
   if [ -n "$sdk_root" ]; then
@@ -691,7 +697,7 @@ main() {
 
   # An existing default state (from a development build or an older install)
   # is never merged in silently; say how to reuse it.
-  if [ -z "$state_dir" ] && [ -f "$HOME/.metacodes/auth.json" ]; then
+  if [ -z "$state_dir" ] && [ -n "${HOME:-}" ] && [ -f "$HOME/.metacodes/auth.json" ]; then
     installed_root=$(sed -n 's/.*"state_root": *"\([^"]*\)".*/\1/p' "$prefix/etc/metacodes/install.json" | head -n 1)
     case "$installed_root" in
       /*) ;;
