@@ -1333,6 +1333,16 @@ fn line_feeds_in_a_paste_without_markers_fill_the_draft_and_submit_nothing() {
 }
 
 #[test]
+fn f1_during_a_reply_neither_interrupts_nor_types() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.event(key(KeyCode::F(1)));
+    assert!(d.state.is_generating(), "F1 does not interrupt the reply");
+    assert!(d.state.draft_is_empty(), "{:?}", d.state.draft_text());
+}
+
+#[test]
 fn a_single_line_paste_ending_in_a_line_feed_stays_in_the_draft() {
     let mut d = driver("");
     console_records(
@@ -1467,6 +1477,116 @@ fn an_esc_typed_after_a_pause_still_arms_clearing_the_draft() {
     assert_eq!(d.notice().as_deref(), Some("Esc again to clear"));
     d.event(key(KeyCode::Esc));
     assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn a_large_paste_of_key_events_folds_into_one_placeholder_with_its_last_line_feed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut d = driver("");
+    d.state.state_root = Some(root.path().to_path_buf());
+    let lines: Vec<String> = (0..80)
+        .map(|i| format!("pasted line {i:02} {}", "x".repeat(48)))
+        .collect();
+    console_records(
+        &mut d,
+        &format!("{}\r", lines.join("\r")),
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "[Pasted text #1 +80 lines]");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+    let pasted = format!("{}\n", lines.join("\n"));
+    let stored = root.path().join("pastes").join("1.txt");
+    assert_eq!(std::fs::read_to_string(stored).unwrap(), pasted);
+
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.inputs, vec![pasted]);
+}
+
+#[test]
+fn a_long_single_line_paste_of_key_events_ending_in_enter_folds_and_submits_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let mut d = driver("");
+    d.state.state_root = Some(root.path().to_path_buf());
+    let line = "y".repeat(2000);
+    console_records(
+        &mut d,
+        &format!("{line}\r"),
+        std::time::Duration::from_micros(10),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "[Pasted text #1 +1 lines]");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+}
+
+#[test]
+fn a_key_event_paste_that_pauses_inside_its_last_line_does_not_submit_on_its_last_enter() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "lf alpha\rlf beta\rlf gam",
+        std::time::Duration::from_micros(100),
+    );
+    d.state.clock += std::time::Duration::from_millis(70);
+    d.event(Event::Tick);
+    console_records(&mut d, "ma\r", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+    assert_eq!(d.state.composer.text(), "lf alpha\nlf beta\nlf gamma\n");
+}
+
+#[test]
+fn an_enter_right_after_a_key_event_paste_has_landed_sends_it() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "burst alpha\rburst beta\rburst gamma",
+        std::time::Duration::from_micros(100),
+    );
+    d.state.clock += std::time::Duration::from_millis(70);
+    d.event(Event::Tick);
+    assert_eq!(
+        d.state.composer.text(),
+        "burst alpha\nburst beta\nburst gamma"
+    );
+    d.state.clock += std::time::Duration::from_millis(10);
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    assert_eq!(
+        d.kernel.inputs,
+        vec!["burst alpha\nburst beta\nburst gamma".to_string()]
+    );
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn typing_is_never_folded_and_its_enter_submits() {
+    let root = tempfile::tempdir().unwrap();
+    let mut d = driver("");
+    d.state.state_root = Some(root.path().to_path_buf());
+    console_records(
+        &mut d,
+        "one\ntwo\nthree\nfour\nfive",
+        std::time::Duration::from_millis(40),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "one\ntwo\nthree\nfour\nfive");
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    assert_eq!(
+        d.kernel.inputs,
+        vec!["one\ntwo\nthree\nfour\nfive".to_string()]
+    );
+    assert!(!root.path().join("pastes").exists());
+
+    console_records(&mut d, "abc", std::time::Duration::from_millis(20));
+    settle_burst(&mut d);
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    assert_eq!(
+        d.kernel.inputs,
+        vec!["one\ntwo\nthree\nfour\nfive".to_string(), "abc".to_string()]
+    );
 }
 
 #[test]

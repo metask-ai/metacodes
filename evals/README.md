@@ -98,8 +98,8 @@ context，权限会改变动作空间，sandbox 会改变失败模式，trace �
 ### 迁移 PR 的必测项
 
 `zig build test:affected` 和 PR 的 **Change scope** 使用同一份差异选择离线测试。
-改核心循环会运行 `test:eval` 的确定性回归和本地模拟模型测试。只改终端界面组件
-（`apps/cli/src/repl/tui/`）或 CLI 包内测试时，仍测产品运行和终端交互。完整的
+改核心循环会运行 `test:eval` 的确定性回归和本地模拟模型测试。只改 CLI 包内测试时，
+仍测产品运行和终端交互。完整的
 `zig build test`、带 `migration` 标签的 PR 和 main 的夜间检查都运行全套离线评测。
 
 按需进行真模型对照时，先取得本次调用授权，并约定模型、题集、次数和预算。
@@ -239,6 +239,33 @@ checkpoint 必须列出同一组尝试；任何断裂都在下一个付费 rollo
 `scripts/eval/chained_memory_smoke.py`（`zig build test` 接线，loopback provider，零付费）用真实
 二进制、真实 E2E harness、TinyKG daemon 和 journal 证明第 1 次写的 lesson 进了第 2 次的请求，
 且去掉固定 domain 后进不去。
+
+#### 原生 E2E harness：单段场景能跑，多段场景暂停
+
+内置交互界面删除后，原生 E2E harness（`tests/e2e/run_e2e.sh`、`tests/e2e/lib.sh`）把一个场景
+整段作为一次 headless `-p` 跑完，评测参数（`--host-check`、`--check-gate*`、`--learning-turn*`
+等）照旧由 arm 的 wrapper 加在 `-p` 前面，预算照旧经 `METACODES_EVAL_METADATA_FD` 封入。
+用 `---` 分成多段的场景需要 `-p --session` 接上前一段的对话，还需要一条跨进程的评测通道
+（metadata fd 只能读一次、事件 fd 必须为空、invocation 每个进程从 0 起、预算只在进程内累计），
+这两样都还没有，所以暂停：`lib.sh` 在启动二进制之前拒绝，退出码 92，`<场景>.log` 写
+`multi-segment scenarios need -p --session to resume and a cross-process eval channel; not yet supported`，
+导入记成无效 rollout（`nonzero_exit:92`），不算模型失败；`run-paired`、`run-multi-arm`、
+`run-chained` 和 plugin-v1 的付费 pair 在第一次付费 rollout 之前就拒绝选中的多段任务。
+
+| 套件 | 现在能跑 | 暂停（多段） |
+|------|----------|--------------|
+| `core-e2e` | `00_smoke`、`12_deny_rule` | `02_html_game`、`04_modify_feature`、`13_perm_interactive`、`20_subagent_explore` |
+| `agentdef-release` | `43_agentdef_effort` | `40_agentdef_background`、`41_agentdef_memory`、`42_agentdef_isolation`、`44_agentdef_mcp` |
+| `long-horizon-calibration` | — | `80_lh_contract_recovery` |
+| `long-horizon-control-plane` | — | `80_lh_contract_recovery`、`81_lh_dependency_replan`、`82_lh_lexical_evolution` |
+| `long-horizon-repository-pk` | — | `83_repo_posix_hup_drain`、`84_repo_windows_lock_liveness`、`85_repo_skill_catalog_identity` |
+| `delivery-cadence-v1` | 除 `02_html_game` 外的 4 个 | `02_html_game` |
+| `plugin-v1/coding-suite`（plugin-v1 付费 pair） | `00_smoke` | `02_html_game`、`04_modify_feature`；pair 的计划含这两个，整体暂停 |
+| `check-gate-v1`、`check-gate-v2`、`check-gate-v3`、`test-integrity-v1`、`test-integrity-v1-traps`、`kg-lexical-bridge`、`websearch-concurrency` | 全部 | — |
+
+三臂长程实验（§5.1）的两个套件全是多段场景，`run-multi-arm` 整体暂停。在 `-p` 下，一次 Run
+里需要询问的权限一律拒绝（`ANSWERS=` 预置的应答除外）；provider 失败时进程以非 0 退出，rollout
+记成无效。
 
 ### 5.1 三臂长程机制实验（分级合同 v2）
 

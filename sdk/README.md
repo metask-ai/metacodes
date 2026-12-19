@@ -192,6 +192,12 @@ its terminal `run_state`: category, the upstream's code and type passed through
 verbatim, a redacted displayable message, HTTP status, request id and retry
 guidance (`unknown` when it cannot be determined). The SDKs do not interpret the
 code; deciding "ask for funds" or "reauthenticate" from it is the Host's.
+A Run whose Session's route leaves out some of the `set_run_policy`
+`request_overrides` (Anthropic Messages takes none of `temperature`, `top_p`,
+`prompt_cache_key`, `parallel_tool_calls` and `response_format`; Bedrock
+Converse has no `response_format`) delivers one `request_overrides_unsent`
+event, `{"fields","protocol","message"}`, before its first request, and only
+when that set changed since the Session last reported it.
 Every model request is sent once more by itself when its stream broke off
 without an answer (a stall, a dropped connection, a stream that ended before
 its stop reason) and no tool call had started (#461);
@@ -249,7 +255,10 @@ lead's pending spawns name.
 `SessionHostConfigV1.protocol_kind_code` is provider-scoped: zero preserves the
 provider default, while OpenAI may explicitly select
 `OPENAI_PROTOCOL_RESPONSES`. Pair it with `provider_kind_code`, the full endpoint
-override in `base_url`, and the Session model; no URL/model inference occurs.
+override in `base_url`, and the Session model; no URL/model inference occurs,
+and a `base_url` ending in another protocol's endpoint path (`OPENAI_PROTOCOL_RESPONSES`
+with `…/chat/completions`, Anthropic with `…/responses`) is refused as
+`INVALID_ARGUMENT` by create, restore and `set_route`.
 Hosts that load a library at run time (Python `ctypes`, Node FFI, JNA, .NET
 P/Invoke) use the bundle's shared library (`lib/libmetask_agentcore.so`,
 `.dylib`, or `metask_agentcore.dll`) and resolve `metask_agentcore_get_api`;

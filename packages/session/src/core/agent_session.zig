@@ -1073,6 +1073,13 @@ pub const EventSink = struct {
     ctx: *anyopaque,
     /// The callback is synchronous. Returning false is fatal for this Session.
     emit: *const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, event: CoreEvent) bool,
+    unsent_overrides: ?*const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, unsent: UnsentOverrides) bool = null,
+};
+
+pub const UnsentOverrides = struct {
+    fields: @import("metacodes-ai").api.request_overrides.OverrideFields,
+    kind: types.ProviderKind,
+    openai_protocol: types.OpenAIProtocol,
 };
 
 pub const SessionEventSink = struct {
@@ -1923,6 +1930,7 @@ pub const AdmittedRun = struct {
             _ = self.session.poisonRun();
             return err;
         };
+        self.session.announceUnsentOverrides();
         const policy = if (self.constraints.policy) |policy| policy.* else self.session.run_policy.policy;
         const evidence = RunExecutionEvidence{
             .execution_policy = self.constraints.execution_policy,
@@ -2164,6 +2172,7 @@ pub const AgentSession = struct {
     compact_abort_signal: AbortSignal,
     shell_abort_signal: AbortSignal,
     active_sink: ?EventSink = null,
+    reported_unsent_overrides: @import("metacodes-ai").api.request_overrides.OverrideFields = .{},
     session_event_sink: ?SessionEventSink = null,
     host_pending_input: ?HostPendingInputProbe = null,
     /// Run-scoped candidate-response boundary (issue #34).
@@ -3985,6 +3994,33 @@ pub const AgentSession = struct {
         self.last_prompt_manifest = owned;
     }
 
+    pub fn unsentOverrides(self: *AgentSession) UnsentOverrides {
+        const provider = self.provider.provider();
+        return .{
+            .fields = provider.unsentOverrides(providerOverrides(self.request_overrides)),
+            .kind = self.provider.kind(),
+            .openai_protocol = self.openai_protocol,
+        };
+    }
+
+    fn announceUnsentOverrides(self: *AgentSession) void {
+        const unsent = self.unsentOverrides();
+        if (unsent.fields.eql(self.reported_unsent_overrides)) return;
+        self.reported_unsent_overrides = unsent.fields;
+        if (unsent.fields.isEmpty()) return;
+        self.callback_mutex.lock();
+        defer self.callback_mutex.unlock();
+        self.mutex.lock();
+        const already_failed = self.callback_failed;
+        const run_id = self.active_run_id;
+        const sink = self.active_sink;
+        self.mutex.unlock();
+        if (already_failed or run_id == 0) return;
+        const active = sink orelse return;
+        const deliver = active.unsent_overrides orelse return;
+        if (!deliver(active.ctx, self.session_id, run_id, unsent)) self.noteCallbackFailure();
+    }
+
     pub fn compact(
         self: *AgentSession,
         operation_id: u64,
@@ -4834,6 +4870,7 @@ pub const AgentSession = struct {
             _ = self.poisonRun();
             return err;
         };
+        self.announceUnsentOverrides();
 
         const policy = if (constraints.policy) |policy| policy.* else self.run_policy.policy;
         const kg_recall: ?[]u8 = switch (input) {

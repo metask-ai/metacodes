@@ -271,8 +271,6 @@ To be asked again, run `metacodes terminal-setup --ask-again`: it deletes
 
 `METACODES_NO_TERMINAL_SETUP_OFFER` (any value) turns the question off and
 changes nothing else: the footer hint and `/terminal-setup` work as before.
-`metacodes-tui` sets it for the built-in interface when it hands back a
-session that `metacodes` handed to it, because `metacodes` has asked by then.
 
 ## Other terminals
 
@@ -292,7 +290,7 @@ keys: set `extended-keys on` (see [tmux](#tmux) below). metacodes reads both
 forms tmux sends them in, its default `ESC [27;2;13~` and the CSI u form
 `ESC [13;2u` of `extended-keys-format csi-u`. metacodes cannot see that
 setting, so inside tmux the footer says `ctrl + j for newline` even when tmux
-forwards the keys; the default interface changes it to `shift + ⏎ for newline`
+forwards the keys; `metacodes-tui` changes it to `shift + ⏎ for newline`
 once a Shift+Enter arrives. Ctrl+J needs none of this: tmux passes it on as it
 is.
 
@@ -330,12 +328,11 @@ in a VS Code window on another machine whatever system metacodes runs on
 cannot be seen from here), with `METACODES_NO_PROBE` set, without a state
 directory, and in `metacodes-tui` started on its own, without `metacodes`.
 
-Both interfaces start from the same answer and only ever move it to
-`shift + ⏎`. The default interface also does so once a Shift+Enter key arrives
-and, on Windows, from the start in Windows Terminal outside VS Code and SSH;
-until the first message it shows a line above the input box with the key and
-what would make Shift+Enter work. The built-in interface (`--zig-tui`) does so
-on a Windows console whose key records type text.
+`metacodes-tui` starts from that answer and only ever moves it to
+`shift + ⏎`: once a Shift+Enter key arrives and, on Windows, from the start
+in Windows Terminal outside VS Code and SSH; until the first message it shows
+a line above the input box with the key and what would make Shift+Enter
+work.
 
 `metacodes terminal-setup --newline-state` prints the part of that answer the
 terminal's settings give, as one word, and changes nothing. The keyboard
@@ -363,28 +360,24 @@ asks `metacodes terminal-setup --newline-state` again.
 
 ## Selecting text with the mouse
 
-What follows describes the built-in interface (`--zig-tui`), up to [the
-default interface](#the-default-interface), which reports the mouse unless
-it is told not to, on Windows too.
+The terminal interface (`metacodes-tui`) draws on the terminal's alternate
+screen and keeps the conversation itself, so the terminal has no scrollback
+of it. It reports the mouse unless `config.json` says `"mouse": false`,
+`METACODES_NO_MOUSE` is set (to any value, even `0`) or it runs inside GNU
+screen. The wheel scrolls the conversation a line per notch, and when the
+left button is released after a drag, metacodes copies the text under the
+drag through OSC 52 (and `pbcopy` in a local macOS session; in a local
+Windows session the text also goes to the Windows clipboard). In a local
+Linux session it sends OSC 52 and then hands the text to `wl-copy` when
+`WAYLAND_DISPLAY` is set, then to `xclip -selection clipboard` and
+`xsel --clipboard --input` when `DISPLAY` is set, stopping at the first that
+succeeds; the prompt then says `✓ Copied 2,207 chars`. Over SSH it runs none
+of them. PageUp and PageDown scroll the conversation a screen at a time, with
+the mouse on or off.
 
-The built-in interface leaves the mouse to the terminal: the wheel scrolls the terminal's
-scrollback and the terminal's own selection works without a key held. With
-`"mouse": true` in `<state root>/config.json` (read when metacodes starts),
-dragging over text copies it through metacodes instead: on macOS and Linux
-the interactive TUI turns on mouse reporting (`ESC [?1002h`, `ESC [?1006h`)
-while it reads keys, and when the left button is released, metacodes copies
-the text under the drag through OSC 52 (and `pbcopy` in a local macOS
-session). In the built-in interface it stays off on Windows and inside GNU screen, and when
-`METACODES_NO_MOUSE` is set (to any value, even `0`), whatever
-`config.json` says.
-
-While it is on, the terminal hands the mouse to metacodes:
-
-- The wheel does not scroll the terminal's scrollback, at the prompt or
-  during a reply. In the transcript viewer (`/transcript`) it scrolls the
-  transcript.
-- The terminal's own selection, with its own copy and context menu, needs the
-  key that makes the terminal skip mouse reporting:
+While it reports the mouse, the terminal's own selection, with its own copy
+and context menu, needs the key that makes the terminal skip mouse
+reporting:
 
 | Terminal | Select text while metacodes runs |
 | --- | --- |
@@ -415,16 +408,7 @@ shorter one on the same row: `✓ Sent 2,207 chars`, then `✓ 2,207 chars`
 (`! tmux: set-clipboard on`, then `! set-clipboard on`), cut to the width
 as a last resort.
 
-### The default interface
-
-The default interface (`metacodes-tui`) draws on the terminal's alternate
-screen and keeps the conversation itself, so the terminal has no scrollback
-of it. It reports the mouse unless `config.json` says `"mouse": false`,
-`METACODES_NO_MOUSE` is set or it runs inside GNU screen. The wheel scrolls
-the conversation a line per notch, and releasing a left-button drag copies
-the text under it as described above; in a local Windows session the text
-also goes to the Windows clipboard. PageUp and PageDown scroll the
-conversation a screen at a time, with the mouse on or off.
+### On Windows
 
 On Windows the console reports the mouse, not escape sequences. While the
 interface owns the console it turns the console's mouse input on
@@ -468,11 +452,7 @@ set -as terminal-features 'xterm*:hyperlinks'
   drops OSC 8 links without it.
 
 metacodes turns the keyboard protocol on inside tmux without asking (tmux
-would answer for itself, not for the terminal outside it). tmux takes Ctrl+B
-as its prefix, so the built-in interface's (`--zig-tui`) hint to run an
-agent in the background says `ctrl+b ctrl+b`: the first Ctrl+B goes to tmux,
-the second reaches metacodes. The default interface does not run agents in
-the background yet and shows no such hint.
+would answer for itself, not for the terminal outside it).
 
 ### GNU screen
 
@@ -518,9 +498,10 @@ reaches your clipboard only through OSC 52 (see above).
 
 Ctrl+Z stops metacodes the way it stops other programs started from a shell:
 metacodes first hands the terminal back (bracketed paste, the keyboard
-protocol and mouse reporting off, the usual line editing back), and `fg`
-brings it back with its modes on again and its prompt drawn again. On Windows
-Ctrl+Z does nothing.
+protocol and mouse reporting off, the usual line editing back, and the
+window title the terminal had before metacodes started), and `fg` brings it
+back with its modes on again, its own title and its prompt drawn again. A
+`kill -TSTP` from outside does the same. On Windows Ctrl+Z does nothing.
 
 With `TERM=dumb`, as in Emacs's `M-x shell`, metacodes draws no interface: it
 reads a line at a time behind a `> ` prompt, as when its input is a pipe, and

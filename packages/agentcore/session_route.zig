@@ -6,6 +6,7 @@ const host_path = @import("host_path.zig");
 const agent_session = @import("metacodes-session").core.agent_session;
 const types = @import("metacodes-ai").types;
 const custom_admin = @import("metacodes-ai").provider.custom_admin;
+const provider_factory = @import("metacodes-ai").api.provider_factory;
 const AuthScheme = @import("metacodes-ai").provider.credential.AuthScheme;
 pub const Dialect = @import("metacodes-ai").provider.vendor.Declaration;
 
@@ -70,6 +71,66 @@ pub fn parseAuthScheme(text: []const u8) ?AuthScheme {
 
 pub fn parseRoute(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!RouteRequest {
     return provider.parse(RouteRequest, arena, request_json, failure);
+}
+
+pub const WipingAllocator = struct {
+    backing: std.mem.Allocator,
+
+    pub fn init(backing: std.mem.Allocator) WipingAllocator {
+        return .{ .backing = backing };
+    }
+
+    pub fn allocator(self: *WipingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len < memory.len) return false;
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
+        std.crypto.secureZero(u8, memory);
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+pub fn initArena(wiping: *WipingAllocator, backing: std.mem.Allocator) std.heap.ArenaAllocator {
+    wiping.* = WipingAllocator.init(backing);
+    return std.heap.ArenaAllocator.init(wiping.allocator());
+}
+
+pub const EndpointProtocol = provider_factory.EndpointProtocol;
+
+pub const ProtocolMismatch = struct {
+    found: provider_factory.ProtocolMismatch,
+
+    pub fn message(self: ProtocolMismatch) []const u8 {
+        return self.found.message("provider_kind_code and protocol_kind_code");
+    }
+};
+
+pub fn protocolMismatch(kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol, base_url: []const u8) ?ProtocolMismatch {
+    return .{ .found = provider_factory.protocolMismatch(kind, openai_protocol, base_url) orelse return null };
+}
+
+pub fn refuseProtocolMismatch(failure: *Failure, mismatch: ProtocolMismatch, base_url: []const u8) Error {
+    return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, mismatch.message(), "invalid_base_url", &.{
+        .{ .key = "base_url", .value = base_url },
+        .{ .key = "problem", .value = "protocol_mismatch" },
+    });
 }
 
 pub fn webSearchBackend(

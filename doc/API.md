@@ -110,6 +110,15 @@ The kernel and the CLI accept `full_access` and `full-access` too, for
 `bypassPermissions`; see
 [AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
 
+An AgentCore Session's `base_url` (Python `base_url=`, Node `baseUrl`,
+`SessionHostConfigV1.base_url`, `set_route`) is the full endpoint and is
+never used to pick the protocol. A `base_url` whose path ends in another
+protocol's endpoint than the one the provider and OpenAI protocol select,
+such as OpenAI Responses with `…/v1/chat/completions`, is refused as
+`INVALID_ARGUMENT` before any request is sent; one without an endpoint path,
+such as `…/v1`, is used as given
+([Provider protocol selection](AGENTCORE_BINARY_ABI.md#provider-protocol-selection)).
+
 Beyond the endpoints and access rules of
 [Web and daemon HTTP surface](#web-and-daemon-http-surface), there is no
 general HTTP service API promise yet. The Web and daemon hosts are product
@@ -151,6 +160,14 @@ the Host a closing notice (`background_host_calls_closing`) before it joins the
 job threads. The wire rules, the notice's thread, and the one exception (a
 rejected notice does not fail `destroy`) are in
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md), the sub-agents section.
+Revision 36 also adds the `request_overrides_unsent` event: before a Run's
+first request, when the set changed, it names the `set_run_policy`
+`request_overrides` (`temperature`, `top_p`, `prompt_cache_key`,
+`parallel_tool_calls`, `response_format`) the Session's route leaves out, with
+the route's `protocol` and a displayable `message`; Anthropic Messages leaves
+out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
+`parallel_tool_calls` among others (the run policy section of
+[doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
 AgentCore ABI revision 36 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
@@ -341,15 +358,15 @@ normative model; the entry points are:
 | `--preset <name>` / `METACODES_PRESET` | a named setup from `config.json` `presets` (#489; [LOCAL_CONFIG.md](LOCAL_CONFIG.md#presets)), applied as the flags naming its route would: `--model`, `--channel` and `--reasoning-effort` replace one field for that run, `--provider`/`--offer` set it aside, nothing is written back. Below a preset named at start comes the one `directory_presets` remembers for the working directory (its git worktree root, else the directory), then the `/model` default. A name `config.json` does not define stops `-p` and `serve` with exit 2, listing the presets; the TUI starts without it and says so under its banner. With `"global_default": false` in `config.json` nothing below the directory's preset applies (the `/model` default, a Metask sign-in, `.env`'s choice; `--api-key` still does): in a directory that remembers none the TUI opens without a model, and `-p` and `serve` stop with exit 2 before any request |
 | `<state root>/.env` | the install's local configuration ([LOCAL_CONFIG.md](LOCAL_CONFIG.md)), read once at start and never `setenv`: a layer below the process environment for the names it may set — every registered profile's `env_aliases`, the variables `config.json` names (`providers.<id>.credentials[].env`, `provider_catalogs.<id>.credential_env`), `METACODES_PROVIDER`, `METACODES_MODEL`, `METACODES_PRESET`; a provider's aliases are read from it only when the environment sets none of them. Request addresses (`METACODES_BASE_URL`, `METASK_GATEWAY_URL`, `METASK_SITE_URL`, `METACODES_KEY_CHECK_URL`, `METACODES_KG_URL`, any `*_URL`) are refused; other names are ignored with one warning listing them. Its `METACODES_PRESET`, else its `METACODES_PROVIDER` (else the one provider whose key it holds), applies only when no flag or environment variable names a provider or a preset, the working directory remembers no preset, no `global_selection` is stored and no Metask sign-in exists (`--api-key`, `METASK_API_KEY`, a key or older sign-in in `auth.json`, the Metask session `oauth/metask.json`); keys of several providers and no name choose none, and the run lists them. A `.env` anywhere else, the working directory included, is never read. `metacodes install` writes `<state root>/.env.example` on every install and upgrade and never touches `.env` |
 | no credential at all | the interactive TUI opens without a model (#484): its banner reads `not set — /login, or configure .env`; a prompt, `/retry`, `/edit <n>`, `/init`, `/commit`, `/review` and a Skill are refused with a note before any request is assembled (in `metacodes-tui`, `/btw`, `/recap` and `/edit` are plain text and are refused the same way); nothing is probed; no session directory is made until a route binds (`/model`, `/login`). A Metask sign-in in `auth.json` older than #527 with no key and model chosen opens it the same way, and so does a provider named by `--provider`, `--offer`, `METACODES_PROVIDER`, a preset or `.env` that has no credential: the note names that provider's variables, and no other provider is used in its place (#485). `-p`, `-`, `serve` and a REPL whose input is a pipe exit non-zero with the sign-in hint (or the named provider's help) instead. The banner names where a bound route's credential came from (`· Metask`, `· from .env`, `· from shell`, `· saved key`, `· signed in`, `· --api-key`) |
-| Metask credential, no chosen model | a start that uses the Metask session or names Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`'s provider) with no `--model`, `METACODES_MODEL`, `.env` `METACODES_MODEL`, `auth.json` `selected_model` or stored `global_selection` binds none of the compiled Claude entries (#1276). After the credential resolves it lists the models of that credential's gateway (`GET <gateway>/v1/models`, where the start's requests go: the session's gateway with the session token, or the Metask address `--base-url` routes to, with the session token or the key), within one 5 s deadline for the whole list, pages included (a name lookup that hangs ends at the deadline too, #1285); the list is kept on this machine (`<state root>/cache/models/`, never the credential), and with no answer the copy kept from an earlier start is used. A chosen model is never replaced by the list, and a Metask sign-in with no chosen model never binds a model from list order: the interactive TUI opens unbound (its banner reads `not set — /model chooses one`), and on a terminal the first-start chooser asks for a model once (`/login metask` chooses at once); a headless start (`-p`, `-`, `serve`, teammates, a REPL whose input is a pipe) exits 2 before any request with `error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.` `METACODES_NO_PROBE` skips the request and uses only the kept copy. Scope boundary: this changes only the sign-in flow. The Metask API key route (`--api-key`, or `METASK_API_KEY` alone) is unchanged: with no model it still binds the first listed model, as before. A start that names the `anthropic` alias rather than `metask` (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model keeps the earlier behavior: it binds the first compiled entry, `claude-opus-4-6`, and lists nothing |
+| Metask credential, no chosen model | a start that uses the Metask session or names Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`'s provider) with no `--model`, `METACODES_MODEL`, `.env` `METACODES_MODEL`, `auth.json` `selected_model` or stored `global_selection` binds none of the compiled Claude entries (#1276). After the credential resolves it lists the models of that credential's gateway (`GET <gateway>/v1/models`, where the start's requests go: the session's gateway with the session token, or the Metask address `--base-url` routes to, with the session token or the key), within one 5 s deadline for the whole list, pages included (a name lookup that hangs ends at the deadline too, #1285); the list is kept on this machine (`<state root>/cache/models/`, never the credential), and with no answer the copy kept from an earlier start is used. A chosen model is never replaced by the list. A Metask sign-in with no chosen model starts on a DeepSeek model from the list: `deepseek-v4-pro` when the gateway lists it, otherwise the first listed model whose id starts with `deepseek` in any ASCII case (`DeepSeek-V3.2` counts; `deepseek-v4-pro` itself is matched exactly). The start says so once: the TUI shows, and a headless start prints on stderr, `No model was chosen; started on <model>. /model chooses another.` That model is not saved as the chosen model, so the next such start takes it from the list again. When the list has no DeepSeek model, or there is no list, the interactive TUI opens unbound (its banner reads `not set — /model chooses one`), and on a terminal the first-start chooser asks for a model once (`/login metask` chooses at once); a headless start (`-p`, `-`, `serve`, teammates, a REPL whose input is a pipe) exits 2 before any turn with `error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.` `METACODES_NO_PROBE` skips the request and uses only the kept copy. Scope boundary: this changes only the sign-in flow. The Metask API key route (`--api-key`, or `METASK_API_KEY` alone) is unchanged: with no model it still binds the first listed model, as before. A start that names the `anthropic` alias rather than `metask` (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model keeps the earlier behavior: it binds the first compiled entry, `claude-opus-4-6`, and lists nothing |
 | stored default without a credential | a `global_selection` whose provider has no credential (a Metask one: no Metask session, no Metask key and no key in `auth.json`; a stored Metask route the session authenticates runs at the session's gateway, never at the compiled endpoint with the session's token, #527) is passed over for the levels below it, with one notice: `The default model, <provider> · <model>, has no key or sign-in; this session uses <model> · <origin>.` (under the TUI's banner, else on stderr) (#485) |
 | Metask session, chosen model | a start on the Metask session with a chosen model (`--model`, `METACODES_MODEL`, `--provider metask --model`, `.env` `METACODES_MODEL` or `auth.json` `selected_model`) binds it from the gateway's `GET <gateway>/v1/models` list (#1559), read once at start and handed to the session, so the start makes no second listing. A chosen model is listed even with `METACODES_NO_PROBE` set, as the session's own listing was before; only when the gateway does not answer with a model list does it bind from the list kept on this machine, and with neither it keeps the compiled route. The route is the wire the list offers the model on: a model whose entry offers only `capabilities.endpoints.chat_completions` (its `messages` endpoint `false`, absent or not a boolean) binds `openai_chat` at `<gateway>/v1/chat/completions` and never `/v1/messages`; a model the list offers on both wires keeps Messages; an entry that declares neither keeps Messages as before. The AgentCore offer list (`offers` without `refresh`) answers a cold process with the list kept for the signed-in gateway, so a TUI start picks the same wire without asking the gateway. When that kept list is older than the gateway and a turn sent to Messages is answered `unsupported_endpoint`, AgentCore lists the gateway once and, if the current list offers the model on Chat Completions only, sends the turn once more to `<gateway>/v1/chat/completions` and keeps the session there (#1571); otherwise the turn ends with the refusal. The API-key route is unchanged: it lists Messages models only, and a gateway answer `unsupported_endpoint` to a request sent to Messages ends `-p` with `Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions`; a refused request that already went to Chat Completions (`--openai-protocol chat_completions`) gets no such line (#1572) |
 | `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask (one on a model the Metask gateway serves is found in the copy of its list kept on this machine, else in the list it serves, before the session is revoked), deletes the copy of the session's model list kept on this machine, and prints one line (`Logged out of Metask.`, or `Not signed in to Metask.` when nothing was stored) with a `warning:` line only when the revocation failed or timed out, a stored default could not be checked, or a `METASK_API_KEY` left in the shell or `.env` still signs a start in (named, never printed, never removed); a symlinked `auth.json` is followed (its target is removed, then the link; a dangling link is removed alone on POSIX, and refused on Windows, where a link target cannot be read, so nothing is removed), and a link to anything other than a regular file, or a target that cannot be reached, refuses the logout before the session is revoked, so nothing is removed and the session stays as it was; `logout --provider <id>` prints `Logged out of <label>.` only when everything it held was removed. For an id not defined here, when something stayed it prints only the `warning:` line for what is left and exits 1; for a defined provider the same failure is `Logout failed: the stored key could not be removed` (or `Logout failed: the stored sign-in could not be removed`) and exits 1. The warning lines it can print: `<label> could not revoke it; it stays valid there until it expires.`, `<label> did not answer the revocation in time; it may stay valid there until it expires.`, `the key still works on <label> until you delete it there: <url>`, `<id> is not defined here, so its login was not revoked at the server.`, `the stored key for <id> could not be removed: <path>`, `the stored login for <id> could not be removed: <path>`, and for Metask `the stored default could not be checked (<error>)`. `logout --provider metask` is the same (#499) |
 | `--channel <id>` | narrow to one endpoint/region/plan/account binding |
 | `--offer <offer-id>` | pin one exact reproducible route |
 | `--base-url <url>` | validated against the selected profile and route policy before any request URL is built; on an Anthropic Messages route a trailing `/v1` is dropped before `/v1/messages` (`<url>/v1` and `<url>` both send to `<url>/v1/messages`), as it is for a `base_url` in `config.json` |
-| `--openai-protocol <p>`, `METACODES_OPENAI_PROTOCOL` | on a provider whose route is not an OpenAI one (Anthropic Messages, Gemini, Bedrock Converse), moves the start to that provider's OpenAI route, the one of that protocol first, and says so in one line: `note: the OpenAI protocol <p> moves <provider> from its <wire> route to its OpenAI route: <endpoint>`. A provider with no OpenAI route, or a `--channel` or `--offer` that names its other route, exits 2 before any request, saying why. Metask keeps its own rule (Chat Completions at its gateway; `responses` exits 2) |
-| `--response-format <fmt>` | sent on OpenAI Chat Completions and Responses (and as Gemini's `response_mime_type`). Anthropic Messages has no such field: on a Messages route the request goes without it and the session warns once: `warning: --response-format <fmt> is not sent: Anthropic Messages has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).` |
+| `--openai-protocol <p>`, `METACODES_OPENAI_PROTOCOL` | on a provider whose route is not an OpenAI one (Anthropic Messages, Gemini, Bedrock Converse), moves the start to that provider's OpenAI route, the one of that protocol first, and says so in one line: `note: the OpenAI protocol <p> moves <provider> from its <wire> route to its OpenAI route: <endpoint>`. A provider with no OpenAI route, or a `--channel` or `--offer` that names its other route, exits 2 before any request, saying why. A start with no `--provider` (the model name picks the wire, `--base-url` is the full endpoint) has no OpenAI route to move to either: unless the model name picks OpenAI, it exits 2 before any request with the same line, naming the endpoint: `error: the OpenAI protocol <p> (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and <endpoint> has none: its route speaks <wire>. ...`. Metask keeps its own rule (Chat Completions at its gateway; `responses` exits 2) |
+| `--response-format <fmt>` | sent on OpenAI Chat Completions and Responses (and as Gemini's `response_mime_type`). Anthropic Messages and Bedrock Converse have no such field: on such a route the request goes without it and the session warns once: `warning: --response-format <fmt> is not sent: <Anthropic Messages or Bedrock Converse> has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).` |
 | `--check-providers` | validate the configuration and print every route it produces, then exit; no credential is resolved and no request URL is built |
 | `METACODES_LOGIN_CALLBACK_TIMEOUT_MS` | how long `metacodes login`'s browser sign-in and `metacodes mcp login` wait for the browser to come back (default 600000, ten minutes; `0` waits without a limit); then they exit 1 and store nothing, and `metacodes login` names the device-code sign-in (#722, #740) |
 | `METACODES_STREAM_IDLE_TIMEOUT_MS` | stream liveness, **head phase**: a request whose connection stays open but delivers no byte before the response head for this long (default 120000; 0 disables liveness monitoring entirely) is shut down by the client's monitor and retried as a transient network error. Nothing in a blocked socket read notices an abort flag; this is what turns a silent gateway or proxy into a bounded failure instead of a frozen session. Progress is measured per SSE line, not per parsed event: a tool call's `input_json_delta` frames and unknown events keep the request alive, but keepalive lines (`event: ping`, `data: {"type":"ping"}`, `:` comments) do not — they prove the gateway connection is up, not that the model is producing (2026-09-23: a gateway pinged every 15 s for 55 minutes over an upstream that produced nothing) |
@@ -438,7 +455,11 @@ that says so, with the model and reasoning level of a session running on it:
 Keep this sign-in (selected; Esc also keeps it), Sign in again, or Sign out (as
 `/logout`); `--reauth` goes straight to signing in again (#1053). After
 Metask refused the sign-in in this session, or the session started without
-it, the step says so and *Sign in again* is selected.
+it, the step says so and *Sign in again* is selected. While the sign-in has
+no model chosen yet (and the session is unbound for that reason), the step
+says so and replaces *Keep this sign-in* with *Choose a model* (selected),
+which opens the stored-session model chooser; Esc closes the panel without
+changing the state.
 `/login <id> [--device-code] [--no-browser] [--client-id <client>]` starts
 another provider's sign-in directly; it
 runs the kernel OAuth flow on a worker thread (`Esc` cancels it) and stores
@@ -517,11 +538,15 @@ uses the same session interface with its terminal input queue.
   prompt and `!cmd` submission; `/mode` alone reports the mode in force and
   changes nothing. Web/daemon reach them via `POST /command`
   (queued to the driver thread; result arrives as a `command_result` journal
-  event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`, …) are terminal-rendered; web/daemon report them as unsupported.
-  There is no vim editing mode: `/vim` is not a verb, so web/daemon answer it
-  as an unsupported command (`CommandUnsupported`) and change nothing.
-  `/theme` is answered the same way and saves no theme: the colors of a
-  terminal interface follow its background.
+  event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`, …) are terminal-rendered; web/daemon report them as unsupported (`CommandUnsupported`), and so is a Skill.
+  A line whose name `metacodes-tui` does not register and no Skill has
+  (`/vim`, `/theme`, `/kg`, `/cost`, a typo) goes to the model as typed, as
+  in the TUI: its `command_result` is `ok`, names it, and has the TUI's note
+  as `message` (`/vim is not a registered command or skill, so it was sent as
+  a message.`). A line whose name is not a command name
+  (`/usr/local/bin/tool`) is a plain prompt. There is no vim editing mode, and
+  `/theme` saves no theme: the colors of a terminal interface follow its
+  background.
   `/add-dir` takes an existing directory (a relative path is read from the
   session's working directory) and records its absolute path; a missing path
   or a file is refused with `FileNotFound` or `NotDir`.
@@ -855,40 +880,29 @@ setup has something to add (Apple Terminal, a local VS Code build);
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup
 ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#turning-the-keyboard-protocol-off)).
-The built-in interface (`--zig-tui`) leaves the mouse to the terminal unless
-`<state root>/config.json` says `"mouse": true` (a missing key, `false` or a
-value that is not a boolean leaves it there). With it, on macOS and Linux the
-TUI reports the mouse (`ESC[?1002h`, `ESC[?1006h`) while it reads keys, so
-dragging with the left button copies the text under the drag when the button
-is released: the TUI sends it as OSC 52 and, in a local session on macOS,
-also to `pbcopy`. The prompt then shows, right-aligned above the input box,
+The terminal interface (`metacodes-tui`) draws on the alternate screen and
+reports the mouse unless `<state root>/config.json` says `"mouse": false`,
+`METACODES_NO_MOUSE` is set (any value) or it runs inside GNU screen: the
+wheel scrolls the conversation and dragging with the left button copies the
+text under the drag when the button is released. It sends the text as OSC 52
+and, in a local session on macOS, also to `pbcopy`, then shows
 `✓ Copied <n> chars` in the accent color when `pbcopy` took it (in a local
-Windows session `metacodes-tui` shows it whenever it puts the text in the
-Windows clipboard: a mouse drag, or Ctrl+Y on a login link),
+Windows session whenever it puts the text in the Windows clipboard: a mouse
+drag, or Ctrl+Y on a login link),
 `✓ Sent <n> chars to the terminal's clipboard` when OSC 52 was the only
 way, and, inside a tmux whose `set-clipboard` is not `on` (asked once at
 start with `tmux show-options -sv set-clipboard`), `! tmux did not pass it
 on: set-clipboard on` in the warning color. `<n>` counts characters with
 thousands separators (`1 char`, `2,207 chars`); the monochrome theme writes
-`+` for `✓`. `METACODES_NO_MOUSE` (any value) keeps mouse reporting
-and drag-to-copy off even then, and GNU screen never gets them. The TUI
-keeps a copy of the text it printed and asks the terminal for the cursor
-position (`ESC[6n`) to place it on the screen.
-Text that other programs printed may not match what the drag covered. While
-the mouse is reported, the wheel no longer scrolls the terminal's scrollback
-and the terminal's own selection needs its modifier key (Shift in most
-terminals, Option in iTerm2). Linux needs a terminal that accepts OSC 52.
-On Windows the built-in interface keeps the terminal's own selection.
-The default interface (`metacodes-tui`) draws on the alternate screen and
-reports the mouse unless `"mouse"` is `false`, `METACODES_NO_MOUSE` is set
-or it runs inside GNU screen: the wheel scrolls the conversation and a
-left-button drag copies. On Windows it does so through the console input
-mode (`ENABLE_MOUSE_INPUT` on, `ENABLE_QUICK_EDIT_MODE` off while it owns
-the console, the original mode back when it lends the console or ends), and
-a drag also copies to the Windows clipboard and, in a local session, a
-right-click pastes the Windows clipboard's text into the prompt as one
-paste; Windows Terminal selects for itself with Shift held
-([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-default-interface)).
+`+` for `✓`. While the mouse is reported, the terminal's own selection needs
+its modifier key (Shift in most terminals, Option in iTerm2). Linux needs a
+terminal that accepts OSC 52. On Windows it reports the mouse through the
+console input mode (`ENABLE_MOUSE_INPUT` on, `ENABLE_QUICK_EDIT_MODE` off
+while it owns the console, the original mode back when it lends the console
+or ends), and a drag also copies to the Windows clipboard and, in a local
+session, a right-click pastes the Windows clipboard's text into the prompt
+as one paste; Windows Terminal selects for itself with Shift held
+([TERMINAL_SETUP.md](TERMINAL_SETUP.md#on-windows)).
 `metacodes mcp add <name> <url> [--type http|sse] [--header <name>=<value>]... [--force] [--no-check]`,
 `metacodes mcp add <name> [--env <name>=<value>]... [--force] [--no-check] -- <command> [<arg>...]`
 and `metacodes mcp add-json <name> '<json>'` write a server into `mcpServers`
@@ -1006,31 +1020,68 @@ removable by running uninstall again), and 2 means a usage error.
   same arguments, the command name in `METACODES_INVOKED_COMMAND` and the
   newline key in `METACODES_TUI_NEWLINE` (what `metacodes terminal-setup
   --newline-state` prints; a value the variable already held is replaced).
-  `--zig-tui` (any position), `METACODES_TUI=zig` or a key passed on
-  `METACODES_API_KEY_FD` (which only the built-in interface reads) keeps the
-  built-in interface. On Windows `metacodes` gives the console its code page
-  back before the hand-over. `metacodes-tui --resume <id>` takes an id or id
-  prefix of a stored session of the working directory, by the rule
-  `metacodes --resume` uses (a prefix several sessions start with takes the newest), and stops with `error: no session matching
-  '<id>' in <dir> (/resume lists them)` when none matches. An argument `metacodes-tui` does not take (`--harnessmm`,
-  `--rsi`, `--plugin-dir`, `--verifier`, ...) hands the session
-  back: it prints `note: metacodes-tui does not take '<argument>'; using the
-  built-in interface` and starts the `metacodes` beside it with the same
-  arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` and
-  `METACODES_NO_TERMINAL_SETUP_OFFER=1` when `metacodes` handed it over,
-  which already offered the update and asked about terminal setup), whose
-  exit code it exits with. `METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR`
-  and `METACODES_LONG_HORIZON_ARM`, which only the built-in interface reads,
-  hand the session back the same way when set (even to an empty value), with
-  `note: metacodes-tui does not read <name>; using the built-in interface`.
+  On Windows `metacodes` gives the console its code page back before the
+  hand-over. An interactive start exits 2 instead when `metacodes-tui` is
+  missing beside `metacodes` (`error: an interactive session runs in <path>,
+  which is missing`, with a `Fix:` line that names reinstalling and
+  `scripts/install.sh --dev`) or cannot start (`error: cannot start <path>:
+  <reason>`); `-p`, `-`, `--resume-response`, `serve` and the subcommands do
+  not need it. The built-in interface was removed: `--zig-tui` (any
+  position, any mode) and, for an interactive start, `METACODES_TUI=zig`
+  exit 2 with an `error:` line and a `Fix:` line that names what to drop. An
+  interactive start also exits 2 before the hand-over, with `error: <flag>
+  is not taken by an interactive session; pass -p/--print to run headless`,
+  for a flag only a headless run, `serve` or a teammate takes:
+  `--prompt-cache-key`, `--parallel-tool-calls`, `--response-format`,
+  `--plugin-dir`, `--session`, `--record`, `--agent-teams`,
+  `--teammate-mode` and the evaluation and harness gates (`--harnessmm`,
+  `--no-harnessmm`, `--rsi`, `--no-rsi`, `--rsi-policy`,
+  `--delivery-cadence*`, `--no-progress-updates`,
+  `--progress-updates-observe`, `--host-check`, `--check-gate*`,
+  `--learning-turn*`, `--verifier*`, `--test-integrity*`). `--team-name`,
+  `--parent-session-id`, `--teammate-lease-id` and `--teammate-cwd` without
+  `--agent-name` exit 2 in every mode. `metacodes-tui --resume <id>` takes
+  an id or id prefix of a stored session of the working directory, by the
+  rule `metacodes --resume` uses (a prefix several sessions start with
+  takes the newest), and stops with `error: no session matching '<id>' in
+  <dir> (/resume lists them)` when none matches. `metacodes-tui` exits 2
+  on an argument it does not take (`error: unknown flag '<argument>' (use
+  --help to list supported flags)`), on an argument that is not UTF-8, and
+  when `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` or
+  `METACODES_LONG_HORIZON_ARM` is set (even to an empty value), with
+  `error: an interactive session does not read <name>; unset it, or pass
+  -p/--print to run headless`; it starts nothing else.
+  `metacodes-tui` takes `--openai-protocol` (`chat`, `chat_completions` or
+  `responses`), `METACODES_OPENAI_PROTOCOL`, `--auth-precedence`
+  (`api-key-first` or `oauth-first`, also spelled with `_`) and
+  `METACODES_AUTH_PRECEDENCE` itself, by the rules `metacodes -p`
+  follows: a flag wins over its variable, which applies
+  only when the flag is not given; a `METACODES_OPENAI_PROTOCOL` outside
+  those three words (an empty one included) exits 2 with `error: invalid
+  METACODES_OPENAI_PROTOCOL '<value>'` even next to the flag; and a
+  `METACODES_AUTH_PRECEDENCE` outside its words is ignored. On a route on an
+  OpenAI wire or on Metask, the route the provider lists for the model on
+  that wire is taken when there is one, otherwise the route's endpoint moves
+  to `/chat/completions` or `/responses` (Metask: `<gateway
+  origin>/v1/chat/completions`). On a route that speaks another wire
+  (Anthropic Messages, Gemini, Bedrock Converse) it moves to the provider's
+  OpenAI route, the one of that protocol first, and shows `the OpenAI
+  protocol <p> moves <provider> from its <wire> route to its OpenAI route:
+  <endpoint>` at the start; a provider with no OpenAI route, or a
+  `--channel` or `--offer` that names its other route, exits 2 before any
+  request with the reason `metacodes -p` gives. Metask with `responses`
+  exits 2 with `error: Metask exposes the OpenAI chat/completions route, not
+  Responses API`. `oauth-first` puts a stored Metask sign-in, or the OAuth
+  token in `auth.json`, before a Metask key from the shell or `.env`; both
+  settings stay for the session, and a `/model` switch takes the protocol of
+  the route it switches to.
   A missing or bad value for an argument it takes is refused with exit 2
-  (`error: missing value for <flag>`), before any hand-back, and so is an
-  unknown argument or one of those variables when no `metacodes` sits beside
-  it. When its input is a pipe, `TERM` is `dumb`, or the full screen cannot
+  (`error: missing value for <flag>`) before those variables are looked at.
+  When its input is a pipe, `TERM` is `dumb`, or the full screen cannot
   start (a Windows console without VT processing, for example),
   `metacodes-tui` answers permission requests and questions from the file
   `METACODES_ANSWERS` names,
-  one answer per non-empty line, in order, as the built-in REPL does: an
+  one answer per non-empty line, in order: an
   answer that starts with `y` or `a` (either case) allows once and any other
   denies, writing `[Permission] <tool>: queued answer '<answer>' -> allowed`
   (or `denied`) to stderr; a question takes an option number, comma-separated
@@ -1979,9 +2030,7 @@ keeps the mode in force. The AgentCore C ABI's default is unchanged:
 
 Shift+Tab cycles `default` → `acceptEdits` → `bypassPermissions` → `default`
 in the Rust TUI and the Zig runtime, skipping `bypassPermissions` when the
-settings disable it. The built-in Zig interface (`--zig-tui`) keeps its
-two-state Shift+Tab (`default` ↔ `acceptEdits`) for now: it is frozen and is
-being retired, and it does not reach `bypassPermissions` by Shift+Tab.
+settings disable it.
 
 The Rust TUI names the modes `default`, `accept edits`, `full access`
 (`bypassPermissions`), `auto` and `allow rules only` (`dontAsk`) in its
@@ -2012,14 +2061,24 @@ owns the terminal.
 
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare ASCII case-insensitively, so `.ENV`,
-`.git\config` and `.GIT/config` are `.env` and `.git/config`; a segment's
+`.git\config` and `.GIT/config` are `.env` and `.git/config`; the letters a
+case-insensitive volume such as macOS's default APFS reads as ASCII letters
+compare as those letters too (`ß` and `ẞ` as `ss`, `ſ` as `s`, the Kelvin
+sign as `k`, the ligatures `ﬀ` `ﬁ` `ﬂ` `ﬃ` `ﬄ` `ﬅ` `ﬆ` as the letters they
+join), so `.proﬁle` and `.ßh/authorized_keys` are `.profile` and
+`.ssh/authorized_keys` even before the file exists; a segment's
 trailing dots and spaces and an NTFS stream suffix (`:name`) are ignored, and
 `.docker/config.json` and `.kube/config` match the path's last two segments.
 The check reads the path the tool opens (Write's `file_path` or `path`, Edit's
 `file_path`, NotebookEdit's `notebook_path`, trimmed, `~`-expanded and resolved
 against the working directory) and the physical path its longest existing
 prefix resolves to, so a symbolic link or a Windows short name into `.git`
-asks too; when no physical path can be worked out, the write asks.
+asks too; when no physical path can be worked out, the write asks. A Write,
+Edit or NotebookEdit through a symbolic link whose target does not exist, as
+the file or as a directory on its path, is denied in every mode. ApplyPatch
+runs the same check on every file a patch adds, updates or deletes and on the
+source of a move, and refuses the whole patch when one of them is protected or
+reached through such a link.
 
 The `acceptEdits` working-directory check and the `permissions.deny`,
 `permissions.ask` and `permissions.allow` path rules (`Read(...)`, `Edit(...)`,
@@ -2086,6 +2145,31 @@ An `AgentSession`'s settings are only the Host-imported rule layer
 way to disable a mode, so the refusal above cannot trigger for a Session today:
 the Host owns which modes it offers its users and must not pass one it
 forbids. The check is in place for a Session that does carry such settings.
+
+### PreToolUse hooks that give no complete verdict
+
+A `PreToolUse` hook blocks a tool call when it exits with 2 or prints a
+`decision` of `block` or `deny` (or a `permissionDecision` of `deny`). The call
+is also blocked when the hook gives no complete verdict:
+
+- it runs past its time limit (5 s, or the hook's `"timeout"` in seconds);
+- the hooks of the call have used up their shared time (15 s, or the sum of
+  their limits when that is larger) before it could run;
+- its shell cannot be started;
+- it writes more than 4 KB to stdout, so a verdict after that is cut off;
+- the run is stopped while it runs.
+
+This differs from Claude Code, which lets the call through when a hook times
+out. The time limit counts from when the shell starts the hook's command, so
+a slow shell start (PowerShell on Windows) does not use it up. Each such block
+logs a warning and sends a `notification` event naming the hook command and
+the cause, for example ``PreToolUse hook `./check.sh` timed out after 5 s; the
+tool call was blocked. Raise the hook's "timeout" in settings if it needs
+longer.`` The model receives the same `PreToolUseBlocked` tool error as for any
+other hook block. A hook that exits with a code other than 0 or 2 still lets
+the call through, as in Claude Code. `PostToolUse`, `Stop`, `PreCompact` and
+`PostCompact` hooks keep their handling: one that gives no complete verdict
+changes nothing.
 
 ### Wire lines for out-of-process Hosts
 
@@ -2322,7 +2406,13 @@ leaving every Host to rebuild them:
   restores one from its transcript (`transcript.sessionDir` under the
   Session's state root). A fresh open under an id that has a transcript
   replaces that transcript at once. `open` and `acquire` return a counted
-  reference; `release` gives it back.
+  reference; `release` gives it back. A `config.base_url` that ends in the
+  endpoint path of another protocol than `provider_kind` and
+  `openai_protocol` select (`/messages`, `/chat/completions`, `/responses`,
+  `:generateContent`, `:streamGenerateContent`, `/converse`,
+  `/converse-stream`) is `error.InvalidBaseUrl`, fresh or resumed: no
+  Session, no session directory and no request. It is the open-time
+  counterpart of `set_route`'s `invalid_base_url`.
 - `HostedSession.submit(.{ .text, .trace_id, .replaces, .model, .permission_mode })` queues a Run.
   With `.replaces` (a `conversation.MessagePosition`, from
   `MessagePosition.fromOrdinal(n)`), the text replaces user message `n`: just
@@ -2436,7 +2526,13 @@ leaving every Host to rebuild them:
   CLI does, before its `command_result`; the credential is in neither. A
   refused route (an invalid model or credential, a search backend that is
   invalid or on another origin without its own key and model, a busy or
-  poisoned Session) changes nothing and journals no `config_changed`. The
+  poisoned Session) changes nothing and journals no `config_changed`. A
+  `base_url` that ends in the endpoint path of another protocol than the
+  route's `provider_kind` and `openai_protocol` select is refused the same
+  way, as AgentCore's `set_route` refuses it: `command_result` has
+  `error_name` `invalid_base_url` and a `message` naming both protocols
+  (`base_url ends in the OpenAI Chat Completions endpoint path, but
+  provider_kind and openai_protocol select OpenAI Responses`). The
   journal never carries the search backend's key either. Later
   `set_model` names resolve for the new provider kind, and a teammate the
   Session spawns afterwards runs on its route (`TeammateSpawn.lead_route`,
@@ -2763,7 +2859,8 @@ provider's context-window refusal and checkpoint capacity each compact the
 Conversation at a safe boundary and the same Run continues; the summary
 request is budgeted and the replacement commits only if the checkpoint fits —
 the `auto_compact` event and its `cause`), the structured reason a Run stopped
-with `STOP_API_ERROR` (the `model_error` event), each request's own re-issue
+with `STOP_API_ERROR` (the `model_error` event), the request overrides a
+route leaves out (the `request_overrides_unsent` event), each request's own re-issue
 after a stream that broke off without an answer and before any tool call
 started (#461), and the Host-granted stream retry budget beyond it
 (`RunOptionsV1.stream_retry_budget`: a Run re-issues such a request further

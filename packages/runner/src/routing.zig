@@ -47,6 +47,8 @@ const provider_startup = @import("metacodes-internal").provider.startup;
 
 const provider_profile_mod = @import("metacodes-internal").provider.profile;
 
+const provider_factory = @import("metacodes-internal").api.provider_factory;
+
 const provider_host = @import("metacodes-internal").provider.host;
 
 const api_catalog_fetch = @import("metacodes-internal").api.catalog_fetch;
@@ -685,10 +687,12 @@ pub fn storedPin(arena: std.mem.Allocator, target: provider_selection.SelectionT
     };
 }
 
-/// `METACODES_AUTH_PRECEDENCE`, which overrides `--auth-precedence`. A start
-/// applies it before the startup order; `login status` (#537) does too, so
-/// both judge an empty `METASK_API_KEY` the same way under `oauth-first`.
+/// `METACODES_AUTH_PRECEDENCE`, which applies when `--auth-precedence` was not
+/// given. A start applies it before the startup order; `login status` (#537)
+/// does too, so both judge an empty `METASK_API_KEY` the same way under
+/// `oauth-first`.
 pub fn applyAuthPrecedenceEnv(config: *types.Config) void {
+    if (config.auth_precedence_explicit) return;
     if (std.c.getenv("METACODES_AUTH_PRECEDENCE")) |c| {
         if (auth.parsePrecedence(std.mem.span(c))) |p| config.auth_precedence = p;
     }
@@ -1133,7 +1137,10 @@ pub const ExplicitProtocolStart = struct {
 
 pub fn applyExplicitOpenAiProtocol(config: *types.Config, allocator: std.mem.Allocator, start: ExplicitProtocolStart) ?[]const u8 {
     if (!config.openai_protocol_explicit or config.provider_kind == .openai) return null;
-    const provider = config.resolved_provider_id orelse return null;
+    const provider = config.resolved_provider_id orelse {
+        if (config.provider_profile != null or config.provider_offer != null) return null;
+        refuseWithoutOpenAiRoute(config.openai_protocol, provider_factory.routeEndpoint(config.provider_kind, config.openai_protocol, config.base_url), config.provider_kind);
+    };
     if (providerIsMetask(allocator, provider)) return null;
     const host = buildProviderHost(allocator) orelse {
         std.debug.print("error: provider registry initialization failed\n", .{});
@@ -1143,10 +1150,8 @@ pub fn applyExplicitOpenAiProtocol(config: *types.Config, allocator: std.mem.All
     const profile = host.registry.find(provider) orelse return null;
     const protocol = @tagName(config.openai_protocol);
     const spoken = wireName(config.provider_kind);
-    const channel = openAiChannel(profile, config.openai_protocol) orelse {
-        std.debug.print("error: the OpenAI protocol {s} (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and {s} has none: its route speaks {s}. Drop the protocol, or choose a provider with an OpenAI route.\n", .{ protocol, profile.display_name, spoken });
-        platform_term.exitProcess(2);
-    };
+    const channel = openAiChannel(profile, config.openai_protocol) orelse
+        refuseWithoutOpenAiRoute(config.openai_protocol, profile.display_name, config.provider_kind);
     if (start.channel_named) {
         std.debug.print("error: --channel or --offer chose the {s} route of {s}, and the OpenAI protocol {s} (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route. Drop one of them, or choose its OpenAI route: --channel {s}\n", .{ spoken, profile.display_name, protocol, channel.id.slice() });
         platform_term.exitProcess(2);
@@ -1169,6 +1174,11 @@ pub fn applyExplicitOpenAiProtocol(config: *types.Config, allocator: std.mem.All
     applyStartupOutcome(config, allocator, outcome);
     alignOpenAiEndpoint(config, allocator);
     return std.fmt.allocPrint(allocator, "the OpenAI protocol {s} moves {s} from its {s} route to its OpenAI route: {s}", .{ protocol, profile.display_name, spoken, config.base_url orelse "" }) catch null;
+}
+
+fn refuseWithoutOpenAiRoute(protocol: types.OpenAIProtocol, holder: []const u8, kind: types.ProviderKind) noreturn {
+    std.debug.print("error: the OpenAI protocol {s} (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and {s} has none: its route speaks {s}. Drop the protocol, or choose a provider with an OpenAI route.\n", .{ @tagName(protocol), holder, wireName(kind) });
+    platform_term.exitProcess(2);
 }
 
 fn openAiChannel(profile: *const provider_profile_mod.ProviderProfile, protocol: types.OpenAIProtocol) ?provider_profile_mod.ChannelDescriptor {

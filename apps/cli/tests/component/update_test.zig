@@ -791,6 +791,35 @@ test "update: a bad version and a bad release base refuse before any request" {
     try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
 }
 
+test "update: a linked .update folder or lock is refused before anything is locked, removed or fetched" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    const cwd = std.Io.Dir.cwd();
+    const outside = try std.fs.path.join(a, &.{ env.root, "outside" });
+    try cwd.createDirPath(testing.io, try std.fs.path.join(a, &.{ outside, "run-keep" }));
+    try cwd.writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ outside, "run-keep", "file" }), .data = "kept" });
+    const update_dir = try std.fs.path.join(a, &.{ env.prefix, ".update" });
+    try cwd.symLink(testing.io, outside, update_dir, .{});
+
+    const linked_dir = env.run(.{ .check = true });
+    try testing.expectEqualStrings("kept", try cwd.readFileAlloc(testing.io, try std.fs.path.join(a, &.{ outside, "run-keep", "file" }), a, .limited(64)));
+    try testing.expectError(error.FileNotFound, cwd.access(testing.io, try std.fs.path.join(a, &.{ outside, "lock" }), .{}));
+    try testing.expectError(error.UpdateDirLinked, linked_dir);
+
+    try cwd.deleteFile(testing.io, update_dir);
+    try cwd.createDirPath(testing.io, update_dir);
+    const outside_lock = try std.fs.path.join(a, &.{ env.root, "outside-lock" });
+    try cwd.symLink(testing.io, outside_lock, try std.fs.path.join(a, &.{ update_dir, "lock" }), .{});
+    const linked_lock = env.run(.{ .check = true });
+    try testing.expectError(error.FileNotFound, cwd.access(testing.io, outside_lock, .{}));
+    try testing.expectError(error.UpdateDirLinked, linked_lock);
+    try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+}
+
 test "update: a unit that was never installed, such as an npm package's, refuses before any request" {
     var env: Env = undefined;
     try env.init();

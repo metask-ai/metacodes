@@ -273,10 +273,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .update_source = release_source.Json.from(update_source),
     }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
     try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ prefix, "etc", "metacodes" }));
-    try cwd.writeFile(io, .{
-        .sub_path = try std.fs.path.join(arena, &.{ prefix, install_manifest_rel }),
-        .data = try std.fmt.allocPrint(arena, "{s}\n", .{record}),
-    });
+    try util_fs.writeAtomicMode(arena, try std.fs.path.join(arena, &.{ prefix, install_manifest_rel }), try std.fmt.allocPrint(arena, "{s}\n", .{record}), 0o644);
 
     // The unit's files, each re-hashed where it landed.
     for (manifest.files) |file| {
@@ -3237,4 +3234,31 @@ test "a launcher held by another metacodes install is named; this install's own 
     try testing.expectError(error.LinkOwnedByAnotherInstall, run(arena, testing.io, release_again, .{ .prefix = release_prefix, .link_dir = bin_dir, .self_check = false }, &log.writer));
     try testing.expect(std.mem.indexOf(u8, log.written(), "has no metacodes install record") != null);
     _ = try run(arena, testing.io, release_again, .{ .prefix = release_prefix, .link_dir = bin_dir, .force = true, .self_check = false }, &log.writer);
+}
+
+test "a reinstall replaces a linked install record instead of writing through it" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const source = try fixture.unit(arena, "0.3.0", &unit_files);
+    const prefix = try fixture.path(arena, "opt/mc-a");
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, source, .{ .prefix = prefix, .self_check = false }, &log.writer);
+
+    const record_path = try std.fs.path.join(arena, &.{ prefix, install_manifest_rel });
+    const record = try read(arena, record_path);
+    const outside = try std.mem.concat(arena, u8, &.{ record, "\n" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "outside.json", .data = outside });
+    try std.Io.Dir.cwd().deleteFile(testing.io, record_path);
+    try std.Io.Dir.cwd().symLink(testing.io, try fixture.path(arena, "outside.json"), record_path, .{});
+
+    _ = try run(arena, testing.io, source, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    try testing.expectEqualStrings(outside, try read(arena, try fixture.path(arena, "outside.json")));
+    const pfs = @import("platform").fs;
+    try testing.expectEqual(pfs.PathStat.Kind.regular, (try pfs.statNoFollow(try arena.dupeZ(u8, record_path))).kind);
+    try testing.expectEqualStrings(record, try read(arena, record_path));
 }

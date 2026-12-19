@@ -3,6 +3,10 @@ pub const NO_MOUSE_ENV: &str = "METACODES_NO_MOUSE";
 pub const SSH_VARIABLES: [&str; 3] = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
 pub const WINDOWS_TERMINAL_VARIABLE: &str = "WT_SESSION";
 
+pub const WL_COPY: &[&str] = &["wl-copy"];
+pub const XCLIP: &[&str] = &["xclip", "-selection", "clipboard"];
+pub const XSEL: &[&str] = &["xsel", "--clipboard", "--input"];
+
 const VSCODE_TERM_PROGRAM: &str = "vscode";
 const KITTY_DENY_TERM_PROGRAMS: [&str; 3] = ["Apple_Terminal", VSCODE_TERM_PROGRAM, "Hyper"];
 const KITTY_TERM_PROGRAMS: [&str; 4] = ["iTerm.app", "WezTerm", "ghostty", "WarpTerminal"];
@@ -20,6 +24,8 @@ pub struct TerminalEnv {
     pub no_keyboard_enhancement: bool,
     pub no_mouse: bool,
     pub windows: bool,
+    pub wayland_display: bool,
+    pub x11_display: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +63,8 @@ impl TerminalEnv {
             no_keyboard_enhancement: get(NO_KEYBOARD_ENHANCEMENT_ENV).is_some(),
             no_mouse: get(NO_MOUSE_ENV).is_some(),
             windows: cfg!(windows),
+            wayland_display: non_empty("WAYLAND_DISPLAY"),
+            x11_display: non_empty("DISPLAY"),
         }
     }
 
@@ -137,12 +145,27 @@ impl TerminalEnv {
         (cfg!(target_os = "macos") || cfg!(windows)) && !self.ssh
     }
 
+    pub fn clipboard_programs(&self) -> Vec<&'static [&'static str]> {
+        if self.ssh || self.windows {
+            return Vec::new();
+        }
+        let mut programs = Vec::new();
+        if self.wayland_display {
+            programs.push(WL_COPY);
+        }
+        if self.x11_display {
+            programs.push(XCLIP);
+            programs.push(XSEL);
+        }
+        programs
+    }
+
     pub fn pastes_natively(&self) -> bool {
         self.windows && !self.ssh
     }
 
     pub fn link_host(&self) -> Option<String> {
-        if self.windows || !self.ssh {
+        if !self.ssh {
             return None;
         }
         hostname().filter(|h| !h.is_empty() && h.len() <= 255)
@@ -199,7 +222,60 @@ fn hostname() -> Option<String> {
     String::from_utf8(buf[..end].to_vec()).ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn hostname() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::ComputerNameDnsHostname;
+    use windows_sys::Win32::System::SystemInformation::GetComputerNameExW;
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 {
+        return None;
+    }
+    String::from_utf16(buf.get(..len as usize)?).ok()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn hostname() -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn system_hostname() -> String {
+        let out = std::process::Command::new("hostname")
+            .output()
+            .expect("run hostname");
+        assert!(out.status.success(), "hostname: {}", out.status);
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn the_host_name_is_the_one_the_system_reports() {
+        assert_eq!(hostname(), Some(system_hostname()));
+    }
+
+    #[test]
+    fn an_ssh_session_on_windows_names_the_host_like_one_on_posix() {
+        for windows in [false, true] {
+            let env = TerminalEnv {
+                ssh: true,
+                windows,
+                ..TerminalEnv::default()
+            };
+            assert_eq!(
+                env.link_host(),
+                Some(system_hostname()),
+                "windows={windows}"
+            );
+            let local = TerminalEnv {
+                ssh: false,
+                windows,
+                ..TerminalEnv::default()
+            };
+            assert_eq!(local.link_host(), None, "windows={windows}");
+        }
+    }
 }

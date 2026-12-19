@@ -251,7 +251,10 @@ fn ssh_sessions_name_the_host_in_file_links_and_skip_the_native_clipboard() {
     let local = env_of(&[("SSH_TTY", "")]);
     assert!(!local.ssh);
     assert_eq!(local.link_host(), None);
-    assert_eq!(local.copies_natively(), cfg!(target_os = "macos"));
+    assert_eq!(
+        local.copies_natively(),
+        cfg!(target_os = "macos") || cfg!(windows)
+    );
     assert_eq!(
         metacodes_tui::text::markdown::file_url_on(Some("box"), "/srv/a b.rs").as_deref(),
         Some("file://box/srv/a%20b.rs")
@@ -1474,4 +1477,154 @@ fn incoming_transcript_stream_and_modal_open_clear_kept_selection() {
     d.event(Event::SessionCleared(Ok(())));
     assert!(d.state.selection.is_none());
     assert_reversed_matches(&drawn(&d), None);
+}
+
+#[test]
+fn linux_desktops_list_their_clipboard_programs_in_order() {
+    use metacodes_tui::term::env::WL_COPY;
+    use metacodes_tui::term::env::XCLIP;
+    use metacodes_tui::term::env::XSEL;
+    let both = env_of(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]);
+    assert_eq!(both.clipboard_programs(), vec![WL_COPY, XCLIP, XSEL]);
+    assert_eq!(
+        env_of(&[("WAYLAND_DISPLAY", "wayland-0")]).clipboard_programs(),
+        vec![WL_COPY]
+    );
+    assert_eq!(
+        env_of(&[("DISPLAY", ":0")]).clipboard_programs(),
+        vec![XCLIP, XSEL]
+    );
+    assert!(
+        env_of(&[("DISPLAY", ""), ("WAYLAND_DISPLAY", "")])
+            .clipboard_programs()
+            .is_empty()
+    );
+    assert!(env_of(&[]).clipboard_programs().is_empty());
+    assert!(
+        env_of(&[("DISPLAY", ":0"), ("SSH_CONNECTION", "1 2 3 4")])
+            .clipboard_programs()
+            .is_empty()
+    );
+    let mut windows = both.clone();
+    windows.windows = true;
+    assert!(windows.clipboard_programs().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn osc52_goes_out_first_and_the_first_clipboard_program_that_works_wins() {
+    let two = NonZeroUsize::new(2).unwrap();
+    let mut out = Vec::new();
+    let notice = clipboard::copy_then_programs(
+        "hi",
+        &[&["/usr/bin/false"], &["/no/such/xclip"], &["/usr/bin/true"]],
+        TmuxClipboard::Drops,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::SystemClipboard { chars: two }));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_then_programs(
+        "hi",
+        &[&["/usr/bin/false"], &[]],
+        TmuxClipboard::Unknown,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_then_programs("hi", &[], TmuxClipboard::Drops, &mut out);
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TmuxDropped));
+
+    let mut out = Vec::new();
+    let notice =
+        clipboard::copy_then_programs("", &[&["/usr/bin/true"]], TmuxClipboard::Unknown, &mut out);
+    assert_eq!(out, b"\x1b]52;c;\x07");
+    assert_eq!(notice, None);
+}
+
+#[test]
+fn ctrl_backspace_is_a_plain_backspace_only_where_the_terminal_erases_with_bs() {
+    use metacodes_tui::term::input::BS;
+    use metacodes_tui::term::input::Erase;
+    use metacodes_tui::term::input::erase_key;
+    let ctrl = KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL);
+    let ctrl_alt = KeyEvent::new(
+        KeyCode::Backspace,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    let plain = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+    let alt = KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT);
+    for bs_erases in [Erase::Known(BS), Erase::Unknown] {
+        assert_eq!(erase_key(ctrl, bs_erases), plain, "{bs_erases:?}");
+        assert_eq!(erase_key(ctrl_alt, bs_erases), alt, "{bs_erases:?}");
+    }
+    let released = KeyEvent::new_with_kind(
+        KeyCode::Backspace,
+        KeyModifiers::CONTROL,
+        KeyEventKind::Release,
+    );
+    assert_eq!(
+        erase_key(released, Erase::Known(BS)).kind,
+        KeyEventKind::Release
+    );
+    for keeps in [Erase::Known(0x7f), Erase::Known(0x15), Erase::NoTermios] {
+        assert_eq!(erase_key(ctrl, keeps), ctrl, "{keeps:?}");
+        assert_eq!(erase_key(ctrl_alt, keeps), ctrl_alt, "{keeps:?}");
+    }
+    for other in [
+        KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
+        plain,
+        alt,
+        KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+    ] {
+        for erase in [
+            Erase::Known(BS),
+            Erase::Known(0x7f),
+            Erase::Unknown,
+            Erase::NoTermios,
+        ] {
+            assert_eq!(erase_key(other, erase), other);
+        }
+    }
+}
+
+#[test]
+fn the_erase_character_comes_from_stdin_then_the_controlling_terminal() {
+    use metacodes_tui::term::input::BS;
+    use metacodes_tui::term::input::Erase;
+    assert_eq!(
+        Erase::from_tty(Some(0x7f), || panic!("stdin was enough")),
+        Erase::Known(0x7f)
+    );
+    assert_eq!(Erase::from_tty(None, || Some(BS)), Erase::Known(BS));
+    assert_eq!(Erase::from_tty(None, || None), Erase::Unknown);
+}
+
+#[test]
+fn the_rescue_bytes_give_the_title_back_only_when_titles_are_on() {
+    let restore = metacodes_tui::term::title::RESTORE;
+    for (mouse, kitty) in [(false, false), (true, true)] {
+        let with = metacodes_tui::term::undo::rescue_bytes(mouse, kitty, true);
+        let without = metacodes_tui::term::undo::rescue_bytes(mouse, kitty, false);
+        let modes = metacodes_tui::term::undo::sequence(mouse, kitty);
+        assert_eq!(with, format!("{modes}{restore}"));
+        assert_eq!(without, modes);
+    }
+    assert!(metacodes_tui::term::undo::rescue_bytes(true, true, true).len() <= 128);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unknown_erase_character_on_unix_reads_bs_as_a_plain_backspace() {
+    use metacodes_tui::term::input::Erase;
+    use metacodes_tui::term::input::erase_key;
+    let ctrl = KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL);
+    assert_eq!(
+        erase_key(ctrl, Erase::from_tty(None, || None)),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+    );
 }

@@ -2,9 +2,8 @@
 # tests/e2e/lib.sh —— 交互式 e2e 测试公共函数。
 #
 # 真·e2e:打真实模型(MiniMax,经 cc-zig 硬编码端点),不 mock。
-# 驱动机制:把场景脚本的每段作为一行喂进【非 tty】REPL(管道),
-#   cc-zig 在非 tty 下走 readLineBuffered 干净逐行读 + 同进程 conversation
-#   跨行持续累积 = 真连续多轮对话(模型记得上下文),输出无 ANSI。
+# 驱动机制:单段场景整段作为一次 headless `-p` 提示词跑完即退出,输出无 ANSI。
+#   多段场景(--- 分隔)直接拒绝,退出码 92,不启动二进制。
 #
 # 判定:软优先(真模型输出不确定)。跑 + 收集产物 + 出报告;.conf 可声明
 #   EXPECT_* 断言(默认软,EXPECT_HARD=1 时进退出码)。
@@ -180,7 +179,7 @@ stop_scenario_kgd() {
 }
 
 # ============================================================================
-# 跑一个场景:把脚本各段喂进非 tty REPL,全量 stdout 落 logfile。
+# 跑一个场景:单段场景作为一次 headless -p 运行,全量 stdout 落 logfile。
 # 用法: run_session <scenario_file> <workdir> <logfile> <debug_logfile> <conf_file>
 # 返回(echo): session 退出码
 # ============================================================================
@@ -192,6 +191,27 @@ run_session() {
   [[ -n "$CONF_TIMEOUT" ]] || timeout="$SESSION_TIMEOUT"
 
   mkdir -p "$workdir"
+
+  local -a segments=()
+  local segment
+  while IFS= read -r segment; do
+    segments+=("$segment")
+  done < <(awk '
+    BEGIN { seg="" }
+    /^---[[:space:]]*$/ { if (seg != "") { print seg; seg="" }; next }
+    {
+      line=$0
+      if (seg == "") seg=line; else seg=seg " " line
+    }
+    END { if (seg != "") print seg }
+  ' "$scenario_file")
+  if [[ ${#segments[@]} -ne 1 ]]; then
+    local refusal="multi-segment scenarios need -p --session to resume and a cross-process eval channel; not yet supported"
+    [[ ${#segments[@]} -eq 0 ]] && refusal="scenario has no prompt"
+    printf '%s: %s\n' "$(basename "$scenario_file" .txt)" "$refusal" | tee "$logfile" >&2
+    echo 92
+    return 0
+  fi
 
   # --- 真实仓库稀疏快照:由 scored suite 冻结完整 commit id + 路径清单。---
   # materializer 只接受 Git regular files，限制文件数/总字节，并拒绝路径逃逸与链接。
@@ -384,19 +404,6 @@ PY
   local eval_enabled=0
   [[ -f "$eval_metadata" ]] && eval_enabled=1
 
-  # 组装喂给 REPL 的输入:每段(--- 分隔)→ 一行(= 一轮 agent turn)。
-  # 段内换行压成空格;末尾追加 /exit。
-  local feed
-  feed="$(awk '
-    BEGIN { seg="" }
-    /^---[[:space:]]*$/ { if (seg != "") { print seg; seg="" }; next }
-    {
-      line=$0
-      if (seg == "") seg=line; else seg=seg " " line
-    }
-    END { if (seg != "") print seg; print "/exit" }
-  ' "$scenario_file")"
-
   # 用 perl 实现可移植的超时(macOS 无 timeout)。
   # 关键:cd 到隔离 workdir;HOME 指 fake HOME;分级日志双写(debug 落单独文件)。
   # CODEX_HOME 会把 Codex 的 skills/config.toml MCP 指回宿主,不随 HOME 隔离,故清掉。
@@ -411,8 +418,7 @@ PY
       rm -f "$eval_events_stage" || exit 98
       eval_env+=("METACODES_EVAL_METADATA_FD=8" "METACODES_EVAL_FD=9")
     fi
-    printf '%s\n' "$feed" | \
-      env \
+    env \
       -u CODEX_HOME \
       "HOME=$fake_home" \
       "METACODES_LOG=$E2E_LOG_SPEC" \
@@ -427,7 +433,7 @@ PY
         $SIG{ALRM}=sub { kill "TERM",$pid; sleep 2; kill "KILL",$pid; exit 124; };
         alarm $to; waitpid($pid,0); exit($? >> 8);
       ' "$timeout" \
-      "$BIN" "${cli_args[@]}"
+      "$BIN" "${cli_args[@]}" -p "${segments[0]}" < /dev/null
     child_rc=$?
     if [[ "$eval_enabled" == "1" ]]; then
       python3 "$ZIG_ROOT/scripts/eval/cli.py" finalize-e2e \
@@ -675,7 +681,7 @@ report_header() {
     echo ""
     echo "- 时间: $ts"
     echo "- 模型/端点: cc-zig 默认(MiniMax,硬编码端点)"
-    echo "- 驱动: stdin 管道 → 非 tty REPL(真连续多轮会话)"
+    echo "- 驱动: 每个单段场景一次 headless -p;多段场景拒绝(退出码 92)"
     echo "- 判定: 软优先;.conf EXPECT_* 可选硬断言"
     echo ""
     echo "### 环境快照"

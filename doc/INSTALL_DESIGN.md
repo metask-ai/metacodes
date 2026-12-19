@@ -206,6 +206,8 @@ launcher in `~/.local/bin`) and `scripts/install.ps1` (Windows; default prefix
 `%LOCALAPPDATA%\Programs\metacodes`, `<prefix>\bin` added to the user PATH
 unless `-NoPath`) obtain a unit, check its digests, unpack it, and call
 steps 1–6 with `--upgrade`, so the install logic exists once, in Zig.
+With `HOME` unset or empty, `install.sh` has neither default and refuses
+to run unless `--prefix` and `--link` (or `--no-link`) name both.
 For release installs at the default prefix, both scripts pass
 `--shared-state` when the release unit supports it and no state directory
 was specified. On macOS/Linux this also requires the standard launcher name.

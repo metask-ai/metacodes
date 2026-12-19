@@ -17,6 +17,54 @@ pub const PROVIDER_GEMINI: u32 = 3;
 pub const PROVIDER_BEDROCK: u32 = 4;
 pub const PROTOCOL_DEFAULT: u32 = 0;
 pub const OPENAI_PROTOCOL_RESPONSES: u32 = 1;
+pub const OPENAI_PROTOCOL_ENV: &str = "METACODES_OPENAI_PROTOCOL";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAiProtocol {
+    ChatCompletions,
+    Responses,
+}
+
+impl OpenAiProtocol {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "responses" => Some(OpenAiProtocol::Responses),
+            "chat" | "chat_completions" => Some(OpenAiProtocol::ChatCompletions),
+            _ => None,
+        }
+    }
+
+    pub fn of_wire(wire: &str) -> Option<Self> {
+        match wire {
+            "openai_chat" => Some(OpenAiProtocol::ChatCompletions),
+            "openai_responses" => Some(OpenAiProtocol::Responses),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            OpenAiProtocol::ChatCompletions => "chat_completions",
+            OpenAiProtocol::Responses => "responses",
+        }
+    }
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            OpenAiProtocol::ChatCompletions => "openai_chat",
+            OpenAiProtocol::Responses => "openai_responses",
+        }
+    }
+
+    pub fn from_env(env: &credentials::Env) -> Result<Option<Self>, String> {
+        match env.value(OPENAI_PROTOCOL_ENV) {
+            None => Ok(None),
+            Some(text) => OpenAiProtocol::parse(text)
+                .map(Some)
+                .ok_or_else(|| format!("invalid {OPENAI_PROTOCOL_ENV} '{text}'")),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
@@ -152,9 +200,14 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
         Unbound::MetaskLoginIncomplete => w.push_str(
             "No model is set up: the Metask sign-in has no API key and model chosen yet.\n",
         ),
-        Unbound::MetaskModelUnchosen => w.push_str(
-            "No model is set up: the Metask sign-in has no model chosen yet; /model chooses one.\n",
-        ),
+        Unbound::MetaskModelUnchosen => {
+            w.push_str(
+                "No model is set up: the Metask sign-in has no model chosen yet; /model chooses one.\n",
+            );
+            w.push_str("  Choose a model:               /model\n");
+            append_other_routes(&mut w, r, template);
+            return w;
+        }
         Unbound::SignedOut => w.push_str("No model is set up: you signed out of Metask.\n"),
         Unbound::MissingCredential {
             display_name,
@@ -241,6 +294,11 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
         }
     }
     w.push_str("  Sign in to Metask:            /login\n");
+    append_other_routes(&mut w, r, template);
+    w
+}
+
+fn append_other_routes(w: &mut String, r: &ReminderContext, template: &str) {
     if !r.unchosen_local.is_empty() && r.env_path.is_some() {
         w.push_str(&format!(
             "  Or use a key in .env:         /model ({})\n",
@@ -258,7 +316,6 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
         ));
     }
     w.push_str(&format!("  How to: {GUIDE_URL}\n"));
-    w
 }
 
 pub fn unchosen_local_notice(names: &[String]) -> String {

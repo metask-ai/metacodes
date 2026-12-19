@@ -166,7 +166,9 @@ member, `update_source`, and only a development install writes it:
    treats a lock older than 10 s as abandoned, and a development rebuild holds
    this one for minutes. Under the lock, remove `<prefix>/.update/run-*` left
    by runs that crashed, and (Windows) executables renamed aside by earlier
-   runs that have exited.
+   runs that have exited. A symbolic link or junction at `<prefix>/.update`
+   or at its `lock` stops the update with `UpdateDirLinked` before anything
+   is created or removed: the lock and the staging stay inside the install.
 3. **Measure the install.** It is `intact` when the record version equals
    the manifest version, every file the manifest lists is present with its
    digest, and so is every file of `sdk/agentcore/manifest.json` when that
@@ -424,7 +426,7 @@ inode, but it reaches the runtime assets again by path:
 |---|---|---|
 | `bin/metacodes` | — | keeps running the old image |
 | formal kernel | hashed against the compiled pin on **every** invocation (`packages/guard/src/formal/runtime.zig:324`) | next formal check fails closed: `checker_hash_mismatch` |
-| project kernel | hashed on every invocation; an active rule bundle re-attests it **every turn** (`packages/coding/src/core/project_rule_bundle.zig:489`) | the next turn is refused: "The project rules refused to start this turn" (`apps/cli/src/repl/loop.zig:985`) |
+| project kernel | hashed on every invocation; an active rule bundle re-attests it **every turn** (`packages/coding/src/core/project_rule_bundle.zig:489`) | the next Run is refused before any provider request or tool action (`packages/session/src/core/agent_session.zig`, `RunControlOpening.refused`) |
 | tinykg CLI, rg | path resolved once, not hash-checked | silently runs the new binary |
 | kgd + tinykgd | hashed once, at service start | keeps serving the old binaries |
 

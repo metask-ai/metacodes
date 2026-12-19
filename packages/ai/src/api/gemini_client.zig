@@ -208,6 +208,7 @@ pub const GeminiClient = struct {
             .reasoningEffortFn = &pReasoningEffort,
             .requestOverridesFn = &pRequestOverrides,
             .setRequestOverridesFn = &pSetRequestOverrides,
+            .unsentOverridesFn = &pUnsentOverrides,
             .supportsFn = &pSupports,
             .supportsForModelFn = &pSupportsForModel,
             .imageInputFn = &pImageInput,
@@ -245,6 +246,17 @@ pub const GeminiClient = struct {
         var o = self.overrides;
         if (o.reasoning_effort == null) o.reasoning_effort = self.reasoning_effort;
         return o;
+    }
+    fn pUnsentOverrides(ctx: *anyopaque, o: request_overrides.RequestOverrides) request_overrides.OverrideFields {
+        const self = cast(ctx);
+        const dialect = self.dialectFor(self.model);
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(self.allocator);
+        return .{
+            .prompt_cache_key = true,
+            .parallel_tool_calls = true,
+            .response_format = if (o.response_format) |format| !(dialect.serializeResponseFormat(dialect.profileFor(.gemini, self.model), format, &scratch, self.allocator) catch true) else false,
+        };
     }
     fn pSetRequestOverrides(ctx: *anyopaque, o: request_overrides.RequestOverrides) void {
         cast(ctx).overrides = o;

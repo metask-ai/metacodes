@@ -2,6 +2,7 @@ const std = @import("std");
 const auth = @import("auth.zig");
 const platform = @import("platform");
 const time = @import("metacodes-base").util.time;
+const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const ai = @import("metacodes-ai");
 const provider_host = ai.provider.host;
 const provider_oauth = ai.provider.oauth;
@@ -135,6 +136,11 @@ pub fn rememberMetask(root: []const u8, gateway: []const u8, body: []const u8) v
     remember(root, .session, gateway, body);
 }
 
+pub fn keepAndRememberSession(root: []const u8, gateway: []const u8, body: []const u8) void {
+    metask_listing_mod.keep(allocator, root, .{ .session = .{ .gateway = gateway, .bearer = "" } }, body);
+    remember(root, .session, gateway, body);
+}
+
 fn remember(root: []const u8, route: ListingRoute, gateway: []const u8, body: []const u8) void {
     const owned_root = allocator.dupe(u8, root) catch return;
     const owned_gateway = allocator.dupe(u8, gateway) catch {
@@ -226,6 +232,13 @@ pub fn build(failure: *Failure, root: []const u8, listing: Listing) Error!Built 
     return .{ .host = host, .refresh = outcome };
 }
 
+pub const SessionFetch = union(enum) {
+    listed: struct { gateway: []u8, body: []u8 },
+    not_signed_in,
+    cancelled,
+    failed: struct { err: anyerror, reason: []const u8 },
+};
+
 const SessionListed = union(enum) {
     listed: struct { gateway: []u8, body: []u8 },
     outcome: Refresh,
@@ -243,35 +256,77 @@ fn refreshSession(root: []const u8) Refresh {
     };
 }
 
-fn fetchSession(root: []const u8) SessionListed {
-    var session = provider_oauth.Session.initHome(allocator, root, Slug.lit("metask")) catch return .{ .outcome = .not_signed_in };
-    defer session.deinit();
-    const loaded = session.load() catch return .{ .outcome = .not_signed_in };
-    if (!loaded or session.tokens == null) return .{ .outcome = .not_signed_in };
+fn listingError(reason: []const u8) anyerror {
+    if (std.mem.eql(u8, reason, "rate limited")) return error.RateLimited;
+    if (std.mem.eql(u8, reason, "no answer in time")) return error.TimedOut;
+    if (std.mem.eql(u8, reason, "server error")) return error.HttpError;
+    if (std.mem.eql(u8, reason, "the list is too large")) return error.TooLarge;
+    if (std.mem.eql(u8, reason, "out of memory")) return error.OutOfMemory;
+    return error.ConnectionFailed;
+}
+
+pub fn fetchLoadedSession(session: *provider_oauth.Session, abort_signal: ?*const AbortSignal) SessionFetch {
+    if (abort_signal) |sig| if (sig.isAborted()) return .cancelled;
+    if (session.tokens == null) return .not_signed_in;
     const io = auth.processIo();
-    const bearer = oauth_exchange.metaskAccessToken(&session, io, time.nowUnix(), oauth_exchange.EXCHANGE_TIMEOUT_MS) catch return .{ .outcome = .{ .failed = "the Metask sign-in could not be renewed" } };
+    const bearer = oauth_exchange.metaskAccessToken(session, io, time.nowUnix(), oauth_exchange.EXCHANGE_TIMEOUT_MS) catch |err| {
+        if (abort_signal) |sig| if (sig.isAborted()) return .cancelled;
+        return .{ .failed = .{ .err = err, .reason = "the Metask sign-in could not be renewed" } };
+    };
     defer provider_oauth.secureFree(allocator, bearer);
-    const stored = (metask_oauth.modelGateway(session.tokens.?.gateway_url) catch null) orelse return .{ .outcome = .{ .failed = "the Metask session names no model gateway" } };
-    const gateway = allocator.dupe(u8, stored) catch return .{ .outcome = .{ .failed = "out of memory" } };
+    if (abort_signal) |sig| if (sig.isAborted()) return .cancelled;
+    const stored = (metask_oauth.modelGateway(session.tokens.?.gateway_url) catch null) orelse
+        return .{ .failed = .{ .err = error.MetaskGatewayMissing, .reason = "the Metask session names no model gateway" } };
+    const gateway = allocator.dupe(u8, stored) catch
+        return .{ .failed = .{ .err = error.OutOfMemory, .reason = "out of memory" } };
     const route: metask_listing_mod.Route = .{ .session = .{ .gateway = gateway, .bearer = bearer } };
     const body = switch (metask_listing_mod.fetch(allocator, io, route, metask_listing_mod.LISTING_DEADLINE_MS)) {
         .body => |body| body,
         .refused => {
             allocator.free(gateway);
-            return .{ .outcome = .{ .failed = "the Metask sign-in was refused" } };
+            if (abort_signal) |sig| if (sig.isAborted()) return .cancelled;
+            return .{ .failed = .{ .err = error.Unauthorized, .reason = "the Metask sign-in was refused" } };
         },
         .failed => |reason| {
             allocator.free(gateway);
-            return .{ .outcome = .{ .failed = reason } };
+            if (abort_signal) |sig| if (sig.isAborted()) return .cancelled;
+            return .{ .failed = .{ .err = listingError(reason), .reason = reason } };
         },
+    };
+    if (abort_signal) |sig| if (sig.isAborted()) {
+        allocator.free(gateway);
+        allocator.free(body);
+        return .cancelled;
     };
     if (!ingests(gateway, body, .messages_and_chat)) {
         allocator.free(gateway);
         allocator.free(body);
-        return .{ .outcome = .{ .failed = "the answer was not a model list" } };
+        return .{ .failed = .{ .err = error.InvalidModelList, .reason = "the answer was not a model list" } };
     }
-    metask_listing_mod.keep(allocator, root, route, body);
+    if (abort_signal) |sig| if (sig.isAborted()) {
+        allocator.free(gateway);
+        allocator.free(body);
+        return .cancelled;
+    };
     return .{ .listed = .{ .gateway = gateway, .body = body } };
+}
+
+fn fetchSession(root: []const u8) SessionListed {
+    var session = provider_oauth.Session.initHome(allocator, root, Slug.lit("metask")) catch
+        return .{ .outcome = .{ .failed = "the stored Metask sign-in could not be read" } };
+    defer session.deinit();
+    const loaded = session.load() catch
+        return .{ .outcome = .{ .failed = "the stored Metask sign-in could not be read" } };
+    if (!loaded or session.tokens == null) return .{ .outcome = .not_signed_in };
+    return switch (fetchLoadedSession(&session, null)) {
+        .listed => |listed| blk: {
+            metask_listing_mod.keep(allocator, root, .{ .session = .{ .gateway = listed.gateway, .bearer = "" } }, listed.body);
+            break :blk .{ .listed = .{ .gateway = listed.gateway, .body = listed.body } };
+        },
+        .not_signed_in => .{ .outcome = .not_signed_in },
+        .cancelled => .{ .outcome = .{ .failed = "the model list request was cancelled" } },
+        .failed => |failure| .{ .outcome = .{ .failed = failure.reason } },
+    };
 }
 
 fn listSession(host: *provider_host.Host, root: []const u8, refresh: bool) Refresh {
