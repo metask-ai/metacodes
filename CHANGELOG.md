@@ -50,6 +50,24 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`install.sh` no longer installs into `/.local` when `HOME` is empty, and
+  no longer stops with `HOME: unbound variable` when it is unset:** an empty
+  `HOME` made the default prefix `/.local/opt/metacodes` and the launcher
+  directory `/.local/bin`, and an unset one ended the script before it read
+  its options. Without `HOME` it now says so and stops before installing,
+  unless `--prefix` and `--link` (or `--no-link`) name both directories, and
+  then installs or uninstalls there.
+- **`/resume` lists a session by the first line you typed, not by the
+  context the kernel added before it:** a session run through the kernel, a
+  chat or a Skill, was listed as `<system-reminder> The host application
+  provided the following context…`, because the date the kernel sends with
+  the first message is stored ahead of what you typed. The title now skips
+  that context and the notes the runtime adds itself, and a Skill call is
+  titled as you typed it, such as `/release-notes v1.2`. Sessions saved
+  before this fix are listed by the corrected title too: the list reads it
+  from the start of the saved conversation and leaves `meta.json` as it is.
+  This is not an ABI change: the `title` field keeps its place and type.
+
 - **`metacodes-tui` on Windows no longer drops symbols such as ★ that are
   typed or pasted:** the Windows console delivers a character that is not on
   the keyboard layout as an Alt code, which the TUI took for a released key
@@ -221,10 +239,25 @@ status, compatibility boundaries, and entry points are defined by
   A provider with no OpenAI route, or a `--channel` or `--offer` that names
   its Messages route, stops with exit code 2 and the reason before any request
   is sent. Metask keeps its own rule.
+- **`--response-format` on an Anthropic Messages or Bedrock Converse route
+  warns once instead of being dropped without a word:** neither has a
+  `response_format` field, so the request still goes without it, and the
+  session says so in one warning line that names the route (on stderr for
+  `-p`, under the banner in the built-in interface).
 - **`--response-format` on an Anthropic Messages route warns once instead of
   being dropped without a word:** Messages has no `response_format` field, so
   the request still goes without it, and the session says so in one warning
   line (on stderr for `-p`, under the banner in the built-in interface).
+- **A Metask sign-in with no chosen model starts on DeepSeek:** instead of
+  opening the model chooser, `metacodes-tui` starts on `deepseek-v4-pro` when
+  the Metask gateway lists it, otherwise on the first listed model whose id
+  starts with `deepseek` in any case (such as `DeepSeek-V3.2`). `-p`, `serve`
+  and the other runs without a terminal do the same instead of stopping with
+  `no chosen model`. The start says which model it took, once, in the TUI and
+  on stderr: `No model was chosen; started on <model>. /model chooses
+  another.` The model is not saved: `/model` or `--model` still choose
+  another, and a gateway that lists no DeepSeek model keeps the earlier
+  behavior (the chooser on a terminal, exit 2 without one).
 - **`/resume` without an argument opens a session picker in
   `metacodes-tui`:** instead of printing a numbered list to retype, it shows
   the saved sessions of the directory, newest first, each with its title or
@@ -289,6 +322,18 @@ status, compatibility boundaries, and entry points are defined by
   and so are the benchmark runs, which set only the variables. A
   `METACODES_OPENAI_PROTOCOL` outside `chat`, `chat_completions` and
   `responses` still exits 2 even when the flag is given.
+- **`serve` sends a `/` line that names no command or Skill to the model, as
+  `metacodes-tui` does:** `POST /command` (and the daemon's command op) with
+  `/vim`, `/theme`, `/kg`, `/cost` or any other name `metacodes-tui` does not
+  register used to be answered `CommandUnsupported` and run nothing. The line
+  now goes to the model exactly as typed, and its `command_result` has
+  `"ok":true` and the TUI's note as `message`: `/<name> is not a registered
+  command or skill, so it was sent as a message.` A line whose name is not a
+  command name, such as `/usr/local/bin/tool`, is plain text, answered like a
+  prompt. A command `metacodes-tui` registers that `serve` cannot run, such as
+  `/login`, `/status` or `/help`, and a Skill are still answered
+  `CommandUnsupported`
+  ([doc/WIRE_PROTOCOL.md](doc/WIRE_PROTOCOL.md#11-host-events)).
 - **A route whose base URL ends in another protocol's endpoint is refused:**
   where a Session runs on AgentCore (the interactive CLI, `serve`,
   `metacodes-tui`, `/model`), a `--base-url` or route that ends in
@@ -331,8 +376,8 @@ status, compatibility boundaries, and entry points are defined by
   one startup notice that names the file; when it held `mono`, the notice
   says to start with `--no-theme` or set `NO_COLOR=1`, which still turn the
   colors off. A typed `/theme` goes to the model as typed, with the note for
-  a line that names no command. The web and daemon interfaces answer
-  `/theme` as unsupported, as they answer `/vim`, and save nothing
+  a line that names no command. `serve` sends it to the model the same way
+  and saves nothing
   ([doc/API.md](doc/API.md#cli-surface)).
 - **`metacodes-tui` has no `/kg` command:** a typed `/kg` goes to the model
   as typed, with the same note. The KG tools the model uses and

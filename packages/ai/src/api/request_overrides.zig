@@ -76,7 +76,54 @@ pub const RequestOverrides = struct {
             .top_p = self.top_p orelse other.top_p,
         };
     }
+
+    pub fn requested(self: RequestOverrides) OverrideFields {
+        return .{
+            .temperature = self.temperature != null,
+            .top_p = self.top_p != null,
+            .prompt_cache_key = self.prompt_cache_key != null,
+            .parallel_tool_calls = self.parallel_tool_calls != null,
+            .response_format = self.response_format != null,
+        };
+    }
 };
+
+pub const OverrideFields = packed struct(u8) {
+    temperature: bool = false,
+    top_p: bool = false,
+    prompt_cache_key: bool = false,
+    parallel_tool_calls: bool = false,
+    response_format: bool = false,
+    _unused: u3 = 0,
+
+    pub const Field = enum { temperature, top_p, prompt_cache_key, parallel_tool_calls, response_format };
+
+    pub fn isEmpty(self: OverrideFields) bool {
+        return @as(u8, @bitCast(self)) == 0;
+    }
+
+    pub fn eql(self: OverrideFields, other: OverrideFields) bool {
+        return @as(u8, @bitCast(self)) == @as(u8, @bitCast(other));
+    }
+
+    pub fn has(self: OverrideFields, field: Field) bool {
+        return switch (field) {
+            inline else => |tag| @field(self, @tagName(tag)),
+        };
+    }
+
+    pub fn intersect(self: OverrideFields, other: OverrideFields) OverrideFields {
+        return @bitCast(@as(u8, @bitCast(self)) & @as(u8, @bitCast(other)));
+    }
+};
+
+test "OverrideFields: requested names exactly the overrides that are set" {
+    const fields = (RequestOverrides{ .temperature = 0.5, .response_format = .{ .kind = .json_object } }).requested();
+    try std.testing.expect(fields.has(.temperature) and fields.has(.response_format));
+    try std.testing.expect(!fields.has(.top_p) and !fields.has(.prompt_cache_key) and !fields.has(.parallel_tool_calls));
+    try std.testing.expect((RequestOverrides{ .reasoning_effort = .high }).requested().isEmpty());
+    try std.testing.expect(fields.intersect(.{ .response_format = true }).eql(.{ .response_format = true }));
+}
 
 // ── 单元测试 ──────────────────────────────────────────────────────────────
 
