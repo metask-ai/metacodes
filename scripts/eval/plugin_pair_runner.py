@@ -60,6 +60,7 @@ if __package__ in {None, ""}:
         alternating_schedule,
         hermetic_env,
         interpreter_shim,
+        require_single_segment_scenarios,
         scenario_selector,
     )
     from scripts.eval.plugin_release_gate import (  # type: ignore
@@ -94,6 +95,7 @@ else:
         alternating_schedule,
         hermetic_env,
         interpreter_shim,
+        require_single_segment_scenarios,
         scenario_selector,
     )
     from .plugin_release_gate import (
@@ -935,6 +937,7 @@ def _run_paid_pair_materialized(
     # evidence must outlive the temporary tree.
     root = tree.root
     observation = _observe(tree, runtime_binary)
+    require_single_segment_scenarios(root, scenario_selector(list(observation.tasks)))
     manifest = _read_private_json(
         frozen_manifest_file.expanduser().resolve(), "frozen-run manifest"
     )
