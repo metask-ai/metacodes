@@ -32,6 +32,8 @@ struct FakeCatalog {
     default: Value,
     renewal: Option<(PathBuf, String)>,
     refreshed: usize,
+    gateway: Option<Vec<String>>,
+    session_listed: bool,
 }
 
 fn providers_json(default: &Value) -> String {
@@ -238,8 +240,31 @@ impl Catalog for FakeCatalog {
                 write(path, text);
             }
         }
+        if request["metask"]["via"] == "session" {
+            self.session_listed = true;
+        }
+        let listed = match &self.gateway {
+            Some(models) if self.session_listed => models
+                .iter()
+                .enumerate()
+                .map(|(i, model)| {
+                    offer(
+                        &format!("o-g{i}"),
+                        "metask",
+                        "default",
+                        model,
+                        "anthropic_messages",
+                        "https://gw.example/v1/messages",
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let replaced = !listed.is_empty();
         let offers: Vec<Value> = all_offers()
             .into_iter()
+            .filter(|o| !replaced || o["provider"] != "metask")
+            .chain(listed)
             .filter(|o| {
                 request["provider"]
                     .as_str()
@@ -257,6 +282,7 @@ struct Case {
     flags: Flags,
     default: Value,
     renewal: Option<String>,
+    gateway: Option<Vec<String>>,
 }
 
 impl Case {
@@ -273,6 +299,7 @@ impl Case {
             flags: Flags::default(),
             default: Value::Null,
             renewal: None,
+            gateway: None,
         }
     }
 
@@ -305,6 +332,11 @@ impl Case {
         self
     }
 
+    fn gateway_lists(mut self, models: &[&str]) -> Self {
+        self.gateway = Some(models.iter().map(|m| m.to_string()).collect());
+        self
+    }
+
     fn renewed_with(mut self, text: &str) -> Self {
         self.renewal = Some(text.to_string());
         self
@@ -329,6 +361,8 @@ impl Case {
                 .clone()
                 .map(|text| (self.state().join("oauth/metask.json"), text)),
             refreshed: 0,
+            gateway: self.gateway.clone(),
+            session_listed: false,
         };
         let chosen = choose(input, &mut catalog);
         (chosen, catalog.refreshed)
@@ -1172,6 +1206,148 @@ fn a_named_metask_start_with_no_chosen_model_binds_nothing_instead_of_the_first_
     assert_eq!(
         chosen.unbound,
         Some(crate::route::Unbound::MetaskModelUnchosen)
+    );
+}
+
+fn signed_in_with_no_model() -> Case {
+    let expires = 1_000_000 + 3600;
+    Case::new().state_file(
+        "oauth/metask.json",
+        &json!({"schema_version": 1, "access_token": "sk-unit-stored", "refresh_token": "r", "expires_at": expires, "gateway_url": "https://gw.example/"}).to_string(),
+    )
+}
+
+#[test]
+fn a_metask_sign_in_with_no_chosen_model_starts_on_deepseek_v4_pro_when_the_gateway_lists_it() {
+    for named in [false, true] {
+        let mut case =
+            signed_in_with_no_model().gateway_lists(&["glm-5", "deepseek-v3.2", "deepseek-v4-pro"]);
+        if named {
+            case.flags.provider = Some("metask".into());
+        }
+        let chosen = case.chosen();
+        assert_eq!(chosen.unbound, None, "{chosen:?}");
+        assert_eq!(
+            bound(&chosen),
+            (
+                "metask",
+                "deepseek-v4-pro",
+                "sk-unit-stored",
+                Origin::MetaskSignIn
+            )
+        );
+        assert_eq!(chosen.route.as_ref().unwrap().effort, None);
+        assert_eq!(
+            chosen
+                .notices
+                .iter()
+                .filter(|n| n.starts_with("No model was chosen"))
+                .collect::<Vec<_>>(),
+            vec!["No model was chosen; started on deepseek-v4-pro. /model chooses another."]
+        );
+    }
+}
+
+#[test]
+fn a_metask_sign_in_with_no_chosen_model_matches_the_deepseek_prefix_in_any_case_and_deepseek_v4_pro_exactly()
+ {
+    let chosen = signed_in_with_no_model()
+        .gateway_lists(&["glm-5", "DeepSeek-V3.2", "deepseek-r2"])
+        .chosen();
+    assert_eq!(
+        bound(&chosen),
+        (
+            "metask",
+            "DeepSeek-V3.2",
+            "sk-unit-stored",
+            Origin::MetaskSignIn
+        )
+    );
+    assert!(
+        chosen
+            .notices
+            .iter()
+            .any(|n| n == "No model was chosen; started on DeepSeek-V3.2. /model chooses another."),
+        "{:?}",
+        chosen.notices
+    );
+    let chosen = signed_in_with_no_model()
+        .gateway_lists(&["DeepSeek-V4-Pro", "deepseek-v4-pro"])
+        .chosen();
+    assert_eq!(
+        bound(&chosen),
+        (
+            "metask",
+            "deepseek-v4-pro",
+            "sk-unit-stored",
+            Origin::MetaskSignIn
+        )
+    );
+}
+
+#[test]
+fn a_metask_sign_in_with_no_chosen_model_starts_on_the_first_listed_deepseek_model_without_deepseek_v4_pro()
+ {
+    for named in [false, true] {
+        let mut case =
+            signed_in_with_no_model().gateway_lists(&["glm-5", "deepseek-v3.2", "deepseek-r2"]);
+        if named {
+            case.flags.provider = Some("metask".into());
+        }
+        let chosen = case.chosen();
+        assert_eq!(chosen.unbound, None, "{chosen:?}");
+        assert_eq!(
+            bound(&chosen),
+            (
+                "metask",
+                "deepseek-v3.2",
+                "sk-unit-stored",
+                Origin::MetaskSignIn
+            )
+        );
+    }
+}
+
+#[test]
+fn a_metask_sign_in_with_no_chosen_model_and_no_deepseek_model_listed_stays_unchosen() {
+    for named in [false, true] {
+        let mut case = signed_in_with_no_model().gateway_lists(&["glm-5", "glm-5-air"]);
+        if named {
+            case.flags.provider = Some("metask".into());
+        }
+        let chosen = case.chosen();
+        assert!(chosen.route.is_none(), "{chosen:?}");
+        assert!(
+            !chosen
+                .notices
+                .iter()
+                .any(|n| n.starts_with("No model was chosen")),
+            "{chosen:?}"
+        );
+        assert_eq!(
+            chosen.unbound,
+            Some(crate::route::Unbound::MetaskModelUnchosen)
+        );
+    }
+}
+
+#[test]
+fn a_metask_key_with_no_chosen_model_keeps_the_first_listed_model() {
+    let case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .gateway_lists(&["glm-5", "deepseek-v4-pro"]);
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::MetaskKey);
+    assert_eq!(
+        bound(&chosen),
+        ("metask", "claude-opus", "sk-unit-metask", Origin::Metask)
+    );
+    assert!(
+        !chosen
+            .notices
+            .iter()
+            .any(|n| n.starts_with("No model was chosen")),
+        "{chosen:?}"
     );
 }
 

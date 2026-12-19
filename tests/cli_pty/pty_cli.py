@@ -334,3 +334,121 @@ def screen_text(raw, rows, cols):
     sc = Screen(rows, cols)
     sc.feed(raw)
     return "\n".join(sc.line_text(r) for r in range(sc.rows))
+
+
+TUI_MARKS_ENV = "METACODES_TUI_TEST_MARKS"
+TUI_MARK = b"\x1b]7717;"
+TUI_KEYS = {"enter": b"\r", "esc": b"\x1b", "down": b"\x1b[B"}
+TUI_KEY_SETTLE_S = 0.25
+TUI_QUIET_S = 0.8
+TUI_HANG_UP_GRACE_S = 15.0
+
+
+class _Tui:
+    def __init__(self, argv, env, cwd, size):
+        sys.path.insert(0, SUPPORT)
+        from screen import Screen
+        self.screen = Screen(*size)
+        self.out = b""
+        self.open = True
+        self.pid, self.fd, _ = _spawn(argv, env, cwd, None, size, False)
+
+    def pump(self, wait):
+        if not self.open:
+            time.sleep(wait)
+            return False
+        chunk = _read(self.fd, wait)
+        if chunk is None:
+            return False
+        if chunk == b"":
+            self.open = False
+            return False
+        self.out += chunk
+        self.screen.feed(chunk)
+        return True
+
+    def screen_has(self, text):
+        return any(text in self.screen.line_text(row) for row in range(self.screen.rows))
+
+    def shown(self):
+        return "\n".join(self.screen.line_text(row) for row in range(self.screen.rows))
+
+    def phase(self):
+        at = self.out.rfind(TUI_MARK)
+        if at < 0:
+            return None
+        end = self.out.find(b"\x07", at)
+        if end < 0:
+            return None
+        return self.out[at + len(TUI_MARK):end].rsplit(b";", 1)[-1].decode("ascii", "replace")
+
+    def settle(self, limit, quiet):
+        end = time.monotonic() + limit
+        last = time.monotonic()
+        while self.open and time.monotonic() < end and time.monotonic() - last < quiet:
+            if self.pump(0.05):
+                last = time.monotonic()
+
+    def write(self, data):
+        os.write(self.fd, data)
+        self.settle(TUI_KEY_SETTLE_S, TUI_KEY_SETTLE_S)
+
+    def wait_text(self, text, limit):
+        end = time.monotonic() + limit
+        while not self.screen_has(text) and self.open and time.monotonic() < end:
+            self.pump(0.1)
+
+    def wait_ready(self, limit):
+        end = time.monotonic() + limit
+        while self.phase() != "input":
+            if not self.open or time.monotonic() >= end:
+                raise AssertionError(f"metacodes-tui showed no empty input within {limit}s (it marks each frame "
+                                     f"through {TUI_MARKS_ENV}):\n{self.shown()}")
+            self.pump(0.1)
+
+    def hang_up(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+        end = time.monotonic() + TUI_HANG_UP_GRACE_S
+        while time.monotonic() < end:
+            reaped, _ = os.waitpid(self.pid, os.WNOHANG)
+            if reaped == self.pid:
+                return True
+            time.sleep(0.05)
+        os.kill(self.pid, signal.SIGKILL)
+        os.waitpid(self.pid, 0)
+        return False
+
+
+def tui(bin_path, args, env, steps, cwd=None, size=(30, 140)):
+    if IS_WINDOWS:
+        raise SkipTest("the TUI is driven over a POSIX pty here")
+    full_env = isolated_env(None, dict(env or {}, **{TUI_MARKS_ENV: "1"}))
+    session = _Tui([os.path.abspath(bin_path)] + list(args), full_env, cwd, size)
+    exited = None
+    try:
+        session.settle(TUI_QUIET_S, TUI_QUIET_S)
+        for step in steps:
+            kind, _, rest = step.partition(":")
+            if kind == "ready":
+                session.wait_ready(WAIT_S)
+            elif kind == "wait":
+                text, _, limit = rest.rpartition(":")
+                session.wait_text(text, float(limit))
+            elif kind == "key":
+                session.write(TUI_KEYS[rest])
+            elif kind == "type":
+                for ch in rest:
+                    session.write(ch.encode("utf-8"))
+            elif kind == "sleep":
+                session.settle(float(rest), TUI_QUIET_S)
+            else:
+                raise ValueError(f"unknown step {step!r}")
+        exited = session.hang_up()
+    finally:
+        if exited is None:
+            session.hang_up()
+    if not exited:
+        raise AssertionError(f"metacodes-tui still ran {TUI_HANG_UP_GRACE_S:.0f}s after its terminal closed, killed")
+    return session.out
