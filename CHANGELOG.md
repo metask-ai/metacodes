@@ -84,6 +84,16 @@ status, compatibility boundaries, and entry points are defined by
   the fetch error if it fails
   ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
   [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
+- **`metacodes-tui` no longer defaults `/login` to "Keep this sign-in" or
+  prints "Sign in to Metask: /login" when a Metask sign-in has no model chosen
+  yet:** in that state (`MetaskModelUnchosen`, when no default DeepSeek model
+  or model list is available at start), `/login` opens with "Choose a model"
+  selected instead of "Keep this sign-in", and Enter opens the stored-session
+  model chooser. The unbound reminder, banner/status line, and refusal text
+  direct the user to `/model` instead of asking them to sign in again. Once a
+  model is chosen, `/login` keeps "Keep this sign-in" selected as before
+  ([#1620](https://github.com/metask-ai/metacodes/issues/1620)).
+
 - **`install.sh` no longer installs into `/.local` when `HOME` is empty, and
   no longer stops with `HOME: unbound variable` when it is unset:** an empty
   `HOME` made the default prefix `/.local/opt/metacodes` and the launcher
@@ -102,6 +112,12 @@ status, compatibility boundaries, and entry points are defined by
   from the start of the saved conversation and leaves `meta.json` as it is.
   This is not an ABI change: the `title` field keeps its place and type.
 
+- **`metacodes -p` exits 1 when an evaluation budget stops the run:** with an
+  evaluation host's metadata (`METACODES_EVAL_METADATA_FD`), a run whose
+  budget cannot cover another model request used to exit 0 with nothing on
+  stderr. It now exits 1 and says on stderr
+  `error: stopped (budget): the evaluation budget cannot cover another model request, so the run ended before it finished.`
+  A run without an evaluation budget exits as before.
 - **`metacodes-tui` on Windows no longer drops symbols such as ★ that are
   typed or pasted:** the Windows console delivers a character that is not on
   the keyboard layout as an Alt code, which the TUI took for a released key

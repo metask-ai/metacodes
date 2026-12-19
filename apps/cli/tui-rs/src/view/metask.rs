@@ -5,7 +5,6 @@ use super::login::pasted;
 use super::model_picker;
 use super::pane::Pane;
 use super::theme;
-use crate::app::metask::KEPT_LABELS;
 use crate::app::metask::KeptBox;
 use crate::app::metask::MetaskDialog;
 use crate::app::metask::Stage;
@@ -21,13 +20,16 @@ pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
             theme::warn(),
             "Metask no longer accepts the stored sign-in.",
         ),
+        Standing::ModelUnchosen => {
+            p.line(theme::warn(), "Signed in to Metask · no model chosen yet.")
+        }
         Standing::SignedIn => p.text("Signed in to Metask"),
         Standing::OnModel(model_and_level) => {
             p.text(&format!("Signed in to Metask · {model_and_level}"))
         }
     }
     p.blank();
-    for (i, label) in KEPT_LABELS.iter().enumerate() {
+    for (i, label) in k.labels().iter().enumerate() {
         p.option(Some(i + 1), k.sel == i, label, "");
     }
     p.blank();
@@ -36,7 +38,11 @@ pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
         "Signing in again ends this sign-in at Metask, moves other metacodes windows on this machine to the new one, and forgets the /model default.",
     );
     p.blank();
-    p.footer("↑/↓ to select · Enter to choose · Esc to keep");
+    p.footer(if k.standing == Standing::ModelUnchosen {
+        "↑/↓ to select · Enter to choose · Esc to close"
+    } else {
+        "↑/↓ to select · Enter to choose · Esc to keep"
+    });
     p.lines
 }
 
