@@ -1642,7 +1642,7 @@ fn a_live_shell_run_that_was_interrupted_or_backgrounded_says_so() {
 #[test]
 fn a_live_shell_echo_has_its_control_characters_replaced() {
     let mut d = driver("");
-    d.event(Event::Paste("!echo \u{1b}]52;c;aGk=\u{7}".into()));
+    d.state.composer.set_text("!echo \u{1b}]52;c;aGk=\u{7}");
     d.event(key(KeyCode::Enter));
     let echo = d
         .state

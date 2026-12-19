@@ -136,6 +136,7 @@ fn pasted_records(text: &str) -> Vec<u8> {
         .flat_map(|c| {
             let (vk, scan, unit) = match c {
                 '\r' | '\n' => (13, 28, 13),
+                '\x1b' => (27, 1, 27),
                 _ => (0, 0, c as u32),
             };
             [1, 0].map(|down| format!("{vk};{scan};{unit};{down};0;1"))
@@ -143,6 +144,23 @@ fn pasted_records(text: &str) -> Vec<u8> {
         .collect();
     let records: Vec<&str> = records.iter().map(String::as_str).collect();
     key_records(&records)
+}
+
+#[test]
+fn esc_cr_in_a_paste_is_one_line_break_and_nothing_is_sent() {
+    for paste in [
+        b"\x1b[200~first\x1b\rsecond\x1b[201~".to_vec(),
+        pasted_records("first\x1b\rsecond"),
+    ] {
+        let mut s = launch(&[]);
+        s.send(&paste);
+        s.wait_for("two draft lines", |s| {
+            s.draft_lines() == ["first", "second"]
+        });
+        s.settle(TYPING_PAUSE);
+        assert_eq!(s.draft_lines(), ["first", "second"], "{}", s.dump());
+        assert_eq!(sent_messages(&s), Vec::<String>::new(), "{}", s.dump());
+    }
 }
 
 #[test]
