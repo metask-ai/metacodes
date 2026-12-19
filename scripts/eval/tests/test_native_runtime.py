@@ -718,6 +718,7 @@ class HarnessRunsIsolationTest(unittest.TestCase):
     def test_run_e2e_prune_respects_e2e_runs_dir(self):
         default_runs = (REPO_ROOT / "tests" / "e2e" / "runs").resolve()
         before_default = _run_dirs(default_runs)
+        label = f"prune-check-{os.getpid()}"
         with temporary_directory_without_kgd() as directory:
             root = Path(directory)
             runs_dir = root / "isolated-runs"
@@ -732,7 +733,7 @@ class HarnessRunsIsolationTest(unittest.TestCase):
                 "E2E_BASE_URL": "http://127.0.0.1:1",
                 "E2E_AUTH_FILE": str(auth),
                 "E2E_KEEP": "1",
-                "E2E_RUN_LABEL": "prune-check",
+                "E2E_RUN_LABEL": label,
                 "E2E_RUNS_DIR": str(runs_dir),
                 "E2E_TIMEOUT": "30",
                 "METACODES_KG_AUTOSTART": "0",
@@ -751,12 +752,18 @@ class HarnessRunsIsolationTest(unittest.TestCase):
                         check=False,
                     )
                     self.assertEqual(completed.returncode, 0, completed.stdout)
+                    self.assertIn(str(runs_dir), completed.stdout)
                     time.sleep(1.1)
                 self.assertEqual(len(_run_dirs(runs_dir)), 1)
-                self.assertEqual(_run_dirs(default_runs), before_default)
+                leaked = [
+                    path
+                    for path in _run_dirs(default_runs) - before_default
+                    if label in path.name
+                ]
+                self.assertEqual(leaked, [])
             finally:
                 for path in _run_dirs(default_runs) - before_default:
-                    if "prune-check" in path.name:
+                    if label in path.name:
                         shutil.rmtree(path, ignore_errors=True)
 
 
