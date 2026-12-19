@@ -50,6 +50,19 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`metacodes-tui` writes Windows paths with backslashes only in `/mcp`
+  and `/teamwork` messages:** on Windows `/mcp` showed a server's log as
+  `C:\Users\me\.metacodes\logs/mcp\files.log` and the file to approve a
+  project server in as `C:\Users\me\.metacodes/config.json`, and a
+  rejected or cancelled `/teamwork` named its spend record as
+  `...\.metacodes/teamwork/<run>/budget.jsonl`. These paths now use `\`
+  throughout, as do the Skill folders the TUI asks the kernel to read.
+- **The startup suggestion keeps the whole file name of a path git put in
+  quotes on Windows:** git writes a name with an unusual character in
+  quotes with escapes such as `\033`, and when the suggestion had to be
+  shortened `metacodes-tui` on Windows cut the name at the backslash of the
+  escape, so `"notes/a\033b.zig"` became `"033b.zig"`. It now cuts only at
+  the `/` git puts between folders, on every platform.
 - **`metacodes-tui` takes Ctrl+I as Tab in terminals that report keys with
   the Kitty keyboard protocol or xterm's modified-key form:** there Ctrl+I
   arrives as `CSI 105;5u` or `CSI 27;5;105~` and did nothing, so `@R` with
