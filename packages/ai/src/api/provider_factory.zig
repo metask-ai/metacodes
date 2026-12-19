@@ -421,6 +421,88 @@ pub fn routeEndpoint(kind: types.ProviderKind, openai_protocol: types.OpenAIProt
     };
 }
 
+pub const EndpointProtocol = enum {
+    anthropic_messages,
+    openai_chat_completions,
+    openai_responses,
+    gemini_generate_content,
+    bedrock_converse,
+
+    fn title(self: EndpointProtocol) []const u8 {
+        return switch (self) {
+            .anthropic_messages => "Anthropic Messages",
+            .openai_chat_completions => "OpenAI Chat Completions",
+            .openai_responses => "OpenAI Responses",
+            .gemini_generate_content => "Gemini GenerateContent",
+            .bedrock_converse => "Bedrock Converse",
+        };
+    }
+
+    pub fn selected(kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol) EndpointProtocol {
+        return switch (kind) {
+            .anthropic => .anthropic_messages,
+            .openai => switch (openai_protocol) {
+                .chat_completions => .openai_chat_completions,
+                .responses => .openai_responses,
+            },
+            .gemini => .gemini_generate_content,
+            .bedrock => .bedrock_converse,
+        };
+    }
+
+    pub fn ofEndpoint(base_url: []const u8) ?EndpointProtocol {
+        const path = endpointPath(base_url);
+        for (endpoint_suffixes) |entry| {
+            if (path.len >= entry.suffix.len and std.ascii.eqlIgnoreCase(path[path.len - entry.suffix.len ..], entry.suffix))
+                return entry.protocol;
+        }
+        return null;
+    }
+};
+
+const endpoint_suffixes = [_]struct { suffix: []const u8, protocol: EndpointProtocol }{
+    .{ .suffix = "/chat/completions", .protocol = .openai_chat_completions },
+    .{ .suffix = "/responses", .protocol = .openai_responses },
+    .{ .suffix = "/messages", .protocol = .anthropic_messages },
+    .{ .suffix = ":generateContent", .protocol = .gemini_generate_content },
+    .{ .suffix = ":streamGenerateContent", .protocol = .gemini_generate_content },
+    .{ .suffix = "/converse", .protocol = .bedrock_converse },
+    .{ .suffix = "/converse-stream", .protocol = .bedrock_converse },
+};
+
+fn endpointPath(base_url: []const u8) []const u8 {
+    const end = std.mem.indexOfAny(u8, base_url, "?#") orelse base_url.len;
+    var rest = base_url[0..end];
+    if (std.mem.indexOf(u8, rest, "://")) |scheme_end| {
+        const authority = rest[scheme_end + "://".len ..];
+        rest = authority[std.mem.indexOfScalar(u8, authority, '/') orelse authority.len ..];
+    }
+    return std.mem.trimEnd(u8, rest, "/");
+}
+
+pub const ProtocolMismatch = struct {
+    endpoint: EndpointProtocol,
+    selected: EndpointProtocol,
+
+    pub fn message(self: ProtocolMismatch, comptime selectors: []const u8) []const u8 {
+        return switch (self.endpoint) {
+            inline else => |endpoint| switch (self.selected) {
+                inline else => |chosen| comptime std.fmt.comptimePrint(
+                    "base_url ends in the {s} endpoint path, but " ++ selectors ++ " select {s}",
+                    .{ endpoint.title(), chosen.title() },
+                ),
+            },
+        };
+    }
+};
+
+pub fn protocolMismatch(kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol, base_url: []const u8) ?ProtocolMismatch {
+    const endpoint = EndpointProtocol.ofEndpoint(base_url) orelse return null;
+    const chosen = EndpointProtocol.selected(kind, openai_protocol);
+    if (endpoint == chosen) return null;
+    return .{ .endpoint = endpoint, .selected = chosen };
+}
+
 fn servedWebSearch(kind: types.ProviderKind, model: []const u8, route: ?types.WebSearchRoute) ?types.WebSearchRoute {
     const search = route orelse return null;
     return switch (search.source) {
@@ -740,4 +822,33 @@ test "a search backend's origin is compared with the route's base URL, or with i
     try std.testing.expectEqualStrings(client_mod.ANTHROPIC_API_URL, routeEndpoint(.anthropic, .chat_completions, null));
     try std.testing.expectEqualStrings(gemini_mod.DEFAULT_GEMINI_BASE, routeEndpoint(.gemini, .chat_completions, null));
     try std.testing.expectEqualStrings(bedrock_mod.DEFAULT_BEDROCK_BASE, routeEndpoint(.bedrock, .chat_completions, null));
+}
+
+test "base_url protocol: a base_url names a protocol only by the end of its path, without query, fragment or trailing slashes" {
+    const Endpoint = EndpointProtocol;
+    for ([_]struct { url: []const u8, want: ?Endpoint }{
+        .{ .url = "", .want = null },
+        .{ .url = "http://messages", .want = null },
+        .{ .url = "https://api.example.com", .want = null },
+        .{ .url = "https://api.example.com/v1", .want = null },
+        .{ .url = "https://api.example.com/v1?next=/chat/completions", .want = null },
+        .{ .url = "https://api.example.com/v1#/responses", .want = null },
+        .{ .url = "https://api.example.com/v1/chat/completions-preview", .want = null },
+        .{ .url = "https://api.example.com/v1/chat/completions//?api-version=1#top", .want = .openai_chat_completions },
+        .{ .url = "https://api.example.com/v1/RESPONSES", .want = .openai_responses },
+        .{ .url = "/v1/messages", .want = .anthropic_messages },
+        .{ .url = "https://g.example/v1beta/models/m:streamGenerateContent?alt=sse", .want = .gemini_generate_content },
+        .{ .url = "https://g.example/v1beta/models/m:generateContent", .want = .gemini_generate_content },
+        .{ .url = "https://b.example/model/m/converse-stream", .want = .bedrock_converse },
+        .{ .url = "https://b.example/model/m/converse", .want = .bedrock_converse },
+    }) |case| try std.testing.expectEqual(case.want, Endpoint.ofEndpoint(case.url));
+
+    try std.testing.expect(protocolMismatch(.openai, .responses, "https://api.example.com/v1/responses") == null);
+    try std.testing.expect(protocolMismatch(.openai, .chat_completions, "https://api.example.com/v1") == null);
+    try std.testing.expect(protocolMismatch(.bedrock, .chat_completions, "https://b.example") == null);
+    const mismatch = protocolMismatch(.openai, .responses, "https://api.example.com/v1/chat/completions").?;
+    try std.testing.expectEqualStrings(
+        "base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind and openai_protocol select OpenAI Responses",
+        mismatch.message("provider_kind and openai_protocol"),
+    );
 }
