@@ -220,12 +220,7 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
                 // values.
                 let ch = std::char::from_u32(unicode_scalar_value as u32).unwrap();
                 let key_code = KeyCode::Char(ch);
-                let kind = if key_event.key_down {
-                    KeyEventKind::Press
-                } else {
-                    KeyEventKind::Release
-                };
-                let key_event = KeyEvent::new_with_kind(key_code, modifiers, kind);
+                let key_event = KeyEvent::new_with_kind(key_code, modifiers, KeyEventKind::Press);
                 return Some(WindowsKeyEvent::KeyEvent(key_event));
             }
         }
@@ -396,11 +391,45 @@ mod tests {
         }
     }
 
+    fn alt_key(key_down: bool, u_char: u16) -> KeyEventRecord {
+        KeyEventRecord {
+            virtual_key_code: VK_MENU as u16,
+            virtual_scan_code: 56,
+            ..record(key_down, u_char)
+        }
+    }
+
     fn emoji() -> Option<Event> {
         Some(Event::Key(KeyEvent::new(
             KeyCode::Char('😀'),
             KeyModifiers::NONE,
         )))
+    }
+
+    #[test]
+    fn alt_code_release_is_a_press_of_its_character() {
+        let mut buffer = None;
+        let events: Vec<_> = [alt_key(true, 0), alt_key(false, 0x2605)]
+            .into_iter()
+            .map(|record| handle_key_event(record, &mut buffer))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                None,
+                Some(Event::Key(KeyEvent::new(
+                    KeyCode::Char('★'),
+                    KeyModifiers::NONE
+                )))
+            ]
+        );
+    }
+
+    #[test]
+    fn alt_code_plain_alt_press_and_release_stay_no_event() {
+        let mut buffer = None;
+        assert_eq!(handle_key_event(alt_key(true, 0), &mut buffer), None);
+        assert_eq!(handle_key_event(alt_key(false, 0), &mut buffer), None);
     }
 
     #[test]
