@@ -115,3 +115,102 @@ fn windows_terminal_shows_shift_enter_before_any_key() {
     assert_eq!(above, ["ctrl + j for newline"]);
     assert_eq!(footer, "ctrl + j for newline");
 }
+
+#[test]
+fn a_newline_notice_that_fills_the_row_keeps_its_last_letter() {
+    let s = launch(&[(NEWLINE_ENV, "ctrl-j:setup-available")]);
+    let notice = newline_lines(&s);
+    let words: Vec<Vec<&str>> = notice
+        .iter()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    let want: Vec<&str> = "ctrl + j for newline · /terminal-setup makes shift + ⏎ work here"
+        .split_whitespace()
+        .collect();
+    assert_eq!(words, [want], "{}", s.dump());
+}
+
+fn pasted_records(text: &str) -> Vec<u8> {
+    let records: Vec<String> = text
+        .chars()
+        .flat_map(|c| {
+            let (vk, scan, unit) = match c {
+                '\r' | '\n' => (13, 28, 13),
+                _ => (0, 0, c as u32),
+            };
+            [1, 0].map(|down| format!("{vk};{scan};{unit};{down};0;1"))
+        })
+        .collect();
+    let records: Vec<&str> = records.iter().map(String::as_str).collect();
+    key_records(&records)
+}
+
+#[test]
+fn a_paste_of_key_records_ending_in_a_line_break_folds_and_sends_nothing() {
+    let (mut spec, dir) = Spawn::demo("await-input\nassistant hello\nend\n", 100, 30);
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    spec.args.push("--state-dir".into());
+    spec.args.push(state.to_string_lossy().into_owned());
+    let mut s = Session::start(spec, dir);
+    assert!(
+        s.try_wait_for(FIRST_FRAME, |s| s.draft_lines() == [""]),
+        "no input box\n{}",
+        s.dump()
+    );
+    s.send(&pasted_records("lf alpha\rlf beta\rlf gamma\r"));
+    s.wait_for("the folded paste", |s| {
+        s.draft_lines() == ["[Pasted text #1 +3 lines]"]
+    });
+    s.settle(TYPING_PAUSE);
+    assert_eq!(s.draft_lines(), ["[Pasted text #1 +3 lines]"]);
+    assert_eq!(sent_messages(&s), Vec::<String>::new(), "{}", s.dump());
+    let stored = s.dir.path().join("state").join("pastes").join("1.txt");
+    assert_eq!(
+        std::fs::read_to_string(stored).unwrap(),
+        "lf alpha\nlf beta\nlf gamma\n"
+    );
+
+    s.send(&key_records(&PLAIN_ENTER));
+    s.wait_for("the message is sent", |s| {
+        sent_messages(s) == ["❯ [Pasted text #1 +3 lines]"]
+    });
+}
+
+#[test]
+fn a_reply_row_that_ends_with_a_wide_character_in_the_last_column_keeps_it() {
+    let row = "一二三四五六七八九十一二三四五六七八九";
+    let (spec, dir) = Spawn::demo(&format!("user hi\nassistant {row}\nend\n"), 40, 12);
+    let mut s = Session::start(spec, dir);
+    s.wait_step(0);
+    s.advance(1, 1);
+    s.advance(1, 2);
+    let want = format!("⏺ {row}");
+    s.wait_for("the whole reply row", |s| s.lines().contains(&want));
+}
+
+#[test]
+fn a_draft_whose_rows_reach_the_last_column_keeps_every_character() {
+    let squash = |s: &Session| -> String {
+        s.draft_lines()
+            .concat()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    for (cols, rows) in [(60, 20), (100, 30)] {
+        let full_row: String = "一二三四五六七八九十"
+            .chars()
+            .cycle()
+            .take(usize::from(cols - 2) / 2)
+            .collect();
+        let draft = format!("{full_row}然后折行继续写到行尾为止");
+        let (spec, dir) = Spawn::demo("user hi\n", cols, rows);
+        let mut s = Session::start(spec, dir);
+        s.wait_step(0);
+        s.send(format!("\x1b[200~{draft}\x1b[201~").as_bytes());
+        s.wait_for(&format!("the whole draft at {cols}x{rows}"), |s| {
+            squash(s) == draft
+        });
+    }
+}

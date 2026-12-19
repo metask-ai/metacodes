@@ -204,13 +204,20 @@ fn teamwork_skip_interview_runs_on_a_worker_thread_and_reject_starts_nothing() {
             now,
         );
         pump(&mut state, &mut kernel, fx);
-        let root = kernel.state_root().unwrap().display().to_string();
+        let budget = kernel
+            .state_root()
+            .unwrap()
+            .join("teamwork")
+            .join(&run_id)
+            .join("budget.jsonl")
+            .display()
+            .to_string();
         assert_eq!(
             last(&state),
             (
                 CellKind::CommandResult,
                 format!(
-                    "Rejected. Nothing was started. Any interview spend is recorded in {root}/teamwork/{run_id}/budget.jsonl."
+                    "Rejected. Nothing was started. Any interview spend is recorded in {budget}."
                 )
             )
         );

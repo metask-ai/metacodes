@@ -240,8 +240,14 @@ pub fn skills_report(
     };
     if catalog.skills.is_empty() && catalog.issue_count == 0 {
         return format!(
-            "No skills installed. Put <name>/SKILL.md under any of:\n  {}/skills  ~/.agents/skills  ~/.claude/skills  ~/.codex/skills\n  <project>/.metacodes/skills  .agents/skills  .claude/skills  .codex/skills\n",
-            state_root.unwrap_or("~/.metacodes")
+            "No skills installed. Put <name>/SKILL.md under any of:\n  {}  ~/.agents/skills  ~/.claude/skills  ~/.codex/skills\n  <project>/.metacodes/skills  .agents/skills  .claude/skills  .codex/skills\n",
+            state_root.map_or_else(
+                || "~/.metacodes/skills".to_string(),
+                |root| std::path::Path::new(root)
+                    .join("skills")
+                    .display()
+                    .to_string()
+            )
         );
     }
     let mut out = format!("Skills ({}):\n", catalog.skills.len());

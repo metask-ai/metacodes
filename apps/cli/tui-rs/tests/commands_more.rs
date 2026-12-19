@@ -505,11 +505,12 @@ fn mcp_lists_configured_servers_with_their_state() {
         Slot::McpConfiguration,
         Ok(r#"{"servers":[],"pending":[],"disabled":[],"problems":[]}"#.into()),
     );
+    let config_json = Path::new("/st").join("config.json").display().to_string();
     send(&mut d, "/mcp");
     assert!(
         last(&d)
             .1
-            .starts_with("MCP servers: (none configured)\n\nmetacodes reads, highest precedence first:\n  /st/config.json  {\"mcpServers\""),
+            .starts_with(&format!("MCP servers: (none configured)\n\nmetacodes reads, highest precedence first:\n  {config_json}  {{\"mcpServers\"")),
         "{}",
         last(&d).1
     );
@@ -524,7 +525,9 @@ fn mcp_lists_configured_servers_with_their_state() {
     send(&mut d, "/mcp");
     assert_eq!(
         last(&d).1,
-        "MCP servers (2):\n  ● files  3 tools as mcp__files__*  (metacodes config)\n      /st/config.json\n  ✗ web  spawn failed  (Claude Code user)\n      /h/.claude.json\n  ○ proj  awaiting approval (project /p/.mcp.json); add \"proj\" to \"enabledMcpjsonServers\" in /st/config.json\n  ○ old  disabled\n  ! /h/.claude.json / x: bad url"
+        format!(
+            "MCP servers (2):\n  ● files  3 tools as mcp__files__*  (metacodes config)\n      /st/config.json\n  ✗ web  spawn failed  (Claude Code user)\n      /h/.claude.json\n  ○ proj  awaiting approval (project /p/.mcp.json); add \"proj\" to \"enabledMcpjsonServers\" in {config_json}\n  ○ old  disabled\n  ! /h/.claude.json / x: bad url"
+        )
     );
     send(&mut d, "/mcp reconnect a b");
     assert_eq!(last(&d).1, "usage: /mcp [reconnect [<server>]]");
@@ -672,9 +675,11 @@ fn no_configured_mcp_servers_stops_the_footer_from_asking() {
 fn mcp_names_why_a_reconnect_target_is_refused_and_shows_unloaded_servers() {
     let mut d = driver("");
     let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(home.path().join("logs/mcp")).unwrap();
-    std::fs::write(home.path().join("logs/mcp/files.log"), "started\n").unwrap();
-    let root = home.path().display().to_string();
+    let logs = home.path().join("logs").join("mcp");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("files.log"), "started\n").unwrap();
+    let log = logs.join("files.log").display().to_string();
+    let config_json = home.path().join("config.json").display().to_string();
     d.state.state_root = Some(home.path().to_path_buf());
     d.kernel.json.insert(
         Slot::McpConfiguration,
@@ -687,7 +692,7 @@ fn mcp_names_why_a_reconnect_target_is_refused_and_shows_unloaded_servers() {
     send(&mut d, "/mcp");
     let text = last(&d).1;
     assert!(
-        text.contains(&format!("  ○ files  not connected (/mcp reconnect)  (metacodes config)\n      /st/config.json  log: {root}/logs/mcp/files.log\n")),
+        text.contains(&format!("  ○ files  not connected (/mcp reconnect)  (metacodes config)\n      /st/config.json  log: {log}\n")),
         "{text}"
     );
     d.kernel.json.insert(
@@ -703,7 +708,7 @@ fn mcp_names_why_a_reconnect_target_is_refused_and_shows_unloaded_servers() {
         (
             "proj",
             format!(
-                "'proj' is a project server awaiting approval; add \"proj\" to \"enabledMcpjsonServers\" in {root}/config.json, then reconnect."
+                "'proj' is a project server awaiting approval; add \"proj\" to \"enabledMcpjsonServers\" in {config_json}, then reconnect."
             ),
         ),
         (
