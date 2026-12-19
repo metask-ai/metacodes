@@ -1485,6 +1485,9 @@ fn a_rejected_key_names_its_variable_and_the_env_file_to_check() {
 
 #[test]
 fn a_messages_base_ending_in_v1_sends_to_v1_messages_once() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
     locked(|| {
         let boot = Boot::new().env("RELAY_API_KEY", "sk-shell-relay-6666");
         let origin = boot.provider.origin();
