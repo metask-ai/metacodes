@@ -33,7 +33,7 @@ from scripts.eval.chained_runner import (
 from scripts.eval.e2e_adapter import comparison_fingerprints
 from scripts.eval.memory_budget_journal import BudgetJournal
 from scripts.eval.model import ValidationError
-from scripts.eval.paired_runner import _run_once
+from scripts.eval.paired_runner import MULTI_SEGMENT_REFUSAL, _run_once
 from scripts.eval.tests.posix_only import (
     POSIX,
     requires_posix_budget_journal,
@@ -589,6 +589,17 @@ class ChainedRunnerTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValidationError, "outside the chain directory"):
                     self.run_chains(replicates=1, attempts=1, budget_journal_path=inside)
         self.assertEqual(self.harness.invocations, [])
+
+    def test_a_multi_segment_task_is_refused_before_any_attempt(self):
+        scenarios = self.root / "tests" / "e2e" / "scenarios"
+        scenarios.mkdir(parents=True, exist_ok=True)
+        (scenarios / "a_task.txt").write_text("run a_task\n", encoding="utf-8")
+        (scenarios / "b_task.txt").write_text("phase one\n---\nphase two\n", encoding="utf-8")
+        with self.assertRaises(ValidationError) as raised:
+            self.run_chains(replicates=1, attempts=1)
+        self.assertEqual(str(raised.exception), f"b_task: {MULTI_SEGMENT_REFUSAL}")
+        self.assertEqual(self.harness.invocations, [])
+        self.assertFalse(self.journal.exists())
 
     def test_a_changed_archive_fails_closed_on_resume(self):
         self.run_chains(replicates=1, attempts=2)

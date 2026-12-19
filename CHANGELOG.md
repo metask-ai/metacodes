@@ -101,6 +101,12 @@ status, compatibility boundaries, and entry points are defined by
   from the start of the saved conversation and leaves `meta.json` as it is.
   This is not an ABI change: the `title` field keeps its place and type.
 
+- **`metacodes -p` exits 1 when an evaluation budget stops the run:** with an
+  evaluation host's metadata (`METACODES_EVAL_METADATA_FD`), a run whose
+  budget cannot cover another model request used to exit 0 with nothing on
+  stderr. It now exits 1 and says on stderr
+  `error: stopped (budget): the evaluation budget cannot cover another model request, so the run ended before it finished.`
+  A run without an evaluation budget exits as before.
 - **`metacodes-tui` on Windows no longer drops symbols such as ★ that are
   typed or pasted:** the Windows console delivers a character that is not on
   the keyboard layout as an Alt code, which the TUI took for a released key

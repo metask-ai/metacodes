@@ -5,9 +5,11 @@
 > ⚠️ 这不是单元/L2 测试。它需要**真网络 + 真 token**、消耗真实 model 用量,**不进默认 CI**。
 > 单元/L2 测试仍走 `zig build test`。
 
-> **暂停中:** `run_e2e.sh` 和 `lib.sh` 把场景用管道喂给内置的交互界面,而内置交互界面已经删除。
-> 在移植到 `-p` 之前(后续 PR),这个 harness 和依赖它的 `scripts/eval/paired_runner.py`、
-> `scripts/eval/chained_runner.py` 都不能用。下面不调用模型的 daemon、TinyKG 烟测不受影响。
+> **只跑单段场景:** harness 把一个场景整段作为一次 headless `-p` 跑完。用 `---` 分成多段的场景
+> 暂停:`lib.sh` 在启动二进制之前拒绝它,退出码 92,`<场景>.log` 写
+> `multi-segment scenarios need -p --session to resume and a cross-process eval channel; not yet supported`;
+> 评测导入把它记成无效 rollout(`nonzero_exit:92`),不算模型失败。`scripts/eval` 的各个
+> runner 在第一次付费 rollout 之前就拒绝选中的多段任务。哪些套件能跑见 `evals/README.md`。
 
 TinyKG 另有一个不调用模型的真进程启动恢复烟测(`zig build test` 在 POSIX 上自动跑):
 
@@ -62,21 +64,22 @@ zig build && python3 tests/e2e/headless_stop_notice_e2e.py
 
 ## 它怎么工作
 
-cc-zig 的 REPL 在**非 tty(stdin 是管道)** 下走 `readLineBuffered` 干净逐行读取,
-且同一进程内 `app.conversation` 跨行持续累积 —— 即**真·连续多轮对话,模型保留上下文**,
-输出无 ANSI 污染。框架据此把场景脚本的每一段作为一行喂进去:
+框架把单段场景整段(段内换行压成空格)作为一次 headless 提示词交给二进制,跑完一次 Run 即退出,
+输出无 ANSI 污染:
 
 ```
-场景脚本(--- 分隔多段)
-   │  每段 → 一行 → 一轮完整 agent turn(含多次 tool 调用)
+场景脚本(单段)
+   │  整段 → 一次 Run(含多次 tool 调用)
    ▼
-echo 各行 | metacodes --permission bypassPermissions   (cd 到隔离 workdir)
+metacodes --permission bypassPermissions ... -p "<整段>" < /dev/null   (cd 到隔离 workdir)
    │
    ▼
 全量 stdout → logfile → 收集产物 + 工具调用痕迹 + 错误 → REPORT.md
 ```
 
-`--permission bypassPermissions`:无人值守,工具调用不卡权限 prompt(非 tty 无法应答)。
+`--permission bypassPermissions`:无人值守,工具调用不卡权限 prompt。headless 无人应答,
+其它模式下需要询问的权限一律拒绝,除非 `ANSWERS=` 预置了应答。多段场景(`---` 分隔)需要
+`-p --session` 接上前一段的对话和跨进程的评测通道,两者都还没有,所以暂停(退出码 92)。
 
 ## 用法
 
@@ -117,7 +120,7 @@ tests/e2e/replay_e2e.sh runs/<ts>/02_html_game/cassette scenarios/02_html_game.t
 - **EXPECT 断言(Stage 8)**:`EXPECT_FILE` / `EXPECT_CONTAINS` / `EXPECT_MIN_LINES` /
   `EXPECT_ABSENT`,默认软(REPORT 标 PASS/FAIL),`EXPECT_HARD=1` 进退出码。
 - **应答通道(Stage 3)**:`ANSWERS=fixtures/x.txt` → `--answers-file`,让 default 模式下
-  `.ask` / AskUserQuestion 在无人值守下从预置队列弹应答(不读被 REPL 独占的 fd 0)。
+  `.ask` / AskUserQuestion 在无人值守下从预置队列弹应答(headless 不读 stdin)。
 
 ## `.conf` 格式
 
@@ -154,7 +157,7 @@ TIMEOUT=600
 - HTML 有没有 `<canvas>` / `requestAnimationFrame` / 键盘事件(软信号,报告里标 ✓/ℹ)?
 - 工具调用统计合不合理(建文件场景应有 Write/Bash)?
 - 有没有 error/panic/Unauthorized?
-- 多轮场景(04)模型是否记得前面建的文件(看总结那轮的回复)?
+- 多轮场景(04)暂停:REPORT 里是退出码 92 和拒绝原因,不是模型输出。
 
 ## 场景清单
 
@@ -171,5 +174,5 @@ TIMEOUT=600
 
 ## 加新场景
 
-在 `scenarios/` 放一个 `NN_name.txt`,`---` 单独一行分隔多段(每段 = 一轮 REPL 输入)。
-段内可换行(会被压成空格);段之间**不要**留裸空行(空行会被 REPL 当 EOF 提前退出)。
+在 `scenarios/` 放一个 `NN_name.txt`,整段就是一次 `-p` 提示词;段内可换行(会被压成空格)。
+`---` 单独一行会把场景分成多段,多段场景目前被拒绝(退出码 92)。

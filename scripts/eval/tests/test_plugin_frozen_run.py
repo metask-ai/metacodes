@@ -72,6 +72,18 @@ PROTOCOL = ROOT / "evals/plugin-v1/protocol.json"
 # suite's concurrent shards run the whole group in one process
 # (scripts/eval/tests/run_shard.py).
 EVAL_SHARD_GROUP = "plugin-v1"
+
+
+def setUpModule() -> None:
+    for target in (
+        "scripts.eval.paired_runner.require_single_segment_scenarios",
+        "scripts.eval.plugin_pair_runner.require_single_segment_scenarios",
+    ):
+        patcher = mock.patch(target)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+
+
 INVENTORIES = mock.patch(
     "scripts.eval.plugin_pair_runner._verify_arm_inventory",
     lambda root, protocol, arm, executable, runtime: "inventory-" + arm,
