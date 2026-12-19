@@ -29,10 +29,6 @@ pub enum Purpose {
         previous: Option<String>,
     },
     AddDir(String),
-    Kg,
-    KgPlanRoot,
-    KgPlan,
-    KgSync,
     SkillCatalog,
     SkillStates(super::skills::Catalog),
     SkillSaved(usize),
@@ -1074,56 +1070,6 @@ pub fn parse_mode(name: &str) -> Option<&'static str> {
     None
 }
 
-pub const KG_USAGE: &str = "Usage: /kg [plan | sync]";
-
-pub fn kg_unavailable(v: &Value) -> Option<String> {
-    if v["ready"].as_bool() == Some(true) {
-        return None;
-    }
-    let degraded = &v["degraded"];
-    let kind = {
-        let k = str_of(degraded, "kind");
-        if k.is_empty() { "unconfigured" } else { k }
-    };
-    Some(format!(
-        "KG unavailable: {kind}\nReason: {}\nFix: {}",
-        str_of(degraded, "message"),
-        str_of(degraded, "hint")
-    ))
-}
-
-pub fn kg_report(json: &str) -> Styled {
-    let mut out = Styled::default();
-    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
-    if let Some(text) = kg_unavailable(&v) {
-        out.plain(&text);
-        return out;
-    }
-    out.plain(&format!(
-        "KG store: {}\ndomain:   {}",
-        str_of(&v, "transport"),
-        str_of(&v, "domain")
-    ));
-    if v["plan_root_id"].is_null() {
-        out.plain("No active plan or inbox for this project. One appears after a plan is approved or a task is created.");
-    }
-    out
-}
-
-fn cwd_request(state: &UiState) -> String {
-    serde_json::json!({ "cwd": state.info.cwd }).to_string()
-}
-
-pub fn kg_command(state: &mut UiState, args: &str) -> Vec<Effect> {
-    let arg = args.trim_matches([' ', '\t']);
-    match arg {
-        "" => vec![ask(Purpose::Kg, Slot::KgStatus, cwd_request(state))],
-        "plan" => vec![ask(Purpose::KgPlanRoot, Slot::KgStatus, cwd_request(state))],
-        "sync" => vec![ask(Purpose::KgSync, Slot::KgSync, cwd_request(state))],
-        _ => say(state, CellKind::CommandResult, KG_USAGE),
-    }
-}
-
 pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, String>) -> Vec<Effect> {
     let json = match outcome {
         Ok(Reply::Json(json)) => Ok(json),
@@ -1510,57 +1456,6 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             }
             Vec::new()
         }
-        Purpose::Kg => match json {
-            Ok(json) => kg_report(&json).push(state),
-            Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
-        },
-        Purpose::KgPlanRoot => match json {
-            Ok(json) => {
-                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
-                if let Some(text) = kg_unavailable(&v) {
-                    return say(state, CellKind::CommandResult, &text);
-                }
-                match v["plan_root_id"].as_u64() {
-                    Some(root) => {
-                        let request = serde_json::json!({ "cwd": state.info.cwd, "root_id": root })
-                            .to_string();
-                        vec![ask(Purpose::KgPlan, Slot::KgPlan, request)]
-                    }
-                    None => say(
-                        state,
-                        CellKind::CommandResult,
-                        "This project has no kg_root, so there is no plan to show.",
-                    ),
-                }
-            }
-            Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
-        },
-        Purpose::KgPlan => match json {
-            Ok(json) => {
-                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
-                let md = str_of(&v, "markdown").trim_end_matches('\n').to_string();
-                say(state, CellKind::CommandResult, &md)
-            }
-            Err(err) => say(
-                state,
-                CellKind::CommandResult,
-                &format!("Could not render the plan: {err}"),
-            ),
-        },
-        Purpose::KgSync => match json {
-            Ok(json) => {
-                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
-                let n = |k: &str| v[k].as_u64().unwrap_or(0);
-                let text = format!(
-                    "Memory sync done: {} imported, {} failed, {} skipped (index or invalid path).",
-                    n("synced"),
-                    n("failed"),
-                    n("skipped")
-                );
-                say(state, CellKind::CommandResult, &text)
-            }
-            Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
-        },
     }
 }
 
