@@ -590,7 +590,6 @@ class ChainedRunnerTest(unittest.TestCase):
                     self.run_chains(replicates=1, attempts=1, budget_journal_path=inside)
         self.assertEqual(self.harness.invocations, [])
 
-
     def test_a_multi_segment_task_is_refused_before_any_attempt(self):
         scenarios = self.root / "tests" / "e2e" / "scenarios"
         scenarios.mkdir(parents=True, exist_ok=True)

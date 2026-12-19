@@ -165,7 +165,6 @@ class LongHorizonExperimentTest(unittest.TestCase):
         self.single_segment_check = segment_patcher.start()
         self.addCleanup(segment_patcher.stop)
 
-
     def test_multi_arm_refuses_the_multi_segment_long_horizon_suites_first(self):
         self.single_segment_check.side_effect = require_single_segment_scenarios
         for experiment, suite, suite_path in (

@@ -978,6 +978,7 @@ MULTI_SEGMENT_REFUSAL = (
     "multi-segment scenarios need -p --session to resume and a cross-process "
     "eval channel; not yet supported"
 )
+EMPTY_SCENARIO_REFUSAL = "scenario has no prompt"
 SCENARIO_SEGMENT_SEPARATOR = re.compile(r"---[ \t\r\v\f]*")
 
 
@@ -995,16 +996,21 @@ def scenario_segment_count(path: Path) -> int:
 
 def require_single_segment_scenarios(repo_root: Path, selector: str) -> None:
     scenarios = repo_root / "tests/e2e/scenarios"
-    multi = sorted(
-        {
-            path.stem
-            for pattern in selector.split(",")
-            for path in scenarios.glob(f"{pattern}.txt")
-            if scenario_segment_count(path) > 1
-        }
-    )
-    if multi:
-        raise ValidationError(f"{', '.join(multi)}: {MULTI_SEGMENT_REFUSAL}")
+    counts = {
+        path.stem: scenario_segment_count(path)
+        for pattern in selector.split(",")
+        for path in scenarios.glob(f"{pattern}.txt")
+    }
+    refusals = [
+        f"{', '.join(names)}: {reason}"
+        for names, reason in (
+            (sorted(name for name, count in counts.items() if count == 0), EMPTY_SCENARIO_REFUSAL),
+            (sorted(name for name, count in counts.items() if count > 1), MULTI_SEGMENT_REFUSAL),
+        )
+        if names
+    ]
+    if refusals:
+        raise ValidationError("; ".join(refusals))
 
 
 def _require_sha256(path: Path, expected: str, label: str) -> None:

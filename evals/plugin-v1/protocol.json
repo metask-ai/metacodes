@@ -122,7 +122,7 @@
     "interpretation": "The 18 paired observations are a development gate. They may reject the plugin candidate but cannot establish a general coding-benchmark advantage or a public leaderboard claim. Promotion still requires the repository release contract and then an external WorkBuddy development cohort."
   },
   "pinned_evaluator_files": {
-    "scripts/eval/paired_runner.py": "3dee68701abff6a19fd661307edc98ea5b39587843c427e26c90feb662873b26",
+    "scripts/eval/paired_runner.py": "1a3fb580a11e542b592f5458d36d466085f857abfb746ad06e0dadbffddeba58",
     "scripts/eval/analysis.py": "4d93d9fc83a38804dd41e587178fff299cff911b584d9a46dad021c9e9a08516",
     "scripts/eval/e2e_adapter.py": "23adcf9e0747ce122926bb501676d53810825bb1440d0c750620b72246a73e9c",
     "scripts/eval/model.py": "657169419417082e55e560c68d71e1e92dea9d73a37cc2619499de34efb10b7c",

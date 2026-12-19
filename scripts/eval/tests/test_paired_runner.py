@@ -15,6 +15,7 @@ from scripts.eval.paired_runner import (
     _require_remaining_schedule_capacity,
     _require_runtime_budget_provenance,
     _remaining_multi_budget,
+    EMPTY_SCENARIO_REFUSAL,
     MULTI_SEGMENT_REFUSAL,
     _run_once,
     alternating_schedule,
@@ -633,7 +634,6 @@ class PairedRunnerTest(unittest.TestCase):
             self.assertEqual(raised.exception.returncode, 1)
             self.assertEqual(raised.exception.run_dir, (runs / "invalid-evidence").resolve())
 
-
     def test_segment_count_splits_a_scenario_as_the_harness_does(self):
         scenarios = REPO_ROOT / "tests" / "e2e" / "scenarios"
         self.assertEqual(scenario_segment_count(scenarios / "00_smoke.txt"), 1)
@@ -659,6 +659,25 @@ class PairedRunnerTest(unittest.TestCase):
             "84_repo_windows_lock_liveness, 85_repo_skill_catalog_identity: "
             + MULTI_SEGMENT_REFUSAL,
         )
+
+    def test_refusal_also_names_a_scenario_without_a_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scenarios = root / "tests" / "e2e" / "scenarios"
+            scenarios.mkdir(parents=True)
+            (scenarios / "a_single.txt").write_text("run a_single\n", encoding="utf-8")
+            (scenarios / "b_empty.txt").write_text("\n---\n\n", encoding="utf-8")
+            (scenarios / "c_multi.txt").write_text("one\n---\ntwo\n", encoding="utf-8")
+            require_single_segment_scenarios(root, "a_single")
+            with self.assertRaises(ValidationError) as raised:
+                require_single_segment_scenarios(root, "b_empty")
+            self.assertEqual(str(raised.exception), f"b_empty: {EMPTY_SCENARIO_REFUSAL}")
+            with self.assertRaises(ValidationError) as raised:
+                require_single_segment_scenarios(root, "*")
+            self.assertEqual(
+                str(raised.exception),
+                f"b_empty: {EMPTY_SCENARIO_REFUSAL}; c_multi: {MULTI_SEGMENT_REFUSAL}",
+            )
 
     def test_run_once_refuses_a_multi_segment_scenario_before_the_harness_starts(self):
         with tempfile.TemporaryDirectory() as directory:

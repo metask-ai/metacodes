@@ -116,7 +116,6 @@ class PluginPairRunnerTest(unittest.TestCase):
                     frozen_manifest_file=temporary / "missing-manifest",
                 )
 
-
     def test_paid_pair_refuses_its_multi_segment_tasks_before_the_manifest(self) -> None:
         task_ids = load_protocol_structure(ROOT, PROTOCOL)["coding_pair"]["task_ids"]
         with tempfile.TemporaryDirectory() as directory, mock.patch(

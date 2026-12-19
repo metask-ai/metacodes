@@ -430,6 +430,7 @@ class NativeRuntimeTest(unittest.TestCase):
                     completed, created = _run_harness(
                         binary, "04_modify_feature", server.url, directory
                     )
+                self.assertEqual(completed.returncode, 0, completed.stdout)
                 self.assertEqual(len(created), 1, completed.stdout)
                 run_dir = created[0]
                 self.assertEqual(server.requests, [])

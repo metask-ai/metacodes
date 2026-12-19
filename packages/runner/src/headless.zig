@@ -546,6 +546,7 @@ pub fn run(
     const final_text_owned = projected.text == null;
     const text_kind = if (projected.text != null) projected.kind else fallbackTextKind(final_text);
     defer if (final_text_owned and final_text.len > 0) allocator.free(final_text);
+    const abort_reason = app.abort.reason();
 
     if (json_output) {
         try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, result, &app.usage, app.activeModel());
@@ -554,13 +555,13 @@ pub fn run(
         writeStdout(final_text);
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
         printIntegrityNotice(allocator, &integrity_report);
-        printStopNotice(result, app.abort.reason());
+        printStopNotice(result, abort_reason);
     }
     // stdout carries the answer (or the result line); the stall notice goes to
     // stderr, where a person running the command still sees it.
     if (result.stall) |report| printStallNotice(allocator, report);
 
-    return runExitCode(result.stop_reason, app.abort.reason());
+    return runExitCode(result.stop_reason, abort_reason);
 }
 
 /// 构造 agent_loop.Options(run + resumeSuspended 共用,消两份字段漂移)。
@@ -853,15 +854,16 @@ pub fn resumeSuspended(
     const final_text_owned = projected.text == null;
     const text_kind = if (projected.text != null) projected.kind else fallbackTextKind(final_text);
     defer if (final_text_owned and final_text.len > 0) allocator.free(final_text);
+    const abort_reason = app.abort.reason();
     if (json_output) {
         try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, result, &app.usage, app.activeModel());
     } else {
         writeStdout(final_text);
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
         printIntegrityNotice(allocator, &integrity_report);
-        printStopNotice(result, app.abort.reason());
+        printStopNotice(result, abort_reason);
     }
-    return runExitCode(result.stop_reason, app.abort.reason());
+    return runExitCode(result.stop_reason, abort_reason);
 }
 
 /// Install the process-input ownership boundary used by both fresh headless
@@ -1180,9 +1182,11 @@ test "a Run the evaluation budget stopped exits 1 with a notice; any other budge
         if (stop_reason == .budget) continue;
         for (std.enums.values(AbortReason)) |abort_reason| {
             try std.testing.expectEqual(exitCodeFor(stop_reason), runExitCode(stop_reason, abort_reason));
+            var observed_buf: [STOP_NOTICE_BUF_LEN]u8 = undefined;
             const expected = stopNotice(&buf, stop_reason, 3);
-            const observed = runStopNotice(&buf, stop_reason, abort_reason, 3);
+            const observed = runStopNotice(&observed_buf, stop_reason, abort_reason, 3);
             try std.testing.expectEqual(expected == null, observed == null);
+            if (observed) |notice| try std.testing.expectEqualStrings(expected.?, notice);
         }
     }
 }
