@@ -831,25 +831,21 @@ class InstallShTest(unittest.TestCase):
                 self.assertIn("cargo output line", log)
                 self.assertIn("--checkout", argv)
 
-    def test_a_dev_build_without_cargo_says_so_in_one_line_and_still_installs(self):
+    def test_a_dev_build_without_cargo_stops_before_building_anything(self):
         for shell in posix_shells():
             with self.subTest(shell=shell):
                 code, err, argv, checkout, recorded = self.dev_build(tui=True, cargo=False, shell=shell)
-                self.assertEqual(code, 0, err)
-                notes = [line for line in err.splitlines() if "Rust interface" in line]
+                self.assertEqual(code, 1, err)
                 self.assertEqual(
-                    notes,
+                    err.splitlines(),
                     [
-                        "install.sh: cargo is not on PATH, so this install comes without the Rust interface and "
-                        "uses the built-in one; install Rust (https://rustup.rs) and rerun to add it"
+                        "install.sh: --dev needs cargo on PATH to build metacodes-tui, the terminal interface; "
+                        "install Rust (https://rustup.rs) and rerun"
                     ],
                 )
-                self.assertNotIn("release-build", recorded)
-                self.assertNotIn("zig-agentcore:archive", recorded)
-                self.assertFalse([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")])
-                self.assertFalse((checkout / "zig-out" / "dev-unit-tui").exists())
-                self.assertIn("--checkout", argv)
-                self.assertEqual(argv[argv.index("--checkout") + 1], str(checkout))
+                self.assertEqual(recorded, {})
+                self.assertIsNone(argv)
+                self.assertFalse((checkout / "zig-out").exists())
 
     def test_a_checkout_without_the_rust_interface_builds_as_before(self):
         code, err, argv, _, recorded = self.dev_build(tui=False, cargo=True)
@@ -859,55 +855,45 @@ class InstallShTest(unittest.TestCase):
         self.assertFalse([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")])
         self.assertIn("--checkout", argv)
 
-    def test_a_rust_build_that_fails_leaves_the_install_with_the_built_in_interface(self):
+    def test_a_rust_build_that_fails_stops_the_install_and_prints_the_end_of_its_log(self):
         for shell in posix_shells():
             with self.subTest(shell=shell):
                 code, err, argv, checkout, recorded = self.dev_build(tui=True, cargo=True, fail_step="cargo", shell=shell)
-                self.assertEqual(code, 0, err)
+                self.assertEqual(code, 7, err)
                 log = checkout / "zig-out" / "dev-unit.log"
                 lines = err.splitlines()
-                self.assertEqual(
-                    [line for line in lines if "did not build" in line],
-                    [
-                        f"install.sh: the Rust interface did not build (see {log}), so this install uses the "
-                        "built-in one; fix the build and rerun to add it"
-                    ],
-                )
-                self.assertNotIn("cargo output line", err)
-                self.assertNotIn("failed (exit", err)
-                self.assertNotIn("the last 40 lines", err)
-                self.assertLessEqual(len(lines), 6, err)
-                self.assertIn("cargo output line", log.read_text(encoding="utf-8").splitlines())
+                self.assertIn(f"install.sh: building the Rust interface failed (exit 7); the last 40 lines of {log}:", lines)
+                self.assertIn("cargo output line", lines)
+                self.assertIn(f"install.sh: the full build log is {log}", lines)
+                self.assertNotIn("built-in", err)
                 self.assertIn("cargo", recorded)
-                self.assertFalse([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")])
+                self.assertNotIn("zig-release:verify", recorded)
                 self.assertFalse((checkout / "zig-out" / "dev-unit" / "bin" / "metacodes-tui").exists())
-                self.assertIn("--checkout", argv)
+                self.assertIsNone(argv)
 
-    def test_a_rerun_whose_rust_build_works_adds_the_interface_and_a_later_failure_drops_it(self):
+    def test_a_rerun_whose_rust_build_works_installs_and_one_that_fails_installs_nothing(self):
         fixture = self.checkout(tui=True, cargo=True)
         built = fixture[0] / "zig-out" / "dev-unit" / "bin" / "metacodes-tui"
         for fail_step, present in (("cargo", False), ("", True), ("cargo", False)):
             with self.subTest(fail_step=fail_step):
                 code, err, argv, _, recorded = self.dev_build("--dev", tui=True, cargo=True, fail_step=fail_step, fixture=fixture)
-                self.assertEqual(code, 0, err)
+                self.assertEqual(code, 0 if present else 7, err)
                 self.assertEqual(built.exists(), present)
-                self.assertEqual("did not build" in err, not present)
-                self.assertEqual(bool([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")]), present)
-                self.assertIn("--checkout", argv)
+                self.assertEqual("zig-release:verify" in recorded, present)
+                self.assertEqual(argv is not None, present)
+                if present:
+                    self.assertTrue([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")])
+                    self.assertIn("--checkout", argv)
 
-    def test_verbose_shows_the_failed_rust_build_and_still_installs(self):
+    def test_verbose_shows_the_failed_rust_build_and_stops(self):
         code, err, argv, checkout, recorded = self.dev_build("--verbose", tui=True, cargo=True, fail_step="cargo")
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 7, err)
         lines = err.splitlines()
         self.assertIn("cargo output line", lines)
-        self.assertIn(
-            "install.sh: the Rust interface did not build (see the output above), so this install uses the "
-            "built-in one; fix the build and rerun to add it",
-            lines,
-        )
+        self.assertNotIn("built-in", err)
         self.assertFalse((checkout / "zig-out" / "dev-unit.log").exists())
-        self.assertFalse([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")])
-        self.assertIn("--checkout", argv)
+        self.assertNotIn("zig-release:verify", recorded)
+        self.assertIsNone(argv)
 
     def test_a_zig_out_that_is_not_a_directory_of_the_checkout_refuses_the_build(self):
         record = self.tmp / "opt" / "dev" / "etc" / "metacodes" / "install.json"
@@ -995,21 +981,17 @@ class InstallShTest(unittest.TestCase):
             with self.subTest(shape=shape):
                 fixture, outside, stage, keep = self.staged_elsewhere(shape)
                 code, err, argv, _, recorded = self.dev_build(tui=True, cargo=True, fixture=fixture)
-                self.assertEqual(code, 0, err)
+                self.assertEqual(code, 1, err)
                 self.assertEqual(keep.read_text(encoding="utf-8"), "kept\n")
                 self.assertEqual(
-                    [line for line in err.splitlines() if "Rust interface" in line],
+                    err.splitlines(),
                     [
-                        f"install.sh: {stage} is not a plain directory of this checkout (it is a symlink or a file), so "
-                        "the Rust interface is not built and this install uses the built-in one; make it a plain "
-                        "directory and rerun to add it"
+                        f"install.sh: {stage} is not a plain directory of this checkout (it is a symlink or a file), and "
+                        "--dev builds metacodes-tui into it; make it a plain directory, or remove it, and rerun"
                     ],
                 )
-                self.assertNotIn("release-build", recorded)
-                self.assertNotIn("cargo", recorded)
-                self.assertNotIn("zig-agentcore:archive", recorded)
-                self.assertFalse([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")])
-                self.assertIn("--checkout", argv)
+                self.assertEqual(recorded, {})
+                self.assertIsNone(argv)
                 if shape == "the stage is a symlink":
                     self.assertEqual(sorted(str(path.relative_to(outside)) for path in outside.rglob("*")), ["sdk", "sdk/keep"])
 
@@ -1018,13 +1000,11 @@ class InstallShTest(unittest.TestCase):
             with self.subTest(cargo=cargo):
                 fixture, outside, stage, keep = self.staged_elsewhere("the stage is a symlink", cargo=cargo)
                 code, err, argv, _, recorded = self.dev_build("--with-sdk", tui=True, cargo=cargo, fixture=fixture, sdk=True)
-                self.assertEqual(code, 0, err)
+                self.assertEqual(code, 1, err)
                 self.assertEqual(keep.read_text(encoding="utf-8"), "kept\n")
                 self.assertEqual(sorted(str(path.relative_to(outside)) for path in outside.rglob("*")), ["sdk", "sdk/keep"])
-                archive = recorded["zig-agentcore:archive"]
-                self.assertFalse(archive[archive.index("--prefix") + 1].startswith(str(stage)))
-                self.assertIn("--sdk", argv)
-                self.assertNotIn("release-build", recorded)
+                self.assertEqual(recorded, {})
+                self.assertIsNone(argv)
 
     def test_a_dev_build_clears_the_bundle_an_earlier_build_staged(self):
         fixture = self.checkout(tui=True, cargo=True)

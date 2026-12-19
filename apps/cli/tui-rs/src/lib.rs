@@ -9,4 +9,3 @@ pub mod term;
 pub mod text;
 pub mod transcript;
 pub mod view;
-pub mod zig_interface;

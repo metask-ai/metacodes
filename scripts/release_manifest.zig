@@ -228,6 +228,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const has_tui = fileExists(init.io, try std.fs.path.join(allocator, &.{ prefix, contract.tuiBinaryPath(os) }));
+    try checkTui(release.channel, has_tui, contract.tuiBinaryPath(os));
 
     // Exactly the reader's whitelist (release/manifest_contract.zig).
     var expected_buffer: [contract.MAX_EXPECTED_FILES][]const u8 = undefined;
@@ -472,10 +473,23 @@ fn usage() error{InvalidArguments} {
     return error.InvalidArguments;
 }
 
+fn checkTui(channel: Channel, has_tui: bool, tui_rel: []const u8) error{StableReleaseRequiresTui}!void {
+    if (has_tui or channel != .stable) return;
+    std.debug.print("{s}: {s} is missing; a stable release ships metacodes-tui, the terminal interface\n", .{ TOOL_NAME, tui_rel });
+    return error.StableReleaseRequiresTui;
+}
+
 fn parseBool(value: []const u8) ?bool {
     if (std.mem.eql(u8, value, "true")) return true;
     if (std.mem.eql(u8, value, "false")) return false;
     return null;
+}
+
+test "a stable release refuses a unit without metacodes-tui, and a pre-release takes one" {
+    try std.testing.expectError(error.StableReleaseRequiresTui, checkTui(.stable, false, "bin/metacodes-tui"));
+    try checkTui(.stable, true, "bin/metacodes-tui");
+    try checkTui(.pre, false, "bin/metacodes-tui");
+    try checkTui(.pre, true, "bin/metacodes-tui");
 }
 
 test "the TinyKG requirement names the minor series" {

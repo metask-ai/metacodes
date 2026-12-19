@@ -82,13 +82,63 @@ fn setParseError(
     config.parse_error = std.fmt.allocPrint(allocator, fmt, fmt_args) catch "argument parse error";
 }
 
+const terminal_refused_flags = [_][]const u8{
+    "--prompt-cache-key",
+    "--parallel-tool-calls",
+    "--response-format",
+    "--plugin-dir",
+    "--session",
+    "--record",
+    "--agent-teams",
+    "--teammate-mode",
+    "--harnessmm",
+    "--no-harnessmm",
+    "--rsi",
+    "--no-rsi",
+    "--rsi-policy",
+    "--delivery-cadence",
+    "--delivery-cadence-observe",
+    "--delivery-cadence-thresholds",
+    "--no-progress-updates",
+    "--progress-updates-observe",
+    "--host-check",
+    "--check-gate",
+    "--check-gate-observe",
+    "--check-gate-max",
+    "--learning-turn",
+    "--learning-turn-observe",
+    "--verifier",
+    "--verifier-observe",
+    "--verifier-model",
+    "--test-integrity",
+    "--test-integrity-observe",
+};
+
+const teammate_only_flags = [_][]const u8{
+    "--team-name",
+    "--parent-session-id",
+    "--teammate-lease-id",
+    "--teammate-cwd",
+};
+
+fn listed(comptime flags: []const []const u8, arg: []const u8) ?[]const u8 {
+    inline for (flags) |flag| {
+        if (std.mem.eql(u8, arg, flag)) return flag;
+    }
+    return null;
+}
+
 fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, allocator: std.mem.Allocator, help: HelpPrinters) void {
     // argv[0] 是程序名,显式消费。旧实现靠"未匹配即忽略"让它混过循环——
     // 那个静默 else 同时也吞掉了所有拼错的 flag(评估 treatment 参数
     // 拼错 → 无声降级),所以这里改为显式跳过 + 尾部 fail-closed。
     _ = args.next();
     var lsp_flag: ?[]const u8 = null;
+    var terminal_refused: ?[]const u8 = null;
+    var teammate_only: ?[]const u8 = null;
     while (args.next()) |arg| {
+        if (terminal_refused == null) terminal_refused = listed(&terminal_refused_flags, arg);
+        if (teammate_only == null) teammate_only = listed(&teammate_only_flags, arg);
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             help.print(.short);
             platform_term.exitProcess(0);
@@ -397,6 +447,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 setParseError(config, allocator, "invalid value '{s}' for --auth-precedence (api-key-first|oauth-first)", .{s});
                 return;
             };
+            config.auth_precedence_explicit = true;
         } else if (std.mem.eql(u8, arg, "--record")) {
             const s = args.next() orelse {
                 setParseError(config, allocator, "missing value for --record", .{});
@@ -712,6 +763,13 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             setParseError(config, allocator, "--json requires -p/--print (headless mode), --version, --dump-plugins, or --check-providers", .{});
         }
     }
+    if (config.parse_error == null and config.teammate_name.len == 0) {
+        if (teammate_only) |flag| setParseError(config, allocator, "{s} is only for a teammate process, which --agent-name starts", .{flag});
+    }
+    const is_interactive = !is_serve and !is_headless and !is_teammate and !config.dump_prompt and !config.dump_plugins and !config.check_providers;
+    if (config.parse_error == null and is_interactive) {
+        if (terminal_refused) |flag| setParseError(config, allocator, "{s} is not taken by an interactive session; pass -p/--print to run headless", .{flag});
+    }
     if (is_serve and config.parse_error == null) {
         const unsupported: ?[]const u8 = if (config.host_check_command != null)
             "--host-check"
@@ -888,12 +946,12 @@ test "missing or invalid values fail closed on all validated flags" {
     }
 
     try expectParseErrorContains(&.{ "metacodes", "--parallel-tool-calls", "maybe" }, "invalid value 'maybe' for --parallel-tool-calls");
-    try expectParseOk(&.{ "metacodes", "--parallel-tool-calls", "true" });
-    try expectParseOk(&.{ "metacodes", "--parallel-tool-calls", "0" });
+    try expectParseOk(&.{ "metacodes", "--parallel-tool-calls", "true", "-p", "hi" });
+    try expectParseOk(&.{ "metacodes", "--parallel-tool-calls", "0", "-p", "hi" });
 
     try expectParseErrorContains(&.{ "metacodes", "--response-format", "xml" }, "invalid value 'xml' for --response-format");
-    try expectParseOk(&.{ "metacodes", "--response-format", "json_object" });
-    try expectParseOk(&.{ "metacodes", "--response-format", "json_schema" });
+    try expectParseOk(&.{ "metacodes", "--response-format", "json_object", "-p", "hi" });
+    try expectParseOk(&.{ "metacodes", "--response-format", "json_schema", "-p", "hi" });
 
     try expectParseErrorContains(&.{ "metacodes", "--auth-precedence", "token-first" }, "invalid value 'token-first' for --auth-precedence");
     try expectParseOk(&.{ "metacodes", "--auth-precedence", "api-key-first" });
@@ -902,7 +960,78 @@ test "missing or invalid values fail closed on all validated flags" {
     try expectParseErrorContains(&.{ "metacodes", "--session", "short" }, "invalid value 'short' for --session");
     try expectParseErrorContains(&.{ "metacodes", "--session", "ABCDEF0123456789abcdef01" }, "invalid value 'ABCDEF0123456789abcdef01' for --session");
     try expectParseErrorContains(&.{ "metacodes", "--session", "../../../../etc/passwd12" }, "invalid value '../../../../etc/passwd12' for --session");
-    try expectParseOk(&.{ "metacodes", "--session", "0123456789abcdef01234567" });
+    try expectParseOk(&.{ "metacodes", "--session", "0123456789abcdef01234567", "-p", "hi" });
+}
+
+test "flags the interactive terminal does not take stop an interactive start and are taken everywhere else" {
+    const refused = [_][]const [*:0]const u8{
+        &.{ "--prompt-cache-key", "k" },
+        &.{ "--parallel-tool-calls", "true" },
+        &.{ "--response-format", "json_object" },
+        &.{ "--plugin-dir", "plugins" },
+        &.{ "--session", "0123456789abcdef01234567" },
+        &.{ "--record", "cassettes" },
+        &.{"--agent-teams"},
+        &.{ "--teammate-mode", "process" },
+        &.{"--harnessmm"},
+        &.{"--no-harnessmm"},
+        &.{"--rsi"},
+        &.{"--no-rsi"},
+        &.{ "--rsi-policy", "policy.json" },
+        &.{"--delivery-cadence"},
+        &.{"--delivery-cadence-observe"},
+        &.{ "--delivery-cadence-thresholds", "3,5" },
+        &.{"--no-progress-updates"},
+        &.{"--progress-updates-observe"},
+        &.{ "--host-check", "true", "--check-gate" },
+        &.{ "--host-check", "true", "--check-gate-observe" },
+        &.{ "--host-check", "true", "--check-gate", "--check-gate-max", "2" },
+        &.{"--learning-turn"},
+        &.{"--learning-turn-observe"},
+        &.{"--verifier"},
+        &.{"--verifier-observe"},
+        &.{ "--verifier-model", "m" },
+        &.{"--test-integrity"},
+        &.{"--test-integrity-observe"},
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (refused) |flag_args| {
+        const want = try std.fmt.allocPrint(a, "{s} is not taken by an interactive session; pass -p/--print to run headless", .{std.mem.span(flag_args[0])});
+        var interactive: std.ArrayList([*:0]const u8) = .empty;
+        try interactive.appendSlice(a, &.{ "metacodes", "--model", "m" });
+        try interactive.appendSlice(a, flag_args);
+        try expectParseErrorContains(interactive.items, want);
+
+        var print_mode: std.ArrayList([*:0]const u8) = .empty;
+        try print_mode.appendSlice(a, &.{ "metacodes", "-p", "hi" });
+        try print_mode.appendSlice(a, flag_args);
+        try expectParseOk(print_mode.items);
+
+        var dump: std.ArrayList([*:0]const u8) = .empty;
+        try dump.appendSlice(a, &.{ "metacodes", "--dump-prompt" });
+        try dump.appendSlice(a, flag_args);
+        try expectParseOk(dump.items);
+    }
+    try expectParseOk(&.{ "metacodes", "serve", "--harnessmm", "--plugin-dir", "plugins", "--record", "cassettes", "--agent-teams" });
+    try expectParseOk(&.{ "metacodes", "--agent-name", "bob", "--parent-session-id", "0123456789abcdef01234567", "--teammate-lease-id", "0123456789abcdef01234568", "--harnessmm" });
+    try expectParseOk(&.{ "metacodes", "--check-providers", "--plugin-dir", "plugins" });
+    try expectParseOk(&.{ "metacodes", "--dump-plugins", "--plugin-dir", "plugins" });
+    try expectParseOk(&.{ "metacodes", "--resume-response", "{}", "--session", "0123456789abcdef01234567" });
+    try expectParseErrorContains(&.{ "metacodes", "--harnessmm", "--rsi" }, "--harnessmm is not taken by an interactive session");
+}
+
+test "a teammate's own flags without --agent-name stop the start in every mode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][*:0]const u8{ "--team-name", "--parent-session-id", "--teammate-lease-id", "--teammate-cwd" }) |flag| {
+        const want = try std.fmt.allocPrint(a, "{s} is only for a teammate process, which --agent-name starts", .{std.mem.span(flag)});
+        try expectParseErrorContains(&.{ "metacodes", flag, "v" }, want);
+        try expectParseErrorContains(&.{ "metacodes", "-p", "hi", flag, "v" }, want);
+        try expectParseErrorContains(&.{ "metacodes", "serve", flag, "v" }, want);
+    }
 }
 
 test "headless-only flags are rejected in non-headless modes and accepted in allowed modes" {

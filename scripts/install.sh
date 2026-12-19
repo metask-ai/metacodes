@@ -31,8 +31,8 @@ usage: install.sh [options] [ARCHIVE|UNIT-DIR]
 Where the release unit comes from (one of):
   (nothing)           the latest published release, downloaded and SHA-256 checked
   --version X.Y.Z     that published release instead of the latest
-  --dev               build the checkout this script belongs to (needs zig, elan, python3;
-                      with cargo on PATH the install gets the Rust interface too)
+  --dev               build the checkout this script belongs to (needs zig, elan, python3
+                      and cargo, which builds metacodes-tui, the terminal interface)
   --source DIR        build the checkout at DIR (implies --dev; use it with curl | sh)
 
 What to do:
@@ -327,7 +327,7 @@ plain_checkout_dir() {
 
 # Build a release unit from a checkout, the way release.yml does: kernels
 # first, their digests pinned into the executable, the Rust interface against
-# the AgentCore bundle when cargo is there and builds it, then release:verify.
+# the AgentCore bundle, then release:verify.
 build_from_source() { # <checkout> <unit-dir> <target>
   command -v zig >/dev/null 2>&1 || die "--dev needs zig 0.16 on PATH"
   command -v python3 >/dev/null 2>&1 || die "--dev needs python3 on PATH"
@@ -335,8 +335,17 @@ build_from_source() { # <checkout> <unit-dir> <target>
     [ -x "$HOME/.elan/bin/lake" ] || die "--dev needs elan (lake) for the Lean kernels: https://github.com/leanprover/elan"
     PATH="$HOME/.elan/bin:$PATH"; export PATH
   fi
+  want_tui=0
+  if [ -f "$1/apps/cli/tui-rs/scripts/release-build.sh" ]; then
+    command -v cargo >/dev/null 2>&1 || die "--dev needs cargo on PATH to build metacodes-tui, the terminal interface; install Rust (https://rustup.rs) and rerun"
+    want_tui=1
+  fi
   out=$(dirname "$2")
   plain_checkout_dir "$1" "$out" || die "$out is not a plain directory of this checkout (it is a symlink or a file), and --dev builds into it; make it a plain directory, or remove it, and rerun"
+  tui="$2-tui"
+  if [ "$want_tui" = 1 ]; then
+    plain_checkout_dir "$1" "$tui" || die "$tui is not a plain directory of this checkout (it is a symlink or a file), and --dev builds metacodes-tui into it; make it a plain directory, or remove it, and rerun"
+  fi
   build_log="$2.log"
   rm -rf "$2" "$build_log"
   building="building $1 ($(git -C "$1" rev-parse --short HEAD 2>/dev/null || echo '?')) into $2"
@@ -345,17 +354,6 @@ build_from_source() { # <checkout> <unit-dir> <target>
   else
     : > "$build_log"
     note "$building; build log: $build_log"
-  fi
-  tui="$2-tui"
-  want_tui=0
-  if [ -f "$1/apps/cli/tui-rs/scripts/release-build.sh" ]; then
-    if ! command -v cargo >/dev/null 2>&1; then
-      note "cargo is not on PATH, so this install comes without the Rust interface and uses the built-in one; install Rust (https://rustup.rs) and rerun to add it"
-    elif plain_checkout_dir "$1" "$tui"; then
-      want_tui=1
-    else
-      note "$tui is not a plain directory of this checkout (it is a symlink or a file), so the Rust interface is not built and this install uses the built-in one; make it a plain directory and rerun to add it"
-    fi
   fi
   build_step "building the Lean kernels" "$1" zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$2"
   pins=$(cd "$1" && python3 scripts/kernel_pins.py "$2" </dev/null)
@@ -384,12 +382,8 @@ build_from_source() { # <checkout> <unit-dir> <target>
     done
     [ -n "$bundle" ] || die "agentcore:archive staged no AgentCore bundle under $sdk_stage/agentcore"
     targets=$(tui_targets "$3")
-    if run_step "building the Rust interface" "$1" env METACODES_TUI_WORK="$tui/work" sh apps/cli/tui-rs/scripts/release-build.sh "${targets% *}" "${targets#* }" "$bundle" "$tui"; then
-      set -- "$@" "-Dtui-bin=$tui/metacodes-tui" "-Dtui-notices=$tui/metacodes-tui-NOTICES.md"
-    else
-      if [ "$verbose" = 1 ]; then where="the output above"; else where=$build_log; fi
-      note "the Rust interface did not build (see $where), so this install uses the built-in one; fix the build and rerun to add it"
-    fi
+    build_step "building the Rust interface" "$1" env METACODES_TUI_WORK="$tui/work" sh apps/cli/tui-rs/scripts/release-build.sh "${targets% *}" "${targets#* }" "$bundle" "$tui"
+    set -- "$@" "-Dtui-bin=$tui/metacodes-tui" "-Dtui-notices=$tui/metacodes-tui-NOTICES.md"
   fi
   checkout=$1; unit_dir=$2; shift 3
   # $pins is two -D options; it is split on purpose.
