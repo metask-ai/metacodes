@@ -5,6 +5,7 @@ const cc = @import("cc");
 const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
+const kernel_frontend = @import("../helpers/kernel_frontend.zig");
 const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
@@ -181,21 +182,6 @@ const Session = struct {
         const backend = render.backend();
         const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
         try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
-    }
-
-    fn repl(self: *Session, ws: *Workspace, text: []const u8) !void {
-        const a = self.arena.allocator();
-        const input_path = try std.fmt.allocPrintSentinel(a, "{s}/repl-input", .{ws.root}, 0);
-        {
-            const fd = pfs.open(input_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-            if (fd < 0) return error.InputFile;
-            defer _ = pfs.close(fd);
-            if (pfs.write(fd, text) != @as(isize, @intCast(text.len))) return error.InputFile;
-        }
-        const fd = pfs.open(input_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
-        if (fd < 0) return error.InputFile;
-        defer _ = pfs.close(fd);
-        try cc.repl_loop.run(self.app.terminalSession(), a, .{ .input_fd = fd });
     }
 };
 
@@ -546,22 +532,15 @@ fn stopKernel() void {
     resetKernelProcess();
 }
 
-const mcp = cc.repl_loop.mcp_status;
+const mcp = cc.mcp_status;
 
-/// The REPL as it runs: the kernel connects the configured MCP servers (the
-/// App connects none, as `startup.zig` sets it), and the test feeds its
-/// input line by line through a pipe, so it can change the configuration
-/// between two requests of one session.
-const KernelRepl = struct {
+const KernelSession = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
     app: *App,
-    input: [2]c_int,
-    thread: std.Thread,
-    outcome: anyerror!void = {},
-    running: bool = false,
+    frontend: kernel_frontend.Frontend,
 
-    fn start(self: *KernelRepl, ws: *Workspace, base_url: []const u8, extra: []const [*:0]const u8) !void {
+    fn start(self: *KernelSession, ws: *Workspace, base_url: []const u8, extra: []const [*:0]const u8) !void {
         if (builtin.os.tag == .windows) return error.SkipZigTest;
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         errdefer self.arena.deinit();
@@ -580,31 +559,18 @@ const KernelRepl = struct {
         errdefer self.io_rt.deinit();
         self.app = try App.init(a, self.io_rt.io(), config, "test-key");
         errdefer self.app.deinit();
-        if (std.c.pipe(&self.input) != 0) return error.Pipe;
-        for (self.input) |fd| if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.Pipe;
-        self.outcome = {};
-        self.thread = try std.Thread.spawn(.{}, runRepl, .{self});
-        self.running = true;
+        try self.frontend.start(std.testing.allocator, self.app);
     }
 
-    fn runRepl(self: *KernelRepl) void {
-        self.outcome = cc.repl_loop.run(self.app.terminalSession(), self.arena.allocator(), .{ .input_fd = self.input[0] });
+    fn send(self: *KernelSession, text: []const u8) !void {
+        try self.frontend.send(text);
     }
 
-    fn send(self: *KernelRepl, text: []const u8) !void {
-        if (pfs.write(self.input[1], text) != @as(isize, @intCast(text.len))) return error.InputFile;
+    fn finish(self: *KernelSession) !void {
+        try self.frontend.finish();
     }
 
-    fn finish(self: *KernelRepl) !void {
-        if (!self.running) return;
-        self.running = false;
-        _ = pfs.close(self.input[1]);
-        self.thread.join();
-        _ = pfs.close(self.input[0]);
-        try self.outcome;
-    }
-
-    fn deinit(self: *KernelRepl) void {
+    fn deinit(self: *KernelSession) void {
         self.finish() catch {};
         self.app.deinit();
         stopKernel();
@@ -612,10 +578,8 @@ const KernelRepl = struct {
         self.arena.deinit();
     }
 
-    fn serverState(self: *KernelRepl, name: []const u8) !mcp.ServerState {
-        const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
-        const project = self.app.project_dir_or_empty();
-        var client: mcp.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = if (project.len > 0) project else self.app.cwdAbs() };
+    fn serverState(self: *KernelSession, name: []const u8) !mcp.ServerState {
+        var client = self.frontend.client();
         var status = try client.read(std.testing.allocator);
         defer status.deinit();
         for (status.configured.servers) |entry| if (std.mem.eql(u8, entry.name, name)) return entry.state;
@@ -645,11 +609,11 @@ test "L2 a server added inside the working directories waits for /mcp reconnect"
     defer a.free(url);
     const add_dir = try a.dupeZ(u8, ws.root);
     defer a.free(add_dir);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, url, &.{ "--add-dir", add_dir.ptr });
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, url, &.{ "--add-dir", add_dir.ptr });
+    defer kernel_session.deinit();
 
-    try repl.send("hello\n");
+    try kernel_session.send("hello\n");
     try waitForRequests(srv, 1);
     {
         const entry = try mockEntry(a, "inside", "[]");
@@ -658,22 +622,22 @@ test "L2 a server added inside the working directories waits for /mcp reconnect"
         defer a.free(braced);
         try ws.writeConfig(braced);
     }
-    try repl.send("hello again\n");
+    try kernel_session.send("hello again\n");
     try waitForRequests(srv, 2);
     const second = srv.requestAt(1).?.body();
     try std.testing.expect(!contains(second, "mcp__inside__echo"));
-    try std.testing.expectEqual(.not_loaded, try repl.serverState("inside"));
+    try std.testing.expectEqual(.not_loaded, try kernel_session.serverState("inside"));
     try std.testing.expect(contains(second, "inside this session's working directories, so it was not connected automatically"));
     try std.testing.expect(contains(second, "`/mcp reconnect inside`"));
 
-    try repl.send("/mcp reconnect inside\nand once more\n");
-    try repl.finish();
+    try kernel_session.send("/mcp reconnect inside\nand once more\n");
+    try kernel_session.finish();
     try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
     try std.testing.expect(contains(srv.lastRequest().?.body(), "- mcp__inside__echo — echo back input"));
-    try std.testing.expectEqual(.connected, try repl.serverState("inside"));
+    try std.testing.expectEqual(.connected, try kernel_session.serverState("inside"));
 }
 
-test "L2 REPL a server added outside the working directories connects before the next turn" {
+test "L2 a server added outside the working directories connects before the next turn" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -685,11 +649,11 @@ test "L2 REPL a server added outside the working directories connects before the
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, url, &.{});
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, url, &.{});
+    defer kernel_session.deinit();
 
-    try repl.send("hello\n");
+    try kernel_session.send("hello\n");
     try waitForRequests(srv, 1);
     {
         const entry = try mockEntry(a, "outside", "[]");
@@ -698,18 +662,18 @@ test "L2 REPL a server added outside the working directories connects before the
         defer a.free(braced);
         try ws.writeConfig(braced);
     }
-    try repl.send("hello again\n");
-    try repl.finish();
+    try kernel_session.send("hello again\n");
+    try kernel_session.finish();
 
     try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
     try std.testing.expect(!contains(srv.requestAt(0).?.body(), "mcp__outside__echo"));
     const second = srv.requestAt(1).?.body();
     try std.testing.expect(contains(second, "mcp__outside__echo"));
     try std.testing.expect(contains(second, "'outside' connected ("));
-    try std.testing.expectEqual(.connected, try repl.serverState("outside"));
+    try std.testing.expectEqual(.connected, try kernel_session.serverState("outside"));
 }
 
-test "L2 REPL a server removed from the configuration is reaped and the next turn is told" {
+test "L2 a server removed from the configuration is reaped and the next turn is told" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -727,16 +691,16 @@ test "L2 REPL a server removed from the configuration is reaped and the next tur
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, url, &.{});
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, url, &.{});
+    defer kernel_session.deinit();
 
-    try repl.send("hello\n");
+    try kernel_session.send("hello\n");
     try waitForRequests(srv, 1);
     try std.testing.expect(contains(srv.requestAt(0).?.body(), "mcp__gone__echo"));
     const pid = ws.readPid() orelse return error.ServerNeverStarted;
     try ws.writeConfig("{}");
-    try repl.send("hello again\n");
+    try kernel_session.send("hello again\n");
     try waitForRequests(srv, 2);
     const second = srv.requestAt(1).?.body();
     try std.testing.expect(!contains(second, "mcp__gone__echo"));
@@ -746,10 +710,10 @@ test "L2 REPL a server removed from the configuration is reaped and the next tur
         if (waited >= 500) return error.ServerNotReaped;
         psync.sleepMs(10);
     }
-    try repl.finish();
+    try kernel_session.finish();
 }
 
-test "L2 REPL a server that changes its tool list is announced on the next turn" {
+test "L2 a server that changes its tool list is announced on the next turn" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (std.c.access(GROW_MCP, 1) != 0) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -771,19 +735,19 @@ test "L2 REPL a server that changes its tool list is announced on the next turn"
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, url, &.{});
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, url, &.{});
+    defer kernel_session.deinit();
 
-    try repl.send("grow it\n");
+    try kernel_session.send("grow it\n");
     try waitForRequests(srv, 3);
     try std.testing.expect(!contains(srv.requestAt(2).?.body(), "'g' changed its tools."));
-    try repl.send("and now\n");
-    try repl.finish();
+    try kernel_session.send("and now\n");
+    try kernel_session.finish();
 
     try std.testing.expectEqual(@as(usize, 4), srv.requestCount());
     const next = srv.requestAt(3).?.body();
     try std.testing.expect(contains(next, "'g' changed its tools."));
     try std.testing.expect(contains(next, "mcp__g__grown"));
-    try std.testing.expectEqual(.connected, try repl.serverState("g"));
+    try std.testing.expectEqual(.connected, try kernel_session.serverState("g"));
 }

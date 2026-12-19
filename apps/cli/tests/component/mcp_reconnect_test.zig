@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const kernel_frontend = @import("../helpers/kernel_frontend.zig");
 const cli_args = @import("cli_arguments.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const core = @import("test_core");
@@ -149,21 +150,6 @@ const Session = struct {
         self.app.deinit();
         self.io_rt.deinit();
         self.arena.deinit();
-    }
-
-    fn repl(self: *Session, ws: *Workspace, text: []const u8) !void {
-        const a = self.arena.allocator();
-        const input_path = try ws.path(a, "repl-input");
-        {
-            const fd = pfs.open(input_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-            if (fd < 0) return error.InputFile;
-            defer _ = pfs.close(fd);
-            if (pfs.write(fd, text) != @as(isize, @intCast(text.len))) return error.InputFile;
-        }
-        const fd = pfs.open(input_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
-        if (fd < 0) return error.InputFile;
-        defer _ = pfs.close(fd);
-        try cc.repl_loop.run(self.app.terminalSession(), a, .{ .input_fd = fd });
     }
 
     fn waitSettled(self: *Session) !void {
@@ -377,22 +363,15 @@ fn stopKernel() void {
     resetKernelProcess();
 }
 
-const mcp = cc.repl_loop.mcp_status;
+const mcp = cc.mcp_status;
 
-/// The REPL as it runs: the kernel connects the configured MCP servers (the
-/// App connects none, as `startup.zig` sets it), and the test feeds its
-/// input line by line through a pipe, so it can change the configuration or
-/// store a login between two requests of one session.
-const KernelRepl = struct {
+const KernelSession = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
     app: *app_mod.App,
-    input: [2]c_int,
-    thread: std.Thread,
-    outcome: anyerror!void = {},
-    running: bool = false,
+    frontend: kernel_frontend.Frontend,
 
-    fn start(self: *KernelRepl, ws: *Workspace, base_url: []const u8) !void {
+    fn start(self: *KernelSession, ws: *Workspace, base_url: []const u8) !void {
         if (builtin.os.tag == .windows) return error.SkipZigTest;
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         errdefer self.arena.deinit();
@@ -408,31 +387,18 @@ const KernelRepl = struct {
         errdefer self.io_rt.deinit();
         self.app = try app_mod.App.init(a, self.io_rt.io(), config, "test-key");
         errdefer self.app.deinit();
-        if (std.c.pipe(&self.input) != 0) return error.Pipe;
-        for (self.input) |fd| if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.Pipe;
-        self.outcome = {};
-        self.thread = try std.Thread.spawn(.{}, runRepl, .{self});
-        self.running = true;
+        try self.frontend.start(std.testing.allocator, self.app);
     }
 
-    fn runRepl(self: *KernelRepl) void {
-        self.outcome = cc.repl_loop.run(self.app.terminalSession(), self.arena.allocator(), .{ .input_fd = self.input[0] });
+    fn send(self: *KernelSession, text: []const u8) !void {
+        try self.frontend.send(text);
     }
 
-    fn send(self: *KernelRepl, text: []const u8) !void {
-        if (pfs.write(self.input[1], text) != @as(isize, @intCast(text.len))) return error.InputFile;
+    fn finish(self: *KernelSession) !void {
+        try self.frontend.finish();
     }
 
-    fn finish(self: *KernelRepl) !void {
-        if (!self.running) return;
-        self.running = false;
-        _ = pfs.close(self.input[1]);
-        self.thread.join();
-        _ = pfs.close(self.input[0]);
-        try self.outcome;
-    }
-
-    fn deinit(self: *KernelRepl) void {
+    fn deinit(self: *KernelSession) void {
         self.finish() catch {};
         self.app.deinit();
         stopKernel();
@@ -440,14 +406,12 @@ const KernelRepl = struct {
         self.arena.deinit();
     }
 
-    fn status(self: *KernelRepl) !mcp.Status {
-        const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
-        const project = self.app.project_dir_or_empty();
-        var client: mcp.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = if (project.len > 0) project else self.app.cwdAbs() };
+    fn status(self: *KernelSession) !mcp.Status {
+        var client = self.frontend.client();
         return client.read(std.testing.allocator);
     }
 
-    fn server(self: *KernelRepl, name: []const u8) !mcp.Server {
+    fn server(self: *KernelSession, name: []const u8) !mcp.Server {
         var current = try self.status();
         defer current.deinit();
         for (current.configured.servers) |entry| if (std.mem.eql(u8, entry.name, name)) return .{ .name = name, .state = entry.state, .tool_count = entry.tool_count };
@@ -495,21 +459,21 @@ test "L2 a server added mid-session inside the working directories waits for /mc
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, url);
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, url);
+    defer kernel_session.deinit();
 
-    try repl.send("hello\n");
+    try kernel_session.send("hello\n");
     try waitForRequests(srv, 1);
     try ws.writeGateServer("gate");
-    try repl.send("hello again\n/mcp reconnect\nand once more\n");
-    try repl.finish();
+    try kernel_session.send("hello again\n/mcp reconnect\nand once more\n");
+    try kernel_session.finish();
 
     try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
     try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(0).?.body(), GATE_TOOL) == null);
     try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(1).?.body(), GATE_TOOL) == null);
     try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(2).?.body(), GATE_TOOL) != null);
-    try std.testing.expectEqual(.connected, (try repl.server("gate")).state);
+    try std.testing.expectEqual(.connected, (try kernel_session.server("gate")).state);
 }
 
 test "L2 /mcp reconnect with every server connected changes nothing a provider sees" {
@@ -525,12 +489,12 @@ test "L2 /mcp reconnect with every server connected changes nothing a provider s
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, url);
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, url);
+    defer kernel_session.deinit();
 
-    try repl.send("hello\n/mcp reconnect\nhello again\n");
-    try repl.finish();
+    try kernel_session.send("hello\n/mcp reconnect\nhello again\n");
+    try kernel_session.finish();
 
     try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
     const before = try surface(a, srv.requestAt(0).?.body());
@@ -539,7 +503,7 @@ test "L2 /mcp reconnect with every server connected changes nothing a provider s
     defer for (after) |part| a.free(part);
     for (before, after) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
     try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(1).?.body(), GATE_TOOL) != null);
-    try std.testing.expectEqual(.connected, (try repl.server("gate")).state);
+    try std.testing.expectEqual(.connected, (try kernel_session.server("gate")).state);
 }
 
 test "L2 /mcp reconnect <name> restarts a connected server: a new process, the old one reaped, its tools kept; the other server is untouched" {
@@ -563,25 +527,25 @@ test "L2 /mcp reconnect <name> restarts a connected server: a new process, the o
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, url);
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, url);
+    defer kernel_session.deinit();
 
-    try repl.send("hello\n");
+    try kernel_session.send("hello\n");
     try waitForRequests(srv, 1);
-    const other_before = try repl.server("other");
-    try repl.send("/mcp reconnect gate\nhello again\n");
-    try repl.finish();
+    const other_before = try kernel_session.server("other");
+    try kernel_session.send("/mcp reconnect gate\nhello again\n");
+    try kernel_session.finish();
 
     var pid_buffer: [8]i32 = undefined;
     const pids = ws.readPids(&pid_buffer);
     try std.testing.expectEqual(@as(usize, 2), pids.len);
     try std.testing.expect(pids[0] != pids[1]);
     try std.testing.expect(std.c.kill(pids[0], @enumFromInt(0)) != 0);
-    const other_after = try repl.server("other");
+    const other_after = try kernel_session.server("other");
     try std.testing.expectEqual(.connected, other_after.state);
     try std.testing.expectEqual(other_before.tool_count, other_after.tool_count);
-    const gate = try repl.server("gate");
+    const gate = try kernel_session.server("gate");
     try std.testing.expectEqual(.connected, gate.state);
     try std.testing.expect(gate.tool_count > 0);
     try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
@@ -603,20 +567,20 @@ test "L2 a server that failed at startup connects on /mcp reconnect once fixed; 
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, url);
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, url);
+    defer kernel_session.deinit();
 
-    try repl.send("hello\n");
+    try kernel_session.send("hello\n");
     try waitForRequests(srv, 1);
-    try std.testing.expectEqual(.failed, (try repl.server("gate")).state);
+    try std.testing.expectEqual(.failed, (try kernel_session.server("gate")).state);
     try ws.writeGateServer("gate");
-    try repl.send("/mcp reconnect\nhello again\n");
-    try repl.finish();
+    try kernel_session.send("/mcp reconnect\nhello again\n");
+    try kernel_session.finish();
 
     try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(0).?.body(), GATE_TOOL) == null);
     try std.testing.expect(std.mem.indexOf(u8, srv.lastRequest().?.body(), GATE_TOOL) != null);
-    var current = try repl.status();
+    var current = try kernel_session.status();
     defer current.deinit();
     try std.testing.expectEqual(@as(u64, 0), current.configured.failed);
     try std.testing.expectEqual(@as(usize, 1), current.configured.servers.len);
@@ -641,11 +605,11 @@ test "L2 /mcp reconnect disconnects a server whose entry was removed and connect
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, url);
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, url);
+    defer kernel_session.deinit();
 
-    try repl.send("hello\n");
+    try kernel_session.send("hello\n");
     try waitForRequests(srv, 1);
     {
         const new = try plainEntry(a, "new");
@@ -654,10 +618,10 @@ test "L2 /mcp reconnect disconnects a server whose entry was removed and connect
         defer a.free(config);
         try ws.writeConfig(config);
     }
-    try repl.send("/mcp reconnect\nhello again\n");
-    try repl.finish();
+    try kernel_session.send("/mcp reconnect\nhello again\n");
+    try kernel_session.finish();
 
-    var current = try repl.status();
+    var current = try kernel_session.status();
     defer current.deinit();
     try std.testing.expectEqual(@as(usize, 1), current.configured.servers.len);
     try std.testing.expectEqualStrings("new", current.configured.servers[0].name);
@@ -687,18 +651,18 @@ test "L2 a server that needed a login connects on /mcp reconnect once `mcp login
     defer srv.stop();
     const provider_url = try srv.urlOwned(a);
     defer a.free(provider_url);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, provider_url);
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, provider_url);
+    defer kernel_session.deinit();
 
-    try repl.send("hello\n");
+    try kernel_session.send("hello\n");
     try waitForRequests(srv, 1);
-    try std.testing.expectEqual(.needs_auth, (try repl.server("authd")).state);
-    try storeLogin(a, repl.app, server_url);
-    try repl.send("/mcp reconnect authd\nhello again\n");
-    try repl.finish();
+    try std.testing.expectEqual(.needs_auth, (try kernel_session.server("authd")).state);
+    try storeLogin(a, kernel_session.app, server_url);
+    try kernel_session.send("/mcp reconnect authd\nhello again\n");
+    try kernel_session.finish();
 
-    try std.testing.expectEqual(.connected, (try repl.server("authd")).state);
+    try std.testing.expectEqual(.connected, (try kernel_session.server("authd")).state);
     try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(0).?.body(), "mcp__authd__whoami") == null);
     try std.testing.expect(std.mem.indexOf(u8, srv.lastRequest().?.body(), "mcp__authd__whoami") != null);
 }
@@ -721,18 +685,18 @@ test "L2 a server that needed a login connects before the next request once `mcp
     defer srv.stop();
     const provider_url = try srv.urlOwned(a);
     defer a.free(provider_url);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, provider_url);
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, provider_url);
+    defer kernel_session.deinit();
 
-    try repl.send("hello\n");
+    try kernel_session.send("hello\n");
     try waitForRequests(srv, 1);
-    try std.testing.expectEqual(.needs_auth, (try repl.server("authd")).state);
-    try storeLogin(a, repl.app, server_url);
-    try repl.send("hello again\n");
-    try repl.finish();
+    try std.testing.expectEqual(.needs_auth, (try kernel_session.server("authd")).state);
+    try storeLogin(a, kernel_session.app, server_url);
+    try kernel_session.send("hello again\n");
+    try kernel_session.finish();
 
-    try std.testing.expectEqual(.connected, (try repl.server("authd")).state);
+    try std.testing.expectEqual(.connected, (try kernel_session.server("authd")).state);
     const body = srv.lastRequest().?.body();
     try std.testing.expect(std.mem.indexOf(u8, body, "- mcp__authd__whoami") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "'authd' connected (") != null);
@@ -751,11 +715,11 @@ test "L2 a connected server whose entry changes inside the working directories k
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    var repl: KernelRepl = undefined;
-    try repl.start(&ws, url);
-    defer repl.deinit();
+    var kernel_session: KernelSession = undefined;
+    try kernel_session.start(&ws, url);
+    defer kernel_session.deinit();
 
-    try repl.send("hello\n");
+    try kernel_session.send("hello\n");
     try waitForRequests(srv, 1);
     {
         var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -764,12 +728,12 @@ test "L2 a connected server whose entry changes inside the working directories k
         defer a.free(config);
         try ws.writeConfig(config);
     }
-    try repl.send("hello again\n");
-    try repl.finish();
+    try kernel_session.send("hello again\n");
+    try kernel_session.finish();
 
     var pid_buffer: [8]i32 = undefined;
     try std.testing.expectEqual(@as(usize, 1), ws.readPids(&pid_buffer).len);
-    try std.testing.expectEqual(.connected, (try repl.server("kept")).state);
+    try std.testing.expectEqual(.connected, (try kernel_session.server("kept")).state);
     const body = srv.lastRequest().?.body();
     try std.testing.expect(std.mem.indexOf(u8, body, "'kept' was changed in ") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "the user loads it with `/mcp reconnect kept`") != null);

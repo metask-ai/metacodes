@@ -14,6 +14,8 @@ const KITTY_PUSH: &[u8] = b"\x1b[>1u";
 const KITTY_ASK: &[u8] = b"\x1b[?u";
 const CTRL_Z: &[u8] = b"\x1a";
 const CTRL_G: &[u8] = b"\x07";
+const LEFT: &[u8] = b"\x1b[D";
+const BACKSPACE: &[u8] = b"\x7f";
 
 struct Setup<'a> {
     script: &'a str,
@@ -21,6 +23,7 @@ struct Setup<'a> {
     answers: Answers,
     config: Option<&'a str>,
     editor: Option<&'a str>,
+    files: &'a [&'a str],
 }
 
 impl Default for Setup<'_> {
@@ -31,6 +34,7 @@ impl Default for Setup<'_> {
             answers: Answers::default(),
             config: None,
             editor: None,
+            files: &[],
         }
     }
 }
@@ -47,6 +51,9 @@ fn launch(setup: Setup<'_>) -> Session {
     spec.answers = setup.answers;
     spec.env
         .push(("TMPDIR".into(), dir.path().to_string_lossy().into_owned()));
+    for name in setup.files {
+        std::fs::write(dir.path().join(name), "x").unwrap();
+    }
     if let Some(body) = setup.editor {
         let path = dir.path().join("editor.sh");
         runnable::script(&path, body);
@@ -495,6 +502,29 @@ fn alt_backspace_during_a_reply_deletes_a_word_and_does_not_interrupt_in_pty() {
 }
 
 #[test]
+fn ctrl_i_in_both_csi_u_encodings_completes_an_at_reference_like_tab_in_pty() {
+    let mut s = launch(Setup {
+        files: &["README.md"],
+        ..Setup::default()
+    });
+    ready(&mut s);
+    assert!(
+        find(&s.raw, KITTY_PUSH).is_some(),
+        "the keyboard protocol is on"
+    );
+    for tab in [&b"\x1b[105;5u"[..], b"\x1b[27;5;105~", b"\x1b[105;69u"] {
+        type_draft(&mut s, "@R");
+        s.wait_for("file menu", |s| {
+            s.lines().iter().any(|l| l.contains("+ README.md"))
+        });
+        s.send(tab);
+        s.wait_for("completed reference", |s| s.draft_lines() == ["@README.md"]);
+        clear_draft(&mut s);
+    }
+    quit(&mut s);
+}
+
+#[test]
 fn esc_cr_inside_a_bracketed_paste_stays_a_line_break_in_pty() {
     let mut s = launch(Setup::default());
     ready(&mut s);
@@ -508,6 +538,26 @@ fn esc_cr_inside_a_bracketed_paste_stays_a_line_break_in_pty() {
         ["first", "second"],
         "the paste is not sent"
     );
+    quit(&mut s);
+}
+
+#[test]
+fn a_tab_in_a_paste_without_markers_stays_in_the_draft_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"col1\tcol2");
+    s.wait_for("pasted text", |s| {
+        s.draft_lines()
+            .first()
+            .is_some_and(|l| l.starts_with("col1") && l.trim_end().ends_with("col2"))
+    });
+    s.settle(Duration::from_millis(100));
+    s.send_slowly(&[LEFT, LEFT, LEFT, LEFT, BACKSPACE]);
+    s.wait_for("the Tab before col2 deleted", |s| {
+        s.draft_lines() == ["col1col2"]
+    });
+    s.settle(Duration::from_millis(100));
+    assert_eq!(s.draft_lines(), ["col1col2"]);
     quit(&mut s);
 }
 
@@ -910,7 +960,10 @@ fn open_search(s: &mut Session) {
     });
 }
 
-fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) {
+const EXIT_LIMIT: Duration = Duration::from_secs(4);
+
+fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) -> Timing {
+    let stalls = Stalls::watch();
     let mut s = launch(Setup::default());
     ready(&mut s);
     open(&mut s);
@@ -920,10 +973,11 @@ fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) 
         libc::kill(pid, signal);
     }
     let (_, died_of) = s.wait_end();
+    let took = sent.elapsed();
+    let stall = stalls.longest_since(sent);
     assert!(
-        sent.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        sent.elapsed()
+        took.saturating_sub(stall) < EXIT_LIMIT,
+        "{name} took {took:?} to end the process; the test process stalled for at most {stall:?} meanwhile"
     );
     assert_eq!(s.count(ALT_OFF), s.count(ALT_ON), "left the screen");
     assert!(!s.screen().alternate_screen(), "{}", s.dump());
@@ -937,13 +991,20 @@ fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) 
     assert!(cooked(&s), "terminal mode restored");
     let died_of = died_of.unwrap_or_default();
     assert!(died_of.contains(name), "ends like the signal: {died_of:?}");
+    if took < EXIT_LIMIT {
+        Timing::Kept
+    } else {
+        Timing::Stalled(format!(
+            "{name} took {took:?}, the test process stalled for {stall:?}"
+        ))
+    }
 }
 
 #[test]
 fn sigterm_and_sighup_while_help_the_viewer_or_search_is_open_restore_the_terminal() {
     for open in [open_help, open_transcript, open_search] {
-        signalled_with_open(open, libc::SIGTERM, "Terminated");
-        signalled_with_open(open, libc::SIGHUP, "Hangup");
+        retry_stalled(3, || signalled_with_open(open, libc::SIGTERM, "Terminated"));
+        retry_stalled(3, || signalled_with_open(open, libc::SIGHUP, "Hangup"));
     }
 }
 

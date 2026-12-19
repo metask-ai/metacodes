@@ -198,6 +198,10 @@ impl Composer {
         self.paste_burst.is_active() || self.paste_burst.holds_enter()
     }
 
+    pub fn burst_continues_at(&self, now: Instant) -> bool {
+        self.paste_burst.continues_at(now)
+    }
+
     pub fn flush_delay() -> Duration {
         PasteBurst::recommended_flush_delay()
     }
@@ -501,10 +505,17 @@ fn is_submit_key(key: &KeyEvent) -> bool {
 }
 
 pub fn normalize_key(mut key: KeyEvent) -> KeyEvent {
-    if key.code == KeyCode::Char('[') && key.modifiers == KeyModifiers::CONTROL {
-        key.code = KeyCode::Esc;
-        key.modifiers = KeyModifiers::NONE;
-        return key;
+    if key.modifiers == KeyModifiers::CONTROL {
+        let plain = match key.code {
+            KeyCode::Char('[') => Some(KeyCode::Esc),
+            KeyCode::Char('i') => Some(KeyCode::Tab),
+            _ => None,
+        };
+        if let Some(code) = plain {
+            key.code = code;
+            key.modifiers = KeyModifiers::NONE;
+            return key;
+        }
     }
     if let KeyCode::Char(c) = key.code
         && c.is_ascii_uppercase()

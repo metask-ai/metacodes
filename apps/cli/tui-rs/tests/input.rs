@@ -1385,6 +1385,25 @@ fn a_typed_line_feed_between_two_letters_keeps_both_in_one_draft() {
 }
 
 #[test]
+fn a_tab_in_a_paste_without_markers_is_sent_as_a_tab() {
+    let mut d = driver("");
+    unbracketed_burst(&mut d, "col1\tcol2");
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "col1\tcol2");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.inputs, vec!["col1\tcol2".to_string()]);
+}
+
+#[test]
+fn a_tab_typed_after_a_pause_still_completes() {
+    let mut d = driver("");
+    unbracketed_burst(&mut d, "/hel");
+    settle_burst(&mut d);
+    d.event(key(KeyCode::Tab));
+    assert_eq!(d.state.composer.text(), "/help");
+}
+
+#[test]
 fn a_question_mark_inside_a_burst_is_text_not_the_help_toggle() {
     let mut d = driver("");
     console_records(&mut d, "a?", std::time::Duration::from_micros(100));
@@ -1742,6 +1761,7 @@ fn unbracketed_burst(d: &mut Driver, text: &str) {
     for ch in text.chars() {
         let code = match ch {
             '\r' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
             c => KeyCode::Char(c),
         };
         d.event(key(code));
