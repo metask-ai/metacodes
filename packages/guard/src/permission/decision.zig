@@ -270,9 +270,16 @@ pub fn checkClassified(
     }
 
     // 2. Protected paths are a Core ceiling over imported and temporary allow.
-    if (isProtectedTarget(ctx, tool_name, args)) {
-        log.debug("permission", "protected path tool={s} -> ask", .{tool_name});
-        return resolveImported(ctx, tool_name, args, .core_safety_ask);
+    switch (protectedTarget(ctx, tool_name, args)) {
+        .unprotected => {},
+        .protected => {
+            log.debug("permission", "protected path tool={s} -> ask", .{tool_name});
+            return resolveImported(ctx, tool_name, args, .core_safety_ask);
+        },
+        .dangling_link => {
+            log.debug("permission", "dangling link tool={s} -> deny", .{tool_name});
+            return resolveImported(ctx, tool_name, args, .core_safety_deny);
+        },
     }
     switch (commandCredentialClass(ctx, tool_name, args)) {
         .writes_secret => {
@@ -542,26 +549,37 @@ test "classified Host effect replaces legacy unknown-name read fallback" {
     try std.testing.expectEqual(Decision.allow, checkClassified(&auto, "PluginTool", "{}", .read));
 }
 
-/// 工具是否在写一个 protected path?仅 Edit/Write/NotebookEdit 关心。
-/// **B1 修复**:路径先 unescape(与工具层落盘等价),否则 `..`/`\/` 等转义
-/// 骗过 basename/段匹配却被工具还原后写进 .ssh/.git 等——该绕过跨所有模式,故此处统一修。
-fn isProtectedTarget(ctx: *const Context, tool_name: []const u8, args: []const u8) bool {
+pub const PathProtection = enum { unprotected, protected, dangling_link };
+
+pub fn pathProtection(gpa: std.mem.Allocator, path: []const u8) PathProtection {
+    const physical = rule_spec.physicalTarget(gpa, path) catch return .protected;
+    switch (physical) {
+        .resolved => |resolved| {
+            defer gpa.free(resolved);
+            if (settings_mod.isProtectedPath(path) or settings_mod.isProtectedPath(resolved)) return .protected;
+            return .unprotected;
+        },
+        .unresolved => return .protected,
+        .dangling_link => return .dangling_link,
+    }
+}
+
+fn protectedTarget(ctx: *const Context, tool_name: []const u8, args: []const u8) PathProtection {
     if (!(std.mem.eql(u8, tool_name, "Write") or
         std.mem.eql(u8, tool_name, "Edit") or
-        std.mem.eql(u8, tool_name, "NotebookEdit"))) return false;
+        std.mem.eql(u8, tool_name, "NotebookEdit"))) return .unprotected;
     const raw = rule_spec.toolPathArg(tool_name, args);
-    if (raw.len == 0) return false;
+    if (raw.len == 0) return .unprotected;
     var sfa = std.heap.stackFallback(1024, ctx.path_check_allocator orelse std.heap.page_allocator);
     const gpa = sfa.get();
-    const unescaped = util_json_mod.unescapeString(raw, gpa) catch return true;
+    const unescaped = util_json_mod.unescapeString(raw, gpa) catch return .protected;
     defer gpa.free(unescaped);
-    if (settings_mod.isProtectedPath(unescaped)) return true;
-    const target = (toolTarget(ctx, tool_name, args, gpa) catch return true) orelse return false;
+    const target = (toolTarget(ctx, tool_name, args, gpa) catch return .protected) orelse
+        return if (settings_mod.isProtectedPath(unescaped)) .protected else .unprotected;
     defer gpa.free(target);
-    if (settings_mod.isProtectedPath(target)) return true;
-    const physical = (rule_spec.physicalPath(gpa, target) catch return true) orelse return true;
-    defer gpa.free(physical);
-    return settings_mod.isProtectedPath(physical);
+    const protection = pathProtection(gpa, target);
+    if (protection == .unprotected and settings_mod.isProtectedPath(unescaped)) return .protected;
+    return protection;
 }
 
 test "bypass_permissions allows everything including dangerous" {
@@ -1399,6 +1417,48 @@ test "#1558 a link named with a colon into .git asks for a new file in a new dir
         try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"link:/new-dir/pre-commit\",\"content\":\"x\"}" });
         try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/new.txt\",\"content\":\"x\"}" });
     }
+}
+
+fn linkedWorkspace(tmp: *std.testing.TmpDir, root_buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
+    try tmp.dir.createDirPath(std.testing.io, ".git");
+    try tmp.dir.createDirPath(std.testing.io, "src");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".env", .data = "SECRET=keep\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".git/nb.ipynb", .data = "{\"cells\":[]}" });
+    try tmp.dir.symLink(std.testing.io, ".env", "notes.txt", .{});
+    try tmp.dir.symLink(std.testing.io, ".git/nb.ipynb", "nb.ipynb", .{});
+    try tmp.dir.symLink(std.testing.io, ".env.production", "ghost.txt", .{});
+    try tmp.dir.symLink(std.testing.io, "missing-dir", "ghost-dir", .{ .is_directory = true });
+    return root_buf[0..try tmp.dir.realPath(std.testing.io, root_buf)];
+}
+
+test "a link to a protected file asks through Write, Edit and NotebookEdit, and a dangling link is denied" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try linkedWorkspace(&tmp, &root_buf);
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto, .bypass_permissions }) |mode| {
+        const ctx = Context{ .mode = mode, .match_ctx = .{ .cwd = root, .project_root = root, .home = "/home/u" }, .path_check_allocator = a };
+        try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"notes.txt\",\"content\":\"x\"}" });
+        try expectDecision1558(.ask, &ctx, .{ .tool = "Edit", .args = "{\"file_path\":\"notes.txt\",\"old_string\":\"keep\",\"new_string\":\"x\"}" });
+        try expectDecision1558(.ask, &ctx, .{ .tool = "NotebookEdit", .args = "{\"notebook_path\":\"nb.ipynb\",\"new_source\":\"x\",\"edit_mode\":\"insert\"}" });
+        try expectDecision1558(.deny, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"ghost.txt\",\"content\":\"x\"}" });
+        try expectDecision1558(.deny, &ctx, .{ .tool = "Edit", .args = "{\"file_path\":\"ghost.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}" });
+        try expectDecision1558(.deny, &ctx, .{ .tool = "NotebookEdit", .args = "{\"notebook_path\":\"ghost.txt\",\"new_source\":\"x\",\"edit_mode\":\"insert\"}" });
+        try expectDecision1558(.deny, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"ghost-dir/sub/new.txt\",\"content\":\"x\"}" });
+    }
+    const ctx = Context{ .mode = .accept_edits, .match_ctx = .{ .cwd = root, .project_root = root, .home = "/home/u" }, .path_check_allocator = a };
+    try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/new.txt\",\"content\":\"x\"}" });
+}
+
+test "a folded spelling of a protected file that does not exist yet asks through Write, Edit and NotebookEdit" {
+    const match_ctx = rule_spec.MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u" };
+    const ctx = Context{ .mode = .accept_edits, .match_ctx = match_ctx, .path_check_allocator = std.testing.allocator };
+    try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\".pro\u{FB01}le\",\"content\":\"x\"}" });
+    try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\".\u{DF}h/authorized_keys\",\"content\":\"x\"}" });
+    try expectDecision1558(.ask, &ctx, .{ .tool = "Edit", .args = "{\"file_path\":\".kube/con\u{FB01}g\",\"old_string\":\"a\",\"new_string\":\"b\"}" });
+    try expectDecision1558(.ask, &ctx, .{ .tool = "NotebookEdit", .args = "{\"notebook_path\":\".\u{1E9E}H/nb.ipynb\",\"new_source\":\"x\",\"edit_mode\":\"insert\"}" });
 }
 
 test "a credential-to-file write asks over an active skill's allow and over a session allow, in every mode" {
