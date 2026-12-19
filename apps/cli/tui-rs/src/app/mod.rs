@@ -261,13 +261,14 @@ impl Notice {
 }
 
 pub fn fit_notice(forms: Vec<String>, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
     let last = forms.len().saturating_sub(1);
     for (i, form) in forms.into_iter().enumerate() {
-        if crate::text::columns(&form) <= width {
+        if form.width() <= width {
             return form;
         }
         if i == last {
-            return crate::text::truncate_to_columns(&form, width)
+            return crate::text::truncate_to_width(&form, width)
                 .trim_end()
                 .to_string();
         }

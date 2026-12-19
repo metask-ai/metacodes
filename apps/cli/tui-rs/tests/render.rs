@@ -49,11 +49,7 @@ fn idle_60x20_with_draft() {
 #[test]
 fn multiline_draft_80x24() {
     let d = driver(CONVERSATION, 80, 24, 6, "草稿第一行\n第二行");
-    let mut settings = insta::Settings::clone_current();
-    if metacodes_tui::text::ENTER_SIGN_IS_WIDE {
-        settings.set_snapshot_suffix("windows");
-    }
-    settings.bind(|| insta::assert_snapshot!(screen(&d)));
+    insta::assert_snapshot!(screen(&d));
 }
 
 #[test]

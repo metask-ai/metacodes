@@ -20,6 +20,8 @@ pub const ERASE_REST: &str = "\x1b[K";
 pub struct RowBackend<W: Write> {
     inner: CrosstermBackend<W>,
     shown: Buffer,
+    fixed: Option<Size>,
+    width: std::cell::Cell<Option<u16>>,
 }
 
 #[derive(Default)]
@@ -77,6 +79,22 @@ impl<W: Write> RowBackend<W> {
         Self {
             inner: CrosstermBackend::new(writer),
             shown: Buffer::empty(Rect::ZERO),
+            fixed: None,
+            width: std::cell::Cell::new(None),
+        }
+    }
+
+    pub fn with_size(writer: W, size: Size) -> Self {
+        Self {
+            fixed: Some(size),
+            ..Self::new(writer)
+        }
+    }
+
+    fn reaches_right_edge(&self, run: &Run) -> bool {
+        match (self.width.get(), run.at) {
+            (Some(width), Some((x, _))) => x >= width,
+            _ => false,
         }
     }
 
@@ -172,8 +190,11 @@ impl<W: Write> Backend for RowBackend<W> {
             for x in 0..=end {
                 run.print(&self.shown, x, y);
             }
+            let full = self.reaches_right_edge(&run);
             self.send(std::mem::take(&mut run))?;
-            self.inner.write_all(ERASE_REST.as_bytes())?;
+            if !full {
+                self.inner.write_all(ERASE_REST.as_bytes())?;
+            }
         }
         self.send(run)
     }
@@ -212,7 +233,12 @@ impl<W: Write> Backend for RowBackend<W> {
     }
 
     fn size(&self) -> io::Result<Size> {
-        self.inner.size()
+        let size = match self.fixed {
+            Some(size) => size,
+            None => self.inner.size()?,
+        };
+        self.width.set(Some(size.width));
+        Ok(size)
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {

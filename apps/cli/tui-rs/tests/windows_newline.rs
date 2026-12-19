@@ -176,3 +176,15 @@ fn a_paste_of_key_records_ending_in_a_line_break_folds_and_sends_nothing() {
         sent_messages(s) == ["❯ [Pasted text #1 +3 lines]"]
     });
 }
+
+#[test]
+fn a_reply_row_that_ends_with_a_wide_character_in_the_last_column_keeps_it() {
+    let row = "一二三四五六七八九十一二三四五六七八九";
+    let (spec, dir) = Spawn::demo(&format!("user hi\nassistant {row}\nend\n"), 40, 12);
+    let mut s = Session::start(spec, dir);
+    s.wait_step(0);
+    s.advance(1, 1);
+    s.advance(1, 2);
+    let want = format!("⏺ {row}");
+    s.wait_for("the whole reply row", |s| s.lines().contains(&want));
+}
