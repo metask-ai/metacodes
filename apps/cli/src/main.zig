@@ -555,6 +555,7 @@ fn updateHint(err: anyerror) []const u8 {
         error.InvalidVersion => "--version takes a bare published release, X.Y.Z",
         error.InvalidReleaseBase => "--release-base must be an https:// URL (http:// only to a loopback host) without user-info, query or fragment",
         error.UpdateInProgress => "another `metacodes update` of this install is running",
+        error.UpdateDirLinked => "<prefix>/.update or its lock file is a link, and update writes only inside the install; remove the link and rerun",
         error.SessionsRunning => "processes still run from this install (above)",
         error.IgnoreRunningUnsupported => "on Windows a file in use cannot be replaced, so every process from the install must exit first",
         error.ServiceDidNotStop => "this install's TinyKG service did not stop; end it (`metacodes kgd`) and rerun",

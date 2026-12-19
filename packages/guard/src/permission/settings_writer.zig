@@ -16,6 +16,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const util_json = @import("metacodes-base").util.json;
+const util_fs = @import("metacodes-base").util.fs;
 
 /// 把 rule 加入 settings.local.json 的 permissions.allow 数组。
 /// project_dir 非 null → 优先用 project local;否则用 ~/.claude/settings.json。
@@ -43,7 +44,7 @@ pub fn addAllowRule(
             if (parsed.value == .object) {
                 const new_json = try rewriteWithAllow(alloc, parsed.value, rule);
                 defer alloc.free(new_json);
-                try writeFile(path, new_json);
+                try util_fs.writeAtomicMode(alloc, path, new_json, 0o644);
                 return path;
             } else {
                 return error.MalformedSettings;
@@ -61,7 +62,7 @@ pub fn addAllowRule(
     try fresh_builder.appendSlice(alloc, "]}}\n");
     const fresh = try fresh_builder.toOwnedSlice(alloc);
     defer alloc.free(fresh);
-    try writeFile(path, fresh);
+    try util_fs.writeAtomicMode(alloc, path, fresh, 0o644);
     return path;
 }
 
@@ -103,23 +104,6 @@ fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
         try all.appendSlice(alloc, buf[0..@intCast(n)]);
     }
     return try all.toOwnedSlice(alloc);
-}
-
-fn writeFile(path: []const u8, bytes: []const u8) !void {
-    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len + 1 > pbuf.len) return error.PathTooLong;
-    @memcpy(pbuf[0..path.len], path);
-    pbuf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&pbuf), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-    if (fd < 0) return error.WriteFailed;
-    defer _ = pfs.close(fd);
-    var written: usize = 0;
-    while (written < bytes.len) {
-        const n = pfs.write(fd, bytes[written..][0 .. bytes.len - written]);
-        if (n < 0) return error.WriteFailed;
-        if (n == 0) break;
-        written += @intCast(n);
-    }
 }
 
 /// 重写整个 JSON,把 permissions.allow 数组里加入 new_rule(去重)。
@@ -334,6 +318,34 @@ test "addAllowRule: 端到端创建文件" {
     pz[written_path.len] = 0;
     try testing.expect(pfs.exists(@ptrCast(&pz)));
     const content = try readFile(testing.allocator, written_path);
+    defer testing.allocator.free(content);
+    try testing.expect(std.mem.indexOf(u8, content, "\"Bash\"") != null);
+}
+
+test "addAllowRule: a link a repository planted at the local settings file is replaced, not written through" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    try tmp.dir.createDirPath(testing.io, "proj/.claude");
+    try tmp.dir.createDirPath(testing.io, "home");
+    const elsewhere = try std.fs.path.join(testing.allocator, &.{ root, "home", "settings.json" });
+    defer testing.allocator.free(elsewhere);
+    try tmp.dir.symLink(testing.io, elsewhere, "proj/.claude/settings.local.json", .{});
+    const project = try std.fs.path.join(testing.allocator, &.{ root, "proj" });
+    defer testing.allocator.free(project);
+    const home = try std.fs.path.join(testing.allocator, &.{ root, "home" });
+    defer testing.allocator.free(home);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const written = try addAllowRule(testing.allocator, project, home, "Bash", &path_buf);
+
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "home/settings.json", .{}));
+    const written_z = try testing.allocator.dupeZ(u8, written);
+    defer testing.allocator.free(written_z);
+    try testing.expectEqual(pfs.PathStat.Kind.regular, (try pfs.statNoFollow(written_z)).kind);
+    const content = try readFile(testing.allocator, written);
     defer testing.allocator.free(content);
     try testing.expect(std.mem.indexOf(u8, content, "\"Bash\"") != null);
 }

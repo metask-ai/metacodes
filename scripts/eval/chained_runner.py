@@ -617,6 +617,9 @@ def run_chained(
     }
     if not expected_tasks:
         raise ValidationError(f"scenario glob matches no scored suite tasks: {scenario_glob}")
+    paired_runner.require_single_segment_scenarios(
+        repo_root, paired_runner.scenario_selector(list(expected_tasks))
+    )
     kg_domains = {task_id: chain_kg_domain(task_id) for task_id in expected_tasks}
     schedule = chained_schedule(list(expected_tasks), replicates, attempts)
     revisions = {"baseline": baseline_revision.strip(), "candidate": candidate_revision.strip()}

@@ -56,6 +56,28 @@ status, compatibility boundaries, and entry points are defined by
   access and cannot be allowed for the session. Sub-agents, `TaskBatch`
   workers, teammates and the `!` shell command behave the same
   ([doc/API.md](doc/API.md#stored-password-reads-and-writes)).
+- **Saving settings, a secret or the install record never writes through a
+  link left at the file's path:** `config.json`, a session's `goal.json`,
+  sealed Skill credentials, `install.json`, and a project's
+  `.claude/settings.local.json` (Skill switches and "always allow" answers)
+  were written by opening `<file>.tmp`, or the file itself, and truncating
+  whatever was there. A symbolic link at that path, which a cloned
+  repository can carry in its `.claude` folder, had the file it pointed to
+  overwritten or created, so an "always allow" answer in one project could
+  land in your user-level settings. These files are now written to a new
+  temporary file that replaces them, and a link at the file's path or at
+  `<file>.tmp` is replaced, not followed. `auth.json` still follows a link
+  you made on purpose. `metacodes update` refuses to start when
+  `<prefix>/.update` or its `lock` is a link, instead of creating the file
+  the link names.
+- **Programs started while a sign-in or a settings file is open no longer
+  inherit it:** the descriptor `metacodes` held while reading or writing
+  `auth.json`, a provider's OAuth token or API key, sealed Skill
+  credentials or `config.json` was passed on to any command, hook, MCP
+  server or tool another thread started at that moment, which could read
+  the sign-in from it or write into it. Those descriptors are now closed in
+  every program `metacodes` starts, and on Windows they are not
+  inheritable.
 - **A protected file can no longer be written through a link with no
   target, a spelling a case-insensitive disk folds onto it, or an
   `ApplyPatch` through a link:** on macOS's default disk `.proﬁle` (with
@@ -111,6 +133,17 @@ status, compatibility boundaries, and entry points are defined by
   is on macOS and Linux, with the same limits; the model still receives
   the whole text. Its last line break stays inside the paste, so the
   placeholder is never split and nothing is sent.
+- **A stored Metask sign-in without a cached model list fetches the gateway
+  listing instead of asking you to sign in again:** when `oauth/metask.json`
+  exists with no cached listing under `cache/models/` (for example after
+  upgrading from a release before 0.18.2), the stored-session model chooser now
+  fetches the model list from the gateway once in the background (renewing an
+  expired access token when needed), saves it to `cache/models/`, and proceeds,
+  instead of failing with `"no model list is kept for the stored Metask
+  sign-in; sign in again"`. The fetch can be cancelled with `Esc` and reports
+  the fetch error if it fails
+  ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
+  [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
 - **`metacodes-tui` no longer defaults `/login` to "Keep this sign-in" or
   prints "Sign in to Metask: /login" when a Metask sign-in has no model chosen
   yet:** in that state (`MetaskModelUnchosen`, when no default DeepSeek model
@@ -139,6 +172,12 @@ status, compatibility boundaries, and entry points are defined by
   from the start of the saved conversation and leaves `meta.json` as it is.
   This is not an ABI change: the `title` field keeps its place and type.
 
+- **`metacodes -p` exits 1 when an evaluation budget stops the run:** with an
+  evaluation host's metadata (`METACODES_EVAL_METADATA_FD`), a run whose
+  budget cannot cover another model request used to exit 0 with nothing on
+  stderr. It now exits 1 and says on stderr
+  `error: stopped (budget): the evaluation budget cannot cover another model request, so the run ended before it finished.`
+  A run without an evaluation budget exits as before.
 - **`metacodes-tui` on Windows no longer drops symbols such as ★ that are
   typed or pasted:** the Windows console delivers a character that is not on
   the keyboard layout as an Alt code, which the TUI took for a released key
@@ -335,6 +374,24 @@ status, compatibility boundaries, and entry points are defined by
   A provider with no OpenAI route, or a `--channel` or `--offer` that names
   its Messages route, stops with exit code 2 and the reason before any request
   is sent. Metask keeps its own rule.
+- **An explicit OpenAI protocol with no `--provider` is no longer ignored
+  either:** a start that names no provider (the model name picks the wire,
+  `--base-url` is the full endpoint) has no OpenAI route to move to. With
+  `--openai-protocol` or `METACODES_OPENAI_PROTOCOL` and a model name that
+  does not pick OpenAI, it now stops with exit code 2 before any request,
+  with the same line, naming the endpoint (`error: the OpenAI protocol
+  chat_completions … needs an OpenAI route, and <endpoint> has none: its
+  route speaks Anthropic Messages. …`). It used to send the turn to the
+  Messages or Gemini endpoint.
+- **A Zig `SessionHost` refuses a `base_url` at another protocol's
+  endpoint, as AgentCore does:** a `base_url` that ends in the endpoint path
+  of another protocol than the route's `provider_kind` and `openai_protocol`
+  select (for example `/chat/completions` with `openai_protocol =
+  .responses`) is refused. `set_route` answers `command_result` with
+  `error_name` `invalid_base_url` and a message naming both protocols, and
+  the Session keeps its route; `open` is `error.InvalidBaseUrl`, fresh or
+  resumed, with no Session and no request. Both used to be accepted, and the
+  requests went to the wrong endpoint.
 - **`--response-format` on an Anthropic Messages or Bedrock Converse route
   warns once instead of being dropped without a word:** neither has a
   `response_format` field, so the request still goes without it, and the

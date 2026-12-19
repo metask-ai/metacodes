@@ -122,7 +122,7 @@
     "interpretation": "The 18 paired observations are a development gate. They may reject the plugin candidate but cannot establish a general coding-benchmark advantage or a public leaderboard claim. Promotion still requires the repository release contract and then an external WorkBuddy development cohort."
   },
   "pinned_evaluator_files": {
-    "scripts/eval/paired_runner.py": "da396fd8fb20aaa0b30c82b7780c7a00415398af0c58f87f316484f42c54e2ad",
+    "scripts/eval/paired_runner.py": "1a3fb580a11e542b592f5458d36d466085f857abfb746ad06e0dadbffddeba58",
     "scripts/eval/analysis.py": "4d93d9fc83a38804dd41e587178fff299cff911b584d9a46dad021c9e9a08516",
     "scripts/eval/e2e_adapter.py": "23adcf9e0747ce122926bb501676d53810825bb1440d0c750620b72246a73e9c",
     "scripts/eval/model.py": "657169419417082e55e560c68d71e1e92dea9d73a37cc2619499de34efb10b7c",
@@ -134,10 +134,10 @@
     "scripts/eval/treatment_activation.py": "28b976feaf8caab1d03a42d58794b067b9ca892de248e72a2f4ab22eebe769b0",
     "scripts/eval/cli.py": "5f5f519ba8131cd7e9f2bd23541f78f92c55b2cd380d099d58da2151918fec8e",
     "scripts/eval/plugin_release_gate.py": "634b7186faa8dcea73861d63f05860adc3e5bc4d62087c52771cdc7311e854f6",
-    "scripts/eval/plugin_pair_runner.py": "29cc5efe070936610e52bfa7f5200f75e9959f1cde0428780fa4c59e03b86930",
+    "scripts/eval/plugin_pair_runner.py": "d14769675730ebdd670897a3f865b68c4e89d525f78819207373061f80ff8283",
     "scripts/eval/plugin_pair_analysis.py": "1cf181442e0c59f5452adfc8aea2c755941f875545b9200ed07589f96606d0f4",
-    "tests/e2e/run_e2e.sh": "13c407d11b134fd8e3d0852f86b7d880d11af77e665039394bb5b8015450d2f6",
-    "tests/e2e/lib.sh": "e3f94a9ba894b52330f70323062c063b596e32ccaf61d2d645866601e932c971",
+    "tests/e2e/run_e2e.sh": "38b21bdc939682e870846cc57731c90b2a114aec285b8df6d8019ba7a59314f3",
+    "tests/e2e/lib.sh": "1970040eabe9360ce21255a1b9c8d959e4b197a4d9c78e10711f7f3560fef375",
     "evals/gates/default.json": "3ed5b48edd98c73ac5106db76bc0489900a7b1abf0469ccfcf3e2b3188dc0157",
     "control-plane/lean/MetaCodesControl/HostInjectionMeter.lean": "9ac5611a40f49bbf029162b863a216198bc70e34cf4ac1efbaf13b6271e7447a",
     "control-plane/lean/MetaCodesControl/ObligationGate.lean": "c07307865b182cdebc73c72ed007bb6ae0514833b1247b86fcccb770503e426c"

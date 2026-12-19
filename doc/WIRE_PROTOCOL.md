@@ -93,7 +93,12 @@ What a Host adds around the kernel's events, as
   such as `/help`, a skill, a listing such as `/model` alone); and
   `CommandRefused` for a refusal stated only in words. `message` holds those
   words, or the outcome (`queued for run`, a shell command's output) for a
-  person. `SessionHost` writes `null` there. `message` was appended under
+  person. `SessionHost` writes `null` there, except for a `set_route` whose
+  `base_url` ends in the endpoint path of another protocol than the route's
+  provider kind and OpenAI protocol select: `error_name` is
+  `invalid_base_url` and `message` names both protocols (`base_url ends in
+  the OpenAI Chat Completions endpoint path, but provider_kind and
+  openai_protocol select OpenAI Responses`). `message` was appended under
   §4's additive rule 2.
 - A `serve` `/command` line whose name `metacodes-tui` does not register
   (`/vim`, `/theme`) and no Skill has is sent to the model as typed, as the

@@ -21,6 +21,10 @@ metacodes-core.util_fs.testing.tmpRoot: fn tmpRoot(buf: []u8) []const u8
 metacodes-core.util_fs.testing.perPidDir: fn perPidDir(buf: []u8, tag: []const u8) [:0]const u8
 metacodes-core.util_fs.testing.uniqueDir: fn uniqueDir(buf: []u8, tag: []const u8) [:0]const u8
 metacodes-core.util_fs.writeAtomicPrivate: fn writeAtomicPrivate(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) !void
+metacodes-core.util_fs.writeAtomicMode: fn writeAtomicMode(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8, mode: c_uint) !void
+metacodes-core.util_fs.openFreshTemp: fn openFreshTemp(temp_z: [*:0]const u8, mode: c_uint) pfs.Fd
+metacodes-core.util_fs.openPrivateWrite: fn openPrivateWrite(path_z: [*:0]const u8) pfs.Fd
+metacodes-core.util_fs.openPrivateRead: fn openPrivateRead(path_z: [*:0]const u8) pfs.Fd
 metacodes-core.plugin: file
 metacodes-core.plugin.contract: file
 metacodes-core.plugin.contract.SCHEMA_VERSION: const u32 = 1
@@ -8664,6 +8668,19 @@ metacodes-core.api_provider_factory.makeProviderOwningRoute: fn makeProviderOwni
 metacodes-core.api_provider_factory.makeProviderOwningRouteFor: fn makeProviderOwningRouteFor( a: std.mem.Allocator, kind: types.ProviderKind, credential: credential_mod.Credential, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderWithOptions: fn makeProviderWithOptions( a: std.mem.Allocator, kind: types.ProviderKind, credential: credential_mod.Credential, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
 metacodes-core.api_provider_factory.routeEndpoint: fn routeEndpoint(kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol, base_url: ?[]const u8) []const u8
+metacodes-core.api_provider_factory.EndpointProtocol: enum
+metacodes-core.api_provider_factory.EndpointProtocol.anthropic_messages
+metacodes-core.api_provider_factory.EndpointProtocol.openai_chat_completions
+metacodes-core.api_provider_factory.EndpointProtocol.openai_responses
+metacodes-core.api_provider_factory.EndpointProtocol.gemini_generate_content
+metacodes-core.api_provider_factory.EndpointProtocol.bedrock_converse
+metacodes-core.api_provider_factory.EndpointProtocol.selected: fn selected(kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol) EndpointProtocol
+metacodes-core.api_provider_factory.EndpointProtocol.ofEndpoint: fn ofEndpoint(base_url: []const u8) ?EndpointProtocol
+metacodes-core.api_provider_factory.ProtocolMismatch: struct
+metacodes-core.api_provider_factory.ProtocolMismatch.endpoint: EndpointProtocol
+metacodes-core.api_provider_factory.ProtocolMismatch.selected: EndpointProtocol
+metacodes-core.api_provider_factory.ProtocolMismatch.message: fn message(self: ProtocolMismatch, comptime selectors: []const u8) []const u8
+metacodes-core.api_provider_factory.protocolMismatch: fn protocolMismatch(kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol, base_url: []const u8) ?ProtocolMismatch
 metacodes-core.api_credential_cell: file
 metacodes-core.api_credential_cell.MAX_CREDENTIAL_BYTES: const usize = 16 * 1024
 metacodes-core.api_credential_cell.ValidationError: const = error{ EmptyCredential, InvalidCredentialByte, CredentialTooLong, }
