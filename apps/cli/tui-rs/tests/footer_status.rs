@@ -783,22 +783,6 @@ fn refresh_triggers_update_cached_context() {
             .ends_with("HY-4 Flash · high · 32% (64K/200K)")
     );
 
-    d.kernel.json.insert(
-        Slot::Describe,
-        Ok(
-            r#"{"model":"hy4-flash","context":{"estimated_tokens":12000,"window_tokens":200000}}"#
-                .into(),
-        ),
-    );
-    send(&mut d, "/edit 3 revised");
-    assert!(d.state.is_generating());
-    assert_eq!(d.state.context_tokens, 12_000);
-    assert!(
-        view::footer_line(&d.state)
-            .to_string()
-            .ends_with("HY-4 Flash · high · 6% (12K/200K)")
-    );
-
     let mut resumed_start = Driver::new("", 100, 24, Path::new("/work/project"));
     resumed_start.state.current_offer = Some(hy4_offer());
     resumed_start.state.info.model = "hy4-flash".into();

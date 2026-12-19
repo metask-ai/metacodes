@@ -45,6 +45,8 @@ const provider_config_store = @import("metacodes-internal").provider.config_stor
 
 const provider_startup = @import("metacodes-internal").provider.startup;
 
+const provider_profile_mod = @import("metacodes-internal").provider.profile;
+
 const provider_host = @import("metacodes-internal").provider.host;
 
 const api_catalog_fetch = @import("metacodes-internal").api.catalog_fetch;
@@ -1122,6 +1124,74 @@ pub fn applyStartupOutcome(
             if (route.plan) |value| allocator.free(value);
         },
     }
+}
+
+pub const ExplicitProtocolStart = struct {
+    requested_base_url: ?[]const u8,
+    channel_named: bool,
+};
+
+pub fn applyExplicitOpenAiProtocol(config: *types.Config, allocator: std.mem.Allocator, start: ExplicitProtocolStart) ?[]const u8 {
+    if (!config.openai_protocol_explicit or config.provider_kind == .openai) return null;
+    const provider = config.resolved_provider_id orelse return null;
+    if (providerIsMetask(allocator, provider)) return null;
+    const host = buildProviderHost(allocator) orelse {
+        std.debug.print("error: provider registry initialization failed\n", .{});
+        platform_term.exitProcess(2);
+    };
+    defer host.destroy();
+    const profile = host.registry.find(provider) orelse return null;
+    const protocol = @tagName(config.openai_protocol);
+    const spoken = wireName(config.provider_kind);
+    const channel = openAiChannel(profile, config.openai_protocol) orelse {
+        std.debug.print("error: the OpenAI protocol {s} (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and {s} has none: its route speaks {s}. Drop the protocol, or choose a provider with an OpenAI route.\n", .{ protocol, profile.display_name, spoken });
+        platform_term.exitProcess(2);
+    };
+    if (start.channel_named) {
+        std.debug.print("error: --channel or --offer chose the {s} route of {s}, and the OpenAI protocol {s} (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route. Drop one of them, or choose its OpenAI route: --channel {s}\n", .{ spoken, profile.display_name, protocol, channel.id.slice() });
+        platform_term.exitProcess(2);
+    }
+    const outcome = provider_startup.resolve(allocator, &host.registry, .{
+        .provider = provider,
+        .channel = channel.id.slice(),
+        .model = config.model,
+        .base_url = start.requested_base_url,
+    }) catch {
+        std.debug.print("error: out of memory while resolving the provider route\n", .{});
+        platform_term.exitProcess(2);
+    };
+    config.web_search = null;
+    config.provider_offer = null;
+    config.provider_channel = allocator.dupe(u8, channel.id.slice()) catch {
+        std.debug.print("error: out of memory while resolving the provider route\n", .{});
+        platform_term.exitProcess(2);
+    };
+    applyStartupOutcome(config, allocator, outcome);
+    alignOpenAiEndpoint(config, allocator);
+    return std.fmt.allocPrint(allocator, "the OpenAI protocol {s} moves {s} from its {s} route to its OpenAI route: {s}", .{ protocol, profile.display_name, spoken, config.base_url orelse "" }) catch null;
+}
+
+fn openAiChannel(profile: *const provider_profile_mod.ProviderProfile, protocol: types.OpenAIProtocol) ?provider_profile_mod.ChannelDescriptor {
+    const wanted: provider_profile_mod.Protocol.Wire = switch (protocol) {
+        .chat_completions => .openai_chat,
+        .responses => .openai_responses,
+    };
+    var any_openai: ?provider_profile_mod.ChannelDescriptor = null;
+    for (profile.channels) |channel| for (channel.routes) |route| {
+        const wire = route.protocol.wire() orelse continue;
+        if (wire == wanted) return channel;
+        if ((wire == .openai_chat or wire == .openai_responses) and any_openai == null) any_openai = channel;
+    };
+    return any_openai;
+}
+
+fn wireName(kind: types.ProviderKind) []const u8 {
+    return switch (kind) {
+        .anthropic => "Anthropic Messages",
+        .gemini => "Gemini",
+        .bedrock => "Bedrock Converse",
+        .openai => "OpenAI",
+    };
 }
 
 pub fn alignOpenAiEndpoint(config: *types.Config, allocator: std.mem.Allocator) void {

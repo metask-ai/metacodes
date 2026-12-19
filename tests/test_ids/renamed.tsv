@@ -134,3 +134,10 @@ py:PackageScopeMainTest.test_replay_counts_the_suite_tests_and_tty_cases_each_co
 py:WorkflowTest.test_both_posix_gates_and_both_tty_platforms_run_one_step_list	py:WorkflowTest.test_both_posix_gates_and_both_windows_gates_run_one_step_list
 py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_no_zig_suite_tty_or_sdk	py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_no_zig_suite_cli_pty_or_sdk
 py:RustTuiTest.test_the_screen_model_the_tty_suite_shares_runs_the_suites_the_tty_suite_and_the_tui_kernel_job	py:RustTuiTest.test_the_screen_model_runs_the_suites_and_the_tui_kernel_job
+zig:--web: the journal GET /events streams for one Run, and its provider requests	zig:serve: the journal GET /events streams for one Run, and its provider requests
+zig:unbound: without a credential -p, serve, --web and a piped REPL stop at once, non-zero, sending nothing (#484)	zig:unbound: without a credential -p, serve and a piped REPL stop at once, non-zero, sending nothing (#484)
+zig:runner start #1276: with no model list and no kept copy, -p, serve and --web stop with exit 2 and send nothing	zig:runner start #1276: with no model list and no kept copy, -p and serve stop with exit 2 and send nothing
+zig:web and serve modes reject all 14 unforwarded run-policy gate flags	zig:serve mode rejects all 14 unforwarded run-policy gate flags
+zig:L2 web: --web 解析(带端口/裸 flag 默认 7777/后跟别的 flag 不误吞)	zig:L2 serve: serve 解析(带端口/裸 serve 默认 7777/后跟别的 flag 不误吞);--web 已删除,指向 serve
+zig:in-range optional web port still parses	zig:in-range optional serve port still parses
+zig:#254 without the multi-session daemon the /sessions routes are 404 (--web, single-session serve)	zig:#254 without the multi-session daemon the /sessions routes are 404 (single-session serve)

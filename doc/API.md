@@ -101,7 +101,7 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
 | Plugin inventory | `--dump-plugins`, Zig, Web state | versioned v1 | additive observation fields only where specified |
 | TinyKG executable distribution | `vendor/tinykg/manifest.json` | bundle v1 | exact target, format, source commit, and SHA-256 pinning |
-| Web/daemon HTTP surface | `metacodes --web`, `metacodes serve` | pre-1.0 | endpoints, authentication and bind rules as in [Web and daemon HTTP surface](#web-and-daemon-http-surface); changes with changelog notice |
+| Web/daemon HTTP surface | `metacodes serve` | pre-1.0 | endpoints, authentication and bind rules as in [Web and daemon HTTP surface](#web-and-daemon-http-surface); changes with changelog notice |
 
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
@@ -338,16 +338,18 @@ normative model; the entry points are:
 |---|---|
 | `--provider <id\|alias>` / `METACODES_PROVIDER` | resolve the route through the provider registry instead of inferring a transport from the model name |
 | `METACODES_MODEL` | the model, as `--model` gives it (the flag wins) |
-| `--preset <name>` / `METACODES_PRESET` | a named setup from `config.json` `presets` (#489; [LOCAL_CONFIG.md](LOCAL_CONFIG.md#presets)), applied as the flags naming its route would: `--model`, `--channel` and `--reasoning-effort` replace one field for that run, `--provider`/`--offer` set it aside, nothing is written back. Below a preset named at start comes the one `directory_presets` remembers for the working directory (its git worktree root, else the directory), then the `/model` default. A name `config.json` does not define stops `-p`, `serve` and `--web` with exit 2, listing the presets; the TUI starts without it and says so under its banner. With `"global_default": false` in `config.json` nothing below the directory's preset applies (the `/model` default, a Metask sign-in, `.env`'s choice; `--api-key` still does): in a directory that remembers none the TUI opens without a model, and `-p`, `serve` and `--web` stop with exit 2 before any request |
+| `--preset <name>` / `METACODES_PRESET` | a named setup from `config.json` `presets` (#489; [LOCAL_CONFIG.md](LOCAL_CONFIG.md#presets)), applied as the flags naming its route would: `--model`, `--channel` and `--reasoning-effort` replace one field for that run, `--provider`/`--offer` set it aside, nothing is written back. Below a preset named at start comes the one `directory_presets` remembers for the working directory (its git worktree root, else the directory), then the `/model` default. A name `config.json` does not define stops `-p` and `serve` with exit 2, listing the presets; the TUI starts without it and says so under its banner. With `"global_default": false` in `config.json` nothing below the directory's preset applies (the `/model` default, a Metask sign-in, `.env`'s choice; `--api-key` still does): in a directory that remembers none the TUI opens without a model, and `-p` and `serve` stop with exit 2 before any request |
 | `<state root>/.env` | the install's local configuration ([LOCAL_CONFIG.md](LOCAL_CONFIG.md)), read once at start and never `setenv`: a layer below the process environment for the names it may set — every registered profile's `env_aliases`, the variables `config.json` names (`providers.<id>.credentials[].env`, `provider_catalogs.<id>.credential_env`), `METACODES_PROVIDER`, `METACODES_MODEL`, `METACODES_PRESET`; a provider's aliases are read from it only when the environment sets none of them. Request addresses (`METACODES_BASE_URL`, `METASK_GATEWAY_URL`, `METASK_SITE_URL`, `METACODES_KEY_CHECK_URL`, `METACODES_KG_URL`, any `*_URL`) are refused; other names are ignored with one warning listing them. Its `METACODES_PRESET`, else its `METACODES_PROVIDER` (else the one provider whose key it holds), applies only when no flag or environment variable names a provider or a preset, the working directory remembers no preset, no `global_selection` is stored and no Metask sign-in exists (`--api-key`, `METASK_API_KEY`, a key or older sign-in in `auth.json`, the Metask session `oauth/metask.json`); keys of several providers and no name choose none, and the run lists them. A `.env` anywhere else, the working directory included, is never read. `metacodes install` writes `<state root>/.env.example` on every install and upgrade and never touches `.env` |
-| no credential at all | the interactive TUI opens without a model (#484): its banner reads `not set — /login, or configure .env`; a prompt, `/retry`, `/edit <n>`, `/init`, `/commit`, `/review` and a Skill are refused with a note before any request is assembled (in `metacodes-tui`, `/btw` and `/recap` are plain text and are refused the same way); nothing is probed; no session directory is made until a route binds (`/model`, `/login`). A Metask sign-in in `auth.json` older than #527 with no key and model chosen opens it the same way, and so does a provider named by `--provider`, `--offer`, `METACODES_PROVIDER`, a preset or `.env` that has no credential: the note names that provider's variables, and no other provider is used in its place (#485). `-p`, `-`, `serve`, `--web` and a REPL whose input is a pipe exit non-zero with the sign-in hint (or the named provider's help) instead. The banner names where a bound route's credential came from (`· Metask`, `· from .env`, `· from shell`, `· saved key`, `· signed in`, `· --api-key`) |
-| Metask credential, no chosen model | a start that uses the Metask session or names Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`'s provider) with no `--model`, `METACODES_MODEL`, `.env` `METACODES_MODEL`, `auth.json` `selected_model` or stored `global_selection` binds none of the compiled Claude entries (#1276). After the credential resolves it lists the models of that credential's gateway (`GET <gateway>/v1/models`, where the start's requests go: the session's gateway with the session token, or the Metask address `--base-url` routes to, with the session token or the key), within one 5 s deadline for the whole list, pages included (a name lookup that hangs ends at the deadline too, #1285); the list is kept on this machine (`<state root>/cache/models/`, never the credential), and with no answer the copy kept from an earlier start is used. A chosen model is never replaced by the list, and a Metask sign-in with no chosen model never binds a model from list order: the interactive TUI opens unbound (its banner reads `not set — /model chooses one`), and on a terminal the first-start chooser asks for a model once (`/login metask` chooses at once); a headless start (`-p`, `-`, `serve`, `--web`, teammates, a REPL whose input is a pipe) exits 2 before any request with `error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.` `METACODES_NO_PROBE` skips the request and uses only the kept copy. Scope boundary: this changes only the sign-in flow. The Metask API key route (`--api-key`, or `METASK_API_KEY` alone) is unchanged: with no model it still binds the first listed model, as before. A start that names the `anthropic` alias rather than `metask` (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model keeps the earlier behavior: it binds the first compiled entry, `claude-opus-4-6`, and lists nothing |
+| no credential at all | the interactive TUI opens without a model (#484): its banner reads `not set — /login, or configure .env`; a prompt, `/retry`, `/edit <n>`, `/init`, `/commit`, `/review` and a Skill are refused with a note before any request is assembled (in `metacodes-tui`, `/btw`, `/recap` and `/edit` are plain text and are refused the same way); nothing is probed; no session directory is made until a route binds (`/model`, `/login`). A Metask sign-in in `auth.json` older than #527 with no key and model chosen opens it the same way, and so does a provider named by `--provider`, `--offer`, `METACODES_PROVIDER`, a preset or `.env` that has no credential: the note names that provider's variables, and no other provider is used in its place (#485). `-p`, `-`, `serve` and a REPL whose input is a pipe exit non-zero with the sign-in hint (or the named provider's help) instead. The banner names where a bound route's credential came from (`· Metask`, `· from .env`, `· from shell`, `· saved key`, `· signed in`, `· --api-key`) |
+| Metask credential, no chosen model | a start that uses the Metask session or names Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`'s provider) with no `--model`, `METACODES_MODEL`, `.env` `METACODES_MODEL`, `auth.json` `selected_model` or stored `global_selection` binds none of the compiled Claude entries (#1276). After the credential resolves it lists the models of that credential's gateway (`GET <gateway>/v1/models`, where the start's requests go: the session's gateway with the session token, or the Metask address `--base-url` routes to, with the session token or the key), within one 5 s deadline for the whole list, pages included (a name lookup that hangs ends at the deadline too, #1285); the list is kept on this machine (`<state root>/cache/models/`, never the credential), and with no answer the copy kept from an earlier start is used. A chosen model is never replaced by the list, and a Metask sign-in with no chosen model never binds a model from list order: the interactive TUI opens unbound (its banner reads `not set — /model chooses one`), and on a terminal the first-start chooser asks for a model once (`/login metask` chooses at once); a headless start (`-p`, `-`, `serve`, teammates, a REPL whose input is a pipe) exits 2 before any request with `error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.` `METACODES_NO_PROBE` skips the request and uses only the kept copy. Scope boundary: this changes only the sign-in flow. The Metask API key route (`--api-key`, or `METASK_API_KEY` alone) is unchanged: with no model it still binds the first listed model, as before. A start that names the `anthropic` alias rather than `metask` (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model keeps the earlier behavior: it binds the first compiled entry, `claude-opus-4-6`, and lists nothing |
 | stored default without a credential | a `global_selection` whose provider has no credential (a Metask one: no Metask session, no Metask key and no key in `auth.json`; a stored Metask route the session authenticates runs at the session's gateway, never at the compiled endpoint with the session's token, #527) is passed over for the levels below it, with one notice: `The default model, <provider> · <model>, has no key or sign-in; this session uses <model> · <origin>.` (under the TUI's banner, else on stderr) (#485) |
 | Metask session, chosen model | a start on the Metask session with a chosen model (`--model`, `METACODES_MODEL`, `--provider metask --model`, `.env` `METACODES_MODEL` or `auth.json` `selected_model`) binds it from the gateway's `GET <gateway>/v1/models` list (#1559), read once at start and handed to the session, so the start makes no second listing. A chosen model is listed even with `METACODES_NO_PROBE` set, as the session's own listing was before; only when the gateway does not answer with a model list does it bind from the list kept on this machine, and with neither it keeps the compiled route. The route is the wire the list offers the model on: a model whose entry offers only `capabilities.endpoints.chat_completions` (its `messages` endpoint `false`, absent or not a boolean) binds `openai_chat` at `<gateway>/v1/chat/completions` and never `/v1/messages`; a model the list offers on both wires keeps Messages; an entry that declares neither keeps Messages as before. The AgentCore offer list (`offers` without `refresh`) answers a cold process with the list kept for the signed-in gateway, so a TUI start picks the same wire without asking the gateway. When that kept list is older than the gateway and a turn sent to Messages is answered `unsupported_endpoint`, AgentCore lists the gateway once and, if the current list offers the model on Chat Completions only, sends the turn once more to `<gateway>/v1/chat/completions` and keeps the session there (#1571); otherwise the turn ends with the refusal. The API-key route is unchanged: it lists Messages models only, and a gateway answer `unsupported_endpoint` to a request sent to Messages ends `-p` with `Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions`; a refused request that already went to Chat Completions (`--openai-protocol chat_completions`) gets no such line (#1572) |
 | `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask (one on a model the Metask gateway serves is found in the copy of its list kept on this machine, else in the list it serves, before the session is revoked), deletes the copy of the session's model list kept on this machine, and prints one line (`Logged out of Metask.`, or `Not signed in to Metask.` when nothing was stored) with a `warning:` line only when the revocation failed or timed out, a stored default could not be checked, or a `METASK_API_KEY` left in the shell or `.env` still signs a start in (named, never printed, never removed); a symlinked `auth.json` is followed (its target is removed, then the link; a dangling link is removed alone on POSIX, and refused on Windows, where a link target cannot be read, so nothing is removed), and a link to anything other than a regular file, or a target that cannot be reached, refuses the logout before the session is revoked, so nothing is removed and the session stays as it was; `logout --provider <id>` prints `Logged out of <label>.` only when everything it held was removed. For an id not defined here, when something stayed it prints only the `warning:` line for what is left and exits 1; for a defined provider the same failure is `Logout failed: the stored key could not be removed` (or `Logout failed: the stored sign-in could not be removed`) and exits 1. The warning lines it can print: `<label> could not revoke it; it stays valid there until it expires.`, `<label> did not answer the revocation in time; it may stay valid there until it expires.`, `the key still works on <label> until you delete it there: <url>`, `<id> is not defined here, so its login was not revoked at the server.`, `the stored key for <id> could not be removed: <path>`, `the stored login for <id> could not be removed: <path>`, and for Metask `the stored default could not be checked (<error>)`. `logout --provider metask` is the same (#499) |
 | `--channel <id>` | narrow to one endpoint/region/plan/account binding |
 | `--offer <offer-id>` | pin one exact reproducible route |
-| `--base-url <url>` | validated against the selected profile and route policy before any request URL is built |
+| `--base-url <url>` | validated against the selected profile and route policy before any request URL is built; on an Anthropic Messages route a trailing `/v1` is dropped before `/v1/messages` (`<url>/v1` and `<url>` both send to `<url>/v1/messages`), as it is for a `base_url` in `config.json` |
+| `--openai-protocol <p>`, `METACODES_OPENAI_PROTOCOL` | on a provider whose route is not an OpenAI one (Anthropic Messages, Gemini, Bedrock Converse), moves the start to that provider's OpenAI route, the one of that protocol first, and says so in one line: `note: the OpenAI protocol <p> moves <provider> from its <wire> route to its OpenAI route: <endpoint>`. A provider with no OpenAI route, or a `--channel` or `--offer` that names its other route, exits 2 before any request, saying why. Metask keeps its own rule (Chat Completions at its gateway; `responses` exits 2) |
+| `--response-format <fmt>` | sent on OpenAI Chat Completions and Responses (and as Gemini's `response_mime_type`). Anthropic Messages has no such field: on a Messages route the request goes without it and the session warns once: `warning: --response-format <fmt> is not sent: Anthropic Messages has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).` |
 | `--check-providers` | validate the configuration and print every route it produces, then exit; no credential is resolved and no request URL is built |
 | `METACODES_LOGIN_CALLBACK_TIMEOUT_MS` | how long `metacodes login`'s browser sign-in and `metacodes mcp login` wait for the browser to come back (default 600000, ten minutes; `0` waits without a limit); then they exit 1 and store nothing, and `metacodes login` names the device-code sign-in (#722, #740) |
 | `METACODES_STREAM_IDLE_TIMEOUT_MS` | stream liveness, **head phase**: a request whose connection stays open but delivers no byte before the response head for this long (default 120000; 0 disables liveness monitoring entirely) is shut down by the client's monitor and retried as a transient network error. Nothing in a blocked socket read notices an abort flag; this is what turns a silent gateway or proxy into a bounded failure instead of a frozen session. Progress is measured per SSE line, not per parsed event: a tool call's `input_json_delta` frames and unknown events keep the request alive, but keepalive lines (`event: ping`, `data: {"type":"ping"}`, `:` comments) do not — they prove the gateway connection is up, not that the model is producing (2026-09-23: a gateway pinged every 15 s for 55 minutes over an upstream that produced nothing) |
@@ -495,7 +497,7 @@ path unchanged.
 
 ## Session command surface (UI-neutral)
 
-The terminal REPL, `--web` and `serve` parse input with
+The terminal REPL and `serve` parse input with
 `apps/cli/src/session_intent.zig`. Web and daemon dispatch commands through
 `web/session.zig` and submit runs through an AgentCore ABI session. The REPL
 uses the same session interface with its terminal input queue.
@@ -510,7 +512,7 @@ uses the same session interface with its terminal input queue.
   forwards that clear to the AgentCore session), `/mode
   [name]`, `/effort <level>` (a level the current route declares, or any
   level when the route has no catalog entry) and `/effort default` (clears the
-  reasoning effort back to the model default), `/compact`, `/add-dir <path>`, `/theme <v>`,
+  reasoning effort back to the model default), `/compact`, `/add-dir <path>`,
   `/retry`, `/edit <n> <text>`, `/commit`, `/review`, `/init`, plus
   prompt and `!cmd` submission; `/mode` alone reports the mode in force and
   changes nothing. Web/daemon reach them via `POST /command`
@@ -518,6 +520,8 @@ uses the same session interface with its terminal input queue.
   event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`, …) are terminal-rendered; web/daemon report them as unsupported.
   There is no vim editing mode: `/vim` is not a verb, so web/daemon answer it
   as an unsupported command (`CommandUnsupported`) and change nothing.
+  `/theme` is answered the same way and saves no theme: the colors of a
+  terminal interface follow its background.
   `/add-dir` takes an existing directory (a relative path is read from the
   session's working directory) and records its absolute path; a missing path
   or a file is refused with `FileNotFound` or `NotDir`.
@@ -532,8 +536,10 @@ and reruns from it (#432). Messages are numbered from 1 over the whole
 history, compacted ones included. The conversation becomes messages
 `1..n-1` followed by `text`, and a run answers it. The original message `n`
 and everything after it are dropped: later prompts, replies, tool calls and
-tool results. They are discarded, not kept as a branch. In the terminal,
-`/edit` alone lists the messages that can be edited with their numbers.
+tool results. They are discarded, not kept as a branch. In the built-in
+Zig interface, `/edit` alone lists the messages that can be edited with their
+numbers. `metacodes-tui` has no `/edit`: there `/retry` reruns the last
+message.
 
 - **Persistence.** Dropping messages rewrites the transcript from the live
   conversation at its next flush (the rewrite `/retry` uses), so a resumed
@@ -1041,7 +1047,7 @@ removable by running uninstall again), and 2 means a usage error.
   --approve`, and a `/teamwork` proposal waiting for approval is rejected
   with a note. `/exit`, `exit` and the end of the input print
   `Goodbye!` once.
-- **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, or `/providers`, the `/kg` subcommands other than `plan` and `sync`, or `/memory edit auto`. A `/kg` or `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills.
+- **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, `/providers`, `/theme`, `/kg`, `/cost`, `/edit`, or `/memory edit auto`. A `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills. Its colors follow the terminal background; `--no-theme` and `NO_COLOR` turn them off, and a `theme` key in `config.json` is ignored with one startup notice that names the file (with `mono` there, the notice names `--no-theme` and `NO_COLOR=1`). A cost budget stop names the input and output tokens of the session.
 - **Input during a reply (`metacodes-tui`):** while a reply is being
   generated the slash menu and `Tab` completion work as they do at the idle
   prompt, and what a typed line does depends on what it is. Plain text goes
@@ -1064,9 +1070,9 @@ removable by running uninstall again), and 2 means a usage error.
 
   | During a reply | Commands |
   |---|---|
-  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/cost`, `/permissions`, `/transcript`, `/theme [name]`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/kg`, `/kg plan`, `/memory` (list), `/edit` without arguments (lists), `/resume` without arguments (lists; `metacodes-tui` opens its session picker, and a session chosen there during a reply waits as `/resume <id>` does), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
+  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/permissions`, `/transcript`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/memory` (list), `/resume` without arguments (lists; `metacodes-tui` opens its session picker, and a session chosen there during a reply waits as `/resume <id>` does), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
   | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
-  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/edit <n> <text>`, `/commit`, `/init`, `/review`, `/resume <id>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/kg sync`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
+  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/commit`, `/init`, `/review`, `/resume <id>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
 
   What a command prints during a reply stays where it was typed: the rest
   of the reply continues below it.
@@ -1119,7 +1125,7 @@ project.` Without a full-screen terminal (piped input or `TERM=dumb`),
 `/resume` prints the ten newest sessions with their number, id, title, message
 count, model and age instead, for `/resume <id>` or `/resume <N>`.
 An id that names no session exits 1 before the REPL starts;
-`--resume` beside `-p`/`-`, `--web`, `serve`, `--resume-response`, `--session`,
+`--resume` beside `-p`/`-`, `serve`, `--resume-response`, `--session`,
 `--agent-name` or `--dump-*` is a usage error. When an interactive session whose
 transcript is on disk exits (`/exit`, Ctrl+C or Ctrl+D twice, EOF), the REPL
 prints, dim, `Resume this session with:` and `metacodes --resume <id>` (with
@@ -1299,7 +1305,7 @@ built-in `Explore` agent pins the `low` tier.
 
 ### Model prices
 
-Cost estimates (the session's cost line, `/cost`, evaluation budgets, the
+Cost estimates (the session's cost line, `/cost` in the built-in Zig interface, evaluation budgets, the
 isolated verifier and the Teamwork ledger) use metacodes' built-in price
 table, which charges a model it does not know at the Sonnet fallback rates.
 `~/.metacodes/config.json` can price models itself, in USD per million
@@ -1715,13 +1721,14 @@ serializes byte-identically to before.
 
 ## Web and daemon HTTP surface
 
-`metacodes --web [port]` (one session with the bundled browser UI),
 `metacodes serve [port]` (one session) and `metacodes serve --sessions N
 [--max-sessions M] [--uds <path>] [port]` (the multi-session daemon: N
 sessions at startup, N ≥ 0, then created and destroyed over HTTP, at most M
 live) serve one HTTP/1.1 surface (`apps/cli/src/web/server.zig`). Port 0 lets the
 kernel pick; the startup line prints the address actually bound,
-`<label>: http://<address>:<port>  (Ctrl+C to quit)`.
+`<label>: http://<address>:<port>  (Ctrl+C to quit)`. The former
+`--web [port]` is gone: it exits 2, and its error says to use
+`metacodes serve [port]`, which serves the same HTTP routes.
 
 With `--agent-teams` each session is a team lead, as in the REPL: after each
 of its Runs the session starts the teammates its model asked for
@@ -1741,7 +1748,7 @@ unless noted.
 | Method and path | Purpose |
 |---|---|
 | `GET /health` | Liveness probe: `200 {"status":"ok","version":"<v>","sessions":N}`. `<v>` is the version `metacodes --version` prints (the semver, plus `+<commit12>` on a development build); `N` is 1, or the number of live sessions the daemon hosts. Never under `/s/<id>/`, never authenticated, and it reads no session, journal or lock. |
-| `GET /` | The bundled single-session browser UI; in the `/s/<id>/` daemon, a page listing the live session ids and these endpoints. |
+| `GET /` | `200` with a page listing these endpoints; in the `/s/<id>/` daemon, the live session ids too. |
 | `GET /events` | SSE stream of the session's wire lines ([Wire lines](#wire-lines-for-out-of-process-hosts): ids `<epoch>-<seq>`, `Last-Event-ID` or `?since=<seq>&epoch=<epoch>`, `event: resync`). |
 | `POST /message` | `{"text":"..."}`: queue a prompt; echoed as `user_message`. `429` when the session's queue is full ([below](#web-and-daemon-messages-post-message-and-get-state)). |
 | `POST /respond` | `{"id":N,...}`: answer the pending `ui_request` N; 409 when N is not pending. Ids are never reused, also across restarts and a session destroyed and restored, so an answer to an earlier process's request is 409 and never answers a newer one ([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#15-ui-requests-approvers-expiry-suspended-runs)). |
@@ -1754,8 +1761,8 @@ unless noted.
 
 **Session lifecycle (multi-session daemon only, #254).** These routes sit at
 the top level, never under `/s/<id>/`, and go through the same admission
-(token, `Host`, `Origin`) as every other route. On `--web` and the
-single-session `serve` they are 404. A session id is 24 lowercase hex
+(token, `Host`, `Origin`) as every other route. On the single-session
+`serve` they are 404. A session id is 24 lowercase hex
 characters.
 
 | Method and path | Result |
@@ -1793,9 +1800,8 @@ read, in this order:
 2. Token: when one is configured (`--web-token <t>`, else
    `METACODES_WEB_TOKEN`; the flag wins), every other request must carry
    `Authorization: Bearer <t>` (scheme case-insensitive). A `GET` may carry
-   `?token=<t>` instead, percent-encoded (EventSource cannot set headers, and
-   a browser opens the UI as `/?token=<t>`); a `POST` is never authenticated by
-   query. Missing or wrong: `401 {"error":"unauthorized"}` with
+   `?token=<t>` instead, percent-encoded (EventSource cannot set headers); a
+   `POST` is never authenticated by query. Missing or wrong: `401 {"error":"unauthorized"}` with
    `WWW-Authenticate: Bearer`. The comparison takes the same time however many
    leading bytes match. A token is 1 to 4096 visible ASCII bytes. The token is
    never printed or logged; a `--web-token` value is visible to other local
@@ -1822,8 +1828,8 @@ other IPv6 address is IPv6-only. A bind address that is not loopback (127/8 or
 `::1`) needs a token or `--web-allow-unauth`; otherwise the process exits with
 code 2 before anything starts and names `METACODES_WEB_TOKEN`. Invalid values
 (a malformed address, an empty or non-ASCII token) also exit 2, and
-`--web-bind`, `--web-token` and `--web-allow-unauth` without `--web` or
-`serve` are argument errors. The environment variables are ignored when no
+`--web-bind`, `--web-token` and `--web-allow-unauth` without `serve` are
+argument errors. The environment variables are ignored when no
 web surface is requested. Likewise `--sessions`, `--max-sessions` and `--uds`
 without `serve`, `--max-sessions` without `--sessions` or `--uds`, a
 `--sessions` value that is not a count, `--max-sessions 0`, and N above M exit
@@ -1930,8 +1936,8 @@ AgentCore revision 36 does not carry them.
 
 ### Permission modes at startup
 
-With no `--permission`, a product start (the Rust TUI, the Zig interface, `-p`,
-`--web` and `serve`) runs in the first of these that is set:
+With no `--permission`, a product start (the Rust TUI, the Zig interface, `-p`
+and `serve`) runs in the first of these that is set:
 
 1. `--permission <mode>` (or `--permission-mode`).
 2. `permissions.defaultMode` in the settings layers, in priority order: the
@@ -2001,7 +2007,7 @@ keep their stricter names, plus `full_access` and `full-access` for
 `config.json` in the state root does not set the permission mode. A
 `permission_mode` key at the top level there is ignored, and the start names
 the file in one warning: a startup notice in the Rust TUI, a line on stderr
-for `-p`, `--web` and `serve`, and the log while the built-in Zig interface
+for `-p` and `serve`, and the log while the built-in Zig interface
 owns the terminal.
 
 A protected path is recognized however a call spells it. `/` and `\` both
@@ -2058,7 +2064,7 @@ read or parsed, disable `auto` too:
 
 - **Mode switches are refused.** A session that starts in such a mode is
   downgraded to `default` when the settings load. `/mode` on every surface
-  and the `--web`/`serve` message's `permission_mode` refuse it (see below).
+  and the `serve` message's `permission_mode` refuse it (see below).
   `AgentSession.setPermissionMode` returns `error.PermissionModeDisabled` and
   AgentCore `update_permission_mode` returns `INVALID_ARGUMENT` (diagnostic
   `PermissionModeDisabled`); the mode, policy generation and grants stay as
@@ -2104,7 +2110,7 @@ Host events (`user_message`, `run_done`, `command_result`,
 kernel's events ([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#11-host-events)). Runs
 are numbered 1, 2, … per Session. A Run's lines run from its `user_message`
 to its `run_done`, and every kernel event in between carries its `run_id`
-([Runs](WIRE_PROTOCOL.md#12-runs)). The bundled `--web` and `serve` host
+([Runs](WIRE_PROTOCOL.md#12-runs)). The bundled `serve` host
 journals nothing but these lines.
 
 The normative contract, including which changes keep v1 and which bump
@@ -2158,11 +2164,9 @@ permission prompt to the model without attributing it to the user's refusal
 ([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#14-requests-nobody-answered)).
 `tests/fixtures/wire/v1` pins one line for every event tag and request
 kind, plus capability frames with core's reply to each, and doubles as
-conformance vectors for Hosts in other languages. The bundled `--web` UI
-consumes exactly these lines and declares `permission` and `ask_question`
-when it loads.
+conformance vectors for Hosts in other languages.
 
-The `--web` server streams these lines over SSE with ids `<epoch>-<seq>`; the
+The `serve` HTTP server streams these lines over SSE with ids `<epoch>-<seq>`; the
 UDS `attach` op streams the same lines, one per line. Each transport also has
 frames of its own that are not journal lines and carry no `v`
 ([Transport frames](WIRE_PROTOCOL.md#13-transport-frames)). The
@@ -2190,7 +2194,7 @@ journaled, like the HTTP route) or `capabilities_refused`.
 
 ### Web and daemon messages: `POST /message` and `GET /state`
 
-`--web` and `serve` take a message at `POST /message`, `serve --sessions N`
+`serve` takes a message at `POST /message`, `serve --sessions N`
 at `POST /s/<id>/message`:
 
 ```json
@@ -2304,8 +2308,8 @@ connecting or reconnecting:
 
 It also carries `session_id`, `additional_dirs`, token usage and cost, the
 agent roster, tasks and `plugin_inventory`.
-`apps/cli/tests/component/web_message_config_test.zig` holds both drivers (`--web` and
-`serve`, over HTTP and UDS) to this section.
+`apps/cli/tests/component/web_message_config_test.zig` holds the `serve` driver (`metacodes
+serve` itself and its wiring in place, over HTTP and UDS) to this section.
 
 ### SessionHost: a multi-session service for network Hosts
 
@@ -2358,11 +2362,11 @@ leaving every Host to rebuild them:
   `idempotency_max_keys` (10 000) started keys are kept; the oldest goes
   first.
 - A submission may carry its own `model` and `permission_mode` (#445), as a
-  `--web`/`serve` message does: the driver applies them just before the
+  `serve` message does: the driver applies them just before the
   Run, as `set_model` then `set_permission_mode` queued right ahead of it
   would, and journals each as `config_changed` (`{"model":...}` as
   resolved, `{"mode":...}`) before the Run's `user_message`, also when
-  the value was already in force, as `--web`/`serve` does. They stay the
+  the value was already in force, as `serve` does. They stay the
   Session's settings afterwards. The mode is checked first
   (`AgentSession.setPermissionMode`'s check), so when either is refused
   (a mode the settings disable, or a model `Options.models` or the
@@ -2375,7 +2379,7 @@ leaving every Host to rebuild them:
   compares.
 - With `Options.models` (a `ModelPolicy`), a model name in a submission
   or a `set_model` command resolves as the bundled daemon resolves one
-  (`api/model_availability.zig`, shared with `/model` and `--web`/`serve`
+  (`api/model_availability.zig`, shared with `/model` and `serve`
   messages): it is trimmed, a tier name (`low`/`mid`/`high`, or
   `haiku`/`sonnet`/`opus`) becomes the model `tiers` (a borrowed
   `model_tiers.TierTable`) sets for the Session's provider kind, and the
@@ -2406,7 +2410,7 @@ leaving every Host to rebuild them:
   `cancel_all_cron_jobs`, `set_route`) share one FIFO run by the Session's
   driver thread, so configuration changes apply between Runs in the order
   they were queued. Each command is answered by `command_result`. As the
-  `--web`/`serve` config sink journals `/model`, `/mode`, `/effort` and
+  `serve` config sink journals `/model`, `/mode`, `/effort` and
   `/add-dir` (#445), an accepted `set_model`, `set_permission_mode` or
   `set_reasoning_effort` is first journaled as `config_changed`
   (`{"model":...}` as resolved, `{"mode":...}`, `{"reasoning":...}`, `null`
@@ -2596,7 +2600,7 @@ Authentication, tenancy and the transport stay with the Host.
 To stream a Session's journal over SSE, parse the client's position with
 `event_journal.Cursor.fromLastEventId` / `fromSince`, start from
 `EventJournal.planResume(cursor)` (send `resync` when it reports a restart),
-and label lines with `EventJournal.eventId` — the rule the bundled `--web`
+and label lines with `EventJournal.eventId` — the rule the bundled `serve`
 server uses.
 
 UI requests on a long-lived Session (#446; the wire side is

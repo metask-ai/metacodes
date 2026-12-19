@@ -5,6 +5,8 @@ use std::io::IsTerminal;
 use std::io::Stdout;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -59,7 +61,7 @@ pub struct RunOptions {
 enum Incoming {
     Term(crossterm::event::Event, Instant),
     Kernel(KernelMsg),
-    Advance,
+    Advance(Arc<AtomicUsize>),
     InputClosed,
     Ending,
 }
@@ -85,7 +87,7 @@ where
         io::stdout().is_terminal(),
     ));
     crate::view::color::set_capability(cap);
-    let variant = startup_variant(options.no_theme, options.state_root.as_deref());
+    let variant = startup_variant(options.no_theme);
     let mut suggestion = match std::env::current_dir() {
         Ok(cwd) if io::stdout().is_terminal() => super::startup::SuggestionGit::start(&cwd),
         _ => super::startup::SuggestionGit::off(),
@@ -399,9 +401,6 @@ pub fn prepare_state<K: Kernel>(
     }
     state.state_root = options.state_root.clone();
     state.preview = options.preview;
-    if let Some(root) = &state.state_root {
-        state.model_prices = super::pricing::load_configured(root);
-    }
     state.permission_places = super::settings::PermissionPlaces::discover(
         std::path::Path::new(&state.info.cwd),
         crate::kernel::home_dir(),
@@ -479,14 +478,12 @@ pub fn prepare_state<K: Kernel>(
     if let Some(text) = options.recovered.as_deref() {
         super::startup::push_recovered_notice(&mut state, text);
     }
-    if let Some(text) = state
-        .state_root
-        .as_deref()
-        .and_then(super::startup::ignored_config_notice)
-    {
-        state
-            .transcript
-            .push(crate::transcript::CellKind::ResultWarn, &text);
+    if let Some(root) = state.state_root.as_deref() {
+        for text in super::startup::ignored_config_notices(root) {
+            state
+                .transcript
+                .push(crate::transcript::CellKind::ResultWarn, &text);
+        }
     }
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);
@@ -749,17 +746,13 @@ fn play_startup_splash(
 
 pub const NO_PROBE_ENV: &str = "METACODES_NO_PROBE";
 
-pub fn startup_variant(
-    no_theme: bool,
-    state_root: Option<&std::path::Path>,
-) -> crate::view::theme::Variant {
+pub fn startup_variant(no_theme: bool) -> crate::view::theme::Variant {
     use crate::view::theme::Variant;
     if no_theme {
-        return Variant::Monochrome;
+        Variant::Monochrome
+    } else {
+        Variant::Auto
     }
-    state_root
-        .and_then(crate::view::theme::persisted_variant)
-        .unwrap_or(Variant::Auto)
 }
 
 pub fn wants_background_probe(
@@ -1079,11 +1072,6 @@ fn apply<K: Kernel>(
         }
         Effect::RefreshTasks => return kernel.list_tasks().map(Event::TaskList),
         Effect::WriteStderr(text) => write_stderr_from_thread(text),
-        Effect::SaveTheme { root, variant } => {
-            let result = crate::view::theme::save_variant(&root, variant)
-                .map_err(|e| format!("{:?}", e.kind()));
-            return Some(Event::ThemeSaved(result));
-        }
         Effect::Panic => panic!("demo script requested a panic"),
         Effect::Suspend
         | Effect::ExternalEdit { .. }
@@ -1359,8 +1347,8 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
                 (translate(ev, crossterm::terminal::size), Some(read_at))
             }
             Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
-            Incoming::Advance => {
-                self.kernel.debug_advance();
+            Incoming::Advance(due) => {
+                advance_due(self.kernel, &due);
                 self.pending.dirty = true;
                 (None, None)
             }
@@ -1429,15 +1417,30 @@ fn take_waiting(rx: &mpsc::Receiver<Incoming>, queued: &mut VecDeque<Incoming>) 
     }
 }
 
-fn spawn_ticker(tx: mpsc::Sender<Incoming>, interval: Duration) {
+fn spawn_ticker(tx: mpsc::Sender<Incoming>, interval: Duration) -> thread::JoinHandle<()> {
+    let due = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
         loop {
             thread::sleep(interval);
-            if tx.send(Incoming::Advance).is_err() {
+            if due.fetch_add(1, Ordering::AcqRel) > 0 {
+                if Arc::strong_count(&due) == 1 {
+                    return;
+                }
+                continue;
+            }
+            if tx.send(Incoming::Advance(Arc::clone(&due))).is_err() {
                 return;
             }
         }
-    });
+    })
+}
+
+fn advance_due<K: Kernel + ?Sized>(kernel: &mut K, due: &AtomicUsize) {
+    for _ in 0..due.swap(0, Ordering::AcqRel) {
+        if !kernel.debug_advance() {
+            return;
+        }
+    }
 }
 
 fn write_stderr_from_thread(text: String) {
@@ -1713,5 +1716,94 @@ mod pump_tests {
         let mut queued = VecDeque::from([key('a'), Incoming::InputClosed, key('b')]);
         assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Closed);
         assert_eq!(pump.log, ["key a"]);
+    }
+}
+
+#[cfg(test)]
+mod ticker_tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use super::Incoming;
+    use super::advance_due;
+    use super::spawn_ticker;
+    use super::take_waiting;
+    use crate::kernel::CoreEvent;
+    use crate::kernel::Kernel;
+    use crate::kernel::KernelMsg;
+    use crate::kernel::KernelSink;
+    use crate::kernel::fake::FakeKernel;
+    use crate::kernel::fake::Pace;
+    use crate::kernel::fake::Script;
+
+    #[test]
+    fn a_ticker_whose_advance_is_not_taken_queues_no_second_one() {
+        let (tx, rx) = mpsc::channel();
+        let _ticker = spawn_ticker(tx, Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(80));
+        let waiting = rx
+            .try_iter()
+            .filter(|m| matches!(m, Incoming::Advance { .. }))
+            .count();
+        assert_eq!(waiting, 1);
+    }
+
+    #[test]
+    fn the_waiting_advance_carries_every_tick_it_missed() {
+        let (tx, rx) = mpsc::channel();
+        let _ticker = spawn_ticker(tx, Duration::from_millis(1));
+        let Ok(Incoming::Advance(due)) = rx.recv_timeout(Duration::from_secs(5)) else {
+            panic!("no advance");
+        };
+        let gone = Instant::now() + Duration::from_secs(5);
+        while due.load(std::sync::atomic::Ordering::Acquire) < 20 && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(due.load(std::sync::atomic::Ordering::Acquire) >= 20);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_missed_steps_run_together_and_their_chunks_join() {
+        let (tx, rx) = mpsc::channel::<Incoming>();
+        let sink: KernelSink = Arc::new(move |msg| {
+            let _ = tx.send(Incoming::Kernel(msg));
+        });
+        let script = Script::parse("think one\nthink two\nthink three\nthink four\n").unwrap();
+        let mut kernel = FakeKernel::new(script, Pace::Manual, sink);
+        while rx.try_recv().is_ok() {}
+        advance_due(&mut kernel, &AtomicUsize::new(3));
+        assert_eq!(kernel.debug_steps(), 3);
+        let mut queued = VecDeque::new();
+        take_waiting(&rx, &mut queued);
+        let thinking: Vec<&str> = queued
+            .iter()
+            .filter_map(|q| match q {
+                Incoming::Kernel(KernelMsg::Event(CoreEvent::ThinkingChunk(text))) => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, ["onetwothree"]);
+    }
+
+    #[test]
+    fn the_ticker_ends_once_its_waiting_advance_is_dropped_unread() {
+        let (tx, rx) = mpsc::channel();
+        let ticker = spawn_ticker(tx, Duration::from_millis(1));
+        let first = rx.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(first, Ok(Incoming::Advance(_))));
+        drop(first);
+        drop(rx);
+        let gone = Instant::now() + Duration::from_secs(5);
+        while !ticker.is_finished() && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ticker.is_finished());
     }
 }

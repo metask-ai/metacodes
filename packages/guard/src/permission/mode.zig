@@ -48,7 +48,7 @@ pub fn parseName(s: []const u8) ?Mode {
 }
 
 /// Why a mode the settings disable (`disableBypassPermissionsMode`,
-/// `disableAutoMode`) was refused, in words: what `--web`/`serve` and
+/// `disableAutoMode`) was refused, in words: what `serve` and
 /// `SessionHost` (#445) journal as `message_rejected.message`.
 pub fn disabledReason(m: Mode) []const u8 {
     return switch (canonical(m)) {

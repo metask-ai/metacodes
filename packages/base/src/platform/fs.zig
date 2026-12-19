@@ -2284,3 +2284,239 @@ test "Windows: finalPath follows an NTFS junction (no privilege needed); realpat
     try std.testing.expect(std.mem.indexOf(u8, lexical, "elsewhere_j") != null);
     try std.testing.expect(std.mem.endsWith(u8, lexical, "\\bin\\缺失.txt"));
 }
+
+pub const DirRef = if (is_windows) void else Fd;
+
+pub const FileRef = struct {
+    dir: DirRef,
+    path: []const u8,
+
+    pub fn openAt(self: FileRef, flags: O, mode: c_uint) c_int {
+        var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        if (is_windows) {
+            const path_z = zeroTerminated(&buf, self.path) orelse return -1;
+            var nofollow = flags;
+            nofollow.NOFOLLOW = true;
+            return open(path_z, nofollow, mode);
+        } else {
+            const name_z = zeroTerminated(&buf, std.fs.path.basename(self.path)) orelse return -1;
+            var nofollow = flags;
+            nofollow.NOFOLLOW = true;
+            nofollow.CLOEXEC = true;
+            return std.c.openat(self.dir, name_z, nofollow, mode);
+        }
+    }
+
+    pub fn createAt(self: FileRef) c_int {
+        if (is_windows) {
+            var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+            const path_z = zeroTerminated(&buf, self.path) orelse return -1;
+            return createSpoolFile(path_z);
+        } else {
+            return self.openAt(.{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+        }
+    }
+
+    pub fn unlinkAt(self: FileRef) error{ NotFound, UnlinkFailed }!void {
+        var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        if (is_windows) {
+            const path_z = zeroTerminated(&buf, self.path) orelse return error.UnlinkFailed;
+            return unlinkPath(path_z);
+        } else {
+            const name_z = zeroTerminated(&buf, std.fs.path.basename(self.path)) orelse return error.UnlinkFailed;
+            if (std.c.unlinkat(self.dir, name_z, 0) != 0) {
+                return if (lastErrnoIs(.NOENT)) error.NotFound else error.UnlinkFailed;
+            }
+        }
+    }
+};
+
+fn zeroTerminated(buf: *[std.fs.max_path_bytes + 1]u8, bytes: []const u8) ?[*:0]const u8 {
+    if (bytes.len >= buf.len or std.mem.indexOfScalar(u8, bytes, 0) != null) return null;
+    @memcpy(buf[0..bytes.len], bytes);
+    buf[bytes.len] = 0;
+    return @ptrCast(buf);
+}
+
+pub const PinnedDir = struct {
+    handle: if (is_windows) std.os.windows.HANDLE else Fd,
+
+    pub fn ref(self: PinnedDir) DirRef {
+        if (is_windows) {
+            return {};
+        } else {
+            return self.handle;
+        }
+    }
+
+    pub fn close(self: PinnedDir) void {
+        if (is_windows) {
+            std.os.windows.CloseHandle(self.handle);
+        } else {
+            _ = std.c.close(self.handle);
+        }
+    }
+
+    pub fn ownedPrivately(self: PinnedDir, owner: u32) bool {
+        if (is_windows) {
+            return windowsPrivateDir(self.handle);
+        } else {
+            const info = fileInfo(self.handle) catch return false;
+            return info.is_dir and info.uid == owner and (info.mode & 0o077) == 0;
+        }
+    }
+};
+
+pub const PrivateDirCreation = enum { created, exists, failed };
+
+pub fn mkdirPrivate(path: [*:0]const u8) PrivateDirCreation {
+    if (is_windows) {
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(std.mem.span(path), &wbuf) catch return .failed;
+        var descriptor: ?*anyopaque = null;
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(PRIVATE_DIR_SDDL, 1, &descriptor, null) == 0) return .failed;
+        defer _ = LocalFree(descriptor);
+        var attributes = std.os.windows.SECURITY_ATTRIBUTES{
+            .nLength = @sizeOf(std.os.windows.SECURITY_ATTRIBUTES),
+            .lpSecurityDescriptor = descriptor,
+            .bInheritHandle = .FALSE,
+        };
+        if (CreateDirectoryW(wide.ptr, &attributes) != 0) return .created;
+        const code = GetLastError();
+        return if (code == ERROR_ALREADY_EXISTS or code == ERROR_FILE_EXISTS) .exists else .failed;
+    } else {
+        if (std.c.mkdir(path, 0o700) == 0) return .created;
+        return if (lastErrnoIs(.EXIST)) .exists else .failed;
+    }
+}
+
+pub fn pinDir(path: [*:0]const u8) error{PinFailed}!PinnedDir {
+    if (is_windows) {
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(std.mem.span(path), &wbuf) catch return error.PinFailed;
+        const handle = CreateFileW(
+            wide.ptr,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | PIN_FLAG_OPEN_REPARSE_POINT,
+            null,
+        );
+        if (handle == std.os.windows.INVALID_HANDLE_VALUE) return error.PinFailed;
+        var info: BY_HANDLE_FILE_INFORMATION = undefined;
+        if (GetFileInformationByHandle(handle, &info) == 0 or
+            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 or
+            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
+            std.os.windows.CloseHandle(handle);
+            return error.PinFailed;
+        }
+        return .{ .handle = handle };
+    } else {
+        const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.PinFailed;
+        return .{ .handle = fd };
+    }
+}
+
+fn windowsPrivateDir(handle: std.os.windows.HANDLE) bool {
+    var owner: ?*anyopaque = null;
+    var dacl: ?*ACL = null;
+    var descriptor: ?*anyopaque = null;
+    if (GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, null, &dacl, null, &descriptor) != 0) return false;
+    defer _ = LocalFree(descriptor);
+    var control: u16 = 0;
+    var revision: u32 = 0;
+    if (GetSecurityDescriptorControl(descriptor, &control, &revision) == 0) return false;
+    if ((control & SE_DACL_PROTECTED) == 0) return false;
+    if (!sidIsTokenOwner(owner orelse return false)) return false;
+    const acl = dacl orelse return false;
+    var index: u32 = 0;
+    while (index < acl.AceCount) : (index += 1) {
+        var raw: ?*anyopaque = null;
+        if (GetAce(acl, index, &raw) == 0) return false;
+        const ace: *const ACCESS_ALLOWED_ACE = @ptrCast(@alignCast(raw orelse return false));
+        if (ace.AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+        const sid: *anyopaque = @ptrCast(@constCast(&ace.SidStart));
+        if (IsWellKnownSid(sid, WinCreatorOwnerRightsSid) == 0 and
+            IsWellKnownSid(sid, WinLocalSystemSid) == 0 and
+            IsWellKnownSid(sid, WinBuiltinAdministratorsSid) == 0) return false;
+    }
+    return true;
+}
+
+fn sidIsTokenOwner(sid: *anyopaque) bool {
+    var token: std.os.windows.HANDLE = undefined;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == 0) return false;
+    defer std.os.windows.CloseHandle(token);
+    var buffer: [256]u8 align(@alignOf(TOKEN_OWNER)) = undefined;
+    var needed: u32 = 0;
+    if (GetTokenInformation(token, TokenOwner, &buffer, buffer.len, &needed) == 0) return false;
+    const token_owner: *const TOKEN_OWNER = @ptrCast(&buffer);
+    return EqualSid(sid, token_owner.Owner) != 0;
+}
+
+const PRIVATE_DIR_SDDL = std.unicode.utf8ToUtf16LeStringLiteral("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+const ERROR_FILE_EXISTS: u32 = 80;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const FILE_LIST_DIRECTORY: u32 = 0x1;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const READ_CONTROL: u32 = 0x0002_0000;
+const PIN_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const SE_FILE_OBJECT: u32 = 1;
+const OWNER_SECURITY_INFORMATION: u32 = 0x1;
+const DACL_SECURITY_INFORMATION: u32 = 0x4;
+const SE_DACL_PROTECTED: u16 = 0x1000;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const TOKEN_QUERY: u32 = 0x8;
+const TokenOwner: u32 = 4;
+const WinLocalSystemSid: u32 = 22;
+const WinBuiltinAdministratorsSid: u32 = 26;
+const WinCreatorOwnerRightsSid: u32 = 71;
+
+const BY_HANDLE_FILE_INFORMATION = extern struct {
+    dwFileAttributes: u32,
+    ftCreationTime: [2]u32,
+    ftLastAccessTime: [2]u32,
+    ftLastWriteTime: [2]u32,
+    dwVolumeSerialNumber: u32,
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+    nNumberOfLinks: u32,
+    nFileIndexHigh: u32,
+    nFileIndexLow: u32,
+};
+
+const ACL = extern struct {
+    AclRevision: u8,
+    Sbz1: u8,
+    AclSize: u16,
+    AceCount: u16,
+    Sbz2: u16,
+};
+
+const ACCESS_ALLOWED_ACE = extern struct {
+    AceType: u8,
+    AceFlags: u8,
+    AceSize: u16,
+    Mask: u32,
+    SidStart: u32,
+};
+
+const TOKEN_OWNER = extern struct {
+    Owner: *anyopaque,
+};
+
+extern "kernel32" fn GetFileInformationByHandle(handle: std.os.windows.HANDLE, info: *BY_HANDLE_FILE_INFORMATION) callconv(.winapi) c_int;
+extern "kernel32" fn CreateDirectoryW(path: [*:0]const u16, attributes: ?*std.os.windows.SECURITY_ATTRIBUTES) callconv(.winapi) c_int;
+extern "kernel32" fn LocalFree(memory: ?*anyopaque) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetCurrentProcess() callconv(.winapi) std.os.windows.HANDLE;
+extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl: [*:0]const u16, revision: u32, descriptor: *?*anyopaque, size: ?*u32) callconv(.winapi) c_int;
+extern "advapi32" fn GetSecurityInfo(handle: std.os.windows.HANDLE, object_type: u32, info: u32, owner: ?*?*anyopaque, group: ?*?*anyopaque, dacl: ?*?*ACL, sacl: ?*?*anyopaque, descriptor: *?*anyopaque) callconv(.winapi) u32;
+extern "advapi32" fn GetSecurityDescriptorControl(descriptor: ?*anyopaque, control: *u16, revision: *u32) callconv(.winapi) c_int;
+extern "advapi32" fn GetAce(acl: *ACL, index: u32, ace: *?*anyopaque) callconv(.winapi) c_int;
+extern "advapi32" fn IsWellKnownSid(sid: *anyopaque, kind: u32) callconv(.winapi) c_int;
+extern "advapi32" fn OpenProcessToken(process: std.os.windows.HANDLE, access: u32, token: *std.os.windows.HANDLE) callconv(.winapi) c_int;
+extern "advapi32" fn GetTokenInformation(token: std.os.windows.HANDLE, class: u32, info: *anyopaque, length: u32, needed: *u32) callconv(.winapi) c_int;
+extern "advapi32" fn EqualSid(a: *anyopaque, b: *anyopaque) callconv(.winapi) c_int;

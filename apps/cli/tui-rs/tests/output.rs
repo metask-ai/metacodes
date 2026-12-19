@@ -441,7 +441,7 @@ fn run_end_notices_match_the_zig_wording() {
         (
             RunEnd::stopped(StopReason::Budget, 1, 0),
             CellKind::Warning,
-            "Cost budget reached; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
+            "Cost budget reached after 0 input and 0 output tokens this session; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
         ),
         (
             RunEnd::stopped(StopReason::Aborted, 1, 0),
@@ -466,16 +466,6 @@ fn run_end_notices_match_the_zig_wording() {
             assert_eq!(last(&d).1, metacodes_tui::app::feedback::HINT_BUG);
         }
     }
-    let mut d = driver("");
-    d.state.info.model = "claude-sonnet-4".into();
-    end(&mut d, RunEnd::stopped(StopReason::Budget, 1, 0));
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::Warning,
-            "Cost budget reached ($0.0000 this session); the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.".into()
-        )
-    );
     let mut d = driver("");
     let before = d.state.transcript.cells().len();
     end(&mut d, RunEnd::stopped(StopReason::EndTurn, 1, 0));
