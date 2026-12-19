@@ -28,7 +28,10 @@ The API key comes from `api_key=`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `base_url=` is the full endpoint; empty means the
 provider's official one. An OpenAI-compatible server is addressed with
-`provider="openai"` and its full URL.
+`provider="openai"` and its full URL. A `base_url` ending in another
+protocol's endpoint path than the one `provider` and `openai_protocol` select,
+such as `openai_protocol="responses"` with `.../v1/chat/completions`, raises
+`AgentCoreError` (`INVALID_ARGUMENT`) whose diagnostic names both protocols.
 
 Preview features default to disabled. `metacodes.Runtime(preview=True)` opts
 in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
