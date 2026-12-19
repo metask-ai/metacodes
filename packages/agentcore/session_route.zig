@@ -6,6 +6,7 @@ const host_path = @import("host_path.zig");
 const agent_session = @import("metacodes-session").core.agent_session;
 const types = @import("metacodes-ai").types;
 const custom_admin = @import("metacodes-ai").provider.custom_admin;
+const provider_factory = @import("metacodes-ai").api.provider_factory;
 const AuthScheme = @import("metacodes-ai").provider.credential.AuthScheme;
 pub const Dialect = @import("metacodes-ai").provider.vendor.Declaration;
 
@@ -111,86 +112,18 @@ pub fn initArena(wiping: *WipingAllocator, backing: std.mem.Allocator) std.heap.
     return std.heap.ArenaAllocator.init(wiping.allocator());
 }
 
-pub const EndpointProtocol = enum {
-    anthropic_messages,
-    openai_chat_completions,
-    openai_responses,
-    gemini_generate_content,
-    bedrock_converse,
-
-    fn title(self: EndpointProtocol) []const u8 {
-        return switch (self) {
-            .anthropic_messages => "Anthropic Messages",
-            .openai_chat_completions => "OpenAI Chat Completions",
-            .openai_responses => "OpenAI Responses",
-            .gemini_generate_content => "Gemini GenerateContent",
-            .bedrock_converse => "Bedrock Converse",
-        };
-    }
-
-    pub fn selected(kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol) EndpointProtocol {
-        return switch (kind) {
-            .anthropic => .anthropic_messages,
-            .openai => switch (openai_protocol) {
-                .chat_completions => .openai_chat_completions,
-                .responses => .openai_responses,
-            },
-            .gemini => .gemini_generate_content,
-            .bedrock => .bedrock_converse,
-        };
-    }
-
-    pub fn ofEndpoint(base_url: []const u8) ?EndpointProtocol {
-        const path = endpointPath(base_url);
-        for (endpoint_suffixes) |entry| {
-            if (path.len >= entry.suffix.len and std.ascii.eqlIgnoreCase(path[path.len - entry.suffix.len ..], entry.suffix))
-                return entry.protocol;
-        }
-        return null;
-    }
-};
-
-const endpoint_suffixes = [_]struct { suffix: []const u8, protocol: EndpointProtocol }{
-    .{ .suffix = "/chat/completions", .protocol = .openai_chat_completions },
-    .{ .suffix = "/responses", .protocol = .openai_responses },
-    .{ .suffix = "/messages", .protocol = .anthropic_messages },
-    .{ .suffix = ":generateContent", .protocol = .gemini_generate_content },
-    .{ .suffix = ":streamGenerateContent", .protocol = .gemini_generate_content },
-    .{ .suffix = "/converse", .protocol = .bedrock_converse },
-    .{ .suffix = "/converse-stream", .protocol = .bedrock_converse },
-};
-
-fn endpointPath(base_url: []const u8) []const u8 {
-    const end = std.mem.indexOfAny(u8, base_url, "?#") orelse base_url.len;
-    var rest = base_url[0..end];
-    if (std.mem.indexOf(u8, rest, "://")) |scheme_end| {
-        const authority = rest[scheme_end + "://".len ..];
-        rest = authority[std.mem.indexOfScalar(u8, authority, '/') orelse authority.len ..];
-    }
-    return std.mem.trimEnd(u8, rest, "/");
-}
+pub const EndpointProtocol = provider_factory.EndpointProtocol;
 
 pub const ProtocolMismatch = struct {
-    endpoint: EndpointProtocol,
-    selected: EndpointProtocol,
+    found: provider_factory.ProtocolMismatch,
 
     pub fn message(self: ProtocolMismatch) []const u8 {
-        return switch (self.endpoint) {
-            inline else => |endpoint| switch (self.selected) {
-                inline else => |chosen| comptime std.fmt.comptimePrint(
-                    "base_url ends in the {s} endpoint path, but provider_kind_code and protocol_kind_code select {s}",
-                    .{ endpoint.title(), chosen.title() },
-                ),
-            },
-        };
+        return self.found.message("provider_kind_code and protocol_kind_code");
     }
 };
 
 pub fn protocolMismatch(kind: types.ProviderKind, openai_protocol: types.OpenAIProtocol, base_url: []const u8) ?ProtocolMismatch {
-    const endpoint = EndpointProtocol.ofEndpoint(base_url) orelse return null;
-    const chosen = EndpointProtocol.selected(kind, openai_protocol);
-    if (endpoint == chosen) return null;
-    return .{ .endpoint = endpoint, .selected = chosen };
+    return .{ .found = provider_factory.protocolMismatch(kind, openai_protocol, base_url) orelse return null };
 }
 
 pub fn refuseProtocolMismatch(failure: *Failure, mismatch: ProtocolMismatch, base_url: []const u8) Error {
