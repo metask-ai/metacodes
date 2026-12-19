@@ -550,17 +550,78 @@ fn beginMetask(login: *Login, request: BeginRequest, failure: *Failure) Error!vo
     }
 }
 
+const StoredFetchCtx = struct {
+    root: []u8,
+    session: provider_oauth.Session,
+
+    fn run(raw: *anyopaque, worker: *metask_sign_in.Worker) void {
+        const self: *StoredFetchCtx = @ptrCast(@alignCast(raw));
+        if (worker.isCancelled()) return worker.settleCancelled();
+        switch (offer_catalog.fetchLoadedSession(&self.session, &worker.abort_signal)) {
+            .listed => |listed| {
+                worker.lockCommit();
+                defer worker.unlockCommit();
+                if (worker.isCancelled()) {
+                    allocator.free(listed.gateway);
+                    allocator.free(listed.body);
+                    return worker.settleCancelled();
+                }
+                offer_catalog.keepAndRememberSession(self.root, listed.gateway, listed.body);
+                worker.finishStoredLocked(listed.gateway, listed.body);
+            },
+            .cancelled => worker.settleCancelled(),
+            .not_signed_in => worker.failStored(error.NotSignedIn),
+            .failed => |fetch_failure| worker.failStored(fetch_failure.err),
+        }
+    }
+
+    fn deinit(raw: *anyopaque) void {
+        const self: *StoredFetchCtx = @ptrCast(@alignCast(raw));
+        self.session.deinit();
+        allocator.free(self.root);
+        allocator.destroy(self);
+    }
+};
+
 fn beginStored(login: *Login, failure: *Failure) Error!void {
     const unreadable = "the stored Metask sign-in could not be read";
     var session = provider_oauth.Session.initHome(allocator, login.root, provider_ids.Slug.lit("metask")) catch return refuse(failure, wire.STATUS_INTERNAL_ERROR, unreadable);
-    defer session.deinit();
+    var moved = false;
+    defer if (!moved) session.deinit();
     const loaded = session.load() catch return refuse(failure, wire.STATUS_INTERNAL_ERROR, unreadable);
     if (!loaded) return refuse(failure, wire.STATUS_INVALID_STATE, "no Metask sign-in is stored; sign in first");
     const tokens = session.tokens orelse return refuse(failure, wire.STATUS_INVALID_STATE, "no Metask sign-in is stored; sign in first");
     const gateway = (metask_oauth.modelGateway(tokens.gateway_url) catch null) orelse return refuse(failure, wire.STATUS_INVALID_STATE, "the stored Metask sign-in names no model gateway");
-    const models = metask_listing.kept(allocator, login.root, .{ .session = .{ .gateway = gateway, .bearer = "" } }) orelse
-        return refuse(failure, wire.STATUS_INVALID_STATE, "no model list is kept for the stored Metask sign-in; sign in again");
-    defer allocator.free(models);
+    if (metask_listing.kept(allocator, login.root, .{ .session = .{ .gateway = gateway, .bearer = "" } })) |models| {
+        defer allocator.free(models);
+        return adoptStoredWorker(login, gateway, models, failure);
+    }
+    const ctx = allocator.create(StoredFetchCtx) catch return outOfMemory(failure);
+    const root_copy = allocator.dupe(u8, login.root) catch {
+        allocator.destroy(ctx);
+        return outOfMemory(failure);
+    };
+    const worker = metask_sign_in.Worker.create(allocator, processIo(), .{ .open_browser = false, .progress = false, .list_models = false }) catch {
+        allocator.free(root_copy);
+        allocator.destroy(ctx);
+        return outOfMemory(failure);
+    };
+    ctx.* = .{ .root = root_copy, .session = session };
+    worker.startStored(.{
+        .ctx = ctx,
+        .run = StoredFetchCtx.run,
+        .deinit = StoredFetchCtx.deinit,
+    }) catch {
+        worker.release();
+        allocator.free(root_copy);
+        allocator.destroy(ctx);
+        return refuse(failure, wire.STATUS_INTERNAL_ERROR, "the sign-in thread could not start");
+    };
+    moved = true;
+    login.stage = .{ .metask = worker };
+}
+
+fn adoptStoredWorker(login: *Login, gateway: []const u8, models: []const u8, failure: *Failure) Error!void {
     const worker = metask_sign_in.Worker.create(allocator, processIo(), .{ .open_browser = false, .progress = false, .list_models = false }) catch return outOfMemory(failure);
     worker.adoptStored(gateway, models) catch {
         worker.release();
@@ -1023,6 +1084,13 @@ pub fn cancelLogin(login: *Login) void {
         },
         .flow => |worker| worker.cancel(),
         .refused => {},
+    }
+}
+
+pub fn waitLoginForTest(login: *Login) void {
+    switch (login.stage) {
+        .metask => |worker| worker.waitForThread(),
+        else => {},
     }
 }
 

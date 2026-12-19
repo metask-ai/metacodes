@@ -68,6 +68,28 @@ status, compatibility boundaries, and entry points are defined by
   access and cannot be allowed for the session. Sub-agents, `TaskBatch`
   workers, teammates and the `!` shell command behave the same
   ([doc/API.md](doc/API.md#stored-password-reads-and-writes)).
+- **Saving settings, a secret or the install record never writes through a
+  link left at the file's path:** `config.json`, a session's `goal.json`,
+  sealed Skill credentials, `install.json`, and a project's
+  `.claude/settings.local.json` (Skill switches and "always allow" answers)
+  were written by opening `<file>.tmp`, or the file itself, and truncating
+  whatever was there. A symbolic link at that path, which a cloned
+  repository can carry in its `.claude` folder, had the file it pointed to
+  overwritten or created, so an "always allow" answer in one project could
+  land in your user-level settings. These files are now written to a new
+  temporary file that replaces them, and a link at the file's path or at
+  `<file>.tmp` is replaced, not followed. `auth.json` still follows a link
+  you made on purpose. `metacodes update` refuses to start when
+  `<prefix>/.update` or its `lock` is a link, instead of creating the file
+  the link names.
+- **Programs started while a sign-in or a settings file is open no longer
+  inherit it:** the descriptor `metacodes` held while reading or writing
+  `auth.json`, a provider's OAuth token or API key, sealed Skill
+  credentials or `config.json` was passed on to any command, hook, MCP
+  server or tool another thread started at that moment, which could read
+  the sign-in from it or write into it. Those descriptors are now closed in
+  every program `metacodes` starts, and on Windows they are not
+  inheritable.
 - **A protected file can no longer be written through a link with no
   target, a spelling a case-insensitive disk folds onto it, or an
   `ApplyPatch` through a link:** on macOS's default disk `.proﬁle` (with
@@ -91,6 +113,17 @@ status, compatibility boundaries, and entry points are defined by
   hook's 5 s limit. A hook that should have blocked a call with `exit 2` could
   be stopped before it ran. The time before the shell starts the command now
   counts only against the shared time of the call's hooks.
+- **A stored Metask sign-in without a cached model list fetches the gateway
+  listing instead of asking you to sign in again:** when `oauth/metask.json`
+  exists with no cached listing under `cache/models/` (for example after
+  upgrading from a release before 0.18.2), the stored-session model chooser now
+  fetches the model list from the gateway once in the background (renewing an
+  expired access token when needed), saves it to `cache/models/`, and proceeds,
+  instead of failing with `"no model list is kept for the stored Metask
+  sign-in; sign in again"`. The fetch can be cancelled with `Esc` and reports
+  the fetch error if it fails
+  ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
+  [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
 - **`metacodes-tui` no longer defaults `/login` to "Keep this sign-in" or
   prints "Sign in to Metask: /login" when a Metask sign-in has no model chosen
   yet:** in that state (`MetaskModelUnchosen`, when no default DeepSeek model

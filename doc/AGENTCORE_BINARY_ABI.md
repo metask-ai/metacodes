@@ -3520,8 +3520,13 @@ session stored before it) also drops `api_key`, `oauth`, `selected_model` and
 `reasoning_effort` from `auth.json` and forgets a stored `/model` default; a
 re-sign-in while a session is stored (`--reauth`) drops `api_key` and `oauth`
 and keeps the chosen model. `begin_login` with `method: "stored_session"` lists
-the models the stored sign-in kept on this machine, without OAuth and without a
-request. `complete_login` with `{"action":"choose","model","effort"}` writes only
+the models of the stored Metask sign-in without OAuth; when a model list is
+already kept on this machine it makes no request, and when none is kept yet it
+returns at once and fetches the gateway's listing once on a library thread
+(renewing the access token if needed), keeping it and settling to
+`awaiting_completion`. Wait with `poll_login` and cancel with `cancel_login`; a
+cancelled fetch keeps nothing, and a failed fetch settles to `failed` with
+`failure_step` `models` and `failure` naming the error. `complete_login` with `{"action":"choose","model","effort"}` writes only
 `selected_model` and `reasoning_effort` to `auth.json`, atomically (a temporary
 file, then a rename), keeps every other field, and sends nothing; a write that
 fails leaves the stored file as it was.

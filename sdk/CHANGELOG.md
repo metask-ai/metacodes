@@ -104,6 +104,19 @@ empty `### Migration`.
   went ahead. `on_event` then receives a `notification` that names the hook
   and the cause. A hook's time limit now starts when its command starts, so a
   slow PowerShell start on Windows no longer uses it up.
+- `auth.begin_login` with `method: "stored_session"` now returns `STATUS_OK`
+  at once and fetches and keeps the gateway's model list once on a library
+  thread when no listing is cached under `cache/models/` (renewing an expired
+  stored access token if needed), instead of refusing with
+  `STATUS_INVALID_STATE` (`"no model list is kept for the stored Metask
+  sign-in; sign in again"`). Wait with `poll_login` and cancel with
+  `cancel_login`; a cancelled fetch keeps nothing, and a failed fetch settles to
+  `failed` with `failure_step: "models"` and `failure` naming the error. When a
+  listing is already cached it still makes no request. Not an ABI change:
+  request/response shapes and the ABI revision are unchanged, and a Host needs
+  no migration
+  ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
+  [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
 - `set_route` now zeroes its JSON parsing arena with `std.crypto.secureZero`
   before freeing it, so copies of the route's `api_key` and `web_search`
   backend `api_key` decoded into the arena are not left in freed memory
