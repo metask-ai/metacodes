@@ -87,7 +87,21 @@ const Case = struct {
         return self.runWith(cli, self.work, env, args, no_probe);
     }
 
+    fn runCliBriefly(self: *Case, env: []const []const u8, args: []const []const u8, timeout_ms: u64, stderr_path: []const u8) !?Run {
+        const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
+        const cli = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, std.mem.span(raw_cli), self.arena());
+        const wrap = [_][]const u8{ "/bin/sh", "-c", "exec \"$@\" 2>\"$0\"", stderr_path };
+        return self.runTimed(&wrap, cli, self.work, env, args, false, timeout_ms) catch |err| switch (err) {
+            error.Timeout => null,
+            else => err,
+        };
+    }
+
     fn runWith(self: *Case, binary: []const u8, cwd: []const u8, env: []const []const u8, args: []const []const u8, no_probe: bool) !Run {
+        return self.runTimed(&.{}, binary, cwd, env, args, no_probe, 60_000);
+    }
+
+    fn runTimed(self: *Case, wrap: []const []const u8, binary: []const u8, cwd: []const u8, env: []const []const u8, args: []const []const u8, no_probe: bool, timeout_ms: u64) !Run {
         const a = self.arena();
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
         const base = [_][]const u8{
@@ -108,10 +122,11 @@ const Case = struct {
             try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         }
         for (env) |assignment| try argv.append(a, (try a.dupeZ(u8, assignment)).ptr);
+        for (wrap) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for ([_][]const u8{ binary, "--state-dir", self.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
-        const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, cwd);
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, timeout_ms, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, cwd);
         return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
     }
 
@@ -550,7 +565,7 @@ fn keptSessionListing(case: *Case, gateway: []const u8) ?[]u8 {
     return core.api_metask_listing.kept(testing.allocator, case.state, .{ .session = .{ .gateway = gateway, .bearer = "" } });
 }
 
-test "runner start #1276: a Metask session with no chosen model stops -p, with and without --provider metask, before any request" {
+test "runner start #1276: a Metask session with no chosen model and no DeepSeek model listed stops -p, with and without --provider metask, after the listing and before any turn" {
     for ([_][]const []const u8{ &.{ "-p", "hi" }, &.{ "--provider", "metask", "-p", "hi" } }) |args| {
         var case: Case = undefined;
         try case.init();
@@ -564,7 +579,116 @@ test "runner start #1276: a Metask session with no chosen model stops -p, with a
         try testing.expectEqual(@as(i32, 2), out.exit_code);
         try expectContains(out.stderr, UNCHOSEN);
         try expectAbsent(out.stderr, SESSION_TOKEN);
-        try testing.expectEqual(@as(usize, 0), gateway.requestCount());
+        try testing.expectEqual(@as(usize, 1), gateway.requestCount());
+        try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+    }
+}
+
+const DEEPSEEK_V4_PRO_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"deepseek-v3.2\",\"max_input_tokens\":128000,\"max_tokens\":8000},{\"id\":\"deepseek-v4-pro\",\"max_input_tokens\":128000,\"max_tokens\":8000}]}";
+const OTHER_DEEPSEEK_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"deepseek-v3.2\",\"max_input_tokens\":128000,\"max_tokens\":8000},{\"id\":\"deepseek-r2\",\"max_input_tokens\":128000,\"max_tokens\":8000}]}";
+
+test "runner start: a Metask session with no chosen model binds deepseek-v4-pro for -p, with and without --provider metask, when the gateway lists it" {
+    for ([_][]const []const u8{ &.{ "-p", "hi" }, &.{ "--provider", "metask", "-p", "hi" } }) |args| {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var gateway = try harness.MockServer.startCassette(&.{ DEEPSEEK_V4_PRO_MODELS, ANTHROPIC_SSE }, 0);
+        defer gateway.stop();
+        try case.storeSession(try originOf(a, gateway));
+
+        const out = try case.runProbing(&.{}, args);
+        try expectListingThenTurn(out, gateway, SESSION_TOKEN, "deepseek-v4-pro");
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "No model was chosen; started on deepseek-v4-pro. /model chooses another.\n"));
+        try expectAbsent(out.stderr, UNCHOSEN);
+        try expectAbsent(out.stderr, SESSION_TOKEN);
+    }
+}
+
+test "runner start: a Metask session with no chosen model binds the first listed deepseek model for -p when deepseek-v4-pro is not listed" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ OTHER_DEEPSEEK_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+
+    const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    try expectListingThenTurn(out, gateway, SESSION_TOKEN, "deepseek-v3.2");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "No model was chosen; started on deepseek-v3.2. /model chooses another.\n"));
+    try expectAbsent(out.stderr, UNCHOSEN);
+}
+
+const MIXED_CASE_DEEPSEEK_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"DeepSeek-V3.2\",\"max_input_tokens\":128000,\"max_tokens\":8000},{\"id\":\"deepseek-r2\",\"max_input_tokens\":128000,\"max_tokens\":8000}]}";
+
+test "runner start: a Metask session with no chosen model matches the deepseek prefix in any case for -p" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ MIXED_CASE_DEEPSEEK_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+
+    const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    try expectListingThenTurn(out, gateway, SESSION_TOKEN, "DeepSeek-V3.2");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "No model was chosen; started on DeepSeek-V3.2. /model chooses another.\n"));
+}
+
+test "runner start: a Metask session with no chosen model leaves the chosen model to a later start" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ DEEPSEEK_V4_PRO_MODELS, ANTHROPIC_SSE, OTHER_DEEPSEEK_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+
+    const first = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    try testing.expectEqual(@as(i32, 0), first.exit_code);
+    try testing.expectEqualStrings("\"deepseek-v4-pro\"", (gateway.requestAt(1) orelse return error.NoRequestCaptured).jsonField("model") orelse "");
+    const second = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ second.exit_code, second.stderr });
+    try testing.expectEqual(@as(i32, 0), second.exit_code);
+    try testing.expectEqual(@as(usize, 4), gateway.requestCount());
+    try testing.expectEqualStrings("\"deepseek-v3.2\"", (gateway.requestAt(3) orelse return error.NoRequestCaptured).jsonField("model") orelse "");
+}
+
+test "runner start: serve on a Metask session with no chosen model lists the gateway and keeps serving on a DeepSeek model, and stops with exit 2 when none is listed" {
+    {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var gateway = try harness.MockServer.startCassette(&.{DEEPSEEK_V4_PRO_MODELS}, 0);
+        defer gateway.stop();
+        try case.storeSession(try originOf(a, gateway));
+        const stderr_path = try case.path("serve.stderr");
+        if (try case.runCliBriefly(&.{"METACODES_TUI=zig"}, &.{ "serve", "0" }, 8_000, stderr_path)) |out| {
+            std.debug.print("serve exited {d}\n", .{out.exit_code});
+            return error.ServeExited;
+        }
+        try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+        const stderr = try case.tmp.dir.readFileAlloc(testing.io, "serve.stderr", a, .limited(1 << 20));
+        errdefer std.debug.print("serve stderr:\n{s}\n", .{stderr});
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, stderr, "No model was chosen; started on deepseek-v4-pro. /model chooses another.\n"));
+    }
+    {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var gateway = try harness.MockServer.startCassette(&.{GATEWAY_MODELS}, 0);
+        defer gateway.stop();
+        try case.storeSession(try originOf(a, gateway));
+        const out = (try case.runCliBriefly(&.{"METACODES_TUI=zig"}, &.{ "serve", "0" }, 60_000, try case.path("serve.stderr"))) orelse return error.ServeKeptRunning;
+        const stderr = try case.tmp.dir.readFileAlloc(testing.io, "serve.stderr", a, .limited(1 << 20));
+        errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, stderr });
+        try testing.expectEqual(@as(i32, 2), out.exit_code);
+        try expectContains(stderr, UNCHOSEN);
+        try expectAbsent(stderr, "No model was chosen");
+        try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
     }
 }
 test "runner start #1276: --provider metask with a Metask key and no model lists the key's gateway with the key, once, and binds its first model" {
@@ -671,7 +795,7 @@ test "runner start #1276: --provider metask with a key on a gateway and no model
     try expectListingThenTurn(out, gateway, LISTING_KEY, "glm-5");
 }
 
-test "runner start #1276: a Metask session started with --provider metask --base-url and no chosen model stops -p before any request, and names no address" {
+test "runner start #1276: a Metask session started with --provider metask --base-url and no chosen model lists only the named address and stops -p when it lists no DeepSeek model" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
@@ -686,7 +810,8 @@ test "runner start #1276: a Metask session started with --provider metask --base
     try testing.expectEqual(@as(i32, 2), out.exit_code);
     try expectContains(out.stderr, UNCHOSEN);
     try testing.expectEqual(@as(usize, 0), stored.requestCount());
-    try testing.expectEqual(@as(usize, 0), named.requestCount());
+    try testing.expectEqual(@as(usize, 1), named.requestCount());
+    try testing.expectEqual(@as(usize, 1), listingRequests(named));
 }
 test "runner start #1276: a Metask session whose gateway does not list uses the list kept on this machine, and METACODES_NO_PROBE uses it without asking" {
     var case: Case = undefined;
@@ -759,7 +884,7 @@ test "runner start #1276: a chosen model makes no listing request of the start's
     try testing.expectEqualStrings("\"glm-5-air\"", (gateway.lastRequest() orelse return error.NoRequestCaptured).jsonField("model") orelse "");
 }
 
-test "runner start #1276: signing out deletes the kept list, and the next start with no chosen model stops before any listing" {
+test "runner start #1276: signing out deletes the kept list, and the next start with no chosen model lists again and stops" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
@@ -783,7 +908,8 @@ test "runner start #1276: signing out deletes the kept list, and the next start 
     const again = try case.runProbing(&.{}, &.{ "-p", "hi" });
     try testing.expectEqual(@as(i32, 2), again.exit_code);
     try expectContains(again.stderr, UNCHOSEN);
-    try testing.expectEqual(@as(usize, 2), gateway.requestCount());
+    try testing.expectEqual(@as(usize, 3), gateway.requestCount());
+    try testing.expectEqual(@as(usize, 2), listingRequests(gateway));
 }
 test "runner start #1276: an expired session with a chosen model is renewed once and the turn carries the renewed token" {
     var case: Case = undefined;
