@@ -1786,6 +1786,7 @@ test "doctor treats empty kernel SHA256 set via setEnvUtf8 as invalid env" {
     const allocator = std.testing.allocator;
     var stage = try KernelStage.init(allocator, .project);
     defer stage.deinit(allocator);
+    try stage.writeProjectSidecar(allocator);
     env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
     env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
     env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
@@ -1798,7 +1799,12 @@ test "doctor treats empty kernel SHA256 set via setEnvUtf8 as invalid env" {
     }
     try env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", "");
     try env_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", "");
-    var report = try run(allocator, .{ .ripgrep_sha256 = null, .tinykg_sha256 = null, .exe_path_override = stage.exe });
+    var report = try run(allocator, .{
+        .ripgrep_sha256 = null,
+        .tinykg_sha256 = null,
+        .project_kernel_sha256 = &stage.binary_sha256,
+        .exe_path_override = stage.exe,
+    });
     defer report.deinit(allocator);
     try std.testing.expectEqual(Source.env, report.checks[2].source.?);
     try std.testing.expect(report.checks[2].resolved_path == null);

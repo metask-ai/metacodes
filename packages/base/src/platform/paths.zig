@@ -854,6 +854,13 @@ test "envRaw and envIsPresent distinguish unset, empty, value, and too_long" {
     try setEnvUtf8(name, "abcde");
     try std.testing.expectEqual(RawEnvValue.too_long, envRaw(name, &buf));
     try std.testing.expect(envIsPresent(name));
+    if (is_windows) {
+        const wname = std.unicode.utf8ToUtf16LeStringLiteral(name);
+        const bad = [_:0]u16{0xD800};
+        try std.testing.expect(SetEnvironmentVariableW(wname, &bad) != 0);
+        try std.testing.expectEqual(RawEnvValue.too_long, envRaw(name, &buf));
+        try std.testing.expect(envIsPresent(name));
+    }
 }
 
 test "W-P1-08 windowsHomeFrom: a verbatim prefix is stripped before the checks, as the TUI does" {
