@@ -599,7 +599,16 @@ jobs:
         env:
           METACODES_TEST_REQUIRE_LEAN_SDK: "1"
           METACODES_TEST_REQUIRE_TLS: "1"
+          METACODES_CHAIN_SMOKE_DIAGNOSTICS: ${{ runner.temp }}/chain-smoke-diagnostics
         run: zig build test:product -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
+      - name: Upload the chained memory smoke diagnostics
+        if: failure() && matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL != 'false'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chain-smoke-diagnostics-${{ matrix.leg }}-${{ runner.os }}
+          path: ${{ runner.temp }}/chain-smoke-diagnostics
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Offline test suite (product runtime)
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL == 'false'
         run: zig build test:product-runtime -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
