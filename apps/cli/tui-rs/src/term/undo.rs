@@ -5,6 +5,14 @@ pub const MODIFY_OTHER_KEYS_OFF: &str = "\x1b[>4m";
 pub const LEAVE_ALT: &str = "\x1b[?1049l";
 pub const SHOW_CURSOR: &str = "\x1b[?25h";
 
+pub fn rescue_bytes(mouse: bool, kitty: bool, title: bool) -> String {
+    let mut out = sequence(mouse, kitty);
+    if title {
+        out.push_str(super::title::RESTORE);
+    }
+    out
+}
+
 pub fn sequence(mouse: bool, kitty: bool) -> String {
     let mut out = String::from(SYNC_END);
     out.push_str(PASTE_OFF);

@@ -153,6 +153,29 @@ fn the_rescue_sequence_still_ends_every_mode_it_started() {
     assert!(!plain.contains(metacodes_tui::term::undo::MODIFY_OTHER_KEYS_OFF));
 }
 
+#[test]
+fn ctrl_backspace_is_kept_where_there_is_no_termios_and_dropped_to_backspace_where_erase_is_unknown()
+ {
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+    use metacodes_tui::term::input::Erase;
+    use metacodes_tui::term::input::erase_key;
+    let ctrl = KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL);
+    assert_eq!(erase_key(ctrl, Erase::NoTermios), ctrl);
+    assert_eq!(
+        erase_key(ctrl, Erase::Unknown),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+    );
+    let here = metacodes_tui::term::erase();
+    if cfg!(windows) {
+        assert_eq!(here, Erase::NoTermios);
+        assert_eq!(erase_key(ctrl, here), ctrl);
+    } else {
+        assert_ne!(here, Erase::NoTermios);
+    }
+}
+
 #[cfg(windows)]
 mod common;
 
