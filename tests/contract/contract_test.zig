@@ -1036,7 +1036,7 @@ test "serve: a second message in the session sends the first Run's whole prompt 
     try checker.finish();
 }
 
-test "--web: the journal GET /events streams for one Run, and its provider requests" {
+test "serve: the journal GET /events streams for one Run, and its provider requests" {
     const env = try Env.load();
     var checker: Checker = .{ .store = env.store() };
     var scratch: Scratch = undefined;
@@ -1048,7 +1048,7 @@ test "--web: the journal GET /events streams for one Run, and its provider reque
     const probe = try pnet.listenLoopback(0, 1);
     const port = probe.port;
     pnet.closeSocket(probe.sock);
-    var child = try spawnCli(&scratch, env, &.{ "--state-dir", scratch.state, "--api-key", "sk-contract", "--base-url", try server.urlOwned(a), "--web", try std.fmt.allocPrint(a, "{d}", .{port}) });
+    var child = try spawnCli(&scratch, env, &.{ "--state-dir", scratch.state, "--api-key", "sk-contract", "--base-url", try server.urlOwned(a), "serve", try std.fmt.allocPrint(a, "{d}", .{port}) });
     defer child.kill(io);
 
     const events = try connectWhenReady(pnet.connectLoopback, port);
@@ -1065,7 +1065,7 @@ test "--web: the journal GET /events streams for one Run, and its provider reque
         std.debug.print("GET /events frame carries more than one journal line ({s}):\n{s}\n", .{ @errorName(err), raw });
         return err;
     };
-    try checkDaemonRun(env, &checker, &scratch, server, "web", journal, try sse.render(a, response));
+    try checkDaemonRun(env, &checker, &scratch, server, "serve_http", journal, try sse.render(a, response));
     try checker.finish();
 }
 

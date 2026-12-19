@@ -250,9 +250,28 @@ status, compatibility boundaries, and entry points are defined by
   Skills (Chinese names included) and a lone `/` work as before, and without
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
+- **`GET /` on `serve` answers with a page that lists the session's
+  endpoints:** the single-session `serve` (and `--web`) used to answer with the
+  bundled browser UI. It now answers `200` with a page that lists `/health`,
+  `/events`, `/message` and the other routes and links the trace view, as the
+  multi-session `serve` already did with its sessions. Every other route,
+  admission and the token rules are unchanged
+  ([doc/API.md](doc/API.md#web-and-daemon-http-surface)).
 
 ### Removed
 
+- **The bundled browser UI is gone:** `GET /` no longer serves the
+  single-page browser interface. Drive a session over the same HTTP routes
+  (`/events`, `/message`, `/respond`, `/command`) or the UDS transport of
+  `serve`, or use the terminal UI; the trace view at `GET /trace` stays.
+- **`--web [port]` is gone, and `Config.web_port` with it from the Zig source
+  API:** `metacodes --web` and `metacodes-runner --web` exit 2, and the error
+  says to use `metacodes serve [port]`, which serves the same HTTP routes. `metacodes serve [port]` runs one
+  session on the same routes, admission and token rules. `--web-bind`,
+  `--web-token`, `--web-allow-unauth`, `METACODES_WEB_BIND` and
+  `METACODES_WEB_TOKEN` stay and now shape `serve` only; without `serve` they
+  are an argument error, as before without `--web` or `serve`
+  ([doc/API.md](doc/API.md#web-and-daemon-http-surface)).
 - **`config.json` has no `permission_mode` any more, and `FileConfig.permission_mode`
   is gone from the Zig source API:** the field was read and never applied. A
   `config.json` that still holds it at the top level is ignored with one startup

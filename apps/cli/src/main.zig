@@ -44,7 +44,7 @@ pub const teammates = @import("teammates.zig");
 pub const tui_agent_tree = @import("repl/tui/widget/agent_tree.zig");
 const runner_forward = @import("runner_forward.zig");
 const tui_handoff = @import("tui_handoff.zig");
-const host_shutdown = @import("host_shutdown.zig");
+pub const host_shutdown = @import("host_shutdown.zig");
 pub const permission_names = @import("permission_names.zig");
 const kernel_auth = @import("kernel_auth.zig");
 
@@ -172,7 +172,6 @@ fn startKernel(input: process_startup.KernelStart) void {
 
 fn host(service: process_startup.Service, surface: http_surface.Surface) !u8 {
     switch (service) {
-        .web => |session| return web_session.run(session, surface),
         .daemon => |session| {
             var binding = web_session.SessionBinding{ .product = session };
             return daemon_serve.serve(&binding, surface);
@@ -2098,10 +2097,9 @@ const extended_help =
     \\  --response-format <fmt>       Structured output: json_object | json_schema (dialect-gated)
     \\
     \\Web & daemon server:
-    \\  --web [port]                  Serve a web UI (HTTP+SSE) instead of the TUI (default port 7777)
-    \\  --web-bind <addr>             --web/serve: IPv4 or IPv6 literal to bind (default 127.0.0.1; env METACODES_WEB_BIND)
-    \\  --web-token <token>           --web/serve: require Bearer token (prefer env METACODES_WEB_TOKEN)
-    \\  --web-allow-unauth            --web/serve: allow a non-loopback --web-bind without a token
+    \\  --web-bind <addr>             serve: IPv4 or IPv6 literal to bind (default 127.0.0.1; env METACODES_WEB_BIND)
+    \\  --web-token <token>           serve: require Bearer token (prefer env METACODES_WEB_TOKEN)
+    \\  --web-allow-unauth            serve: allow a non-loopback --web-bind without a token
     \\  serve [port]                  Daemon mode (HTTP; default port 7777; GET /health is unauthenticated)
     \\  --sessions <n>                Daemon: multi-session mode with n initial sessions under /s/<id>/
     \\  --max-sessions <m>            Daemon: cap on live sessions in multi-session mode (default 32)

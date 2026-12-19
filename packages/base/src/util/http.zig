@@ -1,5 +1,5 @@
 //! Request-head parsing shared by the local HTTP servers Metacodes runs (the
-//! `--web`/`serve` UI and the `kgd` TinyKG supervisor), and the credential
+//! `serve` and the `kgd` TinyKG supervisor), and the credential
 //! comparison both use. Pure functions over bytes: no sockets, no allocation,
 //! no policy. Two servers parsing headers two slightly different ways is how
 //! one of them ends up with a header-smuggling bug.

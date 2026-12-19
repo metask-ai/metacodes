@@ -21,5 +21,5 @@ pub fn abortFn(ctx: *anyopaque, reason: abort.Reason) void {
 
 pub fn driverFn(host: *SessionHost, ctx: *anyopaque) void {
     const binding: *web_session.SessionBinding = @ptrCast(@alignCast(ctx));
-    _ = web_session.drive(binding, host.allocator, .{ .daemon = &host.stop_flag });
+    _ = web_session.drive(binding, host.allocator, &host.stop_flag);
 }

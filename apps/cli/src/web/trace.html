@@ -112,7 +112,7 @@
   <label><input type="checkbox" id="live" checked> live</label>
   <button id="expand">expand all</button>
   <button id="download">OTLP JSON</button>
-  <a id="back" href=".">← chat</a>
+  <a id="back" href=".">← endpoints</a>
 </div>
 <div id="overview" title="Runs on the conversation's time axis"></div>
 <div id="main">
@@ -121,7 +121,7 @@
 </div>
 <script>
 "use strict";
-// Same token rule as the chat page: opened as trace?token=<t>; the token is
+// Opened as trace?token=<t>; the token is
 // then sent as a Bearer header and dropped from the address bar.
 const TOKEN = (() => {
   const m = /(?:^|[?&])token=([^&#]*)/.exec(location.search);
@@ -301,7 +301,7 @@ function matchesFilter(s, f) {
 
 function renderRuns() {
   const f = document.getElementById("filter").value.trim().toLowerCase();
-  if (!state.runs.length) { runsEl.innerHTML = '<div class="empty">No spans recorded for this session yet. Send a message in the chat; each Run appears here as it runs.</div>'; return; }
+  if (!state.runs.length) { runsEl.innerHTML = '<div class="empty">No spans recorded for this session yet. Send the session a message (POST /message); each Run appears here as it runs.</div>'; return; }
   const frag = document.createDocumentFragment();
   state.runs.forEach((run, i) => {
     const root = run.root, total = Math.max(1, root.end - root.start);

@@ -34,7 +34,7 @@ const help =
     \\doctor, feedback, import, kg, kgd, ledger, sealed and teamwork take the same arguments and
     \\print the same output as the `metacodes` subcommands of the same name.
     \\
-    \\An interactive session, --web and serve belong to `metacodes`; so do
+    \\An interactive session and serve belong to `metacodes`; so do
     \\login, logout, install, update, mcp, providers and terminal-setup.
     \\
 ;
@@ -68,7 +68,6 @@ fn printHelp() void {
 fn unsupportedSession(mode: launch.SessionMode) []const u8 {
     return switch (mode) {
         .serve => "serve belongs to `metacodes`; metacodes-runner runs one prompt",
-        .web => "--web belongs to `metacodes`; metacodes-runner runs one prompt",
         .interactive => "no prompt: pass -p <prompt>, `-` to read it from stdin, or --resume-response <json> (an interactive session belongs to `metacodes`)",
     };
 }

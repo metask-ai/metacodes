@@ -19,8 +19,8 @@ release.
 
 ## Web and daemon trust model
 
-`metacodes --web` and `metacodes serve` expose a session over HTTP: whoever can
-use that surface can make the model run shell commands, read and write files in
+`metacodes serve` exposes a session over HTTP: whoever can use that
+surface can make the model run shell commands, read and write files in
 the session's directories, and answer its permission questions. The rules
 (normative text: [doc/API.md](doc/API.md#web-and-daemon-http-surface)):
 
@@ -34,9 +34,8 @@ the session's directories, and answer its permission questions. The rules
   `Authorization: Bearer <token>`, or `?token=` on a GET. The token is compared
   in constant time, checked before any request body is read, and never printed
   or logged. It travels in clear text: across a network, put the server behind
-  TLS (a reverse proxy or a gateway). A browser opened with `/?token=<token>`
-  removes it from the address bar; it remains in that request's line, so keep
-  proxy access logs private. `METACODES_WEB_TOKEN` stays in the process
+  TLS (a reverse proxy or a gateway). A GET that sends `?token=<token>`
+  carries it in the request line, so keep proxy access logs private. `METACODES_WEB_TOKEN` stays in the process
   environment, so every command the session runs (Bash, hooks, MCP servers,
   process teammates) inherits it, exactly as it inherits provider keys:
   metacodes never edits its libc environment after startup, because that
