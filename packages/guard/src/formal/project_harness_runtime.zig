@@ -6,8 +6,10 @@
 //! the exact project, bundle, candidate, revision, operation, and request id.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const process = @import("platform").process;
+const sync = @import("platform").sync;
 const time = @import("metacodes-base").util.time;
 const observation = @import("../tools/observation.zig");
 const spec_mod = @import("../core/project_rule_spec.zig");
@@ -44,8 +46,15 @@ pub const Source = enum { env, adjacent };
 
 pub const ConfigLoad = union(enum) { missing, invalid, configured: Config };
 
+var env_path_mutex: sync.Mutex = .{};
+var env_path_utf8: if (builtin.os.tag == .windows) [std.fs.max_path_bytes]u8 else void = undefined;
+
 pub fn loadConfigFromEnv() ConfigLoad {
-    const path_opt = test_paths.projectKernelPathEnv();
+    const path_opt = if (builtin.os.tag == .windows) blk: {
+        _ = env_path_mutex.lock();
+        defer env_path_mutex.unlock();
+        break :blk test_paths.projectKernelPathEnv(&env_path_utf8);
+    } else test_paths.projectKernelPathEnv(&.{});
     const raw_hash = std.c.getenv("METACODES_PROJECT_KERNEL_SHA256");
     if (path_opt == null and raw_hash == null) return .missing;
     if (path_opt == null or raw_hash == null) return .invalid;

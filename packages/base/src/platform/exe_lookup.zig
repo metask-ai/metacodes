@@ -578,6 +578,17 @@ test "realProbe:目录不算可执行文件" {
 }
 
 test "lookup treats an empty PATH as unset" {
+    if (is_windows) {
+        const path_w = std.unicode.utf8ToUtf16LeStringLiteral("PATH");
+        var saved: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const saved_len = GetEnvironmentVariableW(path_w, &saved, saved.len);
+        if (saved_len < saved.len) saved[saved_len] = 0;
+        defer _ = SetEnvironmentVariableW(path_w, if (saved_len == 0) null else @ptrCast(&saved));
+        try testing.expect(SetEnvironmentVariableW(path_w, std.unicode.utf8ToUtf16LeStringLiteral("")) != 0);
+        var buf: [max_exe_path_bytes]u8 = undefined;
+        try testing.expect(lookup("sh", &buf) == null);
+        return;
+    }
     const a = testing.allocator;
     const saved = try paths.envOwnedZ(a, "PATH");
     defer {
@@ -587,7 +598,8 @@ test "lookup treats an empty PATH as unset" {
     try paths.setEnvUtf8("PATH", "");
     var buf: [max_exe_path_bytes]u8 = undefined;
     try testing.expect(lookup("sh", &buf) == null);
-    if (!is_windows) {
-        try testing.expectEqualStrings("/bin/sh", lookup("/bin/sh", &buf) orelse return error.TestUnexpectedResult);
-    }
+    try testing.expectEqualStrings("/bin/sh", lookup("/bin/sh", &buf) orelse return error.TestUnexpectedResult);
 }
+
+extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;
+extern "kernel32" fn SetEnvironmentVariableW(lpName: [*:0]const u16, lpValue: ?[*:0]const u16) callconv(.winapi) c_int;

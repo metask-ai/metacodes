@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const process = @import("platform").process;
+const sync = @import("platform").sync;
 const time = @import("metacodes-base").util.time;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const toolchain = @import("metacodes-base").util.toolchain;
@@ -211,8 +212,15 @@ pub const Invocation = struct {
     }
 };
 
+var env_path_mutex: sync.Mutex = .{};
+var env_path_utf8: if (builtin.os.tag == .windows) [std.fs.max_path_bytes]u8 else void = undefined;
+
 pub fn loadConfigFromEnv() ConfigLoad {
-    const path_opt = test_paths.formalKernelPathEnv();
+    const path_opt = if (builtin.os.tag == .windows) blk: {
+        _ = env_path_mutex.lock();
+        defer env_path_mutex.unlock();
+        break :blk test_paths.formalKernelPathEnv(&env_path_utf8);
+    } else test_paths.formalKernelPathEnv(&.{});
     const raw_hash = std.c.getenv("METACODES_FORMAL_KERNEL_SHA256");
     if (path_opt == null and raw_hash == null) return .missing;
     if (path_opt == null or raw_hash == null) return .invalid;

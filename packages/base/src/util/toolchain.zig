@@ -598,6 +598,16 @@ test "kernelPathBeside finds an adjacent Kernel without dot segments" {
 }
 
 test "searchPath returns null for empty PATH" {
+    if (is_windows) {
+        const path_w = std.unicode.utf8ToUtf16LeStringLiteral("PATH");
+        var saved: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const saved_len = GetEnvironmentVariableW(path_w, &saved, saved.len);
+        if (saved_len < saved.len) saved[saved_len] = 0;
+        defer _ = SetEnvironmentVariableW(path_w, if (saved_len == 0) null else @ptrCast(&saved));
+        try std.testing.expect(SetEnvironmentVariableW(path_w, std.unicode.utf8ToUtf16LeStringLiteral("")) != 0);
+        try std.testing.expect(searchPath() == null);
+        return;
+    }
     const a = std.testing.allocator;
     const saved = try platform_paths.envOwnedZ(a, "PATH");
     defer {
@@ -607,3 +617,6 @@ test "searchPath returns null for empty PATH" {
     try platform_paths.setEnvUtf8("PATH", "");
     try std.testing.expect(searchPath() == null);
 }
+
+extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;
+extern "kernel32" fn SetEnvironmentVariableW(lpName: [*:0]const u16, lpValue: ?[*:0]const u16) callconv(.winapi) c_int;
