@@ -490,12 +490,11 @@ The remaining boundaries are deliberately narrow:
 - **Markdown outside `doc/` and the top level is an input.** Prompt templates
   are `@embedFile`'d, and agent and Skill fixtures are read by tests.
 - **The evaluation harness keeps the gates.** `zig build test` runs its suites
-  and the smokes against the built binary. The native E2E harness
-  (`tests/e2e/run_e2e.sh`, `tests/e2e/lib.sh`) and the runners on it
-  (`scripts/eval/paired_runner.py`, `scripts/eval/chained_runner.py`) drove
-  the built-in interactive interface, which is removed; they cannot run until
-  they are ported to `-p` in a follow-up, and `scripts/eval/chained_memory_smoke.py`
-  is out of `zig build test` until then.
+  and the smokes against the built binary, for example
+  `scripts/eval/chained_memory_smoke.py`. The native E2E harness
+  (`tests/e2e/run_e2e.sh`, `tests/e2e/lib.sh`) runs each single-segment
+  scenario as one `-p` run and refuses a multi-segment one before the binary
+  starts (exit 92).
 
 ## 3. PR-only validation and merge policy
 

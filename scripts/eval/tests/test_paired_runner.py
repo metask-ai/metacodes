@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.eval.e2e_adapter import comparison_fingerprints
-from scripts.eval.model import ValidationError
+from scripts.eval.model import ValidationError, load_json
 from scripts.eval.paired_runner import (
     InfrastructureRunError,
     _mark_runtime_budget_invalid,
@@ -15,11 +15,18 @@ from scripts.eval.paired_runner import (
     _require_remaining_schedule_capacity,
     _require_runtime_budget_provenance,
     _remaining_multi_budget,
+    EMPTY_SCENARIO_REFUSAL,
+    MULTI_SEGMENT_REFUSAL,
     _run_once,
     alternating_schedule,
+    require_single_segment_scenarios,
     run_paired,
+    scenario_segment_count,
     scenario_selector,
 )
+
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 class PairedRunnerTest(unittest.TestCase):
@@ -626,6 +633,107 @@ class PairedRunnerTest(unittest.TestCase):
                     )
             self.assertEqual(raised.exception.returncode, 1)
             self.assertEqual(raised.exception.run_dir, (runs / "invalid-evidence").resolve())
+
+    def test_segment_count_splits_a_scenario_as_the_harness_does(self):
+        scenarios = REPO_ROOT / "tests" / "e2e" / "scenarios"
+        self.assertEqual(scenario_segment_count(scenarios / "00_smoke.txt"), 1)
+        self.assertEqual(scenario_segment_count(scenarios / "05_list_files.txt"), 2)
+        self.assertEqual(scenario_segment_count(scenarios / "04_modify_feature.txt"), 4)
+        with tempfile.TemporaryDirectory() as directory:
+            scenario = Path(directory) / "edge.txt"
+            scenario.write_bytes(b"---\r\n\n---  \none\r\ntwo\n---\t\n\n")
+            self.assertEqual(scenario_segment_count(scenario), 1)
+            scenario.write_bytes(b"one\n---\ntwo")
+            self.assertEqual(scenario_segment_count(scenario), 2)
+            scenario.write_bytes(b"\n---\n\n")
+            self.assertEqual(scenario_segment_count(scenario), 0)
+
+    def test_multi_segment_refusal_names_every_multi_segment_scenario_selected(self):
+        require_single_segment_scenarios(REPO_ROOT, "00_smoke,12_deny_rule,d1_cg3_cron")
+        with self.assertRaises(ValidationError) as raised:
+            require_single_segment_scenarios(REPO_ROOT, "00_smoke,04_modify_feature,8*")
+        self.assertEqual(
+            str(raised.exception),
+            "04_modify_feature, 80_lh_contract_recovery, 81_lh_dependency_replan, "
+            "82_lh_lexical_evolution, 83_repo_posix_hup_drain, "
+            "84_repo_windows_lock_liveness, 85_repo_skill_catalog_identity: "
+            + MULTI_SEGMENT_REFUSAL,
+        )
+
+    def test_refusal_also_names_a_scenario_without_a_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scenarios = root / "tests" / "e2e" / "scenarios"
+            scenarios.mkdir(parents=True)
+            (scenarios / "a_single.txt").write_text("run a_single\n", encoding="utf-8")
+            (scenarios / "b_empty.txt").write_text("\n---\n\n", encoding="utf-8")
+            (scenarios / "c_multi.txt").write_text("one\n---\ntwo\n", encoding="utf-8")
+            require_single_segment_scenarios(root, "a_single")
+            with self.assertRaises(ValidationError) as raised:
+                require_single_segment_scenarios(root, "b_empty")
+            self.assertEqual(str(raised.exception), f"b_empty: {EMPTY_SCENARIO_REFUSAL}")
+            with self.assertRaises(ValidationError) as raised:
+                require_single_segment_scenarios(root, "*")
+            self.assertEqual(
+                str(raised.exception),
+                f"b_empty: {EMPTY_SCENARIO_REFUSAL}; c_multi: {MULTI_SEGMENT_REFUSAL}",
+            )
+
+    def test_run_once_refuses_a_multi_segment_scenario_before_the_harness_starts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "metacodes"
+            binary.write_bytes(b"binary")
+            binary.chmod(0o755)
+            with mock.patch("scripts.eval.paired_runner.subprocess.run") as patched_run:
+                with self.assertRaisesRegex(ValidationError, MULTI_SEGMENT_REFUSAL):
+                    _run_once(
+                        REPO_ROOT,
+                        binary,
+                        "baseline",
+                        0,
+                        "00_smoke,02_html_game",
+                        "anthropic",
+                        "glm-5.2",
+                        REPO_ROOT / "evals/suites/core-e2e.json",
+                        "baseline-rev",
+                    )
+            patched_run.assert_not_called()
+
+    def test_run_paired_refuses_multi_segment_tasks_before_any_rollout(self):
+        suite_path = REPO_ROOT / "evals/suites/core-e2e.json"
+        suite = load_json(suite_path)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binaries = []
+            for name in ("baseline-bin", "candidate-bin"):
+                binary = root / name
+                binary.write_text("#!/bin/sh\n", encoding="utf-8")
+                binary.chmod(0o755)
+                binaries.append(binary)
+            with mock.patch("scripts.eval.paired_runner._run_once") as patched_run_once:
+                with self.assertRaises(ValidationError) as raised:
+                    run_paired(
+                        suite,
+                        REPO_ROOT,
+                        binaries[0],
+                        binaries[1],
+                        trials=1,
+                        scenario_glob="*",
+                        model_provider="anthropic",
+                        model_id="glm-5.2",
+                        baseline_output=root / "baseline.jsonl",
+                        candidate_output=root / "candidate.jsonl",
+                        baseline_revision="baseline-rev",
+                        candidate_revision="candidate-rev",
+                        suite_path=suite_path,
+                    )
+            patched_run_once.assert_not_called()
+            self.assertEqual(
+                str(raised.exception),
+                "02_html_game, 04_modify_feature, 13_perm_interactive, "
+                "20_subagent_explore: " + MULTI_SEGMENT_REFUSAL,
+            )
+            self.assertFalse((root / "baseline.jsonl").exists())
 
     def test_schedule_balances_order_across_trials(self):
         self.assertEqual(

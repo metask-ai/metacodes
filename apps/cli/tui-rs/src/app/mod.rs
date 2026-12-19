@@ -656,6 +656,7 @@ impl UiState {
         }
         self.info.unbound = reminder;
         self.info.started_without_metask_sign_in = false;
+        self.info.model_choice_pending = false;
     }
 
     fn forget_route(&mut self) {
