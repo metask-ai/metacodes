@@ -1098,3 +1098,95 @@ fn a_file_name_with_a_backslash_is_never_offered_as_a_completion() {
     let done = at_candidates(r"@sub\x", 6, dir.path(), 0);
     assert!(done.candidates.is_empty(), "{:?}", done.candidates);
 }
+
+#[test]
+fn mcp_names_its_log_and_config_paths_with_the_platform_separator() {
+    use metacodes_tui::app::reports::mcp_not_configured;
+    use metacodes_tui::app::reports::mcp_report;
+    let home = tempfile::tempdir().unwrap();
+    let logs = home.path().join("logs").join("mcp");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("files.log"), "started\n").unwrap();
+    let root = home.path().display().to_string();
+    let config_json = home.path().join("config.json").display().to_string();
+    let log = logs.join("files.log").display().to_string();
+    let configuration = r#"{"servers":[{"name":"files","origin":"config","origin_label":"metacodes config","origin_path":"/st/config.json"}],"pending":[{"name":"proj","origin_path":"/p/.mcp.json","reason":"needs_approval"}],"disabled":[],"problems":[]}"#;
+    let describe = r#"{"configured":{"state":"ready","servers":[{"name":"files","state":"not_loaded","detail":"","tool_count":0}]}}"#;
+    let report = mcp_report(configuration, Some(describe), &root);
+    assert!(
+        report
+            .text()
+            .contains(&format!("      /st/config.json  log: {log}\n")),
+        "{}",
+        report.text()
+    );
+    assert!(
+        report
+            .text()
+            .ends_with(&format!("\"enabledMcpjsonServers\" in {config_json}")),
+        "{}",
+        report.text()
+    );
+    let empty = mcp_report(
+        r#"{"servers":[],"pending":[],"disabled":[],"problems":[]}"#,
+        None,
+        &root,
+    );
+    assert!(
+        empty
+            .text()
+            .contains(&format!("\n  {config_json}  {{\"mcpServers\"")),
+        "{}",
+        empty.text()
+    );
+    let config: serde_json::Value = serde_json::from_str(configuration).unwrap();
+    assert_eq!(
+        mcp_not_configured(&config, "proj", &root),
+        format!(
+            "'proj' is a project server awaiting approval; add \"proj\" to \"enabledMcpjsonServers\" in {config_json}, then reconnect."
+        )
+    );
+}
+
+#[test]
+fn skill_sources_name_their_directories_with_the_platform_separator() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = without_verbatim(dir.path().canonicalize().unwrap());
+    let work = root.join("work");
+    let home = root.join("home");
+    let expected = [
+        work.join(".metacodes").join("skills"),
+        work.join(".claude").join("skills"),
+        work.join(".codex").join("skills"),
+        home.join(".claude").join("skills"),
+    ];
+    for p in &expected {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let request =
+        metacodes_tui::app::skills::catalog_request(&work.display().to_string(), Some(&home), None)
+            .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&request).unwrap();
+    let roots: Vec<String> = v["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["root"].as_str().unwrap().to_string())
+        .collect();
+    let expected: Vec<String> = expected.iter().map(|p| p.display().to_string()).collect();
+    assert_eq!(roots, expected);
+}
+
+#[test]
+fn a_quoted_git_path_is_cut_at_its_forward_slashes_only() {
+    const LEAD: &str = "  suggestion: explain or improve ";
+    let mut state = UiState::new(metacodes_tui::kernel::SessionInfo::default(), 46, 24);
+    metacodes_tui::app::startup::push_suggestion(&mut state, "\"notes/a\\033b.zig\"");
+    let rows: Vec<String> = state
+        .transcript
+        .plain_lines(46)
+        .into_iter()
+        .filter(|r| r.starts_with(LEAD))
+        .collect();
+    assert_eq!(rows, vec![format!("{LEAD}\"a\\033b.zig\"")]);
+}
