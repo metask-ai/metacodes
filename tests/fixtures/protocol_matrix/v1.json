@@ -50,6 +50,19 @@
       }
     },
     {
+      "id": "A3b",
+      "group": "base_url",
+      "cell": "no --provider, a Gemini model, --base-url ending in /v1beta",
+      "args": ["--api-key", "sk-matrix-direct", "--base-url", "{origin}/v1beta", "--model", "gemini-2.5-flash", "-p", "hi"],
+      "expect": {
+        "exit": 1,
+        "requests": [
+          {"line": "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse HTTP/1.1"}
+        ]
+      },
+      "pending": {"cell": "K13", "reason": "with no --provider the Gemini client appends /v1beta to a --base-url that already ends with it (/v1beta/v1beta/models/...); doc/PROVIDERS.md says the address works with or without /v1beta, as providers add strips it; to be fixed with the /v1 cases (K6). The gateway has no Gemini answer, so the row expects its 404 and exit 1"}
+    },
+    {
       "id": "A4",
       "group": "base_url",
       "cell": "--provider deepseek, --base-url the origin",
@@ -297,6 +310,29 @@
           {"line": "POST /responses HTTP/1.1", "wire": "responses", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
         ],
         "stdout": "matrix responses reply"
+      }
+    },
+    {
+      "id": "A31c",
+      "group": "protocol",
+      "cell": "--openai-protocol chat_completions with no --provider, on the full Messages endpoint",
+      "args": ["--api-key", "sk-matrix-direct", "--base-url", "{origin}/v1/messages", "--model", "claude-sonnet-4-6", "--openai-protocol", "chat_completions", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "error: the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and {origin}/v1/messages has none: its route speaks Anthropic Messages. Drop the protocol, or choose a provider with an OpenAI route.\n"
+      }
+    },
+    {
+      "id": "A31d",
+      "group": "protocol",
+      "cell": "METACODES_OPENAI_PROTOCOL=responses with no --provider, on a Gemini model",
+      "env": ["METACODES_OPENAI_PROTOCOL=responses"],
+      "args": ["--api-key", "sk-matrix-direct", "--base-url", "{origin}/v1beta", "--model", "gemini-2.5-flash", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "error: the OpenAI protocol responses (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and {origin}/v1beta has none: its route speaks Gemini. Drop the protocol, or choose a provider with an OpenAI route.\n"
       }
     },
     {

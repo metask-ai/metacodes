@@ -357,7 +357,7 @@ normative model; the entry points are:
 | `--channel <id>` | narrow to one endpoint/region/plan/account binding |
 | `--offer <offer-id>` | pin one exact reproducible route |
 | `--base-url <url>` | validated against the selected profile and route policy before any request URL is built; on an Anthropic Messages route a trailing `/v1` is dropped before `/v1/messages` (`<url>/v1` and `<url>` both send to `<url>/v1/messages`), as it is for a `base_url` in `config.json` |
-| `--openai-protocol <p>`, `METACODES_OPENAI_PROTOCOL` | on a provider whose route is not an OpenAI one (Anthropic Messages, Gemini, Bedrock Converse), moves the start to that provider's OpenAI route, the one of that protocol first, and says so in one line: `note: the OpenAI protocol <p> moves <provider> from its <wire> route to its OpenAI route: <endpoint>`. A provider with no OpenAI route, or a `--channel` or `--offer` that names its other route, exits 2 before any request, saying why. Metask keeps its own rule (Chat Completions at its gateway; `responses` exits 2) |
+| `--openai-protocol <p>`, `METACODES_OPENAI_PROTOCOL` | on a provider whose route is not an OpenAI one (Anthropic Messages, Gemini, Bedrock Converse), moves the start to that provider's OpenAI route, the one of that protocol first, and says so in one line: `note: the OpenAI protocol <p> moves <provider> from its <wire> route to its OpenAI route: <endpoint>`. A provider with no OpenAI route, or a `--channel` or `--offer` that names its other route, exits 2 before any request, saying why. A start with no `--provider` (the model name picks the wire, `--base-url` is the full endpoint) has no OpenAI route to move to either: unless the model name picks OpenAI, it exits 2 before any request with the same line, naming the endpoint: `error: the OpenAI protocol <p> (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and <endpoint> has none: its route speaks <wire>. ...`. Metask keeps its own rule (Chat Completions at its gateway; `responses` exits 2) |
 | `--response-format <fmt>` | sent on OpenAI Chat Completions and Responses (and as Gemini's `response_mime_type`). Anthropic Messages has no such field: on a Messages route the request goes without it and the session warns once: `warning: --response-format <fmt> is not sent: Anthropic Messages has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).` |
 | `--check-providers` | validate the configuration and print every route it produces, then exit; no credential is resolved and no request URL is built |
 | `METACODES_LOGIN_CALLBACK_TIMEOUT_MS` | how long `metacodes login`'s browser sign-in and `metacodes mcp login` wait for the browser to come back (default 600000, ten minutes; `0` waits without a limit); then they exit 1 and store nothing, and `metacodes login` names the device-code sign-in (#722, #740) |
@@ -2331,7 +2331,13 @@ leaving every Host to rebuild them:
   restores one from its transcript (`transcript.sessionDir` under the
   Session's state root). A fresh open under an id that has a transcript
   replaces that transcript at once. `open` and `acquire` return a counted
-  reference; `release` gives it back.
+  reference; `release` gives it back. A `config.base_url` that ends in the
+  endpoint path of another protocol than `provider_kind` and
+  `openai_protocol` select (`/messages`, `/chat/completions`, `/responses`,
+  `:generateContent`, `:streamGenerateContent`, `/converse`,
+  `/converse-stream`) is `error.InvalidBaseUrl`, fresh or resumed: no
+  Session, no session directory and no request. It is the open-time
+  counterpart of `set_route`'s `invalid_base_url`.
 - `HostedSession.submit(.{ .text, .trace_id, .replaces, .model, .permission_mode })` queues a Run.
   With `.replaces` (a `conversation.MessagePosition`, from
   `MessagePosition.fromOrdinal(n)`), the text replaces user message `n`: just
@@ -2445,7 +2451,13 @@ leaving every Host to rebuild them:
   CLI does, before its `command_result`; the credential is in neither. A
   refused route (an invalid model or credential, a search backend that is
   invalid or on another origin without its own key and model, a busy or
-  poisoned Session) changes nothing and journals no `config_changed`. The
+  poisoned Session) changes nothing and journals no `config_changed`. A
+  `base_url` that ends in the endpoint path of another protocol than the
+  route's `provider_kind` and `openai_protocol` select is refused the same
+  way, as AgentCore's `set_route` refuses it: `command_result` has
+  `error_name` `invalid_base_url` and a `message` naming both protocols
+  (`base_url ends in the OpenAI Chat Completions endpoint path, but
+  provider_kind and openai_protocol select OpenAI Responses`). The
   journal never carries the search backend's key either. Later
   `set_model` names resolve for the new provider kind, and a teammate the
   Session spawns afterwards runs on its route (`TeammateSpawn.lead_route`,

@@ -144,6 +144,7 @@ const idempotency_ledger = @import("metacodes-coding").core.idempotency_ledger;
 const permission_settings = @import("metacodes-guard").permission.settings;
 const model_tiers = @import("metacodes-ai").api.model_tiers;
 const model_availability = @import("metacodes-ai").api.model_availability;
+const provider_factory = @import("metacodes-ai").api.provider_factory;
 const AuthScheme = @import("metacodes-ai").provider.credential.AuthScheme;
 const model_name = @import("metacodes-base").api.model_name;
 const permission_mode = @import("metacodes-guard").permission.mode;
@@ -399,7 +400,8 @@ pub const Command = union(enum) {
 /// committed `/model` selection the same way (`App.bindCommittedSelection`):
 /// `binding` comes from the binding's transport, protocol, scheme, dialect,
 /// endpoint, secret and request model id, the rest from its identity.
-/// A refused route (`AgentSession.RouteMutationError`) changes nothing and
+/// A refused route (`AgentSession.RouteMutationError`, or `invalid_base_url`
+/// for a `base_url` at another protocol's endpoint) changes nothing and
 /// journals no `config_changed`. Members a lead opens afterwards inherit it
 /// (`TeammateSpawn.lead_route`).
 pub const Route = struct {
@@ -854,6 +856,7 @@ pub const SessionHost = struct {
         if (self.options.ui_request_expiry == .re_announce and (self.options.ui_request_timeout_ms orelse 1) == 0) return error.InvalidUiRequestTimeout;
         if (spec.config.ui_requester != null or spec.config.run_ui_requester != null) return error.UiRequesterNotAllowed;
         if (spec.mode == .@"resume" and spec.id == null) return error.IdRequiredForResume;
+        if (spec.config.base_url) |url| if (provider_factory.protocolMismatch(spec.config.provider_kind, spec.config.openai_protocol, url) != null) return error.InvalidBaseUrl;
         if (spec.submission_template) |template| try typed_submission.checkTemplate(template);
         if (spec.id) |id| {
             self.mutex.lock();
@@ -2081,6 +2084,18 @@ pub const HostedSession = struct {
 
     fn applyCommand(self: *HostedSession, cmd: Command) void {
         self.session.awaitProviderCancelsDrained();
+        switch (cmd) {
+            .set_route => |route| if (provider_factory.protocolMismatch(route.binding.provider_kind, route.binding.openai_protocol, route.binding.base_url orelse "")) |mismatch| {
+                self.emitHost(.{ .command_result = .{
+                    .command = @tagName(cmd),
+                    .ok = false,
+                    .error_name = "invalid_base_url",
+                    .message = mismatch.message("provider_kind and openai_protocol"),
+                } });
+                return;
+            },
+            else => {},
+        }
         // A change a `config_changed` line can say is journaled as one before
         // the `command_result`, as the bundled daemon's config sink journals
         // `/model`, `/mode`, `/effort` and `/add-dir` (#445). The mode goes

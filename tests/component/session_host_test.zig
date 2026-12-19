@@ -2616,6 +2616,120 @@ test "L2 #445 #16 SessionHost set_route: the Session moves onto the bound route 
     try std.testing.expectEqualStrings("route-model", snapshot.model);
 }
 
+test "L2 SessionHost set_route: a base_url ending in another protocol's endpoint path is refused as invalid_base_url naming both protocols, and the next Run stays on the route the Session had" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const workspace = try subdir(&tmp, "workspace", &ws_buf);
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = try subdir(&tmp, "home", &home_buf);
+
+    const kept = try textSse(a, "kept");
+    defer a.free(kept);
+    const opened_bodies = [_][]const u8{kept};
+    var opened_srv = try harness.MockServer.startCassette(&opened_bodies, 0);
+    defer opened_srv.stop();
+    const opened_url = try opened_srv.urlOwned(a);
+    defer a.free(opened_url);
+    const moved = try textSse(a, "moved");
+    defer a.free(moved);
+    const route_bodies = [_][]const u8{ moved, moved };
+    var route_srv = try harness.MockServer.startCassette(&route_bodies, 0);
+    defer route_srv.stop();
+    const chat_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/chat/completions", .{route_srv.port});
+    defer a.free(chat_url);
+    const responses_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/responses/", .{route_srv.port});
+    defer a.free(responses_url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    var host = SessionHost.init(a, runtime, .{ .transcripts = false });
+    defer host.deinit();
+    const hosted = try host.open(.{ .config = baseConfig(opened_url, workspace, home, &.{}) });
+    defer host.release(hosted);
+
+    var responses_on_chat = try testRoute(chat_url, "route-key");
+    responses_on_chat.binding.provider_kind = .openai;
+    responses_on_chat.binding.openai_protocol = .responses;
+    responses_on_chat.binding.auth_scheme = null;
+    responses_on_chat.protocol = "openai_responses";
+    try hosted.command(.{ .set_route = responses_on_chat });
+    var messages_on_responses = try testRoute(responses_url, "route-key");
+    messages_on_responses.binding.auth_scheme = null;
+    try hosted.command(.{ .set_route = messages_on_responses });
+    try hosted.submit(.{ .text = "still on the opened route" });
+    try waitFor(&hosted.journal, "\"type\":\"run_done\"", 1);
+
+    var types_buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "command_result command_result user_message run_done",
+        try hostLineTypes(&hosted.journal, &types_buf),
+    );
+    try std.testing.expectEqual(@as(usize, 2), try countLines(&hosted.journal, "{\"v\":1,\"type\":\"command_result\",\"data\":{\"command\":\"set_route\",\"ok\":false,\"error_name\":\"invalid_base_url\",\"message\":\"base_url ends in the "));
+    try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind and openai_protocol select OpenAI Responses"));
+    try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "base_url ends in the OpenAI Responses endpoint path, but provider_kind and openai_protocol select Anthropic Messages"));
+    try std.testing.expectEqual(@as(usize, 0), try countLines(&hosted.journal, "route-key"));
+
+    try std.testing.expectEqual(@as(usize, 1), opened_srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), route_srv.requestCount());
+    try std.testing.expect(try modelRead(opened_srv, 0, "\"model\":\"test-model\""));
+    var snapshot = try hosted.snapshot(a);
+    defer snapshot.deinit(a);
+    try std.testing.expectEqualStrings("test-model", snapshot.model);
+}
+
+test "L2 SessionHost open: a config whose base_url ends in another protocol's endpoint path is refused for a fresh and a resumed Session, which then does not exist and sends nothing" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const workspace = try subdir(&tmp, "workspace", &ws_buf);
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = try subdir(&tmp, "home", &home_buf);
+
+    const first = try textSse(a, "first");
+    defer a.free(first);
+    const bodies = [_][]const u8{ first, first, first };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const chat_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/chat/completions", .{server.port});
+    defer a.free(chat_url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    var host = SessionHost.init(a, runtime, .{});
+    defer host.deinit();
+
+    const messages_on_chat = baseConfig(chat_url, workspace, home, &.{});
+    const fresh_id = cc.session_id.gen();
+    try std.testing.expectError(error.InvalidBaseUrl, host.open(.{ .config = messages_on_chat, .id = fresh_id }));
+    try std.testing.expect(host.acquire(fresh_id) == null);
+    var policy = try cc.workspace_policy.WorkspacePolicy.init(a, messages_on_chat.workspace);
+    defer policy.deinit();
+    const fresh_dir = try cc.transcript.sessionDir(a, policy.stateRoot(), policy.root, fresh_id);
+    defer a.free(fresh_dir);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, fresh_dir, .{}));
+
+    var responses_on_messages = baseConfig(url, workspace, home, &.{});
+    responses_on_messages.provider_kind = .openai;
+    responses_on_messages.openai_protocol = .responses;
+    try std.testing.expectError(error.InvalidBaseUrl, host.open(.{ .config = responses_on_messages }));
+
+    const hosted = try host.open(.{ .config = baseConfig(url, workspace, home, &.{}) });
+    const id = hosted.id;
+    try hosted.submit(.{ .text = "on the opened route" });
+    try waitFor(&hosted.journal, "\"type\":\"run_done\"", 1);
+    host.release(hosted);
+    try host.close(id);
+    try std.testing.expectError(error.InvalidBaseUrl, host.open(.{ .config = messages_on_chat, .id = id, .mode = .@"resume" }));
+    try std.testing.expect(host.acquire(id) == null);
+
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
 test "L2 #445 #16 SessionHost InheritLead: a member the lead spawns after set_route runs on the lead's route, not on the one the Host opened leads with" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
