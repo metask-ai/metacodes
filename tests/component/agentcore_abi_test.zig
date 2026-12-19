@@ -29436,6 +29436,260 @@ test "L2 run policy: request_overrides set temperature, top_p, max_tokens, promp
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, set_policy, gpt, "{\"request_overrides\":{\"temperature\":3}}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
 }
 
+const UnsentProbe = struct {
+    server: *harness.MockServer,
+    events: u32 = 0,
+    requests_at_event: usize = 0,
+    fields: [128]u8 = undefined,
+    fields_len: usize = 0,
+    protocol: [32]u8 = undefined,
+    protocol_len: usize = 0,
+    payload: [512]u8 = undefined,
+    payload_len: usize = 0,
+
+    fn event(raw: ?*anyopaque, run: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const encoded = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, encoded) catch return wire.EVENT_FATAL;
+        defer parsed.deinit();
+        const unsent = switch (parsed.value) {
+            .known => |known| switch (known) {
+                .request_overrides_unsent => |value| value,
+                else => return wire.EVENT_CONTINUE,
+            },
+            .unknown => return wire.EVENT_CONTINUE,
+        };
+        if (run == null or run.?.run_id == 0) return wire.EVENT_FATAL;
+        if (encoded.len > self.payload.len) return wire.EVENT_FATAL;
+        @memcpy(self.payload[0..encoded.len], encoded);
+        self.payload_len = encoded.len;
+        var fields = std.Io.Writer.fixed(&self.fields);
+        for (unsent.fields, 0..) |field, index| {
+            if (index > 0) fields.writeByte(',') catch return wire.EVENT_FATAL;
+            fields.writeAll(field) catch return wire.EVENT_FATAL;
+        }
+        self.fields_len = fields.end;
+        if (unsent.protocol.len > self.protocol.len) return wire.EVENT_FATAL;
+        @memcpy(self.protocol[0..unsent.protocol.len], unsent.protocol);
+        self.protocol_len = unsent.protocol.len;
+        self.requests_at_event = self.server.requestCount();
+        self.events += 1;
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn expectLatest(self: *const @This(), events: u32, fields: []const u8, protocol: []const u8, requests_before: usize) !void {
+        try std.testing.expectEqual(events, self.events);
+        try std.testing.expectEqualStrings(fields, self.fields[0..self.fields_len]);
+        try std.testing.expectEqualStrings(protocol, self.protocol[0..self.protocol_len]);
+        try std.testing.expectEqual(requests_before, self.requests_at_event);
+    }
+};
+
+const ALL_REQUEST_OVERRIDES = "{\"request_overrides\":{\"temperature\":0.5,\"top_p\":0.9,\"prompt_cache_key\":\"cache-kiwi\",\"parallel_tool_calls\":false,\"response_format\":\"json_object\"}}";
+const RESPONSE_FORMAT_OVERRIDE = "{\"request_overrides\":{\"response_format\":\"json_object\"}}";
+
+fn setPolicy(fixture: *PublicSessionFixture, policy: []const u8) !void {
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer fixture.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRunPolicy()(fixture.session, sdk.bytesView(policy), &out, &fixture.diagnostic));
+}
+
+fn expectNoOverrideField(body: []const u8) !void {
+    for ([_][]const u8{ "temperature", "top_p", "prompt_cache_key", "parallel_tool_calls", "response_format" }) |field|
+        try std.testing.expect(std.mem.indexOf(u8, body, field) == null);
+}
+
+test "L2 run policy: response_format on a Messages route is left out of the request and the Host gets one event naming it for the Session" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var probe = UnsentProbe{ .server = server };
+    var fixture = try PublicSessionFixture.initObserved(root, url, "test-model", null, &probe, UnsentProbe.event);
+    defer fixture.deinit();
+
+    _ = try fixture.runText(1, "plain");
+    try std.testing.expectEqual(@as(u32, 0), probe.events);
+
+    try setPolicy(&fixture, ALL_REQUEST_OVERRIDES);
+    _ = try fixture.runText(2, "every override");
+    try probe.expectLatest(1, "temperature,top_p,prompt_cache_key,parallel_tool_calls,response_format", "anthropic_messages", 1);
+    _ = try fixture.runText(3, "again");
+    try std.testing.expectEqual(@as(u32, 1), probe.events);
+    try std.testing.expect(std.mem.startsWith(u8, requestLineOf(server.requestAt(1) orelse return error.NoRequestCaptured), "POST /v1/messages "));
+    try expectNoOverrideField(try requestBody(server, 1));
+    try expectNoOverrideField(try requestBody(server, 2));
+
+    try setPolicy(&fixture, RESPONSE_FORMAT_OVERRIDE);
+    _ = try fixture.runText(4, "a narrower set");
+    try probe.expectLatest(2, "response_format", "anthropic_messages", 3);
+    const payload = try std.json.parseFromSlice(std.json.Value, a, probe.payload[0..probe.payload_len], .{});
+    defer payload.deinit();
+    try std.testing.expectEqualStrings("Not sent on Anthropic Messages: response_format.", payload.value.object.get("request_overrides_unsent").?.object.get("message").?.string);
+    var shapes: AuthFixture = undefined;
+    try shapes.init();
+    defer shapes.deinit();
+    try expectFixtureShape(&shapes, payload.value.object.get("request_overrides_unsent").?.object, "request_overrides_unsent");
+
+    try setPolicy(&fixture, "{}");
+    _ = try fixture.runText(5, "cleared");
+    try std.testing.expectEqual(@as(u32, 2), probe.events);
+    try setPolicy(&fixture, RESPONSE_FORMAT_OVERRIDE);
+    _ = try fixture.runText(6, "set again");
+    try probe.expectLatest(3, "response_format", "anthropic_messages", 5);
+}
+
+test "L2 run policy: a multimodal Run and a Run that continues the history each get the request_overrides_unsent event before their first request" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    {
+        var probe = UnsentProbe{ .server = server };
+        var fixture = try PublicSessionFixture.initObserved(root, url, "test-model", null, &probe, UnsentProbe.event);
+        defer fixture.deinit();
+        try setPolicy(&fixture, RESPONSE_FORMAT_OVERRIDE);
+        const parts = [_]wire.RunInputPartV1{sdk.textPart("look")};
+        var result = std.mem.zeroes(wire.RunResultV1);
+        try std.testing.expectEqual(wire.STATUS_OK, submitMultimodal(&fixture, 1, &parts, &result));
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try probe.expectLatest(1, "response_format", "anthropic_messages", 0);
+        try expectNoOverrideField(try requestBody(server, 0));
+    }
+    {
+        var probe = UnsentProbe{ .server = server };
+        var fixture = try PublicSessionFixture.initObserved(root, url, "test-model", null, &probe, UnsentProbe.event);
+        defer fixture.deinit();
+        try setPolicy(&fixture, RESPONSE_FORMAT_OVERRIDE);
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_TEXT;
+        input.text = sdk.bytesView("accepted before the Run");
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().appendInput()(fixture.session, &input, &fixture.diagnostic));
+        var continuation = std.mem.zeroes(wire.RunInputV1);
+        continuation.struct_size = @sizeOf(wire.RunInputV1);
+        continuation.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 1;
+        var result = std.mem.zeroes(wire.RunResultV1);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runInput()(fixture.session, 1, &continuation, &options, &result, &fixture.diagnostic));
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try probe.expectLatest(1, "response_format", "anthropic_messages", 1);
+        try expectNoOverrideField(try requestBody(server, 1));
+    }
+}
+
+fn runUnsentSkill(a: std.mem.Allocator, root: []const u8, name: []const u8, contents: []const u8, url: []const u8, server: *harness.MockServer) !void {
+    try writeSkillFixture(a, root, name, contents);
+    var probe = UnsentProbe{ .server = server };
+    const before = server.requestCount();
+    var fixture = try PublicSessionFixture.initObserved(root, url, "test-model", null, &probe, UnsentProbe.event);
+    defer fixture.deinit();
+    try setPolicy(&fixture, RESPONSE_FORMAT_OVERRIDE);
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(root),
+        .workspace_home = sdk.bytesView(root),
+        .workspace_epoch = sdk.bytesView(name),
+        .additional_sources = null,
+        .additional_source_count = 0,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&descriptor);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().resolveCatalog()(fixture.runtime, &query, &catalog, &descriptor, &fixture.diagnostic));
+    defer if (catalog) |handle| {
+        _ = fixture.api.skill().releaseCatalog()(handle, &fixture.diagnostic);
+    };
+    const descriptor_bytes = try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len });
+    var policy = try DecodedSkillPolicy.init(a, descriptor_bytes);
+    defer policy.deinit();
+    const ids = try extractCatalogIdentities(a, descriptor_bytes, name);
+    defer a.free(ids.revision);
+    defer a.free(ids.skill_id);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().bindPolicy()(fixture.session, catalog, &policy.policy, &fixture.diagnostic));
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runSkill(fixture.session, 1, sdk.bytesView(ids.skill_id), sdk.bytesView(ids.revision), sdk.bytesView(""), &options, &result, &fixture.diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try probe.expectLatest(1, "response_format", "anthropic_messages", before);
+    try std.testing.expect(server.requestCount() > before);
+    try expectNoOverrideField(try requestBody(server, before));
+}
+
+test "L2 run policy: a Skill Run, inline or forked, gets the request_overrides_unsent event before its first request" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    try runUnsentSkill(a, root, "inline", "---\nname: Inline\ndescription: Runs in the Session's Conversation\n---\nINLINE_SKILL_SENTINEL", url, server);
+    try runUnsentSkill(a, root, "forked", "---\nname: Forked\ndescription: Runs in a fresh child Conversation\ncontext: fork\n---\nFORKED_SKILL_SENTINEL", url, server);
+}
+
+test "L2 run policy: each wire reports exactly the request overrides it leaves out, and OpenAI Responses, which sends them all, reports nothing" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const bedrock_reply = try bedrockEndTurn(a, "converse");
+    defer a.free(bedrock_reply);
+    const Case = struct { provider: u32, protocol: u32, path: []const u8, model: []const u8, reply: []const u8, fields: []const u8, wire_name: []const u8, absent: []const []const u8 };
+    const cases = [_]Case{
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.PROTOCOL_DEFAULT, .path = "/v1/chat/completions", .model = "gpt-4o", .reply = OPENAI_FINAL_SSE, .fields = "prompt_cache_key,parallel_tool_calls", .wire_name = "openai_chat", .absent = &.{ "prompt_cache_key", "parallel_tool_calls" } },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.PROTOCOL_DEFAULT, .path = "/v1/chat/completions", .model = "kimi-k3", .reply = OPENAI_FINAL_SSE, .fields = "temperature,top_p,parallel_tool_calls", .wire_name = "openai_chat", .absent = &.{ "temperature", "top_p", "parallel_tool_calls" } },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .path = "/v1/responses", .model = "gpt-4o", .reply = OPENAI_RESPONSES_FINAL_SSE, .fields = "", .wire_name = "", .absent = &.{} },
+        .{ .provider = wire.PROVIDER_GEMINI, .protocol = wire.PROTOCOL_DEFAULT, .path = "", .model = "gemini-2.5-flash", .reply = GEMINI_FINAL_SSE, .fields = "prompt_cache_key,parallel_tool_calls", .wire_name = "gemini_generate_content", .absent = &.{ "prompt_cache_key", "parallel_tool_calls" } },
+        .{ .provider = wire.PROVIDER_BEDROCK, .protocol = wire.PROTOCOL_DEFAULT, .path = "", .model = "us.anthropic.claude-sonnet-4-6", .reply = bedrock_reply, .fields = "prompt_cache_key,parallel_tool_calls,response_format", .wire_name = "bedrock_converse", .absent = &.{ "prompt_cache_key", "parallel_tool_calls", "response_format" } },
+        .{ .provider = wire.PROVIDER_BEDROCK, .protocol = wire.PROTOCOL_DEFAULT, .path = "", .model = "us.anthropic.claude-opus-5-5", .reply = bedrock_reply, .fields = "temperature,top_p,prompt_cache_key,parallel_tool_calls,response_format", .wire_name = "bedrock_converse", .absent = &.{ "temperature", "topP", "prompt_cache_key", "parallel_tool_calls", "response_format" } },
+    };
+    for (cases) |case| {
+        var server = try harness.MockServer.startCassette(&.{case.reply}, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        const base = try std.fmt.allocPrint(a, "{s}{s}", .{ url[0 .. std.mem.indexOf(u8, url, "/v1/") orelse url.len], case.path });
+        defer a.free(base);
+        var probe = UnsentProbe{ .server = server };
+        var fixture = try PublicSessionFixture.initObservedProviderConfigured(root, base, case.model, null, wire.RUN_JOURNAL_EPHEMERAL, case.provider, case.protocol, &.{}, &probe, UnsentProbe.event);
+        defer fixture.deinit();
+        try setPolicy(&fixture, ALL_REQUEST_OVERRIDES);
+        _ = try fixture.runText(1, "every override");
+        errdefer std.debug.print("provider {d} protocol {d}: body {s}\n", .{ case.provider, case.protocol, requestBody(server, 0) catch "" });
+        const body = try requestBody(server, 0);
+        if (case.fields.len == 0) {
+            try std.testing.expectEqual(@as(u32, 0), probe.events);
+        } else {
+            try probe.expectLatest(1, case.fields, case.wire_name, 0);
+        }
+        for (case.absent) |field| try std.testing.expect(std.mem.indexOf(u8, body, field) == null);
+        if (std.mem.indexOf(u8, case.fields, "temperature") == null)
+            try std.testing.expect(std.mem.indexOf(u8, body, "\"temperature\":0.5") != null);
+    }
+}
+
 fn openaiToolSse(comptime id: []const u8, comptime name: []const u8, comptime arguments: []const u8) []const u8 {
     return "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"" ++ id ++ "\",\"type\":\"function\",\"function\":{\"name\":\"" ++ name ++ "\",\"arguments\":\"" ++ arguments ++ "\"}}]}}]}\n\n" ++
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++

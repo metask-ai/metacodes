@@ -1263,7 +1263,7 @@ pub fn key_from_event(key: KeyEvent, allow_scope: bool, allow_refresh: bool) -> 
         KeyCode::Right => Some(Key::Right),
         KeyCode::Enter => Some(Key::Enter),
         KeyCode::Esc => Some(Key::Escape),
-        KeyCode::Backspace if alt => Some(Key::DeleteWord),
+        KeyCode::Backspace if alt || ctrl => Some(Key::DeleteWord),
         KeyCode::Backspace => Some(Key::Backspace),
         KeyCode::BackTab if allow_scope => Some(Key::CycleScopeBack),
         KeyCode::Tab if allow_scope && key.modifiers.contains(KeyModifiers::SHIFT) => {

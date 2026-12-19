@@ -136,6 +136,7 @@ pub const BedrockClient = struct {
             .setReasoningEffortFn = &pSetReasoningEffort,
             .requestOverridesFn = &pRequestOverrides,
             .setRequestOverridesFn = &pSetRequestOverrides,
+            .unsentOverridesFn = &pUnsentOverrides,
             .supportsFn = &pSupports,
             .supportsForModelFn = &pSupportsForModel,
             .imageInputFn = &pImageInput,
@@ -172,6 +173,27 @@ pub const BedrockClient = struct {
         var o = self.overrides;
         if (o.reasoning_effort == null) o.reasoning_effort = self.reasoning_effort;
         return o;
+    }
+    fn pUnsentOverrides(ctx: *anyopaque, o: request_overrides.RequestOverrides) request_overrides.OverrideFields {
+        const self = cast(ctx);
+        const sampling_kept = if (o.temperature != null or o.top_p != null) self.keepsSampling() else true;
+        return .{
+            .temperature = !sampling_kept,
+            .top_p = !sampling_kept,
+            .prompt_cache_key = true,
+            .parallel_tool_calls = true,
+            .response_format = true,
+        };
+    }
+    fn keepsSampling(self: *const BedrockClient) bool {
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(self.allocator);
+        const effort = self.overrides.reasoning_effort orelse self.reasoning_effort;
+        const plan = bedrock_dialect.serializeAdditionalFields(self.dialectFor(self.model), self.declared_dialect.vendorFor(self.model, self.model), self.model, effort, .{
+            .max_tokens = self.maxTokensFor(self.model),
+            .sampling = true,
+        }, &scratch, self.allocator) catch return true;
+        return plan.sampling;
     }
     fn pSetRequestOverrides(ctx: *anyopaque, o: request_overrides.RequestOverrides) void {
         cast(ctx).overrides = o;

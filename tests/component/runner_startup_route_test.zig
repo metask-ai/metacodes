@@ -1741,6 +1741,42 @@ test "runner -p protocol route: --response-format on a Messages route is left ou
     try expectAbsent(chat.stderr, "response_format");
 }
 
+test "runner -p protocol route: --response-format on a Bedrock Converse route is left out of the request with one warning that names Bedrock Converse" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    const es = core.api_aws_event_stream;
+    var reply: std.ArrayList(u8) = .empty;
+    for ([_][2][]const u8{
+        .{ "messageStart", "{\"role\":\"assistant\"}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"done\"}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+        .{ "messageStop", "{\"stopReason\":\"end_turn\"}" },
+        .{ "metadata", "{\"usage\":{\"inputTokens\":3,\"outputTokens\":1}}" },
+    }) |event| try reply.appendSlice(a, try es.encodeEvent(a, event[0], event[1]));
+    var relay = try harness.MockServer.startCassette(&.{reply.items}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try std.fmt.allocPrint(a,
+        \\{{"custom_providers": {{"house-bedrock": {{
+        \\  "display_name": "House Bedrock",
+        \\  "credential_kinds": ["api_key"],
+        \\  "env_aliases": [{{"name": "{s}", "kind": "api_key", "canonical": true}}],
+        \\  "channels": [{{"id": "bedrock", "base_url": "{s}/relay", "protocol": "bedrock_converse"}}],
+        \\  "models": [{{"request_model_id": "house-model", "display_name": "House model"}}]}}}}}}
+    , .{ HOUSE_KEY_ENV, try originOf(a, relay) }));
+
+    const asked = try case.run(&.{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY}, &.{ "--provider", "house-bedrock", "--model", "house-model", "--response-format", "json_object", "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ asked.exit_code, asked.stderr });
+    try testing.expectEqual(@as(i32, 0), asked.exit_code);
+    try testing.expectEqual(@as(usize, 1), relay.requestCount());
+    const captured = relay.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("POST /relay/model/house-model/converse-stream HTTP/1.1", requestLine(captured));
+    try testing.expect(std.mem.indexOf(u8, captured.body(), "response_format") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, asked.stderr, "warning: --response-format json_object is not sent: Bedrock Converse has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, asked.stderr, "response_format"));
+}
+
 const RESPONSES_SSE =
     "event: response.output_text.delta\n" ++
     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"ok\"}\n\n" ++
