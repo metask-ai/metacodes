@@ -546,6 +546,7 @@ class NativeRuntimeTest(unittest.TestCase):
                 shutil.rmtree(run_dir, ignore_errors=True)
 
 
+@unittest.skipUnless(os.name == "posix", "tests/e2e/run_e2e.sh is a bash harness")
 class HarnessRunsIsolationTest(unittest.TestCase):
     def test_run_harness_ignores_concurrent_run_in_default_runs_dir(self):
         default_runs = (REPO_ROOT / "tests" / "e2e" / "runs").resolve()
