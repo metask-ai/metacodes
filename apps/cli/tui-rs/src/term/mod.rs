@@ -106,11 +106,28 @@ pub fn take_interrupt() -> bool {
     interrupt::take_pending()
 }
 
-pub fn erase_char() -> Option<u8> {
-    #[cfg(any(unix, windows))]
-    return rescue::erase_char();
-    #[cfg(not(any(unix, windows)))]
-    None
+#[cfg(unix)]
+pub fn erase() -> input::Erase {
+    input::Erase::from_tty(rescue::erase_char(), controlling_tty_erase)
+}
+
+#[cfg(not(unix))]
+pub fn erase() -> input::Erase {
+    input::Erase::NoTermios
+}
+
+#[cfg(unix)]
+fn controlling_tty_erase() -> Option<u8> {
+    static ERASE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *ERASE.get_or_init(|| {
+        use std::os::fd::AsRawFd;
+        let tty = std::fs::File::open("/dev/tty").ok()?;
+        let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(tty.as_raw_fd(), mode.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        Some(unsafe { mode.assume_init_ref() }.c_cc[libc::VERASE])
+    })
 }
 
 pub fn take_continued() -> bool {

@@ -40,9 +40,29 @@ pub struct AnswerFilter {
 
 pub const BS: u8 = 0x08;
 
-pub fn erase_key(key: KeyEvent, erase: Option<u8>) -> KeyEvent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Erase {
+    Known(u8),
+    Unknown,
+    NoTermios,
+}
+
+impl Erase {
+    pub fn from_tty(saved: Option<u8>, controlling: impl FnOnce() -> Option<u8>) -> Self {
+        match saved.or_else(controlling) {
+            Some(erase) => Erase::Known(erase),
+            None => Erase::Unknown,
+        }
+    }
+
+    fn bs_is_backspace(self) -> bool {
+        matches!(self, Erase::Known(BS) | Erase::Unknown)
+    }
+}
+
+pub fn erase_key(key: KeyEvent, erase: Erase) -> KeyEvent {
     if key.code != KeyCode::Backspace
-        || erase != Some(BS)
+        || !erase.bs_is_backspace()
         || !key.modifiers.contains(KeyModifiers::CONTROL)
     {
         return key;

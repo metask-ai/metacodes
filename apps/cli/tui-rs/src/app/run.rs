@@ -1175,7 +1175,7 @@ pub fn translate(
     match ev {
         Ce::Key(key) => Some(Event::Key(crate::term::input::erase_key(
             key,
-            crate::term::erase_char(),
+            crate::term::erase(),
         ))),
         Ce::Paste(text) => Some(Event::Paste(text)),
         Ce::Resize(w, h) => {

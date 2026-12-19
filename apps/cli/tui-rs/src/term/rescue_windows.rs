@@ -191,10 +191,6 @@ pub fn arm_mode_only() {
     install();
 }
 
-pub fn erase_char() -> Option<u8> {
-    None
-}
-
 pub fn arm(mouse: bool, kitty: bool, title: bool) {
     own_keys(Keys::Screen, "arm");
     ARMED.store(false, Ordering::Release);
