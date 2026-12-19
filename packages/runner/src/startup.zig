@@ -558,7 +558,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         warnIgnoredConfig(allocator, config.state_root, .log);
     }
     // The REPL shows its prompt while MCP servers connect and TinyKG comes
-    // up, and joins both before its first request. The REPL, --web and serve
+    // up, and joins both before its first request. The REPL and serve
     // run on an AgentCore Session, which connects the configured MCP servers
     // itself; every other frontend waits for them in App.init.
     if (interactive_tui) config.kg_connect = .first_request;
@@ -594,7 +594,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // credential the Metask scope resolves is Metask's.
     var credential_origin: route_state_mod.CredentialOrigin = .metask;
     // Only the interactive TUI has someone to tell what is missing (#484):
-    // `-p`, `-`, `serve`, `--web`, resumed suspensions, teammates and a REPL
+    // `-p`, `-`, `serve`, resumed suspensions, teammates and a REPL
     // whose input is a pipe stop at once, non-zero, as scripts expect.
     const may_open_unbound = interactive_tui and platform_term.isatty(0);
     var unbound: ?route_state_mod.Unbound = if (startup_decision == .directory_unchosen and !introspection_only) .{ .directory_unchosen = .{
@@ -800,8 +800,8 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // A subscription plan is licensed for a person in a coding tool
     // (`ProviderProfile.subscription_plan`). Said once when nobody is at the
     // keyboard: `-p`, `serve`, a resumed suspension, the REPL reading a pipe.
-    // `--web` is a person in a browser and a teammate answers to its lead's
-    // session; neither is told. A note, never a refusal.
+    // A teammate answers to its lead's session and is not told. A note,
+    // never a refusal.
     const unattended = config.prompt != null or config.serve_port != null or
         config.resume_response != null or (interactive_tui and !may_open_unbound);
     if (unattended and !introspection_only and !metask_scope and provider_secret != null) {
@@ -923,7 +923,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 sessionFailure(app, "open", reason);
             }
         }
-        if (config.serve_port orelse config.web_port) |port| {
+        if (config.serve_port) |port| {
             platform_term.exitProcess(runService(ui, app, &config, api_key, port));
         }
     }
@@ -1013,14 +1013,8 @@ fn runService(ui: launch.Frontend.Terminal, app: *app_mod.App, config: *const ty
     }
 
     defer app.deinit();
-    if (config.serve_port != null) {
-        return ui.host(.{ .daemon = app.sessionHost() }, surface) catch |err| {
-            log.err("daemon", "serve failed: {s}", .{@errorName(err)});
-            return 1;
-        };
-    }
-    return ui.host(.{ .web = app.sessionHost() }, surface) catch |err| {
-        log.err("web", "web session failed: {s}", .{@errorName(err)});
+    return ui.host(.{ .daemon = app.sessionHost() }, surface) catch |err| {
+        log.err("daemon", "serve failed: {s}", .{@errorName(err)});
         return 1;
     };
 }
@@ -1242,7 +1236,7 @@ fn responseFormatNotice(allocator: std.mem.Allocator, config: types.Config) !?[]
 const unchosenLocalNotice = configuration.unchosenLocalNotice;
 
 /// A preset this start was asked for that config.json does not define
-/// (#489): `-p`, `serve`, `--web` and the rest stop, listing the presets
+/// (#489): `-p`, `serve` and the rest stop, listing the presets
 /// there; the interactive TUI starts as if it had not been named and says so
 /// once under its banner (the returned notice).
 fn presetNotice(
@@ -1417,7 +1411,6 @@ fn printNextStep(app: *app_mod.App, allocator: std.mem.Allocator, failure: *cons
 
 fn sessionMode(config: types.Config) ?launch.SessionMode {
     if (config.serve_port != null) return .serve;
-    if (config.web_port != null) return .web;
     if (config.resume_response != null or config.prompt != null or
         config.teammate_name.len > 0 or config.dump_prompt or config.dump_plugins) return null;
     return .interactive;
@@ -1746,11 +1739,11 @@ pub const WebEnv = web_surface.Env;
 /// `web_bind`/`web_token` from the environment where no flag set them (a flag
 /// wins), validate them, and refuse a non-loopback bind without
 /// authentication. Returns the message main prints before exiting 2 (owned by
-/// `allocator`), or null to go on. Does nothing without --web or serve: the
+/// `allocator`), or null to go on. Does nothing without serve: the
 /// variables configure only that surface. No message quotes the token.
 pub const resolveWebSurface = web_surface.resolve;
 
-/// The HTTP surface `--web`/`serve` start with: the resolved bind address on
+/// The HTTP surface `serve` starts with: the resolved bind address on
 /// `port`, the token, the operator's `--web-allow-unauth`, and the text
 /// `--version` prints for `GET /health`.
 pub const webSurface = web_surface.fromConfig;

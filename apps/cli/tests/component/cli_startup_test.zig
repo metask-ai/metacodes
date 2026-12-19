@@ -59,7 +59,6 @@ test "--resume takes a session id for the REPL and fails closed without one or b
     const Conflict = struct { argv: []const [*:0]const u8, flag: []const u8 };
     const conflicts = [_]Conflict{
         .{ .argv = &.{ "metacodes", "--resume", "x", "-p", "hi" }, .flag = "-p/--print or -" },
-        .{ .argv = &.{ "metacodes", "--web", "--resume", "x" }, .flag = "--web" },
         .{ .argv = &.{ "metacodes", "serve", "--resume", "x" }, .flag = "serve" },
         .{ .argv = &.{ "metacodes", "--resume", "x", "--resume-response", "{}" }, .flag = "--resume-response" },
         .{ .argv = &.{ "metacodes", "--resume", "x", "--session", "0123456789abcdef01234567" }, .flag = "--session" },

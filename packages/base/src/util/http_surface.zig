@@ -73,7 +73,7 @@ pub fn tokenHint(err: TokenError) []const u8 {
 }
 
 pub fn resolve(config: anytype, env: Env, allocator: std.mem.Allocator) ?[]const u8 {
-    if (config.web_port == null and config.serve_port == null) return null;
+    if (config.serve_port == null) return null;
     if (config.web_bind == null) {
         if (env.bind) |text| {
             config.web_bind = net.parseIpLiteral(text, 0) catch |err|

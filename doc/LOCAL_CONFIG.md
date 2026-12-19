@@ -296,7 +296,7 @@ At start, metacodes takes the first of these that applies:
    looked up there: in the list the gateway serves, or in the copy kept on
    this machine when that cannot be fetched, then in OpenRouter's. When no
    list has it, the terminal UI passes it over too and says why in red under
-   its banner; `-p`, `serve` and `--web` stop and say what to do.
+   its banner; `-p` and `serve` stop and say what to do.
 5. **A Metask sign-in**: `--api-key`, `METASK_API_KEY` in the shell, a key in
    `auth.json`, or the Metask session `metacodes login` (or `/login`) stored
    in `oauth/metask.json`; a key comes before the session. `METASK_API_KEY` in this
@@ -311,7 +311,7 @@ At start, metacodes takes the first of these that applies:
 7. **Nothing**: the terminal UI opens without a model. Its banner reads
    `not set — /login, or configure .env`, and a message you send is not sent:
    a red note says how to sign in or set up this file, and ↑ brings the
-   message back once a model is set up. `-p`, `serve` and `--web` stop
+   message back once a model is set up. `-p` and `serve` stop
    instead, with the same advice.
 
 `"global_default": false` in `config.json` turns steps 4 to 6 off for every
@@ -367,8 +367,8 @@ press Tab there for "from now on" to keep it.`); a message you send gets
 the red note, which points to `/model` with the same names. A route you
 choose there is this session's; press Tab first, to "from now on", and it
 is stored as the default of step 4, so later starts use it without
-asking, with its key still read from this file. `-p`, `serve` and
-`--web` stop instead, listing the providers by id; add
+asking, with its key still read from this file. `-p` and `serve`
+stop instead, listing the providers by id; add
 `METACODES_PROVIDER=<id>` (or `METACODES_PRESET=<name>`) to the file, or
 store a default in `/model` once. A `METASK_API_KEY` among them is the
 exception: with no name in the file it is a Metask sign-in (step 5), so
@@ -433,7 +433,7 @@ preset names its route as `--provider` would: when that provider has no key,
 no other provider is used in its place. A `pinned_offer` on a model only a
 model list names is looked up as the `/model` default is (step 4); when no
 list has it, the terminal UI opens without a model and says why in red, and
-`-p`, `serve` and `--web` stop with exit code 2. A resumed session
+`-p` and `serve` stop with exit code 2. A resumed session
 (`--resume`) that chose a route for itself in `/model` continues on that
 route, as before.
 
@@ -463,7 +463,7 @@ No model is chosen for this directory: it remembers no preset, and global_defaul
   How to: https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md#presets
 ```
 
-`-p`, `serve` and `--web` stop there with exit code 2 and send nothing. So an
+`-p` and `serve` stop there with exit code 2 and send nothing. So an
 unfamiliar repository uses no account until you choose one for it. Keys and
 sign-ins stay where they are and still serve the route you choose: a preset
 whose provider's key is in this file reads it there, and a Metask preset uses
@@ -486,7 +486,7 @@ While it is `false`:
 
 **A name that is not there.** A preset named at start, remembered by the
 directory, or named in this file that `config.json` does not define makes
-`-p`, `serve` and `--web` stop with exit code 2, listing the presets that are
+`-p` and `serve` stop with exit code 2, listing the presets that are
 defined. The terminal UI says so under its banner and starts as if the preset
 had not been named. A preset whose entry is malformed makes `config.json`
 unreadable (`InvalidPreset`, `InvalidPresetName`, `InvalidDirectoryPreset`),
@@ -547,8 +547,8 @@ Local configuration (.env)
     reads    DEEPSEEK_API_KEY, METACODES_PROVIDER
 ```
 
-When no provider has a key, the terminal UI's note (and the error of `-p`,
-`serve` and `--web`) names this install's file and the template beside it, and
+When no provider has a key, the terminal UI's note (and the error of `-p`
+and `serve`) names this install's file and the template beside it, and
 links this page. Keys that are only in your shell are listed by name there,
 never used: choose one of those providers in `/model` to use its key. When the
 provider rejects the key (HTTP 401 or 403), the failed request ends by naming
