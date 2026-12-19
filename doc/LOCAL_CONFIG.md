@@ -527,6 +527,13 @@ has no managed layer yet. A settings file that cannot be parsed starts in
 with comments counts the same way, so write plain JSON. The order, and the rules
 that still apply in every mode, are in [doc/API.md](API.md#permission-modes-at-startup).
 
+## Colors
+
+The Rust TUI picks dark or light colors from the terminal background.
+`--no-theme` draws without colors and with ASCII rules, and `NO_COLOR=1` draws
+without colors. A `theme` key at the top level of `config.json` is ignored
+with one startup notice that names the file.
+
 ## Checking it
 
 `metacodes doctor` reports the file's path, whether it was read, which names

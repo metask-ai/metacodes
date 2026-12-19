@@ -22,23 +22,6 @@ pub struct OfferPrice {
     pub cache_write_micros: Option<u64>,
 }
 
-impl OfferPrice {
-    pub fn rates(self) -> super::pricing::Rates {
-        let input = self.input_micros as f64 / 1_000_000.0;
-        let output = self.output_micros as f64 / 1_000_000.0;
-        super::pricing::Rates {
-            input_per_mtok: input,
-            output_per_mtok: output,
-            cache_read_per_mtok: self
-                .cached_input_micros
-                .map_or(input, |m| m as f64 / 1_000_000.0),
-            cache_write_per_mtok: self
-                .cache_write_micros
-                .map_or(input, |m| m as f64 / 1_000_000.0),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Offer {
     pub offer_id: String,

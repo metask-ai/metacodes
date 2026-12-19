@@ -3,6 +3,7 @@ mod common;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::Instant;
 
 use common::*;
 
@@ -1198,7 +1199,11 @@ fn open_viewer(s: &mut Session) {
     s.wait_for("transcript viewer", viewer_open);
 }
 
-fn split_arrow(s: &mut Session, resize: bool, rest: &[u8]) {
+const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
+const FRAME_MARK: &[u8] = b"\x1b]7717;";
+
+fn split_arrow(s: &mut Session, stalls: &Stalls, resize: bool, rest: &[u8]) -> Option<String> {
+    let esc_sent = Instant::now();
     s.send(ESC);
     std::thread::sleep(Duration::from_millis(5));
     if resize {
@@ -1216,9 +1221,18 @@ fn split_arrow(s: &mut Session, resize: bool, rest: &[u8]) {
     }
     std::thread::sleep(Duration::from_millis(5));
     s.send(rest);
+    let apart = esc_sent.elapsed();
+    (apart >= LONE_ESC_WAIT).then(|| {
+        format!(
+            "ESC and {:?} were written {apart:?} apart, the test process stalled for {:?}",
+            String::from_utf8_lossy(rest),
+            stalls.longest_since(esc_sent)
+        )
+    })
 }
 
-fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) {
+fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) -> Timing {
+    let stalls = Stalls::watch();
     let mut s = launch(Setup::default());
     ready(&mut s);
     s.send(CTRL_R);
@@ -1227,35 +1241,45 @@ fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) {
     s.wait_for("query", |s| {
         s.lines().iter().any(|l| l.contains("(reverse-search)`zz'"))
     });
-    split_arrow(&mut s, resize, rest);
+    if let Some(why) = split_arrow(&mut s, &stalls, resize, rest) {
+        return Timing::Stalled(why);
+    }
     s.wait_for("search ended", |s| !searching(s));
     s.settle(Duration::from_millis(300));
     assert_eq!(s.draft_lines(), [""], "{}", s.dump());
 
     open_viewer(&mut s);
-    split_arrow(&mut s, resize, rest);
+    if let Some(why) = split_arrow(&mut s, &stalls, resize, rest) {
+        return Timing::Stalled(why);
+    }
     s.settle(Duration::from_millis(300));
     assert!(viewer_open(&s), "{}", s.dump());
+    let frames = s.count(FRAME_MARK);
     s.send(b"q");
     s.wait_for("viewer closed by q", |s| !viewer_open(s));
     s.settle(Duration::from_millis(100));
+    s.wait_for("the prompt drawn in a frame after q", |s| {
+        let (a, b) = s.input_rows();
+        !viewer_open(s) && s.count(FRAME_MARK) > frames && a < b && s.lines()[a].starts_with('❯')
+    });
     assert_eq!(s.draft_lines(), [""], "{}", s.dump());
     quit(&mut s);
+    Timing::Kept
 }
 
 #[test]
 fn an_arrow_key_split_by_a_resize_does_not_end_search_or_close_the_viewer() {
-    arrow_split_in_search_and_viewer(true, b"[A");
+    retry_stalled(3, || arrow_split_in_search_and_viewer(true, b"[A"));
 }
 
 #[test]
 fn an_arrow_key_split_without_a_resize_does_not_end_search_or_close_the_viewer() {
-    arrow_split_in_search_and_viewer(false, b"[A");
+    retry_stalled(3, || arrow_split_in_search_and_viewer(false, b"[A"));
 }
 
 #[test]
 fn an_ss3_arrow_key_split_after_its_esc_does_not_end_search_or_close_the_viewer() {
-    arrow_split_in_search_and_viewer(false, b"OA");
+    retry_stalled(3, || arrow_split_in_search_and_viewer(false, b"OA"));
 }
 
 #[test]

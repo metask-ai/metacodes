@@ -69,11 +69,11 @@ status, compatibility boundaries, and entry points are defined by
   for completion. It is now kept and sent as written, as with a bracketed
   paste. A Tab typed on its own still completes.
 - **A Skill call reads as the line you typed when `metacodes-tui` shows the
-  conversation again:** after `/alpha-skill one two`, `/edit` listed the
-  call as its `metask.skill-invocation/v1` JSON record followed by the
-  Skill's body as a second message, and Ctrl+O and `/resume` or `--resume`
-  showed the same. They now show `/alpha-skill one two`, as the built-in Zig
-  interface did, and the Skill's body stays hidden.
+  conversation again:** after `/alpha-skill one two`, Ctrl+O and `/resume`
+  or `--resume` showed the call as its `metask.skill-invocation/v1` JSON
+  record followed by the Skill's body as a second message. They now show
+  `/alpha-skill one two`, as the built-in Zig interface did, and the Skill's
+  body stays hidden.
 - **`metacodes-tui` no longer runs another `/goal run` turn while a scheduled
   wakeup is pending:** when a turn ended with a wakeup scheduled (the model
   asked to be woken later), the loop started its next continuation at once
@@ -150,8 +150,6 @@ status, compatibility boundaries, and entry points are defined by
   the background after 15 seconds shows its output so far and the job it
   still runs as, live and on resume. A message of yours that merely starts
   with `[shell] $ ` replays as you typed it.
-- **`/cost` in `metacodes-tui` shows `Model: not set`** when no model is set
-  up, instead of an empty value.
 - **On Windows, an install or update that drops the AgentCore SDK keeps it in place while a program has its DLL loaded.** A loaded `metask_agentcore.dll` or executable from `<prefix>\sdk\agentcore` now counts as in use, and the SDK is kept with the reason in the `--verbose` output. Previously the SDK was moved to `<prefix>\sdk\.agentcore-removing` and left there, so the program could no longer load files from the original folder. If removing the SDK fails part way on any platform, what is left now goes back to `<prefix>/sdk/agentcore` and the output names the file that could not be removed.
 - **Copying text in the Rust TUI on Windows and macOS no longer makes the terminal ask about its clipboard:** when the system clipboard takes the copy, the TUI no longer also sends the terminal an OSC 52 clipboard write, which a terminal can answer with a warning such as "A terminal program tried to write to your clipboard". Over SSH, or when the system clipboard refuses the copy, the TUI still sends the text through the terminal as before.
 - **Escape sequences in command output or Skill metadata no longer reach the terminal from the Rust TUI:** the conversation the full-screen TUI prints when it exits, line mode (piped input or `TERM=dumb`) with its `/help` and `/skills` reports, and the notes of `METACODES_ANSWERS` print control characters as `�`, the way tool cards already show them. Before, a command's output, an answer or a Skill description could write to the clipboard, retitle the window or recolor the terminal there; the full-screen view itself already dropped them.
@@ -269,6 +267,25 @@ status, compatibility boundaries, and entry points are defined by
   warning that names the file; set the start mode with `--permission` or
   `permissions.defaultMode` in `.claude/settings.json`
   ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+- **`metacodes-tui` has no `/theme` command, and a saved `theme` is ignored:**
+  the colors follow the terminal background, dark or light, as an `auto`
+  theme did. A `theme` key at the top level of `config.json` is ignored with
+  one startup notice that names the file; when it held `mono`, the notice
+  says to start with `--no-theme` or set `NO_COLOR=1`, which still turn the
+  colors off. A typed `/theme` goes to the model as typed, with the note for
+  a line that names no command. The web and daemon interfaces answer
+  `/theme` as unsupported, as they answer `/vim`, and save nothing
+  ([doc/API.md](doc/API.md#cli-surface)).
+- **`metacodes-tui` has no `/kg` command:** a typed `/kg` goes to the model
+  as typed, with the same note. The KG tools the model uses and
+  `metacodes kg` are unchanged.
+- **`metacodes-tui` has no `/cost` command:** a typed `/cost` goes to the
+  model as typed, with the same note. The cost budget stop names the input
+  and output tokens of the session instead of a price the interface worked
+  out on its own; the runtime counts the budget.
+- **`metacodes-tui` has no `/edit` command:** a typed `/edit` goes to the
+  model as typed, with the same note. `/retry` still runs the last message
+  again.
 
 ## 0.18.2 — 2026-12-16
 

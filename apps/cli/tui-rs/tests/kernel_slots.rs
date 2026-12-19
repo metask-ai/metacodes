@@ -129,8 +129,18 @@ fn slot_commands_against_the_real_kernel() {
         let (_, text) = run(&mut state, &mut kernel, "/mcp");
         assert!(text.starts_with("MCP servers: (none configured)"), "{text}");
 
-        let (_, text) = run(&mut state, &mut kernel, "/kg");
-        assert!(text.starts_with("KG unavailable: "), "{text}");
+        assert!(metacodes_tui::commands::dispatch(&mut state, "/kg").is_none());
+        let Ok(metacodes_tui::kernel::Reply::Json(kg)) =
+            kernel.call(&metacodes_tui::kernel::Call::Json(
+                metacodes_tui::kernel::Slot::KgStatus,
+                serde_json::json!({ "cwd": state.info.cwd }).to_string(),
+            ))
+        else {
+            panic!("the kernel's KG status slot answers");
+        };
+        let kg: serde_json::Value = serde_json::from_str(&kg).unwrap();
+        assert_ne!(kg["ready"], true, "{kg}");
+        assert!(kg["degraded"].is_object(), "{kg}");
 
         let (_, text) = run(&mut state, &mut kernel, "/skills");
         let dialog = state.skills_dialog.clone().expect("skills dialog");

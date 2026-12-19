@@ -17,5 +17,4 @@ pub const Commands = struct {
     compact: *const fn (*anyopaque) CompactResult,
     add_directory: *const fn (*anyopaque, []const u8) anyerror!void,
     set_effort: *const fn (*anyopaque, ?ReasoningEffort) anyerror!void,
-    state_root: *const fn (*anyopaque) []const u8,
 };
