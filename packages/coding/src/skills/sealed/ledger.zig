@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const pfs = @import("platform").fs;
+const paths = @import("platform").paths;
 const fs_util = @import("metacodes-base").util.fs;
 const protocol = @import("protocol.zig");
 
@@ -82,8 +83,10 @@ pub const Record = struct {
 
 /// `METACODES_LEDGER_DIR/sealed.ndjson`, else `<state_root>/ledger/sealed.ndjson`.
 pub fn ledgerPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
-    if (std.c.getenv("METACODES_LEDGER_DIR")) |raw|
-        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, std.mem.span(raw), "/"), FILE_NAME });
+    if (try paths.envOwned(allocator, "METACODES_LEDGER_DIR")) |raw| {
+        defer allocator.free(raw);
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, raw, "/"), FILE_NAME });
+    }
     if (state_root.len == 0) return error.NoHome;
     return std.fs.path.join(allocator, &.{ state_root, "ledger", FILE_NAME });
 }
@@ -250,4 +253,24 @@ test "step and results records name the calls and digest what was sent (§6.6)" 
     try std.testing.expect(std.mem.indexOf(u8, results, "\"kind\":\"results\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, results, "{\"tool_use_id\":\"c1\",\"sha256\":\"sha256:aa\",\"bytes\":12,\"is_error\":false,\"truncated\":false,\"redactions\":[\"erp-main\"]}") != null);
     try std.testing.expect(std.mem.indexOf(u8, results, "{\"tool_use_id\":\"c2\",\"sha256\":\"sha256:bb\",\"bytes\":0,\"is_error\":true,\"truncated\":false,\"refusal\":\"policy_violation\",\"redactions\":[]}") != null);
+}
+
+test "sealed ledger ignores an empty METACODES_LEDGER_DIR" {
+    const a = std.testing.allocator;
+    const saved = try paths.envOwnedZ(a, "METACODES_LEDGER_DIR");
+    defer {
+        defer if (saved) |v| a.free(v);
+        paths.setEnvUtf8("METACODES_LEDGER_DIR", saved) catch {};
+    }
+    try paths.setEnvUtf8("METACODES_LEDGER_DIR", "");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const expected = try std.fs.path.join(a, &.{ root, "ledger", FILE_NAME });
+    defer a.free(expected);
+    const actual = try ledgerPath(a, root);
+    defer a.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expectError(error.NoHome, ledgerPath(a, ""));
 }

@@ -6,8 +6,10 @@
 //! the exact project, bundle, candidate, revision, operation, and request id.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const process = @import("platform").process;
+const sync = @import("platform").sync;
 const time = @import("metacodes-base").util.time;
 const observation = @import("../tools/observation.zig");
 const spec_mod = @import("../core/project_rule_spec.zig");
@@ -44,15 +46,40 @@ pub const Source = enum { env, adjacent };
 
 pub const ConfigLoad = union(enum) { missing, invalid, configured: Config };
 
+const EnvPathCache = struct {
+    mutex: sync.Mutex = .{},
+    last: ?[]const u8 = null,
+
+    fn intern(self: *EnvPathCache, allocator: std.mem.Allocator, value: []const u8) error{OutOfMemory}![]const u8 {
+        _ = self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.last) |cached| {
+            if (std.mem.eql(u8, cached, value)) return cached;
+        }
+        const owned = try allocator.dupe(u8, value);
+        self.last = owned;
+        return owned;
+    }
+};
+
+var env_path_cache: if (builtin.os.tag == .windows) EnvPathCache else void = if (builtin.os.tag == .windows) .{} else {};
+
 pub fn loadConfigFromEnv() ConfigLoad {
-    const raw_path = std.c.getenv("METACODES_PROJECT_KERNEL_PATH");
+    var stack_buf: if (builtin.os.tag == .windows) [std.fs.max_path_bytes]u8 else void = undefined;
+    const raw_path = if (builtin.os.tag == .windows)
+        test_paths.projectKernelPathEnv(&stack_buf)
+    else
+        test_paths.projectKernelPathEnv(&.{});
     const raw_hash = std.c.getenv("METACODES_PROJECT_KERNEL_SHA256");
     if (raw_path == null and raw_hash == null) return .missing;
     if (raw_path == null or raw_hash == null) return .invalid;
-    const path = std.mem.span(raw_path.?);
     const expected = parseLowerHex64(std.mem.span(raw_hash.?)) orelse return .invalid;
-    if (!std.fs.path.isAbsolute(path)) return .invalid;
+    if (!std.fs.path.isAbsolute(raw_path.?)) return .invalid;
     const timeout_ms = timeoutMsFromEnv() orelse return .invalid;
+    const path = if (builtin.os.tag == .windows)
+        env_path_cache.intern(std.heap.page_allocator, raw_path.?) catch return .invalid
+    else
+        raw_path.?;
     return .{ .configured = .{
         .checker_path = path,
         .expected_sha256 = expected,
@@ -73,7 +100,7 @@ pub fn timeoutMsFromEnv() ?u64 {
 }
 
 pub fn loadConfig() ConfigLoad {
-    const path_set = std.c.getenv("METACODES_PROJECT_KERNEL_PATH") != null;
+    const path_set = test_paths.envIsSet("METACODES_PROJECT_KERNEL_PATH");
     const hash_set = std.c.getenv("METACODES_PROJECT_KERNEL_SHA256") != null;
     if (path_set or hash_set) return loadConfigFromEnv();
     const expected_raw = build_options.project_kernel_expected_sha256 orelse return .missing;
@@ -112,6 +139,67 @@ test "project Kernel loadConfig stays missing without compiled digest" {
     // The test build intentionally exports no project digest, so adjacency is
     // fail-closed even if a file happens to exist beside the test executable.
     try std.testing.expectEqual(ConfigLoad.missing, loadConfig());
+}
+
+test "project Kernel loadConfig treats an empty path variable as unset" {
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", "");
+    try std.testing.expectEqual(ConfigLoad.missing, loadConfigFromEnv());
+    try std.testing.expectEqual(ConfigLoad.missing, loadConfig());
+    try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    try std.testing.expectEqual(ConfigLoad.invalid, loadConfigFromEnv());
+}
+
+test "project Kernel EnvPathCache keeps prior slices immutable across updates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cache: EnvPathCache = .{};
+    const first = try cache.intern(arena.allocator(), "/first-project-kernel");
+    const same = try cache.intern(arena.allocator(), "/first-project-kernel");
+    try std.testing.expectEqual(first.ptr, same.ptr);
+    const second = try cache.intern(arena.allocator(), "/second-project-kernel");
+    try std.testing.expectEqualStrings("/first-project-kernel", first);
+    try std.testing.expectEqualStrings("/second-project-kernel", second);
+    try std.testing.expect(first.ptr != second.ptr);
+}
+
+test "project Kernel loadConfigFromEnv preserves prior slice across repeated calls" {
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    const first_path = if (builtin.os.tag == .windows) "C:\\project-kernel-one" else "/tmp/project-kernel-one";
+    const second_path = if (builtin.os.tag == .windows) "C:\\project-kernel-two" else "/tmp/project-kernel-two-longer";
+    try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", first_path);
+    try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    const first = switch (loadConfigFromEnv()) {
+        .configured => |cfg| cfg.checker_path,
+        else => return error.TestUnexpectedResult,
+    };
+    const same = switch (loadConfigFromEnv()) {
+        .configured => |cfg| cfg.checker_path,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings(first_path, first);
+    try std.testing.expectEqualStrings(first_path, same);
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectEqual(first.ptr, same.ptr);
+        try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", second_path);
+        const second = switch (loadConfigFromEnv()) {
+            .configured => |cfg| cfg.checker_path,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqualStrings(first_path, first);
+        try std.testing.expectEqualStrings(second_path, second);
+        try std.testing.expect(first.ptr != second.ptr);
+    }
 }
 
 pub const Operation = enum {

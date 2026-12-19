@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const pfs = @import("platform").fs;
+const paths = @import("platform").paths;
 const fs_util = @import("metacodes-base").util.fs;
 const json_util = @import("metacodes-base").util.json;
 
@@ -31,8 +32,10 @@ pub fn protocolFor(kind: @import("../types.zig").ProviderKind) []const u8 {
 
 /// `METACODES_LEDGER_DIR/metask.ndjson`, else `<state_root>/ledger/metask.ndjson`.
 pub fn ledgerPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
-    if (std.c.getenv("METACODES_LEDGER_DIR")) |raw|
-        return std.fmt.allocPrint(allocator, "{s}/metask.ndjson", .{std.mem.trimEnd(u8, std.mem.span(raw), "/")});
+    if (try paths.envOwned(allocator, "METACODES_LEDGER_DIR")) |raw| {
+        defer allocator.free(raw);
+        return std.fmt.allocPrint(allocator, "{s}/metask.ndjson", .{std.mem.trimEnd(u8, raw, "/")});
+    }
     if (state_root.len == 0) return error.NoHome;
     return std.fs.path.join(allocator, &.{ state_root, "ledger", "metask.ndjson" });
 }
@@ -153,4 +156,24 @@ test "Metask ledger replaces invalid UTF-8 in string fields" {
     try std.testing.expectEqualStrings("sess\u{FFFD}\u{FFFD}\u{FFFD}", object.get("session_id").?.string);
     try std.testing.expectEqualStrings("m\u{FFFD}", object.get("model").?.string);
     try std.testing.expectEqualStrings("completed\u{FFFD}\u{FFFD}", object.get("outcome").?.string);
+}
+
+test "Metask ledger ignores an empty METACODES_LEDGER_DIR" {
+    const a = std.testing.allocator;
+    const saved = try paths.envOwnedZ(a, "METACODES_LEDGER_DIR");
+    defer {
+        defer if (saved) |v| a.free(v);
+        paths.setEnvUtf8("METACODES_LEDGER_DIR", saved) catch {};
+    }
+    try paths.setEnvUtf8("METACODES_LEDGER_DIR", "");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const expected = try std.fs.path.join(a, &.{ root, "ledger", "metask.ndjson" });
+    defer a.free(expected);
+    const actual = try ledgerPath(a, root);
+    defer a.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expectError(error.NoHome, ledgerPath(a, ""));
 }

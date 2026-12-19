@@ -50,6 +50,15 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Empty path environment variables are now treated as unset instead of
+  falling back to `/` or an invalid configuration:** `METACODES_LEDGER_DIR=""`
+  no longer resolves the billing or sealed ledger to `/metask.ndjson` or
+  `/sealed.ndjson` — it falls back to `<state_root>/ledger/`. Empty values for
+  `METACODES_FORMAL_KERNEL_PATH`, `METACODES_PROJECT_KERNEL_PATH`,
+  `METACODES_FORMAL_TELEMETRY_PATH`, `RG_BIN` and `PATH` are likewise treated
+  as unset and read as UTF-16 on Windows through `platform.paths`
+  ([#1603](https://github.com/metask-ai/metacodes/issues/1603)).
+
 - **`/resume` lists a session by the first line you typed, not by the
   context the kernel added before it:** a session run through the kernel, a
   chat or a Skill, was listed as `<system-reminder> The host application
