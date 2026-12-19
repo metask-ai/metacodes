@@ -148,6 +148,15 @@ fn cursor_char(s: &Session) -> String {
 }
 
 #[test]
+fn the_screen_parser_takes_a_write_over_a_wide_character_cut_off_by_a_narrower_screen() {
+    let mut parser = vt100::Parser::new(2, 61, 0);
+    parser.process("\x1b[1;60H你".as_bytes());
+    parser.screen_mut().set_size(2, 60);
+    parser.process(b"\x1b[1;60H ");
+    assert_eq!(parser.screen().contents(), " ".repeat(60));
+}
+
+#[test]
 fn check3_draft_and_cursor_survive_resize() {
     let mut s = start("user hi\n", 100, 30);
     let draft = "第一段：这是一段很长的草稿，用来测试改宽度以后草稿和光标的位置 the quick brown fox jumps over the lazy dog 再来一些中文字符填满这一行然后折行★继续写到行尾为止";
