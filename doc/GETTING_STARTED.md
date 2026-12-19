@@ -173,7 +173,8 @@ can remember one ([presets](LOCAL_CONFIG.md#presets)). `metacodes
 --check-providers` validates the configuration and lists every route without
 touching the network. `--base-url`, `--api-key` and `--model` override the
 endpoint, key and model for a single run; `--openai-protocol responses`
-switches the OpenAI wire from Chat Completions to Responses. Profiles,
+switches the OpenAI wire, request format and endpoint, from Chat Completions
+to Responses. Profiles,
 channels, offers and typed credentials are specified in
 [PROVIDER_OFFER_ARCHITECTURE.md](PROVIDER_OFFER_ARCHITECTURE.md).
 

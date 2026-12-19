@@ -114,6 +114,14 @@ status, compatibility boundaries, and entry points are defined by
 - **On Windows, an install or update that drops the AgentCore SDK keeps it in place while a program has its DLL loaded.** A loaded `metask_agentcore.dll` or executable from `<prefix>\sdk\agentcore` now counts as in use, and the SDK is kept with the reason in the `--verbose` output. Previously the SDK was moved to `<prefix>\sdk\.agentcore-removing` and left there, so the program could no longer load files from the original folder. If removing the SDK fails part way on any platform, what is left now goes back to `<prefix>/sdk/agentcore` and the output names the file that could not be removed.
 - **Copying text in the Rust TUI on Windows and macOS no longer makes the terminal ask about its clipboard:** when the system clipboard takes the copy, the TUI no longer also sends the terminal an OSC 52 clipboard write, which a terminal can answer with a warning such as "A terminal program tried to write to your clipboard". Over SSH, or when the system clipboard refuses the copy, the TUI still sends the text through the terminal as before.
 - **Escape sequences in command output or Skill metadata no longer reach the terminal from the Rust TUI:** the conversation the full-screen TUI prints when it exits, line mode (piped input or `TERM=dumb`) with its `/help` and `/skills` reports, and the notes of `METACODES_ANSWERS` print control characters as `�`, the way tool cards already show them. Before, a command's output, an answer or a Skill description could write to the clipboard, retitle the window or recolor the terminal there; the full-screen view itself already dropped them.
+- **`--openai-protocol` and `METACODES_OPENAI_PROTOCOL` now choose the endpoint
+  as well as the request format in `metacodes -p` and the built-in
+  interface:** `--provider openai --model gpt-4o --openai-protocol chat` used
+  to send a Chat Completions request to `/v1/responses`, and a provider that
+  lists only Chat Completions got a Responses request on `/chat/completions`
+  under `--openai-protocol responses`. An OpenAI-wire route now moves between
+  `/chat/completions` and `/responses` with the chosen protocol, as
+  `metacodes-tui` does; Metask keeps its own Chat Completions rule.
 - **`metacodes-tui` no longer takes an arrow key split in transit for Esc:**
   when the ESC of an arrow key reached the terminal reader apart from the rest
   of the sequence, for example around a window resize or over a slow link,
