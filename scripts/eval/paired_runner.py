@@ -8,6 +8,7 @@ import hashlib
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -847,11 +848,6 @@ def _run_once(
     """
     require_single_segment_scenarios(repo_root, scenario_glob)
     runs_dir = repo_root / "tests/e2e/runs"
-    before = (
-        {path.resolve() for path in runs_dir.iterdir() if path.is_dir()}
-        if runs_dir.exists()
-        else set()
-    )
     if runtime_env is not None:
         unknown = sorted(set(runtime_env) - RUNTIME_ENV_ALLOWLIST)
         if unknown:
@@ -941,21 +937,34 @@ def _run_once(
             credential_write_fd = -1
             env["E2E_API_KEY_FD"] = str(credential_read_fd)
             subprocess_options["pass_fds"] = (credential_read_fd,)
-        with interpreter_shim(env) as child_env:
-            completed = subprocess.run(
-                [str(repo_root / "tests/e2e/run_e2e.sh"), scenario_glob],
-                cwd=repo_root,
-                env=child_env,
-                check=False,
-                **subprocess_options,
+        with tempfile.TemporaryDirectory(prefix="metacodes-e2e-runs-") as staging:
+            staging_dir = Path(staging)
+            env["E2E_RUNS_DIR"] = str(staging_dir)
+            with interpreter_shim(env) as child_env:
+                completed = subprocess.run(
+                    [str(repo_root / "tests/e2e/run_e2e.sh"), scenario_glob],
+                    cwd=repo_root,
+                    env=child_env,
+                    check=False,
+                    **subprocess_options,
+                )
+            created = sorted(
+                path.resolve() for path in staging_dir.iterdir() if path.is_dir()
             )
+            if len(created) == 1:
+                runs_dir.mkdir(parents=True, exist_ok=True)
+                destination = runs_dir / created[0].name
+                if destination.exists():
+                    raise ValidationError(
+                        f"{variant} trial {trial}: run directory already exists: {destination}"
+                    )
+                shutil.move(str(created[0]), str(destination))
+                created = [destination.resolve()]
     finally:
         if credential_write_fd >= 0:
             os.close(credential_write_fd)
         if credential_read_fd >= 0:
             os.close(credential_read_fd)
-    after = {path.resolve() for path in runs_dir.iterdir() if path.is_dir()}
-    created = sorted(after - before)
     # run_e2e.sh uses exit 2 specifically for deterministic EXPECT_HARD
     # failures.  That is a valid scored rollout (outcome=fail), not an
     # infrastructure failure.  The adapter still marks a timed-out/crashed
