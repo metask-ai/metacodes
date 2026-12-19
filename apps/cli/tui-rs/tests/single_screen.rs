@@ -821,6 +821,7 @@ fn exit_restores_terminal_and_prints_transcript() {
     s.wait_step(0);
     s.advance(3, 3);
     assert!(s.screen().alternate_screen());
+    #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {
         assert_eq!(
             lflag & libc::ICANON as libc::tcflag_t,
@@ -845,6 +846,7 @@ fn exit_restores_terminal_and_prints_transcript() {
     let text = s.screen().contents();
     assert!(text.contains("❯ 退出前的最后一句"), "{text}");
     assert!(text.contains("再见 goodbye"), "{text}");
+    #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {
         let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
         assert_eq!(lflag & mask, mask, "raw mode not undone");
@@ -883,6 +885,7 @@ fn panic_restores_terminal() {
         echoed < message,
         "the conversation comes before the panic message"
     );
+    #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {
         let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
         assert_eq!(lflag & mask, mask, "raw mode not undone after panic");

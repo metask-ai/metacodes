@@ -14,6 +14,7 @@ struct Launch<'a> {
     handed: Option<&'a str>,
     env: Vec<(&'a str, String)>,
     answers: Answers,
+    #[cfg(unix)]
     cli: Option<&'a str>,
 }
 
@@ -22,6 +23,7 @@ fn apple_terminal(handed: Option<&str>) -> Launch<'_> {
         handed,
         env: vec![("TERM_PROGRAM", "Apple_Terminal".into())],
         answers: Answers::default(),
+        #[cfg(unix)]
         cli: None,
     }
 }
@@ -36,6 +38,7 @@ fn launch(launch: Launch<'_>) -> Session {
     if let Some(handed) = launch.handed {
         spec.env.push((NEWLINE_ENV.into(), handed.into()));
     }
+    #[cfg(unix)]
     if let Some(body) = launch.cli {
         let path = dir.path().join("fake-metacodes");
         runnable::script(&path, body);
@@ -176,6 +179,7 @@ fn a_shift_enter_that_arrives_without_the_keyboard_protocol_moves_the_footer() {
             kitty: false,
             da1: true,
         },
+        #[cfg(unix)]
         cli: None,
     });
     assert_eq!(s.count(KITTY_PUSH), 0, "the keyboard protocol stays off");
@@ -217,6 +221,7 @@ fn a_shift_enter_that_arrives_without_the_keyboard_protocol_moves_the_footer() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn terminal_setup_moves_the_footer_as_soon_as_the_binding_works() {
     let mut s = launch(Launch {

@@ -104,6 +104,7 @@ fn full_conversation_from_start_to_exit() {
     assert!(!s.screen().hide_cursor(), "cursor left hidden");
     assert!(!s.screen().bracketed_paste(), "bracketed paste left on");
     assert!(s.count(b"\x1b[<1u") >= 1, "kitty flags not popped");
+    #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {
         let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
         assert_eq!(lflag & mask, mask, "raw mode not undone");

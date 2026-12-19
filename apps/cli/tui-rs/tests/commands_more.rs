@@ -13,8 +13,11 @@ use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::Slot;
 use metacodes_tui::kernel::event::SavedBlock;
 use metacodes_tui::kernel::event::SavedMessage;
+#[cfg(unix)]
 use metacodes_tui::term::newline::Fallback;
+#[cfg(unix)]
 use metacodes_tui::term::newline::Newline;
+#[cfg(unix)]
 use metacodes_tui::term::newline::Reason;
 use metacodes_tui::transcript::CellKind;
 
@@ -1021,6 +1024,7 @@ fn memory_lists_a_claude_md_linked_to_agents_md_once() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn terminal_setup_runs_the_cli_subcommand() {
     let dir = tempfile::tempdir().unwrap();
@@ -1648,6 +1652,7 @@ fn a_cron_prompt_taken_while_a_reply_streams_runs_after_it() {
     assert!(d.state.pending_cron.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_cli_beside_the_installed_program_comes_before_the_path() {
     use metacodes_tui::kernel::cli_program_in;

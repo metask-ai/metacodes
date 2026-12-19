@@ -38,7 +38,8 @@ and set the bundle reader checkout in those jobs' steps to that release's
 commit. The reader and release ledger then come from the pinned revision on
 every PR. `scripts/ci_tui_rs.sh <target>` is the one test step: Linux and
 macOS run format, Clippy and tests, including Clippy and tests with the
-`kernel` feature; Windows runs its native Clippy and test selection. Every
+`kernel` feature; Windows runs Clippy and the tests without the `kernel`
+feature, under ConPTY where a test drives a terminal. Every
 platform then copies the executable the tests built aside and starts it as
 the release job starts the installed one
 ([RELEASE_RUNNER.md](RELEASE_RUNNER.md)): a pseudo terminal (ConPTY on Windows),
