@@ -35,7 +35,7 @@ Non-goals:
 
 - **Automatic updates.** Nothing is installed unless the user runs `update`
   or picks it at the interactive notice (§13). Only the interactive TUI checks
-  for a newer release; `-p`, `serve`, `--web`, evaluation runs and
+  for a newer release; `-p`, `serve`, evaluation runs and
   provider-visible bytes stay as they are.
 - **Replacing the prefix in one transaction.** The installer copies file by
   file. Update makes up for this by converging (§8).
@@ -698,7 +698,7 @@ checked by hand against GitHub once two releases that ship `update` exist
 ## 13. The update notice (2026-11-21)
 
 An interactive TUI start of a release install offers a newer release, the way
-Codex does. Nothing else checks: `-p`, `-`, `serve`, `--web`, teammates and a
+Codex does. Nothing else checks: `-p`, `-`, `serve`, teammates and a
 start whose stdin or stderr is not a terminal skip it, and so do a
 development install (`update_source.kind = checkout`), an installed version
 with a pre-release part, `METACODES_NO_PROBE` and `METACODES_NO_UPDATE_CHECK`.

@@ -68,7 +68,7 @@ check_health "$url" "$version" 2
 # Unknown session → 404 (authenticated).
 [[ "$(http_code "${auth[@]}" "$url/s/deadbeefdeadbeefdeadbeef/events")" == 404 ]] || fail "unknown session is not 404"
 
-# The landing page: an honest multi-session page, not the single-session SPA.
+# The landing page: an honest multi-session page.
 root="$("${CURL[@]}" "${auth[@]}" "$url/")"
 grep -q "multi-session" <<<"$root" || fail "GET / is not the multi-session landing page"
 grep -q "$A" <<<"$root" || fail "landing page does not list session A"

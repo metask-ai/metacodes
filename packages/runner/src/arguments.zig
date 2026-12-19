@@ -516,21 +516,8 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--stream-json")) {
             config.stream_json = true;
         } else if (std.mem.eql(u8, arg, "--web")) {
-            // 可选端口参数:下一个 arg 是数字才吃掉(否则它是别的 flag,留给循环)。
-            // Iterator 无 peek → 值拷贝试探(POSIX iterator 是纯索引 struct,拷贝安全)。
-            config.web_port = 7777;
-            var probe = args.*;
-            if (probe.next()) |maybe_port| {
-                if (std.fmt.parseInt(u16, maybe_port, 10)) |p| {
-                    config.web_port = p;
-                    _ = args.next();
-                } else |_| if (isAllDigits(maybe_port)) {
-                    // 纯数字但超出 u16:这是写错的端口,不是别的 flag——
-                    // 落到终结 else 会误报 "unknown argument",在此给准确错误。
-                    setParseError(config, allocator, "invalid port '{s}' for --web (0-65535)", .{maybe_port});
-                    return;
-                }
-            }
+            setParseError(config, allocator, "--web was removed; use `metacodes serve [port]`, which serves the same HTTP routes", .{});
+            return;
         } else if (std.mem.eql(u8, arg, "serve")) {
             // U10-D:`serve [port]` daemon 模式(位置子命令)。可选端口(下一个 arg 是数字才吃)。
             config.serve_port = 7777;
@@ -671,8 +658,6 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
     if (config.resume_session != null and config.parse_error == null) {
         const other: ?[]const u8 = if (config.prompt != null)
             "-p/--print or -"
-        else if (config.web_port != null)
-            "--web"
         else if (config.serve_port != null)
             "serve"
         else if (config.resume_response != null)
@@ -689,9 +674,9 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             null;
         if (other) |flag| setParseError(config, allocator, "--resume opens the interactive REPL and cannot be combined with {s}", .{flag});
     }
-    const is_web_or_serve = config.web_port != null or config.serve_port != null;
-    const is_headless = (config.prompt != null or config.resume_response != null) and !is_web_or_serve;
-    const is_teammate = config.teammate_name.len > 0 and !is_web_or_serve;
+    const is_serve = config.serve_port != null;
+    const is_headless = (config.prompt != null or config.resume_response != null) and !is_serve;
+    const is_teammate = config.teammate_name.len > 0 and !is_serve;
     if (config.parse_error == null) {
         if (lsp_flag) |flag| {
             if (!is_headless and !is_teammate and !config.dump_prompt) {
@@ -728,7 +713,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             setParseError(config, allocator, "--json requires -p/--print (headless mode), --version, --dump-plugins, or --check-providers", .{});
         }
     }
-    if (is_web_or_serve and config.parse_error == null) {
+    if (is_serve and config.parse_error == null) {
         const unsupported: ?[]const u8 = if (config.host_check_command != null)
             "--host-check"
         else if (config.check_gate)
@@ -760,7 +745,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         else
             null;
         if (unsupported) |flag| {
-            setParseError(config, allocator, "{s} is not supported in --web or serve mode", .{flag});
+            setParseError(config, allocator, "{s} is not supported in serve mode", .{flag});
         }
     }
     // The gate without a command would arm a no-op; a lone command would run
@@ -771,12 +756,12 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
     if (config.check_gate_max != null and !config.check_gate and !config.check_gate_observe and config.parse_error == null) {
         setParseError(config, allocator, "--check-gate-max requires --check-gate or --check-gate-observe", .{});
     }
-    // The --web-* flags shape the HTTP surface of --web and serve; without
-    // either they would configure nothing.
+    // The --web-* flags shape the HTTP surface of serve; without it they
+    // would configure nothing.
     if ((config.web_bind != null or config.web_token != null or config.web_allow_unauth) and
-        config.web_port == null and config.serve_port == null and config.parse_error == null)
+        config.serve_port == null and config.parse_error == null)
     {
-        setParseError(config, allocator, "--web-bind / --web-token / --web-allow-unauth require --web or serve", .{});
+        setParseError(config, allocator, "--web-bind / --web-token / --web-allow-unauth require serve", .{});
     }
     // The daemon flags shape `serve`; anywhere else they would configure nothing.
     if ((config.serve_sessions != null or config.serve_max_sessions != null or config.uds_path != null) and
@@ -945,11 +930,6 @@ test "headless-only flags are rejected in non-headless modes and accepted in all
         try interactive.appendSlice(a, flag_args);
         try expectParseErrorContains(interactive.items, flag_name);
 
-        var web: std.ArrayList([*:0]const u8) = .empty;
-        try web.appendSlice(a, &.{ "metacodes", "--web" });
-        try web.appendSlice(a, flag_args);
-        try expectParseErrorContains(web.items, flag_name);
-
         var serve: std.ArrayList([*:0]const u8) = .empty;
         try serve.appendSlice(a, &.{ "metacodes", "serve" });
         try serve.appendSlice(a, flag_args);
@@ -964,18 +944,15 @@ test "headless-only flags are rejected in non-headless modes and accepted in all
     try expectParseOk(&.{ "metacodes", "--dump-prompt", "--no-lsp", "--model-display-name", "m" });
     try expectParseOk(&.{ "metacodes", "--agent-name", "bob", "--team-name", "proj", "--no-lsp" });
     try expectParseErrorContains(&.{ "metacodes", "--model-display-name", "m" }, "--model-display-name requires -p/--print");
-    try expectParseErrorContains(&.{ "metacodes", "--web", "--model-display-name", "m" }, "--model-display-name requires -p/--print");
     try expectParseErrorContains(&.{ "metacodes", "serve", "--model-display-name", "m" }, "--model-display-name requires -p/--print");
     try expectParseOk(&.{ "metacodes", "-p", "hi", "--model-display-name", "m" });
 
     try expectParseErrorContains(&.{ "metacodes", "--process-plugin-dir", "p" }, "--process-plugin-dir requires -p/--print");
-    try expectParseErrorContains(&.{ "metacodes", "--web", "--process-plugin-dir", "p" }, "--process-plugin-dir requires -p/--print");
     try expectParseErrorContains(&.{ "metacodes", "serve", "--process-plugin-dir", "p" }, "--process-plugin-dir requires -p/--print");
     try expectParseOk(&.{ "metacodes", "-p", "hi", "--process-plugin-dir", "p" });
     try expectParseOk(&.{ "metacodes", "--dump-plugins", "--process-plugin-dir", "p" });
 
     try expectParseErrorContains(&.{ "metacodes", "--json" }, "--json requires -p/--print");
-    try expectParseErrorContains(&.{ "metacodes", "--web", "--json" }, "--json requires -p/--print");
     try expectParseErrorContains(&.{ "metacodes", "serve", "--json" }, "--json requires -p/--print");
     try expectParseOk(&.{ "metacodes", "-p", "hi", "--json" });
     try expectParseOk(&.{ "metacodes", "--resume-response", "{}", "--json" });
@@ -984,7 +961,7 @@ test "headless-only flags are rejected in non-headless modes and accepted in all
     try expectParseOk(&.{ "metacodes", "--check-providers", "--json" });
 }
 
-test "web and serve modes reject all 14 unforwarded run-policy gate flags" {
+test "serve mode rejects all 14 unforwarded run-policy gate flags" {
     const cases = [_]struct { flag: []const u8, args: []const [*:0]const u8 }{
         .{ .flag = "--host-check", .args = &.{ "--host-check", "true" } },
         .{ .flag = "--check-gate", .args = &.{"--check-gate"} },
@@ -1005,13 +982,11 @@ test "web and serve modes reject all 14 unforwarded run-policy gate flags" {
     defer arena.deinit();
     const a = arena.allocator();
     for (cases) |c| {
-        const expected = try std.fmt.allocPrint(a, "{s} is not supported in --web or serve mode", .{c.flag});
-        for ([_][*:0]const u8{ "--web", "serve" }) |mode| {
-            var argv: std.ArrayList([*:0]const u8) = .empty;
-            try argv.appendSlice(a, &.{ "metacodes", mode });
-            try argv.appendSlice(a, c.args);
-            try expectParseErrorContains(argv.items, expected);
-        }
+        const expected = try std.fmt.allocPrint(a, "{s} is not supported in serve mode", .{c.flag});
+        var argv: std.ArrayList([*:0]const u8) = .empty;
+        try argv.appendSlice(a, &.{ "metacodes", "serve" });
+        try argv.appendSlice(a, c.args);
+        try expectParseErrorContains(argv.items, expected);
     }
 }
 

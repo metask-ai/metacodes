@@ -1,5 +1,5 @@
 //! A message a web or daemon client submits to a session — `POST /message`
-//! (`--web`, `serve`), `POST /s/<id>/message` (`serve --sessions N`) and the
+//! (`serve`), `POST /s/<id>/message` (`serve --sessions N`) and the
 //! UDS `message` op — and the queue that carries it from the transport thread
 //! to the session's driver thread.
 //!

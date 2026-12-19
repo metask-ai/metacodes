@@ -248,9 +248,6 @@ pub const Config = struct {
     /// `--version`:打印 `metacodes <semver>` 到 stdout 后退出(parse 只置位,
     /// main 早退打印,保持 parseArgsForTest 可测)。
     show_version: bool = false,
-    /// `--web [port]`:起 web UI(HTTP+SSE)驱动 agent loop,不进 TUI REPL。
-    /// null = 不启用;0 = 内核分配端口(启动时打印真实端口)。
-    web_port: ?u16 = null,
     /// **U10-D:`serve [port]`**:daemon 模式(经 SessionRegistry+SessionHost 跑 session,SIGINT 优雅
     /// 关停)。当前单 session MVP(多 session /s/<id>/* = U10-C)。null=不启用;0=内核分配端口。
     serve_port: ?u16 = null,
@@ -266,7 +263,7 @@ pub const Config = struct {
     /// 并存)。非 null 即启用(强制走 serveMulti,即便 N=1)。POSIX only(Windows 走 web)。null=不启用。
     uds_path: ?[]const u8 = null,
     /// `--web-bind <addr>`, else `METACODES_WEB_BIND` (#253): the IP literal the
-    /// HTTP surface of `--web`/`serve` binds (port from `--web`/`serve`).
+    /// HTTP surface of `serve` binds (port from `serve`).
     /// null = 127.0.0.1. Parsed when read, so a bad value fails before startup;
     /// a non-loopback address needs `web_token` or `web_allow_unauth`.
     web_bind: ?std.Io.net.IpAddress = null,

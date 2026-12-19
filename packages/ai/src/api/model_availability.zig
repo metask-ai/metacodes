@@ -2,7 +2,7 @@
 //! takes: tier-name resolution, then the provider guard.
 //!
 //! One rule for every surface that switches a Session's model by name: the
-//! TUI and `--web`/`serve` (`SessionService.setModel`/`setTurnModel`, the
+//! TUI and `serve` (`SessionService.setModel`/`setTurnModel`, the
 //! REPL's `/model use`) and the library's `SessionHost` (#445). A tier name
 //! (`low`/`mid`/`high`, or `haiku`/`sonnet`/`opus`) resolves through the
 //! provider's tier table; a tier the table leaves unset stays the literal

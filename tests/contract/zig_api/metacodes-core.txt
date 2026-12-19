@@ -9611,7 +9611,6 @@ metacodes-core.types.Config.dump_prompt_sections: bool = false
 metacodes-core.types.Config.dump_plugins: bool = false
 metacodes-core.types.Config.check_providers: bool = false
 metacodes-core.types.Config.show_version: bool = false
-metacodes-core.types.Config.web_port: ?u16 = null
 metacodes-core.types.Config.serve_port: ?u16 = null
 metacodes-core.types.Config.serve_sessions: ?usize = null
 metacodes-core.types.Config.serve_max_sessions: ?usize = null
