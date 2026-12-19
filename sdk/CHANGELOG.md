@@ -82,6 +82,13 @@ empty `### Migration`.
 
 ### Fixed
 
+- A Session's PreToolUse hooks (loaded with `reload_hooks`) refuse the tool
+  call when the hook gives no complete verdict: it times out, the call's hooks
+  use up their shared time, its shell cannot be started, its output passes
+  4 KB and is cut off, or the Run is stopped while it runs. Before, the call
+  went ahead. `on_event` then receives a `notification` that names the hook
+  and the cause. A hook's time limit now starts when its command starts, so a
+  slow PowerShell start on Windows no longer uses it up.
 - A teammate a Zig `SessionHost` opens through `InheritLead` now takes its
   lead's `WebSearch` search backend with the lead's route (`Route.web_search`),
   so its searches go to that backend with the backend's model and key. A

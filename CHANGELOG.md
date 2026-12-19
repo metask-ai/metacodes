@@ -12,6 +12,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Security
 
+- **A PreToolUse hook that gives no complete verdict now blocks the tool call
+  instead of letting it run:** when the hook runs past its time limit, when
+  the call's hooks use up their shared time before it runs, when its shell
+  cannot be started, when its output passes 4 KB and is cut off, or when the
+  run is stopped while it runs, the call is refused as if the hook had
+  blocked it. A line on screen names the hook and the cause, such as
+  ``PreToolUse hook `./check.sh` timed out after 5 s; the tool call was
+  blocked``, so a slow hook can be given a larger `"timeout"`. Before, each
+  of these let the call through. Unlike Claude Code, a timed-out hook no
+  longer lets the call through; a hook that exits with a code other than 0
+  or 2 still does
+  ([doc/API.md](doc/API.md#pretooluse-hooks-that-give-no-complete-verdict)).
 - **`disableBypassPermissionsMode` turns `auto` off too, and so does a settings
   file that cannot be read or parsed:** `auto` has no classifier and runs what
   `bypassPermissions` runs, so before this `/mode auto` or `--permission auto`
@@ -50,6 +62,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **A hook's time limit now starts when its command starts, not when its
+  shell is launched:** on Windows the hook runs in PowerShell, whose start can
+  take several seconds on a busy machine, and that time counted against the
+  hook's 5 s limit. A hook that should have blocked a call with `exit 2` could
+  be stopped before it ran. The time before the shell starts the command now
+  counts only against the shared time of the call's hooks.
 - **`metacodes-tui` on Windows no longer drops symbols such as ★ that are
   typed or pasted:** the Windows console delivers a character that is not on
   the keyboard layout as an Alt code, which the TUI took for a released key
