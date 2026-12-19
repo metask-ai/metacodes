@@ -97,6 +97,13 @@ empty `### Migration`.
 
 ### Fixed
 
+- A Session's PreToolUse hooks (loaded with `reload_hooks`) refuse the tool
+  call when the hook gives no complete verdict: it times out, the call's hooks
+  use up their shared time, its shell cannot be started, its output passes
+  4 KB and is cut off, or the Run is stopped while it runs. Before, the call
+  went ahead. `on_event` then receives a `notification` that names the hook
+  and the cause. A hook's time limit now starts when its command starts, so a
+  slow PowerShell start on Windows no longer uses it up.
 - `auth.begin_login` with `method: "stored_session"` now returns `STATUS_OK`
   at once and fetches and keeps the gateway's model list once on a library
   thread when no listing is cached under `cache/models/` (renewing an expired

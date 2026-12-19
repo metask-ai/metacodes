@@ -12,6 +12,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Security
 
+- **A PreToolUse hook that gives no complete verdict now blocks the tool call
+  instead of letting it run:** when the hook runs past its time limit, when
+  the call's hooks use up their shared time before it runs, when its shell
+  cannot be started, when its output passes 4 KB and is cut off, or when the
+  run is stopped while it runs, the call is refused as if the hook had
+  blocked it. A line on screen names the hook and the cause, such as
+  ``PreToolUse hook `./check.sh` timed out after 5 s; the tool call was
+  blocked``, so a slow hook can be given a larger `"timeout"`. Before, each
+  of these let the call through. Unlike Claude Code, a timed-out hook no
+  longer lets the call through; a hook that exits with a code other than 0
+  or 2 still does
+  ([doc/API.md](doc/API.md#pretooluse-hooks-that-give-no-complete-verdict)).
 - **The text Ctrl+G hands to `$VISUAL`/`$EDITOR` no longer goes through a
   file anyone could prepare in advance:** `metacodes-tui` wrote the draft to
   `metacodes-edit-buffer-<pid>.txt` directly in `TMPDIR` (or `/tmp`),
@@ -105,6 +117,12 @@ status, compatibility boundaries, and entry points are defined by
   formal and project kernel SHA256 and timeout variables are read from the
   same environment block as the path variables
   ([#1603](https://github.com/metask-ai/metacodes/issues/1603)).
+- **A hook's time limit now starts when its command starts, not when its
+  shell is launched:** on Windows the hook runs in PowerShell, whose start can
+  take several seconds on a busy machine, and that time counted against the
+  hook's 5 s limit. A hook that should have blocked a call with `exit 2` could
+  be stopped before it ran. The time before the shell starts the command now
+  counts only against the shared time of the call's hooks.
 - **A stored Metask sign-in without a cached model list fetches the gateway
   listing instead of asking you to sign in again:** when `oauth/metask.json`
   exists with no cached listing under `cache/models/` (for example after
