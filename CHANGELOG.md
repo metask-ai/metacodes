@@ -50,6 +50,10 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`metacodes-tui` on Windows no longer drops symbols such as ★ that are
+  typed or pasted:** the Windows console delivers a character that is not on
+  the keyboard layout as an Alt code, which the TUI took for a released key
+  and ignored, so pasting `a★b` gave `ab`.
 - **A Messages address ending in `/v1` no longer sends requests to
   `/v1/v1/messages`:** `--base-url` on an Anthropic Messages channel (a
   built-in one such as `--provider deepseek --channel anthropic`, or Metask's),
@@ -68,6 +72,11 @@ status, compatibility boundaries, and entry points are defined by
   that delivers a paste as keys sent `col1col2`, because the Tab was taken
   for completion. It is now kept and sent as written, as with a bracketed
   paste. A Tab typed on its own still completes.
+- **File links in `metacodes-tui` name the host in an SSH session on
+  Windows too:** over SSH a path in a reply became a `file://` link with no
+  host on Windows, so a terminal on another machine opened its own file of
+  that name; the link now carries the computer's DNS host name, as it does on
+  macOS and Linux.
 - **A Skill call reads as the line you typed when `metacodes-tui` shows the
   conversation again:** after `/alpha-skill one two`, Ctrl+O and `/resume`
   or `--resume` showed the call as its `metask.skill-invocation/v1` JSON
@@ -261,6 +270,14 @@ status, compatibility boundaries, and entry points are defined by
   `/login`, `/status` or `/help`, and a Skill are still answered
   `CommandUnsupported`
   ([doc/WIRE_PROTOCOL.md](doc/WIRE_PROTOCOL.md#11-host-events)).
+- **A route whose base URL ends in another protocol's endpoint is refused:**
+  where a Session runs on AgentCore (the interactive CLI, `serve`,
+  `metacodes-tui`, `/model`), a `--base-url` or route that ends in
+  `/chat/completions`, `/responses` or `/messages` while the selected
+  protocol is another one, such as `--openai-protocol responses` with
+  `…/v1/chat/completions`, is refused with a message naming both protocols
+  instead of sending the request there. A base URL without an endpoint path
+  is used as before ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **`GET /` on `serve` answers with a page that lists the session's
   endpoints:** the single-session `serve` (and `--web`) used to answer with the
   bundled browser UI. It now answers `200` with a page that lists `/health`,
