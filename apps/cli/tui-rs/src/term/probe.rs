@@ -176,28 +176,13 @@ pub fn settle_for(round_trip: Option<Duration>) -> Duration {
 pub fn startup_text(typed: &[u8]) -> String {
     let text = String::from_utf8_lossy(typed);
     let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut rest: &str = &text;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
         match c {
-            '\x1b' => match chars.peek() {
-                Some('[') | Some('O') => {
-                    chars.next();
-                    while let Some(&n) = chars.peek() {
-                        chars.next();
-                        if ('@'..='~').contains(&n) && n != '[' {
-                            break;
-                        }
-                    }
-                }
-                Some('\r') | Some('\n') | None => {}
-                Some(_) => {
-                    chars.next();
-                }
-            },
+            '\x1b' => rest = &rest[escape_len(rest)..],
             '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
+                rest = rest.strip_prefix('\n').unwrap_or(rest);
                 out.push('\n');
             }
             '\n' | '\t' => out.push(c),
@@ -209,6 +194,20 @@ pub fn startup_text(typed: &[u8]) -> String {
         }
     }
     out
+}
+
+fn escape_len(after_escape: &str) -> usize {
+    let closed = crate::composer::paste::closed_sequence_len(after_escape);
+    if closed > 0 {
+        return closed;
+    }
+    let mut next = after_escape.chars();
+    match (next.next(), next.next()) {
+        (None | Some('\r' | '\n' | '[' | ']'), _) => 0,
+        (Some('O'), Some(key @ '\x40'..='\x7e')) => 1 + key.len_utf8(),
+        (Some('O'), _) => 0,
+        (Some(c), _) => c.len_utf8(),
+    }
 }
 
 #[cfg(unix)]

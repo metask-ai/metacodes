@@ -1404,6 +1404,29 @@ fn a_bracketed_paste_keeps_no_escape_character_or_sequence() {
 }
 
 #[test]
+fn an_unclosed_escape_sequence_in_a_paste_drops_only_the_escape() {
+    use metacodes_tui::composer::paste::without_escapes;
+    let cases = [
+        ("hello \x1b[31\nworld", "hello [31\nworld"),
+        ("hello \x1b[31中文的段落\n后面", "hello [31中文的段落\n后面"),
+        (
+            "hello \x1b]0;broken\nline2\nline3",
+            "hello ]0;broken\nline2\nline3",
+        ),
+        ("tail \x1b[12", "tail [12"),
+        ("tail \x1b]2;title", "tail ]2;title"),
+        ("a \x1b]0;x\x1bb c", "a ]0;xb c"),
+        ("\x1b[1;31mred\x1b[0m \x1b]0;t\x1b\\ok", "red ok"),
+    ];
+    for (pasted, kept) in cases {
+        assert_eq!(without_escapes(pasted.to_string()), kept, "{pasted:?}");
+    }
+    let mut d = driver("");
+    d.event(Event::Paste("hello \x1b[31\nworld".into()));
+    assert_eq!(d.state.composer.text(), "hello [31\nworld");
+}
+
+#[test]
 fn a_large_bracketed_paste_with_esc_cr_is_stored_without_the_escape() {
     let root = tempfile::tempdir().unwrap();
     let mut d = driver("");

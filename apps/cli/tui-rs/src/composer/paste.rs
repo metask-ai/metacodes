@@ -28,37 +28,45 @@ pub fn without_escapes(text: String) -> String {
         return text;
     }
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            out.push(c);
-            continue;
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find('\x1b') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        rest = &after[closed_sequence_len(after)..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn closed_sequence_len(after_escape: &str) -> usize {
+    closed_csi_len(after_escape)
+        .or_else(|| closed_osc_len(after_escape))
+        .unwrap_or(0)
+}
+
+fn closed_csi_len(after_escape: &str) -> Option<usize> {
+    let body = after_escape.strip_prefix('[')?;
+    for (at, c) in body.char_indices() {
+        match c {
+            '\x20'..='\x3f' => {}
+            '\x40'..='\x7e' => return Some(1 + at + 1),
+            _ => return None,
         }
-        match chars.peek() {
-            Some('[') => {
-                chars.next();
-                for n in chars.by_ref() {
-                    if ('\x40'..='\x7e').contains(&n) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                while let Some(n) = chars.next() {
-                    if n == '\x07' {
-                        break;
-                    }
-                    if n == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
+    }
+    None
+}
+
+fn closed_osc_len(after_escape: &str) -> Option<usize> {
+    let body = after_escape.strip_prefix(']')?;
+    for (at, c) in body.char_indices() {
+        match c {
+            '\x07' => return Some(1 + at + 1),
+            '\x1b' => return body[at + 1..].starts_with('\\').then_some(1 + at + 2),
+            '\r' | '\n' => return None,
             _ => {}
         }
     }
-    out
+    None
 }
 
 pub fn is_large(text: &str) -> bool {
