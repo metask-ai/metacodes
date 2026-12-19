@@ -136,6 +136,7 @@ JOB_LEGS = {
     "gates-macos-result": GATE_LEGS,
     "gates-windows-result": GATE_LEGS,
     "cli-pty": ("product",),
+    "cli-pty-windows": ("product",),
     "sdk-bindings": ("sdk",),
     "sdk-bindings-macos": ("sdk",),
     "sdk-bindings-macos-result": ("sdk",),

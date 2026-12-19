@@ -1327,6 +1327,59 @@ jobs:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-${{ github.run_id }}-${{ github.run_attempt }}
 
+  cli-pty-windows:
+    name: CLI PTY (Windows)
+    timeout-minutes: 30
+    runs-on: windows-latest
+    needs: [release-fast-path, scope]
+    if: ${{ !cancelled() }}
+    env:
+      FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
+      PRODUCT: ${{ needs.scope.outputs.product }}
+    steps:
+      - name: Release fast path
+        env:
+          REASON: ${{ needs.release-fast-path.outputs.reason }}
+        run: echo "$REASON"
+      - name: Change scope
+        env:
+          REASON: ${{ needs.scope.outputs.reason }}
+        run: echo "$REASON"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+      - name: Normalize line endings of the checkout
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        shell: cmd
+        run: |
+          git config core.autocrlf false && git rm -q --cached -r . && git reset -q --hard
+          git ls-files --eol | findstr /R "w/crlf w/mixed" && exit /b 1
+          exit /b 0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Restore the Zig cache main saved
+        if: env.WARM_CACHE != 'true' && env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
+      - name: CLI cases on a pseudo console (ConPTY)
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        shell: cmd
+        run: |
+          python -m pip install pywinpty==3.0.5 || exit /b 1
+          zig build dev runner test:harness -Dtarget=x86_64-windows-gnu || exit /b 1
+          python tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug.exe
+      - name: Save the Zig cache for pull requests
+        if: env.WARM_CACHE == 'true' && env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-${{ github.run_id }}-${{ github.run_attempt }}
+
   # Four hosted legs: the three parts of the repository-wide suite, and the
   # release unit with the Windows script suites. Each step reads its leg's
   # flag, as in `gates-linux`. Like the hosted macOS legs they run unless the
@@ -1923,7 +1976,7 @@ jobs:
     name: Full PR evidence
     # macOS and Windows through their result jobs: the pool job or the hosted
     # legs, wherever the gates ran (§6).
-    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, cli-pty, sdk-bindings, sdk-bindings-macos-result, tui-rs-linux]
+    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, cli-pty, cli-pty-windows, sdk-bindings, sdk-bindings-macos-result, tui-rs-linux]
     if: ${{ always() && github.event_name == 'pull_request' && needs.scope.outputs.scope == 'full' && needs.release-fast-path.outputs.fast == 'false' }}
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -1931,7 +1984,7 @@ jobs:
       - name: Every full-suite job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: echo "$NEEDS" | jq -e 'length == 9 and all(.[]; .result == "success")' > /dev/null
+        run: echo "$NEEDS" | jq -e 'length == 10 and all(.[]; .result == "success")' > /dev/null
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2

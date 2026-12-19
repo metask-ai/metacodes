@@ -65,7 +65,8 @@ NIGHTLY_ONLY = "${{ github.event_name == 'schedule' || github.event_name == 'wor
 # The jobs that do the work, one runner per leg or shard (doc/CI_DESIGN.md §4),
 # and the switch each one's steps read.
 LEG_JOBS = (("gates-linux", "SUITES"), ("gates-macos", "SUITES"), ("gates-macos-vm", "SUITES"),
-            ("windows-gates", "SUITES"), ("windows-gates-vm", "SUITES"), ("cli-pty", "PRODUCT"))
+            ("windows-gates", "SUITES"), ("windows-gates-vm", "SUITES"), ("cli-pty", "PRODUCT"),
+            ("cli-pty-windows", "PRODUCT"))
 # The checks the `Protect main` ruleset requires, and the job whose legs each
 # one reports. Gates (macOS) and Gates (Windows)
 # report where the gates ran, a pool or the hosted legs: test_ci_pool_plan.py.
@@ -1418,7 +1419,7 @@ class WorkflowTest(unittest.TestCase):
         job = self.jobs["full-pr-evidence"]
         # macOS and Windows through their result jobs: a pool job or the hosted legs.
         self.assertEqual(set(job["needs"]), {"release-fast-path", "scope", "gates-linux-result", "gates-macos-result",
-                                            "gates-windows-result", "cli-pty", "sdk-bindings",
+                                            "gates-windows-result", "cli-pty", "cli-pty-windows", "sdk-bindings",
                                             "sdk-bindings-macos-result", "tui-rs-linux"})
         self.assertIn(f"length == {len(job['needs'])} and", job["steps"][0]["run"])
         self.assertIn("needs.scope.outputs.scope == 'full'", job["if"])
@@ -1576,7 +1577,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertTrue(runs_on(notices, "macOS"))
 
     def test_every_other_step_of_a_leg_fails_open(self) -> None:
-        for job, var in (("windows-gates", "SUITES"), ("cli-pty", "PRODUCT")):
+        for job, var in (("windows-gates", "SUITES"), ("cli-pty", "PRODUCT"), ("cli-pty-windows", "PRODUCT")):
             for step in self.jobs[job]["steps"]:
                 label = step_label(step)
                 if label in ECHO_STEPS:
@@ -1714,6 +1715,15 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("zig build dev runner test:harness", run)
         self.assertIn(f"python3 {ci_scope.CLI_PTY_RUNNER} --bin zig-out/bin/metacodes-debug", run)
         self.assertEqual(ci_scope.JOB_LEGS["cli-pty"], ("product",))
+        windows = self.jobs["cli-pty-windows"]
+        self.assertEqual(windows["name"], "CLI PTY (Windows)")
+        self.assertEqual(windows["runs-on"], "windows-latest")
+        self.assertEqual(windows["if"], "${{ !cancelled() }}")
+        conpty = next(step for step in windows["steps"] if step.get("name") == "CLI cases on a pseudo console (ConPTY)")["run"]
+        self.assertIn("pywinpty==", conpty)
+        self.assertIn("zig build dev runner test:harness -Dtarget=x86_64-windows-gnu", conpty)
+        self.assertIn(f"python {ci_scope.CLI_PTY_RUNNER} --bin zig-out/bin/metacodes-debug.exe", conpty)
+        self.assertEqual(ci_scope.JOB_LEGS["cli-pty-windows"], ("product",))
         self.assertFalse((ROOT / "tests" / "tty").exists())
         for job in self.jobs.values():
             self.assertNotIn("tests/tty/", json.dumps(job))

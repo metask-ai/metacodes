@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 
-from pty_cli import IS_WINDOWS, SkipTest, case_tmpdir, cli, cli_leaving_input, isolated_env
+from pty_cli import IS_WINDOWS, SkipTest, case_tmpdir, cli, cli_leaving_input, isolated_env, screen_text
 
 QUESTION = "Shift+Enter does not insert a newline in Cursor yet."
 CHOICE = "Choice [1]:"
@@ -28,8 +28,6 @@ EXE = ".exe" if IS_WINDOWS else ""
 
 class Cursor:
     def __init__(self, bin_path):
-        if IS_WINDOWS:
-            raise SkipTest("the launcher's question is answered over a POSIX pty here")
         self.home = case_tmpdir("cc-cli-offer-home-")
         self.data = case_tmpdir("cc-cli-offer-data-")
         self.cwd = case_tmpdir("cc-cli-offer-cwd-")
@@ -48,8 +46,10 @@ class Cursor:
     def env(self, extra=None):
         env = {**dict.fromkeys(UNSET), "TERM_PROGRAM": "vscode", "CURSOR_TRACE_ID": "tty", "VSCODE_APPDATA": self.data,
                "HOME": self.home, "METACODES_HOME": self.state, "METACODES_NO_UPDATE_CHECK": "1",
-               "METACODES_JEV_URL": "off", "TERM": "xterm-256color", "METACODES_TUI_STUB_LOG": self.log,
+               "METACODES_JEV_URL": "off", "METACODES_TUI_STUB_LOG": self.log,
                "METACODES_TUI_STUB_NEWLINE": "1", "METACODES_TUI_STUB_EXIT": "0"}
+        if not IS_WINDOWS:
+            env["TERM"] = "xterm-256color"
         env.update(extra or {})
         return isolated_env(None, env)
 
@@ -61,12 +61,12 @@ class Cursor:
         self._fresh_log()
         code, out = cli(self.launcher, list(args), self.env(extra), list(answers), cwd=self.cwd, size=SIZE,
                         hang_up_on=hang_up_on)
-        return code, out.decode("utf-8", "replace")
+        return code, _said(out)
 
     def start_leaving_input(self, answers):
         self._fresh_log()
         code, out, left = cli_leaving_input(self.launcher, [], self.env(), list(answers), cwd=self.cwd, size=SIZE)
-        return code, out.decode("utf-8", "replace"), left
+        return code, _said(out), left
 
     def handed(self):
         if not os.path.exists(self.log):
@@ -88,6 +88,12 @@ class Cursor:
 
     def untouched(self):
         return not os.path.exists(os.path.join(self.state, "terminal-setup")) and not os.path.exists(self.keybindings)
+
+
+def _said(out):
+    if IS_WINDOWS:
+        return screen_text(out, *SIZE)
+    return out.decode("utf-8", "replace")
 
 
 def _assert_not_asked(said, what):
@@ -112,7 +118,7 @@ def _assert_asked_then_set_up(cursor, code, said, left):
     answer = cursor.answer()
     assert answer and answer["answer"] == "yes" and answer["asked"] == 1, f"offer.json should record yes: {answer!r}"
     _assert_handed(cursor, "after the answer", "shift-enter ")
-    assert left == 0, f"the answer left {left} bytes of input for the interface"
+    assert left in (0, None), f"the answer left {left} bytes of input for the interface"
 
 
 def _assert_quiet_start(cursor, what):
@@ -140,7 +146,7 @@ def test_answer_3_changes_nothing_records_never_and_is_not_asked_again(bin_path)
     code, said, left = cursor.start_leaving_input([(CHOICE, "3\r")])
     assert code == 0, f"exit {code}:\n{said}"
     assert QUESTION in said and "not asking again" in said, said
-    assert left == 0, f"the answer left {left} bytes of input for the interface"
+    assert left in (0, None), f"the answer left {left} bytes of input for the interface"
     handed = _assert_handed(cursor, "after answer 3")
     assert f" newline={UNBOUND_KEY}" in handed and "newline=shift-enter" not in handed, \
         f"without the binding the interface is handed {UNBOUND_KEY}: {handed!r}"
@@ -157,7 +163,7 @@ def test_answer_2_is_asked_once_more_and_then_no_more(bin_path):
         code, said, left = cursor.start_leaving_input([(CHOICE, "2\r")])
         assert code == 0, f"start {asked}: exit {code}:\n{said}"
         assert QUESTION in said, f"start {asked} should ask:\n{said}"
-        assert left == 0, f"start {asked}: the answer left {left} bytes of input for the interface"
+        assert left in (0, None), f"start {asked}: the answer left {left} bytes of input for the interface"
         _assert_handed(cursor, f"start {asked}")
         assert "Done." not in said and "not asking again" not in said, said
         answer = cursor.answer()
@@ -183,7 +189,7 @@ def test_a_setup_that_is_refused_says_why_and_is_not_asked_again(bin_path):
     code, said, left = cursor.start_leaving_input([(CHOICE, "1\r")])
     assert code == 0, f"exit {code}:\n{said}"
     assert QUESTION in said and "Left unchanged." in said, said
-    assert left == 0, f"the answer left {left} bytes of input for the interface"
+    assert left in (0, None), f"the answer left {left} bytes of input for the interface"
     _assert_handed(cursor, "after a refused setup")
     assert DONE not in said, said
     with open(cursor.keybindings, encoding="utf-8") as f:
@@ -213,6 +219,8 @@ def test_sessions_that_are_not_asked_start_as_they_do_with_the_question_switched
 
 
 def test_a_dumb_terminal_is_not_asked(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("TERM names nothing on a Windows console")
     cursor = Cursor(bin_path)
     dumb = {"TERM": "dumb", "FORCE_COLOR": None}
     code, said = cursor.start(extra=dumb)
@@ -307,6 +315,8 @@ def _with_one_pipe(cursor, piped_fd):
 
 
 def test_one_standard_stream_that_is_not_a_terminal_is_enough_not_to_ask(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("needs a POSIX pty beside the pipe")
     for piped_fd, name in ((0, "stdin"), (1, "stdout"), (2, "stderr")):
         cursor = Cursor(bin_path)
         said = _with_one_pipe(cursor, piped_fd)

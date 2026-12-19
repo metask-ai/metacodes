@@ -1,5 +1,6 @@
 import atexit
 import os
+import re
 import select
 import shutil
 import signal
@@ -14,6 +15,7 @@ if not IS_WINDOWS:
     import termios
 
 WAIT_S = 20
+SUPPORT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "apps", "cli", "tui-rs", "tests", "support")
 CHILD_EXEC_FAILED = 127
 CHILD_DRAIN_S = 0.5
 
@@ -214,10 +216,115 @@ def _drive(bin_path, args, env, answers, timeout, before_exec, cwd, size, hang_u
     return os.waitstatus_to_exitcode(status), out, left
 
 
+KEEPALIVE = b"0011Ignore"
+CONSOLE_STOP_S = 15.0
+ANSI = re.compile(rb"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78]")
+
+
+class _KeepaliveFilter:
+    def __init__(self):
+        self._carry = b""
+
+    def feed(self, data):
+        buf = (self._carry + data).replace(KEEPALIVE, b"")
+        self._carry = b""
+        for k in range(min(len(KEEPALIVE) - 1, len(buf)), 0, -1):
+            if buf.endswith(KEEPALIVE[:k]):
+                self._carry = buf[-k:]
+                buf = buf[:-k]
+                break
+        return buf
+
+    def flush(self):
+        carry, self._carry = self._carry, b""
+        return carry
+
+
+def _seen(marker, out):
+    return marker.encode() in out or marker.encode() in ANSI.sub(b"", out)
+
+
+def _stop_console(proc):
+    try:
+        if proc.terminate(force=True):
+            return
+        deadline = time.monotonic() + CONSOLE_STOP_S
+        while proc.isalive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _drive_console(bin_path, args, env, answers, timeout, cwd, size, hang_up_on):
+    from winpty.ptyprocess import PtyProcess
+
+    rows, cols = size or (24, 80)
+    proc = PtyProcess.spawn([bin_path] + list(args), cwd=cwd or None, env=env, dimensions=(rows, cols))
+    sock = proc.fileobj
+    keepalive = _KeepaliveFilter()
+    out = b""
+    pending = list(answers)
+    deadline = time.monotonic() + timeout
+    killed = False
+    hung_up = False
+    try:
+        while proc.isalive():
+            if time.monotonic() >= deadline:
+                killed = True
+                break
+            if hang_up_on is not None and not hung_up and _seen(hang_up_on, out):
+                hung_up = True
+                _stop_console(proc)
+                continue
+            if pending and _seen(pending[0][0], out):
+                reply = pending.pop(0)[1]
+                proc.write(reply(out) if callable(reply) else reply)
+            ready, _, _ = select.select([sock], [], [], 0.1)
+            if not ready:
+                continue
+            try:
+                data = sock.recv(8192)
+            except OSError:
+                data = b""
+            if data:
+                out += keepalive.feed(data)
+        while True:
+            ready, _, _ = select.select([sock], [], [], 0.5)
+            if not ready:
+                break
+            try:
+                data = sock.recv(8192)
+            except OSError:
+                break
+            if not data:
+                break
+            out += keepalive.feed(data)
+        out += keepalive.flush()
+    finally:
+        if proc.isalive():
+            _stop_console(proc)
+    if killed:
+        raise AssertionError(f"still running after {timeout}s, killed: {args}\n{out.decode('utf-8', 'replace')}")
+    return proc.exitstatus if proc.exitstatus is not None else -1, out, None
+
+
 def cli(bin_path, args, env, answers, timeout=WAIT_S, before_exec=None, cwd=None, size=None, hang_up_on=None):
+    if IS_WINDOWS:
+        code, out, _ = _drive_console(bin_path, args, env, answers, timeout, cwd, size, hang_up_on)
+        return code, out
     code, out, _ = _drive(bin_path, args, env, answers, timeout, before_exec, cwd, size, hang_up_on, False)
     return code, out
 
 
 def cli_leaving_input(bin_path, args, env, answers, timeout=WAIT_S, cwd=None, size=None):
+    if IS_WINDOWS:
+        return _drive_console(bin_path, args, env, answers, timeout, cwd, size, None)
     return _drive(bin_path, args, env, answers, timeout, None, cwd, size, None, True)
+
+
+def screen_text(raw, rows, cols):
+    sys.path.insert(0, SUPPORT)
+    from screen import Screen
+    sc = Screen(rows, cols)
+    sc.feed(raw)
+    return "\n".join(sc.line_text(r) for r in range(sc.rows))

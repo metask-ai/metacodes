@@ -9,7 +9,7 @@ import threading
 import time
 import zipfile
 
-from pty_cli import IS_WINDOWS, SkipTest, case_tmpdir, cli, isolated_env
+from pty_cli import IS_WINDOWS, case_tmpdir, cli, isolated_env, screen_text
 
 EXE = ".exe" if IS_WINDOWS else ""
 
@@ -25,8 +25,6 @@ def _install_with_stub(bin_path):
 
 
 def test_reproduce_restores_a_reported_session_and_hands_it_to_the_interface(bin_path):
-    if IS_WINDOWS:
-        raise SkipTest("the hand-over is driven over a POSIX pty here")
     state = case_tmpdir("cc-cli-feedback-repro-")
     project = case_tmpdir("cc-cli-feedback-project-")
     bundle = os.path.join(state, "FB-TEST-REPRO.zip")
@@ -61,8 +59,8 @@ def test_reproduce_restores_a_reported_session_and_hands_it_to_the_interface(bin
         "TMPDIR": handoff, "TEMP": handoff, "TMP": handoff,
         "METACODES_TUI_STUB_LOG": log, "METACODES_TUI_STUB_EXIT": "0", "METACODES_TUI": None,
     })
-    code, out = cli(launcher, ["feedback", "reproduce", bundle], handed, [], cwd=project)
-    text = out.decode("utf-8", "replace")
+    code, out = cli(launcher, ["feedback", "reproduce", bundle], handed, [], cwd=project, size=(40, 200))
+    text = screen_text(out, 40, 200) if IS_WINDOWS else out.decode("utf-8", "replace")
     assert code == 0, f"exit {code}:\n{text}"
     assert "Resuming with the reported model reported-model (switch with /model)" in text, text
     with open(log, encoding="utf-8") as f:

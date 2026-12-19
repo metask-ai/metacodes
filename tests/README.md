@@ -10,7 +10,7 @@
 | L3 集成 | `tests/integration/*.zig`(真 fs、真子进程、真本地 TinyKG) | 同上,或 `zig build test:integration-monolithic` 单进程对照 | tmp 目录 + bundled TinyKG |
 | L4 合约/门禁 | AgentCore ABI、TinyKG 边界、eval 框架、平台层 | `zig build agentcore:test` / `test:tinykg-binary` / `test:eval` / `test:platform` | 见下 |
 | 契约快照 | `tests/contract/`:对外承诺的字节(见下方"契约快照") | `zig build test:contract` | 已安装的 CLI + 回放 mock provider,全部离线 |
-| CLI PTY | `tests/cli_pty/`:在伪终端里跑 CLI 子命令、启动器和 `-p` | `python3 tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug`(先 `zig build dev runner test:harness`) | 本地 mock,全部离线;CI 的 `CLI PTY (Linux)` |
+| CLI PTY | `tests/cli_pty/`:在伪终端里跑 CLI 子命令、启动器和 `-p` | `python3 tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug`(先 `zig build dev runner test:harness`) | 本地 mock,全部离线;CI 的 `CLI PTY (Linux)` 和 `CLI PTY (Windows)`(ConPTY,需要 pywinpty) |
 | L5 E2E(可选) | `tests/e2e/` 真模型/真终端 | `tests/e2e/run_e2e.sh` | 真实 API key,不进默认 CI |
 
 各命令的分片方式与参数见下方"常用命令"。

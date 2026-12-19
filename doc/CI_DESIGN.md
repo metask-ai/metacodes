@@ -14,8 +14,9 @@ fallback (§6).
 
 The `Protect main` ruleset requires `Gates (Linux)`, `Gates (macOS)` and
 `Gates (Windows)`. Each is a result job over that platform's legs (§4).
-`CLI PTY (Linux)` (`cli-pty`, below) always starts and reports under its own
-name, so it can be required without a result job. The workflow starts on every PR. The scope
+`CLI PTY (Linux)` (`cli-pty`) and `CLI PTY (Windows)` (`cli-pty-windows`)
+always start and report under their own names, so they can be required
+without a result job; only the Linux one is. The workflow starts on every PR. The scope
 decision can skip a test matrix before runner allocation. Each required result
 job has a fixed name and runs under `always()` to verify which jobs succeeded
 or skipped. A workflow-level path filter would leave required checks pending
@@ -577,6 +578,7 @@ over its platform's share:
 | `windows-gates` | `units`, `integration`, `product`, `release` | One flag each |
 | `windows-gates-vm` | `all`, on a pool VM (§6) | Every flag of the `windows-gates` legs in one job |
 | `cli-pty` | one | Every case of `tests/cli_pty`, on Linux |
+| `cli-pty-windows` | one | Every case of `tests/cli_pty` under ConPTY (pywinpty); cases that need a POSIX pty skip there |
 
 The Rust TUI's checks are not a leg of this table. They are the `TUI (Rust,
 …)` jobs, one per platform, each running the whole Cargo check against the
@@ -726,7 +728,7 @@ What it costs:
   only setup ones.
 - **Cache lines.** Each gate leg keeps its own Zig cache line
   (`gates-<leg>`, §5), since each builds a different share of the graph. The
-  CLI PTY job keeps one of its own (`cli-pty`).
+  CLI PTY jobs keep one of their own per platform (`cli-pty`).
 - **Build runner jobs.** The suite steps pass `-j$ZIG_BUILD_JOBS`: 8 on the
   four-core Linux and Windows runners, 6 on the three-core macOS one, whose
   7 GB cannot hold more overlapping LLVM builds. The build runner runs that
