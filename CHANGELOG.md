@@ -279,6 +279,18 @@ status, compatibility boundaries, and entry points are defined by
   Skills (Chinese names included) and a lone `/` work as before, and without
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
+- **`serve` sends a `/` line that names no command or Skill to the model, as
+  `metacodes-tui` does:** `POST /command` (and the daemon's command op) with
+  `/vim`, `/theme`, `/kg`, `/cost` or any other name `metacodes-tui` does not
+  register used to be answered `CommandUnsupported` and run nothing. The line
+  now goes to the model exactly as typed, and its `command_result` has
+  `"ok":true` and the TUI's note as `message`: `/<name> is not a registered
+  command or skill, so it was sent as a message.` A line whose name is not a
+  command name, such as `/usr/local/bin/tool`, is plain text, answered like a
+  prompt. A command `metacodes-tui` registers that `serve` cannot run, such as
+  `/login`, `/status` or `/help`, and a Skill are still answered
+  `CommandUnsupported`
+  ([doc/WIRE_PROTOCOL.md](doc/WIRE_PROTOCOL.md#11-host-events)).
 - **A route whose base URL ends in another protocol's endpoint is refused:**
   where a Session runs on AgentCore (the interactive CLI, `serve`,
   `metacodes-tui`, `/model`), a `--base-url` or route that ends in
@@ -321,8 +333,8 @@ status, compatibility boundaries, and entry points are defined by
   one startup notice that names the file; when it held `mono`, the notice
   says to start with `--no-theme` or set `NO_COLOR=1`, which still turn the
   colors off. A typed `/theme` goes to the model as typed, with the note for
-  a line that names no command. The web and daemon interfaces answer
-  `/theme` as unsupported, as they answer `/vim`, and save nothing
+  a line that names no command. `serve` sends it to the model the same way
+  and saves nothing
   ([doc/API.md](doc/API.md#cli-surface)).
 - **`metacodes-tui` has no `/kg` command:** a typed `/kg` goes to the model
   as typed, with the same note. The KG tools the model uses and

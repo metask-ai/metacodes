@@ -526,11 +526,15 @@ uses the same session interface with its terminal input queue.
   prompt and `!cmd` submission; `/mode` alone reports the mode in force and
   changes nothing. Web/daemon reach them via `POST /command`
   (queued to the driver thread; result arrives as a `command_result` journal
-  event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`, …) are terminal-rendered; web/daemon report them as unsupported.
-  There is no vim editing mode: `/vim` is not a verb, so web/daemon answer it
-  as an unsupported command (`CommandUnsupported`) and change nothing.
-  `/theme` is answered the same way and saves no theme: the colors of a
-  terminal interface follow its background.
+  event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`, …) are terminal-rendered; web/daemon report them as unsupported (`CommandUnsupported`), and so is a Skill.
+  A line whose name `metacodes-tui` does not register and no Skill has
+  (`/vim`, `/theme`, `/kg`, `/cost`, a typo) goes to the model as typed, as
+  in the TUI: its `command_result` is `ok`, names it, and has the TUI's note
+  as `message` (`/vim is not a registered command or skill, so it was sent as
+  a message.`). A line whose name is not a command name
+  (`/usr/local/bin/tool`) is a plain prompt. There is no vim editing mode, and
+  `/theme` saves no theme: the colors of a terminal interface follow its
+  background.
   `/add-dir` takes an existing directory (a relative path is read from the
   session's working directory) and records its absolute path; a missing path
   or a file is refused with `FileNotFound` or `NotDir`.
