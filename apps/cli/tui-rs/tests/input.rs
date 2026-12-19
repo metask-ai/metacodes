@@ -1481,6 +1481,7 @@ fn an_escape_character_inside_a_burst_of_key_events_never_reaches_the_draft() {
     }
     settle_burst(&mut d);
     assert_eq!(d.state.composer.text(), "firstred \nsecond");
+    assert!(d.kernel.inputs.is_empty());
     d.event(key(KeyCode::Enter));
     assert_eq!(d.kernel.inputs, vec!["firstred \nsecond".to_string()]);
 }
