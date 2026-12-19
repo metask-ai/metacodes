@@ -1587,8 +1587,16 @@ const ToolAdmission = struct {
                     },
                 }
             }
-            if (pre.decision == .block) {
+            if (pre.decision() == .block) {
                 log.warnId("permission", rid, "PreToolUse hook blocked tool={s}", .{tu.name});
+                switch (pre.outcome) {
+                    .lost => |lost| {
+                        const notice = try std.fmt.allocPrint(allocator, "{f}", .{lost});
+                        defer allocator.free(notice);
+                        backend.emitEvent(sess, .{ .notification = .{ .message = notice } });
+                    },
+                    .proceed, .block => {},
+                }
                 backend.emitEvent(sess, .{ .policy_decision = .{
                     .trace_id = trace_id,
                     .depth = depth,

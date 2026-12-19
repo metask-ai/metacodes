@@ -23,7 +23,7 @@
 //! **PreToolUse**(工具执行前,匹配 matcher 的 hook 被 spawn):
 //!   - stdin 喂 `{"hook_event_name":"PreToolUse","tool_name","tool_input"}`(一行 JSON)
 //!   - 决策:exit 2 → block;stdout `{"decision":"block"|"deny"}` 或 `{"permissionDecision":"deny"}` → block
-//!     (按字段值精确判,不扫全文子串);其它/exit≠0,2 → proceed(非阻塞,进后续权限链)
+//!     (按字段值精确判,不扫全文子串);其它/exit≠0,2 → proceed(非阻塞,进后续权限链);没拿到完整裁决(超时、总预算耗尽、shell 起不来、输出超 4KB 被截断、被中止)→ block(Claude Code 超时放行,这里不放行)
 //!   - 改写:stdout `{"updatedInput":{...}}` → 用它替换工具输入(链式,多 hook 后者覆盖前者)
 //!
 //! **PostToolUse**(工具执行后,仅真跑过的工具):
@@ -34,7 +34,7 @@
 //! 决策接入:PreToolUse block 走 agent_loop 6a(权限链最前,deny-first)。
 //!
 //! 安全:hook 是用户配置的本地命令,运行时信任(同 settings)。
-//! **超时**:每个 hook stdout 读 poll 有界 HOOK_TIMEOUT_MS(5s),超时 killpg 整组 + 当非阻塞错误放行。
+//! **超时**:每个 hook stdout 读 poll 有界 HOOK_TIMEOUT_MS(5s),从 hook 命令开始运行时计时(不含 shell 启动),超时 killpg 整组:PreToolUse 拦下这次调用,其它事件当非阻塞错误。
 //! 单条命令可写 `"timeout": <秒>`(对齐 Claude Code,上限 MAX_HOOK_TIMEOUT_S)覆盖 5s;事件总预算随之放宽为
 //! max(HOOK_TOTAL_BUDGET_MS, Σ 本事件各命令超时)——跑测试套件的 Stop hook 才跑得完。
 //!
@@ -48,18 +48,19 @@
 //! 不会报错,只会永不触发,所以要在作者看得见的地方说出来:`/hooks` 列出,启动横幅与 `/doctor` 计数。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const process = @import("platform").process;
 const shell_mod = @import("../core/shell.zig");
 const log = @import("metacodes-base").util.log;
 const util_json = @import("metacodes-base").util.json;
 const util_time = @import("metacodes-base").util.time;
 
-/// hook 子进程超时(ms)。超时 → killpg + 当作非阻塞错误(proceed)。防挂死 agent loop。
+/// hook 子进程超时(ms)。超时 → killpg;PreToolUse 按 block,其它事件当非阻塞错误。防挂死 agent loop。
 const HOOK_TIMEOUT_MS: i64 = 5000;
 
 /// 单次 hook 事件(一条工具/一个生命周期点)的**总预算**:N 个匹配 hook 串行跑,无总预算时
-/// 最坏 5N 秒钉死 agent_loop 主线程。预算耗尽 → 剩余 hook 跳过 + warn(与单 hook 超时同款
-/// fail-open 语义;已产出的 block/updatedInput 保留)。
+/// 最坏 5N 秒钉死 agent_loop 主线程。预算耗尽 → 剩余 hook 跳过 + warn(PreToolUse 按 block;
+/// 已产出的 block/updatedInput 保留)。
 const HOOK_TOTAL_BUDGET_MS: i64 = 15_000;
 
 /// 单条命令 `"timeout"`(秒)的上限:再长的 hook 应改成异步/后台,而不是钉住 agent loop。
@@ -78,8 +79,14 @@ const AbortBridge = struct {
     }
 };
 
+const HookLimit = union(enum) {
+    until_exit,
+    after_start: struct { run_ms: i64, start_within_ms: i64 },
+};
+
 /// 事件级预算:deadline 制。remaining()<=0 时调用方跳过剩余 hook。
-const Budget = struct {
+const Budget = union(enum) {
+    until_exit,
     deadline_ms: i64,
     fn start() Budget {
         return .{ .deadline_ms = util_time.nowMs() + HOOK_TOTAL_BUDGET_MS };
@@ -94,10 +101,16 @@ const Budget = struct {
         }
         return .{ .deadline_ms = util_time.nowMs() + @max(HOOK_TOTAL_BUDGET_MS, total) };
     }
-    /// 单 hook 可用超时 = min(该命令上限, 预算余量)。<=0 = 预算耗尽。
-    fn perHookTimeoutMs(self: *const Budget, command_timeout_ms: i64) i64 {
-        const remaining = self.deadline_ms - util_time.nowMs();
-        return @min(command_timeout_ms, remaining);
+    /// 单 hook 可用超时 = min(该命令上限, 预算余量)。null = 预算耗尽。
+    fn hookLimit(self: *const Budget, command_timeout_ms: i64) ?HookLimit {
+        return switch (self.*) {
+            .until_exit => .until_exit,
+            .deadline_ms => |deadline| {
+                const remaining = deadline - util_time.nowMs();
+                if (remaining <= 0) return null;
+                return .{ .after_start = .{ .run_ms = @min(command_timeout_ms, remaining), .start_within_ms = remaining } };
+            },
+        };
     }
 };
 
@@ -612,9 +625,60 @@ pub fn matcherMatches(matcher: []const u8, tool_name: []const u8) bool {
 
 /// PreToolUse 完整结果:block 决策 + 可选改写后的工具输入(hook stdout 的 updatedInput,owned)。
 pub const PreHookResult = struct {
-    decision: HookDecision = .proceed,
+    outcome: PreHookOutcome = .proceed,
     /// hook 改写后的 tool_input(owned by caller allocator)。null=不改写,沿用原 input。
     modified_input: ?[]u8 = null,
+
+    pub fn decision(self: PreHookResult) HookDecision {
+        return switch (self.outcome) {
+            .proceed => .proceed,
+            .block, .lost => .block,
+        };
+    }
+};
+
+pub const PreHookOutcome = union(enum) {
+    proceed,
+    block,
+    lost: LostVerdict,
+};
+
+pub const LostCause = union(enum) {
+    timed_out: struct { limit_ms: i64 },
+    budget_exhausted,
+    not_started,
+    output_cut_off,
+    aborted,
+    unreadable,
+    out_of_memory,
+};
+
+pub const LostVerdict = struct {
+    command: []const u8,
+    cause: LostCause,
+
+    const shown_command_bytes: usize = 120;
+
+    pub fn format(self: LostVerdict, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll("PreToolUse hook `");
+        const shown = utf8Prefix(self.command, shown_command_bytes);
+        for (shown) |byte| try w.writeByte(if (byte < 0x20 or byte == 0x7f or byte == '`') ' ' else byte);
+        if (shown.len < self.command.len) try w.writeAll("...");
+        try w.writeAll("` ");
+        switch (self.cause) {
+            .timed_out => |t| {
+                try w.writeAll("timed out after ");
+                if (@rem(t.limit_ms, 1000) == 0) try w.print("{d} s", .{@divTrunc(t.limit_ms, 1000)}) else try w.print("{d} ms", .{t.limit_ms});
+                try w.writeAll("; the tool call was blocked. Raise the hook's \"timeout\" in settings if it needs longer.");
+            },
+            .budget_exhausted => try w.writeAll("did not run: the PreToolUse hooks of this tool call used up their shared time; the tool call was blocked."),
+            .not_started => try w.writeAll("could not be started; the tool call was blocked."),
+            .output_cut_off => try w.print("wrote more than {d} bytes, so its verdict was cut off; the tool call was blocked.", .{HOOK_OUTPUT_MAX_BYTES}),
+            .aborted => try w.writeAll("was stopped before it gave a verdict; the tool call was blocked."),
+            .unreadable => try w.writeAll("output could not be read; the tool call was blocked."),
+            .out_of_memory => try w.writeAll("could not run for lack of memory; the tool call was blocked."),
+        }
+    }
 };
 
 /// 跑所有匹配 tool_name 的 PreToolUse hook,返回 block 决策 + 最后一个 updatedInput 改写(P0.2)。
@@ -640,27 +704,26 @@ fn runPreToolUseFullWithBudget(
     budget: Budget,
 ) PreHookResult {
     var out = PreHookResult{};
-    if (!set.hasPre()) return out;
+    const first_command = firstPreCommand(set, tool_name) orelse return out;
 
     var stdin_builder: std.Io.Writer.Allocating = .init(alloc);
     defer stdin_builder.deinit();
-    stdin_builder.writer.writeAll("{\"hook_event_name\":\"PreToolUse\",\"tool_name\":") catch return out;
-    util_json.writeJsonString(&stdin_builder.writer, tool_name) catch return out;
-    stdin_builder.writer.writeAll(",\"tool_input\":") catch return out;
-    stdin_builder.writer.writeAll(args) catch return out;
-    stdin_builder.writer.writeByte('}') catch return out;
-    const stdin_json = stdin_builder.toOwnedSlice() catch return out;
+    const stdin_json = preStdin(&stdin_builder, tool_name, args) catch return lose(out, first_command, .out_of_memory);
     defer alloc.free(stdin_json);
 
     for (set.pre_tool_use) |entry| {
         if (!matcherMatches(entry.matcher, tool_name)) continue;
         for (entry.commands, 0..) |cmd, ci| {
-            const per_timeout = budget.perHookTimeoutMs(entry.timeoutMs(ci));
-            if (per_timeout <= 0) {
-                log.warn("hook", "PreToolUse total budget exhausted, skipping remaining hooks (tool={s})", .{tool_name});
-                return out;
-            }
-            var r = runOneHookFull(alloc, cmd, stdin_json, per_timeout, abort, false);
+            const limit = budget.hookLimit(entry.timeoutMs(ci)) orelse return lose(out, cmd, .budget_exhausted);
+            var r = switch (runOneHookFull(alloc, cmd, stdin_json, limit, abort, false)) {
+                .answered => |answer| answer,
+                .cut_short => |cut| blk: {
+                    if (cut.partial.decision == .block) break :blk cut.partial;
+                    cut.partial.deinit(alloc);
+                    return lose(out, cmd, cut.cause);
+                },
+                .failed => |cause| return lose(out, cmd, cause),
+            };
             // 链式改写:新 updatedInput 覆盖旧的(释放旧)。
             if (r.updated_input) |ui| {
                 if (out.modified_input) |old| alloc.free(old);
@@ -670,12 +733,35 @@ fn runPreToolUseFullWithBudget(
             if (r.additional_context) |ac| alloc.free(ac); // PreToolUse 不消费 additionalContext
             if (r.decision == .block) {
                 log.warn("hook", "PreToolUse blocked tool={s} by hook: {s}", .{ tool_name, cmd });
-                out.decision = .block;
+                out.outcome = .block;
                 return out;
             }
         }
     }
     return out;
+}
+
+fn firstPreCommand(set: *const HookSet, tool_name: []const u8) ?[]const u8 {
+    for (set.pre_tool_use) |entry| {
+        if (!matcherMatches(entry.matcher, tool_name)) continue;
+        if (entry.commands.len > 0) return entry.commands[0];
+    }
+    return null;
+}
+
+fn preStdin(builder: *std.Io.Writer.Allocating, tool_name: []const u8, args: []const u8) error{ WriteFailed, OutOfMemory }![]u8 {
+    try builder.writer.writeAll("{\"hook_event_name\":\"PreToolUse\",\"tool_name\":");
+    try util_json.writeJsonString(&builder.writer, tool_name);
+    try builder.writer.writeAll(",\"tool_input\":");
+    try builder.writer.writeAll(args);
+    try builder.writer.writeByte('}');
+    return builder.toOwnedSlice();
+}
+
+fn lose(out: PreHookResult, command: []const u8, cause: LostCause) PreHookResult {
+    const lost: LostVerdict = .{ .command = command, .cause = cause };
+    log.warn("hook", "{f}", .{lost});
+    return .{ .outcome = .{ .lost = lost }, .modified_input = out.modified_input };
 }
 
 /// 兼容旧接口(decision.zig 用):只要 block 决策,丢弃改写。
@@ -687,7 +773,7 @@ pub fn runPreToolUse(
 ) HookDecision {
     const r = runPreToolUseFull(set, alloc, tool_name, args, null);
     if (r.modified_input) |mi| alloc.free(mi);
-    return r.decision;
+    return r.decision();
 }
 
 /// 跑所有匹配 tool_name 的 PostToolUse hook(工具执行后,P0.2)。喂 {tool_name, tool_input, tool_response}。
@@ -721,12 +807,11 @@ pub fn runPostToolUse(
     outer: for (set.post_tool_use) |entry| {
         if (!matcherMatches(entry.matcher, tool_name)) continue;
         for (entry.commands, 0..) |cmd, ci| {
-            const per_timeout = budget.perHookTimeoutMs(entry.timeoutMs(ci));
-            if (per_timeout <= 0) {
+            const limit = budget.hookLimit(entry.timeoutMs(ci)) orelse {
                 log.warn("hook", "PostToolUse total budget exhausted, skipping remaining hooks (tool={s})", .{tool_name});
                 break :outer;
-            }
-            const r = runOneHookFull(alloc, cmd, stdin_json, per_timeout, abort, false);
+            };
+            const r = runOneHookFull(alloc, cmd, stdin_json, limit, abort, false).output() orelse continue;
             defer if (r.updated_input) |ui| alloc.free(ui); // PostToolUse 不消费 updatedInput
             if (r.additional_context) |ac| {
                 defer alloc.free(ac);
@@ -759,12 +844,11 @@ pub fn runLifecycleHooks(
     defer acc.deinit(alloc);
     outer: for (entries) |entry| {
         for (entry.commands, 0..) |cmd, ci| {
-            const per_timeout = budget.perHookTimeoutMs(entry.timeoutMs(ci));
-            if (per_timeout <= 0) {
+            const limit = budget.hookLimit(entry.timeoutMs(ci)) orelse {
                 log.warn("hook", "{s} total budget exhausted, skipping remaining hooks", .{event_name});
                 break :outer;
-            }
-            const r = runOneHookFull(alloc, cmd, stdin_json, per_timeout, null, false);
+            };
+            const r = runOneHookFull(alloc, cmd, stdin_json, limit, null, false).output() orelse continue;
             defer if (r.updated_input) |ui| alloc.free(ui); // 生命周期 hook 不消费 updatedInput
             if (r.additional_context) |ac| {
                 defer alloc.free(ac);
@@ -787,7 +871,54 @@ const OneHookResult = struct {
     additional_context: ?[]u8 = null,
     /// 仅 `capture_reason` 时填:block 的理由(stdout `reason` 字段,缺省取 exit 2 的 stderr)。owned。
     reason: ?[]u8 = null,
+
+    fn deinit(self: OneHookResult, alloc: std.mem.Allocator) void {
+        if (self.updated_input) |ui| alloc.free(ui);
+        if (self.additional_context) |ac| alloc.free(ac);
+        if (self.reason) |r| alloc.free(r);
+    }
 };
+
+const HookRun = union(enum) {
+    answered: OneHookResult,
+    cut_short: struct { partial: OneHookResult, cause: LostCause },
+    failed: LostCause,
+
+    fn output(self: HookRun) ?OneHookResult {
+        return switch (self) {
+            .answered => |result| result,
+            .cut_short => |cut| cut.partial,
+            .failed => null,
+        };
+    }
+};
+
+const HOOK_OUTPUT_MAX_BYTES: usize = 4096;
+const STARTED_MARK = "\x1e";
+
+var test_shell: if (builtin.is_test) ?shell_mod.Shell else void = if (builtin.is_test) null else {};
+var test_before_start: if (builtin.is_test) []const u8 else void = if (builtin.is_test) "" else {};
+
+fn hookShell() shell_mod.Shell {
+    if (comptime builtin.is_test) {
+        if (test_shell) |forced| return forced;
+    }
+    return shell_mod.detectDefault();
+}
+
+fn startedMarkCommand(kind: shell_mod.ShellType) ?[]const u8 {
+    return switch (kind) {
+        .sh, .bash, .busybox => "printf '\\036'\n",
+        .powershell => "[Console]::Out.Write([char]30); [Console]::Out.Flush(); ",
+        .cmd => null,
+    };
+}
+
+fn afterStartedMark(stdout: []const u8) []const u8 {
+    const bom = "\xEF\xBB\xBF";
+    const rest = if (std.mem.startsWith(u8, stdout, bom)) stdout[bom.len..] else stdout;
+    return if (std.mem.startsWith(u8, rest, STARTED_MARK)) rest[STARTED_MARK.len..] else rest;
+}
 
 /// Stop hook 的合成结果:任一 hook block → blocked;各 block 的理由按序换行拼接(owned)。
 pub const StopResult = struct {
@@ -816,12 +947,11 @@ pub fn runStopHooks(
     defer reasons.deinit(alloc);
     outer: for (entries) |entry| {
         for (entry.commands, 0..) |cmd, ci| {
-            const per_timeout = budget.perHookTimeoutMs(entry.timeoutMs(ci));
-            if (per_timeout <= 0) {
+            const limit = budget.hookLimit(entry.timeoutMs(ci)) orelse {
                 log.warn("hook", "Stop total budget exhausted, skipping remaining hooks", .{});
                 break :outer;
-            }
-            const r = runOneHookFull(alloc, cmd, stdin_json, per_timeout, abort, true);
+            };
+            const r = runOneHookFull(alloc, cmd, stdin_json, limit, abort, true).output() orelse continue;
             defer if (r.updated_input) |ui| alloc.free(ui);
             defer if (r.additional_context) |ac| alloc.free(ac);
             defer if (r.reason) |reason| alloc.free(reason);
@@ -850,37 +980,51 @@ fn utf8Prefix(text: []const u8, cap: usize) []const u8 {
 /// 跑单个 hook:`/bin/sh -c <cmd>`,把 stdin_json 写进它 stdin,读 exit code + stdout。
 /// exit 2 → block;exit 0 → 看 stdout decision;其它 → proceed(非阻塞错误)。
 /// stdout JSON 可含 updatedInput(改写工具输入)/ additionalContext(注入模型的补充上下文)。
-fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const u8, timeout_ms: i64, abort: ?*const AbortSignal, capture_reason: bool) OneHookResult {
+fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const u8, limit: HookLimit, abort: ?*const AbortSignal, capture_reason: bool) HookRun {
     // 可移植 shell(core/shell 的系统 shell:POSIX sh -c / Windows PowerShell/cmd)。
     // 硬编码 /bin/sh 在 Windows 无此文件 → 所有 hook 静默 fail-open(实测 openai P0.2 红)。
-    const sys_shell = shell_mod.detectDefault();
-    const cmd_z = shell_mod.wrapCommand(alloc, sys_shell, cmd) catch return .{};
+    const sys_shell = hookShell();
+    const mark = startedMarkCommand(sys_shell.kind);
+    const before_start: []const u8 = if (comptime builtin.is_test) test_before_start else "";
+    const marked = std.mem.concat(alloc, u8, &.{ before_start, mark orelse "", cmd }) catch return .{ .failed = .out_of_memory };
+    defer alloc.free(marked);
+    const cmd_z = shell_mod.wrapCommand(alloc, sys_shell, marked) catch return .{ .failed = .out_of_memory };
     defer alloc.free(cmd_z);
     var argv: shell_mod.ExecArgs = undefined;
     shell_mod.deriveExecArgs(sys_shell, cmd_z.ptr, &argv);
     // 走可移植 platform/process.capture(POSIX fork / Windows CreateProcessW+git-bash):喂 stdin
     // JSON、捕 stdout(≤4KB)、继承 env(hook 需 $HOME/$PATH)。**timeout_partial 安全语义**:慢但已
-    // 产 block 决策的 hook 超时也保留其部分输出判决,避免 fail-open 漏判(Linus/PM 红线)。cap 命中同理
-    // 返部分。spawn/pipe/fork 失败 → fail-open(proceed)但记 warn(坏 hook 与"没 hook"须可区分)。
+    // 产 block 决策的 hook 超时也保留其部分输出判决,避免 fail-open 漏判(Linus/PM 红线)。
     const r = process.capture(argv[0..], alloc, .{
         .stdin_data = stdin_json,
         // Stop 的 exit-2 理由走 stderr(Claude Code 语义);其它事件不需要,保持丢弃。
         .want_stderr = capture_reason,
         .inherit_env = true,
-        .timeout_ms = @intCast(timeout_ms), // 事件级预算裁剪(≤ HOOK_TIMEOUT_MS)
-        .max_bytes = 4096,
+        .timeout_ms = @intCast(runMs(limit)),
+        .timeout_clock = switch (limit) {
+            .until_exit => .from_spawn,
+            .after_start => |bound| if (mark != null) .{ .from_first_stdout = .{ .start_within_ms = @intCast(bound.start_within_ms) } } else .from_spawn,
+        },
+        .max_bytes = HOOK_OUTPUT_MAX_BYTES,
         .timeout_partial = true,
         // abort 接线:hook 期间 Ctrl+C 可中断(此前 5N 秒窗口打不断)。
         .abort_ctx = if (abort) |a| @ptrCast(a) else null,
         .abort_poll = if (abort != null) AbortBridge.poll else null,
-    }) catch {
-        log.warn("hook", "spawn failed, skipping hook: {s}", .{cmd});
-        return .{};
+    }) catch |e| {
+        const cause: LostCause = switch (e) {
+            error.Aborted => .aborted,
+            error.OutOfMemory => .out_of_memory,
+            error.ReadError => .unreadable,
+            error.Timeout => timeoutCause(limit, false, null),
+            error.SpawnFailed, error.PipeFailed, error.ChildChdirFailed, error.ChildExecFailed => .not_started,
+        };
+        log.warn("hook", "hook did not run to the end ({s}: {s}): {s}", .{ @tagName(cause), @errorName(e), cmd });
+        return .{ .failed = cause };
     };
     defer alloc.free(r.stdout);
     defer alloc.free(r.stderr);
-    if (r.timed_out) log.warn("hook", "hook 超时 {d}ms 被杀(保留部分输出判决): {s}", .{ timeout_ms, cmd });
-    const stdout = r.stdout;
+    if (r.timed_out) log.warn("hook", "hook 超时被杀(保留部分输出判决): {s}", .{cmd});
+    const stdout = if (mark != null) afterStartedMark(r.stdout) else r.stdout;
     // 超时/被 kill(exit_code 负)→ 非 exit-2,走 stdout 决策;正常退出取实 exit code(exit 2 = block)。
     const exit_code: u8 = if (r.timed_out) 1 else if (r.exit_code >= 0 and r.exit_code <= 255) @intCast(r.exit_code) else 1;
 
@@ -919,7 +1063,21 @@ fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const
             if (trimmed.len > 0) result.reason = alloc.dupe(u8, trimmed) catch null;
         }
     }
-    return result;
+    if (r.timed_out) return .{ .cut_short = .{ .partial = result, .cause = timeoutCause(limit, mark != null, r.timeout_stage) } };
+    if (!r.capture_complete) return .{ .cut_short = .{ .partial = result, .cause = .output_cut_off } };
+    return .{ .answered = result };
+}
+
+fn timeoutCause(limit: HookLimit, marked: bool, stage: ?process.TimeoutStage) LostCause {
+    if (marked and stage == .before_first_stdout) return .budget_exhausted;
+    return .{ .timed_out = .{ .limit_ms = runMs(limit) } };
+}
+
+fn runMs(limit: HookLimit) i64 {
+    return switch (limit) {
+        .until_exit => 0,
+        .after_start => |bound| bound.run_ms,
+    };
 }
 
 /// 提取 `"key":{...}` 的对象值文本(括号配平,跳字符串+转义)。null=无/非对象。
@@ -1014,9 +1172,9 @@ test "runPreToolUse: exit 2 blocks" {
     const cmds = [_][]const u8{"exit 2"};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
-    try testing.expect(runPreToolUse(&set, alloc, "Bash", "{\"command\":\"ls\"}") == .block);
+    try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{\"command\":\"ls\"}") == .block);
     // 不匹配的工具 → proceed
-    try testing.expect(runPreToolUse(&set, alloc, "Write", "{}") == .proceed);
+    try testing.expect(preVerdictAtExit(&set, alloc, "Write", "{}") == .proceed);
 }
 
 test "runPreToolUse: exit 0 proceeds" {
@@ -1024,7 +1182,7 @@ test "runPreToolUse: exit 0 proceeds" {
     const cmds = [_][]const u8{"exit 0"};
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
-    try testing.expect(runPreToolUse(&set, alloc, "Bash", "{}") == .proceed);
+    try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .proceed);
 }
 
 test "runPreToolUse: stdout decision=block blocks even on exit 0" {
@@ -1041,7 +1199,7 @@ test "runPreToolUse: stdout decision=block blocks even on exit 0" {
     }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
-    try testing.expect(runPreToolUse(&set, alloc, "Bash", "{}") == .block);
+    try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .block);
 }
 
 test "runPreToolUse: hook receives tool info on stdin" {
@@ -1052,9 +1210,148 @@ test "runPreToolUse: hook receives tool info on stdin" {
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     // 含 rm -rf → block
-    try testing.expect(runPreToolUse(&set, alloc, "Bash", "{\"command\":\"rm -rf /\"}") == .block);
+    try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{\"command\":\"rm -rf /\"}") == .block);
     // 不含 → proceed
-    try testing.expect(runPreToolUse(&set, alloc, "Bash", "{\"command\":\"ls\"}") == .proceed);
+    try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{\"command\":\"ls\"}") == .proceed);
+}
+
+fn preVerdictAtExit(set: *const HookSet, alloc: std.mem.Allocator, tool_name: []const u8, args: []const u8) HookDecision {
+    const r = runPreToolUseFullWithBudget(set, alloc, tool_name, args, null, .until_exit);
+    if (r.modified_input) |mi| alloc.free(mi);
+    return r.decision();
+}
+
+fn expectLost(r: PreHookResult, cause: std.meta.Tag(LostCause)) !void {
+    switch (r.outcome) {
+        .lost => |lost| try testing.expectEqual(cause, std.meta.activeTag(lost.cause)),
+        else => return error.TestExpectedLostVerdict,
+    }
+}
+
+fn preAtExit(set: *const HookSet, alloc: std.mem.Allocator, abort: ?*const AbortSignal) PreHookResult {
+    return runPreToolUseFullWithBudget(set, alloc, "Bash", "{}", abort, .until_exit);
+}
+
+test "runPreToolUse: a hook that times out before it answers blocks and names the limit" {
+    const alloc = testing.allocator;
+    const cmds = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+        .powershell => "Start-Sleep -Seconds 30; exit 0",
+        .cmd => return error.SkipZigTest,
+        else => "sleep 30; exit 0",
+    }};
+    const limits = [_]u32{300};
+    const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds, .timeouts_ms = &limits }};
+    const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
+    const r = runPreToolUseFull(&set, alloc, "Bash", "{}", null);
+    defer if (r.modified_input) |mi| alloc.free(mi);
+    try testing.expect(r.decision() == .block);
+    try expectLost(r, .timed_out);
+    var buf: [512]u8 = undefined;
+    const notice = try std.fmt.bufPrint(&buf, "{f}", .{r.outcome.lost});
+    try testing.expect(std.mem.indexOf(u8, notice, cmds[0]) != null);
+    try testing.expect(std.mem.indexOf(u8, notice, "timed out after 300 ms; the tool call was blocked") != null);
+}
+
+test "runPreToolUseFull: shared time that runs out while the shell starts is reported as the budget, not the hook's limit" {
+    const alloc = testing.allocator;
+    test_before_start = switch (shell_mod.detectDefault().kind) {
+        .powershell => "Start-Sleep -Seconds 30; ",
+        .cmd => return error.SkipZigTest,
+        else => "sleep 30\n",
+    };
+    defer test_before_start = "";
+    const cmds = [_][]const u8{"exit 0"};
+    const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
+    const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
+    const r = runPreToolUseFullWithBudget(&set, alloc, "Bash", "{}", null, .{ .deadline_ms = util_time.nowMs() + 500 });
+    defer if (r.modified_input) |mi| alloc.free(mi);
+    try testing.expect(r.decision() == .block);
+    try expectLost(r, .budget_exhausted);
+}
+
+test "LostVerdict: the notice names the hook in whole seconds and keeps control bytes off the screen" {
+    var buf: [512]u8 = undefined;
+    const lost: LostVerdict = .{ .command = "./check.sh\x1b[2J\nrm", .cause = .{ .timed_out = .{ .limit_ms = 5000 } } };
+    const notice = try std.fmt.bufPrint(&buf, "{f}", .{lost});
+    try testing.expect(std.mem.startsWith(u8, notice, "PreToolUse hook `./check.sh [2J rm` timed out after 5 s; the tool call was blocked."));
+    for (notice) |byte| try testing.expect(byte >= 0x20 and byte != 0x7f);
+}
+
+test "runPreToolUse: the time limit starts when the hook command starts, not when its shell is launched" {
+    const alloc = testing.allocator;
+    test_before_start = switch (shell_mod.detectDefault().kind) {
+        .powershell => "Start-Sleep -Milliseconds 2500; ",
+        .cmd => return error.SkipZigTest,
+        else => "sleep 2.5\n",
+    };
+    defer test_before_start = "";
+    const cmds = [_][]const u8{"exit 0"};
+    const limits = [_]u32{2000};
+    const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds, .timeouts_ms = &limits }};
+    const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
+    const r = runPreToolUseFull(&set, alloc, "Bash", "{}", null);
+    defer if (r.modified_input) |mi| alloc.free(mi);
+    try testing.expect(r.outcome == .proceed);
+}
+
+test "runPreToolUse: a hook whose shell cannot be started blocks" {
+    const alloc = testing.allocator;
+    test_shell = .{ .kind = .sh, .path = if (builtin.os.tag == .windows) "C:\\metacodes-missing-shell\\sh.exe" else "/metacodes-missing-shell/sh" };
+    defer test_shell = null;
+    const cmds = [_][]const u8{"exit 0"};
+    const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
+    const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
+    try testing.expect(runPreToolUse(&set, alloc, "Bash", "{}") == .block);
+    try expectLost(preAtExit(&set, alloc, null), .not_started);
+}
+
+test "runPreToolUseFull: a hook stopped by an abort blocks" {
+    const alloc = testing.allocator;
+    const cmds = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+        .powershell => "Start-Sleep -Seconds 30; exit 0",
+        .cmd => return error.SkipZigTest,
+        else => "sleep 30; exit 0",
+    }};
+    const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
+    const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
+    var signal = AbortSignal.init();
+    signal.abort(.user_ctrl_c);
+    const r = runPreToolUseFull(&set, alloc, "Bash", "{}", &signal);
+    defer if (r.modified_input) |mi| alloc.free(mi);
+    try testing.expect(r.decision() == .block);
+    try expectLost(r, .aborted);
+}
+
+test "runPreToolUse: a verdict past the captured output limit blocks" {
+    const alloc = testing.allocator;
+    const cmds = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+        .powershell => "Write-Output ('x' * 5000); Write-Output '{\"decision\":\"block\"}'",
+        .cmd => return error.SkipZigTest,
+        else => "head -c 5000 /dev/zero | tr '\\000' x; echo '{\"decision\":\"block\"}'",
+    }};
+    const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
+    const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
+    try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .block);
+    try expectLost(preAtExit(&set, alloc, null), .output_cut_off);
+}
+
+test "runPreToolUse: a verdict written in pieces with pauses before the exit still blocks" {
+    const alloc = testing.allocator;
+    const split_json = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+        .powershell => "[Console]::Out.Write('{\"deci'); [Console]::Out.Flush(); Start-Sleep -Milliseconds 300; [Console]::Out.Write('sion\":\"block\"}'); [Console]::Out.Flush(); Start-Sleep -Milliseconds 300; exit 0",
+        .cmd => return error.SkipZigTest,
+        else => "printf '{\"deci'; sleep 0.3; printf 'sion\":\"block\"}'; sleep 0.3; exit 0",
+    }};
+    const late_exit = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+        .powershell => "Write-Output 'checking'; Start-Sleep -Milliseconds 300; exit 2",
+        .cmd => return error.SkipZigTest,
+        else => "echo checking; sleep 0.3; exit 2",
+    }};
+    for ([_][]const []const u8{ &split_json, &late_exit }) |cmds| {
+        const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = cmds }};
+        const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
+        try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .block);
+    }
 }
 
 // ── P0.2:PreToolUse ModifyInput + PostToolUse ─────────────────────────────
@@ -1091,32 +1388,48 @@ test "runPreToolUseFull: updatedInput 改写工具输入" {
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     const r = runPreToolUseFull(&set, alloc, "Bash", "{\"command\":\"ls\"}", null);
     defer if (r.modified_input) |mi| alloc.free(mi);
-    try testing.expect(r.decision == .proceed);
+    try testing.expect(r.decision() == .proceed);
     try testing.expect(r.modified_input != null);
     try testing.expectEqualStrings("{\"command\":\"ls -la\"}", r.modified_input.?);
 }
 
-test "Budget: perHookTimeoutMs = min(单hook上限, 余量);过期 deadline → <=0" {
+test "Budget: hookLimit = min(单hook上限, 余量);过期 deadline → null" {
     const fresh = Budget.start();
-    const t = fresh.perHookTimeoutMs(HOOK_TIMEOUT_MS);
-    try testing.expect(t > 0 and t <= HOOK_TIMEOUT_MS);
+    const bound = fresh.hookLimit(HOOK_TIMEOUT_MS).?.after_start;
+    try testing.expect(bound.run_ms > 0 and bound.run_ms <= HOOK_TIMEOUT_MS);
+    try testing.expect(bound.start_within_ms >= bound.run_ms and bound.start_within_ms <= HOOK_TOTAL_BUDGET_MS);
     const expired = Budget{ .deadline_ms = 0 }; // 单调钟远过去
-    try testing.expect(expired.perHookTimeoutMs(HOOK_TIMEOUT_MS) <= 0);
+    try testing.expect(expired.hookLimit(HOOK_TIMEOUT_MS) == null);
+    const at_exit: Budget = .until_exit;
+    try testing.expect(at_exit.hookLimit(HOOK_TIMEOUT_MS).? == .until_exit);
 }
 
-test "runPreToolUseFull: 总预算耗尽 → 跳过剩余 hook(fail-open,不 spawn)" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX 专属测试脚手架
+test "runPreToolUseFull: 总预算耗尽 → 跳过剩余 hook(不 spawn),按 block" {
     const alloc = testing.allocator;
-    // 会 block 的 hook(exit 2);预算已耗尽 → 根本不 spawn,决策保持 proceed。
-    const cmds = [_][]const u8{"exit 2"};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const marker = try std.fs.path.join(alloc, &.{ root, "spawned" });
+    defer alloc.free(marker);
+    const cmd = switch (shell_mod.detectDefault().kind) {
+        .powershell => try std.fmt.allocPrint(alloc, "New-Item -ItemType File -Path '{s}' | Out-Null; exit 0", .{marker}),
+        .cmd => return error.SkipZigTest,
+        else => try std.fmt.allocPrint(alloc, "touch '{s}'; exit 0", .{marker}),
+    };
+    defer alloc.free(cmd);
+    const cmds = [_][]const u8{cmd};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     const r = runPreToolUseFullWithBudget(&set, alloc, "Bash", "{}", null, .{ .deadline_ms = 0 });
-    try testing.expect(r.decision == .proceed);
+    try testing.expect(r.decision() == .block);
     try testing.expect(r.modified_input == null);
-    // 对照:预算充足时同一 hook 正常 block(证明上面确因预算而跳)。
-    const r2 = runPreToolUseFullWithBudget(&set, alloc, "Bash", "{}", null, Budget.start());
-    try testing.expect(r2.decision == .block);
+    try expectLost(r, .budget_exhausted);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "spawned", .{}));
+    // 对照:同一 hook 跑到退出时放行,且真的 spawn 了(证明上面确因预算而跳)。
+    const r2 = preAtExit(&set, alloc, null);
+    try testing.expect(r2.decision() == .proceed);
+    try tmp.dir.access(testing.io, "spawned", .{});
 }
 
 test "runPostToolUse: 收集 additionalContext" {
@@ -1136,17 +1449,21 @@ test "decision=approve 含 block 字样不误判 block(字段值精确,非子串
     const cmds = [_][]const u8{"echo '{\"decision\":\"approve\",\"reason\":\"do not block this\"}'"};
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
-    try testing.expect(runPreToolUse(&set, alloc, "Bash", "{}") == .proceed);
+    try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .proceed);
 }
 
 test "大 stdout 不死锁(截断+killpg,poll 有界)" {
     const alloc = testing.allocator;
     // hook 吐 100KB(超 4KB buf + 64KB pipe 缓冲):旧版读满退出后 waitpid 与"子进程阻塞 write"死锁;
-    // 新版截断→killpg→waitpid 有界。只要能返回(不 hang)即证无死锁。
-    const cmds = [_][]const u8{"yes X | head -c 100000; exit 0"};
+    // 新版截断→killpg→waitpid 有界。能返回(不 hang)即证无死锁;截断的输出不算完整裁决,按 block。
+    const cmds = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+        .powershell => "Write-Output ('X' * 100000); exit 0",
+        .cmd => return error.SkipZigTest,
+        else => "yes X | head -c 100000; exit 0",
+    }};
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
-    try testing.expect(runPreToolUse(&set, alloc, "Bash", "{}") == .proceed);
+    try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .block);
 }
 
 test "runPostToolUse: 无 post hook / 不匹配 → null" {

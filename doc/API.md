@@ -2146,6 +2146,31 @@ way to disable a mode, so the refusal above cannot trigger for a Session today:
 the Host owns which modes it offers its users and must not pass one it
 forbids. The check is in place for a Session that does carry such settings.
 
+### PreToolUse hooks that give no complete verdict
+
+A `PreToolUse` hook blocks a tool call when it exits with 2 or prints a
+`decision` of `block` or `deny` (or a `permissionDecision` of `deny`). The call
+is also blocked when the hook gives no complete verdict:
+
+- it runs past its time limit (5 s, or the hook's `"timeout"` in seconds);
+- the hooks of the call have used up their shared time (15 s, or the sum of
+  their limits when that is larger) before it could run;
+- its shell cannot be started;
+- it writes more than 4 KB to stdout, so a verdict after that is cut off;
+- the run is stopped while it runs.
+
+This differs from Claude Code, which lets the call through when a hook times
+out. The time limit counts from when the shell starts the hook's command, so
+a slow shell start (PowerShell on Windows) does not use it up. Each such block
+logs a warning and sends a `notification` event naming the hook command and
+the cause, for example ``PreToolUse hook `./check.sh` timed out after 5 s; the
+tool call was blocked. Raise the hook's "timeout" in settings if it needs
+longer.`` The model receives the same `PreToolUseBlocked` tool error as for any
+other hook block. A hook that exits with a code other than 0 or 2 still lets
+the call through, as in Claude Code. `PostToolUse`, `Stop`, `PreCompact` and
+`PostCompact` hooks keep their handling: one that gives no complete verdict
+changes nothing.
+
 ### Wire lines for out-of-process Hosts
 
 A Host that carries a Session over SSE, a WebSocket or a queue serializes

@@ -379,6 +379,81 @@ test "P0.2: PreToolUse ModifyInput 改写执行输入 + PostToolUse 注入上下
     try std.testing.expect(post_ctx_seen); // PostToolUse additionalContext 注入对话
 }
 
+const NoticeCapture = struct {
+    buf: [1024]u8 = undefined,
+    len: usize = 0,
+    count: u32 = 0,
+
+    fn emit(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_event.CoreEvent) void {
+        const self: *NoticeCapture = @ptrCast(@alignCast(ctx));
+        if (ev != .notification) return;
+        self.count += 1;
+        const message = ev.notification.message;
+        self.len = @min(message.len, self.buf.len);
+        @memcpy(self.buf[0..self.len], message[0..self.len]);
+    }
+
+    fn poll(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_event.UiEvent {
+        return null;
+    }
+
+    fn text(self: *const NoticeCapture) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+test "PreToolUse: a hook that times out blocks the call and tells the user which hook and why" {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ OPENAI_ECHO_TOOLCALL_SSE, OPENAI_FINAL_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = openai.OpenAIClient.init(a, io_rt.io(), "test-key", "gpt-4o", url);
+    defer client.deinit();
+
+    var dyn = cc.tools_dynamic.DynRegistry.init(a);
+    defer dyn.deinit();
+    try dyn.register("echo_tool", "Echo input", &.{}, echoInputExec, null, false);
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "run echo");
+
+    const slow_hook = if (@import("builtin").os.tag == .windows) "Start-Sleep -Seconds 30" else "sleep 30";
+    const pre_cmds = [_][]const u8{slow_hook};
+    const limits = [_]u32{300};
+    const pre_entries = [_]cc.permission_hooks.HookEntry{.{ .matcher = "echo_tool", .commands = &pre_cmds, .timeouts_ms = &limits }};
+    const hookset = cc.permission_hooks.HookSet{ .pre_tool_use = &pre_entries, .allocator = a };
+
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.hooks = &hookset;
+    const tool_defs = try cc.tools.toToolDefinitionsFull(a, &dyn, null);
+    defer a.free(tool_defs);
+    var capture = NoticeCapture{};
+    const be = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&capture), .emit = NoticeCapture.emit, .poll = NoticeCapture.poll };
+
+    const result = try agent_loop.run(&conv, client.provider(), tool_defs, &perm, .{ .max_turns = 4, .dyn_registry = &dyn }, &be, a);
+    try std.testing.expectEqual(agent_loop.StopReason.end_turn, result.stop_reason);
+
+    try std.testing.expectEqual(@as(u32, 1), capture.count);
+    const expected = "PreToolUse hook `" ++ slow_hook ++ "` timed out after 300 ms; the tool call was blocked.";
+    try std.testing.expect(std.mem.startsWith(u8, capture.text(), expected));
+
+    var blocked = false;
+    var echoed = false;
+    for (conv.messages.items) |m| for (m.blocks) |b| switch (b) {
+        .tool_result => |tr| {
+            if (std.mem.indexOf(u8, tr.content, "blocked by PreToolUse hook") != null) blocked = true;
+            if (std.mem.indexOf(u8, tr.content, "\"x\":1") != null) echoed = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(blocked);
+    try std.testing.expect(!echoed);
+}
+
 // 缓存命中:OpenAI 自动前缀缓存,cached_tokens 在末尾 usage chunk(include_usage)。
 // 证明 onUsage 接线:OpenAI 字段名 → 中立 UsageDelta.cache_read_input_tokens。
 const OPENAI_USAGE_SSE =
