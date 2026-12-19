@@ -23696,6 +23696,147 @@ test "L2 transcript: a Session created with persist_transcript is saved where li
     try std.testing.expect(second == null);
 }
 
+fn listedTitle(fixture: *AuthFixture, cwd: []const u8, session_id: []const u8) ![]const u8 {
+    const request = try std.fmt.allocPrint(fixture.arena(), "{{\"cwd\":{s}}}", .{try quoted(fixture, cwd)});
+    const listed = try expectProviderOk(fixture, try runtimeJson(fixture, fixture.api.transcript().listSessions(), request));
+    for (listed.get("sessions").?.array.items) |entry| {
+        if (std.mem.eql(u8, entry.object.get("session_id").?.string, session_id)) return entry.object.get("title").?.string;
+    }
+    return error.SessionNotListed;
+}
+
+fn readSavedMeta(fixture: *AuthFixture, dir: []const u8) ![]u8 {
+    const path = try std.fs.path.join(fixture.arena(), &.{ dir, "meta.json" });
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, fixture.arena(), .limited(1 << 20));
+}
+
+fn writeSavedMetaTitle(fixture: *AuthFixture, dir: []const u8, title: []const u8) ![]u8 {
+    const arena = fixture.arena();
+    const meta = try readSavedMeta(fixture, dir);
+    const field = "\"title_guess\":";
+    const start = (std.mem.indexOf(u8, meta, field) orelse return error.NoTitleField) + field.len;
+    const end = (std.mem.indexOfPos(u8, meta, start, ",\"compact_boundary\"") orelse return error.NoTitleField);
+    const legacy = try std.mem.concat(arena, u8, &.{ meta[0..start], try quoted(fixture, title), meta[end..] });
+    const path = try std.fs.path.join(arena, &.{ dir, "meta.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = legacy });
+    return legacy;
+}
+
+fn savedLegacySession(fixture: *AuthFixture, cwd: []const u8, conversation: *const core.conversation.Conversation, stored_title: []const u8) !struct { id: []const u8, dir: []const u8, meta: []const u8 } {
+    const sid = core.session_id.gen();
+    var writer = try core.transcript.Writer.init(std.testing.allocator, cwd, .{ .path = fixture.settings.root }, "test-model", sid);
+    defer writer.deinit();
+    writer.flush(conversation);
+    const dir = try core.transcript.sessionDir(fixture.arena(), .{ .path = fixture.settings.root }, cwd, sid);
+    const meta = try writeSavedMetaTitle(fixture, dir, stored_title);
+    return .{ .id = try fixture.arena().dupe(u8, sid.asSlice()), .dir = dir, .meta = meta };
+}
+
+test "L2 transcript: list_sessions titles a Run's session with the line the user typed, not the host context the kernel put before it" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{ teamTextSse("on it"), teamTextSse("done") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, "", &session));
+    try runTranscriptText(&fixture, session, 1, "fix the login bug");
+    try runTranscriptText(&fixture, session, 2, "and the logout one");
+    const id = try fixture.arena().dupe(u8, try describedSessionId(&fixture, session));
+    destroyTranscriptSession(&fixture, &session);
+
+    const first = (server.requestAt(0) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, first, "The host application provided the following context") != null);
+    try std.testing.expectEqualStrings("fix the login bug", try listedTitle(&fixture, root, id));
+    const dir = try core.transcript.sessionDir(fixture.arena(), .{ .path = fixture.settings.root }, root, core.session_id.SessionId.fromSlice(id).?);
+    const meta = try readSavedMeta(&fixture, dir);
+    try std.testing.expect(std.mem.indexOf(u8, meta, "\"title_guess\":\"fix the login bug\"") != null);
+}
+
+test "L2 transcript: list_sessions reads a session saved with the host context or a Skill record as its title by the line the user typed, and leaves meta.json as it was" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const root = try transcriptWorkspace(&fixture);
+    const context = (try core.context_blocks.render(arena, &.{.{ .label = "currentDate", .text = "Today's date is 2026/12/19." }})).?;
+
+    var envelope = core.conversation.Conversation.init(std.testing.allocator);
+    defer envelope.deinit();
+    try envelope.appendUserParts(&.{ .{ .text = context }, .{ .text = "fix the login bug" } });
+    try envelope.appendText(.assistant, "on it");
+    const old_envelope = try savedLegacySession(&fixture, root, &envelope, context[0..80]);
+    try std.testing.expectEqualStrings("fix the login bug", try listedTitle(&fixture, root, old_envelope.id));
+    try std.testing.expectEqualStrings(old_envelope.meta, try readSavedMeta(&fixture, old_envelope.dir));
+
+    const record = "{\"type\":\"metask.skill-invocation/v1\",\"catalog_revision\":\"" ++ "a" ** 64 ++ "\",\"skill_id\":\"" ++ "b" ** 64 ++ "\",\"invocation_name\":\"release-notes\",\"arguments\":{\"values\":[\"v1.2\",\"two words\"]}}";
+    var skill = core.conversation.Conversation.init(std.testing.allocator);
+    defer skill.deinit();
+    try skill.appendUserParts(&.{ .{ .text = context }, .{ .text = record } });
+    try skill.appendText(.user, "# Skill: release-notes\n\nWrite the notes.");
+    try skill.appendText(.assistant, "notes written");
+    const old_skill = try savedLegacySession(&fixture, root, &skill, record[0..80]);
+    try std.testing.expectEqualStrings("/release-notes v1.2 \"two words\"", try listedTitle(&fixture, root, old_skill.id));
+    try std.testing.expectEqualStrings(old_skill.meta, try readSavedMeta(&fixture, old_skill.dir));
+
+    var bare_skill = core.conversation.Conversation.init(std.testing.allocator);
+    defer bare_skill.deinit();
+    try bare_skill.appendText(.user, record);
+    try bare_skill.appendText(.user, "# Skill: release-notes\n\nWrite the notes.");
+    const old_bare_skill = try savedLegacySession(&fixture, root, &bare_skill, record[0..80]);
+    try std.testing.expectEqualStrings("/release-notes v1.2 \"two words\"", try listedTitle(&fixture, root, old_bare_skill.id));
+    try std.testing.expectEqualStrings(old_bare_skill.meta, try readSavedMeta(&fixture, old_bare_skill.dir));
+
+    const typed = try savedLegacySession(&fixture, root, &envelope, "a title I chose");
+    try std.testing.expectEqualStrings("a title I chose", try listedTitle(&fixture, root, typed.id));
+}
+
+test "L2 transcript: list_sessions reads no further than its budget into a session saved with the host context as its title, and keeps that title when the transcript gives none" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const root = try transcriptWorkspace(&fixture);
+    const context = (try core.context_blocks.render(arena, &.{.{ .label = "currentDate", .text = "Today's date is 2026/12/19." }})).?;
+    const stored = context[0..80];
+
+    var far = core.conversation.Conversation.init(std.testing.allocator);
+    defer far.deinit();
+    const padding = try arena.alloc(u8, core.transcript.LEGACY_TITLE_SCAN_BYTES);
+    @memset(padding, 'x');
+    try far.appendHostText(padding);
+    try far.appendUserParts(&.{ .{ .text = context }, .{ .text = "fix the login bug" } });
+    const beyond = try savedLegacySession(&fixture, root, &far, stored);
+    try std.testing.expectEqualStrings(stored, try listedTitle(&fixture, root, beyond.id));
+    try std.testing.expectEqualStrings(beyond.meta, try readSavedMeta(&fixture, beyond.dir));
+
+    var near = core.conversation.Conversation.init(std.testing.allocator);
+    defer near.deinit();
+    try near.appendHostText(padding[0 .. core.transcript.LEGACY_TITLE_SCAN_BYTES / 2]);
+    try near.appendUserParts(&.{ .{ .text = context }, .{ .text = "fix the login bug" } });
+    const within = try savedLegacySession(&fixture, root, &near, stored);
+    try std.testing.expectEqualStrings("fix the login bug", try listedTitle(&fixture, root, within.id));
+
+    var only_context = core.conversation.Conversation.init(std.testing.allocator);
+    defer only_context.deinit();
+    try only_context.appendUserParts(&.{.{ .text = context }});
+    const short = try savedLegacySession(&fixture, root, &only_context, stored);
+    try std.testing.expectEqualStrings(stored, try listedTitle(&fixture, root, short.id));
+
+    const broken = try savedLegacySession(&fixture, root, &near, stored);
+    const transcript_path = try std.fs.path.join(arena, &.{ broken.dir, "transcript.jsonl" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = transcript_path, .data = "{not json\n" });
+    try std.testing.expectEqualStrings(stored, try listedTitle(&fixture, root, broken.id));
+    try std.testing.expectEqualStrings(broken.meta, try readSavedMeta(&fixture, broken.dir));
+}
+
 fn describedSessionId(fixture: *AuthFixture, session: ?*wire.SessionHandle) ![]const u8 {
     var out = std.mem.zeroes(wire.OwnedBytesV1);
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);

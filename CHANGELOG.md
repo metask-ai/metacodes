@@ -50,6 +50,17 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`/resume` lists a session by the first line you typed, not by the
+  context the kernel added before it:** a session run through the kernel, a
+  chat or a Skill, was listed as `<system-reminder> The host application
+  provided the following context…`, because the date the kernel sends with
+  the first message is stored ahead of what you typed. The title now skips
+  that context and the notes the runtime adds itself, and a Skill call is
+  titled as you typed it, such as `/release-notes v1.2`. Sessions saved
+  before this fix are listed by the corrected title too: the list reads it
+  from the start of the saved conversation and leaves `meta.json` as it is.
+  This is not an ABI change: the `title` field keeps its place and type.
+
 - **A Messages address ending in `/v1` no longer sends requests to
   `/v1/v1/messages`:** `--base-url` on an Anthropic Messages channel (a
   built-in one such as `--provider deepseek --channel anthropic`, or Metask's),
