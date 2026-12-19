@@ -36,7 +36,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const model_select = @import("../helpers/model_select.zig");
 const cli_args = @import("cli_arguments.zig");
 const state_env = @import("metacodes-runner").app.state_env;
 const presets = @import("metacodes-runner").app.presets;
@@ -307,7 +307,7 @@ fn currentOffer(app: *App) !?*const core.provider_registry.ModelOffer {
 /// bound, never sent.)
 fn expectMetaskPickRefused(app: *App) !void {
     const offer = try offerIdText(app, "metask", "claude-sonnet-4-6", "anthropic_messages");
-    const outcome = cc.repl_picker_host.useSelector(app.modelRoutes(), &offer);
+    const outcome = model_select.select(app.modelRoutes(), &offer);
     if (outcome != .failed) {
         std.debug.print("a Metask pick after /logout was not refused: {s}\n", .{@tagName(outcome)});
         return error.SignedOutKeyStillOffered;
@@ -484,17 +484,15 @@ test "/logout: a preset alone in .env is used with its provider's key from the s
         try testing.expectEqualStrings("Prov B", done.session.switched.name);
         try testing.expectEqualStrings("fast", done.session.switched.preset orelse return error.NoPreset);
         try testing.expectEqual(.environment, done.session.switched.origin);
-        var status: std.Io.Writer.Allocating = .init(testing.allocator);
-        defer status.deinit();
-        try cc.repl_loop.writeRouteStatus(&status.writer, app.statusReport(), .{ .estimated_tokens = 37, .window_tokens = 100 });
-        try expectContains(status.written(), "  Model:       b-model\n");
-        try expectContains(status.written(), "  Provider:    Prov B\n");
-        try expectContains(status.written(), " · openai_chat\n");
-        try expectContains(status.written(), try std.fmt.allocPrint(a, "  Endpoint:    {s}", .{try originOf(a, preset_relay)}));
-        try expectContains(status.written(), "  Credential:  from shell\n");
-        try expectContains(status.written(), "  Reasoning:   high\n");
-        try expectContains(status.written(), "  Context:     about ");
-        try expectContains(status.written(), "  Context:     about 37 of 100 tokens (37%)\n");
+        const report = app.statusReport();
+        try testing.expectEqualStrings("b-model", report.model);
+        const binding = report.binding orelse return error.NoBinding;
+        const provider = binding.provider orelse return error.NoProvider;
+        try testing.expectEqualStrings("Prov B", provider.name);
+        try testing.expectEqualStrings("openai_chat", provider.protocol);
+        try testing.expect(std.mem.startsWith(u8, provider.endpoint, try originOf(a, preset_relay)));
+        try testing.expectEqualStrings("from shell", binding.credential);
+        try testing.expectEqualStrings("high", binding.reasoning orelse return error.NoReasoning);
         app.conversation.setUsageAnchor(1000);
         try testing.expectEqual(@as(usize, 1000), app.contextTokens());
         try app.conversation.appendText(.assistant, "x" ** 400);
@@ -525,10 +523,9 @@ test "/logout: a preset alone in .env is used with its provider's key from the s
     try testing.expect(missing.provider.eqlText("prov-b"));
     try testing.expectEqualStrings(PRESET_ENV, missing.variable orelse return error.NoVariable);
     try testing.expect(app.unbound().? == .signed_out);
-    var status: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer status.deinit();
-    try cc.repl_loop.writeRouteStatus(&status.writer, app.statusReport(), .{ .estimated_tokens = 37, .window_tokens = 100 });
-    try testing.expectEqualStrings("Status\n  Model:       not set — /login, or configure .env\n", status.written());
+    const report = app.statusReport();
+    try testing.expectEqualStrings("not set — /login, or configure .env", report.model);
+    try testing.expect(report.binding == null);
     try testing.expectEqual(@as(usize, 0), relay.requestCount());
     try testing.expectEqual(@as(usize, 1), preset_relay.requestCount());
     try testing.expectEqual(@as(usize, 0), gateway.requestCount());
@@ -613,7 +610,7 @@ test "/login: the stored Metask session becomes the session's route at once, its
     // The session started without a credential; after /login, Metask's other
     // models are usable in /model too, with the session's token.
     const offer = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &offer) == .switched);
+    try testing.expect(model_select.select(app.modelRoutes(), &offer) == .switched);
     try sendOneTurn(app);
     const picked = gateway.lastRequest() orelse return error.NoRequestCaptured;
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(picked, "authorization").?);
@@ -648,7 +645,7 @@ test "a session built without a key offers no empty Metask key: a Metask pick re
     try host.ingestMetask(try originOf(a, gateway), GATEWAY_MODELS, .messages);
 
     const offer = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    const outcome = cc.repl_picker_host.useSelector(app.modelRoutes(), &offer);
+    const outcome = model_select.select(app.modelRoutes(), &offer);
     if (outcome != .switched) {
         std.debug.print("the pick was not applied: {s}\n", .{if (outcome == .failed) outcome.failed else @tagName(outcome)});
         return error.EmptyKeyBlockedResolution;
@@ -697,7 +694,7 @@ test "/login from a key route, then again: each new session replaces the key and
     try sendOneTurn(app);
     try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(gateway.lastRequest().?, "authorization").?);
     const offer = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &offer) == .switched);
+    try testing.expect(model_select.select(app.modelRoutes(), &offer) == .switched);
     try sendOneTurn(app);
     const captured = gateway.lastRequest() orelse return error.NoRequestCaptured;
     try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(captured, "authorization").?);
@@ -737,7 +734,7 @@ test "a second /login's first request carries its own token to its own gateway, 
     );
     try testing.expect(applied.switch_error == null and applied.storage_error == null);
     const air = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &air) == .switched);
+    try testing.expect(model_select.select(app.modelRoutes(), &air) == .switched);
     try testing.expect(app.oauth_session != null);
     try sendOneTurn(app);
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(first.lastRequest().?, "authorization").?);
@@ -808,7 +805,7 @@ test "a second /login takes the list the gateway answers then: /model lists and 
     try testing.expectError(error.OfferMissing, offerIdText(app, "metask", "glm-5-air", "anthropic_messages"));
 
     const added = try offerIdText(app, "metask", "glm-6", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &added) == .switched);
+    try testing.expect(model_select.select(app.modelRoutes(), &added) == .switched);
     try sendOneTurn(app);
     const captured = gateway.lastRequest() orelse return error.NoRequestCaptured;
     try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(captured, "authorization").?);
@@ -1053,7 +1050,7 @@ test "/login that cannot move the session leaves the previous route and models w
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(gateway.lastRequest().?, "authorization").?);
     try testing.expectEqual(@as(usize, 0), second_gateway.requestCount());
     const offer = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &offer) == .switched);
+    try testing.expect(model_select.select(app.modelRoutes(), &offer) == .switched);
     try sendOneTurn(app);
     const picked = gateway.lastRequest() orelse return error.NoRequestCaptured;
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(picked, "authorization").?);
@@ -1160,7 +1157,7 @@ test "/logout with .env configuring Metask: the session goes on with .env's key 
     try testing.expectEqualStrings("Bearer " ++ file_key, headerValue(gateway.lastRequest().?, "authorization").?);
     // Another of the account's models: still `.env`'s key.
     const offer = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &offer) == .switched);
+    try testing.expect(model_select.select(app.modelRoutes(), &offer) == .switched);
     try sendOneTurn(app);
     try testing.expectEqualStrings("Bearer " ++ file_key, headerValue(gateway.lastRequest().?, "authorization").?);
     for (signed_out_at..gateway.requestCount()) |index| {
@@ -1296,7 +1293,7 @@ test "/logout <provider>: the stored key goes, and a session that ran on it hold
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
-    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
+    try testing.expect(model_select.select(app.modelRoutes(), "relay-model") == .switched);
     var line_buf: [256]u8 = undefined;
     try testing.expectEqualStrings("relay-model · saved key", app.bannerModelLine(&line_buf));
 
@@ -1390,7 +1387,7 @@ fn sessionOn(case: *Case, io: std.Io, model: []const u8) !*App {
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io, config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     errdefer app.deinit();
-    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), model) == .switched);
+    try testing.expect(model_select.select(app.modelRoutes(), model) == .switched);
     return app;
 }
 

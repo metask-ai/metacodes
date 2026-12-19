@@ -231,6 +231,25 @@ pub fn parse_offers(json: &str) -> Vec<OfferRef> {
         .collect()
 }
 
+pub fn chat_completions_offer(
+    provider: &str,
+    protocol: &str,
+    model: &str,
+    offers: &[OfferRef],
+) -> Option<String> {
+    if provider != super::start::METASK || protocol != "anthropic_messages" {
+        return None;
+    }
+    let listed: Vec<&OfferRef> = offers
+        .iter()
+        .filter(|o| o.provider == provider && o.model == model)
+        .collect();
+    match listed.as_slice() {
+        [only] if only.protocol == "openai_chat" => Some(only.offer_id.clone()),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Want<'a> {
     pub provider: Option<&'a str>,

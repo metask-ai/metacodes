@@ -1297,3 +1297,45 @@ fn a_large_paste_with_carriage_returns_counts_its_lines_and_stores_line_feeds() 
         assert_eq!(stored, "<the lines joined by LF>", "{separator:?} {filler}");
     }
 }
+
+fn screen_at_first_mark(s: &Session, step: usize) -> Vec<String> {
+    let needle = format!("steps={step};");
+    let at = s
+        .raw
+        .windows(needle.len())
+        .position(|w| w == needle.as_bytes())
+        .unwrap_or_else(|| panic!("no mark {needle}"));
+    let mut p = vt100::Parser::new(s.rows, s.cols, 0);
+    p.process(&s.raw[..at]);
+    p.screen()
+        .rows(0, s.cols)
+        .map(|r| r.trim_end().to_string())
+        .collect()
+}
+
+#[test]
+fn the_frame_marked_with_a_step_shows_what_the_step_streamed() {
+    let mut s = start(FENCED_STREAM, 40, 12);
+    for step in 1..=14 {
+        s.advance(1, step);
+        s.settle(Duration::from_millis(60));
+    }
+    let missing: Vec<String> = [
+        (4, "lambda_marker"),
+        (5, "return lambda"),
+        (8, "rust_marker"),
+        (10, "line 01"),
+        (11, "line 03"),
+        (12, "line 05"),
+        (13, "line 07"),
+        (14, "Done."),
+    ]
+    .into_iter()
+    .filter_map(|(step, want)| {
+        let shown = screen_at_first_mark(&s, step);
+        (!shown.iter().any(|l| l.contains(want)))
+            .then(|| format!("steps={step} without {want:?}\n{}", shown.join("\n")))
+    })
+    .collect();
+    assert!(missing.is_empty(), "{}", missing.join("\n\n"));
+}

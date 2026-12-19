@@ -284,8 +284,7 @@
           {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "gpt-6-astra", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-openai"}]}
         ],
         "stdout": "matrix chat reply"
-      },
-      "pending": {"cell": "K3", "reason": "an explicit protocol changes the body but not the route's endpoint; fixed on fix/runner-openai-protocol-endpoint"}
+      }
     },
     {
       "id": "A30",
@@ -298,8 +297,7 @@
           {"line": "POST /responses HTTP/1.1", "wire": "responses", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
         ],
         "stdout": "matrix responses reply"
-      },
-      "pending": {"cell": "K3", "reason": "an explicit protocol changes the body but not the route's endpoint; fixed on fix/runner-openai-protocol-endpoint"}
+      }
     },
     {
       "id": "A31",

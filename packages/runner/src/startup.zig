@@ -498,6 +498,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .requested_base_url = requested_base_url,
         .channel_named = channel_named,
     }) else null;
+    routing.alignOpenAiEndpoint(&config, allocator);
     if (protocol_notice) |notice| if (!interactive_tui) std.debug.print("note: {s}\n", .{notice});
 
     if (teammate_key) |key| {
