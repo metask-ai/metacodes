@@ -57,6 +57,10 @@ status, compatibility boundaries, and entry points are defined by
   its options. Without `HOME` it now says so and stops before installing,
   unless `--prefix` and `--link` (or `--no-link`) name both directories, and
   then installs or uninstalls there.
+- **`metacodes-tui` on Windows no longer drops symbols such as ★ that are
+  typed or pasted:** the Windows console delivers a character that is not on
+  the keyboard layout as an Alt code, which the TUI took for a released key
+  and ignored, so pasting `a★b` gave `ab`.
 - **A Messages address ending in `/v1` no longer sends requests to
   `/v1/v1/messages`:** `--base-url` on an Anthropic Messages channel (a
   built-in one such as `--provider deepseek --channel anthropic`, or Metask's),
@@ -75,6 +79,11 @@ status, compatibility boundaries, and entry points are defined by
   that delivers a paste as keys sent `col1col2`, because the Tab was taken
   for completion. It is now kept and sent as written, as with a bracketed
   paste. A Tab typed on its own still completes.
+- **File links in `metacodes-tui` name the host in an SSH session on
+  Windows too:** over SSH a path in a reply became a `file://` link with no
+  host on Windows, so a terminal on another machine opened its own file of
+  that name; the link now carries the computer's DNS host name, as it does on
+  macOS and Linux.
 - **A Skill call reads as the line you typed when `metacodes-tui` shows the
   conversation again:** after `/alpha-skill one two`, Ctrl+O and `/resume`
   or `--resume` showed the call as its `metask.skill-invocation/v1` JSON
