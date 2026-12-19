@@ -1321,7 +1321,6 @@ fn resizing_pty_during_permission_and_ask_dialogs_preserves_state_and_layout() {
     s.wait_for("answered", |s| !s.status().contains("dialog"));
 }
 
-#[cfg(unix)]
 fn pasted_with(separator: &str, filler: usize) -> (Vec<String>, String) {
     let (mut spec, dir) = Spawn::demo("user hi\n", 80, 24);
     let state = dir.path().join("state");
@@ -1346,7 +1345,6 @@ fn pasted_with(separator: &str, filler: usize) -> (Vec<String>, String) {
     )
 }
 
-#[cfg(unix)]
 #[test]
 fn a_large_paste_with_carriage_returns_counts_its_lines_and_stores_line_feeds() {
     for (separator, filler) in [("\r", 0), ("\r\n", 0), ("\r", 60), ("\r\n", 60)] {

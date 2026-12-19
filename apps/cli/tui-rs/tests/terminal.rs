@@ -241,7 +241,6 @@ fn the_mouse_is_reported_on_windows_too_unless_the_env_switch_is_set() {
     assert!(!windows(&[("TERM", "screen")]).mouse_allowed());
 }
 
-#[cfg(unix)]
 #[test]
 fn ssh_sessions_name_the_host_in_file_links_and_skip_the_native_clipboard() {
     for var in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {

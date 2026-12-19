@@ -503,7 +503,6 @@ fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
     quit(&mut s);
 }
 
-#[cfg(unix)]
 #[test]
 fn alt_backspace_during_a_reply_deletes_a_word_and_does_not_interrupt_in_pty() {
     let mut s = launch(Setup {
@@ -526,6 +525,7 @@ fn alt_backspace_during_a_reply_deletes_a_word_and_does_not_interrupt_in_pty() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_i_in_both_csi_u_encodings_completes_an_at_reference_like_tab_in_pty() {
     let mut s = launch(Setup {
@@ -847,13 +847,12 @@ fn a_drag_over_a_soft_wrap_copies_one_line() {
     quit(&mut s);
 }
 
-#[cfg(unix)]
 fn this_host() -> String {
-    let mut buf = [0u8; 256];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    assert_eq!(rc, 0);
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8(buf[..end].to_vec()).unwrap()
+    let out = std::process::Command::new("hostname")
+        .output()
+        .expect("run hostname");
+    assert!(out.status.success(), "hostname: {}", out.status);
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
 fn link_in_reply(env: Vec<(&str, String)>) -> Session {
@@ -868,7 +867,6 @@ fn link_in_reply(env: Vec<(&str, String)>) -> Session {
     s
 }
 
-#[cfg(unix)]
 #[test]
 fn over_ssh_a_file_link_names_this_host() {
     let mut s = link_in_reply(vec![(
@@ -1077,7 +1075,6 @@ fn clear_draft(s: &mut Session) {
     s.settle(Duration::from_millis(60));
 }
 
-#[cfg(unix)]
 fn draft_after(s: &mut Session, keys: &[&[u8]], want: &[&str]) {
     for key in keys {
         s.send(key);
@@ -1480,10 +1477,14 @@ fn esc_then_enter_in_separate_writes_denies_the_permission_and_enter_reaches_the
     quit(&mut s);
 }
 
+#[cfg(unix)]
 const TITLE_SAVE: &[u8] = b"\x1b[22;0t";
+#[cfg(unix)]
 const TITLE_RESTORE: &[u8] = b"\x1b]0;\x07\x1b[23;0t";
+#[cfg(unix)]
 const TITLE_SET: &[u8] = b"\x1b]0;";
 
+#[cfg(unix)]
 fn title_set_after_last_save(s: &Session) -> bool {
     let Some(at) = s
         .raw
@@ -1497,6 +1498,7 @@ fn title_set_after_last_save(s: &Session) -> bool {
         .any(|w| w.starts_with(TITLE_SET) && w[TITLE_SET.len()] != 0x07)
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_z_gives_the_title_back_while_stopped_and_sets_it_again_on_resume() {
     let mut s = launch(Setup::default());
@@ -1526,6 +1528,7 @@ fn ctrl_z_gives_the_title_back_while_stopped_and_sets_it_again_on_resume() {
     assert_eq!(s.count(TITLE_RESTORE), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stop_signal_from_outside_gives_the_title_back_until_continued() {
     let mut s = launch(Setup::default());
@@ -1557,6 +1560,7 @@ fn a_stop_signal_from_outside_gives_the_title_back_until_continued() {
     assert_eq!(s.count(TITLE_RESTORE), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_z_writes_no_title_when_titles_are_off() {
     let mut s = launch(Setup {
