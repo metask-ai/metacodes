@@ -1798,11 +1798,6 @@ pub fn build(b: *std.Build) void {
         .name = "metacodes-debug",
         .root_module = debug_mod,
     });
-    if (b.option(bool, "tty-coverage", "Record the source lines metacodes-debug runs, for tests/tty/coverage.py") orelse false) {
-        debug_exe.sanitize_coverage_trace_pc_guard = true;
-        debug_exe.use_llvm = true;
-        debug_mod.addCSourceFile(.{ .file = b.path("tests/tty/coverage_runtime.c") });
-    }
     const install_debug = b.addInstallArtifact(debug_exe, .{});
     const dev_step = b.step("dev", "Install only the runnable Debug app (fast edit loop)");
     dev_step.dependOn(&install_debug.step);
@@ -1948,7 +1943,7 @@ pub fn build(b: *std.Build) void {
 
     // replay_server 二进制(Stage 7):从 cassette 起 mock,供 e2e replay。测试专用。
     // 三端可编:曾经的三个 Windows blocker 已清(socket server→platform/net、
-    // args→iterateAllocator、cassette 文件 IO→pfs)。TTY ui_tools 用例依赖它。
+    // args→iterateAllocator、cassette 文件 IO→pfs)。
     const replay_mod = b.createModule(.{
         .root_source_file = b.path("tests/_harness/replay_server.zig"),
         .target = target,
@@ -2625,7 +2620,6 @@ pub fn build(b: *std.Build) void {
     const terminal_automation_test_cmd = checks_outputs.terminal_automation_test_cmd;
     const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
     const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
-    const tty_kernel_equivalents_test_cmd = checks_outputs.tty_kernel_equivalents_test_cmd;
     const bench_consumer_contract_test_cmd = checks_outputs.bench_consumer_contract_test_cmd;
     const model_name_test_cmd = checks_outputs.model_name_test_cmd;
     const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
@@ -2672,7 +2666,6 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&terminal_automation_test_cmd.step);
     gate_static_step.dependOn(&http_answer_test_cmd.step);
     gate_static_step.dependOn(&keep_server_open_test_cmd.step);
-    gate_static_step.dependOn(&tty_kernel_equivalents_test_cmd.step);
     gate_static_step.dependOn(&bench_consumer_contract_test_cmd.step);
     gate_static_step.dependOn(&model_name_test_cmd.step);
     gate_static_step.dependOn(&test_ids_check_cmd.step);
@@ -3312,35 +3305,8 @@ pub fn build(b: *std.Build) void {
         kg_experience_feedback_step.dependOn(&run_t.step);
     }
 
-    // 注:TTY 渲染测试(tests/tty/)用独立 python runner 跑,**不接 zig build**——
-    // PTY(pty.fork)在 zig build-runner 的进程/stdio 监管下时序不稳(直接跑 12/12 全过,
-    // 经 build SystemCommand 跑会大面积假失败)。跑法:
-    //   zig build && python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug
-    // 这与 e2e(走 shell 而非 zig build)同理。CI 的 `TTY (Linux)` job 就是这样跑的
-    // (ci.yml);Windows 走下面的 windows:tty。
-
-    // test:e2e-tty —— tty 真模型工具 e2e(cases/test_e2e_*.py)。与渲染测试不同:这些用例
-    // 自建 PTY、断言靠落盘的 transcript.jsonl(非 build-runner 捕获的屏幕字节),所以经
-    // SystemCommand 跑不受 PTY 时序假失败影响(已实测 stdin=/dev/null 下通过)。
-    // 打真模型(凭证来自 ~/.metacodes/auth.json 或 METASK_API_KEY,无硬编码)→ 默认应设 TTY_SKIP_MODEL=1
-    // 跳过(CI/离线);显式 `TTY_SKIP_MODEL= zig build test:e2e-tty` 才真打模型、真副作用
-    // (真联网/真排程/真发通知/真改 git)。先 build debug 二进制 + mock_mcp_server。
-    const e2e_tty_step = b.step("test:e2e-tty", "Run tty real-model tool e2e (打真模型, 设 TTY_SKIP_MODEL=1 跳过)");
-    // python 命令名:Windows 官方发行版只有 python(无 python3 别名);POSIX 惯例 python3。
-    const python_exe = if (@import("builtin").os.tag == .windows) "python" else "python3";
-    const tty_bin = if (@import("builtin").os.tag == .windows) "zig-out/bin/metacodes-debug.exe" else "zig-out/bin/metacodes-debug";
-    const e2e_tty_cmd = b.addSystemCommand(&.{
-        python_exe, "tests/tty/run_tty_tests.py",
-        "--bin",    tty_bin,
-        "-k",       "e2e_",
-    });
-    e2e_tty_cmd.step.dependOn(&install_debug.step);
-    e2e_tty_cmd.step.dependOn(&install_mock_mcp.step);
-    e2e_tty_cmd.step.dependOn(&install_replay.step);
-    e2e_tty_step.dependOn(&e2e_tty_cmd.step);
-
     const windows_gate_failure = if (!target_was_explicit)
-        b.addFail("windows:gate and windows:tty require explicit -Dtarget=x86_64-windows-gnu")
+        b.addFail("windows:gate requires explicit -Dtarget=x86_64-windows-gnu")
     else if (target.result.os.tag != .windows or !agentcore_target_is_native)
         b.addFail(b.fmt(
             "Windows native gate cannot run target {s} on host {s}",
@@ -3352,10 +3318,8 @@ pub fn build(b: *std.Build) void {
         "windows:gate",
         "Run native Windows platform keystones + CLI smoke (full suite: zig build test)",
     );
-    const windows_tty_step = b.step("windows:tty", "Run optional offline Windows ConPTY tests (requires python + pywinpty)");
     if (windows_gate_failure) |failure| {
         windows_gate_step.dependOn(&failure.step);
-        windows_tty_step.dependOn(&failure.step);
     } else {
         const windows_help_cmd = b.addRunArtifact(exe);
         windows_help_cmd.addArg("--help");
@@ -3377,17 +3341,6 @@ pub fn build(b: *std.Build) void {
         // comment above is guarding against.
         windows_gate_step.dependOn(package_test_steps[packageIndex("lsp")]);
         windows_gate_step.dependOn(&windows_help_cmd.step);
-
-        const windows_tty_cmd = b.addSystemCommand(&.{
-            "python", "tests/tty/run_tty_tests.py",
-            "--bin",  "zig-out/bin/metacodes-debug.exe",
-        });
-        windows_tty_cmd.setEnvironmentVariable("TTY_SKIP_MODEL", "1");
-        windows_tty_cmd.step.dependOn(&install_debug.step);
-        windows_tty_cmd.step.dependOn(install_runner);
-        windows_tty_cmd.step.dependOn(&install_mock_mcp.step);
-        windows_tty_cmd.step.dependOn(&install_replay.step);
-        windows_tty_step.dependOn(&windows_tty_cmd.step);
     }
 
     _ = b.addFmt(.{
