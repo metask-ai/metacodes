@@ -986,7 +986,12 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
     };
     out.plain("Status");
     if state.info.unbound.is_some() {
-        out.plain(&format!("  Model:       {}", super::startup::NOT_SET_LINE));
+        let line = if state.info.model_choice_pending {
+            super::startup::MODEL_UNCHOSEN_LINE
+        } else {
+            super::startup::NOT_SET_LINE
+        };
+        out.plain(&format!("  Model:       {line}"));
     } else {
         route_status(&mut out, state, &model, value);
     }

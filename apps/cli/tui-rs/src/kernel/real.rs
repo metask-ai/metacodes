@@ -439,6 +439,8 @@ const UNBOUND_MODEL: &str = "unbound";
 pub const UNBOUND_BASE_URL: &str = "http://127.0.0.1:9/";
 pub const UNBOUND_KEY: &str = "metacodes-tui-local";
 pub const UNBOUND_REFUSAL: &str = "No model is set up: /login, or configure .env";
+pub const MODEL_UNCHOSEN_REFUSAL: &str =
+    "No model is set up: the Metask sign-in has no model chosen yet; /model chooses one";
 
 pub fn session_base_url<'a>(route_base: Option<&'a str>, configured: &'a str) -> &'a str {
     match route_base {
@@ -1329,6 +1331,7 @@ impl RealKernel {
         if let Some(binding) = &mut self.binding {
             binding.unbound = None;
             binding.started_without_metask_sign_in = false;
+            binding.model_choice_pending = false;
             binding.first_start = false;
         }
         if was_unbound && let Err(err) = self.reopen_with_journal() {
@@ -1647,7 +1650,7 @@ impl RealKernel {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
         if self.is_unbound() {
-            return Err(UNBOUND_REFUSAL.to_string());
+            return Err(self.unbound_refusal().to_string());
         }
         self.join_worker();
         self.join_interview();
@@ -1755,7 +1758,7 @@ impl RealKernel {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
         if self.is_unbound() {
-            return Err(UNBOUND_REFUSAL.to_string());
+            return Err(self.unbound_refusal().to_string());
         }
         self.reopen_with_journal().map_err(|err| {
             format!(
@@ -2138,6 +2141,7 @@ impl Kernel for RealKernel {
         if let Some(binding) = &mut self.binding {
             binding.unbound = Some(why.to_string());
             binding.started_without_metask_sign_in = false;
+            binding.model_choice_pending = false;
             binding.endpoint_override = None;
         }
     }
@@ -2146,7 +2150,18 @@ impl Kernel for RealKernel {
         let unbound = self.binding.as_ref().and_then(|b| b.unbound.clone());
         let (model, model_line) = match (&self.config.route, &unbound) {
             (Some(route), _) => (route.model.clone(), route.model_line()),
-            (None, Some(_)) => (String::new(), crate::app::startup::NOT_SET_LINE.to_string()),
+            (None, Some(_)) => (
+                String::new(),
+                if self
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| b.model_choice_pending)
+                {
+                    crate::app::startup::MODEL_UNCHOSEN_LINE.to_string()
+                } else {
+                    crate::app::startup::NOT_SET_LINE.to_string()
+                },
+            ),
             (None, None) => (
                 self.config.model.clone(),
                 crate::app::startup::model_line(
@@ -3023,7 +3038,7 @@ impl RealKernel {
                 if self.is_unbound() {
                     return Err(KernelError {
                         status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-                        detail: UNBOUND_REFUSAL.to_string(),
+                        detail: self.unbound_refusal().to_string(),
                     });
                 }
                 let call = self
@@ -3339,7 +3354,7 @@ impl RealKernel {
             ),
             Slot::TeamworkStart if self.is_unbound() => Err(KernelError {
                 status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-                detail: UNBOUND_REFUSAL.to_string(),
+                detail: self.unbound_refusal().to_string(),
             }),
             Slot::TeamworkStart => self.session_json(
                 self.api
@@ -3620,12 +3635,24 @@ impl RealKernel {
         self.binding.as_ref().is_some_and(|b| b.unbound.is_some())
     }
 
+    pub fn unbound_refusal(&self) -> &'static str {
+        if self
+            .binding
+            .as_ref()
+            .is_some_and(|b| b.model_choice_pending)
+        {
+            MODEL_UNCHOSEN_REFUSAL
+        } else {
+            UNBOUND_REFUSAL
+        }
+    }
+
     fn compact(&mut self) -> Result<super::CompactReport, KernelError> {
         use super::CompactOutcome;
         if self.is_unbound() {
             return Err(KernelError {
                 status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-                detail: UNBOUND_REFUSAL.to_string(),
+                detail: self.unbound_refusal().to_string(),
             });
         }
         let call = self
