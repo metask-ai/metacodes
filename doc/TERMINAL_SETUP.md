@@ -423,8 +423,12 @@ of it. It reports the mouse unless `config.json` says `"mouse": false`,
 `METACODES_NO_MOUSE` is set or it runs inside GNU screen. The wheel scrolls
 the conversation a line per notch, and releasing a left-button drag copies
 the text under it as described above; in a local Windows session the text
-also goes to the Windows clipboard. PageUp and PageDown scroll the
-conversation a screen at a time, with the mouse on or off.
+also goes to the Windows clipboard. In a local Linux session it sends OSC 52
+and then hands the text to `wl-copy` when `WAYLAND_DISPLAY` is set, then to
+`xclip -selection clipboard` and `xsel --clipboard --input` when `DISPLAY` is
+set, stopping at the first that succeeds; the prompt then says
+`✓ Copied 2,207 chars`. Over SSH it runs none of them. PageUp and PageDown
+scroll the conversation a screen at a time, with the mouse on or off.
 
 On Windows the console reports the mouse, not escape sequences. While the
 interface owns the console it turns the console's mouse input on
@@ -518,9 +522,10 @@ reaches your clipboard only through OSC 52 (see above).
 
 Ctrl+Z stops metacodes the way it stops other programs started from a shell:
 metacodes first hands the terminal back (bracketed paste, the keyboard
-protocol and mouse reporting off, the usual line editing back), and `fg`
-brings it back with its modes on again and its prompt drawn again. On Windows
-Ctrl+Z does nothing.
+protocol and mouse reporting off, the usual line editing back, and the
+window title the terminal had before metacodes started), and `fg` brings it
+back with its modes on again, its own title and its prompt drawn again. A
+`kill -TSTP` from outside does the same. On Windows Ctrl+Z does nothing.
 
 With `TERM=dumb`, as in Emacs's `M-x shell`, metacodes draws no interface: it
 reads a line at a time behind a `> ` prompt, as when its input is a pipe, and

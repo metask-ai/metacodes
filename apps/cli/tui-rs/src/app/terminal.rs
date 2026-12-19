@@ -327,8 +327,38 @@ pub fn shell_quote_single(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-pub fn buffer_path() -> PathBuf {
-    std::env::temp_dir().join(format!("metacodes-edit-buffer-{}.txt", std::process::id()))
+const BUFFER_DIR_PREFIX: &str = "metacodes-edit-buffer-";
+const BUFFER_FILE: &str = "buffer.txt";
+const BUFFER_DIR_ATTEMPTS: u32 = 64;
+
+fn private_buffer_dir() -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut taken = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+    for attempt in 0..BUFFER_DIR_ATTEMPTS {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!("{BUFFER_DIR_PREFIX}{pid}-{nanos:08x}-{attempt}"));
+        match make_private_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => taken = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(taken)
+}
+
+#[cfg(unix)]
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+#[cfg(not(unix))]
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new().create(dir)
 }
 
 #[cfg(unix)]
@@ -400,8 +430,23 @@ pub fn open_url(url: &str) {
 }
 
 #[cfg(not(windows))]
+const SHELLS: [&str; 2] = ["/bin/sh", "sh"];
+
+#[cfg(not(windows))]
 fn shell(command: &str) -> Option<std::process::ExitStatus> {
-    Command::new("/bin/sh").arg("-c").arg(command).status().ok()
+    shell_from(&SHELLS, command)
+}
+
+#[cfg(not(windows))]
+fn shell_from(shells: &[&str], command: &str) -> Option<std::process::ExitStatus> {
+    for sh in shells {
+        match Command::new(sh).arg("-c").arg(command).status() {
+            Ok(status) => return Some(status),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -482,13 +527,20 @@ fn edit_file(editor: &str, path: &Path) -> EditOutcome {
 }
 
 fn edit_buffer(editor: &str, text: &str) -> EditOutcome {
-    let path = buffer_path();
-    if write_private(&path, text).is_err() {
+    let Ok(dir) = private_buffer_dir() else {
+        return EditOutcome::Failed;
+    };
+    let outcome = edit_in(editor, &dir.join(BUFFER_FILE), text);
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome
+}
+
+fn edit_in(editor: &str, path: &Path, text: &str) -> EditOutcome {
+    if write_private(path, text).is_err() {
         return EditOutcome::Failed;
     }
-    let status = run_editor_process(editor, &path);
-    let read = std::fs::read(&path);
-    let _ = std::fs::remove_file(&path);
+    let status = run_editor_process(editor, path);
+    let read = std::fs::read(path);
     let Some(status) = status else {
         return EditOutcome::Failed;
     };
@@ -507,16 +559,21 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     file.write_all(text.as_bytes())
 }
 
 #[cfg(not(unix))]
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    std::fs::write(path, text)
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -525,6 +582,20 @@ mod tests {
     use super::cmd_arguments;
     use super::finish_edited_text;
     use super::windows_editor_command;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_missing_bin_sh_falls_back_to_sh_on_the_path() {
+        let status = super::shell_from(&["/no/such/dir/sh", "sh"], "exit 7").unwrap();
+        assert_eq!(status.code(), Some(7));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn no_shell_at_all_is_a_failure_not_a_panic() {
+        assert!(super::shell_from(&["/no/such/dir/sh"], "exit 0").is_none());
+        assert!(super::shell_from(&[], "exit 0").is_none());
+    }
 
     #[test]
     fn the_cmd_line_runs_with_delayed_expansion_off() {
