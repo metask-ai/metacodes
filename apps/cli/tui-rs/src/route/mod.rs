@@ -200,9 +200,14 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
         Unbound::MetaskLoginIncomplete => w.push_str(
             "No model is set up: the Metask sign-in has no API key and model chosen yet.\n",
         ),
-        Unbound::MetaskModelUnchosen => w.push_str(
-            "No model is set up: the Metask sign-in has no model chosen yet; /model chooses one.\n",
-        ),
+        Unbound::MetaskModelUnchosen => {
+            w.push_str(
+                "No model is set up: the Metask sign-in has no model chosen yet; /model chooses one.\n",
+            );
+            w.push_str("  Choose a model:               /model\n");
+            append_other_routes(&mut w, r, template);
+            return w;
+        }
         Unbound::SignedOut => w.push_str("No model is set up: you signed out of Metask.\n"),
         Unbound::MissingCredential {
             display_name,
@@ -289,6 +294,11 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
         }
     }
     w.push_str("  Sign in to Metask:            /login\n");
+    append_other_routes(&mut w, r, template);
+    w
+}
+
+fn append_other_routes(w: &mut String, r: &ReminderContext, template: &str) {
     if !r.unchosen_local.is_empty() && r.env_path.is_some() {
         w.push_str(&format!(
             "  Or use a key in .env:         /model ({})\n",
@@ -306,7 +316,6 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
         ));
     }
     w.push_str(&format!("  How to: {GUIDE_URL}\n"));
-    w
 }
 
 pub fn unchosen_local_notice(names: &[String]) -> String {
