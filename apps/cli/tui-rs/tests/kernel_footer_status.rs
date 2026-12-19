@@ -97,7 +97,7 @@ fn real_kernel_finish_run_resume_and_clear_refresh_footer_cache() {
         assert!(after_second > after_first, "{after_second} > {after_first}");
         drop(kernel);
 
-        let (sink, mut inbox) = kernel_support::channel_sink();
+        let (sink, _inbox) = kernel_support::channel_sink();
         let mut cfg = kernel_support::config(&sandbox, &provider);
         cfg.resume_session_id = Some(session_id.into());
         let mut resumed = RealKernel::start(cfg, sink).expect("resume start");
