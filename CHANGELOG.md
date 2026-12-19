@@ -12,6 +12,15 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Security
 
+- **The text Ctrl+G hands to `$VISUAL`/`$EDITOR` no longer goes through a
+  file anyone could prepare in advance:** `metacodes-tui` wrote the draft to
+  `metacodes-edit-buffer-<pid>.txt` directly in `TMPDIR` (or `/tmp`),
+  following a symbolic link someone else had put at that name, so another
+  account on the machine could have the draft written over any file you can
+  write. The draft now goes to a new file in a new directory only you can
+  open (`metacodes-edit-buffer-<pid>-<n>/buffer.txt`), created without
+  following links, and the whole directory is removed when the editor exits.
+
 - **`disableBypassPermissionsMode` turns `auto` off too, and so does a settings
   file that cannot be read or parsed:** `auto` has no classifier and runs what
   `bypassPermissions` runs, so before this `/mode auto` or `--permission auto`
@@ -72,6 +81,31 @@ status, compatibility boundaries, and entry points are defined by
   typed or pasted:** the Windows console delivers a character that is not on
   the keyboard layout as an Alt code, which the TUI took for a released key
   and ignored, so pasting `a★b` gave `ab`.
+- **Ctrl+Backspace deletes a word in `metacodes-tui` on macOS and Linux:**
+  xterm, GNOME Terminal, kitty, Ghostty, WezTerm, Windows Terminal (in WSL or
+  over SSH) and tmux send Ctrl+Backspace as the byte Ctrl+H sends, and the
+  input box deleted one character for it. That byte now deletes a word, as
+  Alt+Backspace and Ctrl+W do, in the input box and in the `/model` filter.
+  In a terminal whose Backspace key itself sends that byte (`stty erase ^H`)
+  it stays a plain Backspace, and there it now also deletes in reverse
+  search (Ctrl+R), the sign-in fields, the skill and dialog filters, where it
+  did nothing before. Ctrl+H sent through the Kitty keyboard protocol still
+  deletes one character.
+- **Copying in `metacodes-tui` on a Linux desktop puts the text on the
+  clipboard even when the terminal ignores OSC 52:** after OSC 52 the TUI now
+  tries `wl-copy` (when `WAYLAND_DISPLAY` is set), then `xclip -selection
+  clipboard` and `xsel --clipboard --input` (when `DISPLAY` is set), and says
+  `✓ Copied <n> chars` when one of them took it. Over SSH it runs none of
+  them ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md#the-default-interface)).
+- **Ctrl+Z gives the shell its window title back:** while `metacodes-tui` is
+  stopped the terminal shows the title it had before metacodes started, and
+  `fg` puts metacodes's own title back. A `kill -TSTP` from outside does the
+  same, and so does a crash. `METACODES_NO_TERMINAL_TITLE` still keeps every
+  title sequence off.
+- **Ctrl+G opens the editor on systems without `/bin/sh`:** `metacodes-tui`
+  runs `$VISUAL`/`$EDITOR` through `/bin/sh -c`, and now through the `sh`
+  found on `PATH` when `/bin/sh` does not exist (some minimal containers and
+  NixOS setups), instead of failing.
 - **A Messages address ending in `/v1` no longer sends requests to
   `/v1/v1/messages`:** `--base-url` on an Anthropic Messages channel (a
   built-in one such as `--provider deepseek --channel anthropic`, or Metask's),
