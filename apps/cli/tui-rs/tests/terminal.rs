@@ -298,6 +298,9 @@ fn probe_answers_are_taken_out_and_typed_keys_kept() {
 fn startup_typing_becomes_text_and_the_settle_wait_follows_the_round_trip() {
     assert_eq!(probe::startup_text(b"ab\rcd\x7fe\x1b[A\tz"), "ab\nce\tz");
     assert_eq!(probe::startup_text("中文\r\n".as_bytes()), "中文\n");
+    assert_eq!(probe::startup_text(b"first\x1b\rsecond"), "first\nsecond");
+    assert_eq!(probe::startup_text(b"first\x1b\r\nsecond"), "first\nsecond");
+    assert_eq!(probe::startup_text(b"first\x1b\nsecond"), "first\nsecond");
     assert_eq!(probe::settle_for(None), Duration::from_millis(50));
     assert_eq!(
         probe::settle_for(Some(Duration::from_millis(10))),

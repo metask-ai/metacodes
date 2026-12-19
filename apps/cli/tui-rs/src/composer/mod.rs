@@ -240,7 +240,8 @@ impl Composer {
     }
 
     fn insert_paste(&mut self, pasted: String) {
-        self.textarea.insert_str(&paste::with_line_feeds(pasted));
+        self.textarea
+            .insert_str(&paste::with_line_feeds(paste::without_escapes(pasted)));
         self.paste_burst.clear_after_explicit_paste();
     }
 

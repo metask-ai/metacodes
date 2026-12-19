@@ -50,6 +50,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **An escape character in a paste no longer reaches the draft or the
+  model in `metacodes-tui`:** a paste holding `ESC CR` showed two lines but
+  kept the escape in the text, so the draft read `first\x1b\nsecond` and
+  the model received the escape. `ESC CR` is now one line break, as in the
+  built-in Zig interface; a colour code or title sequence is dropped whole,
+  and any other escape character is dropped on its own. This holds for a bracketed
+  paste, a paste that arrives as key presses on Windows, and text typed or
+  pasted while `metacodes-tui` starts.
 - **A Messages address ending in `/v1` no longer sends requests to
   `/v1/v1/messages`:** `--base-url` on an Anthropic Messages channel (a
   built-in one such as `--provider deepseek --channel anthropic`, or Metask's),

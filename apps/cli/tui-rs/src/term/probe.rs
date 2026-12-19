@@ -189,10 +189,10 @@ pub fn startup_text(typed: &[u8]) -> String {
                         }
                     }
                 }
+                Some('\r') | Some('\n') | None => {}
                 Some(_) => {
                     chars.next();
                 }
-                None => {}
             },
             '\r' => {
                 if chars.peek() == Some(&'\n') {

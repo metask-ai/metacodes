@@ -1186,6 +1186,7 @@ fn console_records(d: &mut Driver, text: &str, gap: std::time::Duration) {
     for ch in text.chars() {
         let (code, modifiers) = match ch {
             '\r' => (KeyCode::Enter, KeyModifiers::NONE),
+            '\x1b' => (KeyCode::Esc, KeyModifiers::NONE),
             '\n' => (KeyCode::Char('j'), KeyModifiers::CONTROL),
             c if c.is_ascii_uppercase() => (KeyCode::Char(c), KeyModifiers::SHIFT),
             c => (KeyCode::Char(c), KeyModifiers::NONE),
@@ -1382,6 +1383,67 @@ fn a_typed_line_feed_between_two_letters_keeps_both_in_one_draft() {
 
     d.event(key(KeyCode::Enter));
     assert_eq!(d.kernel.inputs, vec!["a\nb".to_string()]);
+}
+
+#[test]
+fn esc_cr_in_a_bracketed_paste_is_one_line_break_in_the_draft_and_the_message() {
+    let mut d = driver("");
+    d.event(Event::Paste("first\x1b\rsecond".into()));
+    assert_eq!(d.state.composer.text(), "first\nsecond");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.inputs, vec!["first\nsecond".to_string()]);
+}
+
+#[test]
+fn a_bracketed_paste_keeps_no_escape_character_or_sequence() {
+    let mut d = driver("");
+    d.event(Event::Paste(
+        "\x1b[31mred\x1b[0m a\x1bb \x1b]0;title\x07c\x1b\r\nd\x1b".into(),
+    ));
+    assert_eq!(d.state.composer.text(), "red ab c\nd");
+}
+
+#[test]
+fn a_large_bracketed_paste_with_esc_cr_is_stored_without_the_escape() {
+    let root = tempfile::tempdir().unwrap();
+    let mut d = driver("");
+    d.state.state_root = Some(root.path().to_path_buf());
+    d.event(Event::Paste("one\x1b\rtwo\x1b\rthree\x1b\rfour".into()));
+    assert_eq!(d.state.composer.text(), "[Pasted text #1 +3 lines]");
+    let stored = root.path().join("pastes").join("1.txt");
+    assert_eq!(
+        std::fs::read_to_string(stored).unwrap(),
+        "one\ntwo\nthree\nfour"
+    );
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.inputs, vec!["one\ntwo\nthree\nfour".to_string()]);
+}
+
+#[test]
+fn esc_cr_in_a_paste_of_key_events_is_one_line_break_and_sends_nothing() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "first\x1b\rsecond",
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "first\nsecond");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.inputs, vec!["first\nsecond".to_string()]);
+}
+
+#[test]
+fn an_esc_typed_after_a_pause_still_arms_clearing_the_draft() {
+    let mut d = driver("");
+    typed(&mut d, "draft");
+    settle_burst(&mut d);
+    d.event(key(KeyCode::Esc));
+    assert_eq!(d.notice().as_deref(), Some("Esc again to clear"));
+    d.event(key(KeyCode::Esc));
+    assert_eq!(d.state.composer.text(), "");
 }
 
 #[test]

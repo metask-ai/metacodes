@@ -1219,7 +1219,8 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Mouse(ev) => terminal::mouse(state, ev),
         Event::Copied(notice) => terminal::copied(state, notice),
         Event::Edited { target, outcome } => terminal::edited(state, target, outcome),
-        Event::Paste(mut text) => {
+        Event::Paste(text) => {
+            let mut text = paste::without_escapes(text);
             state.press = None;
             let cleared = state.clear_kept_selection();
             if state.viewer.is_some() {
@@ -3271,6 +3272,9 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if key.kind == KeyEventKind::Release {
         return Vec::new();
     }
+    if pasted_escape(state, &key, now) {
+        return Vec::new();
+    }
     let key = pasted_tab_as_text(state, key, now);
     let plain_char = matches!(key.code, KeyCode::Char(_))
         && !key
@@ -3283,6 +3287,14 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     let mut fx = settle_burst(state, now);
     fx.extend(dispatch_key_inner(state, key, now));
     fx
+}
+
+fn pasted_escape(state: &UiState, key: &KeyEvent, now: Instant) -> bool {
+    key.code == KeyCode::Esc
+        && key.modifiers == KeyModifiers::NONE
+        && state.dialog.is_none()
+        && state.viewer.is_none()
+        && state.composer.burst_continues_at(now)
 }
 
 fn pasted_tab_as_text(state: &UiState, key: KeyEvent, now: Instant) -> KeyEvent {
