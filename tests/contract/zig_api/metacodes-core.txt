@@ -4574,6 +4574,7 @@ metacodes-core.transcript.FormatInfo.kernel_version: []const u8 = ""
 metacodes-core.transcript.FormatInfo.deinit: fn deinit(self: FormatInfo, allocator: std.mem.Allocator) void
 metacodes-core.transcript.FormatInfo.isFutureFormat: fn isFutureFormat(self: FormatInfo) bool
 metacodes-core.transcript.formatUnsupportedDiagnostic: fn formatUnsupportedDiagnostic(allocator: std.mem.Allocator, info: FormatInfo) error{OutOfMemory}![]u8
+metacodes-core.transcript.LEGACY_TITLE_SCAN_BYTES: const usize = 512 * 1024
 metacodes-core.transcript.MAX_META_BYTES: const usize = 1 * 1024 * 1024
 metacodes-core.transcript.genSessionId: fn genSessionId() SessionId
 metacodes-core.transcript.hashCwd: fn hashCwd(cwd: []const u8) [16]u8
@@ -5261,6 +5262,8 @@ metacodes-core.context_blocks.Diagnostic.index: usize
 metacodes-core.context_blocks.Diagnostic.issue: Issue
 metacodes-core.context_blocks.Diagnostic.format: fn format(self: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void
 metacodes-core.context_blocks.validate: fn validate(blocks: []const Block, limits: Limits) ?Diagnostic
+metacodes-core.context_blocks.isRendered: fn isRendered(text: []const u8) bool
+metacodes-core.context_blocks.isRenderedPrefix: fn isRenderedPrefix(text: []const u8) bool
 metacodes-core.context_blocks.render: fn render(allocator: std.mem.Allocator, blocks: []const Block) !?[]u8
 metacodes-core.time_context: file
 metacodes-core.time_context.label: const = "currentDate"

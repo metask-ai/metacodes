@@ -50,6 +50,17 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`/resume` lists a session by the first line you typed, not by the
+  context the kernel added before it:** a session run through the kernel, a
+  chat or a Skill, was listed as `<system-reminder> The host application
+  provided the following context…`, because the date the kernel sends with
+  the first message is stored ahead of what you typed. The title now skips
+  that context and the notes the runtime adds itself, and a Skill call is
+  titled as you typed it, such as `/release-notes v1.2`. Sessions saved
+  before this fix are listed by the corrected title too: the list reads it
+  from the start of the saved conversation and leaves `meta.json` as it is.
+  This is not an ABI change: the `title` field keeps its place and type.
+
 - **`metacodes-tui` on Windows no longer drops symbols such as ★ that are
   typed or pasted:** the Windows console delivers a character that is not on
   the keyboard layout as an Alt code, which the TUI took for a released key
