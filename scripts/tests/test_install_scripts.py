@@ -299,6 +299,88 @@ class InstallShTest(unittest.TestCase):
         self.assertTrue(self.alive(daemon))
         self.assertTrue(prefix.exists())
 
+    def test_uninstall_leaves_a_sibling_install_whose_name_extends_this_ones_alone(self):
+        prefix = self.prefix("0.6.0")
+        sibling = (self.tmp / "opt" / "metacodes-dev").resolve()
+        (sibling / "bin").mkdir(parents=True)
+        host, daemon = self.tinykg_service(sibling)
+        session = self.spawn_detached('exec -a "$1/bin/metacodes" sleep 300', "session", str(sibling))
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("pids:", err)
+        self.assertNotIn("stopped this install's TinyKG service", err)
+        self.assertFalse(prefix.exists())
+        self.assertTrue(self.alive(host))
+        self.assertTrue(self.alive(daemon))
+        self.assertTrue(self.alive(session))
+        self.assertTrue(sibling.is_dir())
+
+    def run_without_home(self, home, *options, shell="/bin/sh"):
+        argv_file = self.tmp / "argv"
+        if argv_file.exists():
+            argv_file.unlink()
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "STUB_ARGV": str(argv_file),
+            "LC_ALL": "en_US.UTF-8",
+        }
+        if home is not None:
+            env["HOME"] = home
+        completed = subprocess.run(
+            [shell, str(INSTALL_SH), "--no-sdk", *options],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        argv = argv_file.read_text(encoding="utf-8").splitlines() if argv_file.exists() else None
+        return completed.returncode, completed.stderr, argv
+
+    def test_without_a_home_the_default_prefix_or_launcher_directory_is_refused_before_the_unit_runs(self):
+        unit = self.unit("0.6.0", True, shared_state=True)
+        link = self.tmp / "links"
+        prefix = self.tmp / "opt" / "metacodes"
+        for shell in posix_shells():
+            for home in (None, ""):
+                for options in ((str(unit),), ("--no-link", str(unit)), ("--prefix", str(prefix), str(unit)), ("--link", str(link), str(unit))):
+                    with self.subTest(shell=shell, home=home, options=options):
+                        code, err, argv = self.run_without_home(home, *options, shell=shell)
+                        self.assertNotEqual(code, 0, err)
+                        self.assertIn("HOME is not set", err)
+                        self.assertIn("--prefix", err)
+                        self.assertIsNone(argv)
+                        self.assertFalse((self.tmp / ".local").exists())
+
+    def test_without_a_home_an_install_named_by_prefix_and_link_runs_without_shared_state(self):
+        unit = self.unit("0.6.0", True, shared_state=True)
+        prefix = self.tmp / "opt" / "metacodes"
+        link = self.tmp / "links"
+        for shell in posix_shells():
+            for home in (None, ""):
+                for link_options in (("--no-link",), ("--link", str(link))):
+                    with self.subTest(shell=shell, home=home, link=link_options):
+                        code, err, argv = self.run_without_home(home, "--prefix", str(prefix), *link_options, str(unit), shell=shell)
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual(argv[argv.index("--prefix") + 1], str(prefix))
+                        self.assertNotIn("--shared-state", argv)
+                        if link_options[0] == "--link":
+                            self.assertEqual(argv[argv.index("--link") + 1], str(link))
+                        else:
+                            self.assertNotIn("--link", argv)
+
+    def test_without_a_home_an_uninstall_named_by_prefix_removes_the_install(self):
+        for shell in posix_shells():
+            for home in (None, ""):
+                with self.subTest(shell=shell, home=home):
+                    prefix = self.prefix("0.6.0")
+                    code, err, _ = self.run_without_home(home, "--prefix", str(prefix), "--no-link", "--uninstall", shell=shell)
+                    self.assertEqual(code, 0, err)
+                    self.assertFalse(prefix.exists())
+
     def test_only_standard_releases_with_support_receive_shared_state(self):
         home = self.tmp / "home"
         prefix = home / ".local" / "opt" / "metacodes"
