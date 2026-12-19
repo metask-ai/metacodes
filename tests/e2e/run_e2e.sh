@@ -28,8 +28,9 @@ fi
 [[ -x "$BIN" ]] || { echo "编译后仍无 $BIN" >&2; exit 1; }
 
 # 2) 时间戳 run 目录
+RUNS_DIR="${E2E_RUNS_DIR:-$E2E_DIR/runs}"
 TS="$(date +%Y%m%d-%H%M%S)-${E2E_RUN_LABEL:-run}-${E2E_TRIAL:-0}-$$-${RANDOM:-0}"
-RUN_DIR="$E2E_DIR/runs/$TS"
+RUN_DIR="$RUNS_DIR/$TS"
 mkdir -p "$RUN_DIR"
 REPORT="$RUN_DIR/REPORT.md"
 report_header "$REPORT" "$TS"
@@ -45,7 +46,7 @@ prune_runs() {
   fi
   # 留最近 N 个(按名字倒序,名字是时间戳 → 字典序=时间序)
   local keep="$E2E_KEEP"
-  ( cd "$E2E_DIR/runs" 2>/dev/null && ls -1d */ 2>/dev/null | sort -r | tail -n +"$(( keep + 1 ))" \
+  ( cd "$RUNS_DIR" 2>/dev/null && ls -1d */ 2>/dev/null | sort -r | tail -n +"$(( keep + 1 ))" \
       | while IFS= read -r d; do rm -rf "$d"; done )
 }
 trap prune_runs EXIT
