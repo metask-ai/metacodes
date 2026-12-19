@@ -47,6 +47,20 @@ status, compatibility boundaries, and entry points are defined by
   access and cannot be allowed for the session. Sub-agents, `TaskBatch`
   workers, teammates and the `!` shell command behave the same
   ([doc/API.md](doc/API.md#stored-password-reads-and-writes)).
+- **A protected file can no longer be written through a link with no
+  target, a spelling a case-insensitive disk folds onto it, or an
+  `ApplyPatch` through a link:** on macOS's default disk `.proﬁle` (with
+  the `ﬁ` ligature) and `.ßh/authorized_keys` are `.profile` and
+  `.ssh/authorized_keys`, so a `Write` to a new file with such a name created
+  the protected file without asking; such letters (`ß`, `ẞ`, `ſ`, the Kelvin
+  sign, `ﬀ` `ﬁ` `ﬂ` `ﬃ` `ﬄ` `ﬅ` `ﬆ`) now count as the ASCII letters they
+  fold to on every platform. A `Write`, `Edit` or `NotebookEdit` through a
+  symbolic link whose target does not exist is denied in every mode, as it
+  would create whatever file the link names. `ApplyPatch` checked only the
+  path written in the patch: it now refuses a patch that adds, updates or
+  deletes a protected file through a link or a folded spelling, or moves a
+  protected file away, in every mode
+  ([doc/API.md](doc/API.md#permission-modes-at-startup)).
 
 ### Fixed
 

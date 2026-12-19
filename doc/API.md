@@ -2012,14 +2012,24 @@ owns the terminal.
 
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare ASCII case-insensitively, so `.ENV`,
-`.git\config` and `.GIT/config` are `.env` and `.git/config`; a segment's
+`.git\config` and `.GIT/config` are `.env` and `.git/config`; the letters a
+case-insensitive volume such as macOS's default APFS reads as ASCII letters
+compare as those letters too (`ß` and `ẞ` as `ss`, `ſ` as `s`, the Kelvin
+sign as `k`, the ligatures `ﬀ` `ﬁ` `ﬂ` `ﬃ` `ﬄ` `ﬅ` `ﬆ` as the letters they
+join), so `.proﬁle` and `.ßh/authorized_keys` are `.profile` and
+`.ssh/authorized_keys` even before the file exists; a segment's
 trailing dots and spaces and an NTFS stream suffix (`:name`) are ignored, and
 `.docker/config.json` and `.kube/config` match the path's last two segments.
 The check reads the path the tool opens (Write's `file_path` or `path`, Edit's
 `file_path`, NotebookEdit's `notebook_path`, trimmed, `~`-expanded and resolved
 against the working directory) and the physical path its longest existing
 prefix resolves to, so a symbolic link or a Windows short name into `.git`
-asks too; when no physical path can be worked out, the write asks.
+asks too; when no physical path can be worked out, the write asks. A Write,
+Edit or NotebookEdit through a symbolic link whose target does not exist, as
+the file or as a directory on its path, is denied in every mode. ApplyPatch
+runs the same check on every file a patch adds, updates or deletes and on the
+source of a move, and refuses the whole patch when one of them is protected or
+reached through such a link.
 
 The `acceptEdits` working-directory check and the `permissions.deny`,
 `permissions.ask` and `permissions.allow` path rules (`Read(...)`, `Edit(...)`,
