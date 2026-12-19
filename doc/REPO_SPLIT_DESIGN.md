@@ -2,6 +2,8 @@
 
 状态：方案已确认，第 0 步（本文档）与第 1 步（`bench/` 独立为 [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench) 仓库并从主仓移除）已完成；其余步骤按 §8 的分解推进。
 
+内置 Zig 界面 `apps/cli/src/repl/` 已删除，交互会话只由 `metacodes-tui` 承担；下文对 `repl/` 文件的引用是写作时的盘点，不再对应现有文件。
+
 metacodes 现在是一个仓库，里面耦合着三样东西：内核（agent 运行时和对外的 C
 ABI）、呈现态（TUI、web）和 bench（评测工作台）。目标是拆成三个仓库：内核有自己的版本和发布节奏，TUI
 锁定一个内核版本构建，升级内核时由 TUI 自己解决冲突；内核改动不再跑 TUI 的测试。

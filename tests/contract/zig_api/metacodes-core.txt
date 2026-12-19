@@ -8632,6 +8632,7 @@ metacodes-core.api_provider_factory.OwnedRoute.web_search_url: ?[]u8
 metacodes-core.api_provider_factory.OwnedRoute.web_search_model: ?[]u8
 metacodes-core.api_provider_factory.OwnedRoute.web_search_source: types.WebSearchRoute.Source = .same_offer
 metacodes-core.api_provider_factory.OwnedRoute.web_search_secret: ?[]u8 = null
+metacodes-core.api_provider_factory.OwnedRoute.auth_scheme: ?auth_header_mod.AuthScheme = null
 metacodes-core.api_provider_factory.OwnedProvider: struct
 metacodes-core.api_provider_factory.OwnedProvider.io: *std.Io.Threaded
 metacodes-core.api_provider_factory.OwnedProvider.allocator: std.mem.Allocator
@@ -9686,6 +9687,7 @@ metacodes-core.types.Config.answers_file: ?[]const u8 = null
 metacodes-core.types.Config.base_url: ?[]const u8 = null
 metacodes-core.types.Config.web_search: ?WebSearchRoute = null
 metacodes-core.types.Config.auth_precedence: AuthPrecedence = .api_key_first
+metacodes-core.types.Config.auth_precedence_explicit: bool = false
 metacodes-core.types.Config.record_dir: ?[]const u8 = null
 metacodes-core.types.Config.state_dir: ?[]const u8 = null
 metacodes-core.types.Config.state_root: []const u8 = ""
@@ -10761,6 +10763,11 @@ metacodes-core.permission_decision.Context.path_check_allocator: ?std.mem.Alloca
 metacodes-core.permission_decision.effectiveMode: fn effectiveMode(mode: Mode, settings: ?*const settings_mod.MergedSettings) Mode
 metacodes-core.permission_decision.check: fn check(ctx: *const Context, tool_name: []const u8, args: []const u8) Decision
 metacodes-core.permission_decision.checkClassified: fn checkClassified( ctx: *const Context, tool_name: []const u8, args: []const u8, category_override: ?category.ToolCategory, ) Decision
+metacodes-core.permission_decision.PathProtection: enum
+metacodes-core.permission_decision.PathProtection.unprotected
+metacodes-core.permission_decision.PathProtection.protected
+metacodes-core.permission_decision.PathProtection.dangling_link
+metacodes-core.permission_decision.pathProtection: fn pathProtection(gpa: std.mem.Allocator, path: []const u8) PathProtection
 metacodes-core.permission_rule_spec: file
 metacodes-core.permission_rule_spec.Spec: union(enum)
 metacodes-core.permission_rule_spec.Spec.all
@@ -10796,7 +10803,12 @@ metacodes-core.permission_rule_spec.RuleMode.ask
 metacodes-core.permission_rule_spec.matchesMode: fn matchesMode(spec: *const RuleSpec, mctx: *const MatchContext, tool_name: []const u8, args: []const u8, mode: RuleMode) bool
 metacodes-core.permission_rule_spec.toolPathArg: fn toolPathArg(tool_name: []const u8, args: []const u8) []const u8
 metacodes-core.permission_rule_spec.resolveToolPath: fn resolveToolPath(gpa: std.mem.Allocator, escaped: []const u8, mctx: *const MatchContext) error{OutOfMemory}!?[]u8
+metacodes-core.permission_rule_spec.PhysicalPath: union(enum)
+metacodes-core.permission_rule_spec.PhysicalPath.resolved: []u8
+metacodes-core.permission_rule_spec.PhysicalPath.unresolved
+metacodes-core.permission_rule_spec.PhysicalPath.dangling_link
 metacodes-core.permission_rule_spec.physicalPath: fn physicalPath(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]u8
+metacodes-core.permission_rule_spec.physicalTarget: fn physicalTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!PhysicalPath
 metacodes-core.permission_rule_spec.commandFromArgs: fn commandFromArgs(gpa: std.mem.Allocator, args: []const u8) error{OutOfMemory}!?[]u8
 metacodes-core.permission_rule_spec.matchesBashPattern: fn matchesBashPattern(pattern: []const u8, cmd: []const u8) bool
 metacodes-core.permission_rule_spec.isInWorkingDirs: fn isInWorkingDirs(mctx: *const MatchContext, file_path: []const u8) bool

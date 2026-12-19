@@ -14,7 +14,7 @@
 //!   resolves to.
 //!
 //! Through the real CLI (`METACODES_TEST_CLI_BIN`): without a credential the
-//! uses nobody watches — `-p`, `serve`, a REPL fed by a pipe — still
+//! uses nobody watches — `-p` and `serve` — still
 //! stop at once, non-zero, with the sign-in hint and no request; so does an
 //! incomplete Metask sign-in under `-p`.
 
@@ -331,7 +331,7 @@ fn runCli(case: *Case, cli: []const u8, env: []const []const u8, args: []const [
     return .{ .exit_code = out.exit_code, .stderr = out.stderr };
 }
 
-test "unbound: without a credential -p, serve and a piped REPL stop at once, non-zero, sending nothing (#484)" {
+test "unbound: without a credential -p and serve stop at once, non-zero, sending nothing, and a piped start without metacodes-tui exits 2 (#484)" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
     var case: Case = undefined;
@@ -347,8 +347,6 @@ test "unbound: without a credential -p, serve and a piped REPL stop at once, non
     const uses = [_][]const []const u8{
         &.{ "-p", "hi" },
         &.{ "serve", "0" },
-        // No `-p`, but nobody at a terminal either: not the TUI.
-        &.{},
     };
     for (uses) |args| {
         const run = try runCli(&case, cli, &.{base_url}, args);
@@ -357,6 +355,11 @@ test "unbound: without a credential -p, serve and a piped REPL stop at once, non
         try expectContains(run.stderr, "Authentication required.");
         try expectContains(run.stderr, "No token value was printed.");
     }
+    const piped = try runCli(&case, cli, &.{base_url}, &.{});
+    errdefer std.debug.print("piped: exit {d}; stderr:\n{s}\n", .{ piped.exit_code, piped.stderr });
+    try testing.expectEqual(@as(i32, 2), piped.exit_code);
+    try expectContains(piped.stderr, "error: an interactive session runs in ");
+    try expectContains(piped.stderr, ", which is missing\n");
     try testing.expectEqual(@as(usize, 0), server.requestCount());
 }
 

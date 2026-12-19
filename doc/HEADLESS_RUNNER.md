@@ -19,7 +19,7 @@ the base package and pass the selected directories to the product runtime.
 | `packages/runner/src/routing.zig` | provider routes, stored selections and presets, model-list cache and renewal; shared product services without an `App` dependency |
 | `packages/runner/src/startup.zig` | frontend presentation, credential lifetime, `App` initialization and the dispatch of a run (`-p`, `--resume-response`, `teamwork run`, a teammate process, `--dump-prompt`) |
 | `packages/runner/src/app.zig`, `app/` | the `App`: configuration, provider routing, MCP and TinyKG startup, session state |
-| `packages/runner/src/model_listing.zig` | live session offers, credential readiness, provider notes and the selection submitted to the kernel. The terminal owns the picker in `apps/cli/src/repl/model_picker.zig` |
+| `packages/runner/src/model_listing.zig` | live session offers, credential readiness, provider notes and the selection submitted to the kernel |
 | `packages/runner/src/next_step.zig` | looks up the route behind the failed request, including a provider disabled after selection. The CLI and `-p` classify the failure and format the last line with `packages/base/src/next_step.zig` |
 | `packages/runner/src/teamwork_host.zig` | the `App` as Teamwork's host (`teamwork.command.AppHost`), for `teamwork run` and the TUI's `/teamwork` |
 | `packages/runner/src/web_surface.zig` | how `serve` exposes its HTTP server (`Surface`): the bind address, the `--web-token` check, `--web-allow-unauth` and the default `--max-sessions` |

@@ -3095,7 +3095,8 @@ name the model sees.
 3. Core safety (`core_safety`): a `Write`, `Edit` or `NotebookEdit` of a
    protected path (`.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.env`, shell
    profiles, ...), however it is spelled (either separator, any ASCII case;
-   [doc/API.md](API.md#permission-modes-at-startup)), asks, a
+   [doc/API.md](API.md#permission-modes-at-startup)), asks, one through a
+   symbolic link whose target does not exist denies, a
    `Bash` or `Monitor` command that writes a stored password out (a
    credential read whose output goes to a file other than `/dev/null`, a
    `tee`, `-o`, `dd of=`, `Export-Clixml`, `Out-File` or a heredoc in the same
