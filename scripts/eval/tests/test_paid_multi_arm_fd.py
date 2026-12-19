@@ -138,7 +138,7 @@ run_session "$4" "$5" "$6" "$7" "$8"
                     set -e
                     source {shlex.quote(str((ROOT / 'tests/e2e/lib.sh').resolve()))}
                     local_e2e="$(cd "$(dirname "$0")" && pwd)"
-                    run_dir="$local_e2e/runs/fd-bridge-$$"
+                    run_dir="${{E2E_RUNS_DIR:-$local_e2e/runs}}/fd-bridge-$$"
                     mkdir -p "$run_dir"
                     rc="$(run_session \\
                       "$local_e2e/scenarios/fd_bridge.txt" \\

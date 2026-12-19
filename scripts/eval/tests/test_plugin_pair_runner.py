@@ -447,8 +447,8 @@ class PluginPairRunnerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
             os.environ, {"BASH_ENV": "/tmp/hook.sh", "METASK_API_KEY": "old-key"}
         ), mock.patch("scripts.eval.paired_runner.subprocess.run", side_effect=fake_run):
-            # A stand-in repository root: `_run_once` only needs the harness
-            # path (mocked) and the runs directory it diffs before/after.
+            # A stand-in repository root: `_run_once` invokes the harness
+            # path (mocked) via E2E_RUNS_DIR and moves the result into runs/.
             root = Path(directory)
             (root / "tests/e2e/runs").mkdir(parents=True)
             with self.assertRaisesRegex(ValidationError, "run"):  # no run directory was produced
