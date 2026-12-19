@@ -25,7 +25,10 @@ verbatim), `message` (safe to display), `http_status`, `request_id`, `retry`
 The API key comes from `apiKey`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `baseUrl` is the full endpoint; empty means the
-provider's official one.
+provider's official one. A `baseUrl` ending in another protocol's endpoint
+path than the one `provider` and `openaiProtocol` select, such as
+`openaiProtocol: 'responses'` with `.../v1/chat/completions`, throws an
+`Error` with `code` `INVALID_ARGUMENT` whose message names both protocols.
 
 Preview features default to disabled. `new metacodes.Runtime({ preview: true })`
 opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session

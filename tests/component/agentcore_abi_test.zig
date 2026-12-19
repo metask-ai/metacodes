@@ -1004,7 +1004,8 @@ const PublicSessionFixture = struct {
         host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
         host_config.shell_policy_code = wire.SHELL_DISABLED;
         host_config.api_key = sdk.bytesView("test-key");
-        host_config.base_url = sdk.bytesView(base_url);
+        var endpoint_buffer: [256]u8 = undefined;
+        host_config.base_url = sdk.bytesView(providerEndpoint(&endpoint_buffer, base_url, provider_kind_code, protocol_kind_code));
         host_config.workspace_root = sdk.bytesView(root);
         host_config.workspace_home = sdk.bytesView(root);
         host_config.durable_budget = budget;
@@ -5805,7 +5806,8 @@ test "L2 public AgentCore OpenAI chat delivers text from usage:null chunks to th
         host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
         host_config.shell_policy_code = wire.SHELL_DISABLED;
         host_config.api_key = sdk.bytesView("test-key");
-        host_config.base_url = sdk.bytesView(url);
+        var endpoint_buffer: [256]u8 = undefined;
+        host_config.base_url = sdk.bytesView(providerEndpoint(&endpoint_buffer, url, wire.PROVIDER_OPENAI, wire.PROTOCOL_DEFAULT));
         host_config.workspace_root = sdk.bytesView(root);
         host_config.workspace_home = sdk.bytesView(root);
         var session_config = sessionCreateConfig(&host_config, "gpt-4o");
@@ -8905,7 +8907,8 @@ test "L2 bound catalog executes model Skill and preserves nested policy lineage"
     defer a.free(openai_url);
 
     host_config.provider_kind_code = wire.PROVIDER_OPENAI;
-    host_config.base_url = sdk.bytesView(openai_url);
+    var endpoint_buffer: [256]u8 = undefined;
+    host_config.base_url = sdk.bytesView(providerEndpoint(&endpoint_buffer, openai_url, wire.PROVIDER_OPENAI, wire.PROTOCOL_DEFAULT));
     var openai_probe = Probe{};
     callbacks.ctx = &openai_probe;
     var openai_session: ?*wire.SessionHandle = null;
@@ -8974,7 +8977,8 @@ test "L2 bound catalog executes model Skill and preserves nested policy lineage"
     defer a.free(responses_fork_url);
 
     host_config.protocol_kind_code = wire.OPENAI_PROTOCOL_RESPONSES;
-    host_config.base_url = sdk.bytesView(responses_fork_url);
+    var responses_endpoint_buffer: [256]u8 = undefined;
+    host_config.base_url = sdk.bytesView(providerEndpoint(&responses_endpoint_buffer, responses_fork_url, wire.PROVIDER_OPENAI, wire.OPENAI_PROTOCOL_RESPONSES));
     var responses_fork_probe = Probe{};
     callbacks.ctx = &responses_fork_probe;
     var responses_fork_session: ?*wire.SessionHandle = null;
@@ -28835,6 +28839,17 @@ test "L2 run policy: harnessmm, rsi and rsi_policy reach the Run as the CLI's --
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, missing), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
 }
 
+fn providerEndpoint(buffer: []u8, url: []const u8, provider_code: u32, protocol_code: u32) []const u8 {
+    const messages = "/v1/messages";
+    if (provider_code == wire.PROVIDER_ANTHROPIC or !std.mem.endsWith(u8, url, messages)) return url;
+    const path = switch (provider_code) {
+        wire.PROVIDER_OPENAI => if (protocol_code == wire.OPENAI_PROTOCOL_RESPONSES) "/v1/responses" else "/v1/chat/completions",
+        wire.PROVIDER_GEMINI => "/v1beta",
+        else => "",
+    };
+    return std.fmt.bufPrint(buffer, "{s}{s}", .{ url[0 .. url.len - messages.len], path }) catch url;
+}
+
 fn createControlSession(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, provider_code: u32, url: []const u8, root: []const u8, tools: []const wire.BytesViewV1, journal: u32, run_control_flags: u32, session: *?*wire.SessionHandle) u32 {
     var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
     host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
@@ -28842,7 +28857,8 @@ fn createControlSession(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, pro
     host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
     host_config.shell_policy_code = wire.SHELL_DISABLED;
     host_config.api_key = sdk.bytesView("test-key");
-    host_config.base_url = sdk.bytesView(url);
+    var endpoint_buffer: [256]u8 = undefined;
+    host_config.base_url = sdk.bytesView(providerEndpoint(&endpoint_buffer, url, provider_code, wire.PROTOCOL_DEFAULT));
     host_config.workspace_root = sdk.bytesView(root);
     host_config.workspace_home = sdk.bytesView(root);
     host_config.allowed_tools = if (tools.len == 0) null else tools.ptr;
@@ -29072,6 +29088,168 @@ test "L2 session: a Bedrock route creates a Session that sends Converse requests
 
     const responses = try std.fmt.allocPrint(arena, "{{\"provider_kind_code\":{d},\"protocol_kind_code\":{d},\"api_key\":\"k\",\"model\":\"m\"}}", .{ wire.PROVIDER_BEDROCK, wire.OPENAI_PROTOCOL_RESPONSES });
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, responses), wire.STATUS_INVALID_ARGUMENT, "unknown_protocol");
+}
+
+const ProtocolMismatchCase = struct {
+    provider: u32,
+    protocol: u32 = wire.PROTOCOL_DEFAULT,
+    path: []const u8,
+    message: ?[]const u8 = null,
+};
+
+const protocol_mismatches = [_]ProtocolMismatchCase{
+    .{ .provider = wire.PROVIDER_OPENAI, .path = "/v1/responses", .message = "base_url ends in the OpenAI Responses endpoint path, but provider_kind_code and protocol_kind_code select OpenAI Chat Completions" },
+    .{ .provider = wire.PROVIDER_OPENAI, .path = "/v1/messages" },
+    .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .path = "/v1/chat/completions", .message = "base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind_code and protocol_kind_code select OpenAI Responses" },
+    .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .path = "/v1/chat/completions/?api-version=2024-10-21" },
+    .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .path = "/v1/messages" },
+    .{ .provider = wire.PROVIDER_OPENAI, .path = "/v1beta/models/gemini-pro:streamGenerateContent" },
+    .{ .provider = wire.PROVIDER_ANTHROPIC, .path = "/v1/chat/completions", .message = "base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind_code and protocol_kind_code select Anthropic Messages" },
+    .{ .provider = wire.PROVIDER_ANTHROPIC, .path = "/v1/Responses#top" },
+    .{ .provider = wire.PROVIDER_ANTHROPIC, .path = "/model/m/converse-stream" },
+    .{ .provider = wire.PROVIDER_GEMINI, .path = "/v1/messages" },
+    .{ .provider = wire.PROVIDER_BEDROCK, .path = "/v1/chat/completions" },
+};
+
+fn expectProtocolMismatchDiagnostic(case: ProtocolMismatchCase, diagnostic: []const u8) !void {
+    if (case.message) |message| try std.testing.expectEqualStrings(message, diagnostic);
+    try std.testing.expect(std.mem.startsWith(u8, diagnostic, "base_url ends in the "));
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "provider_kind_code and protocol_kind_code select ") != null);
+}
+
+test "L2 base_url protocol: set_route refuses a base_url whose endpoint path belongs to another protocol than provider_kind_code and protocol_kind_code select, and the Session keeps its route" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var server = try harness.MockServer.startCassette(&.{ OPENAI_FINAL_SSE, OPENAI_FINAL_SSE, OPENAI_RESPONSES_FINAL_SSE, OPENAI_FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.port});
+    const chat_url = try std.fmt.allocPrint(arena, "{s}/v1/chat/completions", .{origin});
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_OPENAI, chat_url, fixture.settings.root, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
+    defer destroyTranscriptSession(&fixture, &session);
+    try runControlText(&fixture, session, 1, "remember kiwi");
+
+    for (protocol_mismatches) |case| {
+        const url = try std.fmt.allocPrint(arena, "{s}{s}", .{ origin, case.path });
+        const request = try std.fmt.allocPrint(arena, "{{\"provider_kind_code\":{d},\"protocol_kind_code\":{d},\"base_url\":{f},\"api_key\":\"other-key\",\"model\":\"other-model\"}}", .{ case.provider, case.protocol, std.json.fmt(url, .{}) });
+        const answer = try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, request);
+        const refusal = try expectProviderRefusal(&fixture, answer, wire.STATUS_INVALID_ARGUMENT, "invalid_base_url");
+        try std.testing.expectEqualStrings(url, refusal.get("base_url").?.string);
+        try std.testing.expectEqualStrings("protocol_mismatch", refusal.get("problem").?.string);
+        try expectProtocolMismatchDiagnostic(case, answer.diagnostic);
+    }
+
+    try runControlText(&fixture, session, 2, "which fruit?");
+    const kept = server.requestAt(1) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.startsWith(u8, requestLineOf(kept), "POST /v1/chat/completions "));
+    try std.testing.expect(std.mem.indexOf(u8, kept.body(), "\"model\":\"test-model\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kept.body(), "remember kiwi") != null);
+    _ = std.ascii.indexOfIgnoreCase(kept.raw, "authorization: Bearer test-key") orelse return error.MissingBearer;
+
+    const responses = try std.fmt.allocPrint(arena, "{{\"provider_kind_code\":{d},\"protocol_kind_code\":{d},\"base_url\":\"{s}/v1/responses\",\"api_key\":\"responses-key\",\"model\":\"responses-model\"}}", .{ wire.PROVIDER_OPENAI, wire.OPENAI_PROTOCOL_RESPONSES, origin });
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, responses));
+    try runControlText(&fixture, session, 3, "and on Responses?");
+    try std.testing.expect(std.mem.startsWith(u8, requestLineOf(server.requestAt(2) orelse return error.NoRequestCaptured), "POST /v1/responses "));
+
+    const bare = try std.fmt.allocPrint(arena, "{{\"provider_kind_code\":{d},\"base_url\":\"{s}/v1\",\"api_key\":\"bare-key\",\"model\":\"bare-model\"}}", .{ wire.PROVIDER_OPENAI, origin });
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, bare));
+    try runControlText(&fixture, session, 4, "and without an endpoint path?");
+    const unsuffixed = server.requestAt(3) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.startsWith(u8, requestLineOf(unsuffixed), "POST /v1 "));
+    try std.testing.expect(std.mem.indexOf(u8, unsuffixed.body(), "\"model\":\"bare-model\"") != null);
+
+    const messages = try std.fmt.allocPrint(arena, "{{\"provider_kind_code\":{d},\"base_url\":\"{s}/v1/messages\",\"api_key\":\"anthropic-key\",\"model\":\"claude-model\"}}", .{ wire.PROVIDER_ANTHROPIC, origin });
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, messages));
+    try runControlText(&fixture, session, 5, "and on Messages?");
+    try std.testing.expect(std.mem.startsWith(u8, requestLineOf(server.requestAt(4) orelse return error.NoRequestCaptured), "POST /v1/messages "));
+}
+
+fn mismatchHost(fixture: *AuthFixture, case: ProtocolMismatchCase, url: []const u8) wire.SessionHostConfigV1 {
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = case.provider;
+    host.protocol_kind_code = case.protocol;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(fixture.settings.root);
+    host.workspace_home = sdk.bytesView(fixture.settings.root);
+    host.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+    return host;
+}
+
+test "L2 base_url protocol: create and initialize refuse a base_url whose endpoint path belongs to another protocol, and accept the same provider and protocol at its own endpoint or at a base_url without one" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const callbacks = eventCallbacks(null, acceptEvent);
+    for (protocol_mismatches) |case| {
+        const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:9{s}", .{case.path});
+        var host = mismatchHost(&fixture, case, url);
+        var config = sessionCreateConfig(&host, "test-model");
+        var session: ?*wire.SessionHandle = null;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.session().create()(fixture.runtime, &config, &callbacks, &session, &diagnostic));
+        try std.testing.expect(session == null);
+        try expectProtocolMismatchDiagnostic(case, try fixture.take(&diagnostic));
+
+        var initialize = std.mem.zeroes(wire.SessionInitializeConfigV1);
+        initialize.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+        initialize.create_config = &config;
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.sessionControl().initialize().?(fixture.runtime, &initialize, &callbacks, &session, null, &diagnostic));
+        try std.testing.expect(session == null);
+        try expectProtocolMismatchDiagnostic(case, try fixture.take(&diagnostic));
+    }
+
+    for ([_]ProtocolMismatchCase{
+        .{ .provider = wire.PROVIDER_OPENAI, .path = "/v1/chat/completions" },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .path = "/v1/responses?api-version=1" },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .path = "/v1" },
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .path = "/v1/messages" },
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .path = "" },
+        .{ .provider = wire.PROVIDER_GEMINI, .path = "/v1beta" },
+        .{ .provider = wire.PROVIDER_BEDROCK, .path = "" },
+    }) |case| {
+        const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:9{s}", .{case.path});
+        var host = mismatchHost(&fixture, case, url);
+        var config = sessionCreateConfig(&host, "test-model");
+        var session: ?*wire.SessionHandle = null;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &config, &callbacks, &session, &diagnostic));
+        destroyTranscriptSession(&fixture, &session);
+    }
+}
+
+test "L2 base_url protocol: restore refuses a Host base_url whose endpoint path belongs to another protocol, and restores the same checkpoint at a matching one" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try rig.run(session, "first input");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+
+    const chat_url = try std.fmt.allocPrint(fixture.arena(), "http://127.0.0.1:{d}/v1/chat/completions", .{server.port});
+    for ([_]RestoreEntry{ .restore, .initialize }) |entry| {
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try rig.open(entry, .{ .base_url = chat_url }, &session));
+        try std.testing.expectEqualStrings("base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind_code and protocol_kind_code select Anthropic Messages", rig.diagnostic);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try rig.open(entry, .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .base_url = chat_url }, &session));
+        try std.testing.expectEqualStrings("base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind_code and protocol_kind_code select OpenAI Responses", rig.diagnostic);
+    }
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.restore, .{}, &session));
+    try rig.run(session, "second input");
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "first input") != null);
 }
 
 test "L2 run policy: request_overrides set temperature, top_p, max_tokens, prompt_cache_key, parallel_tool_calls and response_format on the Session's requests; cleared, the requests are as before" {
@@ -34063,6 +34241,9 @@ const RestoreTweak = struct {
     reserved1: u32 = 0,
     reserved: [3]u64 = .{ 0, 0, 0 },
     journal: u32 = wire.RUN_JOURNAL_DURABLE_WORKSPACE,
+    provider: u32 = wire.PROVIDER_ANTHROPIC,
+    protocol: u32 = wire.PROTOCOL_DEFAULT,
+    base_url: ?[]const u8 = null,
 };
 
 const RestoredFile = struct {
@@ -34129,6 +34310,9 @@ const RestoreRig = struct {
 
     fn open(self: *RestoreRig, entry: RestoreEntry, tweak: RestoreTweak, session: *?*wire.SessionHandle) !u32 {
         var host = self.hostConfig(tweak.journal);
+        host.provider_kind_code = tweak.provider;
+        host.protocol_kind_code = tweak.protocol;
+        if (tweak.base_url) |url| host.base_url = sdk.bytesView(url);
         var source = self.checkpoint.source();
         var limits = publicCheckpointLimits();
         var restore = std.mem.zeroes(wire.SessionRestoreConfigV1);
