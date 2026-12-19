@@ -8632,6 +8632,7 @@ metacodes-core.api_provider_factory.OwnedRoute.web_search_url: ?[]u8
 metacodes-core.api_provider_factory.OwnedRoute.web_search_model: ?[]u8
 metacodes-core.api_provider_factory.OwnedRoute.web_search_source: types.WebSearchRoute.Source = .same_offer
 metacodes-core.api_provider_factory.OwnedRoute.web_search_secret: ?[]u8 = null
+metacodes-core.api_provider_factory.OwnedRoute.auth_scheme: ?auth_header_mod.AuthScheme = null
 metacodes-core.api_provider_factory.OwnedProvider: struct
 metacodes-core.api_provider_factory.OwnedProvider.io: *std.Io.Threaded
 metacodes-core.api_provider_factory.OwnedProvider.allocator: std.mem.Allocator
