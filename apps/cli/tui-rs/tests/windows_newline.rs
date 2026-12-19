@@ -115,3 +115,17 @@ fn windows_terminal_shows_shift_enter_before_any_key() {
     assert_eq!(above, ["ctrl + j for newline"]);
     assert_eq!(footer, "ctrl + j for newline");
 }
+
+#[test]
+fn a_newline_notice_that_fills_the_row_keeps_its_last_letter() {
+    let s = launch(&[(NEWLINE_ENV, "ctrl-j:setup-available")]);
+    let notice = newline_lines(&s);
+    let words: Vec<Vec<&str>> = notice
+        .iter()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    let want: Vec<&str> = "ctrl + j for newline · /terminal-setup makes shift + ⏎ work here"
+        .split_whitespace()
+        .collect();
+    assert_eq!(words, [want], "{}", s.dump());
+}

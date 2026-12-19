@@ -37,6 +37,8 @@ use crate::composer::complete;
 use crate::term::newline::Fallback;
 use crate::term::newline::Newline;
 use crate::term::newline::Reason;
+use crate::text::columns;
+use crate::text::truncate_to_columns;
 use crate::text::truncate_to_width;
 use crate::transcript::tool_card;
 
@@ -403,7 +405,7 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     if let Some(notice) = state.above_box_notice() {
         let rect = areas.notice.intersection(area);
         if rect.height > 0 {
-            let w = notice.text.width() as u16;
+            let w = columns(&notice.text) as u16;
             let x = rect.width.saturating_sub(w);
             let style = match notice.tone {
                 NoticeTone::Dim => theme::dim(),
@@ -509,7 +511,7 @@ fn shortcut_column_width(list: &Shortcuts, ncol: usize, col: usize) -> usize {
     let rows = shortcut_rows(ncol);
     (0..rows)
         .filter_map(|r| list.get(col * rows + r))
-        .map(|s| s.width())
+        .map(|s| columns(s))
         .max()
         .unwrap_or(0)
 }
@@ -540,7 +542,7 @@ pub fn shortcut_lines(newline: Newline, cols: u16) -> Vec<String> {
                 let entry = list.get(c * rows + r).copied().unwrap_or("");
                 line.push_str(entry);
                 if c + 1 < ncol && (c + 1) * rows + r < list.len() {
-                    let pad = shortcut_column_width(&list, ncol, c) + SHORTCUT_GAP - entry.width();
+                    let pad = shortcut_column_width(&list, ncol, c) + SHORTCUT_GAP - columns(entry);
                     line.push_str(&" ".repeat(pad));
                 }
             }
@@ -1159,7 +1161,7 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
         }
         None => {
             let full = format!(" ⏵⏵ {title} on (shift+tab to cycle)");
-            if full.width() + hint.width() > room {
+            if full.width() + columns(&hint) > room {
                 format!(" ⏵⏵ {title} on")
             } else {
                 full
@@ -1168,8 +1170,8 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     };
     let mode_shown = truncate_to_width(&mode_plain, room).to_string();
     let left = room.saturating_sub(mode_shown.width());
-    let hint_shown = truncate_to_width(&hint, left).to_string();
-    let mut used = mode_shown.width() + hint_shown.width();
+    let hint_shown = truncate_to_columns(&hint, left).to_string();
+    let mut used = mode_shown.width() + columns(&hint_shown);
     let mut spans = Vec::new();
     if show_mode {
         spans.push(Span::styled(mode_shown, theme::mode(mode)));

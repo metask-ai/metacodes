@@ -63,6 +63,14 @@ status, compatibility boundaries, and entry points are defined by
   shortened `metacodes-tui` on Windows cut the name at the backslash of the
   escape, so `"notes/a\033b.zig"` became `"033b.zig"`. It now cuts only at
   the `/` git puts between folders, on every platform.
+- **The newline hints of `metacodes-tui` keep their last letter on
+  Windows:** every Windows console draws `⏎` two columns wide while the TUI
+  laid it out as one, so a hint that reached the right edge, such as
+  `ctrl + j for newline · /terminal-setup makes shift + ⏎ work here` at 100
+  columns, lost its last letter, and the model name at the right of the
+  footer under a multi-line draft moved one column too far. On Windows the
+  TUI now counts `⏎` as two columns wherever it lays out these hints; the
+  sign itself is unchanged, and other platforms keep one column.
 - **`metacodes-tui` takes Ctrl+I as Tab in terminals that report keys with
   the Kitty keyboard protocol or xterm's modified-key form:** there Ctrl+I
   arrives as `CSI 105;5u` or `CSI 27;5;105~` and did nothing, so `@R` with
