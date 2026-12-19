@@ -19,7 +19,12 @@ from scripts.eval.experiment import (
 )
 from scripts.eval.model import ValidationError, load_json, load_rollouts, write_rollouts
 from scripts.eval.memory_budget_journal import validate_checkpoint_payload
-from scripts.eval.paired_runner import InfrastructureRunError, run_multi_arm
+from scripts.eval.paired_runner import (
+    MULTI_SEGMENT_REFUSAL,
+    InfrastructureRunError,
+    require_single_segment_scenarios,
+    run_multi_arm,
+)
 from scripts.eval.promotion import build_promotion_receipt
 from scripts.eval.treatment_activation import (
     attach_treatment_activation as real_attach_treatment_activation,
@@ -154,6 +159,38 @@ class LongHorizonExperimentTest(unittest.TestCase):
         self.addCleanup(attach_patcher.stop)
         self.addCleanup(resume_patcher.stop)
         self.addCleanup(promotion_patcher.stop)
+        segment_patcher = mock.patch(
+            "scripts.eval.paired_runner.require_single_segment_scenarios"
+        )
+        self.single_segment_check = segment_patcher.start()
+        self.addCleanup(segment_patcher.stop)
+
+    def test_multi_arm_refuses_the_multi_segment_long_horizon_suites_first(self):
+        self.single_segment_check.side_effect = require_single_segment_scenarios
+        for experiment, suite, suite_path in (
+            (self.experiment, self.suite, SUITE_PATH),
+            (self.confirmatory_experiment, self.confirmatory_suite, CONFIRMATORY_SUITE_PATH),
+        ):
+            with self.subTest(suite=suite_path.name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with mock.patch("scripts.eval.paired_runner._run_once") as run_once:
+                    with self.assertRaisesRegex(ValidationError, MULTI_SEGMENT_REFUSAL):
+                        run_multi_arm(
+                            experiment,
+                            suite,
+                            ROOT,
+                            root / "missing-binary",
+                            tinykg_binary=root / "missing-tinykg",
+                            formal_kernel=root / "missing-formal",
+                            revision="abc123",
+                            output_dir=root / "checkpoints",
+                            suite_path=suite_path,
+                            allow_paid_rollouts=True,
+                            budget_journal_path=root / "journal" / "budget.json",
+                        )
+                run_once.assert_not_called()
+                self.assertFalse((root / "checkpoints").exists())
+                self.assertFalse((root / "journal").exists())
 
     def test_checked_in_contract_is_valid_and_zero_cost(self):
         validate_experiment(self.experiment, ROOT, self.suite)

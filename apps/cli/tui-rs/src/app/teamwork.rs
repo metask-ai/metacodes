@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -94,16 +95,19 @@ fn ended(state: &mut UiState, what: &str, id: &str) -> Vec<Effect> {
     if state.teamwork.take().is_some() {
         state.teamwork_board = None;
     }
-    let root = state
+    let budget = state
         .state_root
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "<state root>".into());
+        .as_deref()
+        .unwrap_or(Path::new("<state root>"))
+        .join("teamwork")
+        .join(id)
+        .join("budget.jsonl");
     say(
         state,
         CellKind::CommandResult,
         &format!(
-            "{what} Nothing was started. Any interview spend is recorded in {root}/teamwork/{id}/budget.jsonl."
+            "{what} Nothing was started. Any interview spend is recorded in {}.",
+            budget.display()
         ),
     )
 }

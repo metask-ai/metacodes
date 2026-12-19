@@ -411,6 +411,40 @@ fn routes_open_only_where_the_site_differs_and_a_site_shows_its_route_in_use() {
 }
 
 #[test]
+fn ctrl_c_closes_the_picker_and_keeps_the_draft_and_the_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user go\nassistant working\nend\n", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.offer_in_use = Some("o1".into());
+    d.state.offer_in_use = Some("o1".into());
+    d.event(Event::Paste("keep this".into()));
+    d.event(ctrl_o());
+    assert!(d.state.picker.is_some());
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(d.state.picker.is_none(), "Ctrl+C closes the picker");
+    assert_eq!(d.state.draft_text(), "keep this");
+    d.event(Event::Paste("x".into()));
+    assert_eq!(d.state.draft_text(), "keep thisx");
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.event(ctrl_o());
+    assert!(d.state.picker.is_some());
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(d.state.picker.is_none(), "Ctrl+C closes the picker first");
+    assert!(
+        d.state.is_generating(),
+        "Ctrl+C in the picker does not interrupt the reply"
+    );
+    assert_eq!(d.state.draft_text(), "keep thisx");
+}
+
+#[test]
 fn ctrl_o_opens_the_picker_mid_reply_and_a_commit_takes_the_next_turn() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("user go\nassistant working\nend\n", 80, 30, dir.path());
@@ -1188,6 +1222,18 @@ fn picker_keymap_routes_letters_and_modifiers_and_editing_chords() {
     d.event(Event::Key(KeyEvent::new(
         KeyCode::Backspace,
         KeyModifiers::ALT,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "");
+
+    d.event(Event::Paste("ab cd".into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Backspace,
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "ab ");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('w'),
+        KeyModifiers::CONTROL,
     )));
     assert_eq!(d.state.picker.as_ref().unwrap().filter, "");
 

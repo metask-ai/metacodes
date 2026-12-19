@@ -12,7 +12,13 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.eval.model import ValidationError
-from scripts.eval.paired_runner import _run_once, _runner_env, hermetic_env, interpreter_shim
+from scripts.eval.paired_runner import (
+    MULTI_SEGMENT_REFUSAL,
+    _run_once,
+    _runner_env,
+    hermetic_env,
+    interpreter_shim,
+)
 from scripts.eval.plugin_pair_runner import (
     INVENTORY_IDENTITY,
     _canonical_sha256,
@@ -109,6 +115,30 @@ class PluginPairRunnerTest(unittest.TestCase):
                     user_authority_file=temporary / "missing-user-authority",
                     frozen_manifest_file=temporary / "missing-manifest",
                 )
+
+    def test_paid_pair_refuses_its_multi_segment_tasks_before_the_manifest(self) -> None:
+        task_ids = load_protocol_structure(ROOT, PROTOCOL)["coding_pair"]["task_ids"]
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "scripts.eval.plugin_pair_runner._observe",
+            return_value=mock.Mock(tasks={task_id: {} for task_id in task_ids}),
+        ):
+            temporary = Path(directory)
+            with self.assertRaises(ValidationError) as raised:
+                run_paid_pair(
+                    ROOT,
+                    self.protocol_path,
+                    runtime_binary=temporary / "no-runtime",
+                    output_dir=temporary / "output",
+                    budget_journal_path=temporary / "budget.jsonl",
+                    provider_auth_file=temporary / "missing-provider-auth",
+                    user_authority_file=temporary / "missing-user-authority",
+                    frozen_manifest_file=temporary / "missing-manifest",
+                )
+            self.assertEqual(
+                f"02_html_game, 04_modify_feature: {MULTI_SEGMENT_REFUSAL}", str(raised.exception)
+            )
+            self.assertFalse((temporary / "output").exists())
+            self.assertFalse((temporary / "budget.jsonl").exists())
 
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture required")
     def test_inventory_wrapper_executes_the_explicit_runtime(self) -> None:

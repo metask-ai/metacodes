@@ -231,9 +231,9 @@ class RepositoryTest(unittest.TestCase):
         cases = (
             ("packages/coding/src/core/agent_loop.zig", "tests/component/execute_code_test.zig"),
             ("packages/coding/src/tools/task_batch.zig", "tests/component/task_batch_test.zig"),
-            ("packages/runner/src/model_listing.zig", "apps/cli/tests/component/picker_reasoning_test.zig"),
-            ("apps/cli/src/repl/model_picker.zig", "apps/cli/tests/component/picker_reasoning_test.zig"),
-            ("apps/cli/src/repl/picker_catalog.zig", "apps/cli/tests/component/picker_reasoning_test.zig"),
+            ("packages/runner/src/model_listing.zig", "apps/cli/tests/component/state_env_test.zig"),
+            ("apps/cli/src/abi_session.zig", "apps/cli/tests/component/abi_session_test.zig"),
+            ("apps/cli/src/web/abi_host.zig", "apps/cli/tests/component/web_abi_host_test.zig"),
             ("tests/_harness/mock_sse_server.zig", "tests/integration/http_stream_e2e_test.zig"),
         )
         for changed, user in cases:
@@ -283,7 +283,7 @@ class RepositoryTest(unittest.TestCase):
                                    capture_output=True, text=True, check=True).stdout
         self.assertEqual(read(ci_scope.SUITE_ROOTS[0]), committed)
         layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, head))
-        self.assertIn(ci_scope.TTY_BINARY if "launcher" in layout.products else ci_scope.CLI_MODULE, files)
+        self.assertIn(ci_scope.LAUNCHER_BINARY if "launcher" in layout.products else ci_scope.CLI_MODULE, files)
         self.assertIn(ci_scope.CLI_MODULE, files)
 
 

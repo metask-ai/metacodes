@@ -82,13 +82,63 @@ fn setParseError(
     config.parse_error = std.fmt.allocPrint(allocator, fmt, fmt_args) catch "argument parse error";
 }
 
+const terminal_refused_flags = [_][]const u8{
+    "--prompt-cache-key",
+    "--parallel-tool-calls",
+    "--response-format",
+    "--plugin-dir",
+    "--session",
+    "--record",
+    "--agent-teams",
+    "--teammate-mode",
+    "--harnessmm",
+    "--no-harnessmm",
+    "--rsi",
+    "--no-rsi",
+    "--rsi-policy",
+    "--delivery-cadence",
+    "--delivery-cadence-observe",
+    "--delivery-cadence-thresholds",
+    "--no-progress-updates",
+    "--progress-updates-observe",
+    "--host-check",
+    "--check-gate",
+    "--check-gate-observe",
+    "--check-gate-max",
+    "--learning-turn",
+    "--learning-turn-observe",
+    "--verifier",
+    "--verifier-observe",
+    "--verifier-model",
+    "--test-integrity",
+    "--test-integrity-observe",
+};
+
+const teammate_only_flags = [_][]const u8{
+    "--team-name",
+    "--parent-session-id",
+    "--teammate-lease-id",
+    "--teammate-cwd",
+};
+
+fn listed(comptime flags: []const []const u8, arg: []const u8) ?[]const u8 {
+    inline for (flags) |flag| {
+        if (std.mem.eql(u8, arg, flag)) return flag;
+    }
+    return null;
+}
+
 fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, allocator: std.mem.Allocator, help: HelpPrinters) void {
     // argv[0] 是程序名,显式消费。旧实现靠"未匹配即忽略"让它混过循环——
     // 那个静默 else 同时也吞掉了所有拼错的 flag(评估 treatment 参数
     // 拼错 → 无声降级),所以这里改为显式跳过 + 尾部 fail-closed。
     _ = args.next();
     var lsp_flag: ?[]const u8 = null;
+    var terminal_refused: ?[]const u8 = null;
+    var teammate_only: ?[]const u8 = null;
     while (args.next()) |arg| {
+        if (terminal_refused == null) terminal_refused = listed(&terminal_refused_flags, arg);
+        if (teammate_only == null) teammate_only = listed(&teammate_only_flags, arg);
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             help.print(.short);
             platform_term.exitProcess(0);
@@ -397,6 +447,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 setParseError(config, allocator, "invalid value '{s}' for --auth-precedence (api-key-first|oauth-first)", .{s});
                 return;
             };
+            config.auth_precedence_explicit = true;
         } else if (std.mem.eql(u8, arg, "--record")) {
             const s = args.next() orelse {
                 setParseError(config, allocator, "missing value for --record", .{});
@@ -515,21 +566,8 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--stream-json")) {
             config.stream_json = true;
         } else if (std.mem.eql(u8, arg, "--web")) {
-            // 可选端口参数:下一个 arg 是数字才吃掉(否则它是别的 flag,留给循环)。
-            // Iterator 无 peek → 值拷贝试探(POSIX iterator 是纯索引 struct,拷贝安全)。
-            config.web_port = 7777;
-            var probe = args.*;
-            if (probe.next()) |maybe_port| {
-                if (std.fmt.parseInt(u16, maybe_port, 10)) |p| {
-                    config.web_port = p;
-                    _ = args.next();
-                } else |_| if (isAllDigits(maybe_port)) {
-                    // 纯数字但超出 u16:这是写错的端口,不是别的 flag——
-                    // 落到终结 else 会误报 "unknown argument",在此给准确错误。
-                    setParseError(config, allocator, "invalid port '{s}' for --web (0-65535)", .{maybe_port});
-                    return;
-                }
-            }
+            setParseError(config, allocator, "--web was removed; use `metacodes serve [port]`, which serves the same HTTP routes", .{});
+            return;
         } else if (std.mem.eql(u8, arg, "serve")) {
             // U10-D:`serve [port]` daemon 模式(位置子命令)。可选端口(下一个 arg 是数字才吃)。
             config.serve_port = 7777;
@@ -670,8 +708,6 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
     if (config.resume_session != null and config.parse_error == null) {
         const other: ?[]const u8 = if (config.prompt != null)
             "-p/--print or -"
-        else if (config.web_port != null)
-            "--web"
         else if (config.serve_port != null)
             "serve"
         else if (config.resume_response != null)
@@ -688,9 +724,9 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             null;
         if (other) |flag| setParseError(config, allocator, "--resume opens the interactive REPL and cannot be combined with {s}", .{flag});
     }
-    const is_web_or_serve = config.web_port != null or config.serve_port != null;
-    const is_headless = (config.prompt != null or config.resume_response != null) and !is_web_or_serve;
-    const is_teammate = config.teammate_name.len > 0 and !is_web_or_serve;
+    const is_serve = config.serve_port != null;
+    const is_headless = (config.prompt != null or config.resume_response != null) and !is_serve;
+    const is_teammate = config.teammate_name.len > 0 and !is_serve;
     if (config.parse_error == null) {
         if (lsp_flag) |flag| {
             if (!is_headless and !is_teammate and !config.dump_prompt) {
@@ -727,7 +763,14 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             setParseError(config, allocator, "--json requires -p/--print (headless mode), --version, --dump-plugins, or --check-providers", .{});
         }
     }
-    if (is_web_or_serve and config.parse_error == null) {
+    if (config.parse_error == null and config.teammate_name.len == 0) {
+        if (teammate_only) |flag| setParseError(config, allocator, "{s} is only for a teammate process, which --agent-name starts", .{flag});
+    }
+    const is_interactive = !is_serve and !is_headless and !is_teammate and !config.dump_prompt and !config.dump_plugins and !config.check_providers;
+    if (config.parse_error == null and is_interactive) {
+        if (terminal_refused) |flag| setParseError(config, allocator, "{s} is not taken by an interactive session; pass -p/--print to run headless", .{flag});
+    }
+    if (is_serve and config.parse_error == null) {
         const unsupported: ?[]const u8 = if (config.host_check_command != null)
             "--host-check"
         else if (config.check_gate)
@@ -759,7 +802,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         else
             null;
         if (unsupported) |flag| {
-            setParseError(config, allocator, "{s} is not supported in --web or serve mode", .{flag});
+            setParseError(config, allocator, "{s} is not supported in serve mode", .{flag});
         }
     }
     // The gate without a command would arm a no-op; a lone command would run
@@ -770,12 +813,12 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
     if (config.check_gate_max != null and !config.check_gate and !config.check_gate_observe and config.parse_error == null) {
         setParseError(config, allocator, "--check-gate-max requires --check-gate or --check-gate-observe", .{});
     }
-    // The --web-* flags shape the HTTP surface of --web and serve; without
-    // either they would configure nothing.
+    // The --web-* flags shape the HTTP surface of serve; without it they
+    // would configure nothing.
     if ((config.web_bind != null or config.web_token != null or config.web_allow_unauth) and
-        config.web_port == null and config.serve_port == null and config.parse_error == null)
+        config.serve_port == null and config.parse_error == null)
     {
-        setParseError(config, allocator, "--web-bind / --web-token / --web-allow-unauth require --web or serve", .{});
+        setParseError(config, allocator, "--web-bind / --web-token / --web-allow-unauth require serve", .{});
     }
     // The daemon flags shape `serve`; anywhere else they would configure nothing.
     if ((config.serve_sessions != null or config.serve_max_sessions != null or config.uds_path != null) and
@@ -903,12 +946,12 @@ test "missing or invalid values fail closed on all validated flags" {
     }
 
     try expectParseErrorContains(&.{ "metacodes", "--parallel-tool-calls", "maybe" }, "invalid value 'maybe' for --parallel-tool-calls");
-    try expectParseOk(&.{ "metacodes", "--parallel-tool-calls", "true" });
-    try expectParseOk(&.{ "metacodes", "--parallel-tool-calls", "0" });
+    try expectParseOk(&.{ "metacodes", "--parallel-tool-calls", "true", "-p", "hi" });
+    try expectParseOk(&.{ "metacodes", "--parallel-tool-calls", "0", "-p", "hi" });
 
     try expectParseErrorContains(&.{ "metacodes", "--response-format", "xml" }, "invalid value 'xml' for --response-format");
-    try expectParseOk(&.{ "metacodes", "--response-format", "json_object" });
-    try expectParseOk(&.{ "metacodes", "--response-format", "json_schema" });
+    try expectParseOk(&.{ "metacodes", "--response-format", "json_object", "-p", "hi" });
+    try expectParseOk(&.{ "metacodes", "--response-format", "json_schema", "-p", "hi" });
 
     try expectParseErrorContains(&.{ "metacodes", "--auth-precedence", "token-first" }, "invalid value 'token-first' for --auth-precedence");
     try expectParseOk(&.{ "metacodes", "--auth-precedence", "api-key-first" });
@@ -917,7 +960,78 @@ test "missing or invalid values fail closed on all validated flags" {
     try expectParseErrorContains(&.{ "metacodes", "--session", "short" }, "invalid value 'short' for --session");
     try expectParseErrorContains(&.{ "metacodes", "--session", "ABCDEF0123456789abcdef01" }, "invalid value 'ABCDEF0123456789abcdef01' for --session");
     try expectParseErrorContains(&.{ "metacodes", "--session", "../../../../etc/passwd12" }, "invalid value '../../../../etc/passwd12' for --session");
-    try expectParseOk(&.{ "metacodes", "--session", "0123456789abcdef01234567" });
+    try expectParseOk(&.{ "metacodes", "--session", "0123456789abcdef01234567", "-p", "hi" });
+}
+
+test "flags the interactive terminal does not take stop an interactive start and are taken everywhere else" {
+    const refused = [_][]const [*:0]const u8{
+        &.{ "--prompt-cache-key", "k" },
+        &.{ "--parallel-tool-calls", "true" },
+        &.{ "--response-format", "json_object" },
+        &.{ "--plugin-dir", "plugins" },
+        &.{ "--session", "0123456789abcdef01234567" },
+        &.{ "--record", "cassettes" },
+        &.{"--agent-teams"},
+        &.{ "--teammate-mode", "process" },
+        &.{"--harnessmm"},
+        &.{"--no-harnessmm"},
+        &.{"--rsi"},
+        &.{"--no-rsi"},
+        &.{ "--rsi-policy", "policy.json" },
+        &.{"--delivery-cadence"},
+        &.{"--delivery-cadence-observe"},
+        &.{ "--delivery-cadence-thresholds", "3,5" },
+        &.{"--no-progress-updates"},
+        &.{"--progress-updates-observe"},
+        &.{ "--host-check", "true", "--check-gate" },
+        &.{ "--host-check", "true", "--check-gate-observe" },
+        &.{ "--host-check", "true", "--check-gate", "--check-gate-max", "2" },
+        &.{"--learning-turn"},
+        &.{"--learning-turn-observe"},
+        &.{"--verifier"},
+        &.{"--verifier-observe"},
+        &.{ "--verifier-model", "m" },
+        &.{"--test-integrity"},
+        &.{"--test-integrity-observe"},
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (refused) |flag_args| {
+        const want = try std.fmt.allocPrint(a, "{s} is not taken by an interactive session; pass -p/--print to run headless", .{std.mem.span(flag_args[0])});
+        var interactive: std.ArrayList([*:0]const u8) = .empty;
+        try interactive.appendSlice(a, &.{ "metacodes", "--model", "m" });
+        try interactive.appendSlice(a, flag_args);
+        try expectParseErrorContains(interactive.items, want);
+
+        var print_mode: std.ArrayList([*:0]const u8) = .empty;
+        try print_mode.appendSlice(a, &.{ "metacodes", "-p", "hi" });
+        try print_mode.appendSlice(a, flag_args);
+        try expectParseOk(print_mode.items);
+
+        var dump: std.ArrayList([*:0]const u8) = .empty;
+        try dump.appendSlice(a, &.{ "metacodes", "--dump-prompt" });
+        try dump.appendSlice(a, flag_args);
+        try expectParseOk(dump.items);
+    }
+    try expectParseOk(&.{ "metacodes", "serve", "--harnessmm", "--plugin-dir", "plugins", "--record", "cassettes", "--agent-teams" });
+    try expectParseOk(&.{ "metacodes", "--agent-name", "bob", "--parent-session-id", "0123456789abcdef01234567", "--teammate-lease-id", "0123456789abcdef01234568", "--harnessmm" });
+    try expectParseOk(&.{ "metacodes", "--check-providers", "--plugin-dir", "plugins" });
+    try expectParseOk(&.{ "metacodes", "--dump-plugins", "--plugin-dir", "plugins" });
+    try expectParseOk(&.{ "metacodes", "--resume-response", "{}", "--session", "0123456789abcdef01234567" });
+    try expectParseErrorContains(&.{ "metacodes", "--harnessmm", "--rsi" }, "--harnessmm is not taken by an interactive session");
+}
+
+test "a teammate's own flags without --agent-name stop the start in every mode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][*:0]const u8{ "--team-name", "--parent-session-id", "--teammate-lease-id", "--teammate-cwd" }) |flag| {
+        const want = try std.fmt.allocPrint(a, "{s} is only for a teammate process, which --agent-name starts", .{std.mem.span(flag)});
+        try expectParseErrorContains(&.{ "metacodes", flag, "v" }, want);
+        try expectParseErrorContains(&.{ "metacodes", "-p", "hi", flag, "v" }, want);
+        try expectParseErrorContains(&.{ "metacodes", "serve", flag, "v" }, want);
+    }
 }
 
 test "headless-only flags are rejected in non-headless modes and accepted in allowed modes" {
@@ -944,11 +1058,6 @@ test "headless-only flags are rejected in non-headless modes and accepted in all
         try interactive.appendSlice(a, flag_args);
         try expectParseErrorContains(interactive.items, flag_name);
 
-        var web: std.ArrayList([*:0]const u8) = .empty;
-        try web.appendSlice(a, &.{ "metacodes", "--web" });
-        try web.appendSlice(a, flag_args);
-        try expectParseErrorContains(web.items, flag_name);
-
         var serve: std.ArrayList([*:0]const u8) = .empty;
         try serve.appendSlice(a, &.{ "metacodes", "serve" });
         try serve.appendSlice(a, flag_args);
@@ -963,18 +1072,15 @@ test "headless-only flags are rejected in non-headless modes and accepted in all
     try expectParseOk(&.{ "metacodes", "--dump-prompt", "--no-lsp", "--model-display-name", "m" });
     try expectParseOk(&.{ "metacodes", "--agent-name", "bob", "--team-name", "proj", "--no-lsp" });
     try expectParseErrorContains(&.{ "metacodes", "--model-display-name", "m" }, "--model-display-name requires -p/--print");
-    try expectParseErrorContains(&.{ "metacodes", "--web", "--model-display-name", "m" }, "--model-display-name requires -p/--print");
     try expectParseErrorContains(&.{ "metacodes", "serve", "--model-display-name", "m" }, "--model-display-name requires -p/--print");
     try expectParseOk(&.{ "metacodes", "-p", "hi", "--model-display-name", "m" });
 
     try expectParseErrorContains(&.{ "metacodes", "--process-plugin-dir", "p" }, "--process-plugin-dir requires -p/--print");
-    try expectParseErrorContains(&.{ "metacodes", "--web", "--process-plugin-dir", "p" }, "--process-plugin-dir requires -p/--print");
     try expectParseErrorContains(&.{ "metacodes", "serve", "--process-plugin-dir", "p" }, "--process-plugin-dir requires -p/--print");
     try expectParseOk(&.{ "metacodes", "-p", "hi", "--process-plugin-dir", "p" });
     try expectParseOk(&.{ "metacodes", "--dump-plugins", "--process-plugin-dir", "p" });
 
     try expectParseErrorContains(&.{ "metacodes", "--json" }, "--json requires -p/--print");
-    try expectParseErrorContains(&.{ "metacodes", "--web", "--json" }, "--json requires -p/--print");
     try expectParseErrorContains(&.{ "metacodes", "serve", "--json" }, "--json requires -p/--print");
     try expectParseOk(&.{ "metacodes", "-p", "hi", "--json" });
     try expectParseOk(&.{ "metacodes", "--resume-response", "{}", "--json" });
@@ -983,7 +1089,7 @@ test "headless-only flags are rejected in non-headless modes and accepted in all
     try expectParseOk(&.{ "metacodes", "--check-providers", "--json" });
 }
 
-test "web and serve modes reject all 14 unforwarded run-policy gate flags" {
+test "serve mode rejects all 14 unforwarded run-policy gate flags" {
     const cases = [_]struct { flag: []const u8, args: []const [*:0]const u8 }{
         .{ .flag = "--host-check", .args = &.{ "--host-check", "true" } },
         .{ .flag = "--check-gate", .args = &.{"--check-gate"} },
@@ -1004,13 +1110,11 @@ test "web and serve modes reject all 14 unforwarded run-policy gate flags" {
     defer arena.deinit();
     const a = arena.allocator();
     for (cases) |c| {
-        const expected = try std.fmt.allocPrint(a, "{s} is not supported in --web or serve mode", .{c.flag});
-        for ([_][*:0]const u8{ "--web", "serve" }) |mode| {
-            var argv: std.ArrayList([*:0]const u8) = .empty;
-            try argv.appendSlice(a, &.{ "metacodes", mode });
-            try argv.appendSlice(a, c.args);
-            try expectParseErrorContains(argv.items, expected);
-        }
+        const expected = try std.fmt.allocPrint(a, "{s} is not supported in serve mode", .{c.flag});
+        var argv: std.ArrayList([*:0]const u8) = .empty;
+        try argv.appendSlice(a, &.{ "metacodes", "serve" });
+        try argv.appendSlice(a, c.args);
+        try expectParseErrorContains(argv.items, expected);
     }
 }
 

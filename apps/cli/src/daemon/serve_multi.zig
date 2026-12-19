@@ -217,7 +217,7 @@ pub const MultiDaemon = struct {
                 .destroy = &destroyThunk,
                 .list = &listThunk,
             },
-            .root_fn = &rootPage, // GET / → 诚实落地页(列 session id + API),非死 SPA(PM M1)
+            .root_fn = &rootPage, // GET / → 落地页(列 session id + API,PM M1)
             .root_ctx = @ptrCast(md),
         });
 
@@ -729,19 +729,15 @@ fn placeholderState(_: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
     return allocator.dupe(u8, "{}");
 }
 
-/// **诚实落地页(PM M1)**:多 session 下内嵌单 session SPA 的无前缀 fetch 全 404,故 `GET /` 不返 SPA,
-/// 而返一张列出活跃 session id + API 端点的说明页。失败(OOM)返 null → route 兜底返 SPA(至少不炸)。
+/// **落地页(PM M1)**:`GET /` 返一张列出活跃 session id + API 端点的说明页。失败(OOM)返 null → route 回 500。
 fn rootPage(ctx: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
     const md = daemonOf(ctx);
     const ids = md.liveIds(allocator) catch return null;
     defer allocator.free(ids);
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    buf.appendSlice(allocator, "<!doctype html><meta charset=utf-8><title>metacodes daemon</title>" ++
-        "<body style=\"font-family:system-ui;max-width:52rem;margin:2rem auto;padding:0 1rem\">" ++
+    buf.appendSlice(allocator, server_mod.LANDING_HEAD ++
         "<h1>metacodes daemon — multi-session</h1>" ++
-        "<p><b>注意</b>:内嵌浏览器 SPA 仅在单 session <code>--web</code> 模式可用。此处为多 session " ++
-        "<b>API 级路由</b>,浏览器 SPA(<code>/events</code>、<code>/message</code> 等无前缀端点)在本模式不工作。</p>" ++
         "<h2>Live sessions</h2><ul>") catch return null;
     for (ids) |id| {
         buf.appendSlice(allocator, "<li><code>") catch return null;

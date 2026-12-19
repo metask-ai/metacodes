@@ -84,10 +84,40 @@ and `examples/README.md`, plus these patches:
   rest of the sequence into the prompt. The tests in `mio.rs` cover the parser
   and the source; the split-key tests in `tests/terminal_e2e.rs` cover the TUI
   end to end.
+- `src/event/sys/windows/parse.rs`, `parse_key_event_record`: an Alt code,
+  a `VK_MENU` release whose `uChar` holds a character, is reported as a
+  press of that character. ConPTY delivers a character that is not on the
+  keyboard layout, such as ★, typed or pasted, only this way: an Alt press
+  without a character, then this release, and no press of the character.
+  crossterm 0.29.0 reports it as `KeyEventKind::Release`, though the comment
+  above that code says the release is kept as an exception to ignoring
+  releases; the TUI ignores every release, so the character was lost. A plain
+  Alt press or release (`uChar` 0) still yields no event. The tests
+  `alt_code_release_is_a_press_of_its_character` and
+  `alt_code_plain_alt_press_and_release_stay_no_event` in that file cover
+  both, and `tests/single_screen.rs` (`check3_draft_and_cursor_survive_resize`,
+  which pastes a ★) covers the TUI end to end.
+- `src/event/sys/unix/parse.rs`, `parse_event`: the byte `0x08` read on its
+  own is reported as Backspace with Control (and `ESC 0x08` as Backspace with
+  Control and Alt), not as Ctrl+H. xterm, VTE, kitty, Ghostty, Windows
+  Terminal and tmux send Ctrl+Backspace as that byte, the Kitty keyboard
+  protocol included, and crossterm 0.29.0 reports it as `Char('h')` with
+  Control, so the TUI deleted one character for it instead of a word. Ctrl+H
+  sent as `CSI 104;5u` or `CSI 27;5;104~` still parses as `Char('h')` with
+  Control. Where the tty's erase character is `^H`, the byte is the Backspace
+  key itself; the TUI, not this patch, then takes Control off
+  (`term::input::erase_key`). The test `test_parse_bs_byte_as_ctrl_backspace`
+  in that file covers the parser, and `tests/input_e2e.rs`
+  (`ctrl_backspace_sent_as_bs_deletes_a_word_when_backspace_sends_del`,
+  `bs_is_a_plain_backspace_when_the_terminal_erases_with_it`) and
+  `csi_u_key_matrix_and_capslock_numlock_bits_work_in_pty` in
+  `tests/terminal_e2e.rs` cover the TUI end to end.
 
 Drop the directory and the `[patch.crates-io]` entry when an upgrade to a
 crossterm that parses this form on its own and no longer panics on an unknown
-input record type, and that waits for the rest of a sequence after a lone
-ESC, lands; `tests/single_screen.rs` (`check5_*`),
-`unknown_input_record_type_is_skipped` and the split-arrow tests in
+input record type, that waits for the rest of a sequence after a lone ESC,
+that reports an Alt code as a press of its character, and that reports a
+lone `0x08` as Ctrl+Backspace, lands; `tests/single_screen.rs` (`check5_*`),
+`unknown_input_record_type_is_skipped`, the `alt_code_*` tests,
+`test_parse_bs_byte_as_ctrl_backspace` and the split-arrow tests in
 `tests/terminal_e2e.rs` show whether it does.

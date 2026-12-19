@@ -65,18 +65,16 @@ NIGHTLY_ONLY = "${{ github.event_name == 'schedule' || github.event_name == 'wor
 # The jobs that do the work, one runner per leg or shard (doc/CI_DESIGN.md §4),
 # and the switch each one's steps read.
 LEG_JOBS = (("gates-linux", "SUITES"), ("gates-macos", "SUITES"), ("gates-macos-vm", "SUITES"),
-            ("windows-gates", "SUITES"), ("windows-gates-vm", "SUITES"), ("tty-linux", "TTY"), ("tty-windows", "TTY"))
-# The checks the `Protect main` ruleset requires, plus TTY (Windows), and the
-# job whose legs or shards each one reports. Gates (macOS) and Gates (Windows)
+            ("windows-gates", "SUITES"), ("windows-gates-vm", "SUITES"), ("cli-pty", "PRODUCT"),
+            ("cli-pty-windows", "PRODUCT"))
+# The checks the `Protect main` ruleset requires, and the job whose legs each
+# one reports. Gates (macOS) and Gates (Windows)
 # report where the gates ran, a pool or the hosted legs: test_ci_pool_plan.py.
 RESULT_JOBS = {
     "Gates (Linux)": ["release-fast-path", "scope", "gates-linux", "test-ids"],
     "Gates (macOS)": ["scope", "runner-plan", "gates-macos-watch", "gates-macos"],
     "Gates (Windows)": ["scope", "runner-plan", "windows-gates-watch", "windows-gates"],
-    "TTY (Linux)": ["release-fast-path", "scope", "tty-linux"],
-    "TTY (Windows)": ["release-fast-path", "scope", "tty-windows"],
 }
-TTY_SHARD_NAME = "${{ matrix.shard }} of ${{ strategy.job-total }}"
 # The leg flags a gate step may be gated on; a step without one runs on every leg.
 LEG_FLAGS = {"units", "integration", "product", "release", "cross", "checks"}
 # Each gate job, its runner OS and the flags its steps read there.
@@ -196,7 +194,7 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(scope, "full")
         self.assertIn("apps/cli/src/main.zig", reason)
         self.assertNotIn("scripts/eval/cli.py", reason)
-        for path in ("build.zig", "scripts/release_cut.py", ".github/workflows/ci.yml", "tests/tty/tty_driver.py", "scripts/evaluate.py"):
+        for path in ("build.zig", "scripts/release_cut.py", ".github/workflows/ci.yml", "tests/cli_pty/pty_cli.py", "scripts/evaluate.py"):
             with self.subTest(path=path):
                 self.assertEqual(ci_scope.classify([path])[0], "full")
 
@@ -206,13 +204,13 @@ class ClassifyTest(unittest.TestCase):
     def test_outputs_fail_open(self) -> None:
         def flags(scope):
             chosen = ci_scope.select(scope)
-            return chosen.suites, chosen.tty, chosen.units, chosen.product, chosen.complete
+            return chosen.suites, chosen.units, chosen.product, chosen.complete
 
-        self.assertEqual(flags("docs"), (False, False, False, False, False))
-        self.assertEqual(flags("eval"), (True, False, True, True, True))
-        self.assertEqual(flags("full"), (True, True, True, True, True))
+        self.assertEqual(flags("docs"), (False, False, False, False))
+        self.assertEqual(flags("eval"), (True, True, True, True))
+        self.assertEqual(flags("full"), (True, True, True, True))
         # Without the layout a narrow scope cannot be planned: everything runs.
-        self.assertEqual(flags("packages"), (True, True, True, True, True))
+        self.assertEqual(flags("packages"), (True, True, True, True))
 
 
 CI_FIXTURE = """name: CI
@@ -242,9 +240,9 @@ jobs:
         run: zig build release:verify
   gates-macos:
     steps: *gates-steps
-  tty-linux:
+  cli-pty:
     steps:
-      - run: python3 tests/tty/run_tty_tests.py
+      - run: scripts/ci_cli_pty.sh x86_64-linux-gnu
   sdk-bindings:
     steps:
       - run: zig build agentcore:bundle
@@ -292,8 +290,9 @@ class CiChangeTest(unittest.TestCase):
         self.assertEqual(self.legs(edited("          - leg: checks\n", "          - leg: checks\n          - leg: units\n")),
                          every)
 
-    def test_the_tty_sdk_and_nightly_jobs_run_themselves(self) -> None:
-        self.assertEqual(self.legs(edited("run_tty_tests.py", "run_tty_tests.py --verbose")), {"tty"})
+    def test_the_cli_pty_sdk_and_nightly_jobs_run_themselves(self) -> None:
+        self.assertEqual(self.legs(edited("ci_cli_pty.sh x86_64-linux-gnu", "ci_cli_pty.sh aarch64-linux-gnu")),
+                         {"product", "tui_kernel"})
         self.assertEqual(self.legs(edited("agentcore:bundle", "agentcore:gate")), {"sdk"})
         self.assertEqual(self.legs(edited("ci_scope.py merged", "ci_scope.py merged --since 2d")), frozenset())
 
@@ -312,9 +311,9 @@ class CiChangeTest(unittest.TestCase):
         aliased = edited("  gates-macos:\n    steps: *gates-steps\n", "  odd:\n    steps: *gates-steps\n")
         self.assertIsNone(ci_scope.workflow_legs(
             aliased, edited("unittest scripts.tests.test_a", "unittest scripts.tests.test_b", aliased)))
-        tty = edited("  gates-macos:\n    steps: *gates-steps\n", "  tty-windows:\n    steps: *gates-steps\n")
+        kernel = edited("  gates-macos:\n    steps: *gates-steps\n", "  tui-kernel:\n    steps: *gates-steps\n")
         self.assertEqual(ci_scope.workflow_legs(
-            tty, edited("unittest scripts.tests.test_a", "unittest scripts.tests.test_b", tty)), {"checks", "tty"})
+            kernel, edited("unittest scripts.tests.test_a", "unittest scripts.tests.test_b", kernel)), {"checks", "tui_kernel"})
 
     def requirement(self, changes, before: str = CI_FIXTURE, after: str = CI_FIXTURE):
         texts = {"before": before, "after": after}
@@ -326,17 +325,16 @@ class CiChangeTest(unittest.TestCase):
         self.assertEqual(self.requirement([("M", "build/release.zig")]), {"checks", "units", "release"})
         self.assertEqual(self.requirement([("A", "build/eval.zig")]), {"checks", "product"})
         self.assertEqual(self.requirement([("M", ci_scope.CI_WORKFLOW_PATH)], after=edited(
-            "run_tty_tests.py", "run_tty_tests.py -v")), {"checks", "tty"})
+            "ci_cli_pty.sh x86_64-linux-gnu", "ci_cli_pty.sh aarch64-linux-gnu")), {"checks", "product", "tui_kernel"})
         self.assertEqual(self.requirement([("M", "doc/A.md")]), frozenset())
 
-    def test_agentcore_build_changes_select_tty(self) -> None:
+    def test_agentcore_build_changes_select_the_product_suite_and_the_cli_pty_job(self) -> None:
         changes = [("M", "build/agentcore.zig")]
         requirement = ci_scope.ci_requirement(changes, lambda path: "", lambda path: "")
         scope, _ = ci_scope.classify([path for _, path in changes], requirement=requirement)
         self.assertEqual(scope, "ci")
         chosen = ci_scope.select(scope, changes, requirement=requirement)
-        self.assertTrue(chosen.tty)
-        self.assertEqual(chosen.tty_domains, ())
+        self.assertTrue(chosen.product)
         self.assertTrue(chosen.units)
         self.assertTrue(chosen.release)
         self.assertTrue(chosen.sdk)
@@ -375,8 +373,8 @@ class CiChangeTest(unittest.TestCase):
         changes = [("M", ci_scope.CI_SCOPE_SCRIPT)]
         chosen = ci_scope.select("ci", changes, requirement=ci_scope.Requirement(frozenset({"checks", "replay"})))
         self.assertEqual((chosen.suites, chosen.replay), (True, True))
-        self.assertEqual((chosen.units, chosen.integration, chosen.product, chosen.release, chosen.tty, chosen.sdk),
-                         (False,) * 6)
+        self.assertEqual((chosen.units, chosen.integration, chosen.product, chosen.release, chosen.sdk),
+                         (False,) * 5)
         commands = ci_scope.local_commands("ci", chosen)
         self.assertIn([sys.executable, "-m", "unittest", ci_scope.CI_SCOPE_TESTS], commands)
         self.assertFalse(ci_scope.select("full").replay)
@@ -385,11 +383,11 @@ class CiChangeTest(unittest.TestCase):
         release = ci_scope.select("ci", [("M", "build/release.zig")], requirement=ci_scope.Requirement(frozenset({"checks", "units", "release"})))
         self.assertEqual((release.units, release.integration, release.release, release.package_tests),
                          (True, True, True, ()))
-        self.assertEqual((release.product, release.tty, release.sdk, release.complete), (False, False, False, False))
+        self.assertEqual((release.product, release.sdk, release.complete), (False, False, False))
         layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
-        tty = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH), ("M", "tests/tty/cases/test_x.py")], layout,
-                              requirement=ci_scope.Requirement(frozenset({"checks", "tty"})))
-        self.assertEqual((tty.tty, tty.tty_domains, tty.units), (True, (), False))
+        pty = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH), ("M", "tests/cli_pty/cases/test_x.py")], layout,
+                              requirement=ci_scope.Requirement(frozenset({"checks", "product"})))
+        self.assertEqual((pty.product, pty.units), (True, True))
         every = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH)], requirement=ci_scope.Requirement(frozenset(ci_scope.GATE_LEGS)))
         self.assertTrue(every.complete)
         unknown = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH)])
@@ -557,7 +555,7 @@ class CiChangeTest(unittest.TestCase):
 
 GATE_ENV = ("FAST_PATH", "SUITES", "UNITS", "INTEGRATION", "PRODUCT", "RELEASE", "OFFLINE_EVAL",
             "PACKAGE_TESTS", "SCRIPT_TESTS", "COMPLETE", "SCOPE_REPLAY", "DOC_REFERENCES",
-            "RELEASE_DOCS", "POOL_JOB", "WARM_CACHE", "TTY", "SDK")
+            "RELEASE_DOCS", "POOL_JOB", "WARM_CACHE", "SDK")
 
 
 class DecideTest(unittest.TestCase):
@@ -641,7 +639,7 @@ class MainTest(unittest.TestCase):
         (self.repo / "doc" / "A.md").write_text("b\n", encoding="utf-8")
         self.commit("docs")
         got = self.run_main("pull_request", "HEAD^1")
-        self.assertEqual((got["scope"], got["suites"], got["tty"]), ("docs", "false", "false"))
+        self.assertEqual((got["scope"], got["suites"], got["product"]), ("docs", "false", "false"))
         self.assertEqual((got["sdk"], got["tui_kernel"]), ("false", "false"))
         summary = (self.repo / "summary.md").read_text(encoding="utf-8")
         self.assertIn("| M | doc/A.md | docs |", summary)
@@ -672,14 +670,14 @@ class MainTest(unittest.TestCase):
         self.git("mv", "doc/A.md", "notes.zig")
         self.commit("rename")
         got = self.run_main("merge_group", self.git("rev-parse", "HEAD^1").strip())
-        self.assertEqual((got["scope"], got["suites"], got["tty"]), ("full", "true", "true"))
+        self.assertEqual((got["scope"], got["suites"], got["product"]), ("full", "true", "true"))
 
     def test_a_move_within_doc_only_runs_reference_checks(self) -> None:
         (self.repo / "doc" / "history").mkdir()
         self.git("mv", "doc/A.md", "doc/history/A.md")
         self.commit("retire")
         got = self.run_main("pull_request", "HEAD^1")
-        self.assertEqual((got["scope"], got["suites"], got["tty"]), ("docs", "false", "false"))
+        self.assertEqual((got["scope"], got["suites"], got["product"]), ("docs", "false", "false"))
         self.assertEqual((got["doc_references"], got["release_docs"]), ("true", "false"))
 
     def test_a_move_and_its_protocol_path_update_remain_document_only(self) -> None:
@@ -722,7 +720,7 @@ class MainTest(unittest.TestCase):
 
     def test_an_unknown_base_is_the_full_scope_and_exits_zero(self) -> None:
         got = self.run_main("merge_group", "0" * 40)
-        self.assertEqual((got["scope"], got["suites"], got["tty"]), ("full", "true", "true"))
+        self.assertEqual((got["scope"], got["suites"], got["product"]), ("full", "true", "true"))
         self.assertIn("scope check failed", got["reason"])
 
 
@@ -786,14 +784,14 @@ class LayoutTest(unittest.TestCase):
             self.assertIn(f"test:{package}", layout.test_steps)
         # A change confined to the cli package, sources or tests, runs test:cli
         # and skips the unrelated AgentCore SDK job.
-        for path in ("apps/cli/src/repl/tui/widget/status_bar.zig", "apps/cli/tests/component/ui_render_test.zig"):
+        for path in ("apps/cli/src/web/server.zig", "apps/cli/tests/component/web_ui_test.zig"):
             with self.subTest(path=path):
                 changes = [("M", path)]
                 scope, reason = ci_scope.classify([path], layout=layout)
                 self.assertEqual(scope, "packages", reason)
                 chosen = ci_scope.select(scope, changes, layout)
                 self.assertEqual((chosen.packages, chosen.package_tests), (("cli", "launcher"), ("test:cli", "test:launcher")))
-                self.assertTrue(chosen.product and chosen.tty and chosen.integration and chosen.release)
+                self.assertTrue(chosen.product and chosen.integration and chosen.release)
                 self.assertFalse(chosen.sdk)
         # AgentCore and its non-version SDK files narrow to test:agentcore,
         # SDK bindings and, since the CLI embeds the ABI, the CLI suites.
@@ -814,12 +812,13 @@ class LayoutTest(unittest.TestCase):
                 self.assertEqual((chosen.packages, chosen.package_tests), (("agentcore", "cli", "launcher"), ("test:agentcore", "test:cli", "test:launcher")))
                 self.assertTrue(chosen.sdk and chosen.units and chosen.integration and chosen.product and chosen.release)
                 self.assertEqual(ci_scope.local_commands(scope, chosen, "zig"),
-                                 [["zig", "build", "test:agentcore", "test:cli", "test:launcher", "test:integration", "test:product", "test:contract"]])
-        mixed_ac_tty = [("M", "packages/agentcore/abi_v1.zig"), ("M", "tests/tty/cases/test_layout.py")]
-        scope, _ = ci_scope.classify([p for _, p in mixed_ac_tty], layout=layout)
+                                 [["zig", "build", "test:agentcore", "test:cli", "test:launcher", "test:integration", "test:product", "test:contract"],
+                                  ["bash", ci_scope.CLI_PTY_SCRIPT]])
+        mixed_ac_pty = [("M", "packages/agentcore/abi_v1.zig"), ("M", "tests/cli_pty/cases/test_mcp_login.py")]
+        scope, _ = ci_scope.classify([p for _, p in mixed_ac_pty], layout=layout)
         self.assertEqual(scope, "packages")
-        chosen = ci_scope.select(scope, mixed_ac_tty, layout)
-        self.assertTrue(chosen.sdk and chosen.tty and chosen.integration and chosen.product and chosen.release)
+        chosen = ci_scope.select(scope, mixed_ac_pty, layout)
+        self.assertTrue(chosen.sdk and chosen.integration and chosen.product and chosen.release)
         # sdk/zig/types.zig is imported by build.zig and release_manifest.zig;
         # fixtures and release metadata stay full.
         for path in ("sdk/zig/types.zig", "sdk/fixtures/skill-rsi-v1.json", "sdk/VERSION", "sdk/agentcore-releases.json", "sdk/README.md"):
@@ -846,12 +845,12 @@ class LayoutTest(unittest.TestCase):
                 self.assertEqual(chosen.package_tests, tuple(f"test:{pkg}" for pkg in expected))
                 self.assertIn("apps/cli/tests/suite.zig", ci_scope.suites_run(chosen))
                 self.assertEqual(chosen.sdk, expect_sdk)
-                self.assertTrue(chosen.tty and chosen.integration and chosen.product and chosen.release)
+                self.assertTrue(chosen.integration and chosen.product and chosen.release)
         scope, reason = ci_scope.classify(["packages/base/src/platform/process.zig"], layout=layout)
         self.assertEqual(scope, "products", reason)
         self.assertIn("every product package", reason)
         selected = ci_scope.select(scope, [("M", "packages/base/src/platform/process.zig")], layout)
-        self.assertTrue(selected.complete and selected.sdk and selected.tty)
+        self.assertTrue(selected.complete and selected.sdk and selected.product)
         self.assertEqual(layout.owner("packages/kernel/src/conversation.zig"), "kernel")
         self.assertEqual(layout.owner("packages/coding/src/core/agent_loop.zig"), "coding")
         self.assertEqual(layout.owner("packages/coding/src/core/tools_extra.zig"), "coding")
@@ -881,8 +880,8 @@ class LayoutTest(unittest.TestCase):
         chosen = ci_scope.select(scope, [("M", "src/mid/a.zig"), ("M", "doc/A.md")], layout)
         self.assertEqual(chosen.packages, ("mid", "top"))
         self.assertEqual(chosen.package_tests, ("test:mid", "test:top"))
-        self.assertEqual((chosen.suites, chosen.tty, chosen.units, chosen.product, chosen.complete),
-                         (True, True, True, True, False))
+        self.assertEqual((chosen.suites, chosen.units, chosen.product, chosen.complete),
+                         (True, True, True, False))
 
     def test_a_package_left_in_the_baseline_is_the_full_scope(self) -> None:
         layout = fixture_layout()
@@ -916,7 +915,7 @@ class LayoutTest(unittest.TestCase):
                      "src/unowned.zig", "release/documents.json", "control-plane/lean/X.lean", "sdk/node/x.js"):
             with self.subTest(path=path):
                 self.assertEqual(ci_scope.classify(["src/mid/a.zig", path], layout=layout)[0], "full")
-                self.assertEqual(ci_scope.classify(["tests/tty/cases/a.py", path], layout=layout)[0], "full")
+                self.assertEqual(ci_scope.classify(["tests/cli_pty/cases/a.py", path], layout=layout)[0], "full")
 
     def test_only_tests_run_only_their_suites(self) -> None:
         layout = fixture_layout()
@@ -925,22 +924,21 @@ class LayoutTest(unittest.TestCase):
             scope, _ = ci_scope.classify([path for _, path in changes], layout=layout)
             self.assertEqual(scope, "tests")
             got = ci_scope.select(scope, changes, layout)
-            return got.tty, got.units, got.product, got.script_tests, got.complete
+            return got.units, got.product, got.script_tests, got.complete
 
-        self.assertEqual(chosen([("M", "tests/tty/cases/a.py")]), (True, False, False, (), False))
+        self.assertEqual(chosen([("M", "tests/cli_pty/cases/a.py")]), (True, True, (), True))
         self.assertEqual(chosen([("A", "scripts/tests/test_lint.py"), ("D", "scripts/tests/test_old.py")]),
-                         (False, False, False, ("scripts.tests.test_lint",), False))
-        # A shared fixture may feed the TTY cases too.
-        self.assertEqual(chosen([("M", "tests/fixtures/vterm/screen_parity.jsonl")]), (True, True, True, (), True))
+                         (False, False, ("scripts.tests.test_lint",), False))
+        self.assertEqual(chosen([("M", "tests/fixtures/vterm/screen_parity.jsonl")]), (True, True, (), True))
         self.assertEqual(chosen([("M", "tests/component/x_test.zig"), ("M", "scripts/eval/cli.py")]),
-                         (False, True, True, (), True))
+                         (True, True, (), True))
         # A suite build.zig runs (on every platform) keeps test:units; only
         # the others run by name, and a complete run names none, so no test
         # runs twice and records twice.
         self.assertEqual(chosen([("M", "scripts/tests/test_everywhere.py"), ("M", "scripts/tests/test_lint.py")]),
-                         (False, True, False, ("scripts.tests.test_lint",), False))
+                         (True, False, ("scripts.tests.test_lint",), False))
         self.assertEqual(chosen([("M", "tests/component/x_test.zig"), ("M", "scripts/tests/test_lint.py")]),
-                         (False, True, True, (), True))
+                         (True, True, (), True))
         # A suite test next to a package change keeps all of test:units.
         both = ci_scope.select("packages", [("M", "src/top/a.zig"), ("M", "tests/component/x_test.zig")], layout)
         self.assertEqual((both.packages, both.package_tests, both.complete), (("top",), (), True))
@@ -974,11 +972,11 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(scope, "full")
         self.assertIn("migration", reason)
 
-    def test_product_runtime_still_runs_for_a_tui_only_change(self) -> None:
+    def test_product_runtime_still_runs_for_a_cli_test_only_change(self) -> None:
         layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
-        paths = ["apps/cli/src/repl/tui/theme.zig", "apps/cli/tests/component/theme_test.zig", "README.md"]
+        paths = ["apps/cli/tests/component/web_ui_test.zig", "README.md"]
         for extra, target in (([], "test:product-runtime"), (["scripts/eval/cli.py"], "test:product"),
-                              (["tests/tty/slow_mock_server.py"], "test:product")):
+                              (["tests/cli_pty/slow_mock_server.py"], "test:product")):
             changes = [("M", path) for path in paths + extra]
             scope, _ = ci_scope.classify(paths + extra, layout=layout)
             selection = ci_scope.select(scope, changes, layout)
@@ -1002,197 +1000,31 @@ class LayoutTest(unittest.TestCase):
         self.assertIn([sys.executable, "-m", "unittest", "scripts.tests.test_lint"], local)
         self.assertEqual(ci_scope.local_commands("full", ci_scope.select("full"), "zig", scripts=("scripts.tests.test_x",))[1][1:],
                          ["-m", "unittest", "scripts.tests.test_x"])
-        self.assertIn(["zig", "build", "dev", "test:harness"], commands)
+        self.assertIn(["bash", ci_scope.CLI_PTY_SCRIPT], commands)
+        self.assertNotIn(["bash", ci_scope.CLI_PTY_SCRIPT],
+                         ci_scope.local_commands("packages", narrowed, "zig", windows=True))
         self.assertEqual(ci_scope.local_commands("full", ci_scope.select("full"), "zig"), [
             ["zig", "build", "test"],
         ])
         self.assertEqual(ci_scope.local_commands("docs", ci_scope.select("docs"), "zig"), [])
-        tty = ci_scope.select("tests", [("M", "tests/tty/cases/a.py")], layout)
-        self.assertEqual(ci_scope.local_commands("tests", tty, "zig")[0], ["zig", "build", "test:contract"])
-        self.assertEqual(ci_scope.local_commands("tests", tty, "zig", windows=True)[1:],
-                         [["zig", "build", "windows:tty", "-Dtarget=x86_64-windows-gnu"]])
-        domains = ci_scope.load_tty_domains(ci_scope.tree_reader(ROOT, None))
-        narrow_tty = ci_scope.select("tests", [("M", "tests/tty/cases/test_mcp_startup.py")], layout, tty_domains=domains)
-        self.assertEqual(narrow_tty.tty_domains, ("mcp",))
-        self.assertEqual(
-            ci_scope.local_commands("tests", narrow_tty, "zig")[-1],
-            [sys.executable, "tests/tty/run_tty_tests.py", "--bin", "zig-out/bin/metacodes-debug", "--domains", "mcp"],
-        )
+        scripts_only = ci_scope.select("tests", [("M", "scripts/tests/test_lint.py")], layout)
+        self.assertNotIn(ci_scope.CLI_PTY_SCRIPT, [part for command in ci_scope.local_commands("tests", scripts_only, "zig")
+                                                    for part in command])
 
     def test_the_local_run_never_reaches_a_real_model(self) -> None:
         seen = []
-        seen_domains = []
 
         def run(command, cwd, env, check):
             seen.append(env.get("TTY_SKIP_MODEL"))
-            seen_domains.append(env.get("TTY_DOMAINS"))
-            seen_cases.append(env.get("TTY_CASES"))
             return subprocess.CompletedProcess(command, 0)
 
-        seen_cases = []
-        tty = ci_scope.select("tests", [("M", "tests/tty/cases/a.py")], fixture_layout())
-        with mock.patch.dict(os.environ, {"TTY_SKIP_MODEL": "", "TTY_DOMAINS": "stale", "TTY_CASES": "stale"}), \
+        pty = ci_scope.select("tests", [("M", "tests/cli_pty/cases/a.py")], fixture_layout())
+        with mock.patch.dict(os.environ, {"TTY_SKIP_MODEL": ""}), \
                 mock.patch.object(ci_scope.subprocess, "run", run), redirect_stdout(io.StringIO()):
-            self.assertEqual(ci_scope.run_local(ROOT, "tests", tty, "zig"), 0)
+            self.assertEqual(ci_scope.run_local(ROOT, "tests", pty, "zig"), 0)
         self.assertTrue(seen)
         self.assertEqual(set(seen), {"1"})
-        self.assertEqual(set(seen_domains), {None})
-        self.assertEqual(set(seen_cases), {None})
 
-        domains = ci_scope.load_tty_domains(ci_scope.tree_reader(ROOT, None))
-        narrow = ci_scope.select("tests", [("M", "tests/tty/cases/test_kg_startup.py")], fixture_layout(), tty_domains=domains)
-        seen_domains.clear()
-        with mock.patch.object(ci_scope.subprocess, "run", run), redirect_stdout(io.StringIO()):
-            self.assertEqual(ci_scope.run_local(ROOT, "tests", narrow, "zig"), 0)
-        self.assertEqual(set(seen_domains), {"kg"})
-
-    def test_tty_domains_manifest_and_narrow_selection(self) -> None:
-        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
-        domains = ci_scope.load_tty_domains(ci_scope.tree_reader(ROOT, None))
-        on_disk = {p.stem for p in (ROOT / "tests/tty/cases").glob("test_*.py")}
-        self.assertEqual(set(domains.by_module), on_disk)
-
-        cases = (
-            ([("M", "packages/lsp/src/client.zig")], "packages", True, ("smoke",)),
-            ([("M", "packages/jev/src/advisor.zig")], "packages", True, ("smoke",)),
-            ([("M", "packages/telemetry/src/span.zig")], "packages", True, ("smoke",)),
-            ([("M", "packages/teamwork/src/root.zig")], "packages", True, ("smoke", "teamwork")),
-            ([("M", "apps/cli/src/repl/teamwork.zig")], "packages", True, ("smoke", "teamwork")),
-            ([("M", "packages/coding/src/mcp/client.zig")], "packages", True, ("mcp", "smoke")),
-            ([("M", "packages/coding/src/kg/client.zig")], "packages", True, ("kg", "smoke")),
-            ([("M", "packages/runner/src/model_listing.zig")], "packages", True, ("provider", "smoke")),
-            ([("M", "apps/cli/src/repl/model_picker.zig")], "packages", True, ("provider", "smoke")),
-            ([("M", "apps/cli/src/repl/picker_catalog.zig")], "packages", True, ("provider", "smoke")),
-            ([("M", "apps/cli/src/web/server.zig")], "packages", False, ()),
-            ([("M", "apps/cli/src/daemon/serve.zig")], "packages", False, ()),
-            ([("M", "apps/cli/src/repl/tui/theme.zig")], "packages", True, ()),
-            ([("M", "packages/coding/src/core/agent_loop.zig")], "packages", True, ()),
-            ([("M", "packages/ai/src/root.zig")], "packages", True, ()),
-            ([("M", "packages/coding/src/mcp/client.zig"), ("M", "packages/coding/src/kg/client.zig")], "packages", True, ("kg", "mcp", "smoke")),
-            ([("M", "packages/coding/src/mcp/client.zig"), ("M", "packages/coding/src/core/agent_loop.zig")], "packages", True, ()),
-            ([("M", "tests/tty/cases/test_mcp_startup.py")], "tests", True, ("mcp",)),
-            ([("M", "tests/tty/cases/test_key_login.py")], "tests", True, ("mcp", "provider")),
-            ([("M", "tests/tty/cases/test_runner_shards.py")], "tests", True, ("runner",)),
-            ([("M", "tests/tty/cases/test_kitty_csi_u_keys.py")], "tests", True, ("provider", "tui")),
-            ([("A", "tests/tty/cases/test_unmapped_new.py")], "tests", True, ()),
-            ([("D", "tests/tty/cases/test_mcp_startup.py")], "tests", True, ()),
-            ([("M", "packages/agentcore/abi_v1.zig"), ("M", "tests/tty/cases/test_layout.py")], "packages", True, ("smoke",)),
-        )
-        for changes, expected_scope, expect_tty, expect_domains in cases:
-            with self.subTest(changes=changes):
-                scope, reason = ci_scope.classify([p for _, p in changes], layout=layout)
-                self.assertEqual(scope, expected_scope, reason)
-                chosen = ci_scope.select(scope, changes, layout, tty_domains=domains)
-                self.assertEqual((chosen.tty, chosen.tty_domains), (expect_tty, expect_domains))
-                without_manifest = ci_scope.select(scope, changes, layout, tty_domains=None)
-                self.assertEqual((without_manifest.tty, without_manifest.tty_domains), (expect_tty, ()))
-
-
-def coverage_map(files: dict, cases: list, failed: list = (), collected: str = "2026-11-20") -> str:
-    return json.dumps({"schema": "metacodes.tty-coverage/v1", "commit": "0" * 40, "collected": collected,
-                       "cases": cases, "failed": list(failed), "files": files})
-
-
-class TtyCoverageTest(unittest.TestCase):
-    TODAY = ci_scope.datetime.date(2026, 11, 30)
-    CASES = frozenset({"test_a", "test_b", "test_c"})
-    AGENT_LOOP = "packages/coding/src/core/agent_loop.zig"
-    THEME = "apps/cli/src/repl/tui/theme.zig"
-
-    def coverage(self, files=None, cases=("test_a", "test_b", "test_c"), failed=(), collected="2026-11-20",
-                 tree=None):
-        text = coverage_map(files if files is not None else {self.AGENT_LOOP: ["test_a", "test_b"],
-                                                               self.THEME: ["test_c"]},
-                            list(cases), failed, collected)
-        return ci_scope.load_tty_coverage(lambda _: text, tree if tree is not None else self.CASES, self.TODAY)
-
-    def chosen(self, changes, coverage, scope="packages"):
-        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
-        domains = ci_scope.load_tty_domains(ci_scope.tree_reader(ROOT, None))
-        self.assertEqual(ci_scope.classify([path for _, path in changes], layout=layout)[0], scope)
-        chosen = ci_scope.select(scope, changes, layout, tty_domains=domains, tty_coverage=coverage)
-        return chosen.tty, chosen.tty_domains, chosen.tty_cases
-
-    def test_a_changed_file_runs_the_case_files_that_ran_it(self) -> None:
-        coverage = self.coverage()
-        self.assertEqual(self.chosen([("M", self.AGENT_LOOP)], coverage), (True, (), ("test_a", "test_b")))
-        self.assertEqual(self.chosen([("M", self.AGENT_LOOP), ("M", self.THEME)], coverage),
-                         (True, (), ("test_a", "test_b", "test_c")))
-        self.assertEqual(self.chosen([("M", "packages/lsp/src/client.zig")],
-                                     self.coverage({"packages/lsp/src/client.zig": ["test_b"],
-                                                    self.AGENT_LOOP: ["test_a"], self.THEME: ["test_c"]})),
-                         (True, ("smoke",), ("test_b",)))
-
-    def test_what_the_map_cannot_place_runs_every_case(self) -> None:
-        coverage = self.coverage()
-        for changes in ([("M", "packages/coding/src/core/compaction.zig")],
-                        [("A", "packages/coding/src/core/brand_new.zig")],
-                        [("D", self.AGENT_LOOP)],
-                        [("M", "packages/coding/src/core/templates/compact/prompt.md")],
-                        [("M", self.AGENT_LOOP), ("M", "packages/coding/src/core/compaction.zig")]):
-            with self.subTest(changes=changes):
-                self.assertEqual(self.chosen(changes, coverage), (True, (), ()))
-                self.assertEqual(self.chosen(changes, None), (True, (), ()))
-        self.assertEqual(self.chosen([("M", self.AGENT_LOOP)], None), (True, (), ()))
-
-    def test_case_files_the_map_has_not_measured_always_run(self) -> None:
-        added = self.coverage(tree=self.CASES | {"test_new"})
-        self.assertEqual(self.chosen([("M", self.THEME)], added), (True, (), ("test_c", "test_new")))
-        failed = self.coverage(failed=["test_a"])
-        self.assertEqual(self.chosen([("M", self.THEME)], failed), (True, (), ("test_a", "test_c")))
-        unrecorded = self.coverage(cases=("test_a", "test_b", "test_c", "test_d"),
-                                   tree=self.CASES | {"test_d"})
-        self.assertEqual(self.chosen([("M", self.THEME)], unrecorded), (True, (), ("test_c", "test_d")))
-        removed = self.coverage(tree=frozenset({"test_a", "test_c"}))
-        self.assertEqual(self.chosen([("M", self.AGENT_LOOP)], removed), (True, (), ("test_a",)))
-        self.assertEqual(self.chosen([("M", self.AGENT_LOOP)], self.coverage(tree=frozenset({"test_c"}))),
-                         (True, (), ()))
-
-    def test_an_old_or_malformed_map_is_not_used(self) -> None:
-        self.assertIsNotNone(self.coverage(collected="2026-11-16"))
-        self.assertIsNone(self.coverage(collected="2026-11-15"))
-        self.assertIsNone(self.coverage(collected="2026-12-01"))
-        for broken in ({"x.zig": []}, {"x.zig": ["test_unknown"]}, {"x.zig": "test_a"}):
-            with self.subTest(files=broken), self.assertRaises(ValueError):
-                self.coverage(files=broken)
-
-    def test_other_test_files_leave_tty_alone_and_the_map_runs_every_case(self) -> None:
-        coverage = self.coverage()
-        for path in ("tests/component/web_fetch_content_type_test.zig", "tests/contract/zig_api/metacodes-core.txt",
-                     "tests/integration/agent_loop_test.zig", "tests/test_ids/removed.tsv"):
-            with self.subTest(path=path):
-                self.assertFalse(ci_scope.select("tests", [("M", path)], fixture_layout()).tty)
-        mixed = [("M", self.AGENT_LOOP), ("M", "tests/component/web_fetch_content_type_test.zig")]
-        self.assertEqual(self.chosen(mixed, coverage), (True, (), ("test_a", "test_b")))
-        self.assertEqual(self.chosen([("M", "tests/tty/tty_driver.py")], coverage, "tests"), (True, (), ()))
-        self.assertEqual(ci_scope.path_kind(ci_scope.TTY_COVERAGE, fixture_layout()), "tty-test")
-        refresh = ci_scope.select("tests", [("M", ci_scope.TTY_COVERAGE)], fixture_layout())
-        self.assertEqual((refresh.tty, refresh.tty_domains, refresh.tty_cases, refresh.units), (True, (), (), False))
-
-    def test_every_case_file_that_ran_a_file_is_selected_with_the_committed_map(self) -> None:
-        tree = ci_scope.tree_tty_cases(ROOT, None)
-        coverage = ci_scope.load_tty_coverage(ci_scope.tree_reader(ROOT, None), tree, None)
-        domains = ci_scope.load_tty_domains(ci_scope.tree_reader(ROOT, None))
-        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
-        self.assertTrue(coverage.files)
-        recorded = {case for cases in coverage.files.values() for case in cases}
-        self.assertTrue({"test_mcp_login", "test_tmux_wide_chars", "test_line_mode_login"} <= coverage.always)
-        self.assertEqual(coverage.always, tree - recorded | {"test_line_mode_login"})
-        for path, cases in coverage.files.items():
-            if ci_scope.path_kind(path, layout) != "package":
-                continue
-            with self.subTest(path=path):
-                chosen = ci_scope.select("packages", [("M", path)], layout, tty_domains=domains, tty_coverage=coverage)
-                self.assertTrue(chosen.tty)
-                if chosen.tty_cases or chosen.tty_domains:
-                    self.assertLessEqual(cases, set(chosen.tty_cases))
-
-    def test_the_cases_reach_the_runner(self) -> None:
-        chosen = ci_scope.select("packages", [("M", self.AGENT_LOOP)],
-                                 ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None)),
-                                 tty_coverage=self.coverage())
-        self.assertEqual(ci_scope.scope_outputs("packages", chosen)["tty_cases"], "test_a,test_b")
-        self.assertEqual(ci_scope.local_commands("packages", chosen, "zig")[-1][-2:], ["--cases", "test_a,test_b"])
 
 def fixture_graph(binary: frozenset = frozenset({"src/mid/a.zig"}), unknown: tuple = (),
                   new_tests: frozenset = None) -> "ci_scope.SuiteGraph":
@@ -1230,7 +1062,7 @@ class SuiteSelectionTest(unittest.TestCase):
                 self.assertEqual(self.chosen(changes, scope=scope).skip_tests, ())
 
     def test_another_suites_inputs_select_only_a_test_that_names_them(self) -> None:
-        changes = [("M", "src/mid/a.zig"), ("M", "tests/tty/README.md"), ("M", "tests/test_ids/removed.tsv")]
+        changes = [("M", "src/mid/a.zig"), ("M", "tests/cli_pty/metask_mock.py"), ("M", "tests/test_ids/removed.tsv")]
         self.assertEqual(self.chosen(changes).skip_tests, ("tests/component/top_test.zig",))
         self.assertEqual(self.chosen([("M", "src/mid/a.zig"), ("M", "tests/contract/top.txt")]).skip_tests, ())
 
@@ -1242,21 +1074,13 @@ class SuiteSelectionTest(unittest.TestCase):
         self.assertEqual(self.chosen(changes, unchanged).skip_tests, ("tests/component/top_test.zig",))
         self.assertEqual(self.chosen(changes).skip_tests, ())
 
-    def test_documents_scripts_and_tty_cases_beside_zig_keep_the_narrowing(self) -> None:
-        changes = [("M", "src/mid/a.zig"), ("M", "doc/A.md"), ("M", "scripts/tests/test_x.py"), ("M", "tests/tty/cases/a.py")]
+    def test_documents_scripts_and_cli_pty_cases_beside_zig_keep_the_narrowing(self) -> None:
+        changes = [("M", "src/mid/a.zig"), ("M", "doc/A.md"), ("M", "scripts/tests/test_x.py"), ("M", "tests/cli_pty/cases/a.py")]
         self.assertEqual(self.chosen(changes).skip_tests, ("tests/component/top_test.zig",))
 
     def test_without_closures_every_test_runs(self) -> None:
         chosen = ci_scope.select("packages", [("M", "src/mid/a.zig")], fixture_layout())
         self.assertEqual(chosen.skip_tests, ())
-
-    def test_tty_skips_a_package_file_the_binary_cannot_reach(self) -> None:
-        apart = fixture_graph(binary=frozenset({"src/top/a.zig"}))
-        self.assertFalse(self.chosen([("M", "src/mid/a.zig")], apart).tty)
-        self.assertTrue(self.chosen([("M", "src/mid/a.zig")]).tty)
-        self.assertTrue(self.chosen([("D", "src/mid/a.zig")], apart).tty)
-        self.assertTrue(self.chosen([("M", "src/mid/a.zig")], fixture_graph(binary=frozenset(), unknown=("doubt",))).tty)
-        self.assertTrue(self.chosen([("M", "src/mid/data.json")], apart).tty)
 
     def test_a_local_run_hands_the_skipped_files_to_the_runner(self) -> None:
         chosen = self.chosen([("M", "src/mid/a.zig")])
@@ -1292,7 +1116,7 @@ class PackageScopeMainTest(unittest.TestCase):
         (self.repo / ci_scope.LAYERS).write_text(FIXTURE_LAYERS, encoding="utf-8")
         (self.repo / ci_scope.LAYER_BASELINE).write_text(FIXTURE_BASELINE, encoding="utf-8")
         (self.repo / ci_scope.BUILD).write_text(FIXTURE_BUILD, encoding="utf-8")
-        for path in ("src/mid/a.zig", "src/side/a.zig", "tests/tty/cases/a.py"):
+        for path in ("src/mid/a.zig", "src/side/a.zig", "tests/cli_pty/cases/a.py"):
             (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / path).write_text("x\n", encoding="utf-8")
         self.commit("base")
@@ -1325,8 +1149,8 @@ class PackageScopeMainTest(unittest.TestCase):
         self.commit("mid (#7)")
         got = self.run_main("--event", "pull_request", "--base", "HEAD^1")
         self.assertEqual((got["scope"], got["packages"], got["package_tests"]), ("packages", "mid,top", "test:mid test:top"))
-        self.assertEqual((got["suites"], got["units"], got["product"], got["tty"], got["complete"]),
-                         ("true", "true", "true", "true", "false"))
+        self.assertEqual((got["suites"], got["units"], got["product"], got["complete"]),
+                         ("true", "true", "true", "false"))
         summary = (self.repo / "summary.md").read_text(encoding="utf-8")
         self.assertIn("Packages: mid, top", summary)
         self.assertIn("| M | src/mid/a.zig | packages |", summary)
@@ -1429,12 +1253,14 @@ class PackageScopeMainTest(unittest.TestCase):
 
     def test_a_local_run_diffs_the_working_tree_against_the_merge_base(self) -> None:
         self.git("branch", "main-copy")
-        self.edit("tests/tty/cases/a.py")
-        (self.repo / "tests/tty/cases/b.py").write_text("new\n", encoding="utf-8")
+        self.edit("tests/cli_pty/cases/a.py")
+        (self.repo / "tests/cli_pty/cases/b.py").write_text("new\n", encoding="utf-8")
         got = self.run_main("--event", "local", "--base", "main-copy", "--candidate", "")
-        self.assertEqual((got["scope"], got["tty"], got["units"]), ("tests", "true", "false"))
+        self.assertEqual((got["scope"], got["product"], got["units"]), ("tests", "true", "true"))
         summary = (self.repo / "summary.md").read_text(encoding="utf-8")
-        self.assertIn("| A | tests/tty/cases/b.py | tests |", summary)
+        self.assertIn("| A | tests/cli&#95;pty/cases/b.py | tests |", summary)
+        self.assertIn("| CLI PTY (Linux) | Run |", summary)
+        self.assertIn("| CLI PTY (Windows) | Run |", summary)
 
     def test_replay_reports_each_merge_with_its_scope(self) -> None:
         self.edit("src/mid/a.zig")
@@ -1494,7 +1320,7 @@ class PackageScopeMainTest(unittest.TestCase):
         self.commit("options")
         self.assertEqual(self.run_main("--event", "pull_request", "--base", "HEAD^1")["skip_tests"], "")
 
-    def test_replay_counts_the_suite_tests_and_tty_cases_each_commit_runs(self) -> None:
+    def test_replay_counts_the_suite_tests_each_commit_runs(self) -> None:
         self.write_suite()
         self.edit("src/mid/a.zig")
         self.commit("mid (#9)")
@@ -1509,8 +1335,8 @@ class PackageScopeMainTest(unittest.TestCase):
 
     def test_replay_preserves_pre_split_bench_classification(self) -> None:
         self.write_suite()
-        (self.repo / "tests/tty/cases/test_sample.py").write_text("def test_x(b): pass\n", encoding="utf-8")
-        self.commit("add tty case")
+        (self.repo / "tests/cli_pty/cases/test_sample.py").write_text("def test_x(b): pass\n", encoding="utf-8")
+        self.commit("add cli pty case")
         (self.repo / "bench/harbor/store/ingest.py").parent.mkdir(parents=True, exist_ok=True)
         (self.repo / "bench/harbor/store/ingest.py").write_text("x = 1\n", encoding="utf-8")
         self.commit("bench only (#1372)")
@@ -1524,32 +1350,11 @@ class PackageScopeMainTest(unittest.TestCase):
         self.assertEqual([scope for _, _, scope, _, _ in rows], ["bench", "bench"])
         replayed = ci_scope.replay_tests(self.repo, [bench_only, bench_docs], None, True)
         self.assertEqual(
-            [(row.scope, row.suite_tests, row.suite_total, row.tty_cases, row.tty_total) for row in replayed],
-            [("bench", 0, 2, 0, 1), ("bench", 0, 2, 0, 1)],
+            [(row.scope, row.suite_tests, row.suite_total) for row in replayed],
+            [("bench", 0, 2), ("bench", 0, 2)],
         )
         live = self.run_main("--event", "pull_request", "--base", "HEAD^1")
         self.assertEqual(live["scope"], "full")
-
-    def test_tty_domains_output_and_malformed_manifest_fail_open(self) -> None:
-        (self.repo / "tests/tty/cases/test_mcp_startup.py").write_text("def test_x(b): pass\n", encoding="utf-8")
-        (self.repo / ci_scope.TTY_DOMAINS).write_text(json.dumps({
-            "schema": "metacodes.tty-domains/v1",
-            "domains": {"mcp": ["test_mcp_startup"]},
-        }), encoding="utf-8")
-        self.commit("add tty domains manifest")
-        self.edit("tests/tty/cases/test_mcp_startup.py")
-        self.commit("touch mcp tty case")
-        got = self.run_main("--event", "pull_request", "--base", "HEAD^1")
-        self.assertEqual((got["scope"], got["tty"], got["tty_domains"]), ("tests", "true", "mcp"))
-        summary = (self.repo / "summary.md").read_text(encoding="utf-8")
-        self.assertIn("| TTY | Run (domains: mcp) |", summary)
-
-        (self.repo / ci_scope.TTY_DOMAINS).write_text("{broken", encoding="utf-8")
-        self.commit("break tty domains manifest")
-        self.edit("tests/tty/cases/test_mcp_startup.py")
-        self.commit("touch mcp tty case with broken manifest")
-        broken = self.run_main("--event", "pull_request", "--base", "HEAD^1")
-        self.assertEqual((broken["scope"], broken["tty"], broken["tty_domains"]), ("full", "true", ""))
 
 
 def load_workflow():
@@ -1614,7 +1419,7 @@ class WorkflowTest(unittest.TestCase):
         job = self.jobs["full-pr-evidence"]
         # macOS and Windows through their result jobs: a pool job or the hosted legs.
         self.assertEqual(set(job["needs"]), {"release-fast-path", "scope", "gates-linux-result", "gates-macos-result",
-                                            "gates-windows-result", "tty-linux", "tty-windows", "sdk-bindings",
+                                            "gates-windows-result", "cli-pty", "cli-pty-windows", "sdk-bindings",
                                             "sdk-bindings-macos-result", "tui-rs-linux"})
         self.assertIn(f"length == {len(job['needs'])} and", job["steps"][0]["run"])
         self.assertIn("needs.scope.outputs.scope == 'full'", job["if"])
@@ -1772,7 +1577,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertTrue(runs_on(notices, "macOS"))
 
     def test_every_other_step_of_a_leg_fails_open(self) -> None:
-        for job, var in (("windows-gates", "SUITES"), ("tty-linux", "TTY"), ("tty-windows", "TTY")):
+        for job, var in (("windows-gates", "SUITES"), ("cli-pty", "PRODUCT"), ("cli-pty-windows", "PRODUCT")):
             for step in self.jobs[job]["steps"]:
                 label = step_label(step)
                 if label in ECHO_STEPS:
@@ -1796,8 +1601,6 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(spec["needs"], legs)
                 # Never skipped: a skipped job passes a required check.
                 self.assertEqual(spec["if"], "${{ always() }}")
-                if name not in ("Gates (Linux)", "Gates (macOS)", "Gates (Windows)"):
-                    self.assertEqual(spec["steps"], self.jobs["tty-linux-result"]["steps"])
 
     @unittest.skipIf(os.name == "nt", "bash and jq")
     def test_gates_linux_passes_only_when_its_legs_and_the_test_id_comparison_did(self) -> None:
@@ -1814,20 +1617,6 @@ class WorkflowTest(unittest.TestCase):
             needs = {"gates-linux": {"result": legs}, "test-ids": {"result": test_ids},
                      "release-fast-path": {"result": "success", "outputs": {"fast": "false"}},
                      "scope": {"result": "success", "outputs": ci_scope.scope_outputs("full", ci_scope.select("full"))}}
-            with self.subTest(needs=needs):
-                proc = subprocess.run([*BASH, step["run"]], env=dict(os.environ, NEEDS=json.dumps(needs), VERDICT=step["env"]["VERDICT"]),
-                                      capture_output=True, text=True)
-                self.assertEqual(proc.returncode == 0, passes, proc.stdout + proc.stderr)
-
-    @unittest.skipIf(os.name == "nt", "bash and jq")
-    def test_a_result_job_passes_only_when_every_leg_succeeded(self) -> None:
-        step = self.jobs["tty-linux-result"]["steps"][0]
-        self.assertEqual(step["env"]["NEEDS"], "${{ toJSON(needs) }}")
-        for fast, tty, result in itertools.product(("true", "false", ""), ("true", "false", ""),
-                                                   ("success", "failure", "cancelled", "skipped")):
-            needs = {"release-fast-path": {"result": "success", "outputs": {"fast": fast}},
-                     "scope": {"result": "success", "outputs": {"tty": tty}}, "tty-linux": {"result": result}}
-            passes = bool(fast and tty and result == ("skipped" if fast == "true" or tty == "false" else "success"))
             with self.subTest(needs=needs):
                 proc = subprocess.run([*BASH, step["run"]], env=dict(os.environ, NEEDS=json.dumps(needs), VERDICT=step["env"]["VERDICT"]),
                                       capture_output=True, text=True)
@@ -1912,24 +1701,48 @@ class WorkflowTest(unittest.TestCase):
                             ran |= TEST_PARTS & set(words[2:])
                 self.assertEqual(ran, TEST_PARTS)
 
-    def test_both_posix_gates_and_both_tty_platforms_run_one_step_list(self) -> None:
+    def test_both_posix_gates_and_both_windows_gates_run_one_step_list(self) -> None:
         self.assertEqual(self.jobs["gates-macos"]["steps"], self.jobs["gates-linux"]["steps"])
         self.assertEqual(self.jobs["gates-macos-vm"]["steps"], self.jobs["gates-linux"]["steps"])
         self.assertEqual(self.jobs["windows-gates-vm"]["steps"], self.jobs["windows-gates"]["steps"])
-        self.assertEqual(self.jobs["tty-windows"]["steps"], self.jobs["tty-linux"]["steps"])
 
-    def test_the_tty_shards_cover_the_suite(self) -> None:
-        for job in ("tty-linux", "tty-windows"):
-            with self.subTest(job=job):
-                spec = self.jobs[job]
-                shards = spec["strategy"]["matrix"]["shard"]
-                self.assertEqual(shards, list(range(1, len(shards) + 1)))
-                self.assertEqual(spec["env"]["TTY_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}")
-                self.assertEqual(spec["env"]["TTY_DOMAINS"], "${{ needs.scope.outputs.tty_domains }}")
-                self.assertEqual(spec["env"]["TTY_CASES"], "${{ needs.scope.outputs.tty_cases }}")
-                self.assertEqual(spec["name"].split(" / ", 1)[1], TTY_SHARD_NAME)
-        self.assertEqual(self.jobs["scope"]["outputs"]["tty_domains"], "${{ steps.decide.outputs.tty_domains }}")
-        self.assertEqual(self.jobs["scope"]["outputs"]["tty_cases"], "${{ steps.decide.outputs.tty_cases }}")
+    def test_the_cli_pty_job_runs_every_case_on_the_debug_binary_when_the_product_suite_runs(self) -> None:
+        spec = self.jobs["cli-pty"]
+        self.assertEqual(spec["name"], "CLI PTY (Linux)")
+        self.assertNotIn("strategy", spec)
+        self.assertEqual(spec["if"], "${{ !cancelled() }}")
+        run = next(step for step in spec["steps"] if step.get("name") == "CLI cases on a pseudo terminal")["run"]
+        self.assertEqual(run, f"{ci_scope.CLI_PTY_SCRIPT} x86_64-linux-gnu")
+        script = (ROOT / ci_scope.CLI_PTY_SCRIPT).read_text(encoding="utf-8")
+        self.assertIn('zig build agentcore:rust ${target:+-Dtarget=$target} -Doptimize=ReleaseSafe', script)
+        self.assertIn('METASK_AGENTCORE_BUNDLE_DIR="$bundle" cargo build --locked --features kernel --bin metacodes-tui',
+                      script)
+        self.assertIn("zig build dev runner test:harness", script)
+        self.assertIn(f'METACODES_TEST_TUI_BIN="$tui_bin" METACODES_TEST_BUNDLE_BIN="$bundle/bin" python3 '
+                      f'{ci_scope.CLI_PTY_RUNNER} --bin zig-out/bin/metacodes-debug', script)
+        self.assertNotIn("agentcore-lock", script)
+        cases = (ROOT / "tests/cli_pty/cases/test_first_model_choice.py").read_text(encoding="utf-8")
+        self.assertIn('TUI_BIN_ENV = "METACODES_TEST_TUI_BIN"', cases)
+        self.assertIn('BUNDLE_BIN_ENV = "METACODES_TEST_BUNDLE_BIN"', cases)
+        self.assertEqual(spec["env"]["TUI_KERNEL"], "${{ needs.scope.outputs.tui_kernel }}")
+        for step in spec["steps"]:
+            if step_label(step) in ECHO_STEPS:
+                continue
+            with self.subTest(step=step_label(step)):
+                self.assertIn("(env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')", step.get("if", ""))
+        self.assertEqual(ci_scope.JOB_LEGS["cli-pty"], ("product", "tui_kernel"))
+        windows = self.jobs["cli-pty-windows"]
+        self.assertEqual(windows["name"], "CLI PTY (Windows)")
+        self.assertEqual(windows["runs-on"], "windows-latest")
+        self.assertEqual(windows["if"], "${{ !cancelled() }}")
+        conpty = next(step for step in windows["steps"] if step.get("name") == "CLI cases on a pseudo console (ConPTY)")["run"]
+        self.assertIn("pywinpty==", conpty)
+        self.assertIn("zig build dev runner test:harness -Dtarget=x86_64-windows-gnu", conpty)
+        self.assertIn(f"python {ci_scope.CLI_PTY_RUNNER} --bin zig-out/bin/metacodes-debug.exe", conpty)
+        self.assertEqual(ci_scope.JOB_LEGS["cli-pty-windows"], ("product",))
+        self.assertFalse((ROOT / "tests" / "tty").exists())
+        for job in self.jobs.values():
+            self.assertNotIn("tests/tty/", json.dumps(job))
 
     def test_every_gate_job_hands_the_skipped_suite_tests_to_the_runner(self) -> None:
         self.assertEqual(self.jobs["scope"]["outputs"]["skip_tests"], "${{ steps.decide.outputs.skip_tests }}")
@@ -2063,7 +1876,7 @@ class WorkflowTest(unittest.TestCase):
         triggers = self.workflow.get("on", self.workflow.get(True))
         self.assertIn("schedule", triggers)
         self.assertIn("workflow_dispatch", triggers)
-        for result in ("gates-linux-result", "gates-macos-result", "gates-windows-result", "tty-linux-result", "full-pr-evidence"):
+        for result in ("gates-linux-result", "gates-macos-result", "gates-windows-result", "full-pr-evidence"):
             self.assertNotIn("merged-scopes", self.jobs[result]["needs"])
 
     def run_decide(self, job: str, event: str) -> tuple:
@@ -2401,7 +2214,7 @@ class RustTuiTest(unittest.TestCase):
         self.assertEqual(ci_scope.path_kind(self.ZIG, self.layout), "package")
         self.assertEqual(ci_scope.path_kind("apps/cli/src/tui_handoff.zig", self.layout), "package")
 
-    def test_a_rust_only_change_runs_the_checks_and_no_zig_suite_tty_or_sdk(self) -> None:
+    def test_a_rust_only_change_runs_the_checks_and_the_linux_cli_pty_job_and_no_zig_suite_or_sdk(self) -> None:
         for changes in ([("M", self.RUST)], [("A", "apps/cli/tui-rs/src/new.rs"), ("D", "apps/cli/tui-rs/src/old.rs")],
                         [("M", self.RUST), ("M", "doc/TUI_RS.md")]):
             with self.subTest(changes=changes):
@@ -2412,15 +2225,16 @@ class RustTuiTest(unittest.TestCase):
                 chosen = ci_scope.select(scope, changes, self.layout)
                 self.assertTrue(chosen.suites)
                 self.assertFalse(chosen.units or chosen.integration or chosen.product or chosen.release
-                                 or chosen.offline_eval or chosen.tty or chosen.sdk, chosen)
+                                 or chosen.offline_eval or chosen.sdk, chosen)
                 self.assertTrue(chosen.tui_kernel and chosen.tui_rs)
                 self.assertEqual((chosen.packages, chosen.package_tests, chosen.script_tests), ((), (), ()))
                 self.assertEqual(ci_scope.local_commands(scope, chosen, "zig"), [["zig", "build", "test:contract"]])
                 outputs = ci_scope.scope_outputs(scope, chosen)
-                self.assertEqual((outputs["suites"], outputs["tty"], outputs["units"], outputs["product"]),
-                                 ("true", "false", "false", "false"))
+                self.assertEqual((outputs["suites"], outputs["units"], outputs["product"]),
+                                 ("true", "false", "false"))
+                self.assertEqual(outputs["tui_kernel"], "true")
 
-    def test_the_screen_model_the_tty_suite_shares_runs_the_suites_the_tty_suite_and_the_tui_kernel_job(self) -> None:
+    def test_the_screen_model_runs_the_suites_and_the_tui_kernel_job(self) -> None:
         for path in ci_scope.TTY_SCREEN_MODEL:
             with self.subTest(path=path):
                 self.assertTrue((ROOT / path).is_file(), path)
@@ -2430,8 +2244,7 @@ class RustTuiTest(unittest.TestCase):
                 scope, reason = self.decide(changes)
                 self.assertEqual(scope, "tests", reason)
                 chosen = ci_scope.select(scope, changes, self.layout)
-                self.assertTrue(chosen.units and chosen.tty and chosen.tui_kernel and chosen.tui_rs, chosen)
-                self.assertEqual(chosen.tty_domains, ())
+                self.assertTrue(chosen.units and chosen.tui_kernel and chosen.tui_rs, chosen)
 
     def test_a_workflow_of_its_own_for_the_rust_tui_takes_the_full_scope(self) -> None:
         self.assertFalse((ROOT / REMOVED_TUI_WORKFLOW).exists())
@@ -2450,8 +2263,8 @@ class RustTuiTest(unittest.TestCase):
         chosen = ci_scope.select(scope, mixed, self.layout)
         self.assertEqual(chosen, ci_scope.select(zig_scope, zig, self.layout))
         self.assertEqual((chosen.packages, chosen.package_tests), (("cli", "launcher"), ("test:cli", "test:launcher")))
-        self.assertTrue(chosen.tty and chosen.integration and chosen.product and chosen.release)
-        with_tests = [("M", "tests/tty/cases/test_layout.py"), ("M", self.RUST)]
+        self.assertTrue(chosen.integration and chosen.product and chosen.release)
+        with_tests = [("M", "tests/cli_pty/cases/test_mcp_login.py"), ("M", self.RUST)]
         scope, reason = self.decide(with_tests)
         self.assertEqual(scope, "tests", reason)
         self.assertIn("only tests and the Rust TUI changed", reason)
@@ -2508,7 +2321,7 @@ class TuiKernelTest(unittest.TestCase):
                     self.assertEqual(scope, "tests", reason)
                     self.assertTrue(chosen.tui_kernel)
                     self.assertEqual(ci_scope.scope_outputs(scope, chosen)["tui_kernel"], "true")
-                    self.assertFalse(chosen.units or chosen.tty or chosen.sdk, chosen)
+                    self.assertFalse(chosen.units or chosen.sdk, chosen)
 
     def test_a_change_to_the_kernel_it_links_runs_it(self) -> None:
         for path in ("sdk/metask/agentcore.h", "packages/agentcore/abi_v1.zig", "sdk/rust/src/lib.rs",
@@ -2531,10 +2344,10 @@ class TuiKernelTest(unittest.TestCase):
                 self.assertTrue(chosen.tui_kernel)
 
     def test_what_neither_the_tui_the_kernel_nor_the_hand_over_reads_does_not_run_it(self) -> None:
-        for path, expected in (("apps/cli/src/repl/loop.zig", "packages"), ("apps/cli/src/web/server.zig", "packages"),
+        for path, expected in (("apps/cli/src/session_service.zig", "packages"), ("apps/cli/src/web/server.zig", "packages"),
                                ("apps/cli/src/app/update_notice.zig", "packages"),
                                ("apps/cli/tests/component/tui_handoff_test.zig", "packages"),
-                               ("tests/tty/cases/test_layout.py", "tests"), ("tests/tty/tty_driver.py", "tests"),
+                               ("tests/cli_pty/cases/test_mcp_login.py", "tests"), ("tests/cli_pty/pty_cli.py", "tests"),
                                ("scripts/tests/test_lint.py", "tests"), ("scripts/eval/run.py", "eval"),
                                (ci_scope.CI_SCOPE_SCRIPT, "ci"),
                                ("build/checks.zig", "ci"), ("build/eval.zig", "ci")):
@@ -2561,7 +2374,7 @@ class TuiKernelTest(unittest.TestCase):
         self.assertEqual(scope, "ci", reason)
         self.assertIn("tui_kernel", reason)
         self.assertTrue(chosen.tui_kernel)
-        self.assertFalse(chosen.units or chosen.product or chosen.release or chosen.tty or chosen.sdk, chosen)
+        self.assertFalse(chosen.units or chosen.product or chosen.release or chosen.sdk, chosen)
         for path in ("build/agentcore.zig", "build/agentcore_bundle_sources.zig", "build/spawn_serial.zig"):
             with self.subTest(path=path):
                 self.assertIn("tui_kernel", ci_scope.BUILD_DOMAINS[path])
@@ -2652,7 +2465,7 @@ class TuiRsTest(unittest.TestCase):
                     self.assertTrue(chosen.tui_rs)
                     self.assertEqual(ci_scope.scope_outputs(scope, chosen)["tui_rs"], "true")
                     self.assertFalse(chosen.units or chosen.integration or chosen.product or chosen.release
-                                     or chosen.tty or chosen.sdk, chosen)
+                                     or chosen.sdk, chosen)
 
     def test_every_file_outside_the_tree_its_tests_or_the_hand_over_read_runs_it(self) -> None:
         self.assertIn("apps/cli/src/main.zig", ci_scope.TUI_KERNEL_FILES)
@@ -2672,8 +2485,8 @@ class TuiRsTest(unittest.TestCase):
                 self.assertEqual(ci_scope.scope_outputs(scope, chosen)["tui_rs"], "false")
 
     def test_documentation_tests_and_the_rest_of_cli_do_not_run_it(self) -> None:
-        for path, expected in (("doc/CI_DESIGN.md", "docs"), ("apps/cli/src/repl/loop.zig", "packages"),
-                               ("tests/tty/cases/test_layout.py", "tests"), ("scripts/eval/run.py", "eval"),
+        for path, expected in (("doc/CI_DESIGN.md", "docs"), ("apps/cli/src/web/server.zig", "packages"),
+                               ("tests/cli_pty/cases/test_mcp_login.py", "tests"), ("scripts/eval/run.py", "eval"),
                                ("scripts/tests/test_lint.py", "tests"), ("build/checks.zig", "ci")):
             with self.subTest(path=path):
                 scope, reason, chosen = self.chosen([("M", path)])
@@ -2698,7 +2511,7 @@ class TuiRsTest(unittest.TestCase):
         scope, reason, chosen = self.chosen([("M", ci_scope.CI_WORKFLOW_PATH)], after)
         self.assertEqual(scope, "ci", reason)
         self.assertTrue(chosen.tui_rs)
-        self.assertFalse(chosen.tui_kernel or chosen.units or chosen.product or chosen.release or chosen.tty
+        self.assertFalse(chosen.tui_kernel or chosen.units or chosen.product or chosen.release
                          or chosen.sdk, chosen)
         self.assertEqual(ci_scope.JOB_LEGS[self.REQUIRED], ("tui_rs",))
         self.assertEqual(ci_scope.JOB_LEGS[self.OTHERS], ("tui_rs",))
@@ -2779,6 +2592,7 @@ class TuiRsTest(unittest.TestCase):
                         "cargo test --locked --no-fail-fast", "cargo test --locked --no-fail-fast --features kernel",
                         "--manifest-path third_party/crossterm/Cargo.toml", "scripts/first-frame.sh",
                         "--manifest-path third_party/crossterm/Cargo.toml --lib event::",
+                        "--manifest-path third_party/crossterm/Cargo.toml --lib alt_code",
                         'echo "::error::$title failed"'):
             with self.subTest(command=command):
                 self.assertIn(command, script)
@@ -2945,7 +2759,7 @@ class InlineTestsTest(unittest.TestCase):
         self.assertTrue(chosen.inline_tests)
         widened = ci_scope.with_requirement(chosen, frozenset({"units"}))
         self.assertEqual((widened.package_tests, widened.inline_tests, widened.test_selection), ((), (), ""))
-        self.assertEqual(ci_scope.with_requirement(chosen, frozenset({"tty"})).inline_tests, chosen.inline_tests)
+        self.assertEqual(ci_scope.with_requirement(chosen, frozenset({"sdk"})).inline_tests, chosen.inline_tests)
 
     def test_an_incomplete_closure_of_a_changed_file_runs_its_package_whole(self) -> None:
         sources = {**INLINE_SOURCES, "apps/cli/src/other.zig": 'const m = @import("mystery");\ntest "other" { _ = m; }\n'}
@@ -3018,7 +2832,7 @@ class InlineTestsTest(unittest.TestCase):
         self.assertEqual(ci_scope.inline_test_counts(inline_graph(), self.chosen("packages/low/src/util/a.zig")), (12, 7))
         self.assertTrue(ci_scope.in_namespaces(("core.a",), "core.a.Inner"))
         self.assertFalse(ci_scope.in_namespaces(("core.a",), "core.ab"))
-        self.assertEqual(ci_scope.module_namespace("apps/cli/src/main.zig", "apps/cli/src/repl/input.zig"), "repl.input")
+        self.assertEqual(ci_scope.module_namespace("apps/cli/src/main.zig", "apps/cli/src/web/server.zig"), "web.server")
 
     def test_the_local_run_passes_the_selection_to_zig_build(self) -> None:
         seen = []

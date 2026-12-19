@@ -884,7 +884,8 @@ fn ensureParent(allocator: std.mem.Allocator, path: []const u8) !void {
 pub fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = try pfs.openZ(path_z, .{ .ACCMODE = .RDONLY }, 0);
+    const fd = util_fs.openPrivateRead(path_z);
+    if (fd < 0) return error.OpenFailed;
     defer pfs.close(fd);
     const info = try pfs.fileInfo(fd);
     if (info.size > 256 * 1024) return error.FileTooLarge;

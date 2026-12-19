@@ -42,6 +42,21 @@ empty `### Migration`.
   and a refused call, send nothing. A non-`EVENT_CONTINUE` result makes `stop_all`
   return `STATUS_CALLBACK_FAILED` and poisons the Session; `destroy` returns OK
   (see the binary ABI document, the sub-agents section).
+- A Run whose Session's route leaves out some of the `set_run_policy`
+  `request_overrides` delivers one `request_overrides_unsent` event (tag
+  constant `EVENT_TAG_REQUEST_OVERRIDES_UNSENT`) after admission and before its
+  first provider request: `{"fields":[...],"protocol":"...","message":"Not sent
+  on <route>: <fields>."}`. `fields` names which of `temperature`, `top_p`,
+  `prompt_cache_key`, `parallel_tool_calls` and `response_format` the requests
+  go without: all five on Anthropic Messages; `response_format`,
+  `prompt_cache_key` and `parallel_tool_calls` on Bedrock Converse, with
+  `temperature` and `top_p` for a Claude model whose thinking cannot share a
+  request with them; `prompt_cache_key` and `parallel_tool_calls` on Gemini;
+  what the model's dialect does not take on OpenAI Chat Completions; none on
+  OpenAI Responses. Text, multimodal, continued and Skill Runs all report it,
+  and a Session reports a set again only after it changed. Before, these
+  overrides were left out without a word. The Zig SDK decodes it as
+  `CoreEvent.request_overrides_unsent`; Node types it on `AgentEvent`.
 
 ### Changed
 
@@ -64,8 +79,64 @@ empty `### Migration`.
   Zig embedders: `AgentJobRegistry.makeProviderFor(model_override)`,
   `AgentJobRegistry.web_search_backend` and
   `types.WebSearchRoute.Backend.follows_model` are new.
+- Session create, restore, `initialize` and `set_route` refuse a `base_url`
+  whose path ends in another protocol's endpoint than the one
+  `provider_kind_code` and `protocol_kind_code` select (`/chat/completions`,
+  `/responses`, `/messages`, Gemini's `:generateContent` and
+  `:streamGenerateContent`, Bedrock's `/converse` and `/converse-stream`;
+  query, fragment and trailing slashes ignored, case ignored). Create,
+  restore and `initialize` return `INVALID_ARGUMENT` with the diagnostic
+  `base_url ends in the <protocol> endpoint path, but provider_kind_code and
+  protocol_kind_code select <protocol>` and create no Session; `set_route`
+  returns `INVALID_ARGUMENT` with `{"error":"invalid_base_url","base_url":…,
+  "problem":"protocol_mismatch"}` and the Session keeps its route. Before, the
+  request went out as given, for example a Responses body to
+  `…/v1/chat/completions`. The Python SDK raises `AgentCoreError` and the Node
+  SDK throws an `Error` with `code` `INVALID_ARGUMENT`, both carrying the
+  diagnostic. A `base_url` without an endpoint path is used as before.
 
 ### Fixed
+
+- A Session's PreToolUse hooks (loaded with `reload_hooks`) refuse the tool
+  call when the hook gives no complete verdict: it times out, the call's hooks
+  use up their shared time, its shell cannot be started, its output passes
+  4 KB and is cut off, or the Run is stopped while it runs. Before, the call
+  went ahead. `on_event` then receives a `notification` that names the hook
+  and the cause. A hook's time limit now starts when its command starts, so a
+  slow PowerShell start on Windows no longer uses it up.
+- `auth.begin_login` with `method: "stored_session"` now returns `STATUS_OK`
+  at once and fetches and keeps the gateway's model list once on a library
+  thread when no listing is cached under `cache/models/` (renewing an expired
+  stored access token if needed), instead of refusing with
+  `STATUS_INVALID_STATE` (`"no model list is kept for the stored Metask
+  sign-in; sign in again"`). Wait with `poll_login` and cancel with
+  `cancel_login`; a cancelled fetch keeps nothing, and a failed fetch settles to
+  `failed` with `failure_step: "models"` and `failure` naming the error. When a
+  listing is already cached it still makes no request. Not an ABI change:
+  request/response shapes and the ABI revision are unchanged, and a Host needs
+  no migration
+  ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
+  [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
+- `set_route` now zeroes its JSON parsing arena with `std.crypto.secureZero`
+  before freeing it, so copies of the route's `api_key` and `web_search`
+  backend `api_key` decoded into the arena are not left in freed memory
+  ([#1588](https://github.com/metask-ai/metacodes/issues/1588)). Detached
+  providers (`OwnedRoute`) now own copies of both the route's and the
+  `web_search` backend's `auth_scheme` header names and prefixes, preventing
+  dangling header names after `set_route` replaces the Session's route
+  ([#1589](https://github.com/metask-ai/metacodes/issues/1589)). Not an ABI
+  change: the ABI revision is unchanged, and a Host needs no migration.
+
+- `transcript->list_sessions` and `transcript->resolve_session_id` give a
+  session's `title` as the first text the user typed. Before, a session whose
+  first Run carried context blocks, including the date AgentCore adds by
+  default, had the rendered `<system-reminder>` context as its title, and a
+  Skill Run had its invocation record; now the title skips the context
+  envelope and runtime-written host text, and a Skill invocation is titled
+  `/<invocation_name> <arguments>`. A session saved before this fix gets the
+  same title from the start of its transcript, read within a fixed byte
+  budget; `meta.json` is not rewritten. Not an ABI change: the `title` field
+  and the ABI revision are unchanged, and a Host needs no migration.
 
 - A teammate a Zig `SessionHost` opens through `InheritLead` now takes its
   lead's `WebSearch` search backend with the lead's route (`Route.web_search`),
@@ -136,6 +207,19 @@ empty `### Migration`.
 - A Host tool that checks `RunContextV1` for identity must accept a non-empty
   `job_id` (a background sub-agent's call); an empty one is the Run's own path.
 - Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
+- A Host that shows the request overrides it set (temperature, response
+  format, ...) shows `request_overrides_unsent.message`, or reads `fields`, so
+  its user knows the route does not carry them. A Host that does not know the
+  tag ignores it; the Python, Node and Zig SDKs and the Rust TUI pass an unknown
+  tag through without failing the Run.
+- A Host that passes a full endpoint in `base_url` makes it agree with the
+  protocol it selects: `…/v1/responses` with `OPENAI_PROTOCOL_RESPONSES`
+  (Python `openai_protocol="responses"`, Node `openaiProtocol: 'responses'`),
+  `…/v1/chat/completions` with OpenAI's default protocol, `…/v1/messages`
+  with Anthropic, or a `base_url` without an endpoint path. A Host that
+  handles a `set_route` refusal by its `error` treats `invalid_base_url`
+  with `"problem":"protocol_mismatch"` as a route to correct, not a
+  malformed URL.
 
 - A Host that shows an MCP tool's permission request names it
   `mcp__<server>__<name>` from `tool.server` and `tool.name`.

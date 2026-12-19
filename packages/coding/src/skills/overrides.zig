@@ -269,7 +269,7 @@ fn writeAtomic(path: []const u8, body: []const u8) error{ PathTooLong, WriteFail
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{path}) catch return error.PathTooLong;
 
-    const fd = pfs.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
+    const fd = util_fs.openFreshTemp(tmp_z.ptr, 0o644);
     if (fd < 0) return error.WriteFailed;
     var written: usize = 0;
     while (written < body.len) {
@@ -496,4 +496,28 @@ test "commit: without a project root there is nowhere to write" {
     try overrides.load("", null);
     try testing.expectError(error.NoProjectRoot, overrides.commit(&.{.{ .name = "x", .state = .off }}));
     try overrides.commit(&.{});
+}
+
+test "commit: a link a repository planted at the temporary path is replaced, not written through" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    try fx.write("victim", "keep me");
+    const victim = try std.fmt.allocPrint(testing.allocator, "{s}/victim", .{fx.root});
+    defer testing.allocator.free(victim);
+    try fx.tmp.dir.symLink(testing.io, victim, "proj/.claude/settings.local.json.tmp", .{});
+    var overrides = Overrides.init(testing.allocator);
+    defer overrides.deinit();
+    try overrides.load(fx.home, fx.project);
+    try overrides.commit(&.{.{ .name = "x", .state = .off }});
+
+    const kept = try fx.read("victim");
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("keep me", kept);
+    const text = try fx.read("proj/.claude/settings.local.json");
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\"x\": \"off\"") != null);
+    const local = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/proj/.claude/settings.local.json", .{fx.root}, 0);
+    defer testing.allocator.free(local);
+    try testing.expectEqual(pfs.PathStat.Kind.regular, (try pfs.statNoFollow(local)).kind);
 }

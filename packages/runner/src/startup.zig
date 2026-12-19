@@ -424,12 +424,12 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
         };
     }
-    if (stops_unbound and !config.model_explicit and !preset_applied and !metask_legacy_requested and startup_facts.metask_session and
-        std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask"))
-    {
+    const headless_sign_in_unchosen = unchosen: {
+        if (!(stops_unbound and !config.model_explicit and !preset_applied and !metask_legacy_requested and startup_facts.metask_session and
+            std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask"))) break :unchosen false;
         applyStoredLoginSelection(allocator, &config) catch {};
-        if (!config.model_explicit) routing.failNoModelChosen();
-    }
+        break :unchosen !config.model_explicit;
+    };
     const requested_base_url = config.base_url;
     const infer_metask_gateway = requested_base_url == null and !metask_legacy_requested;
     if (infer_metask_gateway and std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")) {
@@ -479,16 +479,19 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         };
     }
 
-    // --- OpenAI wire 协议:env METACODES_OPENAI_PROTOCOL 显式覆盖 CLI(同 auth_precedence 约定)。
+    // --- OpenAI wire 协议:CLI --openai-protocol 优先,env METACODES_OPENAI_PROTOCOL 兜底(同 auth_precedence 约定)。
     // 词表 responses | chat | chat_completions;词表外 fail-closed(不许静默落默认端点)。
     // **绝不从 base_url/model 推断**——协议选择是显式配置。
     if (std.c.getenv("METACODES_OPENAI_PROTOCOL")) |c| {
         const value = std.mem.span(c);
-        config.openai_protocol_explicit = true;
-        config.openai_protocol = types.OpenAIProtocol.parse(value) orelse {
+        const from_env = types.OpenAIProtocol.parse(value) orelse {
             std.debug.print("error: invalid METACODES_OPENAI_PROTOCOL '{s}'\n", .{value});
             platform_term.exitProcess(2);
         };
+        if (!config.openai_protocol_explicit) {
+            config.openai_protocol_explicit = true;
+            config.openai_protocol = from_env;
+        }
     }
     if (std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask") and config.openai_protocol_explicit and config.openai_protocol == .responses) {
         std.debug.print("error: Metask exposes the OpenAI chat/completions route, not Responses API\n", .{});
@@ -558,7 +561,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         warnIgnoredConfig(allocator, config.state_root, .log);
     }
     // The REPL shows its prompt while MCP servers connect and TinyKG comes
-    // up, and joins both before its first request. The REPL, --web and serve
+    // up, and joins both before its first request. The REPL and serve
     // run on an AgentCore Session, which connects the configured MCP servers
     // itself; every other frontend waits for them in App.init.
     if (interactive_tui) config.kg_connect = .first_request;
@@ -594,7 +597,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // credential the Metask scope resolves is Metask's.
     var credential_origin: route_state_mod.CredentialOrigin = .metask;
     // Only the interactive TUI has someone to tell what is missing (#484):
-    // `-p`, `-`, `serve`, `--web`, resumed suspensions, teammates and a REPL
+    // `-p`, `-`, `serve`, resumed suspensions, teammates and a REPL
     // whose input is a pipe stop at once, non-zero, as scripts expect.
     const may_open_unbound = interactive_tui and platform_term.isatty(0);
     var unbound: ?route_state_mod.Unbound = if (startup_decision == .directory_unchosen and !introspection_only) .{ .directory_unchosen = .{
@@ -736,6 +739,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         if (start_secret != null and lists_at_start) {
             const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, start_secret.?, !config.model_explicit);
             metask_start_listing = listed.handed;
+            if (headless_sign_in_unchosen) chooseListedDefault(&config, allocator, listed);
             switch (listed.handed) {
                 .live => |live| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }),
                 .kept => |body| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }),
@@ -754,6 +758,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         }
         if (unbound == null and teammate_key == null) try applyMetaskWire(&config, allocator);
     };
+    if (headless_sign_in_unchosen and !config.model_explicit) routing.failNoModelChosen();
     if (metask_scope) if (resolved_credential) |credential| if (!isUsableConfiguredSession(config, credential.source)) {
         // A sign-in without a key and model to run: the TUI opens unbound
         // (the reminder says so; `/login` finishes it), anything else stops.
@@ -800,8 +805,8 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // A subscription plan is licensed for a person in a coding tool
     // (`ProviderProfile.subscription_plan`). Said once when nobody is at the
     // keyboard: `-p`, `serve`, a resumed suspension, the REPL reading a pipe.
-    // `--web` is a person in a browser and a teammate answers to its lead's
-    // session; neither is told. A note, never a refusal.
+    // A teammate answers to its lead's session and is not told. A note,
+    // never a refusal.
     const unattended = config.prompt != null or config.serve_port != null or
         config.resume_response != null or (interactive_tui and !may_open_unbound);
     if (unattended and !introspection_only and !metask_scope and provider_secret != null) {
@@ -923,7 +928,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 sessionFailure(app, "open", reason);
             }
         }
-        if (config.serve_port orelse config.web_port) |port| {
+        if (config.serve_port) |port| {
             platform_term.exitProcess(runService(ui, app, &config, api_key, port));
         }
     }
@@ -1013,14 +1018,8 @@ fn runService(ui: launch.Frontend.Terminal, app: *app_mod.App, config: *const ty
     }
 
     defer app.deinit();
-    if (config.serve_port != null) {
-        return ui.host(.{ .daemon = app.sessionHost() }, surface) catch |err| {
-            log.err("daemon", "serve failed: {s}", .{@errorName(err)});
-            return 1;
-        };
-    }
-    return ui.host(.{ .web = app.sessionHost() }, surface) catch |err| {
-        log.err("web", "web session failed: {s}", .{@errorName(err)});
+    return ui.host(.{ .daemon = app.sessionHost() }, surface) catch |err| {
+        log.err("daemon", "serve failed: {s}", .{@errorName(err)});
         return 1;
     };
 }
@@ -1235,14 +1234,18 @@ const printLocalConfigHint = configuration.printLocalConfigHint;
 const joinNotices = configuration.joinNotices;
 
 fn responseFormatNotice(allocator: std.mem.Allocator, config: types.Config) !?[]const u8 {
-    if (config.provider_kind != .anthropic) return null;
+    const wire: []const u8 = switch (config.provider_kind) {
+        .anthropic => "Anthropic Messages",
+        .bedrock => "Bedrock Converse",
+        .openai, .gemini => return null,
+    };
     const format = config.response_format orelse return null;
-    return try std.fmt.allocPrint(allocator, "--response-format {s} is not sent: Anthropic Messages has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).", .{format});
+    return try std.fmt.allocPrint(allocator, "--response-format {s} is not sent: {s} has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).", .{ format, wire });
 }
 const unchosenLocalNotice = configuration.unchosenLocalNotice;
 
 /// A preset this start was asked for that config.json does not define
-/// (#489): `-p`, `serve`, `--web` and the rest stop, listing the presets
+/// (#489): `-p`, `serve` and the rest stop, listing the presets
 /// there; the interactive TUI starts as if it had not been named and says so
 /// once under its banner (the returned notice).
 fn presetNotice(
@@ -1417,7 +1420,6 @@ fn printNextStep(app: *app_mod.App, allocator: std.mem.Allocator, failure: *cons
 
 fn sessionMode(config: types.Config) ?launch.SessionMode {
     if (config.serve_port != null) return .serve;
-    if (config.web_port != null) return .web;
     if (config.resume_response != null or config.prompt != null or
         config.teammate_name.len > 0 or config.dump_prompt or config.dump_plugins) return null;
     return .interactive;
@@ -1593,6 +1595,53 @@ fn bindPendingModel(config: *types.Config, allocator: std.mem.Allocator, start_k
     }
 }
 
+fn chooseListedDefault(config: *types.Config, allocator: std.mem.Allocator, listed: ListedAtStart) void {
+    const body = switch (listed.handed) {
+        .live => |live| live.body,
+        .kept => |body| body,
+        .failed, .not_needed => routing.failNoModelChosen(),
+    };
+    const probe = provider_host.Host.create(allocator) catch routing.failNoModelChosen();
+    defer probe.destroy();
+    probe.ingestMetask(listed.gateway, body, listed.wires) catch routing.failNoModelChosen();
+    const profile = probe.metaskProfile() orelse routing.failNoModelChosen();
+    const chosen = metaskDefaultModel(profile.channels) orelse routing.failNoModelChosen();
+    config.model = allocator.dupe(u8, chosen) catch routing.failNoModelChosen();
+    config.model_explicit = true;
+    @import("metacodes-internal").util.log.info("catalog", "no model is chosen for the Metask sign-in: the start takes {s} from its list", .{config.model});
+    std.debug.print("{s}", .{listedDefaultNotice(allocator, config.model) catch return});
+}
+
+fn listedDefaultNotice(allocator: std.mem.Allocator, model: []const u8) ![]const u8 {
+    var shown: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < model.len) : (index += 1) {
+        const byte = model[index];
+        if (byte < 0x20 or byte == 0x7f) {
+            try shown.appendSlice(allocator, "\u{FFFD}");
+        } else if (byte == 0xc2 and index + 1 < model.len and model[index + 1] >= 0x80 and model[index + 1] < 0xa0) {
+            try shown.appendSlice(allocator, "\u{FFFD}");
+            index += 1;
+        } else {
+            try shown.append(allocator, byte);
+        }
+    }
+    return std.fmt.allocPrint(allocator, "No model was chosen; started on {s}. /model chooses another.\n", .{shown.items});
+}
+
+const metask_default_model = "deepseek-v4-pro";
+const metask_default_family = "deepseek";
+
+fn metaskDefaultModel(channels: []const provider_profile.ChannelDescriptor) ?[]const u8 {
+    var family: ?[]const u8 = null;
+    for (channels) |channel| for (channel.models) |model| {
+        const id = model.request_model_id;
+        if (std.mem.eql(u8, id, metask_default_model)) return id;
+        if (family == null and std.ascii.startsWithIgnoreCase(id, metask_default_family)) family = id;
+    };
+    return family;
+}
+
 const ListedAtStart = struct {
     handed: app_mod.App.MetaskStartListing,
     gateway: []const u8 = "",
@@ -1746,11 +1795,11 @@ pub const WebEnv = web_surface.Env;
 /// `web_bind`/`web_token` from the environment where no flag set them (a flag
 /// wins), validate them, and refuse a non-loopback bind without
 /// authentication. Returns the message main prints before exiting 2 (owned by
-/// `allocator`), or null to go on. Does nothing without --web or serve: the
+/// `allocator`), or null to go on. Does nothing without serve: the
 /// variables configure only that surface. No message quotes the token.
 pub const resolveWebSurface = web_surface.resolve;
 
-/// The HTTP surface `--web`/`serve` start with: the resolved bind address on
+/// The HTTP surface `serve` starts with: the resolved bind address on
 /// `port`, the token, the operator's `--web-allow-unauth`, and the text
 /// `--version` prints for `GET /health`.
 pub const webSurface = web_surface.fromConfig;
@@ -1866,9 +1915,37 @@ test "the sign-in hints name the command that was run, the default sign-in first
     , dev);
 }
 
+test "a Metask sign-in with no chosen model takes deepseek-v4-pro, else the first listed deepseek model in any case, else none" {
+    const Case = struct { ids: []const []const u8, want: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .ids = &.{ "glm-5", "deepseek-v3.2", "deepseek-v4-pro" }, .want = "deepseek-v4-pro" },
+        .{ .ids = &.{ "glm-5", "deepseek-v3.2", "deepseek-r2" }, .want = "deepseek-v3.2" },
+        .{ .ids = &.{ "glm-5", "DeepSeek-V3", "deepseek-r2" }, .want = "DeepSeek-V3" },
+        .{ .ids = &.{ "DeepSeek-V4-Pro", "deepseek-v4-pro" }, .want = "deepseek-v4-pro" },
+        .{ .ids = &.{ "glm-5", "glm-5-air", "seek-deep" }, .want = null },
+        .{ .ids = &.{}, .want = null },
+    };
+    for (cases) |case| {
+        var models: [3]provider_profile.ModelEntry = undefined;
+        for (case.ids, 0..) |id, index| models[index] = .{ .request_model_id = id, .display_name = id };
+        var channel: provider_profile.ChannelDescriptor = undefined;
+        channel.models = models[0..case.ids.len];
+        const chosen = metaskDefaultModel(&.{channel});
+        if (case.want) |want| try std.testing.expectEqualStrings(want, chosen orelse "") else try std.testing.expect(chosen == null);
+    }
+}
+
 test "isUsableConfiguredSession accepts stored_api_key with explicit model and null reasoning_effort" {
     const with_model = types.Config{ .model_explicit = true, .reasoning_effort = null };
     try std.testing.expect(isUsableConfiguredSession(with_model, .stored_api_key));
     const without_model = types.Config{ .model_explicit = false, .reasoning_effort = null };
     try std.testing.expect(!isUsableConfiguredSession(without_model, .stored_api_key));
+}
+
+test "the line a start on a listed DeepSeek model prints names the model with its control bytes replaced" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("No model was chosen; started on DeepSeek-V3. /model chooses another.\n", try listedDefaultNotice(arena, "DeepSeek-V3"));
+    try std.testing.expectEqualStrings("No model was chosen; started on deepseek-\u{FFFD}[2J\u{FFFD}x. /model chooses another.\n", try listedDefaultNotice(arena, "deepseek-\x1b[2J\xc2\x9bx"));
 }

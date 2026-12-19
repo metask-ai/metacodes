@@ -25,10 +25,10 @@ test "L2 isolated verifier flags: a pinned check is required, the model needs a 
     const arena = arena_state.allocator();
     const resolve = startup.resolveVerifier;
     for ([_][]const [*:0]const u8{
-        &.{ "metacodes", "--verifier" },
-        &.{ "metacodes", "--verifier-observe" },
+        &.{ "metacodes", "--dump-prompt", "--verifier" },
+        &.{ "metacodes", "--dump-prompt", "--verifier-observe" },
         &.{ "metacodes", "-p", "hi", "--verifier" },
-        &.{ "metacodes", "--host-check", "make check", "--verifier" },
+        &.{ "metacodes", "--dump-prompt", "--host-check", "make check", "--verifier" },
     }) |argv| {
         var config = parse(arena, argv);
         try std.testing.expect(config.parse_error == null);
@@ -36,7 +36,7 @@ test "L2 isolated verifier flags: a pinned check is required, the model needs a 
         try std.testing.expect(std.mem.indexOf(u8, refusal, "needs a pinned check") != null);
     }
     {
-        var config = parse(arena, &.{ "metacodes", "--host-check", "make check", "--check-gate", "--verifier", "--verifier-model", "high" });
+        var config = parse(arena, &.{ "metacodes", "--dump-prompt", "--host-check", "make check", "--check-gate", "--verifier", "--verifier-model", "high" });
         try std.testing.expect(resolve(&config, .{}, arena) == null);
         try std.testing.expect(config.verifier);
         try std.testing.expectEqualStrings("high", config.verifier_model.?);
@@ -46,12 +46,12 @@ test "L2 isolated verifier flags: a pinned check is required, the model needs a 
         try std.testing.expectEqualStrings("high", options.model.?);
     }
     {
-        var config = parse(arena, &.{ "metacodes", "--verifier-model", "x" });
+        var config = parse(arena, &.{ "metacodes", "--dump-prompt", "--verifier-model", "x" });
         const refusal = resolve(&config, .{}, arena) orelse return error.TestExpectedRefusal;
         try std.testing.expect(std.mem.indexOf(u8, refusal, "--verifier-model requires") != null);
     }
     {
-        var config = parse(arena, &.{ "metacodes", "--host-check", "make check", "--check-gate", "--verifier", "--learning-turn" });
+        var config = parse(arena, &.{ "metacodes", "--dump-prompt", "--host-check", "make check", "--check-gate", "--verifier", "--learning-turn" });
         const refusal = resolve(&config, .{}, arena) orelse return error.TestExpectedRefusal;
         try std.testing.expect(std.mem.indexOf(u8, refusal, "--learning-turn") != null);
     }

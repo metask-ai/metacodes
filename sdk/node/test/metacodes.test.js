@@ -148,6 +148,38 @@ test('a text run returns the final answer, events and usage', { skip }, async (t
   assert.match(JSON.stringify(provider.requests[0].messages), /say hello/);
 });
 
+test('request overrides a Messages route cannot carry are named once, before the request', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'one'], ['text', 'two']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  session.setRunPolicy({ request_overrides: { temperature: 0.5, response_format: 'json_object' } });
+  const events = [];
+  const first = await session.run('first', { onEvent: (event) => events.push(event) });
+  await session.run('second', { onEvent: (event) => events.push(event) });
+  const unsent = events.filter((event) => 'request_overrides_unsent' in event).map((event) => event.request_overrides_unsent);
+  assert.deepEqual(unsent, [{
+    fields: ['temperature', 'response_format'],
+    protocol: 'anthropic_messages',
+    message: 'Not sent on Anthropic Messages: temperature, response_format.',
+  }]);
+  assert.equal(first.text, 'one');
+  assert.equal(provider.requests.length, 2);
+  for (const request of provider.requests) {
+    assert.equal('temperature' in request, false);
+    assert.equal('response_format' in request, false);
+  }
+});
+
+test('an event tag this package does not know reaches listeners and changes nothing', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'after']]);
+  const seen = [];
+  const { session } = open(t, { tools: [] }, provider, workspace(t), { onEvent: (event) => seen.push(event) });
+  session._event(JSON.stringify({ future_event: { answer: 42 } }), false);
+  const result = await session.run('go');
+  assert.deepEqual(seen[0], { future_event: { answer: 42 } });
+  assert.equal(result.text, 'after');
+  assert.equal(result.stopReason, 'end_turn');
+});
+
 test('the Host selects a new session id', { skip }, async (t) => {
   const newSessionId = '1234567890abcdef12345678';
   const provider = await withProvider(t, [['text', 'selected']]);
@@ -1168,6 +1200,27 @@ test('the openai provider speaks chat completions', { skip, timeout: TIMEOUT }, 
   assert.match(JSON.stringify(provider.requests[0].messages), /say hello/);
 });
 
+
+test('a baseUrl at another protocol\'s endpoint is refused', { skip, timeout: TIMEOUT }, (t) => {
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  for (const [options, endpoint, selected] of [
+    [{ provider: 'openai', openaiProtocol: 'responses', baseUrl: 'http://127.0.0.1:9/v1/chat/completions' }, 'OpenAI Chat Completions', 'OpenAI Responses'],
+    [{ provider: 'openai', baseUrl: 'http://127.0.0.1:9/v1/responses' }, 'OpenAI Responses', 'OpenAI Chat Completions'],
+    [{ provider: 'anthropic', baseUrl: 'http://127.0.0.1:9/v1/chat/completions' }, 'OpenAI Chat Completions', 'Anthropic Messages'],
+  ]) {
+    assert.throws(() => runtime.session('mock-model', { ...options, apiKey: 'test-key', workspace: workspace(t) }), (error) => {
+      assert.equal(error.code, 'INVALID_ARGUMENT');
+      assert.equal(error.message, `session.create failed: INVALID_ARGUMENT: base_url ends in the ${endpoint} endpoint path, but provider_kind_code and protocol_kind_code select ${selected}`);
+      return true;
+    });
+  }
+  assert.equal(runtime.sessions.size, 0);
+  const session = runtime.session('mock-model', {
+    provider: 'openai', openaiProtocol: 'responses', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'test-key', workspace: workspace(t),
+  });
+  session.close();
+});
 
 test('webSearch offers WebSearch on OpenAI Chat and Responses routes, which leave it out without one', { skip, timeout: TIMEOUT }, async (t) => {
   const backend = await withProvider(t, []);

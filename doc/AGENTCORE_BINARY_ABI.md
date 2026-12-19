@@ -153,7 +153,9 @@ revision cut while v1 remains experimental.
 The current experimental bundle is **ABI v1 revision 36**. Revision 36 is a
 hard-cut replacement for every earlier revision. Against Revision 35 it changes
 the last two words of `RunContextV1`, which carry the background sub-agent job
-id, and adds the `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` callback flag. The root is no longer a
+id, adds the `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` callback flag, and adds the
+`request_overrides_unsent` observation event (`EVENT_TAG_REQUEST_OVERRIDES_UNSENT`),
+which names the `request_overrides` a Session's route leaves out. The root is no longer a
 capability-tagged flat table. It is a 144-byte exact layout containing the
 stable 16-byte discovery prefix, `buffer_release`, and fifteen non-null typed
 table pointers. Every table is mandatory at discovery; consumers simply avoid
@@ -696,6 +698,7 @@ The v1 observation set is:
 | Goal accounting | `goal_updated` | The Session's goal changed during this Run: its budget ran out (`budget_limited`), or the Run ended and its usage and time are on the goal; carries the whole goal as `goal->get` writes it (see "Goals") |
 | Model failure detail | `model_error` | Why this Run stopped with `STOP_API_ERROR`: category, upstream code and type, displayable message, HTTP status, request id and retry guidance; exactly one, before the terminal `run_state` (see "Model failure detail") |
 | Host input adoption | `input_adopted` | An input accepted by `submit_input` was appended to the Conversation before request `turn`; carries its `input_id` and receipt `sequence` (see "Active-Run input") |
+| Request parameters | `request_overrides_unsent` | The `request_overrides` the Run's requests go without on the Session's route: `fields`, `protocol` and a displayable `message`, before the Run's first provider request and only when the set changed (see "Run policy, shell commands and hooks") |
 
 Events describe observations, not commands. A Host may render, aggregate,
 persist, or ignore them; consuming an event never drives the core execution
@@ -1629,6 +1632,22 @@ before any Provider request is attempted. AgentCore never infers a protocol
 from `base_url` or the model name. For OpenAI, an empty `base_url` lets the
 selected protocol choose its official endpoint; a non-empty `base_url` is the
 complete endpoint override and does not alter the selected protocol.
+
+A `base_url` whose path ends in another protocol's endpoint is refused rather
+than sent the selected protocol's bodies. The path is the part after the
+host, without its query, fragment or trailing slashes, compared ignoring
+case: `/chat/completions` is OpenAI Chat Completions, `/responses` OpenAI
+Responses, `/messages` Anthropic Messages, `:generateContent` or
+`:streamGenerateContent` Gemini GenerateContent, and `/converse` or
+`/converse-stream` Bedrock Converse. When `provider_kind_code` and
+`protocol_kind_code` select a different protocol than the one the path ends
+in, for example `OPENAI_PROTOCOL_RESPONSES` with `…/v1/chat/completions`
+or `PROVIDER_ANTHROPIC` with `…/v1/responses`, fresh creation, restore and
+`initialize` return `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` with the
+diagnostic `base_url ends in the <protocol> endpoint path, but
+provider_kind_code and protocol_kind_code select <protocol>`, and no Session
+is created. A `base_url` whose path ends in none of these, such as an origin
+or `…/v1`, is used as before.
 
 The selection holds until `session_control->set_route` replaces it. It is retained when `set_model` rebuilds the
 Provider and inherited by Skill child Providers. Restore uses the current Host
@@ -3076,7 +3095,8 @@ name the model sees.
 3. Core safety (`core_safety`): a `Write`, `Edit` or `NotebookEdit` of a
    protected path (`.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.env`, shell
    profiles, ...), however it is spelled (either separator, any ASCII case;
-   [doc/API.md](API.md#permission-modes-at-startup)), asks, a
+   [doc/API.md](API.md#permission-modes-at-startup)), asks, one through a
+   symbolic link whose target does not exist denies, a
    `Bash` or `Monitor` command that writes a stored password out (a
    credential read whose output goes to a file other than `/dev/null`, a
    `tee`, `-o`, `dd of=`, `Export-Clixml`, `Out-File` or a heredoc in the same
@@ -3500,8 +3520,13 @@ session stored before it) also drops `api_key`, `oauth`, `selected_model` and
 `reasoning_effort` from `auth.json` and forgets a stored `/model` default; a
 re-sign-in while a session is stored (`--reauth`) drops `api_key` and `oauth`
 and keeps the chosen model. `begin_login` with `method: "stored_session"` lists
-the models the stored sign-in kept on this machine, without OAuth and without a
-request. `complete_login` with `{"action":"choose","model","effort"}` writes only
+the models of the stored Metask sign-in without OAuth; when a model list is
+already kept on this machine it makes no request, and when none is kept yet it
+returns at once and fetches the gateway's listing once on a library thread
+(renewing the access token if needed), keeping it and settling to
+`awaiting_completion`. Wait with `poll_login` and cancel with `cancel_login`; a
+cancelled fetch keeps nothing, and a failed fetch settles to `failed` with
+`failure_step` `models` and `failure` naming the error. `complete_login` with `{"action":"choose","model","effort"}` writes only
 `selected_model` and `reasoning_effort` to `auth.json`, atomically (a temporary
 file, then a rename), keeps every other field, and sends nothing; a write that
 fails leaves the stored file as it was.
@@ -3997,6 +4022,13 @@ does not save a transcript; it restores the checkpoint's own state.
 | `transcript->import_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","source","path"}`, and `"report_id"` with the `metacodes` source | the new saved session, as one `sessions` entry |
 | `transcript->delete_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id"}` | `{"session_id","deleted":true}` |
 | `transcript->export_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","dest_dir"}` | `{"session_id","dest_dir","total_bytes","files":[{"name","bytes","masked_lines"}]}` |
+
+A session's `title` is the first text the user typed, cut to at most 80
+bytes: the rendered context envelope a Run's context blocks lead its record
+with and host text the runtime writes are skipped, and a Skill invocation is
+titled `/<invocation_name> <arguments>`. A session saved with an envelope or
+an invocation record as its title is titled from the start of its transcript, read within a fixed byte budget, and keeps
+its saved title when that read finds none.
 
 Read-only transcript operations (`list_sessions`, `resolve_session_id`,
 `read_messages`, and `export_session`) succeed even when a session's
@@ -4692,9 +4724,27 @@ sends what it sent before. `temperature` is 0 to 2, `top_p` 0 to 1,
 `json_object` or `json_schema`; anything else is `invalid_run_policy` with
 `problem` `request_overrides`. They reach the Session's provider through the
 same client fields the CLI sets, so each provider dialect sends the ones it
-takes, as the CLI does (OpenAI Chat Completions sends no `max_tokens`;
-Anthropic Messages has no `response_format`, which the CLI says once per session
-and a Session leaves out without an event). A change
+takes, as the CLI does (OpenAI Chat Completions sends no `max_tokens`).
+An override the route leaves out is named in a `request_overrides_unsent`
+event: `{"fields":[...],"protocol":"<protocol>","message":"Not sent on <route>: <fields>."}`,
+where `fields` lists, in this order, which of `temperature`, `top_p`,
+`prompt_cache_key`, `parallel_tool_calls` and `response_format` the next
+request goes without, and `protocol` is the route's (`anthropic_messages`,
+`openai_chat`, `openai_responses`, `gemini_generate_content`,
+`bedrock_converse`). Anthropic Messages leaves out all five; Bedrock Converse
+leaves out `prompt_cache_key`, `parallel_tool_calls` and `response_format`, and
+`temperature` and `top_p` too for a Claude model whose thinking cannot share a
+request with them; Gemini leaves out `prompt_cache_key` and
+`parallel_tool_calls`; OpenAI Chat Completions leaves out what the model's
+dialect does not take (`prompt_cache_key` outside Kimi, `parallel_tool_calls`
+outside Mistral, `temperature` and `top_p` for a model with fixed sampling);
+OpenAI Responses sends them all. The event reaches `on_event` with the Run's
+context after the Run is admitted and before its first provider request, for
+a text, multimodal, continued and Skill Run alike, and only when the set
+differs from the one the Session last reported: a Session reports a set once,
+an empty set sends nothing and is remembered, so a policy cleared and set
+again, or a route moved away and back, reports it again. It is not behind a
+callback flag. A Host that does not know the tag ignores it. A change
 rebuilds the Session's provider while idle; a later `set_model` or `set_route`
 and the Session's sub-agents keep them.
 
@@ -4787,6 +4837,11 @@ effect. It is `BUSY` while a background sub-agent runs. `problems` reports what 
 the CLI: `PreToolUse` before a tool call, `PostToolUse` after it, `Stop` at the
 end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction
 inside a Run; a Host's own `session_control->compact` runs none.
+A `PreToolUse` hook that gives no complete verdict (it times out, the call's
+hooks run out of their shared time, its shell cannot start, its output passes
+4 KB, or the Run is stopped while it runs) blocks the call, unlike Claude Code,
+and the Session sends a `notification` event that names the hook and the
+cause ([API.md](API.md#pretooluse-hooks-that-give-no-complete-verdict)).
 
 `describe` reports `run_control`: `project_rules` is `ignored` or `enforced`
 (whether a project's active rule bundle gates the Session's Runs),
@@ -4835,6 +4890,11 @@ reasoning effort stay; an effort the new provider cannot take is
 `effort_unsupported`, so a Host clears it with `set_reasoning_effort` first.
 The previous credential is erased; the result never contains a credential.
 An unknown provider or protocol is `unknown_provider` or `unknown_protocol`.
+A `base_url` that ends in another protocol's endpoint path (see
+[Provider protocol selection](#provider-protocol-selection)) is
+`invalid_base_url` with `"problem":"protocol_mismatch"` and the refused
+`base_url`; the diagnostic names both protocols, and the Session keeps its
+route.
 `auth_scheme` is how the credential is presented: `bearer`, `header:<name>`,
 `header:<name>:<prefix>` or `signed:<adapter>` (`invalid_auth_scheme`
 otherwise); absent keeps the historical `authorization: Bearer` bytes.

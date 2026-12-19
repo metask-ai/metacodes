@@ -307,7 +307,8 @@ const host_events = [_]cc.wire.HostEvent{
     } } },
     .{ .command_result = .{ .command = "set_model", .ok = true } },
     .{ .command_result = .{ .command = "set_reasoning_effort", .ok = false, .error_name = "AgentEffortUnsupportedProvider" } },
-    // The `--web`/`serve` form (#444): the verb of a `/command` line, and what
+    .{ .command_result = .{ .command = "set_route", .ok = false, .error_name = "invalid_base_url", .message = "base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind and openai_protocol select OpenAI Responses" } },
+    // The `serve` form (#444): the verb of a `/command` line, and what
     // it reports for a person.
     .{ .command_result = .{ .command = "mode", .ok = true, .message = "permission mode → dont_ask" } },
     .{ .command_result = .{ .command = "help", .ok = false, .error_name = "CommandUnsupported", .message = "unsupported here: /help" } },

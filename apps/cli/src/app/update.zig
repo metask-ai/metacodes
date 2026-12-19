@@ -131,6 +131,7 @@ pub const Error = error{
     InvalidVersion,
     InvalidReleaseBase,
     UpdateInProgress,
+    UpdateDirLinked,
     SessionsRunning,
     IgnoreRunningUnsupported,
     ServiceDidNotStop,
@@ -273,8 +274,11 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
     // One update of a prefix at a time. The lock is the OS's, so a crashed
     // run releases it.
     const update_dir = try std.fs.path.join(arena, &.{ prefix, ".update" });
+    try refuseLink(arena, update_dir);
     try std.Io.Dir.cwd().createDirPath(io, update_dir);
-    var lock = std.Io.Dir.cwd().createFile(io, try std.fs.path.join(arena, &.{ update_dir, "lock" }), .{
+    const lock_path = try std.fs.path.join(arena, &.{ update_dir, "lock" });
+    try refuseLink(arena, lock_path);
+    var lock = std.Io.Dir.cwd().createFile(io, lock_path, .{
         .lock = .exclusive,
         .lock_nonblocking = true,
         .truncate = false,
@@ -287,6 +291,11 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
 
     const self_pid: Pid = options.hooks.self_pid orelse @intCast(pprocess.currentPid());
     return runRelease(arena, io, options, measurement, update_dir, self_pid, log);
+}
+
+fn refuseLink(arena: std.mem.Allocator, path: []const u8) !void {
+    const stat = platform.fs.statNoFollow(try arena.dupeZ(u8, path)) catch return;
+    if (stat.kind == .symlink) return error.UpdateDirLinked;
 }
 
 /// Staging of runs that crashed, and (Windows) executables renamed aside by

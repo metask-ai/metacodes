@@ -183,6 +183,51 @@ fn resume_switches_to_a_listed_session() {
     });
 }
 
+const SESSION_TITLES: &str = "session titles that skip the kernel's context";
+
+fn picker_rows(kernel: &mut RealKernel) -> Vec<String> {
+    let Reply::Json(json) = kernel.call(&Call::ListSessions).expect("list") else {
+        panic!()
+    };
+    let picker = sessions::Picker::new(sessions::parse(&json).expect("parse"), sessions::now_ns());
+    metacodes_tui::view::sessions::lines(&picker, 100, 30)
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
+}
+
+#[test]
+fn the_resume_picker_titles_a_kernel_session_with_the_line_the_user_typed() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), SESSION_TITLES) {
+        return;
+    }
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider =
+            MockProvider::start(vec![Step::Text("on it".into()), Step::Text("done".into())]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        kernel.run_input("fix the login bug").expect("run");
+        ended(&mut inbox);
+        kernel.run_input("and the logout one").expect("run");
+        ended(&mut inbox);
+        let sent = provider.bodies()[0].to_string();
+        assert!(sent.contains("system-reminder"), "{sent}");
+
+        let rows = picker_rows(&mut kernel);
+        let row = rows
+            .iter()
+            .find(|r| r.contains("fix the login bug"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(row.contains('❯'), "{rows:#?}");
+        assert!(
+            !rows.iter().any(|r| r.contains("system-reminder")),
+            "{rows:#?}"
+        );
+    });
+}
+
 #[test]
 fn goal_calls_round_trip_through_the_kernel() {
     kernel_support::run_on_big_stack(|| {

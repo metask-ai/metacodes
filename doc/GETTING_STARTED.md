@@ -47,12 +47,11 @@ and installs it beside the released one: the main checkout as `metacodes-dev`
 (`~/.local/opt/metacodes-dev`), a linked worktree as
 `metacodes-dev-<worktree directory>`, each with a state root of its own. An
 install is a copy, so rebuilding or removing the checkout leaves it running;
-`--dev --uninstall` removes it again. With `cargo` on `PATH` the build
-includes the Rust terminal interface (`bin/metacodes-tui`), which the
-install then starts by default as a release does. Without `cargo`, or when
-the Rust build fails, the script says so in one line, installs the rest and
-exits 0, and the install uses the built-in interface until a rerun whose
-Rust build works. The build prints one line a step and
+`--dev --uninstall` removes it again. The build needs `cargo` on `PATH`
+for the terminal interface (`bin/metacodes-tui`), which interactive sessions
+run in as they do in a release: without `cargo` the script stops before it
+builds anything, and a Rust build that fails stops it like any other failed
+step, so nothing is installed. The build prints one line a step and
 writes its output to `zig-out/dev-unit.log` in the checkout; a failed step
 prints the last 40 lines of that log, and `--verbose` shows the whole build.
 
@@ -340,7 +339,6 @@ metacodes --resume <id>                     # the TUI, back in a session of this
 metacodes import codex <rollout.jsonl>      # bring a Codex session here (also claude-code, workbuddy, dsh)
 metacodes -p "explain src/main.zig" --json  # headless: one prompt, one NDJSON result
 metacodes -p - --stream-json < task.txt     # headless, streaming every event as NDJSON
-metacodes --web                             # browser UI on 127.0.0.1:7777
 metacodes serve --sessions 4                # HTTP daemon with create/destroy session routes
 metacodes doctor                            # where every runtime asset resolves from
 ```

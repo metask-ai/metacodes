@@ -28,7 +28,10 @@ The API key comes from `api_key=`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `base_url=` is the full endpoint; empty means the
 provider's official one. An OpenAI-compatible server is addressed with
-`provider="openai"` and its full URL.
+`provider="openai"` and its full URL. A `base_url` ending in another
+protocol's endpoint path than the one `provider` and `openai_protocol` select,
+such as `openai_protocol="responses"` with `.../v1/chat/completions`, raises
+`AgentCoreError` (`INVALID_ARGUMENT`) whose diagnostic names both protocols.
 
 Preview features default to disabled. `metacodes.Runtime(preview=True)` opts
 in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
@@ -156,6 +159,13 @@ that showed output the run tells you what to take back: the attempt's
 `RunResult.text`), a `thinking_discarded` event
 `{"index", "turn", "group", "bytes"}` names the thinking shown while that
 segment was open, and a `retry_notice` follows before a short wait.
+
+`session.set_run_policy({"request_overrides": {...}})` sets `temperature`,
+`top_p`, `prompt_cache_key`, `parallel_tool_calls` and `response_format`. Those
+the Session's route leaves out (Anthropic Messages takes none of them) are named
+once, before the next run's first request, in a `request_overrides_unsent`
+event `{"fields", "protocol", "message"}`; it comes again only when that set
+changes. Event tags this package does not know reach `on_event` unchanged.
 
 `session.close()`, and leaving a `with` block, aborts a run that is still going
 and waits for it first. That includes a `stream()` the loop stopped early with
