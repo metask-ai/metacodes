@@ -1,4 +1,5 @@
 import atexit
+import errno
 import os
 import re
 import select
@@ -155,7 +156,12 @@ def _read(fd, wait):
 
 
 def _waiting_input(terminal):
-    found = fcntl.ioctl(terminal, termios.FIONREAD, struct.pack("i", 0))
+    try:
+        found = fcntl.ioctl(terminal, termios.FIONREAD, struct.pack("i", 0))
+    except OSError as failure:
+        if failure.errno in (errno.ENOTTY, errno.EIO, errno.ENXIO):
+            return None
+        raise
     return struct.unpack("i", found)[0]
 
 
