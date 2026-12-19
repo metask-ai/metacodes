@@ -193,8 +193,26 @@ fn terminal_title_can_be_turned_off() {
     });
     s.send(CTRL_C);
     assert_eq!(s.wait_exit(), 0);
-    assert_eq!(s.count(b"\x1b]0;"), 0);
+    let console_title = cfg!(windows).then(|| BIN.to_string());
+    let titles: Vec<String> = window_titles(&s.raw)
+        .into_iter()
+        .filter(|t| Some(t) != console_title.as_ref())
+        .collect();
+    assert_eq!(titles, Vec::<String>::new());
     assert_eq!(s.count(b"\x1b[22;0t"), 0);
+}
+
+fn window_titles(raw: &[u8]) -> Vec<String> {
+    let start = b"\x1b]0;";
+    let mut titles = Vec::new();
+    let mut rest = raw;
+    while let Some(at) = find(rest, start) {
+        rest = &rest[at + start.len()..];
+        let end = rest.iter().position(|&b| b == 0x07).unwrap_or(rest.len());
+        titles.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = &rest[end..];
+    }
+    titles
 }
 
 #[test]
