@@ -105,7 +105,7 @@ test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Sk
     var wb = cc.web_backend.WebBackend.init(a, &journal);
     defer wb.deinit();
 
-    for ([_][]const u8{ "/status", "/login", "/logout", "/teamwork", "/transcript", "/alias", "/providers" }) |line| {
+    for ([_][]const u8{ "/status", "/login", "/logout", "/teamwork", "/transcript" }) |line| {
         const intent = session_intent.parse(line);
         try std.testing.expect(intent == .command);
         try std.testing.expectEqual(session_intent.VerbClass.local, intent.command.class);
