@@ -1174,7 +1174,7 @@ pub fn main(init: std.process.Init) !void {
     api.bufferRelease()(&descriptor);
     const responses_server = try Server.start(init.io, &.{ RESPONSES_FINAL_SSE, RESPONSES_FINAL_SSE, RESPONSES_FINAL_SSE });
     defer responses_server.stop();
-    const responses_url = try responses_server.url(a);
+    const responses_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/responses", .{responses_server.port});
     session_host.provider_kind_code = wire.PROVIDER_OPENAI;
     session_host.protocol_kind_code = wire.OPENAI_PROTOCOL_RESPONSES;
     session_host.base_url = sdk.bytesView(responses_url);

@@ -9221,7 +9221,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error);
     const kind = provider(host.provider_kind_code) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "unknown provider", out_error);
-    _ = coreOpenAiProtocol(kind, host.protocol_kind_code) orelse
+    const openai_protocol = coreOpenAiProtocol(kind, host.protocol_kind_code) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "unknown protocol for provider", out_error);
     const mode = permissionMode(host.permission_mode_code) orelse return fail(wire.STATUS_INVALID_ARGUMENT, "unknown permission mode", out_error);
     const shell = shellPolicy(host.shell_policy_code) orelse return fail(wire.STATUS_INVALID_ARGUMENT, "unknown shell policy", out_error);
@@ -9241,6 +9241,8 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
     const api_key = text(host.api_key) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     const model = text(config.model) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     const base_url = text(host.base_url) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+    if (session_route.protocolMismatch(kind, openai_protocol, base_url)) |mismatch|
+        return fail(wire.STATUS_INVALID_ARGUMENT, mismatch.message(), out_error);
     const raw_root = text(host.workspace_root) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     const raw_home = text(host.workspace_home) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     if (api_key.len == 0 or model.len == 0 or raw_root.len == 0) return fail(wire.STATUS_INVALID_ARGUMENT, "api_key, model and workspace_root are required", out_error);
@@ -9456,7 +9458,7 @@ fn sessionRestoreWithState(
     defer runtime_call.deinit();
     const kind = provider(host.provider_kind_code) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "unknown provider", out_error);
-    _ = coreOpenAiProtocol(kind, host.protocol_kind_code) orelse
+    const openai_protocol = coreOpenAiProtocol(kind, host.protocol_kind_code) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "unknown protocol for provider", out_error);
     const mode = permissionMode(host.permission_mode_code) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "unknown permission mode", out_error);
@@ -9479,6 +9481,8 @@ fn sessionRestoreWithState(
         return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     const base_url = text(host.base_url) catch |err|
         return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+    if (session_route.protocolMismatch(kind, openai_protocol, base_url)) |mismatch|
+        return fail(wire.STATUS_INVALID_ARGUMENT, mismatch.message(), out_error);
     const raw_root = text(host.workspace_root) catch |err|
         return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     const raw_home = text(host.workspace_home) catch |err|
@@ -11232,6 +11236,8 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
     if (route.model.len > wire.MAX_METADATA_STRING_BYTES_V1 or route.api_key.len > wire.MAX_CREDENTIAL_BYTES_V1)
         return auth_login.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the route exceeds an AgentCore ABI v1 limit");
     const base_url = if (route.base_url) |url| (if (url.len == 0) null else url) else null;
+    if (base_url) |url| if (session_route.protocolMismatch(kind, protocol, url)) |mismatch|
+        return session_route.refuseProtocolMismatch(failure, mismatch, url);
     const web_search = try session_route.webSearchBackend(route, kind, protocol, base_url, failure);
     const oauth_gateway = usesMetaskGateway(self.core_session.workspace.state_root, base_url);
     const projected = self.admitDurableReplacement(self.core_session.model.len, route.model.len) catch |err|
@@ -19786,6 +19792,35 @@ test "external tools fall back to the mode: auto and bypass run them, default an
     for (expected) |case| {
         try std.testing.expectEqual(case.want, externalModeFallback(case.mode));
     }
+}
+
+test "base_url protocol: a base_url names a protocol only by the end of its path, without query, fragment or trailing slashes" {
+    const Endpoint = session_route.EndpointProtocol;
+    for ([_]struct { url: []const u8, want: ?Endpoint }{
+        .{ .url = "", .want = null },
+        .{ .url = "http://messages", .want = null },
+        .{ .url = "https://api.example.com", .want = null },
+        .{ .url = "https://api.example.com/v1", .want = null },
+        .{ .url = "https://api.example.com/v1?next=/chat/completions", .want = null },
+        .{ .url = "https://api.example.com/v1#/responses", .want = null },
+        .{ .url = "https://api.example.com/v1/chat/completions-preview", .want = null },
+        .{ .url = "https://api.example.com/v1/chat/completions//?api-version=1#top", .want = .openai_chat_completions },
+        .{ .url = "https://api.example.com/v1/RESPONSES", .want = .openai_responses },
+        .{ .url = "/v1/messages", .want = .anthropic_messages },
+        .{ .url = "https://g.example/v1beta/models/m:streamGenerateContent?alt=sse", .want = .gemini_generate_content },
+        .{ .url = "https://g.example/v1beta/models/m:generateContent", .want = .gemini_generate_content },
+        .{ .url = "https://b.example/model/m/converse-stream", .want = .bedrock_converse },
+        .{ .url = "https://b.example/model/m/converse", .want = .bedrock_converse },
+    }) |case| try std.testing.expectEqual(case.want, Endpoint.ofEndpoint(case.url));
+
+    try std.testing.expect(session_route.protocolMismatch(.openai, .responses, "https://api.example.com/v1/responses") == null);
+    try std.testing.expect(session_route.protocolMismatch(.openai, .chat_completions, "https://api.example.com/v1") == null);
+    try std.testing.expect(session_route.protocolMismatch(.bedrock, .chat_completions, "https://b.example") == null);
+    const mismatch = session_route.protocolMismatch(.openai, .responses, "https://api.example.com/v1/chat/completions").?;
+    try std.testing.expectEqualStrings(
+        "base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind_code and protocol_kind_code select OpenAI Responses",
+        mismatch.message(),
+    );
 }
 
 test "#1551 set_route refuses a search backend model past MAX_METADATA_STRING_BYTES_V1 with RESOURCE_LIMIT" {

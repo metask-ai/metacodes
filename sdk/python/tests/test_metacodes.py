@@ -1499,6 +1499,27 @@ print(json.dumps(requests))
         self.assertEqual(result.stop_reason, "end_turn")
         self.assertIn("say hello", str(provider.requests[0]["messages"]))
 
+    def test_a_base_url_at_another_protocols_endpoint_is_refused(self) -> None:
+        with metacodes.Runtime(tools=()) as runtime:
+            for options, endpoint, selected in (
+                ({"provider": "openai", "openai_protocol": "responses", "base_url": "http://127.0.0.1:9/v1/chat/completions"}, "OpenAI Chat Completions", "OpenAI Responses"),
+                ({"provider": "openai", "base_url": "http://127.0.0.1:9/v1/responses"}, "OpenAI Responses", "OpenAI Chat Completions"),
+                ({"provider": "anthropic", "base_url": "http://127.0.0.1:9/v1/chat/completions"}, "OpenAI Chat Completions", "Anthropic Messages"),
+            ):
+                with self.subTest(**options):
+                    with self.assertRaises(metacodes.AgentCoreError) as refused:
+                        runtime.session("mock-model", api_key="test-key", workspace=str(self.root), **options)
+                    self.assertEqual(refused.exception.status_name, "INVALID_ARGUMENT")
+                    self.assertEqual(
+                        refused.exception.diagnostic,
+                        "base_url ends in the %s endpoint path, but provider_kind_code and protocol_kind_code select %s" % (endpoint, selected),
+                    )
+            session = runtime.session(
+                "mock-model", provider="openai", openai_protocol="responses", base_url="http://127.0.0.1:9/v1",
+                api_key="test-key", workspace=str(self.root),
+            )
+            session.close()
+
     def test_web_search_offers_websearch_on_openai_chat_and_responses_routes(self) -> None:
         routes = [
             ("anthropic", {}, lambda provider: provider.base_url, True),

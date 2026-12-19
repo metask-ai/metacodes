@@ -255,7 +255,10 @@ lead's pending spawns name.
 `SessionHostConfigV1.protocol_kind_code` is provider-scoped: zero preserves the
 provider default, while OpenAI may explicitly select
 `OPENAI_PROTOCOL_RESPONSES`. Pair it with `provider_kind_code`, the full endpoint
-override in `base_url`, and the Session model; no URL/model inference occurs.
+override in `base_url`, and the Session model; no URL/model inference occurs,
+and a `base_url` ending in another protocol's endpoint path (`OPENAI_PROTOCOL_RESPONSES`
+with `…/chat/completions`, Anthropic with `…/responses`) is refused as
+`INVALID_ARGUMENT` by create, restore and `set_route`.
 Hosts that load a library at run time (Python `ctypes`, Node FFI, JNA, .NET
 P/Invoke) use the bundle's shared library (`lib/libmetask_agentcore.so`,
 `.dylib`, or `metask_agentcore.dll`) and resolve `metask_agentcore_get_api`;

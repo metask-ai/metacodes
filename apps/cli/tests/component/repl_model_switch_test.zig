@@ -277,7 +277,7 @@ test "L2 REPL /model onto an offer with another protocol moves the route: the ne
     try model_switch.apply(frontend.session(), .{ .route = .{
         .provider_kind_code = wire.PROVIDER_OPENAI,
         .protocol_kind_code = wire.PROTOCOL_DEFAULT,
-        .base_url = try chat.urlOwned(fixture.arena.allocator()),
+        .base_url = try std.fmt.allocPrint(fixture.arena.allocator(), "http://127.0.0.1:{d}/v1/chat/completions", .{chat.port}),
         .api_key = "key-first",
         .model = "model-chat",
     }, .effort = null });
