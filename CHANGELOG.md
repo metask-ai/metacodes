@@ -50,6 +50,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`install.sh` no longer installs into `/.local` when `HOME` is empty, and
+  no longer stops with `HOME: unbound variable` when it is unset:** an empty
+  `HOME` made the default prefix `/.local/opt/metacodes` and the launcher
+  directory `/.local/bin`, and an unset one ended the script before it read
+  its options. Without `HOME` it now says so and stops before installing,
+  unless `--prefix` and `--link` (or `--no-link`) name both directories, and
+  then installs or uninstalls there.
 - **`/resume` lists a session by the first line you typed, not by the
   context the kernel added before it:** a session run through the kernel, a
   chat or a Skill, was listed as `<system-reminder> The host application
