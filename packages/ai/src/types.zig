@@ -384,6 +384,7 @@ pub const Config = struct {
     /// Credential resolver precedence. Default matches docs: explicit CLI/env API
     /// key wins over stored OAuth unless user opts into oauth-first.
     auth_precedence: AuthPrecedence = .api_key_first,
+    auth_precedence_explicit: bool = false,
     /// `--record <dir>` / `METACODES_RECORD_DIR`:把每次请求 body + SSE 响应原始字节
     /// dump 到该目录(cassette),供 replay 确定性复现。null = 不录制。
     record_dir: ?[]const u8 = null,

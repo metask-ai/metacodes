@@ -397,6 +397,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 setParseError(config, allocator, "invalid value '{s}' for --auth-precedence (api-key-first|oauth-first)", .{s});
                 return;
             };
+            config.auth_precedence_explicit = true;
         } else if (std.mem.eql(u8, arg, "--record")) {
             const s = args.next() orelse {
                 setParseError(config, allocator, "missing value for --record", .{});

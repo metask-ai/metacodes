@@ -1028,10 +1028,34 @@ removable by running uninstall again), and 2 means a usage error.
   arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` and
   `METACODES_NO_TERMINAL_SETUP_OFFER=1` when `metacodes` handed it over,
   which already offered the update and asked about terminal setup), whose
-  exit code it exits with. `METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR`
-  and `METACODES_LONG_HORIZON_ARM`, which only the built-in interface reads,
+  exit code it exits with. `METACODES_RECORD_DIR` and
+  `METACODES_LONG_HORIZON_ARM`, which only the built-in interface reads,
   hand the session back the same way when set (even to an empty value), with
   `note: metacodes-tui does not read <name>; using the built-in interface`.
+  `metacodes-tui` takes `--openai-protocol` (`chat`, `chat_completions` or
+  `responses`), `METACODES_OPENAI_PROTOCOL`, `--auth-precedence`
+  (`api-key-first` or `oauth-first`, also spelled with `_`) and
+  `METACODES_AUTH_PRECEDENCE` itself, by the rules `metacodes -p` and the
+  built-in interface follow: a flag wins over its variable, which applies
+  only when the flag is not given; a `METACODES_OPENAI_PROTOCOL` outside
+  those three words (an empty one included) exits 2 with `error: invalid
+  METACODES_OPENAI_PROTOCOL '<value>'` even next to the flag; and a
+  `METACODES_AUTH_PRECEDENCE` outside its words is ignored. On a route on an
+  OpenAI wire or on Metask, the route the provider lists for the model on
+  that wire is taken when there is one, otherwise the route's endpoint moves
+  to `/chat/completions` or `/responses` (Metask: `<gateway
+  origin>/v1/chat/completions`). On a route that speaks another wire
+  (Anthropic Messages, Gemini, Bedrock Converse) it moves to the provider's
+  OpenAI route, the one of that protocol first, and shows `the OpenAI
+  protocol <p> moves <provider> from its <wire> route to its OpenAI route:
+  <endpoint>` at the start; a provider with no OpenAI route, or a
+  `--channel` or `--offer` that names its other route, exits 2 before any
+  request with the reason `metacodes -p` gives. Metask with `responses`
+  exits 2 with `error: Metask exposes the OpenAI chat/completions route, not
+  Responses API`. `oauth-first` puts a stored Metask sign-in, or the OAuth
+  token in `auth.json`, before a Metask key from the shell or `.env`; both
+  settings stay for the session, and a `/model` switch takes the protocol of
+  the route it switches to.
   A missing or bad value for an argument it takes is refused with exit 2
   (`error: missing value for <flag>`), before any hand-back, and so is an
   unknown argument or one of those variables when no `metacodes` sits beside

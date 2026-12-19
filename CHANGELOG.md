@@ -258,6 +258,37 @@ status, compatibility boundaries, and entry points are defined by
   Skills (Chinese names included) and a lone `/` work as before, and without
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
+- **`metacodes-tui` takes `--openai-protocol`, `METACODES_OPENAI_PROTOCOL`
+  and `--auth-precedence` itself:** each used to hand the session to the
+  built-in interface with `note: metacodes-tui does not take ...` (or `does
+  not read METACODES_OPENAI_PROTOCOL`). The full-screen and line-mode TUI now
+  sends an OpenAI-wire route on the chosen protocol (`chat`,
+  `chat_completions` or `responses`), taking the provider's route on that
+  wire when it lists one and otherwise moving the route's endpoint to that
+  wire, and puts a Metask sign-in before a Metask key under `oauth-first`.
+  On a provider whose route speaks Anthropic Messages (or Gemini or Bedrock
+  Converse), the protocol moves the session to that provider's OpenAI route
+  and the start says so in one line (`the OpenAI protocol <p> moves
+  <provider> from its <wire> route to its OpenAI route: <endpoint>`); a
+  provider with no OpenAI route, or a `--channel` or `--offer` naming its
+  other route, exits 2 with the reason before any request, with the same
+  wording as `metacodes -p`.
+  A bad flag value or a `METACODES_OPENAI_PROTOCOL` that is not one of those
+  three words exits 2, Metask takes `chat_completions` only (`responses`
+  exits 2 with `Metask exposes the OpenAI chat/completions route, not
+  Responses API`), and a `/model` switch takes the protocol of the route it
+  switches to. Under `oauth-first` the OAuth token in `auth.json` also comes
+  before a Metask key from the shell, as it already did in `metacodes -p`
+  ([doc/API.md](doc/API.md#cli-surface)).
+- **`--openai-protocol` and `--auth-precedence` now win over
+  `METACODES_OPENAI_PROTOCOL` and `METACODES_AUTH_PRECEDENCE`, in
+  `metacodes -p`, the built-in interface and `metacodes-tui` alike.** The
+  variables used to override the flags; they now apply only when the flag
+  is not given. This changes only a start that sets both a flag and its
+  variable to different values; a start that sets only one is unchanged,
+  and so are the benchmark runs, which set only the variables. A
+  `METACODES_OPENAI_PROTOCOL` outside `chat`, `chat_completions` and
+  `responses` still exits 2 even when the flag is given.
 - **A route whose base URL ends in another protocol's endpoint is refused:**
   where a Session runs on AgentCore (the interactive CLI, `serve`,
   `metacodes-tui`, `/model`), a `--base-url` or route that ends in

@@ -40,7 +40,8 @@ by the run loop.
 `metacodes-tui --help` prints the flags it takes. They are the built-in
 interface's flags of the same names: `--provider`, `--channel`, `--offer`,
 `--preset`, `--model`, `--base-url`, `--api-key`, `--reasoning-effort`,
-`--temperature`, `--top-p`, `--max-tokens`, `--permission`, `--settings`,
+`--temperature`, `--top-p`, `--max-tokens`, `--openai-protocol`,
+`--auth-precedence`, `--permission`, `--settings`,
 `--allowedTools`, `--disallowedTools`, `--add-dir`, `--state-dir`,
 `--resume`, the stall-gate and preview switches, `--no-theme`, `--verbose`
 and `--version`. A flag without its value, or with a bad one, exits 2 with
@@ -49,9 +50,11 @@ and `--version`. A flag without its value, or with a bad one, exits 2 with
 Any other argument hands the session back: the TUI prints `note:
 metacodes-tui does not take '<argument>'; using the built-in interface` and
 runs the `metacodes` beside it with the same arguments and `METACODES_TUI=zig`.
-`METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR` and
-`METACODES_LONG_HORIZON_ARM` do the same when set, since only the built-in
-interface reads them. With no `metacodes` beside the TUI, both exit 2.
+`METACODES_RECORD_DIR` and `METACODES_LONG_HORIZON_ARM` do the same when
+set, since only the built-in interface reads them. With no `metacodes`
+beside the TUI, both exit 2. `METACODES_OPENAI_PROTOCOL` and
+`METACODES_AUTH_PRECEDENCE` are read here and apply when their flag is not
+given, as in `metacodes -p` and the built-in interface.
 
 The state root is `--state-dir`, else `METACODES_HOME`, else the one the
 install's `etc/metacodes/install.json` records, else `~/.metacodes`. The
