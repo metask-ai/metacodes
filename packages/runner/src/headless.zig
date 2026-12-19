@@ -7,7 +7,7 @@
 //! - `--json`：改为 NDJSON 事件流（每行一个 JSON），便于 CI/脚本消费。
 //!
 //! 退出码：end_turn / max_turns / budget / tool_loop → 0；
-//! api_error / tool_error / aborted / max_tokens_exhausted → 1。tool_loop 保留在
+//! api_error / tool_error / aborted / max_tokens_exhausted → 1；评测预算停下的 budget → 1。tool_loop 保留在
 //! result.stop_reason 供上游区分，但它和其它受控软停一样不把已有产出判成进程失败。
 //! 不带 `--json` 时，失败原因写 stderr（`stopNotice`），stdout 只放模型文本。
 
@@ -554,13 +554,13 @@ pub fn run(
         writeStdout(final_text);
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
         printIntegrityNotice(allocator, &integrity_report);
-        printStopNotice(result);
+        printStopNotice(result, app.abort.reason());
     }
     // stdout carries the answer (or the result line); the stall notice goes to
     // stderr, where a person running the command still sees it.
     if (result.stall) |report| printStallNotice(allocator, report);
 
-    return exitCodeFor(result.stop_reason);
+    return runExitCode(result.stop_reason, app.abort.reason());
 }
 
 /// 构造 agent_loop.Options(run + resumeSuspended 共用,消两份字段漂移)。
@@ -859,9 +859,9 @@ pub fn resumeSuspended(
         writeStdout(final_text);
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
         printIntegrityNotice(allocator, &integrity_report);
-        printStopNotice(result);
+        printStopNotice(result, app.abort.reason());
     }
-    return exitCodeFor(result.stop_reason);
+    return runExitCode(result.stop_reason, app.abort.reason());
 }
 
 /// Install the process-input ownership boundary used by both fresh headless
@@ -1143,9 +1143,48 @@ fn stopNotice(buf: []u8, stop_reason: agent_loop.StopReason, continuations: u32)
 const STOP_NOTICE_BUF_LEN = 200;
 
 /// Plain-text mode only: `--json` reports the stop in its result line.
-fn printStopNotice(result: agent_loop.RunResult) void {
+fn printStopNotice(result: agent_loop.RunResult, abort_reason: AbortReason) void {
     var buf: [STOP_NOTICE_BUF_LEN]u8 = undefined;
-    if (stopNotice(&buf, result.stop_reason, result.continuations)) |notice| std.debug.print("{s}\n", .{notice});
+    if (runStopNotice(&buf, result.stop_reason, abort_reason, result.continuations)) |notice| std.debug.print("{s}\n", .{notice});
+}
+
+const AbortReason = @import("metacodes-internal").util.abort.Reason;
+
+const EVALUATION_BUDGET_NOTICE = "error: stopped (budget): the evaluation budget cannot cover another model request, so the run ended before it finished.";
+
+fn stoppedByEvaluationBudget(stop_reason: agent_loop.StopReason, abort_reason: AbortReason) bool {
+    return stop_reason == .budget and abort_reason == .evaluation_budget;
+}
+
+fn runStopNotice(buf: []u8, stop_reason: agent_loop.StopReason, abort_reason: AbortReason, continuations: u32) ?[]const u8 {
+    if (stoppedByEvaluationBudget(stop_reason, abort_reason)) return EVALUATION_BUDGET_NOTICE;
+    return stopNotice(buf, stop_reason, continuations);
+}
+
+pub fn runExitCode(stop_reason: agent_loop.StopReason, abort_reason: AbortReason) u8 {
+    if (stoppedByEvaluationBudget(stop_reason, abort_reason)) return 1;
+    return exitCodeFor(stop_reason);
+}
+
+test "a Run the evaluation budget stopped exits 1 with a notice; any other budget stop still exits 0" {
+    var buf: [STOP_NOTICE_BUF_LEN]u8 = undefined;
+    try std.testing.expectEqual(@as(u8, 1), runExitCode(.budget, .evaluation_budget));
+    try std.testing.expectEqualStrings(EVALUATION_BUDGET_NOTICE, runStopNotice(&buf, .budget, .evaluation_budget, 0).?);
+    try std.testing.expect(EVALUATION_BUDGET_NOTICE.len <= STOP_NOTICE_BUF_LEN);
+    for (std.enums.values(AbortReason)) |abort_reason| {
+        if (abort_reason == .evaluation_budget) continue;
+        try std.testing.expectEqual(@as(u8, 0), runExitCode(.budget, abort_reason));
+        try std.testing.expect(runStopNotice(&buf, .budget, abort_reason, 0) == null);
+    }
+    for (std.enums.values(agent_loop.StopReason)) |stop_reason| {
+        if (stop_reason == .budget) continue;
+        for (std.enums.values(AbortReason)) |abort_reason| {
+            try std.testing.expectEqual(exitCodeFor(stop_reason), runExitCode(stop_reason, abort_reason));
+            const expected = stopNotice(&buf, stop_reason, 3);
+            const observed = runStopNotice(&buf, stop_reason, abort_reason, 3);
+            try std.testing.expectEqual(expected == null, observed == null);
+        }
+    }
 }
 
 test "stopNotice speaks for each failure with no diagnostic of its own, and only those" {
