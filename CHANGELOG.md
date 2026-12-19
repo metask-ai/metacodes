@@ -95,6 +95,17 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **A stored Metask sign-in without a cached model list fetches the gateway
+  listing instead of asking you to sign in again:** when `oauth/metask.json`
+  exists with no cached listing under `cache/models/` (for example after
+  upgrading from a release before 0.18.2), the stored-session model chooser now
+  fetches the model list from the gateway once in the background (renewing an
+  expired access token when needed), saves it to `cache/models/`, and proceeds,
+  instead of failing with `"no model list is kept for the stored Metask
+  sign-in; sign in again"`. The fetch can be cancelled with `Esc` and reports
+  the fetch error if it fails
+  ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
+  [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
 - **`metacodes-tui` no longer defaults `/login` to "Keep this sign-in" or
   prints "Sign in to Metask: /login" when a Metask sign-in has no model chosen
   yet:** in that state (`MetaskModelUnchosen`, when no default DeepSeek model
