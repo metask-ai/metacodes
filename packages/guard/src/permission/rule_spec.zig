@@ -311,8 +311,21 @@ pub fn resolveToolPath(gpa: std.mem.Allocator, escaped: []const u8, mctx: *const
     return normalized;
 }
 
+pub const PhysicalPath = union(enum) {
+    resolved: []u8,
+    unresolved,
+    dangling_link,
+};
+
 pub fn physicalPath(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]u8 {
-    if (path.len == 0 or path.len > std.fs.max_path_bytes) return null;
+    return switch (try physicalTarget(gpa, path)) {
+        .resolved => |resolved| resolved,
+        .unresolved, .dangling_link => null,
+    };
+}
+
+pub fn physicalTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!PhysicalPath {
+    if (path.len == 0 or path.len > std.fs.max_path_bytes) return .unresolved;
     const scratch = try gpa.alloc(u8, 2 * (std.fs.max_path_bytes + 1));
     defer gpa.free(scratch);
     const query = scratch[0 .. std.fs.max_path_bytes + 1];
@@ -330,10 +343,14 @@ pub fn physicalPath(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}
             @memcpy(out[0..resolved.len], resolved);
             @memcpy(out[resolved.len .. resolved.len + joiner.len], joiner);
             @memcpy(out[resolved.len + joiner.len ..], tail);
-            return out;
+            return .{ .resolved = out };
         }
-        if (end == 0) return null;
-        end = parentPrefixEnd(path, end) orelse return null;
+        if (end == 0) return .unresolved;
+        switch (pfs.pathKindNoFollow(@ptrCast(query.ptr))) {
+            .missing, .regular, .unavailable => {},
+            .other => return .dangling_link,
+        }
+        end = parentPrefixEnd(path, end) orelse return .unresolved;
     }
 }
 

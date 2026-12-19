@@ -10,7 +10,7 @@
 | L3 集成 | `tests/integration/*.zig`(真 fs、真子进程、真本地 TinyKG) | 同上,或 `zig build test:integration-monolithic` 单进程对照 | tmp 目录 + bundled TinyKG |
 | L4 合约/门禁 | AgentCore ABI、TinyKG 边界、eval 框架、平台层 | `zig build agentcore:test` / `test:tinykg-binary` / `test:eval` / `test:platform` | 见下 |
 | 契约快照 | `tests/contract/`:对外承诺的字节(见下方"契约快照") | `zig build test:contract` | 已安装的 CLI + 回放 mock provider,全部离线 |
-| CLI PTY | `tests/cli_pty/`:在伪终端里跑 CLI 子命令、启动器和 `-p` | `python3 tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug`(先 `zig build dev runner test:harness`) | 本地 mock,全部离线;CI 的 `CLI PTY (Linux)` 和 `CLI PTY (Windows)`(ConPTY,需要 pywinpty) |
+| CLI PTY | `tests/cli_pty/`:在伪终端里跑 CLI 子命令、启动器、`-p`,以及登录后首次启动 `metacodes-tui` 选模型 | `scripts/ci_cli_pty.sh`(先构建本树的 AgentCore bundle、`--features kernel` 的 `metacodes-tui`,再 `zig build dev runner test:harness`,用 `METACODES_TEST_TUI_BIN` 跑全部用例);Windows 上 `python tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug.exe` | 本地 mock,全部离线;CI 的 `CLI PTY (Linux)` 和 `CLI PTY (Windows)`(ConPTY,需要 pywinpty;要 POSIX pty 的用例在 Windows 上跳过) |
 | L5 E2E(可选) | `tests/e2e/` 真模型/真终端 | `tests/e2e/run_e2e.sh` | 真实 API key,不进默认 CI |
 
 各命令的分片方式与参数见下方"常用命令"。
@@ -156,13 +156,9 @@ PY
 由 `zig build layer:check` 强制;`apps/cli/tests/` 属于 `cli_tests` 包(可以用 `cli`、harness 和 `tests`),
 只改它的 PR 由 `scripts/ci_scope.py` 算作 cli 包的改动,跑 `test:cli`。
 
-TUI 渲染的组件测试断言"终端最后显示什么",不断言字节序:`apps/cli/tests/component/vterm.zig` 是
-`apps/cli/tui-rs/tests/support/screen.py` 的 Zig 移植(行列网格、光标、SGR、ED/EL、autowrap pending-wrap、DEC 2026 帧、
-alt-screen、宽字符、底部滚入 scrollback,外加有界的 scrollback 内容缓冲),
-`apps/cli/tests/component/region_harness.zig` 把真实 `RenderRegion` 的输出(`RenderRegion.sink`)经 tty 的
-ONLCR 回放进去。只走公共入口驱动 render_region,只读屏幕/scrollback,不读内部字段。
-用例:`render_region_contract_test.zig`(emit/erase 成对、半行续接、阶段交接、窄终端 footer)、
-`md_stream_convergence_test.zig`(助手 markdown 流在任意切分下收敛到整段渲染)。
+`apps/cli/tests/component/vterm.zig` 是 `apps/cli/tui-rs/tests/support/screen.py` 的 Zig 移植(行列网格、
+光标、SGR、ED/EL、autowrap pending-wrap、DEC 2026 帧、alt-screen、宽字符、底部滚入 scrollback,外加有界的
+scrollback 内容缓冲),`vterm_test.zig` 用 `tests/fixtures/vterm/screen_parity.jsonl` 钉住两者一致。
 
 ## 契约快照(tests/contract)
 

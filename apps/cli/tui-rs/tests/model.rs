@@ -168,6 +168,10 @@ fn core_events_decode_from_tagged_json() {
         CoreEvent::decode(r#"{"prompt_manifest":{"x":1}}"#).unwrap(),
         CoreEvent::Other("prompt_manifest".into())
     );
+    assert_eq!(
+        CoreEvent::decode(r#"{"request_overrides_unsent":{"fields":["response_format"],"protocol":"anthropic_messages","message":"Not sent on Anthropic Messages: response_format."}}"#).unwrap(),
+        CoreEvent::Other("request_overrides_unsent".into())
+    );
     assert!(CoreEvent::decode(r#"{"a":1,"b":2}"#).is_err());
     assert!(CoreEvent::decode("[]").is_err());
 }

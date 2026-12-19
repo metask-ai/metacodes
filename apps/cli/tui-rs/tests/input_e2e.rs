@@ -221,3 +221,82 @@ fn reverse_search_cycles_older_matches_on_repeated_ctrl_r_and_accepts_paste() {
     });
     quit(&mut s);
 }
+
+#[cfg(unix)]
+fn start_with_erase(erase: &str) -> Session {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let script = dir.path().join("demo.script");
+    std::fs::write(&script, "pace manual\n").unwrap();
+    let spec = Spawn {
+        program: "/bin/sh",
+        args: vec![
+            "-c".into(),
+            "stty erase \"$1\"; shift; exec \"$@\"".into(),
+            "sh".into(),
+            erase.into(),
+            common::BIN.into(),
+            "--fake-script".into(),
+            script.to_string_lossy().into_owned(),
+            "--state-dir".into(),
+            state.to_string_lossy().into_owned(),
+            "--no-kitty".into(),
+        ],
+        cols: 80,
+        rows: 24,
+        answers: Default::default(),
+        env: vec![(common::MARKS_ENV.into(), "1".into())],
+    };
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("frame="));
+    s
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_backspace_sent_as_bs_deletes_a_word_when_backspace_sends_del() {
+    let mut s = start_with_erase("^?");
+    s.send(b"one two three");
+    s.settle(Duration::from_millis(150));
+    s.send(b"\x08");
+    s.settle(Duration::from_millis(60));
+    s.send(b"X");
+    s.settle(Duration::from_millis(150));
+    s.send(ENTER);
+    s.wait_for("word deleted", |s| {
+        s.lines().iter().any(|l| l == "❯ one two X")
+    });
+    s.wait_for("empty input box", |s| s.draft_lines() == [""]);
+    s.settle(Duration::from_millis(150));
+    quit(&mut s);
+}
+
+#[cfg(unix)]
+#[test]
+fn bs_is_a_plain_backspace_when_the_terminal_erases_with_it() {
+    let mut s = start_with_erase("^H");
+    s.send(b"one two three");
+    s.settle(Duration::from_millis(150));
+    s.send(b"\x08");
+    s.settle(Duration::from_millis(60));
+    s.send(b"X");
+    s.settle(Duration::from_millis(150));
+    s.send(ENTER);
+    s.wait_for("one character deleted", |s| {
+        s.lines().iter().any(|l| l == "❯ one two threX")
+    });
+    s.wait_for("empty input box", |s| s.draft_lines() == [""]);
+    s.settle(Duration::from_millis(150));
+    s.send(CTRL_R);
+    s.wait_for("reverse search", |s| s.footer() == "(reverse-search)`':");
+    s.send(b"twx");
+    s.wait_for("typed query", |s| s.footer() == "(reverse-search)`twx':");
+    s.send(b"\x08");
+    s.wait_for("bs drops one letter of the query", |s| {
+        s.footer() == "(reverse-search)`tw': one two threX"
+    });
+    s.send(ESC);
+    s.wait_for("search closed", |s| !s.footer().contains("reverse-search"));
+    quit(&mut s);
+}

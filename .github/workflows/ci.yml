@@ -1301,6 +1301,9 @@ jobs:
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       PRODUCT: ${{ needs.scope.outputs.product }}
+      TUI_KERNEL: ${{ needs.scope.outputs.tui_kernel }}
+      RUST_TOOLCHAIN: 1.98.0
+      CARGO_TERM_COLOR: never
     steps:
       - name: Release fast path
         env:
@@ -1311,26 +1314,32 @@ jobs:
           REASON: ${{ needs.scope.outputs.reason }}
         run: echo "$REASON"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        if: env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        if: env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
         with:
           version: 0.16.0
           use-cache: false
       - name: Restore the Zig cache main saved
-        if: env.WARM_CACHE != 'true' && env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        if: env.WARM_CACHE != 'true' && env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
           restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
-      - name: CLI cases on a pseudo terminal
-        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+      - name: Rust toolchain
+        if: env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
+        shell: bash
         run: |
-          zig build dev runner test:harness
-          python3 tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - name: CLI cases on a pseudo terminal
+        if: env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
+        shell: bash
+        run: scripts/ci_cli_pty.sh x86_64-linux-gnu
       - name: Save the Zig cache for pull requests
-        if: env.WARM_CACHE == 'true' && env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        if: env.WARM_CACHE == 'true' && env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache

@@ -22,10 +22,11 @@ Scopes, narrowest first:
   test:units, on Windows too; `script_tests` names the others),
   or another file of the `tests` package in layers.zon, which may be a
   fixture several suites read (`units` and `product` run, and the CLI PTY
-  job with `product`). The Rust TUI (`apps/cli/tui-rs/**`) counts as such a
+  jobs with `product`). The Rust TUI (`apps/cli/tui-rs/**`) counts as such a
   path that no Zig suite belongs to: the TUI kernel job tests it on this
-  tree's AgentCore (`tui_kernel`), the TUI (Rust) jobs on the released one
-  (`tui_rs`). The gate
+  tree's AgentCore (`tui_kernel`), and so does the CLI PTY (Linux) job, whose
+  first-start cases run the TUI built on that AgentCore; the TUI (Rust) jobs
+  test it on the released one (`tui_rs`). The gate
   legs run their checks; a suite no changed test belongs to reports success
   without running.
 - `packages`: every changed path is one of the above or a file of a product
@@ -135,7 +136,7 @@ JOB_LEGS = {
     "gates-linux-result": GATE_LEGS,
     "gates-macos-result": GATE_LEGS,
     "gates-windows-result": GATE_LEGS,
-    "cli-pty": ("product",),
+    "cli-pty": ("product", "tui_kernel"),
     "cli-pty-windows": ("product",),
     "sdk-bindings": ("sdk",),
     "sdk-bindings-macos": ("sdk",),
@@ -155,6 +156,7 @@ STEP_NAME = re.compile(r"^(?:      - |        )name: (.+)$")
 CONDITION_TOKEN = re.compile(r"\s*(&&|\|\||==|!=|<=|>=|[!()<>]|'[^']*'|[A-Za-z_][\w.-]*(?:\([^()]*\))?|\d+)")
 SCRIPT_TESTS = "scripts/tests/"
 CLI_PTY_RUNNER = "tests/cli_pty/run_cli_pty_tests.py"
+CLI_PTY_SCRIPT = "scripts/ci_cli_pty.sh"
 TESTS_PACKAGE = "tests"
 TEST_PACKAGES = ("testing", TESTS_PACKAGE, "cli_tests")
 AGENTCORE_SDK_PREFIXES = ("sdk/python/", "sdk/node/", "sdk/rust/")
@@ -1018,7 +1020,7 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
                            integration=cli_affected, product=cli_affected, release=cli_affected,
                            packages=affected, package_tests=package_tests, inline_tests=inline, inline_note=note)
     offline_eval = chosen.product and any(
-        kind not in ("docs", "script-test", "rust-tui") and not path.startswith(("apps/cli/src/repl/tui/", "apps/cli/tests/"))
+        kind not in ("docs", "script-test", "rust-tui") and not path.startswith("apps/cli/tests/")
         for path, kind in kinds.items()
     )
     chosen = replace(chosen, offline_eval=offline_eval,
@@ -1217,7 +1219,8 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
              f"| Offline evaluation | {run(chosen.offline_eval)} |",
              f"| Changed script suites | {cell(' '.join(chosen.script_tests)) or 'None'} |",
              f"| Component and integration test files the change cannot reach (skipped) | {len(chosen.skip_tests)} |",
-             f"| CLI PTY | {run(chosen.suites and chosen.product)} |",
+             f"| CLI PTY (Linux) | {run((chosen.suites and chosen.product) or chosen.tui_kernel)} |",
+             f"| CLI PTY (Windows) | {run(chosen.suites and chosen.product)} |",
              f"| SDK bindings | {run(chosen.sdk)} |",
              f"| Rust TUI on this tree's kernel | {run(chosen.tui_kernel)} |",
              f"| Rust TUI on its released kernel | {run(chosen.tui_rs)} |",
@@ -1263,8 +1266,7 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
     steps.append("test:contract")
     commands = [[zig, "build", *steps], *unittest]
     if selection.product and not windows:
-        commands.append([zig, "build", "dev", "runner", "test:harness"])
-        commands.append([sys.executable, CLI_PTY_RUNNER, "--bin", "zig-out/bin/metacodes-debug"])
+        commands.append(["bash", CLI_PTY_SCRIPT])
     return commands
 
 

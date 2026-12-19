@@ -398,3 +398,53 @@ fn writeHooks(out: *Writer, summary: agent_session.AgentSession.HookSummary, pro
     }
     try out.raw("]}");
 }
+
+const OverrideFields = @import("metacodes-ai").api.request_overrides.OverrideFields;
+
+const UnsentWire = struct { protocol: []const u8, label: []const u8 };
+
+fn unsentWire(unsent: agent_session.UnsentOverrides) UnsentWire {
+    return switch (unsent.kind) {
+        .anthropic => .{ .protocol = "anthropic_messages", .label = "Anthropic Messages" },
+        .openai => switch (unsent.openai_protocol) {
+            .chat_completions => .{ .protocol = "openai_chat", .label = "OpenAI Chat Completions" },
+            .responses => .{ .protocol = "openai_responses", .label = "OpenAI Responses" },
+        },
+        .gemini => .{ .protocol = "gemini_generate_content", .label = "Gemini" },
+        .bedrock => .{ .protocol = "bedrock_converse", .label = "Bedrock Converse" },
+    };
+}
+
+pub fn encodeUnsentOverridesEvent(a: std.mem.Allocator, unsent: agent_session.UnsentOverrides) ![]u8 {
+    const route = unsentWire(unsent);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    var fields: std.ArrayList(u8) = .empty;
+    defer fields.deinit(a);
+    inline for (comptime std.meta.tags(OverrideFields.Field)) |field| {
+        if (unsent.fields.has(field)) {
+            if (names.items.len > 0) {
+                try names.appendSlice(a, ", ");
+                try fields.append(a, ',');
+            }
+            try names.appendSlice(a, @tagName(field));
+            try fields.appendSlice(a, "\"" ++ @tagName(field) ++ "\"");
+        }
+    }
+    const message = try std.fmt.allocPrint(a, "Not sent on {s}: {s}.", .{ route.label, names.items });
+    defer a.free(message);
+    return std.fmt.allocPrint(a, "{{\"request_overrides_unsent\":{{\"fields\":[{s}],\"protocol\":\"{s}\",\"message\":{f}}}}}", .{ fields.items, route.protocol, std.json.fmt(message, .{}) });
+}
+
+test "request_overrides_unsent names each unsent override in order, the route's protocol and one message" {
+    const json = try encodeUnsentOverridesEvent(std.testing.allocator, .{
+        .fields = .{ .response_format = true, .temperature = true },
+        .kind = .bedrock,
+        .openai_protocol = .chat_completions,
+    });
+    defer std.testing.allocator.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"request_overrides_unsent\":{\"fields\":[\"temperature\",\"response_format\"],\"protocol\":\"bedrock_converse\",\"message\":\"Not sent on Bedrock Converse: temperature, response_format.\"}}",
+        json,
+    );
+}

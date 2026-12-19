@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::path_style::PathStyle;
 
+use super::OpenAiProtocol;
 use super::ReminderContext;
 use super::Route;
 use super::Unbound;
@@ -16,6 +17,7 @@ use super::catalog::Providers;
 use super::catalog::Want;
 use super::catalog::parse_offers;
 use super::catalog::pick;
+use super::credentials::AuthPrecedence;
 use super::credentials::Credentials;
 use super::credentials::Env;
 use super::credentials::Found;
@@ -33,6 +35,8 @@ use super::order::unknown_presets;
 
 pub const METASK: &str = "metask";
 pub const BASE_URL_ENV: &str = "METACODES_BASE_URL";
+pub const METASK_RESPONSES_REFUSED: &str =
+    "Metask exposes the OpenAI chat/completions route, not Responses API";
 
 #[derive(Debug, Clone, Default)]
 pub struct Flags {
@@ -44,6 +48,18 @@ pub struct Flags {
     pub base_url: Option<String>,
     pub api_key: Option<Secret>,
     pub reasoning_effort: Option<String>,
+    pub openai_protocol: Option<OpenAiProtocol>,
+    pub auth_precedence: Option<AuthPrecedence>,
+}
+
+impl Flags {
+    pub fn session_wide(&self) -> Flags {
+        Flags {
+            openai_protocol: self.openai_protocol,
+            auth_precedence: self.auth_precedence,
+            ..Flags::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -421,12 +437,15 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     let config = read_config(&input.state_root);
     let allowlist = providers.allowlist(config.other_env.clone());
     let flags = input.flags;
+    let from_env = OpenAiProtocol::from_env(&input.env)?;
+    let protocol = flags.openai_protocol.or(from_env);
     let mut credentials = Credentials::load(
         input.state_root.clone(),
         input.env.clone(),
         &allowlist,
         flags.api_key.clone(),
     );
+    credentials.prefer(flags.auth_precedence);
     let mut warnings = Vec::new();
     if let Some(summary) = credentials.local().ignored_summary() {
         warnings.push(summary);
@@ -440,6 +459,14 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         .model
         .clone()
         .or_else(|| env.non_empty(dotenv::MODEL_VARIABLE).map(str::to_string));
+    let responses = protocol == Some(OpenAiProtocol::Responses);
+    if responses
+        && named_provider
+            .as_deref()
+            .is_some_and(|name| is_metask(&providers, name))
+    {
+        return Err(METASK_RESPONSES_REFUSED.to_string());
+    }
     let named = named_provider.is_some() || flags.offer.is_some();
     let named_origin_flag = flags.preset.is_some();
     let flag_owner = if !named {
@@ -537,6 +564,12 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     };
     let decision = decide(&facts);
     let mut notices = Vec::new();
+    let moved_from = std::cell::Cell::new(None);
+    let pick = |catalog: &mut dyn Catalog, providers: &Providers, want: &Want| {
+        let picked = pick(catalog, providers, want)?;
+        moved_from.set(picked.moved_from);
+        Ok::<_, String>(picked)
+    };
     let unknown = unknown_presets(&facts, decision);
     if unknown.any() {
         let where_ = config.defined_words();
@@ -589,27 +622,42 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         _ => None,
     };
     let mut unchosen_local = Vec::new();
+    let named_session_route = decision == Decision::Named
+        && named_provider
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(METASK))
+        && credentials.metask_key(file_key_counts).is_none()
+        && credentials.metask_session().is_some();
+    let sign_in_unchosen = (named_session_route || decision == Decision::MetaskSession)
+        && model.is_none()
+        && auth.selected_model.is_none();
+    let listed_default = if sign_in_unchosen {
+        listed_metask_default(catalog)
+    } else {
+        None
+    };
     let bound: Result<Option<Route>, Bind> = match decision {
         Decision::Named => {
-            let session_route = named_provider
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(METASK))
-                && credentials.metask_key(file_key_counts).is_none()
-                && credentials.metask_session().is_some();
+            let session_route = named_session_route;
             let stored_model = if session_route && model.is_none() {
                 auth.selected_model.clone()
             } else {
                 None
             };
-            if session_route && model.is_none() && stored_model.is_none() {
+            if sign_in_unchosen && listed_default.is_none() {
                 Err(Bind::Missing(Unbound::MetaskModelUnchosen))
             } else {
-                let chosen_model = model.clone().or(stored_model.clone());
+                let chosen_model = model
+                    .clone()
+                    .or(stored_model.clone())
+                    .or(listed_default.clone());
                 let want = Want {
                     provider: named_provider.as_deref(),
                     channel: flags.channel.as_deref(),
                     offer_id: flags.offer.as_deref(),
                     model: chosen_model.as_deref(),
+                    protocol,
+                    route_named: flags.channel.is_some() || flags.offer.is_some(),
                 };
                 let picked = pick(catalog, &providers, &want)?;
                 binder
@@ -637,6 +685,8 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                 channel: flags.channel.as_deref().or(target.channel.as_deref()),
                 offer_id: target.offer.as_deref(),
                 model: model.as_deref().or(target.model.as_deref()),
+                protocol,
+                route_named: flags.channel.is_some(),
             };
             match pick(catalog, &providers, &want) {
                 Ok(picked) => {
@@ -654,6 +704,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                         .bind(catalog, &picked, base_url.as_deref(), effort)
                         .map(Some)
                 }
+                Err(why) if super::catalog::refused_for_protocol(&why) => Err(Bind::Refused(why)),
                 Err(why) => Err(Bind::Missing(Unbound::PresetUnavailable {
                     name,
                     config_path: config.path.display().to_string(),
@@ -668,6 +719,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
             let want = Want {
                 provider: Some(&stored.provider),
                 model: Some(&stored.model),
+                protocol,
                 ..Want::default()
             };
             let picked = pick(catalog, &providers, &want)?;
@@ -675,14 +727,18 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                 .bind(catalog, &picked, base_url.as_deref(), stored.effort.clone())
                 .map(Some)
         }
-        Decision::MetaskSession if model.is_none() && auth.selected_model.is_none() => {
+        Decision::MetaskSession if sign_in_unchosen && listed_default.is_none() => {
             Err(Bind::Missing(Unbound::MetaskModelUnchosen))
         }
         Decision::MetaskKey | Decision::MetaskSession => {
-            let chosen_model = model.clone().or(auth.selected_model.clone());
+            let chosen_model = model
+                .clone()
+                .or(auth.selected_model.clone())
+                .or(listed_default.clone());
             let want = Want {
                 provider: Some(METASK),
                 model: chosen_model.as_deref(),
+                protocol,
                 ..Want::default()
             };
             let picked = pick(catalog, &providers, &want)?;
@@ -744,6 +800,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
             let want = Want {
                 provider: Some(name),
                 model: local_model.as_deref(),
+                protocol,
                 ..Want::default()
             };
             let picked = pick(catalog, &providers, &want)?;
@@ -771,8 +828,23 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         Err(Bind::Missing(reason)) => (None, Some(reason)),
         Err(Bind::Refused(why)) => return Err(why),
     };
+    if responses && route.as_ref().is_some_and(|route| route.provider == METASK) {
+        return Err(METASK_RESPONSES_REFUSED.to_string());
+    }
+    if let (Some(from), Some(route), Some(protocol)) = (moved_from.get(), route.as_ref(), protocol)
+    {
+        notices.push(format!(
+            "the OpenAI protocol {} moves {} from its {from} route to its OpenAI route: {}",
+            protocol.name(),
+            route.provider_name,
+            route.base_url
+        ));
+    }
     if let (Some(route), Some(effort)) = (route.as_mut(), flags.reasoning_effort.clone()) {
         route.effort = Some(effort);
+    }
+    if let (Some(route), Some(_)) = (route.as_ref(), listed_default.as_ref()) {
+        notices.push(listed_default_notice(&route.model));
     }
     if let StoredDefault::LacksCredential(label) = &stored_default {
         notices.push(super::skipped_default_notice(label, route.as_ref()));
@@ -805,6 +877,46 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         endpoint_override,
         preset,
     })
+}
+
+pub const METASK_DEFAULT_MODEL: &str = "deepseek-v4-pro";
+const METASK_DEFAULT_FAMILY: &str = "deepseek";
+
+pub fn metask_default_model<'a>(listed: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut family = None;
+    for model in listed {
+        if model == METASK_DEFAULT_MODEL {
+            return Some(model.to_string());
+        }
+        if family.is_none()
+            && model
+                .as_bytes()
+                .get(..METASK_DEFAULT_FAMILY.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(METASK_DEFAULT_FAMILY.as_bytes()))
+        {
+            family = Some(model.to_string());
+        }
+    }
+    family
+}
+
+fn listed_default_notice(model: &str) -> String {
+    format!(
+        "No model was chosen; started on {}. /model chooses another.",
+        crate::transcript::tool_card::printable_text(model)
+    )
+}
+
+fn listed_metask_default(catalog: &mut dyn Catalog) -> Option<String> {
+    let request = json!({ "provider": METASK, "refresh": true, "metask": { "via": "session" } });
+    let listed = catalog.offers(&request.to_string()).ok()?;
+    let offers = parse_offers(&listed);
+    metask_default_model(
+        offers
+            .iter()
+            .filter(|offer| offer.provider == METASK)
+            .map(|offer| offer.model.as_str()),
+    )
 }
 
 impl From<String> for Bind {
