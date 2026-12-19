@@ -82,6 +82,19 @@ empty `### Migration`.
 
 ### Fixed
 
+- `auth.begin_login` with `method: "stored_session"` now returns `STATUS_OK`
+  at once and fetches and keeps the gateway's model list once on a library
+  thread when no listing is cached under `cache/models/` (renewing an expired
+  stored access token if needed), instead of refusing with
+  `STATUS_INVALID_STATE` (`"no model list is kept for the stored Metask
+  sign-in; sign in again"`). Wait with `poll_login` and cancel with
+  `cancel_login`; a cancelled fetch keeps nothing, and a failed fetch settles to
+  `failed` with `failure_step: "models"` and `failure` naming the error. When a
+  listing is already cached it still makes no request. Not an ABI change:
+  request/response shapes and the ABI revision are unchanged, and a Host needs
+  no migration
+  ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
+  [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
 - `transcript->list_sessions` and `transcript->resolve_session_id` give a
   session's `title` as the first text the user typed. Before, a session whose
   first Run carried context blocks, including the date AgentCore adds by
