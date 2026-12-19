@@ -41,6 +41,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
@@ -119,6 +120,12 @@ class ScriptedProvider:
         row: Dict[str, Any] = {
             "arm": arm,
             "carries_lesson": LESSON_BODY.encode("utf-8") in body,
+            "at": time.time(),
+            "tool_names": [
+                str(tool.get("name"))
+                for tool in request.get("tools") or []
+                if isinstance(tool, Mapping)
+            ],
         }
         if LEARNING_MARKER + " reconcile" in text:
             row["kind"] = "reconcile"
@@ -356,6 +363,93 @@ def _remove_runs(result: Mapping[str, Any]) -> None:
                 shutil.rmtree(run_dir)
 
 
+DIAGNOSTICS_ENV = "METACODES_CHAIN_SMOKE_DIAGNOSTICS"
+DIAGNOSTIC_LINE = re.compile(r"\[INFO kg\] ready|autostart|learning turn|host check|\[(?:WARN|ERROR)")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _first_requests(result: Mapping[str, Any], arm: str) -> List[Mapping[str, Any]]:
+    return [row for row in result["requests"] if row["arm"] == arm and row["kind"] == "first"]
+
+
+def _mtime(path: Path) -> Optional[float]:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _diagnose_attempt(name: str, arm: str, row: Any, first: Optional[Mapping[str, Any]]) -> List[str]:
+    run_dir_value = getattr(row, "run_dir", None)
+    lines = [f"{name} {arm} attempt {getattr(row, 'attempt', '?')}: run_dir={run_dir_value}"]
+    if first is None:
+        lines.append("  no first request reached the mock")
+    else:
+        names = list(first["tool_names"])
+        lines.append(
+            f"  first request at {first['at']:.3f}: KgRemember offered={'KgRemember' in names}"
+            f" kg_tools={','.join(sorted(n for n in names if n.startswith('Kg')))} tools={len(names)}"
+        )
+    if run_dir_value is None:
+        return lines
+    run_dir = Path(run_dir_value)
+    kg_dir = run_dir / TASK / ".home" / ".metacodes" / "kg"
+    lines.append(
+        f"  daemon.json mtime={_mtime(kg_dir / 'daemon.json')} kgd.log mtime={_mtime(kg_dir / 'kgd.log')}"
+    )
+    log_path = run_dir / f"{TASK}.debug.log"
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        lines.append(f"  debug log unreadable: {exc}")
+        return lines
+    first_post: Optional[int] = None
+    first_ready: Optional[int] = None
+    for number, raw in enumerate(text.splitlines(), start=1):
+        plain = ANSI.sub("", raw)
+        if first_post is None and "[INFO client" in plain and " POST " in plain:
+            first_post = number
+        if first_ready is None and "[INFO kg] ready" in plain:
+            first_ready = number
+        if DIAGNOSTIC_LINE.search(plain):
+            lines.append(f"  {number}: {plain[:300]}")
+    kg_ready = first_ready is not None and (first_post is None or first_ready < first_post)
+    lines.append(
+        f"  kg.ready at the first request={kg_ready} (kg ready line {first_ready}, first POST line {first_post})"
+    )
+    return lines
+
+
+def _report_failure(results: Mapping[str, Any]) -> None:
+    report: List[str] = []
+    for name, (_root, result) in results.items():
+        for arm, rows in result["ledgers"].items():
+            firsts = _first_requests(result, arm)
+            for index, row in enumerate(rows):
+                first = firsts[index] if index < len(firsts) else None
+                report.extend(_diagnose_attempt(name, arm, row, first))
+    text = "\n".join(report) + "\n"
+    sys.stderr.write(text)
+    target = os.environ.get(DIAGNOSTICS_ENV)
+    if not target:
+        return
+    out = Path(target)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "summary.txt").write_text(text, encoding="utf-8")
+    for name, (_root, result) in results.items():
+        for arm, rows in result["ledgers"].items():
+            for row in rows:
+                run_dir_value = getattr(row, "run_dir", None)
+                if run_dir_value is None or not Path(run_dir_value).is_dir():
+                    continue
+                shutil.copytree(
+                    run_dir_value,
+                    out / f"{name}-{arm}-attempt{getattr(row, 'attempt', 'x')}",
+                    symlinks=True,
+                    dirs_exist_ok=True,
+                )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -380,6 +474,7 @@ def main() -> int:
     # Each temporary tree is registered before its run starts, so one whose
     # run raises (a failed `_require` included) is still removed.
     roots: List[Path] = []
+    passed = False
     try:
         for name, fixed in (("fixed", True), ("control", False)):
             root = Path(tempfile.mkdtemp(prefix=f"metacodes-chain-smoke-{name}-"))
@@ -414,8 +509,14 @@ def main() -> int:
             "chained memory smoke: attempt 2 received the lesson attempt 1 wrote; "
             "without the chain domain it did not"
         )
+        passed = True
         return 0
     finally:
+        if not passed:
+            try:
+                _report_failure(results)
+            except Exception as exc:  # noqa: BLE001
+                sys.stderr.write(f"chained memory smoke: diagnostics failed: {exc!r}\n")
         if not args.keep:
             for _root, result in results.values():
                 _remove_runs(result)

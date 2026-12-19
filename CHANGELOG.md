@@ -56,6 +56,28 @@ status, compatibility boundaries, and entry points are defined by
   access and cannot be allowed for the session. Sub-agents, `TaskBatch`
   workers, teammates and the `!` shell command behave the same
   ([doc/API.md](doc/API.md#stored-password-reads-and-writes)).
+- **Saving settings, a secret or the install record never writes through a
+  link left at the file's path:** `config.json`, a session's `goal.json`,
+  sealed Skill credentials, `install.json`, and a project's
+  `.claude/settings.local.json` (Skill switches and "always allow" answers)
+  were written by opening `<file>.tmp`, or the file itself, and truncating
+  whatever was there. A symbolic link at that path, which a cloned
+  repository can carry in its `.claude` folder, had the file it pointed to
+  overwritten or created, so an "always allow" answer in one project could
+  land in your user-level settings. These files are now written to a new
+  temporary file that replaces them, and a link at the file's path or at
+  `<file>.tmp` is replaced, not followed. `auth.json` still follows a link
+  you made on purpose. `metacodes update` refuses to start when
+  `<prefix>/.update` or its `lock` is a link, instead of creating the file
+  the link names.
+- **Programs started while a sign-in or a settings file is open no longer
+  inherit it:** the descriptor `metacodes` held while reading or writing
+  `auth.json`, a provider's OAuth token or API key, sealed Skill
+  credentials or `config.json` was passed on to any command, hook, MCP
+  server or tool another thread started at that moment, which could read
+  the sign-in from it or write into it. Those descriptors are now closed in
+  every program `metacodes` starts, and on Windows they are not
+  inheritable.
 - **A protected file can no longer be written through a link with no
   target, a spelling a case-insensitive disk folds onto it, or an
   `ApplyPatch` through a link:** on macOS's default disk `.proﬁle` (with
