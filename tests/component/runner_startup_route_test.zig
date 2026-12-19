@@ -1704,3 +1704,22 @@ test "runner -p: --openai-protocol chat on a provider that lists only Chat Compl
     const out = try case.run(&.{RELAY_ENV ++ "=" ++ RELAY_KEY}, &.{ "--provider", "house-relay", "--model", "relay-model", "--openai-protocol", "chat", "-p", "hi" });
     try expectOpenAiTurn(out, relay, "/relay/v1/chat/completions", .chat_completions);
 }
+
+test "runner -p protocol route: an explicit responses protocol on a provider whose only OpenAI channel speaks Chat Completions moves there, sends to /responses, and the note names /responses" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{RESPONSES_SSE}, 0);
+    defer relay.stop();
+    const origin = try originOf(a, relay);
+    try case.write("state/config.json", try houseConfig(a, origin, "/relay", true));
+    const note = try std.fmt.allocPrint(a, "note: the OpenAI protocol responses moves House messages from its Anthropic Messages route to its OpenAI route: {s}/relay/v1/responses\n", .{origin});
+
+    const out = try case.run(&.{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY}, &.{ "--provider", "house-messages", "--model", "house-model", "--openai-protocol", "responses", "-p", "hi" });
+    try expectOpenAiTurn(out, relay, "/relay/v1/responses", .responses);
+    try testing.expectEqual(@as(usize, 1), relay.requestCount());
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, note));
+    try expectAbsent(out.stderr, "/relay/v1/chat/completions");
+    try expectAbsent(out.stderr, HOUSE_KEY);
+}
