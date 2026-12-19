@@ -23,8 +23,16 @@ fn full_conversation_from_start_to_exit() {
     let (spec, dir) = Spawn::demo(SCRIPT, 80, 24);
     let mut s = Session::start(spec, dir);
     s.wait_for("first frame", |s| s.status().contains("input"));
-    assert!(screen_has(&s, "metacodes v"), "{}", s.dump());
-    assert!(screen_has(&s, PLACEHOLDER), "{}", s.dump());
+    let placeholder_row = format!("❯ {PLACEHOLDER}");
+    s.wait_to_show("the banner and the empty input box", (true, true), |s| {
+        let lines = s.lines();
+        (
+            lines
+                .iter()
+                .any(|l| l.starts_with("╭─ metacodes v") && l.ends_with('╮')),
+            lines.contains(&placeholder_row),
+        )
+    });
     let dir_name = s
         .dir
         .path()

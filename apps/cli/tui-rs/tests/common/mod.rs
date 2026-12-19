@@ -285,6 +285,16 @@ impl Session {
         }
     }
 
+    pub fn wait_to_show<T: PartialEq + std::fmt::Debug>(
+        &mut self,
+        what: &str,
+        expected: T,
+        shown: impl Fn(&Session) -> T,
+    ) {
+        self.try_wait_for(STEP_TIMEOUT, |s| shown(s) == expected);
+        assert_eq!(shown(self), expected, "{what}\n{}", self.dump());
+    }
+
     pub fn try_wait_for<F: Fn(&Session) -> bool>(&mut self, timeout: Duration, f: F) -> bool {
         let deadline = Instant::now() + timeout;
         loop {

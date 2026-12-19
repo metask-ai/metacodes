@@ -25,9 +25,13 @@ fn shown(s: &Session) -> usize {
 
 #[test]
 fn a_top_level_permission_mode_in_config_json_is_named_once_and_sets_no_mode() {
-    let s = start_with_config(Some(r#"{"model":"m","permission_mode":"dontAsk"}"#));
-    assert_eq!(shown(&s), 1, "{}", s.dump());
+    let mut s = start_with_config(Some(r#"{"model":"m","permission_mode":"dontAsk"}"#));
     let config = s.dir.path().join("state").join("config.json");
+    let notice = format!("{}: {IGNORED}", config.display());
+    s.wait_to_show("the whole notice", 1, |s| {
+        s.lines().iter().filter(|l| l.ends_with(&notice)).count()
+    });
+    assert_eq!(shown(&s), 1, "{}", s.dump());
     assert!(
         s.lines()
             .iter()

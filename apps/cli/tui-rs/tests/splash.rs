@@ -410,6 +410,7 @@ fn the_wordmark_stays_above_the_banner_and_a_key_reaches_the_input() {
     assert!(lines[..rows].iter().any(|l| !l.trim().is_empty()));
 }
 
+#[cfg(unix)]
 fn starting_with_splash(script: &str) -> Session {
     let (mut spec, dir) = Spawn::demo(script, 100, 30);
     let state = dir.path().join("state");
@@ -431,6 +432,7 @@ fn starting_with_splash(script: &str) -> Session {
     s
 }
 
+#[cfg(unix)]
 fn nothing_submitted(s: &Session) {
     assert!(
         !s.transcript_rows().iter().any(|l| l.starts_with("❯ ")),
@@ -441,6 +443,7 @@ fn nothing_submitted(s: &Session) {
     assert!(s.status().ends_with(";input;"), "{}", s.status());
 }
 
+#[cfg(unix)]
 #[test]
 fn startup_paste_over_4kib_lands_unsubmitted_and_enter_skip_leaves_prompt_empty() {
     let mut s = starting_with_splash("startup 1500\npace manual\nuser never\n");
