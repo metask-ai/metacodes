@@ -749,9 +749,11 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
     let pending = config["pending"].as_array().cloned().unwrap_or_default();
     let disabled = strings(&config, "disabled");
     let problems = config["problems"].as_array().cloned().unwrap_or_default();
+    let config_json = Path::new(state_root).join("config.json");
+    let config_json = config_json.display();
     if servers.is_empty() && pending.is_empty() && problems.is_empty() {
         out.plain(&format!(
-            "MCP servers: (none configured)\n\nmetacodes reads, highest precedence first:\n  {state_root}/config.json  {{\"mcpServers\": {{\"name\": {{\"command\": \"npx\", \"args\": [\"-y\", \"pkg\"]}}}}}}\n  ~/.claude.json (Claude Code user/local), <project>/.mcp.json (needs approval)\n  ~/.codex/config.toml [mcp_servers.<name>] (Codex)"
+            "MCP servers: (none configured)\n\nmetacodes reads, highest precedence first:\n  {config_json}  {{\"mcpServers\": {{\"name\": {{\"command\": \"npx\", \"args\": [\"-y\", \"pkg\"]}}}}}}\n  ~/.claude.json (Claude Code user/local), <project>/.mcp.json (needs approval)\n  ~/.codex/config.toml [mcp_servers.<name>] (Codex)"
         ));
         return out;
     }
@@ -825,8 +827,9 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
             ],
         };
         out.line(line);
-        let log = std::path::Path::new(state_root)
-            .join("logs/mcp")
+        let log = Path::new(state_root)
+            .join("logs")
+            .join("mcp")
             .join(format!("{name}.log"));
         let log = if !state_root.is_empty() && log.is_file() {
             format!("  log: {}", log.display())
@@ -852,7 +855,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s(" "),
                 accented(name),
                 s(format!(
-                    "  awaiting approval (project {}); add \"{name}\" to \"enabledMcpjsonServers\" in {state_root}/config.json",
+                    "  awaiting approval (project {}); add \"{name}\" to \"enabledMcpjsonServers\" in {config_json}",
                     str_of(p, "origin_path")
                 )),
             ]);
@@ -886,8 +889,10 @@ pub fn mcp_not_configured(config: &Value, name: &str, state_root: &str) -> Strin
         if str_of(p, "reason") == "rejected" {
             return format!("'{name}' is rejected by disabledMcpjsonServers.");
         }
+        let config_json = Path::new(state_root).join("config.json");
         return format!(
-            "'{name}' is a project server awaiting approval; add \"{name}\" to \"enabledMcpjsonServers\" in {state_root}/config.json, then reconnect."
+            "'{name}' is a project server awaiting approval; add \"{name}\" to \"enabledMcpjsonServers\" in {}, then reconnect.",
+            config_json.display()
         );
     }
     if strings(config, "disabled").iter().any(|d| d == name) {

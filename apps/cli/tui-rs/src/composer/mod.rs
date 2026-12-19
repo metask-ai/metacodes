@@ -9,6 +9,8 @@ mod text_element;
 #[allow(dead_code, clippy::all)]
 mod textarea;
 
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -25,6 +27,7 @@ use paste_burst::CharDecision;
 use paste_burst::EnterDecision;
 use paste_burst::FlushResult;
 use paste_burst::HeldEnter;
+use paste_burst::NewlineAt;
 use paste_burst::PasteBurst;
 use textarea::TextArea;
 use textarea::TextAreaState;
@@ -63,6 +66,8 @@ pub struct Composer {
     textarea: TextArea,
     state: std::cell::Cell<TextAreaState>,
     paste_burst: PasteBurst,
+    paste_root: Option<PathBuf>,
+    folded: Vec<usize>,
     undo: Vec<Snapshot>,
     last_op: LastOp,
     shell: bool,
@@ -81,6 +86,8 @@ impl Composer {
             textarea: TextArea::new(),
             state: std::cell::Cell::new(TextAreaState::default()),
             paste_burst: PasteBurst::default(),
+            paste_root: None,
+            folded: Vec::new(),
             undo: Vec::new(),
             last_op: LastOp::None,
             shell: false,
@@ -244,13 +251,27 @@ impl Composer {
         self.paste_burst.clear_after_explicit_paste();
     }
 
+    pub fn fold_large_bursts_into(&mut self, root: Option<&Path>) {
+        if self.paste_root.as_deref() != root {
+            self.paste_root = root.map(Path::to_path_buf);
+        }
+    }
+
+    pub fn take_folded(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.folded)
+    }
+
     pub fn flush_paste_burst_if_due(&mut self, now: Instant) -> Flushed {
         if self.paste_burst.held_enter_due(now) {
-            self.paste_burst.drop_held_enter();
-            return match self.release_held_enter() {
-                ComposerAction::Submitted(text) => Flushed::Submitted(text),
-                ComposerAction::None => Flushed::Changed,
-            };
+            match self.paste_burst.settle_held_enter(now) {
+                Some(HeldEnter::Newline) => self.insert_newline(now),
+                _ => {
+                    return match self.release_held_enter() {
+                        ComposerAction::Submitted(text) => Flushed::Submitted(text),
+                        ComposerAction::None => Flushed::Changed,
+                    };
+                }
+            }
         }
         match self.paste_burst.flush_if_due(now) {
             FlushResult::Paste(pasted) => {
@@ -269,7 +290,19 @@ impl Composer {
 
     fn insert_burst(&mut self, pasted: String) {
         let before = self.snapshot();
-        self.insert_paste(pasted);
+        let text = paste::with_line_feeds(pasted);
+        let stored = match &self.paste_root {
+            Some(root) if paste::is_large(&text) => paste::store(root, &text),
+            _ => None,
+        };
+        match stored {
+            Some(placeholder) => {
+                self.folded.extend(paste::placeholder_id(&placeholder));
+                self.textarea.insert_element(&placeholder);
+            }
+            None => self.textarea.insert_str(&text),
+        }
+        self.paste_burst.clear_after_burst_flush();
         self.record(before, false);
     }
 
@@ -297,10 +330,9 @@ impl Composer {
     }
 
     fn insert_newline(&mut self, now: Instant) {
-        if let Some(pending) = self.paste_burst.flush_before_modified_input() {
-            self.insert_burst(pending);
+        if let NewlineAt::Buffer = self.paste_burst.take_newline(now) {
+            return;
         }
-        let _ = self.paste_burst.take_newline(now);
         let before = self.snapshot();
         self.textarea.insert_str("\n");
         self.record(before, false);
