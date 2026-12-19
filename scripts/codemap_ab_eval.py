@@ -15,14 +15,11 @@
 import os
 import sys
 import time
-import glob
-import json
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TTY_DIR = os.path.join(os.path.dirname(HERE), "tests", "tty")
-sys.path.insert(0, TTY_DIR)
-from tty_driver import run  # noqa: E402
+sys.path.insert(0, os.path.join(HERE, "prompt_ab"))
+from harness import first_tool, headless  # noqa: E402
 
 BASELINE = "/tmp/cc-baseline-debug"
 TREATED = "/tmp/cc-treated-debug"
@@ -101,39 +98,10 @@ def make_cwd():
     return d
 
 
-def first_tool(home):
-    """返回该 session 里**第一个被调用**的工具名(模型的首选),没有则 None。
-    transcript.jsonl: 每行 message JSON,blocks 里有 tool_use。按文件+行顺序取最早。"""
-    pat = os.path.join(home, ".metacodes", "projects", "*", "*", "transcript.jsonl")
-    seq = []
-    for path in glob.glob(pat):
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                for ln, line in enumerate(f):
-                    line = line.strip()
-                    if not line or '"tool_use"' not in line:
-                        continue
-                    try:
-                        msg = json.loads(line)
-                    except Exception:
-                        continue
-                    for b in msg.get("blocks", []) or []:
-                        if isinstance(b, dict) and b.get("type") == "tool_use":
-                            seq.append((ln, b.get("name", "?")))
-        except FileNotFoundError:
-            pass
-    if not seq:
-        return None
-    seq.sort(key=lambda t: t[0])
-    return seq[0][1]
-
-
 def run_one(binp, prompt, cwd):
     home = fresh_home()
-    keys = ["sleep:0.8", "type:" + prompt, "key:enter", "sleep:%g" % WAIT_S]
     try:
-        run(binp, keys, base_url=None, env={"HOME": home}, cwd=cwd,
-            per_key_drain=0.04, startup_drain=1.0)
+        headless(binp, prompt, {"HOME": home}, cwd, WAIT_S)
         return first_tool(home)
     finally:
         import shutil

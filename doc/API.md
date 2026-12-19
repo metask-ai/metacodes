@@ -110,6 +110,15 @@ The kernel and the CLI accept `full_access` and `full-access` too, for
 `bypassPermissions`; see
 [AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
 
+An AgentCore Session's `base_url` (Python `base_url=`, Node `baseUrl`,
+`SessionHostConfigV1.base_url`, `set_route`) is the full endpoint and is
+never used to pick the protocol. A `base_url` whose path ends in another
+protocol's endpoint than the one the provider and OpenAI protocol select,
+such as OpenAI Responses with `…/v1/chat/completions`, is refused as
+`INVALID_ARGUMENT` before any request is sent; one without an endpoint path,
+such as `…/v1`, is used as given
+([Provider protocol selection](AGENTCORE_BINARY_ABI.md#provider-protocol-selection)).
+
 Beyond the endpoints and access rules of
 [Web and daemon HTTP surface](#web-and-daemon-http-surface), there is no
 general HTTP service API promise yet. The Web and daemon hosts are product
