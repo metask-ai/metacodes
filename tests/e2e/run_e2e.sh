@@ -15,6 +15,8 @@
 #    record/replay(Stage 7):E2E_RECORD=1 录;replay 用 tests/e2e/replay_e2e.sh。
 
 set -u
+echo "error: the interactive REPL was removed; the harness is being ported to -p" >&2
+exit 3
 E2E_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$E2E_DIR/lib.sh"
 

@@ -160,6 +160,14 @@ the Host a closing notice (`background_host_calls_closing`) before it joins the
 job threads. The wire rules, the notice's thread, and the one exception (a
 rejected notice does not fail `destroy`) are in
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md), the sub-agents section.
+Revision 36 also adds the `request_overrides_unsent` event: before a Run's
+first request, when the set changed, it names the `set_run_policy`
+`request_overrides` (`temperature`, `top_p`, `prompt_cache_key`,
+`parallel_tool_calls`, `response_format`) the Session's route leaves out, with
+the route's `protocol` and a displayable `message`; Anthropic Messages leaves
+out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
+`parallel_tool_calls` among others (the run policy section of
+[doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
 AgentCore ABI revision 36 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
@@ -358,7 +366,7 @@ normative model; the entry points are:
 | `--offer <offer-id>` | pin one exact reproducible route |
 | `--base-url <url>` | validated against the selected profile and route policy before any request URL is built; on an Anthropic Messages route a trailing `/v1` is dropped before `/v1/messages` (`<url>/v1` and `<url>` both send to `<url>/v1/messages`), as it is for a `base_url` in `config.json` |
 | `--openai-protocol <p>`, `METACODES_OPENAI_PROTOCOL` | on a provider whose route is not an OpenAI one (Anthropic Messages, Gemini, Bedrock Converse), moves the start to that provider's OpenAI route, the one of that protocol first, and says so in one line: `note: the OpenAI protocol <p> moves <provider> from its <wire> route to its OpenAI route: <endpoint>`. A provider with no OpenAI route, or a `--channel` or `--offer` that names its other route, exits 2 before any request, saying why. Metask keeps its own rule (Chat Completions at its gateway; `responses` exits 2) |
-| `--response-format <fmt>` | sent on OpenAI Chat Completions and Responses (and as Gemini's `response_mime_type`). Anthropic Messages has no such field: on a Messages route the request goes without it and the session warns once: `warning: --response-format <fmt> is not sent: Anthropic Messages has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).` |
+| `--response-format <fmt>` | sent on OpenAI Chat Completions and Responses (and as Gemini's `response_mime_type`). Anthropic Messages and Bedrock Converse have no such field: on such a route the request goes without it and the session warns once: `warning: --response-format <fmt> is not sent: <Anthropic Messages or Bedrock Converse> has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).` |
 | `--check-providers` | validate the configuration and print every route it produces, then exit; no credential is resolved and no request URL is built |
 | `METACODES_LOGIN_CALLBACK_TIMEOUT_MS` | how long `metacodes login`'s browser sign-in and `metacodes mcp login` wait for the browser to come back (default 600000, ten minutes; `0` waits without a limit); then they exit 1 and store nothing, and `metacodes login` names the device-code sign-in (#722, #740) |
 | `METACODES_STREAM_IDLE_TIMEOUT_MS` | stream liveness, **head phase**: a request whose connection stays open but delivers no byte before the response head for this long (default 120000; 0 disables liveness monitoring entirely) is shut down by the client's monitor and retried as a transient network error. Nothing in a blocked socket read notices an abort flag; this is what turns a silent gateway or proxy into a bounded failure instead of a frozen session. Progress is measured per SSE line, not per parsed event: a tool call's `input_json_delta` frames and unknown events keep the request alive, but keepalive lines (`event: ping`, `data: {"type":"ping"}`, `:` comments) do not — they prove the gateway connection is up, not that the model is producing (2026-09-23: a gateway pinged every 15 s for 55 minutes over an upstream that produced nothing) |
@@ -526,11 +534,15 @@ uses the same session interface with its terminal input queue.
   prompt and `!cmd` submission; `/mode` alone reports the mode in force and
   changes nothing. Web/daemon reach them via `POST /command`
   (queued to the driver thread; result arrives as a `command_result` journal
-  event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`, …) are terminal-rendered; web/daemon report them as unsupported.
-  There is no vim editing mode: `/vim` is not a verb, so web/daemon answer it
-  as an unsupported command (`CommandUnsupported`) and change nothing.
-  `/theme` is answered the same way and saves no theme: the colors of a
-  terminal interface follow its background.
+  event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`, …) are terminal-rendered; web/daemon report them as unsupported (`CommandUnsupported`), and so is a Skill.
+  A line whose name `metacodes-tui` does not register and no Skill has
+  (`/vim`, `/theme`, `/kg`, `/cost`, a typo) goes to the model as typed, as
+  in the TUI: its `command_result` is `ok`, names it, and has the TUI's note
+  as `message` (`/vim is not a registered command or skill, so it was sent as
+  a message.`). A line whose name is not a command name
+  (`/usr/local/bin/tool`) is a plain prompt. There is no vim editing mode, and
+  `/theme` saves no theme: the colors of a terminal interface follow its
+  background.
   `/add-dir` takes an existing directory (a relative path is read from the
   session's working directory) and records its absolute path; a missing path
   or a file is refused with `FileNotFound` or `NotDir`.
@@ -864,40 +876,29 @@ setup has something to add (Apple Terminal, a local VS Code build);
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup
 ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#turning-the-keyboard-protocol-off)).
-The built-in interface (`--zig-tui`) leaves the mouse to the terminal unless
-`<state root>/config.json` says `"mouse": true` (a missing key, `false` or a
-value that is not a boolean leaves it there). With it, on macOS and Linux the
-TUI reports the mouse (`ESC[?1002h`, `ESC[?1006h`) while it reads keys, so
-dragging with the left button copies the text under the drag when the button
-is released: the TUI sends it as OSC 52 and, in a local session on macOS,
-also to `pbcopy`. The prompt then shows, right-aligned above the input box,
+The terminal interface (`metacodes-tui`) draws on the alternate screen and
+reports the mouse unless `<state root>/config.json` says `"mouse": false`,
+`METACODES_NO_MOUSE` is set (any value) or it runs inside GNU screen: the
+wheel scrolls the conversation and dragging with the left button copies the
+text under the drag when the button is released. It sends the text as OSC 52
+and, in a local session on macOS, also to `pbcopy`, then shows
 `✓ Copied <n> chars` in the accent color when `pbcopy` took it (in a local
-Windows session `metacodes-tui` shows it whenever it puts the text in the
-Windows clipboard: a mouse drag, or Ctrl+Y on a login link),
+Windows session whenever it puts the text in the Windows clipboard: a mouse
+drag, or Ctrl+Y on a login link),
 `✓ Sent <n> chars to the terminal's clipboard` when OSC 52 was the only
 way, and, inside a tmux whose `set-clipboard` is not `on` (asked once at
 start with `tmux show-options -sv set-clipboard`), `! tmux did not pass it
 on: set-clipboard on` in the warning color. `<n>` counts characters with
 thousands separators (`1 char`, `2,207 chars`); the monochrome theme writes
-`+` for `✓`. `METACODES_NO_MOUSE` (any value) keeps mouse reporting
-and drag-to-copy off even then, and GNU screen never gets them. The TUI
-keeps a copy of the text it printed and asks the terminal for the cursor
-position (`ESC[6n`) to place it on the screen.
-Text that other programs printed may not match what the drag covered. While
-the mouse is reported, the wheel no longer scrolls the terminal's scrollback
-and the terminal's own selection needs its modifier key (Shift in most
-terminals, Option in iTerm2). Linux needs a terminal that accepts OSC 52.
-On Windows the built-in interface keeps the terminal's own selection.
-The default interface (`metacodes-tui`) draws on the alternate screen and
-reports the mouse unless `"mouse"` is `false`, `METACODES_NO_MOUSE` is set
-or it runs inside GNU screen: the wheel scrolls the conversation and a
-left-button drag copies. On Windows it does so through the console input
-mode (`ENABLE_MOUSE_INPUT` on, `ENABLE_QUICK_EDIT_MODE` off while it owns
-the console, the original mode back when it lends the console or ends), and
-a drag also copies to the Windows clipboard and, in a local session, a
-right-click pastes the Windows clipboard's text into the prompt as one
-paste; Windows Terminal selects for itself with Shift held
-([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-default-interface)).
+`+` for `✓`. While the mouse is reported, the terminal's own selection needs
+its modifier key (Shift in most terminals, Option in iTerm2). Linux needs a
+terminal that accepts OSC 52. On Windows it reports the mouse through the
+console input mode (`ENABLE_MOUSE_INPUT` on, `ENABLE_QUICK_EDIT_MODE` off
+while it owns the console, the original mode back when it lends the console
+or ends), and a drag also copies to the Windows clipboard and, in a local
+session, a right-click pastes the Windows clipboard's text into the prompt
+as one paste; Windows Terminal selects for itself with Shift held
+([TERMINAL_SETUP.md](TERMINAL_SETUP.md#on-windows)).
 `metacodes mcp add <name> <url> [--type http|sse] [--header <name>=<value>]... [--force] [--no-check]`,
 `metacodes mcp add <name> [--env <name>=<value>]... [--force] [--no-check] -- <command> [<arg>...]`
 and `metacodes mcp add-json <name> '<json>'` write a server into `mcpServers`
@@ -1015,31 +1016,68 @@ removable by running uninstall again), and 2 means a usage error.
   same arguments, the command name in `METACODES_INVOKED_COMMAND` and the
   newline key in `METACODES_TUI_NEWLINE` (what `metacodes terminal-setup
   --newline-state` prints; a value the variable already held is replaced).
-  `--zig-tui` (any position), `METACODES_TUI=zig` or a key passed on
-  `METACODES_API_KEY_FD` (which only the built-in interface reads) keeps the
-  built-in interface. On Windows `metacodes` gives the console its code page
-  back before the hand-over. `metacodes-tui --resume <id>` takes an id or id
-  prefix of a stored session of the working directory, by the rule
-  `metacodes --resume` uses (a prefix several sessions start with takes the newest), and stops with `error: no session matching
-  '<id>' in <dir> (/resume lists them)` when none matches. An argument `metacodes-tui` does not take (`--harnessmm`,
-  `--rsi`, `--plugin-dir`, `--verifier`, ...) hands the session
-  back: it prints `note: metacodes-tui does not take '<argument>'; using the
-  built-in interface` and starts the `metacodes` beside it with the same
-  arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` and
-  `METACODES_NO_TERMINAL_SETUP_OFFER=1` when `metacodes` handed it over,
-  which already offered the update and asked about terminal setup), whose
-  exit code it exits with. `METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR`
-  and `METACODES_LONG_HORIZON_ARM`, which only the built-in interface reads,
-  hand the session back the same way when set (even to an empty value), with
-  `note: metacodes-tui does not read <name>; using the built-in interface`.
+  On Windows `metacodes` gives the console its code page back before the
+  hand-over. An interactive start exits 2 instead when `metacodes-tui` is
+  missing beside `metacodes` (`error: an interactive session runs in <path>,
+  which is missing`, with a `Fix:` line that names reinstalling and
+  `scripts/install.sh --dev`) or cannot start (`error: cannot start <path>:
+  <reason>`); `-p`, `-`, `--resume-response`, `serve` and the subcommands do
+  not need it. The built-in interface was removed: `--zig-tui` (any
+  position, any mode) and, for an interactive start, `METACODES_TUI=zig`
+  exit 2 with an `error:` line and a `Fix:` line that names what to drop. An
+  interactive start also exits 2 before the hand-over, with `error: <flag>
+  is not taken by an interactive session; pass -p/--print to run headless`,
+  for a flag only a headless run, `serve` or a teammate takes:
+  `--prompt-cache-key`, `--parallel-tool-calls`, `--response-format`,
+  `--plugin-dir`, `--session`, `--record`, `--agent-teams`,
+  `--teammate-mode` and the evaluation and harness gates (`--harnessmm`,
+  `--no-harnessmm`, `--rsi`, `--no-rsi`, `--rsi-policy`,
+  `--delivery-cadence*`, `--no-progress-updates`,
+  `--progress-updates-observe`, `--host-check`, `--check-gate*`,
+  `--learning-turn*`, `--verifier*`, `--test-integrity*`). `--team-name`,
+  `--parent-session-id`, `--teammate-lease-id` and `--teammate-cwd` without
+  `--agent-name` exit 2 in every mode. `metacodes-tui --resume <id>` takes
+  an id or id prefix of a stored session of the working directory, by the
+  rule `metacodes --resume` uses (a prefix several sessions start with
+  takes the newest), and stops with `error: no session matching '<id>' in
+  <dir> (/resume lists them)` when none matches. `metacodes-tui` exits 2
+  on an argument it does not take (`error: unknown flag '<argument>' (use
+  --help to list supported flags)`), on an argument that is not UTF-8, and
+  when `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` or
+  `METACODES_LONG_HORIZON_ARM` is set (even to an empty value), with
+  `error: an interactive session does not read <name>; unset it, or pass
+  -p/--print to run headless`; it starts nothing else.
+  `metacodes-tui` takes `--openai-protocol` (`chat`, `chat_completions` or
+  `responses`), `METACODES_OPENAI_PROTOCOL`, `--auth-precedence`
+  (`api-key-first` or `oauth-first`, also spelled with `_`) and
+  `METACODES_AUTH_PRECEDENCE` itself, by the rules `metacodes -p`
+  follows: a flag wins over its variable, which applies
+  only when the flag is not given; a `METACODES_OPENAI_PROTOCOL` outside
+  those three words (an empty one included) exits 2 with `error: invalid
+  METACODES_OPENAI_PROTOCOL '<value>'` even next to the flag; and a
+  `METACODES_AUTH_PRECEDENCE` outside its words is ignored. On a route on an
+  OpenAI wire or on Metask, the route the provider lists for the model on
+  that wire is taken when there is one, otherwise the route's endpoint moves
+  to `/chat/completions` or `/responses` (Metask: `<gateway
+  origin>/v1/chat/completions`). On a route that speaks another wire
+  (Anthropic Messages, Gemini, Bedrock Converse) it moves to the provider's
+  OpenAI route, the one of that protocol first, and shows `the OpenAI
+  protocol <p> moves <provider> from its <wire> route to its OpenAI route:
+  <endpoint>` at the start; a provider with no OpenAI route, or a
+  `--channel` or `--offer` that names its other route, exits 2 before any
+  request with the reason `metacodes -p` gives. Metask with `responses`
+  exits 2 with `error: Metask exposes the OpenAI chat/completions route, not
+  Responses API`. `oauth-first` puts a stored Metask sign-in, or the OAuth
+  token in `auth.json`, before a Metask key from the shell or `.env`; both
+  settings stay for the session, and a `/model` switch takes the protocol of
+  the route it switches to.
   A missing or bad value for an argument it takes is refused with exit 2
-  (`error: missing value for <flag>`), before any hand-back, and so is an
-  unknown argument or one of those variables when no `metacodes` sits beside
-  it. When its input is a pipe, `TERM` is `dumb`, or the full screen cannot
+  (`error: missing value for <flag>`) before those variables are looked at.
+  When its input is a pipe, `TERM` is `dumb`, or the full screen cannot
   start (a Windows console without VT processing, for example),
   `metacodes-tui` answers permission requests and questions from the file
   `METACODES_ANSWERS` names,
-  one answer per non-empty line, in order, as the built-in REPL does: an
+  one answer per non-empty line, in order: an
   answer that starts with `y` or `a` (either case) allows once and any other
   denies, writing `[Permission] <tool>: queued answer '<answer>' -> allowed`
   (or `denied`) to stderr; a question takes an option number, comma-separated
@@ -1988,9 +2026,7 @@ keeps the mode in force. The AgentCore C ABI's default is unchanged:
 
 Shift+Tab cycles `default` → `acceptEdits` → `bypassPermissions` → `default`
 in the Rust TUI and the Zig runtime, skipping `bypassPermissions` when the
-settings disable it. The built-in Zig interface (`--zig-tui`) keeps its
-two-state Shift+Tab (`default` ↔ `acceptEdits`) for now: it is frozen and is
-being retired, and it does not reach `bypassPermissions` by Shift+Tab.
+settings disable it.
 
 The Rust TUI names the modes `default`, `accept edits`, `full access`
 (`bypassPermissions`), `auto` and `allow rules only` (`dontAsk`) in its
@@ -2021,14 +2057,24 @@ owns the terminal.
 
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare ASCII case-insensitively, so `.ENV`,
-`.git\config` and `.GIT/config` are `.env` and `.git/config`; a segment's
+`.git\config` and `.GIT/config` are `.env` and `.git/config`; the letters a
+case-insensitive volume such as macOS's default APFS reads as ASCII letters
+compare as those letters too (`ß` and `ẞ` as `ss`, `ſ` as `s`, the Kelvin
+sign as `k`, the ligatures `ﬀ` `ﬁ` `ﬂ` `ﬃ` `ﬄ` `ﬅ` `ﬆ` as the letters they
+join), so `.proﬁle` and `.ßh/authorized_keys` are `.profile` and
+`.ssh/authorized_keys` even before the file exists; a segment's
 trailing dots and spaces and an NTFS stream suffix (`:name`) are ignored, and
 `.docker/config.json` and `.kube/config` match the path's last two segments.
 The check reads the path the tool opens (Write's `file_path` or `path`, Edit's
 `file_path`, NotebookEdit's `notebook_path`, trimmed, `~`-expanded and resolved
 against the working directory) and the physical path its longest existing
 prefix resolves to, so a symbolic link or a Windows short name into `.git`
-asks too; when no physical path can be worked out, the write asks.
+asks too; when no physical path can be worked out, the write asks. A Write,
+Edit or NotebookEdit through a symbolic link whose target does not exist, as
+the file or as a directory on its path, is denied in every mode. ApplyPatch
+runs the same check on every file a patch adds, updates or deletes and on the
+source of a move, and refuses the whole patch when one of them is protected or
+reached through such a link.
 
 The `acceptEdits` working-directory check and the `permissions.deny`,
 `permissions.ask` and `permissions.allow` path rules (`Read(...)`, `Edit(...)`,
@@ -2772,7 +2818,8 @@ provider's context-window refusal and checkpoint capacity each compact the
 Conversation at a safe boundary and the same Run continues; the summary
 request is budgeted and the replacement commits only if the checkpoint fits —
 the `auto_compact` event and its `cause`), the structured reason a Run stopped
-with `STOP_API_ERROR` (the `model_error` event), each request's own re-issue
+with `STOP_API_ERROR` (the `model_error` event), the request overrides a
+route leaves out (the `request_overrides_unsent` event), each request's own re-issue
 after a stream that broke off without an answer and before any tool call
 started (#461), and the Host-granted stream retry budget beyond it
 (`RunOptionsV1.stream_retry_budget`: a Run re-issues such a request further

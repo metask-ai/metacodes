@@ -14,10 +14,11 @@ drives the real binary with a scripted loopback provider and checks two things:
    of WINDOW samples, so a transient (a worker thread whose stack is committed
    at the moment of one sample) cannot pass for growth, while a leak, which
    only grows, still shows.
-2. hygiene: a REPL session with tool turns, a forced auto-compaction and slash
-   commands exits 0 with no panic and, on a Debug binary, no DebugAllocator
-   leak or invalid-free report (the REPL path returns from `main`, so the
-   allocator checks run at exit).
+2. hygiene: three print-mode runs (`-p`) on one `--session`, with tool turns
+   and the forced auto-compaction settings, each exit 0 with no panic, invalid free or
+   double free on stderr. `-p` ends through exitProcess, so the Debug
+   allocator's leak report does not run here; the component and unit suites
+   check leaks under `testing.allocator`.
 
 usage: session_memory_smoke.py --binary zig-out/bin/metacodes
 """
@@ -218,8 +219,11 @@ def hygiene_check(binary: Path) -> List[str]:
         ("TaskList", {}),
     ]
 
+    summaries = []
+
     def respond(n: int, request: Dict) -> bytes:
         if not request.get("tools"):
+            summaries.append(n)
             return _final_sse(n, "SUMMARY: smoke/a.txt was written, read and edited.")
         messages = request.get("messages", [])
         steps = 0
@@ -237,24 +241,27 @@ def hygiene_check(binary: Path) -> List[str]:
         return _final_sse(n, "turn finished")
 
     provider = Provider(respond)
+    session = os.urandom(12).hex()
+    runs = []
     try:
-        with tempfile.TemporaryDirectory(prefix="metacodes-memory-smoke-repl-") as directory:
-            completed = _run(
-                binary, provider, Path(directory), [],
-                "first turn\n/cost\nsecond turn\n/clear\nthird turn\n/exit\n",
-                {"METACODES_FORCE_COMPACT_AT": "20000", "METACODES_FORCE_COMPACT_KEEP": "4"},
-            )
+        with tempfile.TemporaryDirectory(prefix="metacodes-memory-smoke-print-") as directory:
+            for prompt in ("first turn", "second turn", "third turn"):
+                runs.append(_run(
+                    binary, provider, Path(directory), ["--session", session, "-p", prompt], None,
+                    {"METACODES_FORCE_COMPACT_AT": "20000", "METACODES_FORCE_COMPACT_KEEP": "4"},
+                ))
     finally:
         provider.close()
-    stderr = completed.stderr.decode("utf-8", "replace")
     problems = []
-    if completed.returncode != 0 or provider.error:
-        problems.append(f"REPL session exited {completed.returncode} ({provider.error})")
-    crash = CRASH.search(stderr)
-    if crash:
-        start = max(0, crash.start() - 200)
-        problems.append(f"REPL session reported {crash.group(0)!r}: {stderr[start:start + 1200]}")
-    print(f"hygiene: REPL exit {completed.returncode}, {provider.requests} requests")
+    for completed in runs:
+        stderr = completed.stderr.decode("utf-8", "replace")
+        if completed.returncode != 0 or provider.error:
+            problems.append(f"print session exited {completed.returncode} ({provider.error})")
+        crash = CRASH.search(stderr)
+        if crash:
+            start = max(0, crash.start() - 200)
+            problems.append(f"print session reported {crash.group(0)!r}: {stderr[start:start + 1200]}")
+    print(f"hygiene: print exits {[completed.returncode for completed in runs]}, {provider.requests} requests, {len(summaries)} compactions")
     return problems
 
 

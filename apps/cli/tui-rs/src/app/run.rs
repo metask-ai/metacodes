@@ -119,10 +119,15 @@ where
         }
         policy => policy,
     };
+    let titles_enabled = title::enabled(
+        io::stdout().is_terminal(),
+        std::env::var_os(title::DISABLE_ENV).is_some(),
+    );
     let mut guard = match TermGuard::enter(TermOptions {
         keyboard,
         probe_background: wants_background_probe(variant, cap, no_probe),
         mouse: mouse_wanted,
+        title: titles_enabled,
     }) {
         Ok(guard) => guard,
         Err(_) => {
@@ -237,10 +242,7 @@ where
     }
 
     let mut titles = Titles {
-        enabled: title::enabled(
-            io::stdout().is_terminal(),
-            std::env::var_os(title::DISABLE_ENV).is_some(),
-        ),
+        enabled: titles_enabled,
         dir: title::dir_label(&state.info.cwd).to_string(),
         last: None,
     };
@@ -296,15 +298,22 @@ where
                 Round::Open => {}
             }
             if crate::term::take_continued() {
-                guard.reconcile()?;
+                if guard.reconcile()? {
+                    titles.write(&mut terminal, title::SAVE)?;
+                }
                 titles.forget();
                 pending.dirty = true;
                 pending.urgent = true;
                 pending.clear = true;
             }
             for job in std::mem::take(&mut pending.jobs) {
+                let suspends = matches!(job, Effect::Suspend);
+                if suspends {
+                    titles.write(&mut terminal, title::RESTORE)?;
+                }
                 let event = run_terminal_job(&job, &mut terminal, &guard, &marks, &term_env)?;
-                if matches!(job, Effect::Suspend) {
+                if suspends {
+                    titles.write(&mut terminal, title::SAVE)?;
                     titles.forget();
                     pending.dirty = true;
                     pending.urgent = true;
@@ -1164,7 +1173,10 @@ pub fn translate(
 ) -> Option<Event> {
     use crossterm::event::Event as Ce;
     match ev {
-        Ce::Key(key) => Some(Event::Key(key)),
+        Ce::Key(key) => Some(Event::Key(crate::term::input::erase_key(
+            key,
+            crate::term::erase(),
+        ))),
         Ce::Paste(text) => Some(Event::Paste(text)),
         Ce::Resize(w, h) => {
             let (w, h) = window()

@@ -220,6 +220,10 @@ impl Env {
         self.vars.contains_key(&self.key(name))
     }
 
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.vars.get(&self.key(name)).map(Secret::expose)
+    }
+
     pub fn non_empty(&self, name: &str) -> Option<&str> {
         self.vars
             .get(&self.key(name))
@@ -348,6 +352,23 @@ pub struct Credentials {
     local: dotenv::Loaded,
     flag_key: Option<Secret>,
     flag_owner: Option<String>,
+    precedence: Option<AuthPrecedence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthPrecedence {
+    ApiKeyFirst,
+    OAuthFirst,
+}
+
+impl AuthPrecedence {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "api-key-first" | "api_key_first" => Some(AuthPrecedence::ApiKeyFirst),
+            "oauth-first" | "oauth_first" => Some(AuthPrecedence::OAuthFirst),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for Credentials {
@@ -415,7 +436,12 @@ impl Credentials {
             local,
             flag_key: flag_key.filter(|k| !k.is_empty()),
             flag_owner: Some(METASK_PROVIDER.to_string()),
+            precedence: None,
         }
+    }
+
+    pub fn prefer(&mut self, precedence: Option<AuthPrecedence>) {
+        self.precedence = precedence;
     }
 
     pub fn own_flag_key(&mut self, provider: Option<String>) {
@@ -456,10 +482,12 @@ impl Credentials {
     }
 
     pub fn api_key_first(&self) -> bool {
-        !matches!(
-            self.env.non_empty(AUTH_PRECEDENCE_ENV),
-            Some("oauth-first" | "oauth_first")
-        )
+        let precedence = self.precedence.or_else(|| {
+            self.env
+                .non_empty(AUTH_PRECEDENCE_ENV)
+                .and_then(AuthPrecedence::parse)
+        });
+        precedence != Some(AuthPrecedence::OAuthFirst)
     }
 
     pub fn setting(&self, name: &str) -> Option<String> {
@@ -583,6 +611,14 @@ impl Credentials {
             return Some(Found {
                 key: key.clone(),
                 origin: Origin::Flag,
+            });
+        }
+        if !self.api_key_first()
+            && let Some(key) = self.auth_file().oauth_access
+        {
+            return Some(Found {
+                key,
+                origin: Origin::Metask,
             });
         }
         if let Some(value) = self.env.non_empty(METASK_API_KEY_ENV) {

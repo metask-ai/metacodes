@@ -1225,6 +1225,18 @@ fn picker_keymap_routes_letters_and_modifiers_and_editing_chords() {
     )));
     assert_eq!(d.state.picker.as_ref().unwrap().filter, "");
 
+    d.event(Event::Paste("ab cd".into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Backspace,
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "ab ");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('w'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "");
+
     d.event(Event::Paste("anthropic/claude-4.6".into()));
     d.event(Event::Key(KeyEvent::new(
         KeyCode::Char('w'),

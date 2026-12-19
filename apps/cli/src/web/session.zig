@@ -624,6 +624,16 @@ pub const WebAbi = struct {
         log.warn("skill", "the session keeps its earlier Skills: the changed ones were not bound ({s})", .{if (reason.len > 0) reason.text() else "refused"});
     }
 
+    fn invocableSkill(self: *WebAbi, name: []const u8) bool {
+        self.followSkills();
+        const update = self.updates.poll_skills(self.updates.ctx, true) orelse return false;
+        const kernel = kernel_runtime.started() orelse return false;
+        const catalog = session_open.resolveSkills(update.skills, self.gpa, kernel, self.session.workspace_root, update.home) catch return false;
+        defer catalog.destroy(self.gpa);
+        const skill = catalog.find(name) orelse return false;
+        return skill.user_invocable;
+    }
+
     fn follow(self: *WebAbi) abi_session.Error!void {
         const routing = self.updates.refresh_route(self.updates.ctx);
         if (routing.refresh_error) |err| log.warn("web", "the provider credential was not refreshed ({s}); continuing with the current one", .{@errorName(err)});
@@ -804,7 +814,15 @@ pub fn startAbiSubmission(abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allo
 
 pub fn execAbiCommand(abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, cmd: []const u8, batch: *CommandBatch) void {
     const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
-    const intent = session_service_mod.service_intent.parse(trimmed);
+    const service_intent = session_service_mod.service_intent;
+    if (service_intent.unregistered(trimmed)) |line| switch (line) {
+        .text => return queuePrompt(wb, web_alloc, trimmed, batch, "prompt", "queued for run"),
+        .name => |name| if (!abi.invocableSkill(name)) {
+            var note_buffer: [256]u8 = undefined;
+            return queuePrompt(wb, web_alloc, trimmed, batch, name, service_intent.unregisteredNote(&note_buffer, name));
+        },
+    };
+    const intent = service_intent.parse(trimmed);
     switch (intent) {
         .shell => |command| if (command.len > 0) {
             batch.appendInputs(abi.session, web_alloc) catch |err| {
@@ -824,21 +842,7 @@ pub fn execAbiCommand(abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocato
             journalShellResult(wb, web_alloc, command, parsed.value.result);
             return;
         },
-        .prompt => {
-            const input = web_alloc.dupe(u8, trimmed) catch {
-                wb.journalHost(.{ .command_result = .{ .command = "prompt", .ok = false, .error_name = "OutOfMemory" } });
-                return;
-            };
-            batch.inputs.append(web_alloc, input) catch {
-                web_alloc.free(input);
-                wb.journalHost(.{ .command_result = .{ .command = "prompt", .ok = false, .error_name = "OutOfMemory" } });
-                return;
-            };
-            batch.run_planned = true;
-            batch.addEcho(web_alloc, trimmed, null);
-            wb.journalHost(.{ .command_result = .{ .command = "prompt", .ok = true, .message = "queued for run" } });
-            return;
-        },
+        .prompt => return queuePrompt(wb, web_alloc, trimmed, batch, "prompt", "queued for run"),
         .command => |command| {
             if (std.mem.eql(u8, command.verb, "mode")) {
                 const svc = &abi.service;
@@ -911,6 +915,21 @@ pub fn execAbiCommand(abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocato
     }
     execConfigCommand(&abi.service, web_alloc, wb, trimmed, intent);
     abi.follow() catch |err| log.err("web", "the ABI session did not follow {s}: {s}: {s}", .{ trimmed, @errorName(err), abi.session.lastRefusal() });
+}
+
+fn queuePrompt(wb: *WebBackend, web_alloc: std.mem.Allocator, text: []const u8, batch: *CommandBatch, command: []const u8, message: []const u8) void {
+    const input = web_alloc.dupe(u8, text) catch {
+        wb.journalHost(.{ .command_result = .{ .command = command, .ok = false, .error_name = "OutOfMemory" } });
+        return;
+    };
+    batch.inputs.append(web_alloc, input) catch {
+        web_alloc.free(input);
+        wb.journalHost(.{ .command_result = .{ .command = command, .ok = false, .error_name = "OutOfMemory" } });
+        return;
+    };
+    batch.run_planned = true;
+    batch.addEcho(web_alloc, text, null);
+    wb.journalHost(.{ .command_result = .{ .command = command, .ok = true, .message = message } });
 }
 
 fn nonEmpty(text: []const u8) ?[]const u8 {
