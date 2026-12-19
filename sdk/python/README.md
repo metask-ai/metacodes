@@ -157,6 +157,13 @@ that showed output the run tells you what to take back: the attempt's
 `{"index", "turn", "group", "bytes"}` names the thinking shown while that
 segment was open, and a `retry_notice` follows before a short wait.
 
+`session.set_run_policy({"request_overrides": {...}})` sets `temperature`,
+`top_p`, `prompt_cache_key`, `parallel_tool_calls` and `response_format`. Those
+the Session's route leaves out (Anthropic Messages takes none of them) are named
+once, before the next run's first request, in a `request_overrides_unsent`
+event `{"fields", "protocol", "message"}`; it comes again only when that set
+changes. Event tags this package does not know reach `on_event` unchanged.
+
 `session.close()`, and leaving a `with` block, aborts a run that is still going
 and waits for it first. That includes a `stream()` the loop stopped early with
 `break`. A background sub-agent's Host tool call can still be running after its

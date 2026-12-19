@@ -211,6 +211,44 @@ print(json.dumps(requests))
         # The prompt reached the provider as the user's message.
         self.assertIn("say hello", str(provider.requests[0]["messages"]))
 
+    def test_request_overrides_a_messages_route_cannot_carry_are_named_once_before_the_request(self) -> None:
+        events = []
+        with MockProvider([("text", "one"), ("text", "two")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                session.set_run_policy({"request_overrides": {"temperature": 0.5, "response_format": "json_object"}})
+                first = session.run("first", on_event=events.append)
+                session.run("second", on_event=events.append)
+        unsent = [event["request_overrides_unsent"] for event in events if "request_overrides_unsent" in event]
+        self.assertEqual(
+            unsent,
+            [
+                {
+                    "fields": ["temperature", "response_format"],
+                    "protocol": "anthropic_messages",
+                    "message": "Not sent on Anthropic Messages: temperature, response_format.",
+                }
+            ],
+        )
+        self.assertEqual(first.text, "one")
+        self.assertEqual(len(provider.requests), 2)
+        for request in provider.requests:
+            self.assertNotIn("temperature", request)
+            self.assertNotIn("response_format", request)
+
+    def test_an_event_tag_this_package_does_not_know_reaches_listeners_and_changes_nothing(self) -> None:
+        seen = []
+        future = {"future_event": {"answer": 42}}
+        with MockProvider([("text", "after")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider, on_event=seen.append)
+                arena = _native.ViewArena()
+                self.assertEqual(session._dispatch_event(arena.view(json.dumps(future)), False), _native.EVENT_CONTINUE)
+                result = session.run("go")
+        self.assertEqual(seen[0], future)
+        self.assertEqual(result.text, "after")
+        self.assertEqual(result.stop_reason, "end_turn")
+
     def test_state_initialization_imports_usage_and_rejects_invalid_goal_without_consuming_the_id(self):
         goal = {"id": "0123456789abcdef01234567", "objective": "imported goal", "status": "active",
                 "token_budget": None, "tokens_used": 10, "time_used_ms": 42, "created_at_ms": 1, "updated_at_ms": 2}

@@ -192,6 +192,12 @@ its terminal `run_state`: category, the upstream's code and type passed through
 verbatim, a redacted displayable message, HTTP status, request id and retry
 guidance (`unknown` when it cannot be determined). The SDKs do not interpret the
 code; deciding "ask for funds" or "reauthenticate" from it is the Host's.
+A Run whose Session's route leaves out some of the `set_run_policy`
+`request_overrides` (Anthropic Messages takes none of `temperature`, `top_p`,
+`prompt_cache_key`, `parallel_tool_calls` and `response_format`; Bedrock
+Converse has no `response_format`) delivers one `request_overrides_unsent`
+event, `{"fields","protocol","message"}`, before its first request, and only
+when that set changed since the Session last reported it.
 Every model request is sent once more by itself when its stream broke off
 without an answer (a stall, a dropped connection, a stream that ended before
 its stop reason) and no tool call had started (#461);

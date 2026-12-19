@@ -1235,9 +1235,13 @@ const printLocalConfigHint = configuration.printLocalConfigHint;
 const joinNotices = configuration.joinNotices;
 
 fn responseFormatNotice(allocator: std.mem.Allocator, config: types.Config) !?[]const u8 {
-    if (config.provider_kind != .anthropic) return null;
+    const wire: []const u8 = switch (config.provider_kind) {
+        .anthropic => "Anthropic Messages",
+        .bedrock => "Bedrock Converse",
+        .openai, .gemini => return null,
+    };
     const format = config.response_format orelse return null;
-    return try std.fmt.allocPrint(allocator, "--response-format {s} is not sent: Anthropic Messages has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).", .{format});
+    return try std.fmt.allocPrint(allocator, "--response-format {s} is not sent: {s} has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).", .{ format, wire });
 }
 const unchosenLocalNotice = configuration.unchosenLocalNotice;
 
