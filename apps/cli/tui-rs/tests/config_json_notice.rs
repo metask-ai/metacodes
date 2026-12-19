@@ -138,11 +138,14 @@ fn a_saved_mono_theme_is_named_once_with_the_ways_to_turn_colors_off() {
 
 #[test]
 fn a_saved_theme_and_permission_mode_are_each_named_once() {
-    let s = start(
+    let mut s = start(
         Some(r#"{"model":"m","theme":"light","permission_mode":"dontAsk"}"#),
         &[],
         &[],
     );
+    s.wait_to_show("both whole notices", (1, 1), |s| {
+        (ending_with(s, THEME_IGNORED), ending_with(s, IGNORED))
+    });
     assert_eq!(count(&s, THEME_IGNORED), 1, "{}", s.dump());
     assert_eq!(count(&s, IGNORED), 1, "{}", s.dump());
 }
