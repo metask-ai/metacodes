@@ -1084,6 +1084,7 @@ pub fn applyStartupOutcome(
             if (config.provider_profile == null) {
                 config.provider_profile = config.resolved_provider_id;
             }
+            alignOpenAiEndpoint(config, allocator);
             // Setup/doctor visibility: the selected region, protocol, and
             // endpoint are shown before any request is sent. The endpoint is a
             // channel base URL and carries no credential; the credential itself
@@ -1097,7 +1098,7 @@ pub fn applyStartupOutcome(
                     route.protocol_id,
                     route.region orelse "-",
                     route.request_model_id,
-                    route.endpoint_url,
+                    config.base_url orelse route.endpoint_url,
                     &rendered,
                 },
             );
@@ -1110,7 +1111,7 @@ pub fn applyStartupOutcome(
                         route.protocol_id,
                         route.region orelse "-",
                         route.request_model_id,
-                        route.endpoint_url,
+                        config.base_url orelse route.endpoint_url,
                         &rendered,
                     },
                 );
@@ -1123,6 +1124,31 @@ pub fn applyStartupOutcome(
             if (route.plan) |value| allocator.free(value);
         },
     }
+}
+
+pub fn alignOpenAiEndpoint(config: *types.Config, allocator: std.mem.Allocator) void {
+    if (!config.openai_protocol_explicit or config.provider_kind != .openai) return;
+    const provider = config.resolved_provider_id orelse return;
+    if (std.ascii.eqlIgnoreCase(provider, "metask")) return;
+    const endpoint = config.base_url orelse return;
+    const aligned = openAiWireEndpoint(allocator, endpoint, config.openai_protocol) catch {
+        std.debug.print("error: out of memory while resolving the provider route\n", .{});
+        platform_term.exitProcess(2);
+    };
+    config.base_url = aligned orelse return;
+}
+
+fn openAiWireEndpoint(allocator: std.mem.Allocator, endpoint: []const u8, protocol: types.OpenAIProtocol) !?[]const u8 {
+    const url = std.mem.trimEnd(u8, endpoint, "/");
+    const path: []const u8 = switch (protocol) {
+        .chat_completions => "/chat/completions",
+        .responses => "/responses",
+    };
+    if (std.mem.endsWith(u8, url, path)) return null;
+    for ([_][]const u8{ "/chat/completions", "/responses" }) |suffix| {
+        if (std.mem.endsWith(u8, url, suffix)) return try std.fmt.allocPrint(allocator, "{s}{s}", .{ url[0 .. url.len - suffix.len], path });
+    }
+    return null;
 }
 
 pub fn inferProviderKind(model: []const u8) types.ProviderKind {
