@@ -70,11 +70,15 @@ pub fn loadConfigFromEnv() ConfigLoad {
         test_paths.projectKernelPathEnv(&stack_buf)
     else
         test_paths.projectKernelPathEnv(&.{});
-    const raw_hash = std.c.getenv("METACODES_PROJECT_KERNEL_SHA256");
-    if (raw_path == null and raw_hash == null) return .missing;
-    if (raw_path == null or raw_hash == null) return .invalid;
-    const expected = parseLowerHex64(std.mem.span(raw_hash.?)) orelse return .invalid;
-    if (!std.fs.path.isAbsolute(raw_path.?)) return .invalid;
+    var hash_buf: [256]u8 = undefined;
+    const hash = switch (test_paths.envRaw("METACODES_PROJECT_KERNEL_SHA256", &hash_buf)) {
+        .unset => if (raw_path == null) return .missing else return .invalid,
+        .empty, .too_long => return .invalid,
+        .value => |v| v,
+    };
+    if (raw_path == null) return .invalid;
+    if (raw_path.?.len == 0 or !std.fs.path.isAbsolute(raw_path.?)) return .invalid;
+    const expected = parseLowerHex64(hash) orelse return .invalid;
     const timeout_ms = timeoutMsFromEnv() orelse return .invalid;
     const path = if (builtin.os.tag == .windows)
         env_path_cache.intern(std.heap.page_allocator, raw_path.?) catch return .invalid
@@ -93,15 +97,20 @@ pub fn loadConfigFromEnv() ConfigLoad {
 /// 100..30_000. Every configuration path (environment pair or adjacent pin)
 /// fails closed on null, and `core/doctor.zig` reports that refusal the same way.
 pub fn timeoutMsFromEnv() ?u64 {
-    const raw = std.c.getenv("METACODES_PROJECT_KERNEL_TIMEOUT_MS") orelse return 5_000;
-    const parsed = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return null;
+    var timeout_buf: [64]u8 = undefined;
+    const raw = switch (test_paths.envRaw("METACODES_PROJECT_KERNEL_TIMEOUT_MS", &timeout_buf)) {
+        .unset => return 5_000,
+        .empty, .too_long => return null,
+        .value => |v| v,
+    };
+    const parsed = std.fmt.parseInt(u64, raw, 10) catch return null;
     if (parsed < 100 or parsed > 30_000) return null;
     return parsed;
 }
 
 pub fn loadConfig() ConfigLoad {
     const path_set = test_paths.envIsSet("METACODES_PROJECT_KERNEL_PATH");
-    const hash_set = std.c.getenv("METACODES_PROJECT_KERNEL_SHA256") != null;
+    const hash_set = test_paths.envIsPresent("METACODES_PROJECT_KERNEL_SHA256");
     if (path_set or hash_set) return loadConfigFromEnv();
     const expected_raw = build_options.project_kernel_expected_sha256 orelse return .missing;
     const path = toolchain.kernelAdjacentPath(.project) orelse return .missing;
@@ -200,6 +209,25 @@ test "project Kernel loadConfigFromEnv preserves prior slice across repeated cal
         try std.testing.expectEqualStrings(second_path, second);
         try std.testing.expect(first.ptr != second.ptr);
     }
+}
+
+test "project Kernel env reads keep empty SHA256 and TIMEOUT_MS fail-closed via setEnvUtf8" {
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    try std.testing.expectEqual(@as(?u64, 5_000), timeoutMsFromEnv());
+    try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", "");
+    try std.testing.expectEqual(ConfigLoad.invalid, loadConfigFromEnv());
+    try std.testing.expectEqual(ConfigLoad.invalid, loadConfig());
+    try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_TIMEOUT_MS", "250");
+    try std.testing.expectEqual(@as(?u64, 250), timeoutMsFromEnv());
+    try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_TIMEOUT_MS", "");
+    try std.testing.expectEqual(@as(?u64, null), timeoutMsFromEnv());
+    try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_TIMEOUT_MS", "50");
+    try std.testing.expectEqual(@as(?u64, null), timeoutMsFromEnv());
 }
 
 pub const Operation = enum {

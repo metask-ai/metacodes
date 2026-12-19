@@ -66,6 +66,7 @@ fn envNonEmptyW(name: [*:0]const u16, out: []u8) ?[]const u8 {
     return if (len > 0) out[0..len] else null;
 }
 extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;
+extern "kernel32" fn SetLastError(dwErrCode: u32) callconv(.winapi) void;
 
 pub fn windowsHomeFrom(home: ?[]const u8, userprofile: ?[]const u8, homedrive: ?[]const u8, homepath: ?[]const u8, out: []u8) ?[]const u8 {
     if (home) |raw| {
@@ -232,6 +233,66 @@ pub fn envOwnedZ(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[
     const value = std.mem.span(raw);
     if (value.len == 0) return null;
     return try gpa.dupeZ(u8, value);
+}
+
+pub const RawEnvValue = union(enum) {
+    unset,
+    empty,
+    value: []const u8,
+    too_long,
+};
+
+pub fn envRaw(name: []const u8, out: []u8) RawEnvValue {
+    if (is_windows) {
+        var wname: [256:0]u16 = undefined;
+        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return .too_long;
+        if (wlen >= wname.len) return .too_long;
+        wname[wlen] = 0;
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        SetLastError(0);
+        const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
+        if (n == 0) {
+            return switch (std.os.windows.GetLastError()) {
+                .ENVVAR_NOT_FOUND => .unset,
+                .SUCCESS => .empty,
+                else => .too_long,
+            };
+        }
+        if (n >= wbuf.len) return .too_long;
+        const utf8_len = wideEnvUtf8Len(wbuf[0..n]) orelse return .too_long;
+        if (utf8_len == 0) return .empty;
+        if (utf8_len > out.len) return .too_long;
+        const len = std.unicode.utf16LeToUtf8(out[0..utf8_len], wbuf[0..n]) catch return .too_long;
+        return if (len == 0) .empty else .{ .value = out[0..len] };
+    }
+    var zname: [256:0]u8 = undefined;
+    if (name.len >= zname.len) return .too_long;
+    @memcpy(zname[0..name.len], name);
+    zname[name.len] = 0;
+    const raw = std.c.getenv(zname[0..name.len :0].ptr) orelse return .unset;
+    const s = std.mem.span(raw);
+    if (s.len == 0) return .empty;
+    if (s.len > out.len) return .too_long;
+    @memcpy(out[0..s.len], s);
+    return .{ .value = out[0..s.len] };
+}
+
+pub fn envIsPresent(name: []const u8) bool {
+    if (is_windows) {
+        var wname: [256:0]u16 = undefined;
+        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return true;
+        if (wlen >= wname.len) return true;
+        wname[wlen] = 0;
+        var tiny: [1]u16 = undefined;
+        SetLastError(0);
+        const n = GetEnvironmentVariableW(&wname, &tiny, tiny.len);
+        return !(n == 0 and std.os.windows.GetLastError() == .ENVVAR_NOT_FOUND);
+    }
+    var zname: [256:0]u8 = undefined;
+    if (name.len >= zname.len) return true;
+    @memcpy(zname[0..name.len], name);
+    zname[name.len] = 0;
+    return std.c.getenv(zname[0..name.len :0].ptr) != null;
 }
 
 pub fn envIsSet(name: []const u8) bool {
@@ -772,6 +833,27 @@ test "envIsSet: an empty variable is unset, a set non-empty one is set" {
     try std.testing.expect(envIsSet("METACODES_TEST_ENV_SET"));
     try setEnvUtf8("METACODES_TEST_ENV_SET", null);
     try std.testing.expect(!envIsSet("METACODES_TEST_ENV_SET"));
+}
+
+test "envRaw and envIsPresent distinguish unset, empty, value, and too_long" {
+    const name = "METACODES_TEST_ENV_RAW";
+    defer setEnvUtf8(name, null) catch {};
+    var buf: [4]u8 = undefined;
+    try setEnvUtf8(name, null);
+    try std.testing.expectEqual(RawEnvValue.unset, envRaw(name, &buf));
+    try std.testing.expect(!envIsPresent(name));
+    try setEnvUtf8(name, "");
+    try std.testing.expectEqual(RawEnvValue.empty, envRaw(name, &buf));
+    try std.testing.expect(envIsPresent(name));
+    try setEnvUtf8(name, "abcd");
+    switch (envRaw(name, &buf)) {
+        .value => |v| try std.testing.expectEqualStrings("abcd", v),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(envIsPresent(name));
+    try setEnvUtf8(name, "abcde");
+    try std.testing.expectEqual(RawEnvValue.too_long, envRaw(name, &buf));
+    try std.testing.expect(envIsPresent(name));
 }
 
 test "W-P1-08 windowsHomeFrom: a verbatim prefix is stripped before the checks, as the TUI does" {

@@ -79,7 +79,9 @@ status, compatibility boundaries, and entry points are defined by
   `/sealed.ndjson` — it falls back to `<state_root>/ledger/`. Empty values for
   `METACODES_FORMAL_KERNEL_PATH`, `METACODES_PROJECT_KERNEL_PATH`,
   `METACODES_FORMAL_TELEMETRY_PATH`, `RG_BIN` and `PATH` are likewise treated
-  as unset and read as UTF-16 on Windows through `platform.paths`
+  as unset and read as UTF-16 on Windows through `platform.paths`. On Windows,
+  formal and project kernel SHA256 and timeout variables are read from the
+  same environment block as the path variables
   ([#1603](https://github.com/metask-ai/metacodes/issues/1603)).
 
 - **`install.sh` no longer installs into `/.local` when `HOME` is empty, and
