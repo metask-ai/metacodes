@@ -4014,6 +4014,13 @@ does not save a transcript; it restores the checkpoint's own state.
 | `transcript->delete_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id"}` | `{"session_id","deleted":true}` |
 | `transcript->export_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","dest_dir"}` | `{"session_id","dest_dir","total_bytes","files":[{"name","bytes","masked_lines"}]}` |
 
+A session's `title` is the first text the user typed, cut to at most 80
+bytes: the rendered context envelope a Run's context blocks lead its record
+with and host text the runtime writes are skipped, and a Skill invocation is
+titled `/<invocation_name> <arguments>`. A session saved with an envelope or
+an invocation record as its title is titled from the start of its transcript, read within a fixed byte budget, and keeps
+its saved title when that read finds none.
+
 Read-only transcript operations (`list_sessions`, `resolve_session_id`,
 `read_messages`, and `export_session`) succeed even when a session's
 `format_version` exceeds the kernel's supported version (`1`), and never mutate

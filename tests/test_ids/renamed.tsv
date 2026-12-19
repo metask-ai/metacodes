@@ -141,3 +141,4 @@ zig:web and serve modes reject all 14 unforwarded run-policy gate flags	zig:serv
 zig:L2 web: --web 解析(带端口/裸 flag 默认 7777/后跟别的 flag 不误吞)	zig:L2 serve: serve 解析(带端口/裸 serve 默认 7777/后跟别的 flag 不误吞);--web 已删除,指向 serve
 zig:in-range optional web port still parses	zig:in-range optional serve port still parses
 zig:#254 without the multi-session daemon the /sessions routes are 404 (--web, single-session serve)	zig:#254 without the multi-session daemon the /sessions routes are 404 (single-session serve)
+py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_no_zig_suite_cli_pty_or_sdk	py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_the_linux_cli_pty_job_and_no_zig_suite_or_sdk
