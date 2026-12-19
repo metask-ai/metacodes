@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -6,62 +5,20 @@ use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
 
-use metacodes_tui::zig_interface::HandBack;
-
 #[path = "common/runnable.rs"]
 mod runnable;
+
+const HEADLESS_ONLY_ENVS: [&str; 3] = [
+    "METACODES_API_KEY_FD",
+    "METACODES_RECORD_DIR",
+    "METACODES_LONG_HORIZON_ARM",
+];
 
 const ZIG_PROGRAM: &str = if cfg!(windows) {
     "metacodes.exe"
 } else {
     "metacodes"
 };
-
-fn envs(command: &Command) -> Vec<(String, Option<String>)> {
-    command
-        .get_envs()
-        .map(|(name, value)| {
-            (
-                name.to_string_lossy().into_owned(),
-                value.map(|v| v.to_string_lossy().into_owned()),
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn the_zig_interface_is_the_metacodes_beside_the_tui_with_the_same_arguments() {
-    let install = Path::new("/opt/metacodes/bin");
-    let args: Vec<OsString> = ["--harnessmm", "--model", "m"]
-        .iter()
-        .map(OsString::from)
-        .collect();
-    let back = HandBack::beside(install, args.clone(), Some("metacodes-dev".into()));
-    let command = back.command();
-    assert_eq!(command.get_program(), install.join(ZIG_PROGRAM).as_os_str());
-    assert_eq!(command.get_args().collect::<Vec<_>>(), args);
-    let envs = envs(&command);
-    assert!(envs.contains(&("METACODES_TUI".into(), Some("zig".into()))));
-    assert!(envs.contains(&("METACODES_NO_UPDATE_CHECK".into(), Some("1".into()))));
-    assert!(envs.contains(&("METACODES_NO_TERMINAL_SETUP_OFFER".into(), Some("1".into()))));
-    assert_eq!(back.command_name(), Some("metacodes-dev"));
-}
-
-#[test]
-fn a_tui_started_by_hand_still_lets_the_zig_interface_ask_its_questions() {
-    let back = HandBack::beside(Path::new("/p"), Vec::new(), None);
-    let envs = envs(&back.command());
-    assert_eq!(envs, vec![("METACODES_TUI".into(), Some("zig".into()))]);
-    assert_eq!(back.command_name(), None);
-}
-
-#[test]
-fn a_handed_over_name_that_is_no_command_is_not_used_as_argv0() {
-    for name in ["", "-x", "../metacodes", "a b"] {
-        let back = HandBack::beside(Path::new("/p"), Vec::new(), Some(name.into()));
-        assert_eq!(back.command_name(), None, "{name:?}");
-    }
-}
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -139,100 +96,94 @@ fn run(program: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, St
     )
 }
 
-#[cfg(unix)]
 #[test]
-fn an_unsupported_flag_hands_the_session_back_to_the_zig_interface_beside_the_tui() {
+fn an_unsupported_flag_is_refused_with_metacodes_beside_the_tui_and_nothing_else_starts() {
     let install = install(true);
     let (code, out, err) = run(
         &install.tui,
-        &["--model", "m", "--harnessmm", "--lsp", "two words"],
+        &["--model", "m", "--plugin-dir", "p", "--lsp", "two words"],
         &[("METACODES_INVOKED_COMMAND", "metacodes-dev")],
     );
-    assert_eq!(code, 7, "{out}{err}");
-    assert_eq!(out, "zig-interface-ran\n");
+    assert_eq!(code, 2, "{out}{err}");
+    assert_eq!(out, "");
     assert_eq!(
         err,
-        "note: metacodes-tui does not take '--harnessmm'; using the built-in interface\n"
+        "error: unknown flag '--plugin-dir' (use --help to list supported flags)\n"
     );
-    let seen = std::fs::read_to_string(install.bin.join("seen")).unwrap();
-    assert_eq!(
-        seen,
-        "arg=--model\narg=m\narg=--harnessmm\narg=--lsp\narg=two words\ntui=zig\nupdate=1\nsetup=1\ninvoked=metacodes-dev\n"
-    );
+    assert!(!install.bin.join("seen").exists());
 }
 
-#[cfg(unix)]
 #[test]
-fn a_tui_started_by_hand_hands_back_and_leaves_the_launcher_questions_on() {
+fn the_built_in_interface_switch_is_an_unknown_flag() {
     let install = install(true);
-    let (code, _, err) = run(&install.tui, &["--rsi"], &[]);
-    assert_eq!(code, 7, "{err}");
-    let seen = std::fs::read_to_string(install.bin.join("seen")).unwrap();
-    assert_eq!(seen, "arg=--rsi\ntui=zig\nupdate=\nsetup=\ninvoked=\n");
+    let (code, _, err) = run(&install.tui, &["--zig-tui"], &[("METACODES_TUI", "zig")]);
+    assert_eq!(code, 2, "{err}");
+    assert_eq!(
+        err,
+        "error: unknown flag '--zig-tui' (use --help to list supported flags)\n"
+    );
+    assert!(!install.bin.join("seen").exists());
 }
 
 #[cfg(unix)]
 #[test]
-fn a_non_utf8_argument_is_handed_back_unchanged() {
+fn a_non_utf8_argument_is_refused_with_exit_2() {
     use std::os::unix::ffi::OsStrExt;
     let install = install(true);
     let raw = std::ffi::OsStr::from_bytes(b"caf\xe9");
-    let status = Command::new(&install.tui)
-        .arg("--plugin-dir")
+    let out = Command::new(&install.tui)
+        .arg("--add-dir")
         .arg(raw)
         .env("HOME", install.bin.as_os_str())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("status");
-    assert_eq!(status.code(), Some(7));
-    let seen = std::fs::read(install.bin.join("seen")).unwrap();
-    let want: &[u8] = b"arg=--plugin-dir\narg=caf\xe9\ntui=zig\n";
-    assert!(
-        seen.windows(want.len()).any(|w| w == want),
-        "{}",
-        String::from_utf8_lossy(&seen)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("output");
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: argument 'caf\u{fffd}' is not UTF-8 (use --help to list supported flags)\n"
     );
+    assert!(!install.bin.join("seen").exists());
 }
 
-#[cfg(unix)]
 #[test]
-fn an_environment_setting_only_the_zig_interface_reads_hands_the_session_back_like_its_flag() {
-    for name in ["METACODES_RECORD_DIR", "METACODES_LONG_HORIZON_ARM"] {
-        for value in ["responses", ""] {
+fn an_environment_setting_only_a_headless_run_reads_is_refused_with_metacodes_beside_the_tui() {
+    for name in HEADLESS_ONLY_ENVS {
+        for value in ["3", ""] {
             let install = install(true);
             let (code, out, err) = run(&install.tui, &["--model", "m"], &[(name, value)]);
-            assert_eq!(code, 7, "{name}={value:?}: {out}{err}");
-            assert_eq!(out, "zig-interface-ran\n", "{name}");
+            assert_eq!(code, 2, "{name}={value:?}: {out}{err}");
+            assert_eq!(out, "", "{name}");
             assert_eq!(
                 err,
-                format!("note: metacodes-tui does not read {name}; using the built-in interface\n")
+                format!(
+                    "error: an interactive session does not read {name}; unset it, or pass -p/--print to run headless\n"
+                )
             );
-            let seen = std::fs::read_to_string(install.bin.join("seen")).unwrap();
-            assert_eq!(
-                seen,
-                "arg=--model\narg=m\ntui=zig\nupdate=\nsetup=\ninvoked=\n"
-            );
+            assert!(!install.bin.join("seen").exists(), "{name}");
         }
     }
 }
 
 #[test]
-fn an_environment_setting_only_the_zig_interface_reads_is_refused_without_it() {
+fn an_environment_setting_only_a_headless_run_reads_is_refused_without_metacodes_beside_it() {
     let install = install(false);
-    for name in metacodes_tui::zig_interface::ZIG_ONLY_ENVS {
+    for name in HEADLESS_ONLY_ENVS {
         let (code, out, err) = run(&install.tui, &["--demo"], &[(name, "x")]);
         assert_eq!(code, 2, "{name}: {out}{err}");
         assert_eq!(
             err,
-            format!("error: metacodes-tui does not read {name}; unset it to start metacodes-tui\n")
+            format!(
+                "error: an interactive session does not read {name}; unset it, or pass -p/--print to run headless\n"
+            )
         );
     }
 }
 
 #[test]
-fn a_supported_flag_with_a_bad_value_is_refused_before_an_environment_hand_back() {
+fn a_supported_flag_with_a_bad_value_is_refused_before_an_environment_refusal() {
     let install = install(true);
     let (code, _, err) = run(
         &install.tui,
@@ -248,9 +199,13 @@ fn a_supported_flag_with_a_bad_value_is_refused_before_an_environment_hand_back(
 }
 
 #[test]
-fn a_supported_flag_with_a_bad_value_is_still_refused_beside_the_zig_interface() {
+fn a_supported_flag_with_a_bad_value_is_refused_before_an_unknown_flag() {
     let install = install(true);
-    let (code, out, err) = run(&install.tui, &["--permission", "yolo", "--harnessmm"], &[]);
+    let (code, out, err) = run(
+        &install.tui,
+        &["--permission", "yolo", "--plugin-dir", "p"],
+        &[],
+    );
     assert_eq!(code, 2, "{out}{err}");
     assert_eq!(
         err,
@@ -260,39 +215,30 @@ fn a_supported_flag_with_a_bad_value_is_still_refused_beside_the_zig_interface()
 }
 
 #[test]
-fn without_a_zig_interface_beside_it_an_unsupported_flag_is_refused() {
+fn without_metacodes_beside_it_an_unsupported_flag_is_refused() {
     let install = install(false);
-    let (code, _, err) = run(&install.tui, &["--harnessmm"], &[]);
+    let (code, _, err) = run(&install.tui, &["--plugin-dir", "p"], &[]);
     assert_eq!(code, 2);
     assert_eq!(
         err,
-        "error: unknown flag '--harnessmm' (use --help to list supported flags)\n"
+        "error: unknown flag '--plugin-dir' (use --help to list supported flags)\n"
     );
 }
 
 #[test]
-fn a_zig_interface_that_cannot_start_says_so_and_exits_2() {
+fn a_metacodes_beside_the_tui_that_cannot_start_is_never_tried() {
     let install = install(false);
-    let zig = install.bin.join(ZIG_PROGRAM);
-    std::fs::write(&zig, b"not a program").unwrap();
-    let (code, _, err) = run(&install.tui, &["--harnessmm"], &[]);
+    std::fs::write(install.bin.join(ZIG_PROGRAM), b"not a program").unwrap();
+    let (code, _, err) = run(&install.tui, &["--plugin-dir", "p"], &[]);
     assert_eq!(code, 2, "{err}");
-    let real = metacodes_tui::kernel::real_path(&zig).unwrap();
-    let mut lines = err.lines();
     assert_eq!(
-        lines.next(),
-        Some("note: metacodes-tui does not take '--harnessmm'; using the built-in interface")
+        err,
+        "error: unknown flag '--plugin-dir' (use --help to list supported flags)\n"
     );
-    let failure = lines.next().unwrap_or_default();
-    assert!(
-        failure.starts_with(&format!("error: cannot start {}: ", real.display())),
-        "{err}"
-    );
-    assert_eq!(lines.next(), None, "{err}");
 }
 
 #[test]
-fn the_openai_protocol_and_auth_precedence_flags_start_the_tui_without_a_hand_back() {
+fn the_openai_protocol_and_auth_precedence_flags_start_the_tui_without_starting_metacodes() {
     for args in [
         [
             "--openai-protocol",
@@ -331,7 +277,7 @@ fn the_openai_protocol_and_auth_precedence_flags_start_the_tui_without_a_hand_ba
 }
 
 #[test]
-fn the_openai_protocol_variable_starts_the_tui_without_a_hand_back() {
+fn the_openai_protocol_variable_starts_the_tui_without_starting_metacodes() {
     for value in ["responses", "chat", "chat_completions"] {
         let install = install(true);
         let (code, out, err) = run(
@@ -347,7 +293,7 @@ fn the_openai_protocol_variable_starts_the_tui_without_a_hand_back() {
 }
 
 #[test]
-fn an_openai_protocol_variable_the_zig_interface_would_refuse_exits_2() {
+fn an_openai_protocol_variable_metacodes_would_refuse_exits_2() {
     for value in ["completions", "Responses", ""] {
         let install = install(true);
         let (code, out, err) = run(
@@ -365,7 +311,7 @@ fn an_openai_protocol_variable_the_zig_interface_would_refuse_exits_2() {
 }
 
 #[test]
-fn an_auth_precedence_variable_starts_the_tui_without_a_hand_back() {
+fn an_auth_precedence_variable_starts_the_tui_without_starting_metacodes() {
     for value in ["oauth-first", "api-key-first", "unknown"] {
         let install = install(true);
         let (code, out, err) = run(

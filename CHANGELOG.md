@@ -299,6 +299,48 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Removed
 
+- **The built-in terminal interface can no longer be reached: every
+  interactive session runs in `metacodes-tui`.** `metacodes-tui` already
+  handles a pipe on stdin, `TERM=dumb` and a Windows console without VT
+  processing in its line mode; `-p`, `-`, `serve` and the subcommands are
+  unchanged ([doc/API.md](doc/API.md#cli-surface)).
+  - `--zig-tui` (in any mode) and, for an interactive start,
+    `METACODES_TUI=zig` exit 2 with an `error:` line and a `Fix:` line that
+    names the flag to drop or the variable to unset.
+  - An interactive start without `metacodes-tui` beside `metacodes` exits 2
+    with `error: an interactive session runs in <path>, which is missing`
+    and a `Fix:` line (reinstall, or `scripts/install.sh --dev` from a
+    checkout); one whose `metacodes-tui` cannot start exits 2 with `error:
+    cannot start <path>: <reason>`. Neither falls back to another
+    interface.
+  - The flags that used to switch an interactive session to the built-in
+    interface now stop an interactive start with exit 2 and `error: <flag>
+    is not taken by an interactive session; pass -p/--print to run
+    headless`: `--prompt-cache-key`, `--parallel-tool-calls`,
+    `--response-format`, `--plugin-dir`, `--session`, `--record`,
+    `--agent-teams`, `--teammate-mode` and the evaluation and harness gates
+    (`--harnessmm`, `--rsi`, `--rsi-policy`, `--delivery-cadence*`,
+    `--no-progress-updates`, `--progress-updates-observe`, `--host-check`,
+    `--check-gate*`, `--learning-turn*`, `--verifier*`,
+    `--test-integrity*`). They work as before with `-p`, `serve`,
+    `--dump-prompt` and in teammate processes. `--openai-protocol` and
+    `--auth-precedence` are taken by `metacodes-tui` itself (above).
+  - `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` and
+    `METACODES_LONG_HORIZON_ARM` no longer switch interfaces: an interactive
+    start with one of them set (even to an empty value) exits 2 with
+    `error: an interactive session does not read <name>; unset it, or pass
+    -p/--print to run headless`. `metacodes -p` reads them as before.
+  - `--team-name`, `--parent-session-id`, `--teammate-lease-id` and
+    `--teammate-cwd` without `--agent-name` exit 2 in every mode instead of
+    being ignored.
+  - `metacodes-tui` started on its own exits 2 on an argument it does not
+    take, or one that is not UTF-8, instead of starting the `metacodes`
+    beside it.
+  - `scripts/install.sh --dev` needs `cargo`: without it the script stops
+    before it builds anything, and a Rust build that fails stops the
+    install, where both used to install without `metacodes-tui`. A stable
+    release unit without `metacodes-tui` is refused when its manifest is
+    written ([release/LAYOUT.md](release/LAYOUT.md)).
 - **The bundled browser UI is gone:** `GET /` no longer serves the
   single-page browser interface. Drive a session over the same HTTP routes
   (`/events`, `/message`, `/respond`, `/command`) or the UDS transport of

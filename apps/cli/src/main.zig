@@ -114,7 +114,7 @@ pub const repl_picker_host = @import("repl/picker_host.zig");
 pub fn prepare(init: std.process.Init) !process_startup.Directories {
     const allocator = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(allocator);
-    tui_handoff.begin(allocator, argv);
+    tui_handoff.begin(argv);
     const directories = process_startup.Directories.parse(argv);
     invocation.recordInvocation(argv);
     forwardKernelCommand(argv, directories.consumed, allocator);
@@ -510,13 +510,12 @@ fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, alloca
 
 fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
     const tui = tui_handoff.target(allocator);
-    offerUpdate(init, allocator, state_root, tui != null);
-    const newline_state = offerTerminalSetup(init, allocator, state_root, tui != null) orelse return;
-    const path = tui orelse return;
-    tui_handoff.handOver(allocator, path, invokedCommand(allocator), newline_state.text());
+    offerUpdate(init, allocator, state_root);
+    const newline_state = offerTerminalSetup(init, allocator, state_root);
+    tui_handoff.handOver(allocator, tui, invokedCommand(allocator), newline_state.text());
 }
 
-fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) ?@import("app/terminal_setup/newline.zig").State {
+fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) @import("app/terminal_setup/newline.zig").State {
     const offer = @import("app/terminal_setup/offer.zig");
     const launch: offer.Launch = .{
         .start = .{
@@ -529,12 +528,11 @@ fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, stat
         .ssh_session = terminal_prompt.sshSession(),
         .opted_out = std.c.getenv(offer.opt_out_env) != null,
     };
-    if (!handing_over and !offer.wanted(launch)) return null;
     const session = offer.Session.here(allocator, init.io, state_root, invokedCommand(allocator)) catch return .{ .backslash = null };
     return offer.atStart(allocator, launch, session, .{}).state;
 }
 
-fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) void {
+fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
     const update_notice = @import("app/update_notice.zig");
     if (state_root.len == 0 or !terminal_prompt.interactive()) return;
     if (std.c.getenv("METACODES_NO_PROBE") != null or std.c.getenv(update_notice.opt_out_env) != null) return;
@@ -557,7 +555,7 @@ fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root:
         }
     }
     if (!update_notice.due(found, cache, util_time.nowUnix())) return;
-    if (handing_over) update_notice.startCheckOutliving(found, state_root, cache) else update_notice.startCheck(found, state_root, cache);
+    update_notice.startCheckOutliving(found, state_root, cache);
 }
 
 fn installOfferedUpdate(init: std.process.Init, allocator: std.mem.Allocator, prefix: []const u8, state_root: []const u8) bool {
@@ -2092,9 +2090,9 @@ const extended_help =
     \\  --top-p <f>                   Override nucleus sampling top_p
     \\  --openai-protocol <p>         OpenAI wire protocol: chat_completions (alias "chat") | responses (env METACODES_OPENAI_PROTOCOL)
     \\  --auth-precedence <p>         api-key-first | oauth-first
-    \\  --prompt-cache-key <k>        Kimi K2.6 cache hint (dialect-gated)
-    \\  --parallel-tool-calls <bool>  Explicit parallel tools: true|false|1|0 (dialect-gated)
-    \\  --response-format <fmt>       Structured output: json_object | json_schema (dialect-gated)
+    \\  --prompt-cache-key <k>        Kimi K2.6 cache hint (dialect-gated; not interactive)
+    \\  --parallel-tool-calls <bool>  Explicit parallel tools: true|false|1|0 (dialect-gated; not interactive)
+    \\  --response-format <fmt>       Structured output: json_object | json_schema (dialect-gated; not interactive)
     \\
     \\Web & daemon server:
     \\  --web-bind <addr>             serve: IPv4 or IPv6 literal to bind (default 127.0.0.1; env METACODES_WEB_BIND)
@@ -2106,23 +2104,22 @@ const extended_help =
     \\  --uds <path>                  Daemon: additional UDS+NDJSON binding (implies multi-session mode)
     \\
     \\Plugins, debugging & headless tools:
-    \\  --plugin-dir <path>           Enable a manifest-based data plugin package (repeatable)
+    \\  --plugin-dir <path>           Enable a manifest-based data plugin package (repeatable; not interactive)
     \\  --process-plugin-dir <path>   Enable a pinned executable plugin package (repeatable; headless or --dump-plugins)
     \\  --dump-prompt                 Print the assembled system prompt and exit
     \\  --sections                    With --dump-prompt: list named prompt sections (id, order, class, digest)
     \\  --dump-plugins                Print the immutable plugin inventory JSON and exit
     \\  --check-providers             Validate provider configuration and list every route, then exit (no network)
-    \\  --record <dir>                Record requests + SSE responses to dir (cassette)
-    \\  --session <id>                Explicit 24-hex session id (resume a suspended session directory)
+    \\  --record <dir>                Record requests + SSE responses to dir (cassette; not interactive)
+    \\  --session <id>                Explicit 24-hex session id (resume a suspended session directory; not interactive)
     \\  --suspendable                 Headless: suspend on UI tools (write suspend.json) instead of failing
     \\  --resume-response <json>      Resume a suspended session with a late tool response (@file to read from file)
     \\  --answers-file <path>         Headless: preset answers for AskUserQuestion (non-tty)
     \\  --model-display-name <name>   Stable actor-visible model identity (headless or --dump-prompt)
     \\  --lsp                         Enable language server integration in headless mode (default; overrides --no-lsp)
     \\  --no-lsp                      Disable language server integration in headless mode
-    \\  --agent-teams                 Enable teams/teammates (TeamCreate/SendMessage; parallel teammate agents)
-    \\  --teammate-mode <mode>        Teammate isolation: "process" (git worktree) or "thread" (default, shared dir)
-    \\  --zig-tui                     Use the built-in terminal UI instead of metacodes-tui (env METACODES_TUI=zig)
+    \\  --agent-teams                 Enable teams/teammates (TeamCreate/SendMessage; parallel teammate agents; not interactive)
+    \\  --teammate-mode <mode>        Teammate isolation: "process" (git worktree) or "thread" (default, shared dir; not interactive)
     \\
     \\Evaluation & harness gates (headless -p):
     \\  --verification-checkpoint              Enable the experimental post-test checkpoint

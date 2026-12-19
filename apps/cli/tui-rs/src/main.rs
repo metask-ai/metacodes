@@ -16,12 +16,16 @@ use metacodes_tui::route::Secret;
 use metacodes_tui::route::credentials::AuthPrecedence;
 use metacodes_tui::route::start::Flags;
 use metacodes_tui::term::newline::Newline;
-use metacodes_tui::zig_interface;
-use metacodes_tui::zig_interface::HandBack;
 
 const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--temperature <n>] [--top-p <n>] [--max-tokens <n>] [--openai-protocol chat_completions|responses] [--auth-precedence api-key-first|oauth-first] [--permission <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--sessions-dir <dir>] [--resume <session id>] [--stall-gate | --stall-gate-observe | --no-stall-gate] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
        metacodes-tui --version
        metacodes-tui (--demo | --fake-script <file>) [--pace manual|instant|auto:<ms>] [--state-dir <dir>]";
+
+const HEADLESS_ONLY_ENVS: [&str; 3] = [
+    "METACODES_API_KEY_FD",
+    "METACODES_RECORD_DIR",
+    "METACODES_LONG_HORIZON_ARM",
+];
 
 const STRICT_MODES: [&str; 12] = [
     "default",
@@ -67,7 +71,6 @@ enum Parsed {
     Run(Box<Args>),
     Help,
     Refused(String),
-    Unsupported(String),
 }
 
 fn parse_pace(text: &str) -> Option<Pace> {
@@ -257,26 +260,26 @@ fn parse(argv: Vec<String>) -> Parsed {
                 Some(v) if !v.is_empty() && !v.starts_with('-') => a.resume = Some(v),
                 _ => return Parsed::Refused("missing session id for --resume".into()),
             },
-            other => return Parsed::Unsupported(other.to_string()),
+            other => return Parsed::Refused(format!("unknown flag '{other}'")),
         }
     }
     Parsed::Run(Box::new(a))
 }
 
-fn parse_os(argv: &[OsString]) -> Parsed {
-    match argv
-        .iter()
-        .map(|arg| arg.to_str().map(str::to_owned))
-        .collect::<Option<Vec<String>>>()
-    {
-        Some(argv) => parse(argv),
-        None => Parsed::Unsupported(
-            argv.iter()
-                .find(|arg| arg.to_str().is_none())
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        ),
+fn parse_os(argv: Vec<OsString>) -> Parsed {
+    let mut text = Vec::with_capacity(argv.len());
+    for arg in argv {
+        match arg.into_string() {
+            Ok(arg) => text.push(arg),
+            Err(arg) => {
+                return Parsed::Refused(format!(
+                    "argument '{}' is not UTF-8",
+                    arg.to_string_lossy()
+                ));
+            }
+        }
     }
+    parse(text)
 }
 
 fn refuse(why: &str) -> ExitCode {
@@ -284,52 +287,26 @@ fn refuse(why: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-enum Unsupported<'a> {
-    Flag(&'a str),
-    Env(&'static str),
-}
-
-fn hand_back(unsupported: Unsupported, argv: Vec<OsString>) -> ExitCode {
-    let Some(hand_back) = HandBack::from_process(argv) else {
-        return match unsupported {
-            Unsupported::Flag(flag) => refuse(&format!("unknown flag '{flag}'")),
-            Unsupported::Env(name) => {
-                eprintln!(
-                    "error: metacodes-tui does not read {name}; unset it to start metacodes-tui"
-                );
-                ExitCode::from(2)
-            }
-        };
-    };
-    eprintln!(
-        "{}",
-        match unsupported {
-            Unsupported::Flag(flag) => zig_interface::note(flag),
-            Unsupported::Env(name) => zig_interface::env_note(name),
-        }
-    );
-    let err = zig_interface::replace_with(hand_back.command());
-    eprintln!("error: cannot start {}: {err}", hand_back.program.display());
-    ExitCode::from(2)
+fn headless_only_env(set: impl Fn(&str) -> bool) -> Option<&'static str> {
+    HEADLESS_ONLY_ENVS.into_iter().find(|name| set(name))
 }
 
 fn main() -> ExitCode {
     let newline = metacodes_tui::term::newline::take_from_process();
     let recovered = metacodes_tui::app::startup::take_recovered_from_process();
-    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let args = match parse_os(&argv) {
+    let args = match parse_os(std::env::args_os().skip(1).collect()) {
         Parsed::Run(args) => args,
         Parsed::Help => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
         Parsed::Refused(why) => return refuse(&why),
-        Parsed::Unsupported(unsupported) => {
-            return hand_back(Unsupported::Flag(&unsupported), argv);
-        }
     };
-    if let Some(name) = zig_interface::zig_only_env(|name| std::env::var_os(name).is_some()) {
-        return hand_back(Unsupported::Env(name), argv);
+    if let Some(name) = headless_only_env(|name| std::env::var_os(name).is_some()) {
+        eprintln!(
+            "error: an interactive session does not read {name}; unset it, or pass -p/--print to run headless"
+        );
+        return ExitCode::from(2);
     }
     metacodes_tui::term::console_log::record(|| {
         format!("start version={}", env!("METACODES_VERSION"))
