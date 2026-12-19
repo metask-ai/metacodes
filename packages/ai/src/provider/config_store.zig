@@ -219,7 +219,7 @@ pub const Store = struct {
     fn readAll(self: *const Store) StoreError![]u8 {
         const path_z = self.allocator.dupeZ(u8, self.path) catch return error.OutOfMemory;
         defer self.allocator.free(path_z);
-        const fd = pfs.open(path_z, .{ .ACCMODE = .RDONLY }, 0);
+        const fd = util_fs.openPrivateRead(path_z);
         if (fd < 0) {
             // Only a genuinely absent file is an empty document. Treating a
             // permission or I/O error the same way would make the next commit

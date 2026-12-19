@@ -283,7 +283,7 @@ pub fn dropKeys(allocator: std.mem.Allocator, path: []const u8, names: []const [
 
 fn readAuthObject(arena: std.mem.Allocator, path: []const u8) !std.json.ObjectMap {
     const path_z = try arena.dupeZ(u8, path);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = fs_util.openPrivateRead(path_z.ptr);
     if (fd < 0) {
         if (pfs.lastErrnoIs(.NOENT)) return error.NotFound;
         return error.OpenFailed;
