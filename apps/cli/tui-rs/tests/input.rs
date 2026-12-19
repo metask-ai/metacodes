@@ -1434,6 +1434,29 @@ fn a_key_event_paste_that_pauses_inside_its_last_line_does_not_submit_on_its_las
 }
 
 #[test]
+fn an_enter_right_after_a_key_event_paste_has_landed_sends_it() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "burst alpha\rburst beta\rburst gamma",
+        std::time::Duration::from_micros(100),
+    );
+    d.state.clock += std::time::Duration::from_millis(70);
+    d.event(Event::Tick);
+    assert_eq!(
+        d.state.composer.text(),
+        "burst alpha\nburst beta\nburst gamma"
+    );
+    d.state.clock += std::time::Duration::from_millis(10);
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    assert_eq!(
+        d.kernel.inputs,
+        vec!["burst alpha\nburst beta\nburst gamma".to_string()]
+    );
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
 fn typing_is_never_folded_and_its_enter_submits() {
     let root = tempfile::tempdir().unwrap();
     let mut d = driver("");

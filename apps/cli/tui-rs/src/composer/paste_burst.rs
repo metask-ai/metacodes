@@ -181,6 +181,7 @@ pub(crate) struct PasteBurst {
     pending_first_char: Option<(char, Instant)>,
     held_enter: Option<Instant>,
     newline_confirmed: bool,
+    pasted_newlines_until: Option<Instant>,
 }
 
 pub(crate) enum EnterDecision {
@@ -295,7 +296,8 @@ impl PasteBurst {
     }
 
     fn note_plain_char(&mut self, now: Instant) {
-        if self.burst_window_until.is_none_or(|until| now > until) {
+        let continues = |until: Option<Instant>| until.is_some_and(|until| now <= until);
+        if !continues(self.burst_window_until) && !continues(self.pasted_newlines_until) {
             self.newline_confirmed = false;
         }
         match self.last_plain_char_time {
@@ -538,6 +540,7 @@ impl PasteBurst {
     }
 
     pub fn clear_after_burst_flush(&mut self) {
+        self.pasted_newlines_until = self.burst_window_until.take();
         self.last_plain_char_time = None;
         self.consecutive_plain_char_burst = 0;
         self.active = false;
@@ -547,6 +550,7 @@ impl PasteBurst {
 
     pub fn clear_after_explicit_paste(&mut self) {
         self.newline_confirmed = false;
+        self.pasted_newlines_until = None;
         self.last_plain_char_time = None;
         self.consecutive_plain_char_burst = 0;
         self.burst_window_until = None;
@@ -722,19 +726,29 @@ mod tests {
     }
 
     #[test]
-    fn a_flushed_burst_keeps_its_pasted_newlines_until_its_window_ends() {
+    fn a_flushed_burst_keeps_its_pasted_newlines_for_the_rest_of_its_window() {
         let t0 = Instant::now();
-        let mut burst = buffered("ab", t0);
-        assert!(matches!(burst.take_newline(t0), NewlineAt::Buffer));
         let flushed = t0 + Duration::from_millis(70);
-        assert!(matches!(burst.flush_if_due(flushed), FlushResult::Paste(ref s) if s == "ab\n"));
-        burst.clear_after_burst_flush();
+        let flushed_after_a_newline = || {
+            let mut burst = buffered("ab", t0);
+            assert!(matches!(burst.take_newline(t0), NewlineAt::Buffer));
+            assert!(matches!(
+                burst.flush_if_due(flushed),
+                FlushResult::Paste(ref s) if s == "ab\n"
+            ));
+            burst.clear_after_burst_flush();
+            burst
+        };
+
+        let mut burst = flushed_after_a_newline();
+        assert!(matches!(burst.on_enter(flushed), EnterDecision::Submit));
+
+        let mut burst = flushed_after_a_newline();
+        let _ = burst.on_plain_char('c', flushed);
+        let _ = burst.on_plain_char('d', flushed);
         assert!(matches!(burst.on_enter(flushed), EnterDecision::Newline));
 
-        let mut burst = buffered("ab", t0);
-        let _ = burst.take_newline(t0);
-        let _ = burst.flush_if_due(flushed);
-        burst.clear_after_burst_flush();
+        let mut burst = flushed_after_a_newline();
         let later = t0 + Duration::from_secs(1);
         let _ = burst.on_plain_char('c', later);
         let _ = burst.on_plain_char('d', later);
