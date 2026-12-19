@@ -160,6 +160,14 @@ the Host a closing notice (`background_host_calls_closing`) before it joins the
 job threads. The wire rules, the notice's thread, and the one exception (a
 rejected notice does not fail `destroy`) are in
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md), the sub-agents section.
+Revision 36 also adds the `request_overrides_unsent` event: before a Run's
+first request, when the set changed, it names the `set_run_policy`
+`request_overrides` (`temperature`, `top_p`, `prompt_cache_key`,
+`parallel_tool_calls`, `response_format`) the Session's route leaves out, with
+the route's `protocol` and a displayable `message`; Anthropic Messages leaves
+out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
+`parallel_tool_calls` among others (the run policy section of
+[doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
 AgentCore ABI revision 36 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
@@ -358,7 +366,7 @@ normative model; the entry points are:
 | `--offer <offer-id>` | pin one exact reproducible route |
 | `--base-url <url>` | validated against the selected profile and route policy before any request URL is built; on an Anthropic Messages route a trailing `/v1` is dropped before `/v1/messages` (`<url>/v1` and `<url>` both send to `<url>/v1/messages`), as it is for a `base_url` in `config.json` |
 | `--openai-protocol <p>`, `METACODES_OPENAI_PROTOCOL` | on a provider whose route is not an OpenAI one (Anthropic Messages, Gemini, Bedrock Converse), moves the start to that provider's OpenAI route, the one of that protocol first, and says so in one line: `note: the OpenAI protocol <p> moves <provider> from its <wire> route to its OpenAI route: <endpoint>`. A provider with no OpenAI route, or a `--channel` or `--offer` that names its other route, exits 2 before any request, saying why. Metask keeps its own rule (Chat Completions at its gateway; `responses` exits 2) |
-| `--response-format <fmt>` | sent on OpenAI Chat Completions and Responses (and as Gemini's `response_mime_type`). Anthropic Messages has no such field: on a Messages route the request goes without it and the session warns once: `warning: --response-format <fmt> is not sent: Anthropic Messages has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).` |
+| `--response-format <fmt>` | sent on OpenAI Chat Completions and Responses (and as Gemini's `response_mime_type`). Anthropic Messages and Bedrock Converse have no such field: on such a route the request goes without it and the session warns once: `warning: --response-format <fmt> is not sent: <Anthropic Messages or Bedrock Converse> has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).` |
 | `--check-providers` | validate the configuration and print every route it produces, then exit; no credential is resolved and no request URL is built |
 | `METACODES_LOGIN_CALLBACK_TIMEOUT_MS` | how long `metacodes login`'s browser sign-in and `metacodes mcp login` wait for the browser to come back (default 600000, ten minutes; `0` waits without a limit); then they exit 1 and store nothing, and `metacodes login` names the device-code sign-in (#722, #740) |
 | `METACODES_STREAM_IDLE_TIMEOUT_MS` | stream liveness, **head phase**: a request whose connection stays open but delivers no byte before the response head for this long (default 120000; 0 disables liveness monitoring entirely) is shut down by the client's monitor and retried as a transient network error. Nothing in a blocked socket read notices an abort flag; this is what turns a silent gateway or proxy into a bounded failure instead of a frozen session. Progress is measured per SSE line, not per parsed event: a tool call's `input_json_delta` frames and unknown events keep the request alive, but keepalive lines (`event: ping`, `data: {"type":"ping"}`, `:` comments) do not — they prove the gateway connection is up, not that the model is producing (2026-09-23: a gateway pinged every 15 s for 55 minutes over an upstream that produced nothing) |
@@ -526,11 +534,15 @@ uses the same session interface with its terminal input queue.
   prompt and `!cmd` submission; `/mode` alone reports the mode in force and
   changes nothing. Web/daemon reach them via `POST /command`
   (queued to the driver thread; result arrives as a `command_result` journal
-  event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`, …) are terminal-rendered; web/daemon report them as unsupported.
-  There is no vim editing mode: `/vim` is not a verb, so web/daemon answer it
-  as an unsupported command (`CommandUnsupported`) and change nothing.
-  `/theme` is answered the same way and saves no theme: the colors of a
-  terminal interface follow its background.
+  event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`, …) are terminal-rendered; web/daemon report them as unsupported (`CommandUnsupported`), and so is a Skill.
+  A line whose name `metacodes-tui` does not register and no Skill has
+  (`/vim`, `/theme`, `/kg`, `/cost`, a typo) goes to the model as typed, as
+  in the TUI: its `command_result` is `ok`, names it, and has the TUI's note
+  as `message` (`/vim is not a registered command or skill, so it was sent as
+  a message.`). A line whose name is not a command name
+  (`/usr/local/bin/tool`) is a plain prompt. There is no vim editing mode, and
+  `/theme` saves no theme: the colors of a terminal interface follow its
+  background.
   `/add-dir` takes an existing directory (a relative path is read from the
   session's working directory) and records its absolute path; a missing path
   or a file is refused with `FileNotFound` or `NotDir`.
@@ -2796,7 +2808,8 @@ provider's context-window refusal and checkpoint capacity each compact the
 Conversation at a safe boundary and the same Run continues; the summary
 request is budgeted and the replacement commits only if the checkpoint fits —
 the `auto_compact` event and its `cause`), the structured reason a Run stopped
-with `STOP_API_ERROR` (the `model_error` event), each request's own re-issue
+with `STOP_API_ERROR` (the `model_error` event), the request overrides a
+route leaves out (the `request_overrides_unsent` event), each request's own re-issue
 after a stream that broke off without an answer and before any tool call
 started (#461), and the Host-granted stream retry budget beyond it
 (`RunOptionsV1.stream_retry_budget`: a Run re-issues such a request further

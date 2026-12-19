@@ -181,6 +181,7 @@ pub const OpenAIClient = struct {
             .routeFn = &pRoute,
             .requestOverridesFn = &pRequestOverrides,
             .setRequestOverridesFn = &pSetRequestOverrides,
+            .unsentOverridesFn = &pUnsentOverrides,
             .supportsFn = &pSupports,
             .supportsForModelFn = &pSupportsForModel,
             .imageInputFn = &pImageInput,
@@ -225,6 +226,13 @@ pub const OpenAIClient = struct {
         var o = self.overrides;
         if (o.reasoning_effort == null) o.reasoning_effort = self.reasoning_effort;
         return o;
+    }
+    fn pUnsentOverrides(ctx: *anyopaque, o: request_overrides.RequestOverrides) request_overrides.OverrideFields {
+        const self = cast(ctx);
+        return switch (self.protocol) {
+            .responses => .{},
+            .chat_completions => chatUnsentOverrides(self.allocator, self.dialectFor(self.model), self.model, o),
+        };
     }
     fn pSetRequestOverrides(ctx: *anyopaque, o: request_overrides.RequestOverrides) void {
         cast(ctx).overrides = o;
@@ -1535,6 +1543,19 @@ fn responsesUsageReport(usage_obj: []const u8) api_stream.UsageReport {
 /// 中立 Conversation/tools → OpenAI chat/completions 请求 body。caller free。
 /// 按 model 查 ModelProfile 决定 thinking wire 格式(GLM prompt 标签 / K3 extra_body / DeepSeek 顶层 / OpenAI effort)。
 /// tool_choice 由 dialect.serializeToolChoice 翻译成 OpenAI wire(Anthropic 语义→OpenAI 语义)。
+fn chatUnsentOverrides(allocator: std.mem.Allocator, dialect: dialect_mod.Dialect, model: []const u8, o: request_overrides.RequestOverrides) request_overrides.OverrideFields {
+    const profile = dialect.profileFor(.openai, model);
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(allocator);
+    return .{
+        .temperature = o.temperature != null and profile.fixed_sampling,
+        .top_p = o.top_p != null and profile.fixed_sampling,
+        .response_format = if (o.response_format) |format| !(dialect.serializeResponseFormat(profile, format, &scratch, allocator) catch true) else false,
+        .prompt_cache_key = if (o.prompt_cache_key) |key| !(dialect.serializePromptCacheKey(profile, key, &scratch, allocator) catch true) else false,
+        .parallel_tool_calls = if (o.parallel_tool_calls) |enabled| !(dialect.serializeParallelToolCalls(profile, enabled, &scratch, allocator) catch true) else false,
+    };
+}
+
 pub fn serializeOpenAIRequest(allocator: std.mem.Allocator, model: []const u8, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, reasoning_effort: ?types.ReasoningEffort, tool_choice: ?json_mod.ToolChoice) ![]u8 {
     // Legacy 签名 wrapper:把散落的 reasoning_effort + tool_choice 包成 RequestOverrides
     // 转给 serializeOpenAIRequestWithOverrides。保留向后兼容(既有测试/调用方不动)。

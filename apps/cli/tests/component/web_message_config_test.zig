@@ -1319,84 +1319,174 @@ test "U6 A4: /state 快照含 agent roster(attach 见已 spawn 的 agent)" {
     try std.testing.expect(std.mem.indexOf(u8, json, "metacodes.plugin-inventory/v1") != null);
 }
 
-test "parity: /vim is no verb, so web/daemon answer it as unsupported and nothing changes" {
-    var fx: AppFixture = undefined;
-    try fx.setup(&.{TEXT_SSE});
-    defer fx.deinit();
-    var host = try DefaultRunHost.open(fx.app, false);
-    defer host.close() catch unreachable;
-    const wb = &host.resources.backend;
+fn unregisteredNote(a: std.mem.Allocator, name: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{{\"v\":1,\"type\":\"command_result\",\"data\":{{\"command\":\"{s}\",\"ok\":true,\"error_name\":null,\"message\":\"/{s} is not a registered command or skill, so it was sent as a message.\"}}}}", .{ name, name });
+}
+
+fn expectSentAsTyped(host: *DefaultRunHost, line: []const u8, expected: []const u8) !void {
     const a = std.testing.allocator;
-    const session_intent = cc.session_intent;
-
-    for (session_intent.BUILTIN_VERBS) |spec| try std.testing.expect(!std.mem.eql(u8, spec.name, "vim"));
-    const intent = session_intent.parse("/vim");
-    try std.testing.expect(intent == .skill);
-    try std.testing.expectEqualStrings("vim", intent.skill.head);
-
-    const session = host.abi.session;
-    try session.refresh();
-    const messages_before = session.message_count;
+    const wb = &host.resources.backend;
     const cursor = wb.journal.count();
-    var svc = cc.session_service.SessionService.init(fx.app.sessionCommands());
-    const outcome = cc.session_service.configOutcome(&svc, fx.arena.allocator(), intent);
-    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.unhandled, outcome.kind);
     var batch: cc.web_session.CommandBatch = .{};
     defer batch.deinit(a);
-    cc.web_session.execAbiCommand(&host.abi, wb, a, "/vim", &batch);
-    try std.testing.expect(!batch.run_planned);
-    try std.testing.expectEqual(@as(usize, 0), batch.inputs.items.len);
-    try session.refresh();
-    try std.testing.expectEqual(messages_before, session.message_count);
-    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
-
+    cc.web_session.execAbiCommand(&host.abi, wb, a, line, &batch);
     const lines = (try wb.journal.waitSince(a, cursor, 1)) orelse return error.NoJournal;
     defer {
-        for (lines) |line| a.free(line);
+        for (lines) |journal_line| a.free(journal_line);
         a.free(lines);
     }
-    const unsupported = "{\"v\":1,\"type\":\"command_result\",\"data\":{\"command\":\"vim\",\"ok\":false,\"error_name\":\"CommandUnsupported\",\"message\":\"unsupported here: /vim\"}}";
+    try std.testing.expectEqual(@as(usize, 1), lines.len);
+    try std.testing.expectEqualStrings(expected, lines[0]);
+    try std.testing.expect(batch.run_planned);
+    try std.testing.expectEqual(@as(usize, 1), batch.inputs.items.len);
+    try std.testing.expectEqualStrings(line, batch.inputs.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), batch.echoes.items.len);
+    try std.testing.expectEqualStrings(line, batch.echoes.items[0].text);
+}
+
+fn expectUnsupported(host: *DefaultRunHost, line: []const u8, command: []const u8) !void {
+    const a = std.testing.allocator;
+    const wb = &host.resources.backend;
+    const cursor = wb.journal.count();
+    var batch: cc.web_session.CommandBatch = .{};
+    defer batch.deinit(a);
+    cc.web_session.execAbiCommand(&host.abi, wb, a, line, &batch);
+    try std.testing.expect(!batch.run_planned);
+    try std.testing.expectEqual(@as(usize, 0), batch.inputs.items.len);
+    const lines = (try wb.journal.waitSince(a, cursor, 1)) orelse return error.NoJournal;
+    defer {
+        for (lines) |journal_line| a.free(journal_line);
+        a.free(lines);
+    }
+    const unsupported = try std.fmt.allocPrint(a, "{{\"v\":1,\"type\":\"command_result\",\"data\":{{\"command\":\"{s}\",\"ok\":false,\"error_name\":\"CommandUnsupported\",\"message\":\"unsupported here: {s}\"}}}}", .{ command, line });
+    defer a.free(unsupported);
     try std.testing.expectEqual(@as(usize, 1), lines.len);
     try std.testing.expectEqualStrings(unsupported, lines[0]);
 }
 
-test "parity: web/daemon answer /theme as unsupported, as they answer /vim, and save no theme" {
+test "parity: /vim is no command or Skill, so web/daemon queue it for the model as typed with the TUI's note" {
     var fx: AppFixture = undefined;
     try fx.setup(&.{TEXT_SSE});
     defer fx.deinit();
     var host = try DefaultRunHost.open(fx.app, false);
     defer host.close() catch unreachable;
-    const wb = &host.resources.backend;
+    const a = std.testing.allocator;
+    const session_intent = cc.session_intent;
+
+    for (session_intent.BUILTIN_VERBS) |spec| try std.testing.expect(!std.mem.eql(u8, spec.name, "vim"));
+    try std.testing.expect(session_intent.parse("/vim") == .skill);
+
+    const note = try unregisteredNote(a, "vim");
+    defer a.free(note);
+    try expectSentAsTyped(&host, "/vim", note);
+    const with_arguments = try unregisteredNote(a, "frobnicate");
+    defer a.free(with_arguments);
+    try expectSentAsTyped(&host, "/frobnicate the widget", with_arguments);
+    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
+}
+
+test "parity: web/daemon queue /theme and the other names metacodes-tui does not register for the model, with its note, and save no theme" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var host = try DefaultRunHost.open(fx.app, false);
+    defer host.close() catch unreachable;
     const a = std.testing.allocator;
 
-    const session = host.abi.session;
-    try session.refresh();
-    const messages_before = session.message_count;
-    for ([_][]const u8{ "/theme light", "/theme" }) |line| {
-        const cursor = wb.journal.count();
-        var batch: cc.web_session.CommandBatch = .{};
-        defer batch.deinit(a);
-        cc.web_session.execAbiCommand(&host.abi, wb, a, line, &batch);
-        try std.testing.expect(!batch.run_planned);
-        try std.testing.expectEqual(@as(usize, 0), batch.inputs.items.len);
-
-        const lines = (try wb.journal.waitSince(a, cursor, 1)) orelse return error.NoJournal;
-        defer {
-            for (lines) |journal_line| a.free(journal_line);
-            a.free(lines);
-        }
-        const unsupported = try std.fmt.allocPrint(a, "{{\"v\":1,\"type\":\"command_result\",\"data\":{{\"command\":\"theme\",\"ok\":false,\"error_name\":\"CommandUnsupported\",\"message\":\"unsupported here: {s}\"}}}}", .{line});
-        defer a.free(unsupported);
-        try std.testing.expectEqual(@as(usize, 1), lines.len);
-        try std.testing.expectEqualStrings(unsupported, lines[0]);
+    const Case = struct { line: []const u8, name: []const u8 };
+    for ([_]Case{
+        .{ .line = "/theme light", .name = "theme" },
+        .{ .line = "/theme", .name = "theme" },
+        .{ .line = "/kg", .name = "kg" },
+        .{ .line = "/cost", .name = "cost" },
+        .{ .line = "/models", .name = "models" },
+        .{ .line = "/tools", .name = "tools" },
+        .{ .line = "/loop on 3", .name = "loop" },
+        .{ .line = "/doctor", .name = "doctor" },
+        .{ .line = "/config path", .name = "config" },
+        .{ .line = "/btw what changed", .name = "btw" },
+        .{ .line = "/recap", .name = "recap" },
+        .{ .line = "/alias", .name = "alias" },
+        .{ .line = "/providers", .name = "providers" },
+        .{ .line = "/md-test", .name = "md-test" },
+        .{ .line = "/task-test:a label", .name = "task-test:a" },
+        .{ .line = "/model:deploy prod", .name = "model:deploy" },
+    }) |case| {
+        const note = try unregisteredNote(a, case.name);
+        defer a.free(note);
+        try expectSentAsTyped(&host, case.line, note);
     }
-    try session.refresh();
-    try std.testing.expectEqual(messages_before, session.message_count);
     try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
     if (fx.tmp.dir.readFileAlloc(std.testing.io, "config.json", a, .limited(1 << 16))) |config| {
         defer a.free(config);
         try std.testing.expect(std.mem.indexOf(u8, config, "theme") == null);
     } else |err| try std.testing.expectEqual(error.FileNotFound, err);
+}
+
+test "parity: a / line whose name metacodes-tui cannot read as a command is queued as plain text without a note" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var host = try DefaultRunHost.open(fx.app, false);
+    defer host.close() catch unreachable;
+    const queued = "{\"v\":1,\"type\":\"command_result\",\"data\":{\"command\":\"prompt\",\"ok\":true,\"error_name\":null,\"message\":\"queued for run\"}}";
+    for ([_][]const u8{ "/usr/local/bin/tool --help", "/ spaced", "/-dash", "/a.b" }) |line| try expectSentAsTyped(&host, line, queued);
+}
+
+test "parity: web/daemon still answer a command metacodes-tui registers but they cannot run, and a Skill, as unsupported" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    try fx.tmp.dir.createDirPath(std.testing.io, ".agents/skills/web-offered");
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".agents/skills/web-offered/SKILL.md", .data = "---\nname: web-offered\ndescription: offered to the web session\n---\nFollow the web skill.\n" });
+    try fx.tmp.dir.createDirPath(std.testing.io, ".agents/skills/background-only");
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".agents/skills/background-only/SKILL.md", .data = "---\nname: background-only\ndescription: only the model calls it\nuser-invocable: false\n---\nModel only.\n" });
+    var host = try DefaultRunHost.open(fx.app, false);
+    defer host.close() catch unreachable;
+    const a = std.testing.allocator;
+
+    const Case = struct { line: []const u8, command: []const u8 };
+    for ([_]Case{
+        .{ .line = "/login", .command = "login" },
+        .{ .line = "/status", .command = "status" },
+        .{ .line = "/help", .command = "help" },
+        .{ .line = "/teamwork build it", .command = "teamwork" },
+        .{ .line = "/model", .command = "model" },
+        .{ .line = "/web-offered", .command = "web-offered" },
+        .{ .line = "/web-offered with words", .command = "web-offered" },
+    }) |case| try expectUnsupported(&host, case.line, case.command);
+
+    const model_only = try unregisteredNote(a, "background-only");
+    defer a.free(model_only);
+    try expectSentAsTyped(&host, "/background-only", model_only);
+    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
+}
+
+test "L2 serve parity: an unregistered /name reaches the model as typed and the Host gets the TUI's note first" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    try postCommand(a, web.port, "/frobnicate the widget");
+    const sse = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(sse);
+    const lines = try dataLines(a, sse);
+    defer a.free(lines);
+    const note = try unregisteredNote(a, "frobnicate");
+    defer a.free(note);
+    const noted = try expectLine(lines, note);
+    const echoed = try expectLine(lines, "\"type\":\"user_message\"");
+    try std.testing.expect(std.mem.indexOf(u8, lines[echoed], "\"text\":\"/frobnicate the widget\"") != null);
+    try std.testing.expect(noted < echoed);
+    _ = try expectLine(lines, "\"type\":\"run_done\"");
+    try std.testing.expectEqual(@as(usize, 0), countLines(lines, "CommandUnsupported"));
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+    try std.testing.expect(fx.providerSaw("/frobnicate the widget"));
 }
 
 test "L2 web ABI commands: edit rewinds the real history and a refused edit starts no run" {
