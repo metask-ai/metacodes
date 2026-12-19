@@ -250,7 +250,7 @@ status, compatibility boundaries, and entry points are defined by
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
 - **A route whose base URL ends in another protocol's endpoint is refused:**
-  where a Session runs on AgentCore (the interactive CLI, `--web`, `serve`,
+  where a Session runs on AgentCore (the interactive CLI, `serve`,
   `metacodes-tui`, `/model`), a `--base-url` or route that ends in
   `/chat/completions`, `/responses` or `/messages` while the selected
   protocol is another one, such as `--openai-protocol responses` with
