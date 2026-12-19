@@ -2576,6 +2576,7 @@ class TuiRsTest(unittest.TestCase):
                         "cargo clippy --locked --lib --bins -- -D warnings", "--test windows_conhost",
                         "--manifest-path third_party/crossterm/Cargo.toml", "scripts/first-frame.sh",
                         "--manifest-path third_party/crossterm/Cargo.toml --lib event::",
+                        "--manifest-path third_party/crossterm/Cargo.toml --lib alt_code",
                         'echo "::error::$title failed"'):
             with self.subTest(command=command):
                 self.assertIn(command, script)

@@ -29,6 +29,7 @@ case "$target" in
     run "Tests" cargo test --locked --no-fail-fast --lib --bins "${windows_tests[@]}"
     run "Tests (crossterm console input)" cargo test --locked --manifest-path third_party/crossterm/Cargo.toml --lib unknown_input_record
     run "Tests (crossterm key parser)" cargo test --locked --manifest-path third_party/crossterm/Cargo.toml --lib surrogate
+    run "Tests (crossterm alt codes)" cargo test --locked --manifest-path third_party/crossterm/Cargo.toml --lib alt_code
     ;;
   *)
     exe=
