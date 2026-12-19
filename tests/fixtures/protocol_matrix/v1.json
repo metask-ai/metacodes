@@ -302,6 +302,29 @@
       }
     },
     {
+      "id": "A31c",
+      "group": "protocol",
+      "cell": "--openai-protocol chat_completions with no --provider, on the full Messages endpoint",
+      "args": ["--api-key", "sk-matrix-direct", "--base-url", "{origin}/v1/messages", "--model", "claude-sonnet-4-6", "--openai-protocol", "chat_completions", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "error: the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and {origin}/v1/messages has none: its route speaks Anthropic Messages. Drop the protocol, or choose a provider with an OpenAI route.\n"
+      }
+    },
+    {
+      "id": "A31d",
+      "group": "protocol",
+      "cell": "METACODES_OPENAI_PROTOCOL=responses with no --provider, on a Gemini model",
+      "env": ["METACODES_OPENAI_PROTOCOL=responses"],
+      "args": ["--api-key", "sk-matrix-direct", "--base-url", "{origin}/v1beta", "--model", "gemini-2.5-flash", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "error: the OpenAI protocol responses (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and {origin}/v1beta has none: its route speaks Gemini. Drop the protocol, or choose a provider with an OpenAI route.\n"
+      }
+    },
+    {
       "id": "A31",
       "group": "protocol",
       "cell": "--openai-protocol chat_completions on a provider whose default route is Messages and which has an OpenAI channel",
