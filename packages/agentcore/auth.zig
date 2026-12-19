@@ -552,15 +552,39 @@ fn beginMetask(login: *Login, request: BeginRequest, failure: *Failure) Error!vo
 
 fn beginStored(login: *Login, failure: *Failure) Error!void {
     const unreadable = "the stored Metask sign-in could not be read";
-    var session = provider_oauth.Session.initHome(allocator, login.root, provider_ids.Slug.lit("metask")) catch return refuse(failure, wire.STATUS_INTERNAL_ERROR, unreadable);
-    defer session.deinit();
-    const loaded = session.load() catch return refuse(failure, wire.STATUS_INTERNAL_ERROR, unreadable);
-    if (!loaded) return refuse(failure, wire.STATUS_INVALID_STATE, "no Metask sign-in is stored; sign in first");
-    const tokens = session.tokens orelse return refuse(failure, wire.STATUS_INVALID_STATE, "no Metask sign-in is stored; sign in first");
-    const gateway = (metask_oauth.modelGateway(tokens.gateway_url) catch null) orelse return refuse(failure, wire.STATUS_INVALID_STATE, "the stored Metask sign-in names no model gateway");
-    const models = metask_listing.kept(allocator, login.root, .{ .session = .{ .gateway = gateway, .bearer = "" } }) orelse
-        return refuse(failure, wire.STATUS_INVALID_STATE, "no model list is kept for the stored Metask sign-in; sign in again");
-    defer allocator.free(models);
+    const kept_gateway, const kept_models = blk: {
+        var session = provider_oauth.Session.initHome(allocator, login.root, provider_ids.Slug.lit("metask")) catch return refuse(failure, wire.STATUS_INTERNAL_ERROR, unreadable);
+        defer session.deinit();
+        const loaded = session.load() catch return refuse(failure, wire.STATUS_INTERNAL_ERROR, unreadable);
+        if (!loaded) return refuse(failure, wire.STATUS_INVALID_STATE, "no Metask sign-in is stored; sign in first");
+        const tokens = session.tokens orelse return refuse(failure, wire.STATUS_INVALID_STATE, "no Metask sign-in is stored; sign in first");
+        const gateway = (metask_oauth.modelGateway(tokens.gateway_url) catch null) orelse return refuse(failure, wire.STATUS_INVALID_STATE, "the stored Metask sign-in names no model gateway");
+        const kept = metask_listing.kept(allocator, login.root, .{ .session = .{ .gateway = gateway, .bearer = "" } }) orelse break :blk .{ null, null };
+        errdefer allocator.free(kept);
+        const gateway_copy = allocator.dupe(u8, gateway) catch return outOfMemory(failure);
+        break :blk .{ gateway_copy, kept };
+    };
+    if (kept_gateway) |gateway| {
+        defer allocator.free(gateway);
+        defer allocator.free(kept_models.?);
+        return adoptStoredWorker(login, gateway, kept_models.?, failure);
+    }
+    switch (offer_catalog.fetchSession(login.root)) {
+        .listed => |listed| {
+            defer allocator.free(listed.gateway);
+            defer allocator.free(listed.body);
+            offer_catalog.rememberMetask(login.root, listed.gateway, listed.body);
+            return adoptStoredWorker(login, listed.gateway, listed.body, failure);
+        },
+        .outcome => |outcome| switch (outcome) {
+            .not_signed_in => return refuse(failure, wire.STATUS_INVALID_STATE, "no Metask sign-in is stored; sign in first"),
+            .failed => |reason| return refuse(failure, wire.STATUS_INVALID_STATE, reason),
+            .not_asked, .listed => return refuse(failure, wire.STATUS_INVALID_STATE, "the model list could not be fetched"),
+        },
+    }
+}
+
+fn adoptStoredWorker(login: *Login, gateway: []const u8, models: []const u8, failure: *Failure) Error!void {
     const worker = metask_sign_in.Worker.create(allocator, processIo(), .{ .open_browser = false, .progress = false, .list_models = false }) catch return outOfMemory(failure);
     worker.adoptStored(gateway, models) catch {
         worker.release();

@@ -3517,7 +3517,9 @@ session stored before it) also drops `api_key`, `oauth`, `selected_model` and
 re-sign-in while a session is stored (`--reauth`) drops `api_key` and `oauth`
 and keeps the chosen model. `begin_login` with `method: "stored_session"` lists
 the models the stored sign-in kept on this machine, without OAuth and without a
-request. `complete_login` with `{"action":"choose","model","effort"}` writes only
+request; when no model list is kept yet, it fetches the gateway's listing once
+with the stored session (renewing the access token if needed), keeps it, and
+proceeds, refusing with the fetch error only if the fetch fails. `complete_login` with `{"action":"choose","model","effort"}` writes only
 `selected_model` and `reasoning_effort` to `auth.json`, atomically (a temporary
 file, then a rename), keeps every other field, and sends nothing; a write that
 fails leaves the stored file as it was.

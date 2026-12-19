@@ -226,7 +226,7 @@ pub fn build(failure: *Failure, root: []const u8, listing: Listing) Error!Built 
     return .{ .host = host, .refresh = outcome };
 }
 
-const SessionListed = union(enum) {
+pub const SessionListed = union(enum) {
     listed: struct { gateway: []u8, body: []u8 },
     outcome: Refresh,
 };
@@ -243,7 +243,7 @@ fn refreshSession(root: []const u8) Refresh {
     };
 }
 
-fn fetchSession(root: []const u8) SessionListed {
+pub fn fetchSession(root: []const u8) SessionListed {
     var session = provider_oauth.Session.initHome(allocator, root, Slug.lit("metask")) catch return .{ .outcome = .not_signed_in };
     defer session.deinit();
     const loaded = session.load() catch return .{ .outcome = .not_signed_in };

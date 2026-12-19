@@ -620,3 +620,105 @@ test "L2 kernel login ABI: a re-sign-in while a session is stored keeps the chos
     try testing.expect((try authField(fixture.arena(), auth, "api_key")) == null);
     try testing.expectEqualStrings("glm-5", (try authField(fixture.arena(), auth, "selected_model")).?.string);
 }
+
+test "L2 kernel login ABI: stored_session fetches and keeps the gateway listing when cache/models is empty" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.startCassette(&.{KEPT_MODELS}, 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    _ = try fixture.importToken(try fixture.tokenJson(origin, "at-uncached"));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "cache/models", .{}));
+
+    const first = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(first);
+    const listed = try fixture.settle(first);
+    try testing.expectEqualStrings("awaiting_completion", listed.get("state").?.string);
+    try expectContains(listed.get("models_json").?.string, "glm-5-air");
+    try testing.expectEqual(@as(usize, 1), site.requestCount());
+    const req = site.requestAt(0).?;
+    try testing.expectEqualStrings("GET /v1/models HTTP/1.1", requestLine(req));
+    try expectContains(req.raw, "Bearer at-uncached");
+
+    var cache_dir = try fixture.tmp.dir.openDir(testing.io, "cache/models", .{ .iterate = true });
+    defer cache_dir.close(testing.io);
+    var it = cache_dir.iterate();
+    var cache_files: usize = 0;
+    while (try it.next(testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        cache_files += 1;
+        const cached_bytes = try cache_dir.readFileAlloc(testing.io, entry.name, a, .limited(1 << 20));
+        try expectContains(cached_bytes, "glm-5-air");
+    }
+    try testing.expectEqual(@as(usize, 1), cache_files);
+
+    const done = try fixture.complete(first, "{\"action\":\"choose\",\"model\":\"glm-5\",\"effort\":null}");
+    try testing.expectEqual(wire.STATUS_OK, done.code);
+    const auth = try fixture.read("auth.json");
+    try testing.expectEqualStrings("glm-5", (try authField(a, auth, "selected_model")).?.string);
+
+    const second = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(second);
+    const cached = try fixture.settle(second);
+    try testing.expectEqualStrings("awaiting_completion", cached.get("state").?.string);
+    try expectContains(cached.get("models_json").?.string, "glm-5-air");
+    try testing.expectEqual(@as(usize, 1), site.requestCount());
+}
+
+test "L2 kernel login ABI: stored_session with no kept listing refuses with the fetch error when the gateway rejects it" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.startWithStatus("{\"error\":\"unauthorized\"}", 0, "HTTP/1.1 401 Unauthorized");
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    _ = try fixture.importToken(try fixture.tokenJson(origin, "at-refused"));
+
+    var login: ?*wire.LoginHandle = null;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const code = fixture.api.auth().beginLogin()(fixture.runtime, sdk.bytesView("{\"method\":\"stored_session\",\"progress\":false}"), &login, &diagnostic);
+    const message = try fixture.take(&diagnostic);
+    try testing.expectEqual(wire.STATUS_INVALID_STATE, code);
+    try testing.expect(login == null);
+    try expectContains(message, "refused");
+    try testing.expect(std.mem.indexOf(u8, message, "sign in again") == null);
+    try testing.expectEqual(@as(usize, 1), site.requestCount());
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "cache/models", .{}));
+}
+
+test "L2 kernel login ABI: stored_session renews an expired session before fetching an uncached listing" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var gateway = try harness.MockServer.startCassette(&.{KEPT_MODELS}, 0);
+    defer gateway.stop();
+    const gateway_origin = try originOf(a, gateway);
+    const refreshed_body = try fixture.tokenJson(gateway_origin, "at-renewed");
+    var site = try harness.MockServer.startCassette(&.{refreshed_body}, 0);
+    defer site.stop();
+    const site_origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", site_origin);
+    const expired_at = core.util_time.nowUnix() - 360;
+    const expired_session = try std.fmt.allocPrint(a,
+        \\{{"access_token":"at-expired","refresh_token":"mrt-expired","expires_at":{d},"gateway_url":"{s}","scope":"read model:invoke"}}
+    , .{ expired_at, gateway_origin });
+    try fixture.tmp.dir.createDirPath(testing.io, "oauth");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "oauth/metask.json", .data = expired_session });
+
+    const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(login);
+    const listed = try fixture.settle(login);
+    try testing.expectEqualStrings("awaiting_completion", listed.get("state").?.string);
+    try expectContains(listed.get("models_json").?.string, "glm-5-air");
+    try testing.expectEqual(@as(usize, 1), site.requestCount());
+    try testing.expectEqual(@as(usize, 1), gateway.requestCount());
+    try expectContains(gateway.requestAt(0).?.raw, "Bearer at-renewed");
+    const stored = try fixture.read("oauth/metask.json");
+    try expectContains(stored, "at-renewed");
+}
