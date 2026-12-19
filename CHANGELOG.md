@@ -289,6 +289,14 @@ status, compatibility boundaries, and entry points are defined by
   and so are the benchmark runs, which set only the variables. A
   `METACODES_OPENAI_PROTOCOL` outside `chat`, `chat_completions` and
   `responses` still exits 2 even when the flag is given.
+- **A route whose base URL ends in another protocol's endpoint is refused:**
+  where a Session runs on AgentCore (the interactive CLI, `serve`,
+  `metacodes-tui`, `/model`), a `--base-url` or route that ends in
+  `/chat/completions`, `/responses` or `/messages` while the selected
+  protocol is another one, such as `--openai-protocol responses` with
+  `…/v1/chat/completions`, is refused with a message naming both protocols
+  instead of sending the request there. A base URL without an endpoint path
+  is used as before ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **`GET /` on `serve` answers with a page that lists the session's
   endpoints:** the single-session `serve` (and `--web`) used to answer with the
   bundled browser UI. It now answers `200` with a page that lists `/health`,
