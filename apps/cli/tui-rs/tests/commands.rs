@@ -451,12 +451,8 @@ fn saved(role: &str, text: &str) -> SavedMessage {
 }
 
 #[test]
-fn resume_lists_sessions_and_loads_one_by_number_or_prefix() {
+fn resume_loads_a_session_by_number_or_prefix() {
     let mut d = driver("");
-    d.kernel.sessions_json = Some(r#"{"project_dir":"/p","sessions":[]}"#.into());
-    send(&mut d, "/resume");
-    assert_eq!(last(&d).1, "No previous sessions in this project.");
-
     d.kernel.sessions_json = Some(
         r#"{"project_dir":"/p","sessions":[
             {"session_id":"aaaa00000000000000000001","title":"fix the build","model":"m1","last_modified_ns":2,"message_count":4},
@@ -470,26 +466,6 @@ fn resume_lists_sessions_and_loads_one_by_number_or_prefix() {
             saved("assistant", "old answer"),
         ],
     );
-    send(&mut d, "/resume");
-    let text: Vec<String> = d.state.transcript.plain_lines(80);
-    let joined = text.join("\n");
-    assert!(
-        joined.contains("  ⎿  Recent sessions (most recent first):"),
-        "{joined}"
-    );
-    assert!(
-        joined.contains("       1) aaaa00000000000000000001  fix the build  (4 msgs, model=m1)"),
-        "{joined}"
-    );
-    assert!(
-        joined.contains("       2) bbbb00000000000000000002  (no title)  (2 msgs, model=m2)"),
-        "{joined}"
-    );
-    assert!(
-        joined.contains("     Use /resume <id> (or /resume <N>) to load a session."),
-        "{joined}"
-    );
-
     send(&mut d, "/resume zzz");
     assert_eq!(last(&d).1, "No session matching 'zzz'");
 
@@ -508,7 +484,7 @@ fn resume_lists_sessions_and_loads_one_by_number_or_prefix() {
         last(&d).1,
         "Resumed session (2 messages). Continue by sending a message."
     );
-    assert!(!screen(&d).contains("Recent sessions"));
+    assert!(!screen(&d).contains("Resume a session"));
 
     send(&mut d, "/resume 9");
     assert_eq!(last(&d).1, "No session matching '9'");

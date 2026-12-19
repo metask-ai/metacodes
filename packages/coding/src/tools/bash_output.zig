@@ -64,6 +64,7 @@ const result_budget = @import("metacodes-kernel").result_budget;
 const util_json = @import("metacodes-base").util.json;
 const utf8 = @import("metacodes-base").util.utf8;
 const job_registry = @import("../core/job_registry.zig");
+const hidden_output = @import("../core/hidden_output.zig");
 const JobRegistry = job_registry.JobRegistry;
 const JobEntry = job_registry.JobEntry;
 
@@ -371,6 +372,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     registry.reapExited();
 
     var job = registry.getForOwner(job_id, ctx.session) orelse return error.JobNotFound;
+    if (job.output_hidden) return hidden_output.note(allocator, if (job.status == .running) .running else if (job.exit_code) |code| .{ .exited = code } else .stopped);
     const call_started = time.nowMs();
 
     const want_stdout = args.stdout;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const hidden_output = @import("hidden_output.zig");
 
 pub const Millis = i64;
 
@@ -67,6 +68,7 @@ pub const End = union(enum) {
     killed,
     expired: struct { after_ms: u64, events_delivered: u32 },
     too_much_output,
+    output_hidden: hidden_output.Exit,
 };
 
 pub const Notice = struct {

@@ -48,9 +48,12 @@ pub fn permission_lines(d: &PermissionDialog, cols: u16, rows: u16) -> Vec<Line<
     let mut content: Vec<Vec<Span<'static>>> = Vec::new();
     if !page.arguments_only {
         content.push(vec![Span::styled(
-            d.request.tool.name.clone(),
+            crate::app::dialog::permission_tool_label(&d.request.tool),
             theme::bold(),
         )]);
+        for row in d.reason_rows(width) {
+            content.push(vec![Span::styled(row, theme::dim())]);
+        }
     }
     for line in shown {
         content.push(vec![Span::styled(line.clone(), theme::dim())]);

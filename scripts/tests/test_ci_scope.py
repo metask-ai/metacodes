@@ -2420,6 +2420,19 @@ class RustTuiTest(unittest.TestCase):
                 self.assertEqual((outputs["suites"], outputs["tty"], outputs["units"], outputs["product"]),
                                  ("true", "false", "false", "false"))
 
+    def test_the_screen_model_the_tty_suite_shares_runs_the_suites_the_tty_suite_and_the_tui_kernel_job(self) -> None:
+        for path in ci_scope.TTY_SCREEN_MODEL:
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file(), path)
+                self.assertTrue(path.startswith(ci_scope.RUST_TUI_PREFIX), path)
+                self.assertEqual(ci_scope.path_kind(path, self.layout), "suite-test")
+                changes = [("M", path)]
+                scope, reason = self.decide(changes)
+                self.assertEqual(scope, "tests", reason)
+                chosen = ci_scope.select(scope, changes, self.layout)
+                self.assertTrue(chosen.units and chosen.tty and chosen.tui_kernel and chosen.tui_rs, chosen)
+                self.assertEqual(chosen.tty_domains, ())
+
     def test_a_workflow_of_its_own_for_the_rust_tui_takes_the_full_scope(self) -> None:
         self.assertFalse((ROOT / REMOVED_TUI_WORKFLOW).exists())
         self.assertFalse(ci_scope.is_ci(REMOVED_TUI_WORKFLOW))
@@ -2629,7 +2642,9 @@ class TuiRsTest(unittest.TestCase):
     def test_a_rust_tui_change_runs_it_and_no_zig_suite(self) -> None:
         for path in ("apps/cli/tui-rs/src/main.rs", "apps/cli/tui-rs/Cargo.lock",
                      "apps/cli/tui-rs/tests/installed_first_frame.rs", "apps/cli/tui-rs/scripts/first-frame.sh",
-                     "apps/cli/tui-rs/agentcore-lock/aarch64-macos.json", "apps/cli/tui-rs/README.md"):
+                     "apps/cli/tui-rs/agentcore-lock/aarch64-macos.json", "apps/cli/tui-rs/README.md",
+                     "apps/cli/tui-rs/third_party/crossterm/src/event/source/unix/mio.rs",
+                     "apps/cli/tui-rs/third_party/crossterm/Cargo.toml"):
             for changes in ([("M", path)], [("A", path)], [("M", path), ("M", "doc/API.md")]):
                 with self.subTest(changes=changes):
                     scope, reason, chosen = self.chosen(changes)
@@ -2764,6 +2779,7 @@ class TuiRsTest(unittest.TestCase):
                         "cargo test --locked --no-fail-fast", "cargo test --locked --no-fail-fast --features kernel",
                         "cargo clippy --locked --lib --bins -- -D warnings", "--test windows_conhost",
                         "--manifest-path third_party/crossterm/Cargo.toml", "scripts/first-frame.sh",
+                        "--manifest-path third_party/crossterm/Cargo.toml --lib event::",
                         'echo "::error::$title failed"'):
             with self.subTest(command=command):
                 self.assertIn(command, script)

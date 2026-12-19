@@ -16,7 +16,7 @@ const term = @import("tui/term.zig");
 const ansi = @import("tui/ansi.zig");
 const Theme = @import("tui/theme.zig").Theme;
 const kernel_auth = @import("../kernel_auth.zig");
-const sign_in = @import("sign_in.zig");
+const sign_in = @import("../app/sign_in.zig");
 const terminal_prompt = @import("../app/terminal_prompt.zig");
 
 const Pane = pane_mod.Pane;

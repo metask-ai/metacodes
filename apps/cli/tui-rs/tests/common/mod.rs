@@ -6,6 +6,10 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -316,6 +320,21 @@ impl Session {
         format!("{};", String::from_utf8_lossy(&rest[..end]))
     }
 
+    pub fn keys_since(&self, from: usize) -> Vec<String> {
+        let needle = b"\x1b]7718;";
+        let mut keys = Vec::new();
+        let mut rest = &self.raw[from.min(self.raw.len())..];
+        while let Some(pos) = find(rest, needle) {
+            rest = &rest[pos + needle.len()..];
+            let Some(end) = rest.iter().position(|&b| b == 0x07) else {
+                break;
+            };
+            keys.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+            rest = &rest[end + 1..];
+        }
+        keys
+    }
+
     pub fn body_rows(&self) -> usize {
         self.mark()
             .split(';')
@@ -446,6 +465,79 @@ impl Drop for Session {
             let _ = self.child.wait();
         }
     }
+}
+
+const STALL_TICK: Duration = Duration::from_millis(2);
+const STALL_KEPT: Duration = Duration::from_millis(20);
+
+pub struct Stalls {
+    gaps: Arc<Mutex<Vec<(Instant, Duration)>>>,
+    stop: Arc<AtomicBool>,
+    ticker: Option<thread::JoinHandle<()>>,
+}
+
+impl Stalls {
+    pub fn watch() -> Self {
+        let gaps = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ticker = {
+            let gaps = Arc::clone(&gaps);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut last = Instant::now();
+                while !stop.load(Ordering::Acquire) {
+                    thread::sleep(STALL_TICK);
+                    let now = Instant::now();
+                    let late = now.duration_since(last).saturating_sub(STALL_TICK);
+                    if late >= STALL_KEPT {
+                        gaps.lock().unwrap().push((now, late));
+                    }
+                    last = now;
+                }
+            })
+        };
+        Self {
+            gaps,
+            stop,
+            ticker: Some(ticker),
+        }
+    }
+
+    pub fn longest_since(&self, from: Instant) -> Duration {
+        self.gaps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(end, _)| *end > from)
+            .map(|(end, late)| (*late).min(end.duration_since(from)))
+            .max()
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Stalls {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(ticker) = self.ticker.take() {
+            let _ = ticker.join();
+        }
+    }
+}
+
+pub enum Timing {
+    Kept,
+    Stalled(String),
+}
+
+pub fn retry_stalled(attempts: usize, mut attempt: impl FnMut() -> Timing) {
+    let mut stalled = Vec::new();
+    for _ in 0..attempts {
+        match attempt() {
+            Timing::Kept => return,
+            Timing::Stalled(why) => stalled.push(why),
+        }
+    }
+    panic!("every attempt overran its limit while the test process stalled: {stalled:#?}");
 }
 
 pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {

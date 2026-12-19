@@ -15,6 +15,34 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- A background sub-agent (`Task` or `Agent` with `run_in_background`) can call
+  the Session's Host tools, and so can one that a model-invoked Skill or a
+  forked Skill starts. The Session's callback flag
+  `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4; `CALLBACK_FLAGS_ALL` is now 7)
+  turns this on. Such a call's callback runs after the Run that started the
+  job may have returned, with that Run's `run_id` and the job's id in the new
+  `RunContextV1.job_id`. The job ends `failed` when a Host tool returns
+  `HOST_FATAL`, and the Session is poisoned. Destroying the Session or calling
+  `stop_all` from such a callback returns `BUSY`.
+- Python: `metacodes.current_tool_context()` returns the `ToolContext`
+  (`session_id`, `run_id`, `job_id`) of the Python tool handler running on the
+  thread. The Python `Session` takes `background_host_tools`, default `True`.
+- Node: a tool handler gets a second argument, the context `{ sessionId,
+  runId, jobId }`. The Session option `backgroundHostTools` defaults to
+  `true`. `session.close()` answers the Host calls still waiting for a handler
+  with `session closing` before it destroys the Session, and only once AgentCore
+  has admitted the close.
+- A `destroy` or `stop_all` that AgentCore admits, while a background job is
+  starting or running, calls `on_event` with the null-context JSON
+  `{"background_host_calls_closing":{"reason":"destroy"}}` (or
+  `"stop_background"`) on the calling thread, after it aborts the background jobs
+  and before it waits for their threads. A Session with no active background job,
+  and a refused call, send nothing. A non-`EVENT_CONTINUE` result makes `stop_all`
+  return `STATUS_CALLBACK_FAILED` and poisons the Session; `destroy` returns OK
+  (see the binary ABI document, the sub-agents section).
+
 ### Changed
 
 - The Zig SDK's `PermissionMode.parseName` accepts `full_access` and
@@ -44,20 +72,82 @@ empty `### Migration`.
   so its searches go to that backend with the backend's model and key. A
   member of a lead without a backend still has none.
 
+- A Bash or Monitor call that reads a stored password no longer asks in full
+  access (`bypassPermissions`), and its output is hidden. The commands are
+  `security find-generic-password` and `find-internet-password` with `-w` or
+  `-g` (also combined, as in `-gw`), `security dump-keychain` without `-d`
+  is an attribute read that does not ask, `secret-tool lookup` and
+  `secret-tool search`, and on Windows `Get-StoredCredential`, the
+  CredentialManager module, `PasswordVault` `.RetrievePassword()` and
+  `.GetNetworkCredential().Password`, in the PowerShell and cmd dialects.
+  A subcommand or argument taken from a variable, a backquote, `$'...'` or
+  `$(...)`, or a password read in a heredoc script, counts as a read too.
+  The output reaches no Host callback, transcript, span or tool-result
+  artifact: the tool result is `Output hidden: this command read a stored
+  password. Exit code N. To use the password, pass it to the target program
+  within the same command.` The hiding holds in every permission mode and
+  after an approval. A hidden call reports no file change: no diff or path
+  of a file it wrote, and the file-change contract says the report is
+  incomplete, so a Host reads silence as unknown, not as no change; BashOutput and a background Monitor's end notice say the
+  same. Other attribute reads (`security list-keychains`, `show-keychain-info`,
+  `default-keychain`, `secret-tool store`, `clear`, `lock`, `cmdkey /list`)
+  are not hidden and not asked in full access.
+
+- A call that writes a stored password to a file, or exports a keychain,
+  asks in every permission mode, including full access, and cannot be made
+  "always allow": `security export`, `security dump-keychain -d`, and a read
+  of a password in the same command as a redirection to a file other than
+  `/dev/null`, a `tee`, `-o` or `--output`, `dd of=`, `Export-Clixml`,
+  `Out-File`, or a heredoc.
+
+- Permission requests carry an optional `reason`. It is
+  `credential_to_file` for the calls above that write a password to a file or
+  export a keychain, and absent otherwise.
+
+- A permission request's `tool` carries an optional `server`, the MCP server's
+  name, for an MCP tool (`namespace` `mcp`). The Tool is `mcp__<server>__<name>`;
+  `binding`, the request id and the grants are unchanged.
+
 ### Removed
 
 - The Windows bundle no longer carries `bin/metacodes-fs-helper.exe`; nothing
   on Windows ever ran it (Windows has no sandbox backend).
-
 ### Migration
 
+- A Host whose callback thread blocks until `destroy` or `stop_all` returns
+  answers its pending background Host calls on `background_host_calls_closing`.
+  The C, Python and Rust SDKs need no change.
 - A Host that loads the library from a metacodes install
   (`~/.local/opt/metacodes/sdk/agentcore`, found by default by the Node and
   Python SDKs) sets `METACODES_AGENTCORE_LIB` or `METACODES_AGENTCORE_SDK` to
   an AgentCore bundle of its own, or reinstalls the SDK with
   `scripts/install.sh --sdk <AgentCore bundle>` and updates with
   `metacodes update --no-sdk`.
+- ABI revision 36. The fixed size of `metask_agentcore_run_context_v1` stays 56
+  bytes, but its last 16 bytes were `reserved[2]` and are now the `job_id`
+  `bytes_view`. Rebuild against the revision-36 header, bindings and SDK; a
+  revision-35 library is refused at discovery.
+- A background sub-agent's tool list changes when the Session lacks
+  `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS`: the Host tools are left out, so the
+  provider requests of a background sub-agent carry different bytes than before.
+  A Host that wants them back sets the flag. Zig, C and Rust set it in
+  `SessionCallbacksV1.flags`. Python (`background_host_tools=False` to opt out)
+  and Node (`backgroundHostTools: false`) set it by default.
+- A Host tool that checks `RunContextV1` for identity must accept a non-empty
+  `job_id` (a background sub-agent's call); an empty one is the Run's own path.
 - Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
+
+- A Host that shows an MCP tool's permission request names it
+  `mcp__<server>__<name>` from `tool.server` and `tool.name`.
+
+- A Host that shows a permission request for `Bash` or `Monitor` shows the
+  `reason` when it is present. The request still carries `hard_to_undo: true`
+  for the file-writing calls, so a Host offers no "always allow" for it and
+  defaults to deny.
+
+- A Host that reads a Bash tool result for a password-reading command finds
+  the hidden note instead of the command's output. It does not need the
+  output to decide anything, and the password is no longer in the result.
 
 ## 0.23.0 — 2026-12-17
 

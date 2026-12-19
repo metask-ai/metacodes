@@ -1,6 +1,5 @@
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
 const cli_args = @import("cli_arguments.zig");
 const startup = @import("metacodes-runner").startup;
 const core = @import("test_core");
@@ -371,17 +370,27 @@ fn sendHi(app: *App) !void {
     handle.deinit();
 }
 
-/// Pick, in `/model`, the first offer whose name contains `typed`, of
-/// `provider`, for this session.
+/// Pick the first ready offer whose name contains `typed`, of `provider`,
+/// for this session.
 fn pick(app: *App, typed: []const u8, provider: []const u8) !void {
-    const picker_host = cc.repl_picker_host;
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    for (typed) |byte| _ = picker_host.onKey(app.modelRoutes(), &ui, .{ .char = byte }, .unguarded);
-    const focused = ui.picker.focusedOffer() orelse return error.NothingToPick;
-    try testing.expect(focused.provider_id.eqlText(provider));
-    try testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
+    const routes = app.modelRoutes();
+    var snapshot = try routes.snapshot(testing.allocator);
+    defer snapshot.deinit();
+    for (snapshot.offers, snapshot.ready) |offer, ready| {
+        if (!ready or std.mem.indexOf(u8, offer.request_model_id, typed) == null) continue;
+        try testing.expect(offer.provider_id.eqlText(provider));
+        const outcome = try routes.commit(routes.ctx, .{ .offer_id = offer.offer_id, .offer_revision = offer.offer_revision, .scope = .session });
+        try testing.expect(outcome == .committed);
+        return;
+    }
+    return error.NothingToPick;
+}
+
+fn offered(app: *App, model: []const u8) !bool {
+    var snapshot = try app.modelRoutes().snapshot(testing.allocator);
+    defer snapshot.deinit();
+    for (snapshot.offers, snapshot.ready) |offer, ready| if (ready and std.mem.eql(u8, offer.request_model_id, model)) return true;
+    return false;
 }
 
 test "L2 OpenRouter: /model lists the account's models; switching to and from them takes each provider's own key and no other" {
@@ -474,7 +483,7 @@ fn waitForFetch(app: *App) !App.OpenRouterChange {
     return error.FetchNeverFinished;
 }
 
-test "L2 OpenRouter: a sign-in's list downloads in the background; /model says so, and fills in with the filter kept (#572)" {
+test "L2 OpenRouter: a sign-in's list downloads in the background; the model routes say so, and offer its models once it arrives (#572)" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
@@ -490,24 +499,18 @@ test "L2 OpenRouter: a sign-in's list downloads in the background; /model says s
 
     try app.startOpenRouterRefresh(true);
     try server.waitUntilResponseGated();
-    const picker_host = cc.repl_picker_host;
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    const waiting = ui.picker.shownListNote() orelse return error.NoLineAboutTheList;
+    const routes = app.modelRoutes();
+    const waiting = routes.listNote(core.util_time.nowMs(), .current) orelse return error.NoLineAboutTheList;
     try testing.expect(waiting.state == .downloading);
     try testing.expectEqualStrings("OpenRouter", waiting.name());
-    for ("kimi-k3") |byte| _ = picker_host.onKey(app.modelRoutes(), &ui, .{ .char = byte }, .unguarded);
-    try testing.expect(ui.picker.focusedOffer() == null);
+    try testing.expect(!try offered(app, "moonshotai/kimi-k3"));
     try testing.expect(!app.takeOpenRouterRefresh(core.util_time.nowMs()).listed);
-    try testing.expect(!picker_host.renote(app.modelRoutes(), &ui, .unguarded));
+    try testing.expect(routes.listNote(core.util_time.nowMs(), .update).?.state == .downloading);
 
     server.releaseGatedResponse();
     try testing.expect((try waitForFetch(app)).listed);
-    picker_host.relist(app.modelRoutes(), &ui, .unguarded);
-    try testing.expectEqualStrings("kimi-k3", ui.picker.filter());
-    try testing.expectEqualStrings("moonshotai/kimi-k3", ui.picker.focusedOffer().?.request_model_id);
-    try testing.expect(ui.picker.shownListNote() == null);
+    try testing.expect(try offered(app, "moonshotai/kimi-k3"));
+    try testing.expect(routes.listNote(core.util_time.nowMs(), .update) == null);
     try testing.expectEqual(@as(usize, 1), server.requestCount());
     try testing.expectEqualStrings("GET /api/v1/models/user HTTP/1.1", requestLine(server.lastRequest().?));
     try testing.expectEqualStrings("Bearer " ++ KEY, headerValue(server.lastRequest().?, "authorization").?);
@@ -517,7 +520,7 @@ test "L2 OpenRouter: a sign-in's list downloads in the background; /model says s
     try testing.expectEqual(core.api_openrouter_catalog.Kept.fresh, core.api_openrouter_catalog.adoptKept(later, testing.allocator, case.root));
 }
 
-test "L2 OpenRouter: a dropped connection is tried once more; failing again, /model says why and Ctrl+R fetches again (#572)" {
+test "L2 OpenRouter: a dropped connection is tried once more; failing again, the model routes say why and a retry fetches again (#572)" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
@@ -533,24 +536,20 @@ test "L2 OpenRouter: a dropped connection is tried once more; failing again, /mo
     try app.startOpenRouterRefresh(true);
     try testing.expect(!(try waitForFetch(app)).listed);
     try testing.expectEqual(@as(usize, 2), server.requestCount());
-    const picker_host = cc.repl_picker_host;
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    const failed = ui.picker.shownListNote() orelse return error.NoLineAboutTheList;
+    const routes = app.modelRoutes();
+    const failed = routes.listNote(core.util_time.nowMs(), .current) orelse return error.NoLineAboutTheList;
     try testing.expect(failed.state == .failed and failed.state.failed == .connection);
     try testing.expect(failed.retryable());
 
-    try testing.expectEqual(picker_host.Result.redraw, picker_host.onKey(app.modelRoutes(), &ui, .retry, .unguarded));
-    try testing.expect(ui.picker.shownListNote().?.state == .downloading);
+    try testing.expect(try routes.retry(routes.ctx, failed.provider));
+    try testing.expect(routes.listNote(core.util_time.nowMs(), .update).?.state == .downloading);
     try testing.expect((try waitForFetch(app)).listed);
-    picker_host.relist(app.modelRoutes(), &ui, .unguarded);
-    try testing.expect(ui.picker.shownListNote() == null);
+    try testing.expect(routes.listNote(core.util_time.nowMs(), .update) == null);
     try testing.expectEqual(@as(usize, 4), server.requestCount());
     try testing.expectEqual(@as(usize, 2), openRouterOffers(try app.providerHost()));
 }
 
-test "L2 OpenRouter: a refused key is not tried again, and /model says to sign in again, not Ctrl+R (#572)" {
+test "L2 OpenRouter: a refused key is not tried again, and the model routes offer no retry for it (#572)" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
@@ -568,13 +567,9 @@ test "L2 OpenRouter: a refused key is not tried again, and /model says to sign i
     try app.startOpenRouterRefresh(true);
     try testing.expect(!(try waitForFetch(app)).listed);
     try testing.expectEqual(@as(usize, 1), server.requestCount());
-    const picker_host = cc.repl_picker_host;
-    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
-    defer ui.picker.deinit();
-    picker_host.open(app.modelRoutes(), &ui, .unguarded);
-    const refused = ui.picker.shownListNote() orelse return error.NoLineAboutTheList;
+    const refused = app.modelRoutes().listNote(core.util_time.nowMs(), .current) orelse return error.NoLineAboutTheList;
     try testing.expect(refused.state == .failed and refused.state.failed == .refused);
-    try testing.expectEqual(picker_host.Result.ignored, picker_host.onKey(app.modelRoutes(), &ui, .retry, .unguarded));
+    try testing.expect(!refused.retryable());
     try testing.expectEqual(@as(usize, 1), server.requestCount());
 }
 

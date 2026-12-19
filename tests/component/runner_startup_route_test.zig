@@ -1458,3 +1458,93 @@ test "runner start #1559: a subagent of a session on a model the list serves on 
     try testing.expectEqual(@as(usize, 0), chatTurns(gateway));
     try testing.expectEqual(@as(usize, 3), messagesTurns(gateway));
 }
+
+const RESPONSES_SSE =
+    "event: response.output_text.delta\n" ++
+    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"ok\"}\n\n" ++
+    "event: response.completed\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":1}}}\n\n";
+
+const OpenAiWire = enum { chat_completions, responses };
+
+fn expectOpenAiTurn(run: Run, server: *harness.MockServer, request_path: []const u8, wire: OpenAiWire) !void {
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ run.exit_code, run.stderr });
+    const captured = server.lastRequest() orelse return error.NoRequestCaptured;
+    var line_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&line_buf, "POST {s} HTTP/1.1", .{request_path}), requestLine(captured));
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, captured.body(), .{});
+    defer parsed.deinit();
+    const body = parsed.value.object;
+    const own_field, const other_field = switch (wire) {
+        .chat_completions => .{ "messages", "input" },
+        .responses => .{ "input", "messages" },
+    };
+    try testing.expect(body.get(own_field) != null);
+    try testing.expect(body.get(other_field) == null);
+    try testing.expectEqual(@as(i32, 0), run.exit_code);
+}
+
+test "runner -p: --provider openai --openai-protocol chat sends a Chat Completions body to /v1/chat/completions" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var openai = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer openai.stop();
+    const base = try std.fmt.allocPrint(a, "{s}/v1", .{try originOf(a, openai)});
+
+    const out = try case.run(&.{"OPENAI_API_KEY=sk-openai-test"}, &.{ "--provider", "openai", "--base-url", base, "--model", "gpt-4o", "--openai-protocol", "chat", "-p", "hi" });
+    try expectOpenAiTurn(out, openai, "/v1/chat/completions", .chat_completions);
+}
+
+test "runner -p: METACODES_OPENAI_PROTOCOL=chat with --provider openai sends a Chat Completions body to /v1/chat/completions" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var openai = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer openai.stop();
+    const base = try std.fmt.allocPrint(a, "{s}/v1", .{try originOf(a, openai)});
+
+    const out = try case.run(&.{ "OPENAI_API_KEY=sk-openai-test", "METACODES_OPENAI_PROTOCOL=chat" }, &.{ "--provider", "openai", "--base-url", base, "--model", "gpt-4o", "-p", "hi" });
+    try expectOpenAiTurn(out, openai, "/v1/chat/completions", .chat_completions);
+}
+
+test "runner -p: --openai-protocol responses on a provider that lists only Chat Completions sends a Responses body to /responses" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{RESPONSES_SSE}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try relayConfig(a, try originOf(a, relay)));
+
+    const out = try case.run(&.{RELAY_ENV ++ "=" ++ RELAY_KEY}, &.{ "--provider", "house-relay", "--model", "relay-model", "--openai-protocol", "responses", "-p", "hi" });
+    try expectOpenAiTurn(out, relay, "/relay/v1/responses", .responses);
+}
+
+test "runner -p: --openai-protocol responses with --provider openai keeps a Responses body on /v1/responses" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var openai = try harness.MockServer.startCassette(&.{RESPONSES_SSE}, 0);
+    defer openai.stop();
+    const base = try std.fmt.allocPrint(a, "{s}/v1", .{try originOf(a, openai)});
+
+    const out = try case.run(&.{"OPENAI_API_KEY=sk-openai-test"}, &.{ "--provider", "openai", "--base-url", base, "--model", "gpt-4o", "--openai-protocol", "responses", "-p", "hi" });
+    try expectOpenAiTurn(out, openai, "/v1/responses", .responses);
+}
+
+test "runner -p: --openai-protocol chat on a provider that lists only Chat Completions keeps a Chat Completions body on /chat/completions" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try relayConfig(a, try originOf(a, relay)));
+
+    const out = try case.run(&.{RELAY_ENV ++ "=" ++ RELAY_KEY}, &.{ "--provider", "house-relay", "--model", "relay-model", "--openai-protocol", "chat", "-p", "hi" });
+    try expectOpenAiTurn(out, relay, "/relay/v1/chat/completions", .chat_completions);
+}

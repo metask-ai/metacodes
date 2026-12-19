@@ -76,6 +76,7 @@ test {
     _ = @import("component/file_change_test.zig");
     _ = @import("component/compound_perm_test.zig");
     _ = @import("component/bash_auto_allow_test.zig");
+    _ = @import("component/credential_read_masking_test.zig");
     _ = @import("component/grep_option_injection_test.zig");
     _ = @import("component/busybox_shell_test.zig");
     _ = @import("component/tool_args_admission_test.zig");
@@ -194,6 +195,7 @@ test {
     _ = @import("component/runner_metask_key_catalog_test.zig");
     _ = @import("component/runner_metask_session_route_test.zig");
     _ = @import("component/runner_startup_route_test.zig");
+    _ = @import("component/protocol_matrix_route_test.zig");
     _ = @import("component/runner_openrouter_listing_test.zig");
     _ = @import("component/runner_teammate_route_test.zig");
     _ = @import("component/runner_memdir_carveout_test.zig");

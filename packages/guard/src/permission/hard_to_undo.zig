@@ -1,5 +1,6 @@
 const std = @import("std");
 const bash_parser = @import("bash_parser.zig");
+const credential_store = @import("credential_store.zig");
 
 const deleting = [_][]const u8{ "rm", "rmdir", "unlink", "shred", "truncate", "rimraf", "remove-item", "ri", "del", "erase", "rd", "clear-content" };
 const networking = [_][]const u8{ "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "telnet", "ftp", "invoke-webrequest", "iwr", "invoke-restmethod", "irm" };
@@ -30,6 +31,7 @@ const publishing = [_]Publish{
 const Dialect = enum { posix, windows };
 
 pub fn isHardToUndo(scratch: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) bool {
+    if (credential_store.classifyCall(scratch, tool_name, args_json) == .writes_secret) return true;
     if (!std.mem.eql(u8, tool_name, "Bash")) return false;
     const parsed = std.json.parseFromSlice(std.json.Value, scratch, args_json, .{}) catch return false;
     defer parsed.deinit();
@@ -544,4 +546,12 @@ test "hard to undo is judged on Bash calls only, from their command" {
     try testing.expect(!isHardToUndo(testing.allocator, "Write", "{\"file_path\":\"/x\",\"content\":\"rm -rf\"}"));
     try testing.expect(!isHardToUndo(testing.allocator, "Bash", "not json"));
     try testing.expect(!isHardToUndo(testing.allocator, "Bash", "{\"command\":42}"));
+}
+
+test "a command that writes a stored secret out is hard to undo, and a command that only reads one is not" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(isHardToUndo(alloc, "Bash", "{\"command\":\"security find-generic-password -s x -w > pw.txt\"}"));
+    try std.testing.expect(isHardToUndo(alloc, "Monitor", "{\"command\":\"security export -o x.p12\"}"));
+    try std.testing.expect(!isHardToUndo(alloc, "Bash", "{\"command\":\"security find-generic-password -s x -w\"}"));
+    try std.testing.expect(!isHardToUndo(alloc, "Monitor", "{\"command\":\"security find-generic-password -s x -w\"}"));
 }
