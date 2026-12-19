@@ -82,6 +82,16 @@ empty `### Migration`.
 
 ### Fixed
 
+- `set_route` now zeroes its JSON parsing arena with `std.crypto.secureZero`
+  before freeing it, so copies of the route's `api_key` and `web_search`
+  backend `api_key` decoded into the arena are not left in freed memory
+  ([#1588](https://github.com/metask-ai/metacodes/issues/1588)). Detached
+  providers (`OwnedRoute`) now own copies of both the route's and the
+  `web_search` backend's `auth_scheme` header names and prefixes, preventing
+  dangling header names after `set_route` replaces the Session's route
+  ([#1589](https://github.com/metask-ai/metacodes/issues/1589)). Not an ABI
+  change: the ABI revision is unchanged, and a Host needs no migration.
+
 - `transcript->list_sessions` and `transcript->resolve_session_id` give a
   session's `title` as the first text the user typed. Before, a session whose
   first Run carried context blocks, including the date AgentCore adds by

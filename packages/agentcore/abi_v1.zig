@@ -11204,7 +11204,8 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    var wiping: session_route.WipingAllocator = undefined;
+    var arena_state = session_route.initArena(&wiping, allocator);
     defer arena_state.deinit();
     const route = try session_route.parseRoute(arena_state.allocator(), request, failure);
     var code_text: [16]u8 = undefined;
@@ -19827,4 +19828,93 @@ test "#1551 set_route refuses a search backend model past MAX_METADATA_STRING_BY
     at_limit_request.web_search.?.model = past_limit[0..limit];
     const accepted = try session_route.webSearchBackend(at_limit_request, .openai, .chat_completions, "http://127.0.0.1:9/v1/chat/completions", &failure);
     try std.testing.expectEqual(limit, accepted.?.model.?.len);
+}
+
+const WipeRecordingAllocator = struct {
+    backing: std.mem.Allocator,
+    freed_blocks: usize = 0,
+    saw_nonzero_on_free: bool = false,
+    saw_main_secret_on_free: bool = false,
+    saw_search_secret_on_free: bool = false,
+    main_secret: []const u8,
+    search_secret: []const u8,
+
+    fn allocator(self: *WipeRecordingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *WipeRecordingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *WipeRecordingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *WipeRecordingAllocator = @ptrCast(@alignCast(ctx));
+        self.freed_blocks += 1;
+        for (memory) |byte| {
+            if (byte != 0) {
+                self.saw_nonzero_on_free = true;
+                break;
+            }
+        }
+        if (self.main_secret.len != 0 and std.mem.indexOf(u8, memory, self.main_secret) != null)
+            self.saw_main_secret_on_free = true;
+        if (self.search_secret.len != 0 and std.mem.indexOf(u8, memory, self.search_secret) != null)
+            self.saw_search_secret_on_free = true;
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "#1588 set_route arena zeroes main api_key copy before freeing" {
+    var recording = WipeRecordingAllocator{
+        .backing = std.testing.allocator,
+        .main_secret = "sk-main-secret-1588",
+        .search_secret = "",
+    };
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const json =
+        \\{"provider_kind_code":2,"api_key":"sk-\u006dain-secret-1588","model":"m"}
+    ;
+    {
+        var wiping: session_route.WipingAllocator = undefined;
+        var arena_state = session_route.initArena(&wiping, recording.allocator());
+        defer arena_state.deinit();
+        const route = try session_route.parseRoute(arena_state.allocator(), json, &failure);
+        try std.testing.expectEqualStrings("sk-main-secret-1588", route.api_key);
+    }
+    try std.testing.expect(recording.freed_blocks > 0);
+    try std.testing.expect(!recording.saw_main_secret_on_free);
+    try std.testing.expect(!recording.saw_nonzero_on_free);
+}
+
+test "#1588 set_route arena zeroes web_search backend api_key copy before freeing" {
+    var recording = WipeRecordingAllocator{
+        .backing = std.testing.allocator,
+        .main_secret = "",
+        .search_secret = "sk-search-secret-1588",
+    };
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const json =
+        \\{"provider_kind_code":2,"api_key":"plain-main","model":"m","web_search":{"base_url":"http://127.0.0.1:9/v1/messages","model":"s","api_key":"sk-\u0073earch-secret-1588"}}
+    ;
+    {
+        var wiping: session_route.WipingAllocator = undefined;
+        var arena_state = session_route.initArena(&wiping, recording.allocator());
+        defer arena_state.deinit();
+        const route = try session_route.parseRoute(arena_state.allocator(), json, &failure);
+        try std.testing.expectEqualStrings("sk-search-secret-1588", route.web_search.?.api_key.?);
+    }
+    try std.testing.expect(recording.freed_blocks > 0);
+    try std.testing.expect(!recording.saw_search_secret_on_free);
+    try std.testing.expect(!recording.saw_nonzero_on_free);
 }
