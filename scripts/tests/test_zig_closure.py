@@ -283,7 +283,7 @@ class RepositoryTest(unittest.TestCase):
                                    capture_output=True, text=True, check=True).stdout
         self.assertEqual(read(ci_scope.SUITE_ROOTS[0]), committed)
         layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, head))
-        self.assertIn(ci_scope.TTY_BINARY if "launcher" in layout.products else ci_scope.CLI_MODULE, files)
+        self.assertIn(ci_scope.LAUNCHER_BINARY if "launcher" in layout.products else ci_scope.CLI_MODULE, files)
         self.assertIn(ci_scope.CLI_MODULE, files)
 
 

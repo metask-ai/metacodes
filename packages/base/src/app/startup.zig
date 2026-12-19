@@ -171,7 +171,6 @@ const keys = @import("provider_keys.zig");
 const session_host = @import("session_host.zig");
 
 pub const Service = union(enum) {
-    web: session_host.Session,
     daemon: session_host.Session,
     multi: struct {
         pool: session_host.Pool,
@@ -181,7 +180,7 @@ pub const Service = union(enum) {
     },
 };
 
-pub const SessionMode = enum { interactive, web, serve };
+pub const SessionMode = enum { interactive, serve };
 
 pub const KernelStart = struct {
     state_dir: []const u8,

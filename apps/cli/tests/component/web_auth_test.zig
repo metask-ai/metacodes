@@ -1,4 +1,4 @@
-//! L2: the HTTP surface of `--web` / `serve` / `serve --sessions` (#251-#253),
+//! L2: the HTTP surface of `serve` / `serve --sessions` (#251-#253),
 //! driven over real sockets.
 //!
 //!   #251 `GET /health`: answers with the version the host passed in and the
@@ -258,6 +258,28 @@ test "#252 token: missing or wrong → 401 and no side effect; the right header 
         try std.testing.expect(statusIs(response, "200"));
     }
     try std.testing.expectEqual(@as(usize, 2), fx.probe.state_calls.load(.acquire));
+}
+
+test "GET / (single session): a landing page that lists the session's endpoints and carries no browser UI" {
+    const a = std.testing.allocator;
+    var fx = Fixture.init(a);
+    defer fx.deinit();
+    try fx.start(a, .{ .version = VERSION }, null);
+
+    const response = try request(a, fx.srv.port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    defer a.free(response);
+    try std.testing.expect(statusIs(response, "200"));
+    try std.testing.expect(std.mem.indexOf(u8, response, "Content-Type: text/html; charset=utf-8\r\n") != null);
+    const page = bodyOf(response);
+    for ([_][]const u8{ "metacodes daemon", "GET  /health", "GET  /events", "POST /message", "POST /respond", "POST /capabilities", "POST /command", "POST /interrupt", "GET  /state", "GET  /spans", "GET  /trace" }) |needle| {
+        errdefer std.debug.print("missing {s} in:\n{s}\n", .{ needle, page });
+        try std.testing.expect(std.mem.indexOf(u8, page, needle) != null);
+    }
+    for ([_][]const u8{ "<script", "--web", "/sessions/create", "/s/&lt;id&gt;" }) |needle| {
+        errdefer std.debug.print("unexpected {s} in:\n{s}\n", .{ needle, page });
+        try std.testing.expect(std.mem.indexOf(u8, page, needle) == null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fx.probe.state_calls.load(.acquire));
 }
 
 test "#252 token: GET /events streams with ?token=, and refuses without it" {
@@ -589,14 +611,14 @@ test "flags: --web-bind / --web-token / --web-allow-unauth parse into Config" {
     }
     {
         // The flags may precede the mode.
-        const p = parse(a, &.{ "metacodes", "--web-bind", "0.0.0.0", "--web", "8080" });
+        const p = parse(a, &.{ "metacodes", "--web-bind", "0.0.0.0", "serve", "8080" });
         defer p.deinit(a);
         try std.testing.expect(p.config.parse_error == null);
         try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &p.config.web_bind.?.ip4.bytes);
-        try std.testing.expectEqual(@as(?u16, 8080), p.config.web_port);
+        try std.testing.expectEqual(@as(?u16, 8080), p.config.serve_port);
     }
     {
-        const p = parse(a, &.{ "metacodes", "--web" });
+        const p = parse(a, &.{ "metacodes", "serve" });
         defer p.deinit(a);
         try std.testing.expect(p.config.web_bind == null);
         try std.testing.expect(p.config.web_token == null);
@@ -615,9 +637,9 @@ test "flags: bad values and orphaned web flags fail closed, and never echo a tok
         .{ .argv = &.{ "metacodes", "serve", "--web-token", "" }, .needle = "invalid --web-token: the token is empty" },
         .{ .argv = &.{ "metacodes", "serve", "--web-token", "secret with space" }, .needle = "invalid --web-token: the token may only contain" },
         .{ .argv = &.{ "metacodes", "serve", "--web-token" }, .needle = "missing value for --web-token" },
-        .{ .argv = &.{ "metacodes", "--web-bind", "127.0.0.1" }, .needle = "require --web or serve" },
-        .{ .argv = &.{ "metacodes", "--web-token", "abc" }, .needle = "require --web or serve" },
-        .{ .argv = &.{ "metacodes", "--web-allow-unauth" }, .needle = "require --web or serve" },
+        .{ .argv = &.{ "metacodes", "--web-bind", "127.0.0.1" }, .needle = "require serve" },
+        .{ .argv = &.{ "metacodes", "--web-token", "abc" }, .needle = "require serve" },
+        .{ .argv = &.{ "metacodes", "--web-allow-unauth" }, .needle = "require serve" },
     };
     for (cases) |case| {
         const p = parse(a, case.argv);
@@ -647,7 +669,7 @@ test "environment: METACODES_WEB_BIND / _TOKEN fill in, a flag wins, bad values 
     }
     {
         // A flag wins over the environment, for both.
-        var p = parse(a, &.{ "metacodes", "--web", "0", "--web-bind", "127.0.0.1", "--web-token", "flag-token" });
+        var p = parse(a, &.{ "metacodes", "serve", "0", "--web-bind", "127.0.0.1", "--web-token", "flag-token" });
         defer p.deinit(a);
         try std.testing.expect(resolve(&p.config, .{ .bind = "0.0.0.0", .token = "env-token" }, a) == null);
         try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &p.config.web_bind.?.ip4.bytes);
@@ -693,7 +715,7 @@ test "#253 refusal: a non-loopback bind without a token or --web-allow-unauth do
     const resolve = cc.resolveWebSurface;
     for ([_][]const [*:0]const u8{
         &.{ "metacodes", "serve", "--web-bind", "0.0.0.0" },
-        &.{ "metacodes", "--web", "--web-bind", "::" },
+        &.{ "metacodes", "serve", "--web-bind", "::" },
         &.{ "metacodes", "serve", "--sessions", "2", "--web-bind", "192.168.1.20" },
     }) |argv| {
         var p = parse(a, argv);

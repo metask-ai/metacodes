@@ -110,9 +110,9 @@ check_health "$url" "$version" 1 # no token needed
 [[ "$(http_code --max-time 2 "$url/events")" == 401 ]] || fail "/events without a token is not 401"
 [[ "$(http_code -X POST "$url/message?token=$token" -H "Origin: $url" -d '{"text":"query"}')" == 401 ]] ||
   fail "a POST authenticated by query"
-[[ "$(http_code "$url/")" == 401 ]] || fail "the SPA loads without a token"
-spa="$("${CURL[@]}" "$url/?token=$token")" || fail "GET /?token= failed"
-grep -q "<title>metacodes web</title>" <<<"$spa" || fail "the SPA does not load with ?token="
+[[ "$(http_code "$url/")" == 401 ]] || fail "the landing page loads without a token"
+landing="$("${CURL[@]}" "$url/?token=$token")" || fail "GET /?token= failed"
+grep -q "metacodes daemon — single session" <<<"$landing" || fail "the landing page does not load with ?token="
 state="$("${CURL[@]}" "${auth[@]}" "$url/state")" || fail "GET /state with the token failed"
 grep -q '"session_id"' <<<"$state" || fail "/state with the token failed"
 ack="$("${CURL[@]}" "${auth[@]}" -X POST "$url/message" -H "Origin: $url" -d '{"text":"with token"}')"

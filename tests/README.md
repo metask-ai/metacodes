@@ -10,7 +10,8 @@
 | L3 集成 | `tests/integration/*.zig`(真 fs、真子进程、真本地 TinyKG) | 同上,或 `zig build test:integration-monolithic` 单进程对照 | tmp 目录 + bundled TinyKG |
 | L4 合约/门禁 | AgentCore ABI、TinyKG 边界、eval 框架、平台层 | `zig build agentcore:test` / `test:tinykg-binary` / `test:eval` / `test:platform` | 见下 |
 | 契约快照 | `tests/contract/`:对外承诺的字节(见下方"契约快照") | `zig build test:contract` | 已安装的 CLI + 回放 mock provider,全部离线 |
-| L5 E2E(可选) | `tests/e2e/`、`tests/tty/` 真模型/真终端 | `tests/e2e/run_e2e.sh`、`zig build test:e2e-tty` | 真实 API key,不进默认 CI |
+| CLI PTY | `tests/cli_pty/`:在伪终端里跑 CLI 子命令、启动器和 `-p` | `python3 tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug`(先 `zig build dev runner test:harness`) | 本地 mock,全部离线;CI 的 `CLI PTY (Linux)` 和 `CLI PTY (Windows)`(ConPTY,需要 pywinpty) |
+| L5 E2E(可选) | `tests/e2e/` 真模型/真终端 | `tests/e2e/run_e2e.sh` | 真实 API key,不进默认 CI |
 
 各命令的分片方式与参数见下方"常用命令"。
 
@@ -79,19 +80,15 @@ tests/
 ├── contract/                对外契约快照(test:contract):ABI、Zig API、请求字节、事件流、落盘格式、CLI
 ├── agentcore_artifact_consumer/  source-free AgentCore 消费端 fixture
 ├── e2e/                     真模型 e2e(不进默认 CI)
-├── tty/                     虚拟屏幕网格 TTY 回放框架
+├── cli_pty/                 伪终端里的 CLI 用例
 ├── fixtures/ helpers/       数据与辅助
 ```
 
-`tests/tty` 和 `apps/cli/tests` 归 TUI 所有,只改内核的 PR 以后不跑它们
-([doc/REPO_SPLIT_DESIGN.md](../doc/REPO_SPLIT_DESIGN.md) 第 4 步)。所以 TTY 用例只负责"TUI 把内核的结果画对、把输入交对":
-用例里顺带验证的内核行为(凭据和配置落盘、发给 provider 的请求、MCP/TinyKG 启动、teamwork 路由、
-信号收尾、账本),在 `tests/component`、`tests/integration` 或 `tests/contract` 里要有一条不经终端、
-行为改坏就失败的测试。每个 TTY 用例在 `tests/tty/kernel_equivalents.json` 里登记一类
-(`tui`、`harness`、`mixed`、`kernel`);`mixed` 和 `kernel` 列出等价的内核侧测试(`<文件>: <test 名>`,
-或 `tests/contract/scenarios/<场景>`)。`zig build test:tty-kernel-equivalents`(在 `gate:static` 和
-`test:units` 里)检查每个用例都有条目、`mixed`/`kernel` 至少列了一个测试、列出的测试确实存在且不在
-`apps/` 下。新增 TTY 用例或给内核测试改名时同步改这张表。
+`tests/cli_pty` 和 `apps/cli/tests` 归 TUI 所有,只改内核的 PR 以后不跑它们
+([doc/REPO_SPLIT_DESIGN.md](../doc/REPO_SPLIT_DESIGN.md) 第 4 步)。交互界面的行为由 Rust TUI 自己的测试
+(`apps/cli/tui-rs/tests/`)覆盖;用例里顺带验证的内核行为(凭据和配置落盘、发给 provider 的请求、
+MCP/TinyKG 启动、teamwork 路由、信号收尾、账本),在 `tests/component`、`tests/integration` 或
+`tests/contract` 里要有一条不经终端、行为改坏就失败的测试。
 
 新增 component/integration 测试文件必须登记进 `tests/integration_suite.zig`;
 `apps/cli/tests/component/` 下的登记进 `apps/cli/tests/suite.zig`
@@ -180,9 +177,9 @@ ONLCR 回放进去。只走公共入口驱动 render_region,只读屏幕/scrollb
 | AgentCore 运行与 checkpoint | `scenarios/abi_session/expected/*` | 用 `std.DynLib` 加载发布的共享库,经 `sdk/zig` 跑一次带工具的 Run,记 CoreEvent 和请求;再把检入的 `scenarios/abi_session/checkpoint.bin` 恢复成新 Session 并跑一次,记恢复报告、CoreEvent 和请求 |
 | Zig 源码 API | `zig_api/metacodes-core.txt` | 第一行 `zig: <版本>` 记生成快照的 Zig;从 `src/lib.zig` 沿 `@import` 走源码,列出每个 pub 名字、签名、字段;别名记录目标函数的原型或目标常量的值;超过 600 字节的值记长度和摘要 |
 | 发给模型的请求 | `scenarios/<场景>/expected/request-NNN.txt` | 已安装的 CLI 跑场景,回放 mock provider 收到的请求头和完整请求体 |
-| 提示前缀复用(KV cache) | 无单独快照,和请求快照同一次运行 | 同一会话里后一个请求必须把前一个请求的整段提示原样当前缀:`messages` 以外的字段(`model`、`tools`、`system`、`max_tokens`……)逐字节相同,前一个请求的 `messages` 是后一个的前缀。默认逐个比较相邻请求,覆盖每个 `-p` 场景、`serve`、`--web`、KG 和 AgentCore 运行;不是同一段对话的请求在场景的 `continuations` 里写明:`subagent` 只比较主 agent 的 1→3,`compaction` 的 1→3 只要求 `tools_and_system` 相同。`serve` 另跑一次同一 session 的两条消息,检查第二条用户消息的请求延续第一次 Run。同一目录下先后开两个新 session 跑同一条 `-p`,两次的第一个请求按原始字节(不做归一化)必须完全相同,所以 session id、时间戳、端口、临时路径漏进提示都会失败。规则的自测在 `test:units`(`tests/contract/prefix.zig`) |
+| 提示前缀复用(KV cache) | 无单独快照,和请求快照同一次运行 | 同一会话里后一个请求必须把前一个请求的整段提示原样当前缀:`messages` 以外的字段(`model`、`tools`、`system`、`max_tokens`……)逐字节相同,前一个请求的 `messages` 是后一个的前缀。默认逐个比较相邻请求,覆盖每个 `-p` 场景、`serve`(UDS 与 HTTP)、KG 和 AgentCore 运行;不是同一段对话的请求在场景的 `continuations` 里写明:`subagent` 只比较主 agent 的 1→3,`compaction` 的 1→3 只要求 `tools_and_system` 相同。`serve` 另跑一次同一 session 的两条消息,检查第二条用户消息的请求延续第一次 Run。同一目录下先后开两个新 session 跑同一条 `-p`,两次的第一个请求按原始字节(不做归一化)必须完全相同,所以 session id、时间戳、端口、临时路径漏进提示都会失败。规则的自测在 `test:units`(`tests/contract/prefix.zig`) |
 | 事件流 | `scenarios/<场景>/expected/stream.jsonl`、`process.txt` | 同一次运行的 `--json --stream-json` 输出、退出码、stderr;所有场景(含 KG)的 `tool_result` 都先核对 `content_bytes` 和原始内容的长度,再归一化 |
-| `serve` 和 `--web` | `scenarios/daemon_session/expected/{serve,web}/*` | 启动 `serve --uds` 和 `--web`,经 UDS attach 逐行、经 `GET /events` 按 SSE 帧读一次 Run 的 journal(读到 `run_done` 那一帧的终止空行;缺终止空行、一帧多行都失败),`web/events.sse` 记响应头和每一帧;以及这次 Run 的请求 |
+| `serve` | `scenarios/daemon_session/expected/{serve,serve_http}/*` | 启动 `serve --uds` 和单 session 的 `serve <port>`,经 UDS attach 逐行、经 `GET /events` 按 SSE 帧读一次 Run 的 journal(读到 `run_done` 那一帧的终止空行;缺终止空行、一帧多行都失败),`serve_http/events.sse` 记响应头和每一帧;以及这次 Run 的请求 |
 | KG 注入 | `scenarios/kg_injection/expected/*` | 用 staged TinyKG,第一次运行经 KgRemember 记一条记忆,第二次运行的请求里带上注入的 Knowledge Graph 段;测试结束停掉自己的 tinykgd |
 | 落盘格式(写) | `scenarios/<场景>/expected/session-N/*`、`state-files.txt` | 运行后的 transcript.jsonl、meta.json 和 state 目录文件清单 |
 | 落盘格式(读) | `state_fixture/read-back.txt` | 检入的旧 session(`state_fixture/projects/PROJECT/`)用当前代码读回,再序列化 |
@@ -251,7 +248,7 @@ Zig 版本、适配新标准库的代码,再用 `-Dupdate-contract` 重新生成
 | 其余所有 Zig 测试二进制(`cc-test`、各包的 `<包>-test`、`provider-test`、`mcp-test`、`lsp-test`……),以及 CI 里直接 `zig test packages/base/src/platform/platform.zig` 的原生进程测试 | `scripts/recording_test_runner.zig`:和 Zig 默认运行器一样走 build runner 的协议,`--test-timeout`、泄漏和错误日志的判定都不变;也接受 `--test-ids-dir=<目录>`。设置 `METACODES_TEST_RUNNER_TRACE=<目录>`(或传 `--trace-dir=<目录>`)时,每个进程在该目录写一个 `<二进制名>.log`(同名再出现时是 `<二进制名>.2.log`),逐行记下协议的每一步:启动、应答 metadata、等待命令、每个测试的开始和结果、退出。构建器报 `test runner failed to respond` 时不带测试名,看这个文件的最后一行:是 `exiting` 说明测试进程已跑完,是别的进程占着它的输出管道(`doc/CI_DESIGN.md` §4)。`build.zig` 里的测试二进制都经 `addRecordedTest` 创建 | 同上 |
 | `scripts/tests` | `scripts/tests/__init__.py` 给 `python3 -m unittest` 换上记录用的 result | `py:<类>.<方法>`,位置是模块路径 |
 | `scripts/eval/tests` | `scripts/eval/tests/run_shard.py` | 同上 |
-| TTY 用例 | 不运行,静态列出 `tests/tty/cases/test_*.py` 的顶层 `test_*` 函数 | `tty:<函数名>`,位置是文件名;只报告,不强制 |
+| 旧 TTY 用例 | 已随旧界面退役,不再收集;旧基线里的 `tty:<函数名>` 只报告,不强制 | `tty:<函数名>`,位置是文件名 |
 
 两个运行器共用 `scripts/test_id_record.zig` 写记录。`build.zig` 的 `addTestRunArtifact` 把测试根文件所在的
 目录(相对仓库根)经 `METACODES_TEST_ROOT` 传给运行器,记录的第一行写上它,命名空间据此补成
@@ -310,7 +307,7 @@ CI:Gates (Linux) 的 `units`、`product`、`checks` 三条腿在跑测试时顺�
 - Worktree(改 cwd + 真实 git 状态)
 - MCP 工具族(需外部 server;mock server 只覆盖协议层)
 
-变更这些工具的执行语义时,用 `tests/e2e/` 或 `tests/tty/` 真实路径验证,
+变更这些工具的执行语义时,用 `tests/e2e/` 真实路径验证,
 不要以 schema 测试通过冒充执行覆盖。来源:`tests/component/tool_smoke_test.zig`
 头注释;新增缺口时同步更新两处。
 

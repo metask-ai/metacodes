@@ -1234,7 +1234,7 @@ pub fn recordNewlineKey(key: newline.Key) void {
 /// 进程第一次进 raw mode 之前,终端收到的都是启动期间敲的键(探测之后、启动动画期间、
 /// App.init 期间):它们是给第一个输入框的,这一次切换保留它们,整段读出留给它
 /// (collectStartupInput)。此后的切换照旧丢掉终端已收、未读的输入(TCSAFLUSH:两次读输入之间
-/// 的键,见 tests/tty/tty_driver.py)。
+/// 的键)。
 var g_first_raw_entry = std.atomic.Value(bool).init(true);
 
 pub fn enterRawMode(fd: c_int) ?platform_term.SavedMode {

@@ -9,8 +9,8 @@
 //! refused with 400 before anything is queued; a model the provider cannot
 //! serve applies neither field, runs no turn and journals `message_rejected`.
 //!
-//! A real App (temporary HOME, a MockServer provider) under both drivers: the
-//! `--web` loop (`web_session.run`) and the daemon driver
+//! A real App (temporary HOME, a MockServer provider) under the daemon driver:
+//! `metacodes serve` itself (`daemon_serve.serve`) and its wiring in place
 //! (`daemon/app_driver.zig` behind a SessionHost, reached over HTTP and UDS).
 //!
 //! The same drivers write every journal line as wire v1 (#444,
@@ -653,7 +653,7 @@ fn requestModel(mock: *harness.MockServer, index: usize) ![]const u8 {
     return captured.jsonField("model") orelse error.TestExpectedModelField;
 }
 
-// ── the `--web` loop on its own thread ────────────────────────────────────────
+// ── `metacodes serve` on its own thread ───────────────────────────────────────
 
 const WebRun = struct {
     app: *App,
@@ -682,9 +682,10 @@ const WebRun = struct {
             self.printOpenRefusal();
         }
         // Stop the loop before reporting: the caller tears the App down next,
-        // and a run() still serving on it would read freed memory.
-        self.app.abort.abort(.user_ctrl_c);
+        // and a serve() still serving on it would read freed memory.
+        cc.host_shutdown.request();
         self.thread.join();
+        cc.host_shutdown.resetForTesting();
         if (self.failure) |err| return err;
         return error.TestWebRunDidNotListen;
     }
@@ -718,16 +719,18 @@ const WebRun = struct {
 
     fn main(self: *WebRun) void {
         defer self.ended.store(true, .release);
-        self.exit_code = cc.web_session.run(self.app.sessionHost(), .{ .address = pnet.loopback(self.port), .version = "0.0.0-test" }) catch |err| {
+        var binding = cc.web_session.SessionBinding{ .product = self.app.sessionHost() };
+        self.exit_code = cc.daemon_serve.serve(&binding, .{ .address = pnet.loopback(self.port), .version = "0.0.0-test" }) catch |err| {
             self.failure = err;
             return;
         };
     }
 
-    /// The terminal's Ctrl+C: the idle loop exits and run() tears down.
+    /// The process's shutdown request, as SIGINT makes it: serve() tears down.
     fn stop(self: *WebRun) !void {
-        self.app.abort.abort(.user_ctrl_c);
+        cc.host_shutdown.request();
         self.thread.join();
+        cc.host_shutdown.resetForTesting();
         if (self.failure) |err| return err;
         try std.testing.expectEqual(@as(u8, 0), self.exit_code);
     }
@@ -741,7 +744,7 @@ fn freePort() !u16 {
 
 /// One message with configuration, its order on the stream, the provider
 /// request, /state afterwards and the saved login; then a bare message that
-/// keeps it all. Shared by the `--web` and daemon drivers.
+/// keeps it all. Shared by `serve` and the daemon wiring in place.
 fn expectAppliedBeforeTurn(a: std.mem.Allocator, fx: *AppFixture, port: u16) !void {
     var before = try getState(a, port);
     defer before.deinit();
