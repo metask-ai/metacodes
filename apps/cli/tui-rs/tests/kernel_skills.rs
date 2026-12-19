@@ -122,3 +122,117 @@ fn a_bound_skill_runs_from_its_slash_row() {
         );
     });
 }
+
+#[test]
+fn a_skill_call_reads_as_the_line_the_user_typed_in_edit_ctrl_o_and_resume() {
+    use metacodes_tui::app::Event;
+    use metacodes_tui::app::run::Pending;
+    use metacodes_tui::app::run::apply_all;
+    use metacodes_tui::transcript::CellKind;
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let skill = sandbox
+            .workspace
+            .join(".claude")
+            .join("skills")
+            .join("alpha-skill");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: alpha-skill\ndescription: Alpha does release notes\n---\nALPHA-BODY write notes for $ARGUMENTS.\n",
+        )
+        .unwrap();
+        let provider = MockProvider::start(vec![Step::Text("SKILL-DONE".into())]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        let mut info = kernel.session_info();
+        info.cwd = sandbox.workspace.display().to_string();
+        let mut state = UiState::new(info, 100, 30);
+        state.state_root = kernel.state_root();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let request = metacodes_tui::app::skills::catalog_request(
+            &state.info.cwd,
+            home.as_deref(),
+            state.state_root.as_deref(),
+        )
+        .expect("catalog request");
+        let Ok(Reply::Json(json)) = kernel.call(&Call::Json(Slot::SkillBind, request)) else {
+            panic!("skill bind");
+        };
+        metacodes_tui::app::skills::adopt_bound(&mut state, &json);
+        assert!(
+            state.skill_rows.iter().any(|r| r.name == "/alpha-skill"),
+            "{json}"
+        );
+
+        let mut pending = Pending::default();
+        let fx = metacodes_tui::app::submit(&mut state, "/alpha-skill one two".into());
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        let end = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let KernelMsg::RunEnded(ref ended) = end else {
+            unreachable!()
+        };
+        assert_eq!(ended.outcome, RunOutcome::Completed, "{:#?}", inbox.seen);
+        let fx = metacodes_tui::app::dispatch(&mut state, Event::Kernel(end), Instant::now());
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert!(provider.bodies()[0].to_string().contains("ALPHA-BODY"));
+
+        let shown = |cells: &[metacodes_tui::transcript::Cell]| -> String {
+            cells
+                .iter()
+                .map(|c| format!("{:?} {}", c.kind, c.text))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let clean = |what: &str, text: &str| {
+            assert!(!text.contains("metask.skill-invocation"), "{what}: {text}");
+            assert!(!text.contains("ALPHA-BODY"), "{what}: {text}");
+            assert!(!text.contains("# Skill:"), "{what}: {text}");
+        };
+
+        let Ok(Reply::Messages(messages)) = kernel.call(&Call::Conversation) else {
+            panic!("conversation");
+        };
+        let listed = metacodes_tui::app::calls::editable_messages(&messages);
+        clean("/edit", &listed);
+        assert!(listed.contains("1  /alpha-skill one two"), "{listed}");
+        let entries = listed
+            .lines()
+            .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+            .count();
+        assert_eq!(entries, 1, "{listed}");
+
+        let calls: HashMap<String, (String, String)> = HashMap::new();
+        let viewer = messages
+            .iter()
+            .flat_map(|m| metacodes_tui::app::viewer::message_lines(m, &calls, 100))
+            .map(|l| format!("{}{}", l.first_prefix, l.text()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        clean("Ctrl+O", &viewer);
+        assert!(viewer.contains("❯ /alpha-skill one two"), "{viewer}");
+
+        let id = kernel.session_id().expect("a saved session");
+        let fx = metacodes_tui::app::submit(&mut state, "/clear".into());
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        let cleared = shown(state.transcript.cells());
+        assert!(!cleared.contains("/alpha-skill one two"), "{cleared}");
+        let fx = metacodes_tui::app::submit(&mut state, format!("/resume {id}"));
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        let replayed = shown(state.transcript.cells());
+        clean("/resume", &replayed);
+        let users: Vec<&str> = state
+            .transcript
+            .cells()
+            .iter()
+            .filter(|c| c.kind == CellKind::User)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(users.contains(&"/alpha-skill one two"), "{replayed}");
+        assert!(replayed.contains("SKILL-DONE"), "{replayed}");
+    });
+}

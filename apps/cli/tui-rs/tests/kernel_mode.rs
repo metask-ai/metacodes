@@ -88,3 +88,69 @@ fn accept_edits_set_while_a_reply_waits_on_a_prompt_lets_the_next_write_through(
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "ok\n");
     });
 }
+
+#[test]
+fn a_mode_set_on_the_session_carries_into_a_cleared_session() {
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+    use metacodes_tui::app::Event;
+    use metacodes_tui::app::UiState;
+    use metacodes_tui::app::run::Pending;
+    use metacodes_tui::app::run::apply_all;
+    use std::time::Instant;
+
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let target = sandbox.workspace.join("after-clear.txt");
+        let provider = MockProvider::start(vec![
+            Step::Tool(
+                "Write".into(),
+                json!({"file_path": target.display().to_string(), "content": "ok\n"}),
+            ),
+            Step::Text("done".into()),
+        ]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.permission_mode = "full_access".into();
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        assert_eq!(kernel.session_info().permission_mode, "full_access");
+        let mut state = UiState::new(kernel.session_info(), 100, 30);
+        let mut pending = Pending::default();
+        for _ in 0..2 {
+            let fx = metacodes_tui::app::dispatch(
+                &mut state,
+                Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+                Instant::now(),
+            );
+            apply_all(&mut state, fx, &mut kernel, &mut pending);
+        }
+        assert_eq!(state.info.permission_mode, "accept_edits");
+        assert_eq!(kernel.session_info().permission_mode, "accept_edits");
+
+        let fx = metacodes_tui::app::submit(&mut state, "/clear".into());
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert_eq!(kernel.session_info().permission_mode, "accept_edits");
+        assert_eq!(state.info.permission_mode, "accept_edits");
+        assert_eq!(state.pending_mode, None);
+        let footer = metacodes_tui::view::footer_line(&state).to_string();
+        assert!(footer.contains("accept edits on"), "{footer:?}");
+
+        let fx = metacodes_tui::app::submit(&mut state, "/status".into());
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        let status = state.transcript.cells().last().unwrap().text.clone();
+        assert!(status.contains("Permissions: accept edits"), "{status}");
+
+        kernel.run_input("write it").expect("run");
+        let KernelMsg::RunEnded(end) =
+            inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_) | KernelMsg::UiRequest(_)))
+        else {
+            panic!(
+                "asked for permission in the cleared session: {:#?}",
+                inbox.seen
+            );
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ok\n");
+    });
+}

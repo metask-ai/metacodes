@@ -1830,3 +1830,59 @@ fn a_backgrounded_shell_run_without_a_job_id_says_it_is_still_running() {
         assert_eq!(last(&d), (CellKind::CommandResult, expected.to_string()));
     }
 }
+
+#[test]
+fn a_saved_skill_call_reads_as_the_typed_line_and_hides_its_body() {
+    use metacodes_tui::kernel::event::show_skill_calls;
+    let record = r#"{"type":"metask.skill-invocation/v1","catalog_revision":"ab","skill_id":"s1","invocation_name":"alpha-skill","arguments":{"values":["one","two words","","a\"b","\u001b[2Jx"]}}"#;
+    let odd_name = r#"{"type":"metask.skill-invocation/v1","invocation_name":"x\u001b]0;T\u0007"}"#;
+    let mut messages = vec![
+        saved("user", record),
+        saved("user", "# Skill: alpha-skill\nALPHA-BODY"),
+        saved("assistant", "SKILL-DONE"),
+        saved("user", "is metask.skill-invocation/v1 a record?"),
+        saved("assistant", "no"),
+        saved("user", odd_name),
+    ];
+    for (i, m) in messages.iter_mut().enumerate() {
+        m.index = i;
+    }
+    show_skill_calls(&mut messages);
+    let line = format!(
+        r#"/alpha-skill one "two words" "" "a\"b" {}"#,
+        metacodes_tui::transcript::tool_card::printable_text("\u{1b}[2Jx")
+    );
+    assert_eq!(messages[0].blocks[0].text, line);
+    assert!(!line.contains('\x1b'));
+    assert!(messages[1].blocks[0].host_injected);
+    assert!(!messages[3].blocks[0].host_injected);
+    assert_eq!(
+        messages[3].blocks[0].text,
+        "is metask.skill-invocation/v1 a record?"
+    );
+    assert!(!messages[5].blocks[0].text.contains('\x1b'));
+    assert!(messages[5].blocks[0].text.starts_with("/x"));
+
+    let listed = metacodes_tui::app::calls::editable_messages(&messages);
+    assert!(listed.contains(&format!("     1  {line}")), "{listed}");
+    assert!(!listed.contains("ALPHA-BODY"), "{listed}");
+    assert!(!listed.contains("     2  "), "{listed}");
+    assert!(listed.contains("     4  is metask"), "{listed}");
+
+    let mut d = driver("");
+    metacodes_tui::app::replay(&mut d.state, &messages);
+    let users: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::User)
+        .map(|c| c.text.clone())
+        .collect();
+    assert_eq!(users.len(), 3, "{users:#?}");
+    assert_eq!(users[0], line);
+    assert!(
+        users.iter().all(|u| !u.contains("ALPHA-BODY")),
+        "{users:#?}"
+    );
+}
