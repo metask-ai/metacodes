@@ -124,6 +124,8 @@ test "L2 CLI plugin package reaches App canonical Skill Agent and provider reque
         "glm-5.2",
         "--permission",
         "bypassPermissions",
+        "-p",
+        "hi",
     };
     var config = cli_args.parse(&argv, allocator);
     try std.testing.expect(config.parse_error == null);

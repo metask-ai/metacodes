@@ -15,7 +15,7 @@ const cadence = core.delivery_cadence;
 test "L2 delivery cadence: --delivery-cadence-thresholds parses into Config and rejects bad shapes" {
     const a = std.testing.allocator;
     {
-        const argv = [_][*:0]const u8{ "metacodes", "--delivery-cadence", "--delivery-cadence-thresholds", "10,20" };
+        const argv = [_][*:0]const u8{ "metacodes", "--dump-prompt", "--delivery-cadence", "--delivery-cadence-thresholds", "10,20" };
         const config = cli_args.parse(&argv, a);
         defer if (config.parse_error) |e| a.free(e);
         try std.testing.expect(config.parse_error == null);

@@ -1175,6 +1175,7 @@ impl RealKernel {
         offer: Option<&str>,
         model: Option<&str>,
         effort: Option<String>,
+        protocol: Option<crate::route::OpenAiProtocol>,
     ) -> Result<crate::route::Route, String> {
         use crate::route::catalog::Catalog;
         let binding = self
@@ -1188,6 +1189,8 @@ impl RealKernel {
                 offer_id: offer,
                 model,
                 channel: None,
+                protocol,
+                route_named: false,
             };
             let picked = crate::route::catalog::pick(self, &providers, &want)?;
             let endpoint = binding
@@ -1288,7 +1291,7 @@ impl RealKernel {
             return Some(false);
         };
         let moved = self
-            .route_for(None, Some(&offer_id), None, current.effort.clone())
+            .route_for(None, Some(&offer_id), None, current.effort.clone(), None)
             .ok()?;
         if let Err(err) = self.switch_route(moved.clone()) {
             self.notices.push(format!(
@@ -2227,7 +2230,7 @@ impl Kernel for RealKernel {
             .map(|(_, v)| v.clone());
         self.settle_once();
         self.send_notices();
-        let route = self.route_for(None, Some(&commit.offer_id), None, effort.clone())?;
+        let route = self.route_for(None, Some(&commit.offer_id), None, effort.clone(), None)?;
         let previous = self.config.route.clone();
         self.switch_route(route)?;
         self.forget_preset();
@@ -2268,7 +2271,13 @@ impl Kernel for RealKernel {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
         self.join_worker();
-        let route = self.route_for(Some(provider), None, model, effort.map(str::to_string))?;
+        let route = self.route_for(
+            Some(provider),
+            None,
+            model,
+            effort.map(str::to_string),
+            None,
+        )?;
         self.switch_route(route)?;
         self.forget_preset();
         self.once = None;
@@ -2289,7 +2298,14 @@ impl Kernel for RealKernel {
         let model = offer.is_none().then(|| current.model.clone());
         let effort = current.effort.clone();
         let base_url = current.base_url.clone();
-        let route = self.route_for(Some(provider), offer.as_deref(), model.as_deref(), effort)?;
+        let protocol = crate::route::OpenAiProtocol::of_wire(&current.protocol);
+        let route = self.route_for(
+            Some(provider),
+            offer.as_deref(),
+            model.as_deref(),
+            effort,
+            protocol,
+        )?;
         if route.base_url != base_url {
             return Ok(false);
         }
@@ -2312,7 +2328,7 @@ impl Kernel for RealKernel {
         }
         self.join_worker();
         let chosen = self.start_input.clone().and_then(|mut input| {
-            input.flags = crate::route::start::Flags::default();
+            input.flags = input.flags.session_wide();
             input.env = input
                 .env
                 .without(crate::route::credentials::METASK_API_KEY_ENV);

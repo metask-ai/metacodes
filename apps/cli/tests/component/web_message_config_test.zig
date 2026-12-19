@@ -163,7 +163,7 @@ const AppFixture = struct {
         const url_z = try allocator.dupeZ(u8, try self.mock.urlOwned(allocator));
 
         const argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", START_MODEL, "--permission", "default" };
-        const teams_argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", START_MODEL, "--permission", "bypassPermissions", "--agent-teams" };
+        const teams_argv = [_][*:0]const u8{ "metacodes", "serve", "--base-url", url_z.ptr, "--model", START_MODEL, "--permission", "bypassPermissions", "--agent-teams" };
         var config = cli_args.parse(if (teams) &teams_argv else &argv, allocator);
         try std.testing.expect(config.parse_error == null);
         config.state_root = root;
