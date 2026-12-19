@@ -341,6 +341,13 @@ status, compatibility boundaries, and entry points are defined by
     install, where both used to install without `metacodes-tui`. A stable
     release unit without `metacodes-tui` is refused when its manifest is
     written ([release/LAYOUT.md](release/LAYOUT.md)).
+  - The built-in interface itself (`apps/cli/src/repl/`, about 48,000 lines
+    of Zig) is deleted, so `metacodes` no longer carries it. For
+    contributors: `zig build test:picker` and `zig build test:scrollback`
+    are gone with it, `zig build test:terminal-io` now checks only the
+    permission prompt (`packages/guard/src/permission/prompt.zig`), and
+    `doc/TUI_STATE_ARCHITECTURE.md` and `doc/TUI_VIEWPORT_OWNERSHIP.md` moved
+    to `doc/history/`.
 - **The bundled browser UI is gone:** `GET /` no longer serves the
   single-page browser interface. Drive a session over the same HTTP routes
   (`/events`, `/message`, `/respond`, `/command`) or the UDS transport of
