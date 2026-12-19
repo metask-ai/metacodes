@@ -391,7 +391,6 @@ pub fn editable_messages(messages: &[SavedMessage]) -> String {
         if !is_user_prompt(m) {
             continue;
         }
-        listed += 1;
         let text = m
             .blocks
             .iter()
@@ -400,6 +399,10 @@ pub fn editable_messages(messages: &[SavedMessage]) -> String {
             .find(|t| !t.trim().is_empty())
             .unwrap_or("");
         let images = m.blocks.iter().filter(|b| b.kind == "image").count();
+        if text.is_empty() && images == 0 {
+            continue;
+        }
+        listed += 1;
         let body = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
         let first_line =
             body[..body.find('\n').unwrap_or(body.len())].trim_end_matches([' ', '\t', '\r']);

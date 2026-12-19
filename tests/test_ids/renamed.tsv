@@ -122,4 +122,8 @@ zig:L2: the TUI picker and a second client see one catalog and one selection	zig
 zig:state .env: a provider whose two key names disagree stays listed, and a pick says why, not where a key goes (#488)	zig:state .env: a provider whose two key names disagree stays listed, and a pick fails naming why, with no setup (#488)
 zig:state .env: a pick whose key went away after the picker opened shows the provider's setup, not the bare error (#483)	zig:state .env: a pick whose key went away after the list was read answers with the provider's setup, not the bare error (#483)
 zig:state .env: a session that started without a key lists no provider, and /model points at /login and this install's .env (#488)	zig:state .env: a session that started without a key lists no provider, and the model routes point at this install's .env (#488)
+zig:REPL: the first request's system prompt names the command the REPL was run by, as the CLI's does	zig:a session's first request's system prompt names the command it was run by, as the CLI's does
+zig:L2 REPL a server added outside the working directories connects before the next turn	zig:L2 a server added outside the working directories connects before the next turn
+zig:L2 REPL a server removed from the configuration is reaped and the next turn is told	zig:L2 a server removed from the configuration is reaped and the next turn is told
+zig:L2 REPL a server that changes its tool list is announced on the next turn	zig:L2 a server that changes its tool list is announced on the next turn
 zig:Env.fromProcess reads METACODES_NO_KEYBOARD_ENHANCEMENT the way the REPL does	zig:Env.fromProcess takes METACODES_NO_KEYBOARD_ENHANCEMENT as set whatever its value

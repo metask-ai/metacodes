@@ -14,6 +14,8 @@ const KITTY_PUSH: &[u8] = b"\x1b[>1u";
 const KITTY_ASK: &[u8] = b"\x1b[?u";
 const CTRL_Z: &[u8] = b"\x1a";
 const CTRL_G: &[u8] = b"\x07";
+const LEFT: &[u8] = b"\x1b[D";
+const BACKSPACE: &[u8] = b"\x7f";
 
 struct Setup<'a> {
     script: &'a str,
@@ -21,6 +23,7 @@ struct Setup<'a> {
     answers: Answers,
     config: Option<&'a str>,
     editor: Option<&'a str>,
+    files: &'a [&'a str],
 }
 
 impl Default for Setup<'_> {
@@ -31,6 +34,7 @@ impl Default for Setup<'_> {
             answers: Answers::default(),
             config: None,
             editor: None,
+            files: &[],
         }
     }
 }
@@ -47,6 +51,9 @@ fn launch(setup: Setup<'_>) -> Session {
     spec.answers = setup.answers;
     spec.env
         .push(("TMPDIR".into(), dir.path().to_string_lossy().into_owned()));
+    for name in setup.files {
+        std::fs::write(dir.path().join(name), "x").unwrap();
+    }
     if let Some(body) = setup.editor {
         let path = dir.path().join("editor.sh");
         runnable::script(&path, body);
@@ -469,6 +476,49 @@ fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
         s.wait_for("second esc clears", |s| s.draft_lines() == [""]);
         s.settle(Duration::from_millis(60));
     }
+    quit(&mut s);
+}
+
+#[test]
+fn ctrl_i_in_both_csi_u_encodings_completes_an_at_reference_like_tab_in_pty() {
+    let mut s = launch(Setup {
+        files: &["README.md"],
+        ..Setup::default()
+    });
+    ready(&mut s);
+    assert!(
+        find(&s.raw, KITTY_PUSH).is_some(),
+        "the keyboard protocol is on"
+    );
+    for tab in [&b"\x1b[105;5u"[..], b"\x1b[27;5;105~", b"\x1b[105;69u"] {
+        type_draft(&mut s, "@R");
+        s.wait_for("file menu", |s| {
+            s.lines().iter().any(|l| l.contains("+ README.md"))
+        });
+        s.send(tab);
+        s.wait_for("completed reference", |s| s.draft_lines() == ["@README.md"]);
+        clear_draft(&mut s);
+    }
+    quit(&mut s);
+}
+
+#[test]
+fn a_tab_in_a_paste_without_markers_stays_in_the_draft_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"col1\tcol2");
+    s.wait_for("pasted text", |s| {
+        s.draft_lines()
+            .first()
+            .is_some_and(|l| l.starts_with("col1") && l.trim_end().ends_with("col2"))
+    });
+    s.settle(Duration::from_millis(100));
+    s.send_slowly(&[LEFT, LEFT, LEFT, LEFT, BACKSPACE]);
+    s.wait_for("the Tab before col2 deleted", |s| {
+        s.draft_lines() == ["col1col2"]
+    });
+    s.settle(Duration::from_millis(100));
+    assert_eq!(s.draft_lines(), ["col1col2"]);
     quit(&mut s);
 }
 
