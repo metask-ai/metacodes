@@ -251,7 +251,10 @@ fn ssh_sessions_name_the_host_in_file_links_and_skip_the_native_clipboard() {
     let local = env_of(&[("SSH_TTY", "")]);
     assert!(!local.ssh);
     assert_eq!(local.link_host(), None);
-    assert_eq!(local.copies_natively(), cfg!(target_os = "macos"));
+    assert_eq!(
+        local.copies_natively(),
+        cfg!(target_os = "macos") || cfg!(windows)
+    );
     assert_eq!(
         metacodes_tui::text::markdown::file_url_on(Some("box"), "/srv/a b.rs").as_deref(),
         Some("file://box/srv/a%20b.rs")
