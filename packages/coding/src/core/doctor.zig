@@ -1772,6 +1772,8 @@ test "doctor treats empty kernel path variables as unset" {
         env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
         env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
         env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+        env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", null) catch {};
+        env_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", null) catch {};
         clearKernelEnv();
     }
     try env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", "");
@@ -1795,6 +1797,8 @@ test "doctor treats empty kernel SHA256 set via setEnvUtf8 as invalid env" {
         env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
         env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
         env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+        env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", null) catch {};
+        env_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", null) catch {};
         clearKernelEnv();
     }
     try env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", "");

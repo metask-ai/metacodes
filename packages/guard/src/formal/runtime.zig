@@ -324,6 +324,8 @@ test "formal Kernel loadConfig treats an empty path variable as unset" {
     defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
     defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
     defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+    defer test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", null) catch {};
+    defer test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", null) catch {};
     try test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", "");
     try std.testing.expectEqual(ConfigLoad.missing, loadConfigFromEnv());
     try std.testing.expectEqual(ConfigLoad.missing, loadConfig());
@@ -351,6 +353,8 @@ test "formal Kernel loadConfigFromEnv preserves prior slice across repeated call
     defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
     defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
     defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+    defer test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", null) catch {};
+    defer test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", null) catch {};
     const first_path = if (builtin.os.tag == .windows) "C:\\formal-kernel-one" else "/tmp/formal-kernel-one";
     const second_path = if (builtin.os.tag == .windows) "C:\\formal-kernel-two" else "/tmp/formal-kernel-two-longer";
     try test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", first_path);
@@ -385,6 +389,8 @@ test "formal Kernel env reads keep empty SHA256 and TIMEOUT_MS fail-closed via s
     defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
     defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
     defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+    defer test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", null) catch {};
+    defer test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_TIMEOUT_MS", null) catch {};
     try std.testing.expectEqual(@as(?u64, 5_000), timeoutMsFromEnv());
     try test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", "");
     try std.testing.expectEqual(ConfigLoad.invalid, loadConfigFromEnv());

@@ -157,6 +157,8 @@ test "project Kernel loadConfig treats an empty path variable as unset" {
     defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
     defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
     defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    defer test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", null) catch {};
+    defer test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", null) catch {};
     try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", "");
     try std.testing.expectEqual(ConfigLoad.missing, loadConfigFromEnv());
     try std.testing.expectEqual(ConfigLoad.missing, loadConfig());
@@ -184,6 +186,8 @@ test "project Kernel loadConfigFromEnv preserves prior slice across repeated cal
     defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
     defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
     defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    defer test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", null) catch {};
+    defer test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", null) catch {};
     const first_path = if (builtin.os.tag == .windows) "C:\\project-kernel-one" else "/tmp/project-kernel-one";
     const second_path = if (builtin.os.tag == .windows) "C:\\project-kernel-two" else "/tmp/project-kernel-two-longer";
     try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", first_path);
@@ -218,6 +222,8 @@ test "project Kernel env reads keep empty SHA256 and TIMEOUT_MS fail-closed via 
     defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
     defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
     defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    defer test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", null) catch {};
+    defer test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_TIMEOUT_MS", null) catch {};
     try std.testing.expectEqual(@as(?u64, 5_000), timeoutMsFromEnv());
     try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", "");
     try std.testing.expectEqual(ConfigLoad.invalid, loadConfigFromEnv());
