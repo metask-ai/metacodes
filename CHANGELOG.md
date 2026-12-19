@@ -107,6 +107,17 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **An escape character in a paste no longer reaches the draft or the
+  model in `metacodes-tui`:** a paste holding `ESC CR` showed two lines but
+  kept the escape in the text, so the draft read `first\x1b\nsecond` and
+  the model received the escape. `ESC CR` is now one line break, as in the
+  built-in Zig interface, for a bracketed paste, a paste that arrives as key
+  presses on Windows, and text typed or pasted while `metacodes-tui` starts.
+  In a bracketed paste and in startup text a complete colour code or title
+  sequence is dropped whole and any other escape character on its own. On
+  Windows, where an escape usually arrives as the Esc key, only the escape
+  itself is dropped, so the rest of such a sequence (`[31m`) stays in the
+  draft.
 - **`metacodes-tui` writes Windows paths with backslashes only in `/mcp`
   and `/teamwork` messages:** on Windows `/mcp` showed a server's log as
   `C:\Users\me\.metacodes\logs/mcp\files.log` and the file to approve a
