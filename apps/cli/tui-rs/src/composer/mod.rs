@@ -291,7 +291,7 @@ impl Composer {
 
     fn insert_burst(&mut self, pasted: String) {
         let before = self.snapshot();
-        let text = paste::with_line_feeds(pasted);
+        let text = paste::with_line_feeds(paste::without_escapes(pasted));
         let stored = match &self.paste_root {
             Some(root) if paste::is_large(&text) => paste::store(root, &text),
             _ => None,

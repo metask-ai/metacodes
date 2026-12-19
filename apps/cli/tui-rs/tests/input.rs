@@ -1469,6 +1469,23 @@ fn esc_cr_in_a_paste_of_key_events_is_one_line_break_and_sends_nothing() {
 }
 
 #[test]
+fn an_escape_character_inside_a_burst_of_key_events_never_reaches_the_draft() {
+    let mut d = driver("");
+    for ch in "first\x1b[31mred\x1b[0m \x1b\rsecond".chars() {
+        let code = match ch {
+            '\r' => KeyCode::Enter,
+            c => KeyCode::Char(c),
+        };
+        d.event(key(code));
+        d.state.clock += std::time::Duration::from_micros(100);
+    }
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "firstred \nsecond");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.inputs, vec!["firstred \nsecond".to_string()]);
+}
+
+#[test]
 fn an_esc_typed_after_a_pause_still_arms_clearing_the_draft() {
     let mut d = driver("");
     typed(&mut d, "draft");
