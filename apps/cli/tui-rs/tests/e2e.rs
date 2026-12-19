@@ -50,7 +50,13 @@ fn full_conversation_from_start_to_exit() {
     s.send(ENTER);
     s.wait_for("user echo", |s| screen_has(s, "❯ ls 看看"));
     s.wait_for("generating", |s| s.status().contains("generating"));
-    assert!(s.footer().contains("esc to interrupt"), "{}", s.dump());
+    s.wait_to_show("the footer while generating", (true, true), |s| {
+        let footer = s.footer();
+        (
+            footer.trim_start().starts_with("esc to interrupt"),
+            footer.ends_with("fake-model · 0"),
+        )
+    });
     s.wait_for("working title", |s| {
         s.count(&title(&format!("✳ {dir_name} — working"))) == 1
     });
@@ -68,8 +74,12 @@ fn full_conversation_from_start_to_exit() {
     });
     s.send(F12);
     s.wait_for("permission box", |s| s.status().contains("dialog"));
-    assert!(screen_has(&s, "Permission required"), "{}", s.dump());
-    assert!(screen_has(&s, "[y] Yes, once"), "{}", s.dump());
+    s.wait_to_show("the permission box", (true, true), |s| {
+        (
+            screen_has(s, "Permission required"),
+            screen_has(s, "[y] Yes, once"),
+        )
+    });
     assert_eq!(s.count(&title(&format!("● {dir_name} — needs input"))), 1);
     assert!(screen_has(&s, "{\"command\":\"ls\"}"), "{}", s.dump());
 
@@ -80,7 +90,9 @@ fn full_conversation_from_start_to_exit() {
     std::thread::sleep(std::time::Duration::from_millis(450));
     s.send(b"y");
     s.wait_for("dialog closed", |s| !s.status().contains("dialog"));
-    assert!(!screen_has(&s, "Permission required"), "{}", s.dump());
+    s.wait_to_show("the permission box gone", false, |s| {
+        screen_has(s, "Permission required")
+    });
     s.send(F12);
     s.wait_for("committed tool card", |s| {
         screen_has(s, "⏺ Ran 1 shell command")

@@ -278,17 +278,20 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
     s.send(PGDN);
     s.wait_for("follow", |s| s.status().contains("follow"));
     let expected = expected_rows(RICH, 70, 22, steps, s.dir.path());
-    let cjk_only = |rows: &[(usize, String, String)]| {
-        rows.iter()
+    let cjk_rows = |rows: Vec<(usize, String, String)>| {
+        rows.into_iter()
             .filter(|(_, a, b)| {
                 let emoji = |t: &str| t.chars().any(|c| (c as u32) >= 0x1F000 || c == '\u{200d}');
                 !emoji(a) && !emoji(b)
             })
-            .count()
+            .collect::<Vec<_>>()
     };
-    s.wait_to_show("every row without emoji as the model draws it", 0, |s| {
-        cjk_only(&diff_rows(&s.lines(), &expected))
-    });
+    let cjk_only = |rows: &[(usize, String, String)]| cjk_rows(rows.to_vec()).len();
+    s.wait_to_show(
+        "every row without emoji as the model draws it",
+        Vec::new(),
+        |s| cjk_rows(diff_rows(&s.lines(), &expected)),
+    );
     let incremental = s.lines();
     let redrawn = full_redraw(&mut s);
     let ghosts = diff_rows(&incremental, &redrawn);
