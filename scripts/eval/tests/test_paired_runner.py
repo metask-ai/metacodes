@@ -517,8 +517,8 @@ class PairedRunnerTest(unittest.TestCase):
             suite_path = root / "suite.json"
             suite_path.write_text("{}\n", encoding="utf-8")
 
-            def fake_run(*_args, **_kwargs):
-                created = runs / "scored-failure"
+            def fake_run(*_args, **kwargs):
+                created = Path(kwargs["env"]["E2E_RUNS_DIR"]) / "scored-failure"
                 created.mkdir()
                 return mock.Mock(returncode=2)
 
@@ -611,8 +611,8 @@ class PairedRunnerTest(unittest.TestCase):
             suite_path = root / "suite.json"
             suite_path.write_text("{}\n", encoding="utf-8")
 
-            def fake_run(*_args, **_kwargs):
-                (runs / "invalid-evidence").mkdir()
+            def fake_run(*_args, **kwargs):
+                (Path(kwargs["env"]["E2E_RUNS_DIR"]) / "invalid-evidence").mkdir()
                 return mock.Mock(returncode=1)
 
             with mock.patch(

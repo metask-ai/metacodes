@@ -668,8 +668,8 @@ class RunOnceChainEnvironmentTest(unittest.TestCase):
             sha = hashlib.sha256(b"tar").hexdigest()
             created = []
 
-            def fake_run(*_args, **_kwargs):
-                run_dir = runs / f"run-{len(created)}"
+            def fake_run(*_args, **kwargs):
+                run_dir = Path(kwargs["env"]["E2E_RUNS_DIR"]) / f"run-{len(created)}"
                 run_dir.mkdir()
                 created.append(run_dir)
                 return mock.Mock(returncode=0)

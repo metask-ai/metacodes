@@ -4,10 +4,13 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from scripts.eval import paired_runner
 from scripts.eval.e2e_adapter import (
     finalize_evaluation_fd,
     import_run,
@@ -29,7 +32,6 @@ def _host_env():
     return {key: value for key, value in os.environ.items() if key != "CODEX_HOME"}
 
 
-RUNS = REPO_ROOT / "tests" / "e2e" / "runs"
 MULTI_SEGMENT_REFUSAL = (
     "multi-segment scenarios need -p --session to resume and a cross-process "
     "eval channel; not yet supported"
@@ -54,8 +56,12 @@ def _first_user_texts(raw_request):
     return [block.get("text", "") for block in content if isinstance(block, dict)]
 
 
-def _run_dirs():
-    return {path.resolve() for path in RUNS.iterdir() if path.is_dir()} if RUNS.exists() else set()
+def _run_dirs(runs_dir):
+    return (
+        {path.resolve() for path in runs_dir.iterdir() if path.is_dir()}
+        if runs_dir.exists()
+        else set()
+    )
 
 
 def _credential_home(directory):
@@ -66,9 +72,11 @@ def _credential_home(directory):
     return home, auth
 
 
-def _run_harness(binary, scenario, server_url, directory):
+def _run_harness(binary, scenario, server_url, directory, *, runs_dir=None):
     home, auth = _credential_home(directory)
-    before = _run_dirs()
+    if runs_dir is None:
+        runs_dir = Path(directory) / "runs"
+    before = _run_dirs(runs_dir)
     completed = subprocess.run(
         ["bash", str(REPO_ROOT / "tests" / "e2e" / "run_e2e.sh"), scenario],
         stdin=subprocess.DEVNULL,
@@ -84,14 +92,34 @@ def _run_harness(binary, scenario, server_url, directory):
             "E2E_AUTH_FILE": str(auth),
             "E2E_KEEP": "all",
             "E2E_RUN_LABEL": "native-runtime-harness",
+            "E2E_RUNS_DIR": str(runs_dir),
             "E2E_TIMEOUT": "60",
             "METACODES_KG_AUTOSTART": "0",
         },
         timeout=180,
         check=False,
     )
-    created = sorted(_run_dirs() - before)
+    created = sorted(_run_dirs(runs_dir) - before)
     return completed, created
+
+
+def _write_barrier_binary(path, ready_file, go_file):
+    path.write_text(
+        "#!/bin/sh\n"
+        f": > {shlex.quote(str(ready_file))}\n"
+        f"while [ ! -f {shlex.quote(str(go_file))} ]; do sleep 0.05; done\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o700)
+
+
+def _wait_for_file(path, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"timed out waiting for {path}")
+        time.sleep(0.02)
 
 
 @unittest.skipUnless(BIN, "set METACODES_NATIVE_E2E_BIN to run the native runtime smoke test")
@@ -453,7 +481,18 @@ class NativeRuntimeTest(unittest.TestCase):
         binary = Path(BIN).resolve()
         suite_path = REPO_ROOT / "evals/suites/core-e2e.json"
         suite = load_json(suite_path)
-        before = _run_dirs()
+        recorded_run_dirs = []
+        real_run_once = paired_runner._run_once
+
+        def tracking_run_once(*args, **kwargs):
+            try:
+                run_dir = real_run_once(*args, **kwargs)
+            except paired_runner.InfrastructureRunError as exc:
+                recorded_run_dirs.append(exc.run_dir)
+                raise
+            recorded_run_dirs.append(run_dir)
+            return run_dir
+
         try:
             with temporary_directory_without_kgd() as directory:
                 root = Path(directory)
@@ -474,7 +513,9 @@ class NativeRuntimeTest(unittest.TestCase):
                             encoding="utf-8",
                         )
                         wrappers[arm].chmod(0o700)
-                    with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                    with mock.patch.dict(os.environ, {"HOME": str(home)}), mock.patch(
+                        "scripts.eval.paired_runner._run_once", side_effect=tracking_run_once
+                    ):
                         baseline, candidate = run_paired(
                             suite,
                             REPO_ROOT,
@@ -501,8 +542,230 @@ class NativeRuntimeTest(unittest.TestCase):
                     self.assertEqual(rollouts[0]["execution"]["invalid_reasons"], [])
                     self.assertTrue(rollouts[0]["judgement"]["trustworthy_success"])
         finally:
-            for run_dir in sorted(_run_dirs() - before):
+            for run_dir in recorded_run_dirs:
                 shutil.rmtree(run_dir, ignore_errors=True)
+
+
+@unittest.skipUnless(os.name == "posix", "tests/e2e/run_e2e.sh is a bash harness")
+class HarnessRunsIsolationTest(unittest.TestCase):
+    def test_run_harness_ignores_concurrent_run_in_default_runs_dir(self):
+        default_runs = (REPO_ROOT / "tests" / "e2e" / "runs").resolve()
+        created_a = []
+        result_a = {}
+        result_b = {}
+        with temporary_directory_without_kgd() as directory:
+            root = Path(directory)
+            dir_a = root / "a"
+            dir_a.mkdir()
+            dir_b = root / "b"
+            dir_b.mkdir()
+            home_b, auth_b = _credential_home(dir_b)
+            sync = root / "sync"
+            sync.mkdir()
+            ready_a, go_a = sync / "ready_a", sync / "go_a"
+            ready_b, go_b = sync / "ready_b", sync / "go_b"
+            fake_a = root / "fake_a"
+            fake_b = root / "fake_b"
+            _write_barrier_binary(fake_a, ready_a, go_a)
+            _write_barrier_binary(fake_b, ready_b, go_b)
+            label_a = "native-runtime-harness"
+            label_b = f"concurrent-default-{os.getpid()}"
+            before_default = _run_dirs(default_runs)
+
+            def run_a():
+                try:
+                    result_a["value"] = _run_harness(
+                        fake_a, "00_smoke", "http://127.0.0.1:1", dir_a
+                    )
+                except BaseException as exc:
+                    result_a["error"] = exc
+
+            def run_b():
+                env_b = {
+                    **_host_env(),
+                    "HOME": str(home_b),
+                    "E2E_BIN_PATH": str(fake_b),
+                    "E2E_BASE_URL": "http://127.0.0.1:1",
+                    "E2E_AUTH_FILE": str(auth_b),
+                    "E2E_KEEP": "0",
+                    "E2E_RUN_LABEL": label_b,
+                    "E2E_TIMEOUT": "60",
+                    "METACODES_KG_AUTOSTART": "0",
+                }
+                env_b.pop("E2E_RUNS_DIR", None)
+                try:
+                    result_b["value"] = subprocess.run(
+                        ["bash", str(REPO_ROOT / "tests" / "e2e" / "run_e2e.sh"), "00_smoke"],
+                        stdin=subprocess.DEVNULL,
+                        text=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        cwd=REPO_ROOT,
+                        env=env_b,
+                        timeout=180,
+                        check=False,
+                    )
+                except BaseException as exc:
+                    result_b["error"] = exc
+
+            thread_a = threading.Thread(target=run_a)
+            thread_b = threading.Thread(target=run_b)
+            thread_a.start()
+            try:
+                _wait_for_file(ready_a)
+                thread_b.start()
+                _wait_for_file(ready_b)
+                go_a.touch()
+                thread_a.join(timeout=60)
+                go_b.touch()
+                thread_b.join(timeout=60)
+            finally:
+                go_a.touch()
+                go_b.touch()
+                thread_a.join(timeout=60)
+                if thread_b.is_alive():
+                    thread_b.join(timeout=60)
+                if "value" in result_a:
+                    _, created_a = result_a["value"]
+                for path in created_a:
+                    if label_a in path.name:
+                        shutil.rmtree(path, ignore_errors=True)
+                for path in _run_dirs(default_runs) - before_default:
+                    if label_a in path.name or label_b in path.name:
+                        shutil.rmtree(path, ignore_errors=True)
+
+            self.assertNotIn("error", result_a)
+            self.assertNotIn("error", result_b)
+            completed_a, created_a = result_a["value"]
+            completed_b = result_b["value"]
+            self.assertEqual(completed_a.returncode, 0, completed_a.stdout)
+            self.assertEqual(completed_b.returncode, 0, completed_b.stdout)
+            self.assertIn(str(default_runs), completed_b.stdout)
+            self.assertEqual(len(created_a), 1, completed_a.stdout)
+            self.assertEqual(created_a[0].parent, (dir_a / "runs").resolve())
+
+    def test_run_once_isolates_concurrent_invocations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            e2e = root / "tests" / "e2e"
+            scenarios = e2e / "scenarios"
+            scenarios.mkdir(parents=True)
+            (scenarios / "00_smoke.txt").write_text("single segment\n", encoding="utf-8")
+            sync = root / "sync"
+            sync.mkdir()
+            runner = e2e / "run_e2e.sh"
+            runner.write_text(
+                "#!/bin/bash\n"
+                "set -eu\n"
+                'e2e_dir="$(cd "$(dirname "$0")" && pwd)"\n'
+                'runs_dir="${E2E_RUNS_DIR:-$e2e_dir/runs}"\n'
+                'run_dir="$runs_dir/trial-${E2E_TRIAL}-$$"\n'
+                'mkdir -p "$run_dir"\n'
+                f'sync_dir={shlex.quote(str(sync))}\n'
+                ': > "$sync_dir/ready-${E2E_TRIAL}"\n'
+                'while [ ! -f "$sync_dir/go-${E2E_TRIAL}" ]; do sleep 0.05; done\n',
+                encoding="utf-8",
+            )
+            runner.chmod(0o755)
+            binary = root / "metacodes"
+            binary.write_bytes(b"binary")
+            binary.chmod(0o755)
+            suite_path = root / "suite.json"
+            suite_path.write_text("{}\n", encoding="utf-8")
+            results = {}
+
+            def invoke(trial):
+                try:
+                    results[trial] = paired_runner._run_once(
+                        root,
+                        binary,
+                        "baseline",
+                        trial,
+                        "00_smoke",
+                        "anthropic",
+                        "claude-sonnet-4-20250514",
+                        suite_path,
+                        "concurrent-rev",
+                    )
+                except BaseException as exc:
+                    results[f"error-{trial}"] = exc
+
+            t1 = threading.Thread(target=invoke, args=(1,))
+            t2 = threading.Thread(target=invoke, args=(2,))
+            t1.start()
+            t2.start()
+            try:
+                _wait_for_file(sync / "ready-1")
+                _wait_for_file(sync / "ready-2")
+                (sync / "go-1").touch()
+                (sync / "go-2").touch()
+                t1.join(timeout=30)
+                t2.join(timeout=30)
+            finally:
+                (sync / "go-1").touch()
+                (sync / "go-2").touch()
+                t1.join(timeout=30)
+                t2.join(timeout=30)
+
+            self.assertNotIn("error-1", results)
+            self.assertNotIn("error-2", results)
+            runs = (root / "tests" / "e2e" / "runs").resolve()
+            self.assertEqual(results[1].parent, runs)
+            self.assertEqual(results[2].parent, runs)
+            self.assertNotEqual(results[1], results[2])
+            self.assertTrue(results[1].name.startswith("trial-1-"))
+            self.assertTrue(results[2].name.startswith("trial-2-"))
+
+    def test_run_e2e_prune_respects_e2e_runs_dir(self):
+        default_runs = (REPO_ROOT / "tests" / "e2e" / "runs").resolve()
+        before_default = _run_dirs(default_runs)
+        label = f"prune-check-{os.getpid()}"
+        with temporary_directory_without_kgd() as directory:
+            root = Path(directory)
+            runs_dir = root / "isolated-runs"
+            home, auth = _credential_home(root)
+            fake_bin = root / "fake-bin"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o700)
+            env = {
+                **_host_env(),
+                "HOME": str(home),
+                "E2E_BIN_PATH": str(fake_bin),
+                "E2E_BASE_URL": "http://127.0.0.1:1",
+                "E2E_AUTH_FILE": str(auth),
+                "E2E_KEEP": "1",
+                "E2E_RUN_LABEL": label,
+                "E2E_RUNS_DIR": str(runs_dir),
+                "E2E_TIMEOUT": "30",
+                "METACODES_KG_AUTOSTART": "0",
+            }
+            try:
+                for _ in range(2):
+                    completed = subprocess.run(
+                        ["bash", str(REPO_ROOT / "tests" / "e2e" / "run_e2e.sh"), "04_modify_feature"],
+                        stdin=subprocess.DEVNULL,
+                        text=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        cwd=REPO_ROOT,
+                        env=env,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(completed.returncode, 0, completed.stdout)
+                    self.assertIn(str(runs_dir), completed.stdout)
+                    time.sleep(1.1)
+                self.assertEqual(len(_run_dirs(runs_dir)), 1)
+                leaked = [
+                    path
+                    for path in _run_dirs(default_runs) - before_default
+                    if label in path.name
+                ]
+                self.assertEqual(leaked, [])
+            finally:
+                for path in _run_dirs(default_runs) - before_default:
+                    if label in path.name:
+                        shutil.rmtree(path, ignore_errors=True)
 
 
 if __name__ == "__main__":
