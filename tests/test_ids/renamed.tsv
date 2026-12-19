@@ -141,3 +141,7 @@ zig:web and serve modes reject all 14 unforwarded run-policy gate flags	zig:serv
 zig:L2 web: --web 解析(带端口/裸 flag 默认 7777/后跟别的 flag 不误吞)	zig:L2 serve: serve 解析(带端口/裸 serve 默认 7777/后跟别的 flag 不误吞);--web 已删除,指向 serve
 zig:in-range optional web port still parses	zig:in-range optional serve port still parses
 zig:#254 without the multi-session daemon the /sessions routes are 404 (--web, single-session serve)	zig:#254 without the multi-session daemon the /sessions routes are 404 (single-session serve)
+zig:a saved config and settings that still carry the removed vim setting start quietly, and the rest of the file still applies	zig:a saved config and settings that still carry the removed vim setting start quietly
+py:TerminalIoDisciplineTest.test_repl_terminal_io_retries_interrupted_calls	py:TerminalIoDisciplineTest.test_permission_prompt_terminal_io_retries_interrupted_calls
+py:TerminalIoDisciplineTest.test_the_rule_still_sees_the_repl	py:TerminalIoDisciplineTest.test_the_rule_still_sees_the_prompt
+py:LayoutTest.test_product_runtime_still_runs_for_a_tui_only_change	py:LayoutTest.test_product_runtime_still_runs_for_a_cli_test_only_change
