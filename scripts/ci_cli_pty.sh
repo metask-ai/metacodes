@@ -34,6 +34,6 @@ took "The launcher"
 echo "::endgroup::"
 
 status=0
-METACODES_TEST_TUI_BIN="$tui_bin" python3 tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug || status=$?
+METACODES_TEST_TUI_BIN="$tui_bin" METACODES_TEST_BUNDLE_BIN="$bundle/bin" python3 tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug || status=$?
 took "The CLI PTY cases"
 exit "$status"

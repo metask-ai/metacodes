@@ -79,8 +79,10 @@ and the `TUI (Rust, …)` jobs, only `CLI PTY (Linux)` builds the Rust TUI:
 `scripts/ci_cli_pty.sh` builds the tree's AgentCore bundle and
 `metacodes-tui` on it (`cargo build --features kernel`), and its
 first-start cases (`tests/cli_pty/cases/test_first_model_choice.py`) run
-that TUI beside the launcher and fail when `METACODES_TEST_TUI_BIN` does not
-name it. Its other cases hand `metacodes-debug` over to a stub
+that TUI beside the launcher, with the bundle's `rg` and
+`metacodes-fs-helper` next to it as an install has them, and fail when
+`METACODES_TEST_TUI_BIN` or `METACODES_TEST_BUNDLE_BIN` (the bundle's
+`bin`) is not set. Its other cases hand `metacodes-debug` over to a stub
 (`tui_stub`), and the release leg stages none, so a Rust TUI change is
 classified as §2 describes and `ci.yml` runs no Zig suite that tests
 nothing of it.

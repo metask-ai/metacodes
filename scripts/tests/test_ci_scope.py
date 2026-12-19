@@ -1718,11 +1718,12 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('METASK_AGENTCORE_BUNDLE_DIR="$bundle" cargo build --locked --features kernel --bin metacodes-tui',
                       script)
         self.assertIn("zig build dev runner test:harness", script)
-        self.assertIn(f'METACODES_TEST_TUI_BIN="$tui_bin" python3 {ci_scope.CLI_PTY_RUNNER} --bin zig-out/bin/metacodes-debug',
-                      script)
+        self.assertIn(f'METACODES_TEST_TUI_BIN="$tui_bin" METACODES_TEST_BUNDLE_BIN="$bundle/bin" python3 '
+                      f'{ci_scope.CLI_PTY_RUNNER} --bin zig-out/bin/metacodes-debug', script)
         self.assertNotIn("agentcore-lock", script)
         cases = (ROOT / "tests/cli_pty/cases/test_first_model_choice.py").read_text(encoding="utf-8")
         self.assertIn('TUI_BIN_ENV = "METACODES_TEST_TUI_BIN"', cases)
+        self.assertIn('BUNDLE_BIN_ENV = "METACODES_TEST_BUNDLE_BIN"', cases)
         self.assertEqual(spec["env"]["TUI_KERNEL"], "${{ needs.scope.outputs.tui_kernel }}")
         for step in spec["steps"]:
             if step_label(step) in ECHO_STEPS:

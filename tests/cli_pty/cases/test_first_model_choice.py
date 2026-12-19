@@ -7,6 +7,8 @@ from pty_cli import IS_WINDOWS, SkipTest, case_tmpdir, cli, tui
 from test_login_logout import _case, _cli_env
 
 TUI_BIN_ENV = "METACODES_TEST_TUI_BIN"
+BUNDLE_BIN_ENV = "METACODES_TEST_BUNDLE_BIN"
+BUNDLE_TOOLS = ("rg", "metacodes-fs-helper")
 PERMISSION = ["--permission", "bypassPermissions"]
 
 
@@ -17,10 +19,19 @@ def _install_with_tui(bin_path):
                              "(scripts/ci_cli_pty.sh builds it)")
     if not os.path.isfile(built):
         raise AssertionError(f"{TUI_BIN_ENV}={built} is not a file")
+    tools = os.environ.get(BUNDLE_BIN_ENV)
+    if not tools:
+        raise AssertionError(f"{BUNDLE_BIN_ENV} names the bin directory of the AgentCore bundle metacodes-tui was built "
+                             "on, whose rg and metacodes-fs-helper an install keeps beside it (scripts/ci_cli_pty.sh sets it)")
     install = case_tmpdir("cc-cli-tui-bin-")
     launcher = os.path.join(install, "metacodes")
     shutil.copy2(os.path.abspath(bin_path), launcher)
     shutil.copy2(built, os.path.join(install, "metacodes-tui"))
+    for tool in BUNDLE_TOOLS:
+        source = os.path.join(tools, tool)
+        if not os.path.isfile(source):
+            raise AssertionError(f"{BUNDLE_BIN_ENV}={tools} has no {tool}")
+        shutil.copy2(source, os.path.join(install, tool))
     return launcher
 
 
