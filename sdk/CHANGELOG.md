@@ -42,6 +42,21 @@ empty `### Migration`.
   and a refused call, send nothing. A non-`EVENT_CONTINUE` result makes `stop_all`
   return `STATUS_CALLBACK_FAILED` and poisons the Session; `destroy` returns OK
   (see the binary ABI document, the sub-agents section).
+- A Run whose Session's route leaves out some of the `set_run_policy`
+  `request_overrides` delivers one `request_overrides_unsent` event (tag
+  constant `EVENT_TAG_REQUEST_OVERRIDES_UNSENT`) after admission and before its
+  first provider request: `{"fields":[...],"protocol":"...","message":"Not sent
+  on <route>: <fields>."}`. `fields` names which of `temperature`, `top_p`,
+  `prompt_cache_key`, `parallel_tool_calls` and `response_format` the requests
+  go without: all five on Anthropic Messages; `response_format`,
+  `prompt_cache_key` and `parallel_tool_calls` on Bedrock Converse, with
+  `temperature` and `top_p` for a Claude model whose thinking cannot share a
+  request with them; `prompt_cache_key` and `parallel_tool_calls` on Gemini;
+  what the model's dialect does not take on OpenAI Chat Completions; none on
+  OpenAI Responses. Text, multimodal, continued and Skill Runs all report it,
+  and a Session reports a set again only after it changed. Before, these
+  overrides were left out without a word. The Zig SDK decodes it as
+  `CoreEvent.request_overrides_unsent`; Node types it on `AgentEvent`.
 
 ### Changed
 
@@ -162,6 +177,11 @@ empty `### Migration`.
 - A Host tool that checks `RunContextV1` for identity must accept a non-empty
   `job_id` (a background sub-agent's call); an empty one is the Run's own path.
 - Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
+- A Host that shows the request overrides it set (temperature, response
+  format, ...) shows `request_overrides_unsent.message`, or reads `fields`, so
+  its user knows the route does not carry them. A Host that does not know the
+  tag ignores it; the Python, Node and Zig SDKs and the Rust TUI pass an unknown
+  tag through without failing the Run.
 - A Host that passes a full endpoint in `base_url` makes it agree with the
   protocol it selects: `…/v1/responses` with `OPENAI_PROTOCOL_RESPONSES`
   (Python `openai_protocol="responses"`, Node `openaiProtocol: 'responses'`),

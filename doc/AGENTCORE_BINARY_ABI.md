@@ -153,7 +153,9 @@ revision cut while v1 remains experimental.
 The current experimental bundle is **ABI v1 revision 36**. Revision 36 is a
 hard-cut replacement for every earlier revision. Against Revision 35 it changes
 the last two words of `RunContextV1`, which carry the background sub-agent job
-id, and adds the `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` callback flag. The root is no longer a
+id, adds the `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` callback flag, and adds the
+`request_overrides_unsent` observation event (`EVENT_TAG_REQUEST_OVERRIDES_UNSENT`),
+which names the `request_overrides` a Session's route leaves out. The root is no longer a
 capability-tagged flat table. It is a 144-byte exact layout containing the
 stable 16-byte discovery prefix, `buffer_release`, and fifteen non-null typed
 table pointers. Every table is mandatory at discovery; consumers simply avoid
@@ -696,6 +698,7 @@ The v1 observation set is:
 | Goal accounting | `goal_updated` | The Session's goal changed during this Run: its budget ran out (`budget_limited`), or the Run ended and its usage and time are on the goal; carries the whole goal as `goal->get` writes it (see "Goals") |
 | Model failure detail | `model_error` | Why this Run stopped with `STOP_API_ERROR`: category, upstream code and type, displayable message, HTTP status, request id and retry guidance; exactly one, before the terminal `run_state` (see "Model failure detail") |
 | Host input adoption | `input_adopted` | An input accepted by `submit_input` was appended to the Conversation before request `turn`; carries its `input_id` and receipt `sequence` (see "Active-Run input") |
+| Request parameters | `request_overrides_unsent` | The `request_overrides` the Run's requests go without on the Session's route: `fields`, `protocol` and a displayable `message`, before the Run's first provider request and only when the set changed (see "Run policy, shell commands and hooks") |
 
 Events describe observations, not commands. A Host may render, aggregate,
 persist, or ignore them; consuming an event never drives the core execution
@@ -4715,9 +4718,27 @@ sends what it sent before. `temperature` is 0 to 2, `top_p` 0 to 1,
 `json_object` or `json_schema`; anything else is `invalid_run_policy` with
 `problem` `request_overrides`. They reach the Session's provider through the
 same client fields the CLI sets, so each provider dialect sends the ones it
-takes, as the CLI does (OpenAI Chat Completions sends no `max_tokens`;
-Anthropic Messages has no `response_format`, which the CLI says once per session
-and a Session leaves out without an event). A change
+takes, as the CLI does (OpenAI Chat Completions sends no `max_tokens`).
+An override the route leaves out is named in a `request_overrides_unsent`
+event: `{"fields":[...],"protocol":"<protocol>","message":"Not sent on <route>: <fields>."}`,
+where `fields` lists, in this order, which of `temperature`, `top_p`,
+`prompt_cache_key`, `parallel_tool_calls` and `response_format` the next
+request goes without, and `protocol` is the route's (`anthropic_messages`,
+`openai_chat`, `openai_responses`, `gemini_generate_content`,
+`bedrock_converse`). Anthropic Messages leaves out all five; Bedrock Converse
+leaves out `prompt_cache_key`, `parallel_tool_calls` and `response_format`, and
+`temperature` and `top_p` too for a Claude model whose thinking cannot share a
+request with them; Gemini leaves out `prompt_cache_key` and
+`parallel_tool_calls`; OpenAI Chat Completions leaves out what the model's
+dialect does not take (`prompt_cache_key` outside Kimi, `parallel_tool_calls`
+outside Mistral, `temperature` and `top_p` for a model with fixed sampling);
+OpenAI Responses sends them all. The event reaches `on_event` with the Run's
+context after the Run is admitted and before its first provider request, for
+a text, multimodal, continued and Skill Run alike, and only when the set
+differs from the one the Session last reported: a Session reports a set once,
+an empty set sends nothing and is remembered, so a policy cleared and set
+again, or a route moved away and back, reports it again. It is not behind a
+callback flag. A Host that does not know the tag ignores it. A change
 rebuilds the Session's provider while idle; a later `set_model` or `set_route`
 and the Session's sub-agents keep them.
 

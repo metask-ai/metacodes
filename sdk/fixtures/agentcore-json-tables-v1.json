@@ -781,6 +781,14 @@
       }
     ]
   },
+  "request_overrides_unsent": {
+    "fields": [
+      "temperature",
+      "response_format"
+    ],
+    "protocol": "anthropic_messages",
+    "message": "Not sent on Anthropic Messages: temperature, response_format."
+  },
   "teamwork_snapshot": {
     "run_id": "approved1",
     "state": "approved",
