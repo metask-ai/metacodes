@@ -529,9 +529,7 @@ Evidence: `apps/cli/tests/component/serve_sessions_test.zig` (the `uds respond` 
 `tests/e2e/daemon_serve_multi_e2e.sh`.
 
 `GET /state` reports the declaration in force as `frontend_capabilities`: the
-last `capabilities_accepted` object, or `null` while undeclared. The bundled
-browser UI declares `permission` and `ask_question` (no custom kinds) when it
-loads.
+last `capabilities_accepted` object, or `null` while undeclared.
 
 ### 2.4 Compatibility
 
@@ -581,7 +579,7 @@ version its kind.
 **additive** — no bump, existing v1 frontends keep working — when it is one of:
 
 1. A new `CoreEvent` or `HostEvent` tag, or a new line `type`. Frontends must
-   ignore a `type` they do not know (the bundled UI does).
+   ignore a `type` they do not know.
 2. A new optional field appended to an object payload or frame. Readers must
    ignore unknown fields; core ignores unknown frame fields.
 3. A new named `UiRequest` kind, with its answer grammar in `parseResponse`

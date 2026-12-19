@@ -2,7 +2,7 @@
 //!
 //! 职责:把 web 前端的 HTTP 动词翻成协议层动作,自身不懂任何业务语义:
 //!   GET  /health      → {"status":"ok","version":"<v>","sessions":N}(进程存活探针,#251)
-//!   GET  /            → 内嵌 index.html(单页,自包含)
+//!   GET  /            → 落地页:列出本 session 的端点(SINGLE_SESSION_PAGE)
 //!   GET  /events      → SSE:重放 journal(?since=N / Last-Event-ID)+ condvar 推新事件
 //!   POST /message     → 入 inbox 队列(session driver 消费;user_message 由 driver 在该轮开跑时回显)
 //!   POST /respond     → 回填 WebBackend 挂起的 UiRequest({"id":N,...})
@@ -24,7 +24,7 @@
 //!      `sessions` is 1, or the resolver's session count.
 //!   2. With a token (`Surface.token`, #252) every other request needs
 //!      `Authorization: Bearer <token>`. A GET may carry `?token=` instead:
-//!      EventSource cannot set headers, and a browser opens the SPA that way.
+//!      EventSource cannot set headers.
 //!      A POST never authenticates by query. Missing or wrong → 401 with
 //!      `WWW-Authenticate: Bearer`. Compared in constant time.
 //!   3. Host, against DNS rebinding: without a token, a Host header must name
@@ -71,7 +71,24 @@ fn stringifyJson(allocator: std.mem.Allocator, value: anytype) ![]u8 {
     return util_json.repairJsonUtf8(allocator, raw);
 }
 
-pub const INDEX_HTML: []const u8 = @embedFile("index.html");
+pub const LANDING_HEAD: []const u8 = "<!doctype html><meta charset=utf-8><title>metacodes daemon</title>" ++
+    "<body style=\"font-family:system-ui;max-width:52rem;margin:2rem auto;padding:0 1rem\">";
+
+pub const SINGLE_SESSION_PAGE: []const u8 = LANDING_HEAD ++
+    "<h1>metacodes daemon — single session</h1>" ++
+    "<p><a href=\"/trace\">trace</a></p>" ++
+    "<h2>API</h2><pre>" ++
+    "GET  /health        (liveness; no session, no token)\n" ++
+    "GET  /events        (SSE)\n" ++
+    "POST /message       {\"text\":\"...\"}\n" ++
+    "POST /respond       {\"id\":N,...}\n" ++
+    "POST /capabilities  (the frontend's capability frame)\n" ++
+    "POST /command       {\"cmd\":\"/verb ...\"}\n" ++
+    "POST /interrupt\n" ++
+    "GET  /state\n" ++
+    "GET  /spans         (OTLP/JSON of the session's spans)\n" ++
+    "GET  /trace         (the session's trace view)\n" ++
+    "</pre></body>";
 
 /// GET /state 的快照回调:返回 owned JSON(caller free)。server 不依赖 App,
 /// 由 session driver 闭合状态来源(model/mode/usage/phase/pending_request)。
@@ -273,8 +290,7 @@ pub const Deps = struct {
     /// makes them 404 like any unknown path.
     lifecycle: ?Lifecycle = null,
     /// **U10-C:`GET /` 落地页覆盖**。非 null → `GET /` 调它取 HTML(caller-allocated,route 用完 free);
-    /// null → 返内嵌单 session SPA(INDEX_HTML)。多 session(resolver≠null)下 SPA 的 fetch 全走无前缀
-    /// 路径会 404(PM M1),故 serve-multi 用它回一张**诚实落地页**(列 session id + API 端点,不假装 SPA 可用)。
+    /// null → 返单 session 落地页(SINGLE_SESSION_PAGE)。serve-multi 用它回列出 session id + API 端点的落地页。
     root_fn: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator) ?[]u8 = null,
     root_ctx: *anyopaque = undefined,
 };
@@ -509,15 +525,17 @@ pub const WebServer = struct {
         // Token, Host and the CSRF Origin check were settled by `admit` before
         // the body was read; see the module header.
         if (std.mem.eql(u8, line.method, "GET") and std.mem.eql(u8, line.path, "/")) {
-            // 落地页:root_fn 覆盖(多 session 诚实落地页)优先,否则内嵌单 session SPA。
-            if (self.deps.root_fn) |rf| {
-                if (rf(self.deps.root_ctx, self.allocator)) |html| {
-                    defer self.allocator.free(html);
-                    writeSimple(fd, "200 OK", "text/html; charset=utf-8", html);
-                    return;
-                }
-            }
-            writeSimple(fd, "200 OK", "text/html; charset=utf-8", INDEX_HTML);
+            // 落地页:root_fn 覆盖(多 session 落地页)优先,否则单 session 落地页。
+            const rf = self.deps.root_fn orelse {
+                writeSimple(fd, "200 OK", "text/html; charset=utf-8", SINGLE_SESSION_PAGE);
+                return;
+            };
+            const html = rf(self.deps.root_ctx, self.allocator) orelse {
+                writeSimple(fd, "500 Internal Server Error", "application/json", "{\"error\":\"landing page failed\"}");
+                return;
+            };
+            defer self.allocator.free(html);
+            writeSimple(fd, "200 OK", "text/html; charset=utf-8", html);
             return;
         }
         if (self.deps.lifecycle) |lifecycle| {

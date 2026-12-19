@@ -230,9 +230,20 @@ status, compatibility boundaries, and entry points are defined by
   Skills (Chinese names included) and a lone `/` work as before, and without
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
+- **`GET /` on `serve` answers with a page that lists the session's
+  endpoints:** the single-session `serve` (and `--web`) used to answer with the
+  bundled browser UI. It now answers `200` with a page that lists `/health`,
+  `/events`, `/message` and the other routes and links the trace view, as the
+  multi-session `serve` already did with its sessions. Every other route,
+  admission and the token rules are unchanged
+  ([doc/API.md](doc/API.md#web-and-daemon-http-surface)).
 
 ### Removed
 
+- **The bundled browser UI is gone:** `GET /` no longer serves the
+  single-page browser interface. Drive a session over the same HTTP routes
+  (`/events`, `/message`, `/respond`, `/command`) or the UDS transport of
+  `serve`, or use the terminal UI; the trace view at `GET /trace` stays.
 - **`config.json` has no `permission_mode` any more, and `FileConfig.permission_mode`
   is gone from the Zig source API:** the field was read and never applied. A
   `config.json` that still holds it at the top level is ignored with one startup

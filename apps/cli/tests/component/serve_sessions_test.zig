@@ -1083,6 +1083,8 @@ test "#254 --sessions 0 starts empty and accepts a create; startup sessions are 
         const page = try fx.call("GET", "/", "");
         defer a.free(page);
         try std.testing.expect(std.mem.indexOf(u8, page, "POST /sessions/create") != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "--web") == null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "<script") == null);
 
         const id = try fx.create("");
         try fx.expectHealth(1);

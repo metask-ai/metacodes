@@ -260,6 +260,28 @@ test "#252 token: missing or wrong → 401 and no side effect; the right header 
     try std.testing.expectEqual(@as(usize, 2), fx.probe.state_calls.load(.acquire));
 }
 
+test "GET / (single session): a landing page that lists the session's endpoints and carries no browser UI" {
+    const a = std.testing.allocator;
+    var fx = Fixture.init(a);
+    defer fx.deinit();
+    try fx.start(a, .{ .version = VERSION }, null);
+
+    const response = try request(a, fx.srv.port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    defer a.free(response);
+    try std.testing.expect(statusIs(response, "200"));
+    try std.testing.expect(std.mem.indexOf(u8, response, "Content-Type: text/html; charset=utf-8\r\n") != null);
+    const page = bodyOf(response);
+    for ([_][]const u8{ "metacodes daemon", "GET  /health", "GET  /events", "POST /message", "POST /respond", "POST /capabilities", "POST /command", "POST /interrupt", "GET  /state", "GET  /spans", "GET  /trace" }) |needle| {
+        errdefer std.debug.print("missing {s} in:\n{s}\n", .{ needle, page });
+        try std.testing.expect(std.mem.indexOf(u8, page, needle) != null);
+    }
+    for ([_][]const u8{ "<script", "--web", "/sessions/create", "/s/&lt;id&gt;" }) |needle| {
+        errdefer std.debug.print("unexpected {s} in:\n{s}\n", .{ needle, page });
+        try std.testing.expect(std.mem.indexOf(u8, page, needle) == null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fx.probe.state_calls.load(.acquire));
+}
+
 test "#252 token: GET /events streams with ?token=, and refuses without it" {
     const a = std.testing.allocator;
     var fx = Fixture.init(a);

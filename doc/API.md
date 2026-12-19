@@ -1719,7 +1719,7 @@ serializes byte-identically to before.
 
 ## Web and daemon HTTP surface
 
-`metacodes --web [port]` (one session with the bundled browser UI),
+`metacodes --web [port]` (one session),
 `metacodes serve [port]` (one session) and `metacodes serve --sessions N
 [--max-sessions M] [--uds <path>] [port]` (the multi-session daemon: N
 sessions at startup, N ≥ 0, then created and destroyed over HTTP, at most M
@@ -1745,7 +1745,7 @@ unless noted.
 | Method and path | Purpose |
 |---|---|
 | `GET /health` | Liveness probe: `200 {"status":"ok","version":"<v>","sessions":N}`. `<v>` is the version `metacodes --version` prints (the semver, plus `+<commit12>` on a development build); `N` is 1, or the number of live sessions the daemon hosts. Never under `/s/<id>/`, never authenticated, and it reads no session, journal or lock. |
-| `GET /` | The bundled single-session browser UI; in the `/s/<id>/` daemon, a page listing the live session ids and these endpoints. |
+| `GET /` | `200` with a page listing these endpoints; in the `/s/<id>/` daemon, the live session ids too. |
 | `GET /events` | SSE stream of the session's wire lines ([Wire lines](#wire-lines-for-out-of-process-hosts): ids `<epoch>-<seq>`, `Last-Event-ID` or `?since=<seq>&epoch=<epoch>`, `event: resync`). |
 | `POST /message` | `{"text":"..."}`: queue a prompt; echoed as `user_message`. `429` when the session's queue is full ([below](#web-and-daemon-messages-post-message-and-get-state)). |
 | `POST /respond` | `{"id":N,...}`: answer the pending `ui_request` N; 409 when N is not pending. Ids are never reused, also across restarts and a session destroyed and restored, so an answer to an earlier process's request is 409 and never answers a newer one ([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#15-ui-requests-approvers-expiry-suspended-runs)). |
@@ -1797,9 +1797,8 @@ read, in this order:
 2. Token: when one is configured (`--web-token <t>`, else
    `METACODES_WEB_TOKEN`; the flag wins), every other request must carry
    `Authorization: Bearer <t>` (scheme case-insensitive). A `GET` may carry
-   `?token=<t>` instead, percent-encoded (EventSource cannot set headers, and
-   a browser opens the UI as `/?token=<t>`); a `POST` is never authenticated by
-   query. Missing or wrong: `401 {"error":"unauthorized"}` with
+   `?token=<t>` instead, percent-encoded (EventSource cannot set headers); a
+   `POST` is never authenticated by query. Missing or wrong: `401 {"error":"unauthorized"}` with
    `WWW-Authenticate: Bearer`. The comparison takes the same time however many
    leading bytes match. A token is 1 to 4096 visible ASCII bytes. The token is
    never printed or logged; a `--web-token` value is visible to other local
@@ -2162,9 +2161,7 @@ permission prompt to the model without attributing it to the user's refusal
 ([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#14-requests-nobody-answered)).
 `tests/fixtures/wire/v1` pins one line for every event tag and request
 kind, plus capability frames with core's reply to each, and doubles as
-conformance vectors for Hosts in other languages. The bundled `--web` UI
-consumes exactly these lines and declares `permission` and `ask_question`
-when it loads.
+conformance vectors for Hosts in other languages.
 
 The `--web` server streams these lines over SSE with ids `<epoch>-<seq>`; the
 UDS `attach` op streams the same lines, one per line. Each transport also has

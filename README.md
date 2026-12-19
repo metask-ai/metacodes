@@ -20,7 +20,7 @@ it today as a terminal agent, but it is built as a library: one fixed agent
 loop, with permissions, budgets and formal checks that no plugin can bypass,
 inside surfaces that let any program host it. Those surfaces are a Zig module,
 a C ABI (callable from C, C++, Rust, Python, Node and anything else with an
-FFI), headless NDJSON, an HTTP/UDS daemon and a web UI.
+FFI), headless NDJSON and an HTTP/UDS daemon.
 
 ## Why another harness
 
@@ -261,7 +261,7 @@ uses `scripts\install.ps1` with the release zip. Then:
 metacodes login                            # sign in to Metask in the browser (or /login in the TUI)
 metacodes                                  # interactive TUI
 metacodes -p "explain src/main.zig" --json # headless, one NDJSON result
-metacodes --web                            # browser UI on 127.0.0.1:7777
+metacodes --web                            # one-session HTTP+SSE service on 127.0.0.1:7777
 metacodes doctor                           # where every runtime asset resolves from
 metacodes update                           # move this install to the latest release
 metacodes uninstall                        # remove this install; keep an outside state root
@@ -299,7 +299,7 @@ providers, Metask OAuth, Lean kernels and Windows.
 
 ```mermaid
 flowchart TB
-    hosts["Hosts: CLI / TUI · web UI · daemon · your app (C ABI or Zig)"]
+    hosts["Hosts: CLI / TUI · daemon · your app (C ABI or Zig)"]
     runtime["Immutable Runtime generation (hot-swappable)"]
     subgraph kernel["Fixed kernel"]
         loop["AgentLoop and conversation ledger"]
@@ -323,7 +323,7 @@ ship for five targets with checksums.
 
 | Area | Status |
 |---|---|
-| CLI, headless, web UI, daemon | Used daily; flags may still change before 1.0 |
+| CLI, headless, daemon | Used daily; flags may still change before 1.0 |
 | AgentCore C ABI | Experimental; hosts pin the exact revision |
 | `metacodes-core` Zig module | Experimental source API |
 | TinyKG memory and task DAG | On by default in the CLI; not yet in AgentCore |
