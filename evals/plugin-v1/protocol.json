@@ -236,7 +236,6 @@
     "packages/coding/src/swarm/tools.zig",
     "src/lib.zig",
     "apps/cli/src/web/session.zig",
-    "apps/cli/src/repl/tui/widget/tool_card.zig",
     "sdk/metask/agentcore.h",
     "sdk/zig/protocol.zig",
     "sdk/zig/build.zig",

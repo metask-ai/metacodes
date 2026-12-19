@@ -783,7 +783,7 @@ class LayoutTest(unittest.TestCase):
             self.assertIn(f"test:{package}", layout.test_steps)
         # A change confined to the cli package, sources or tests, runs test:cli
         # and skips the unrelated AgentCore SDK job.
-        for path in ("apps/cli/src/repl/tui/widget/status_bar.zig", "apps/cli/tests/component/ui_render_test.zig"):
+        for path in ("apps/cli/src/web/server.zig", "apps/cli/tests/component/web_ui_test.zig"):
             with self.subTest(path=path):
                 changes = [("M", path)]
                 scope, reason = ci_scope.classify([path], layout=layout)
@@ -972,9 +972,9 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(scope, "full")
         self.assertIn("migration", reason)
 
-    def test_product_runtime_still_runs_for_a_tui_only_change(self) -> None:
+    def test_product_runtime_still_runs_for_a_cli_test_only_change(self) -> None:
         layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
-        paths = ["apps/cli/src/repl/tui/theme.zig", "apps/cli/tests/component/theme_test.zig", "README.md"]
+        paths = ["apps/cli/tests/component/web_ui_test.zig", "README.md"]
         for extra, target in (([], "test:product-runtime"), (["scripts/eval/cli.py"], "test:product"),
                               (["tests/cli_pty/slow_mock_server.py"], "test:product")):
             changes = [("M", path) for path in paths + extra]
@@ -2327,7 +2327,7 @@ class TuiKernelTest(unittest.TestCase):
                 self.assertTrue(chosen.tui_kernel)
 
     def test_what_neither_the_tui_the_kernel_nor_the_hand_over_reads_does_not_run_it(self) -> None:
-        for path, expected in (("apps/cli/src/repl/loop.zig", "packages"), ("apps/cli/src/web/server.zig", "packages"),
+        for path, expected in (("apps/cli/src/session_service.zig", "packages"), ("apps/cli/src/web/server.zig", "packages"),
                                ("apps/cli/src/app/update_notice.zig", "packages"),
                                ("apps/cli/tests/component/tui_handoff_test.zig", "packages"),
                                ("tests/cli_pty/cases/test_mcp_login.py", "tests"), ("tests/cli_pty/pty_cli.py", "tests"),
@@ -2468,7 +2468,7 @@ class TuiRsTest(unittest.TestCase):
                 self.assertEqual(ci_scope.scope_outputs(scope, chosen)["tui_rs"], "false")
 
     def test_documentation_tests_and_the_rest_of_cli_do_not_run_it(self) -> None:
-        for path, expected in (("doc/CI_DESIGN.md", "docs"), ("apps/cli/src/repl/loop.zig", "packages"),
+        for path, expected in (("doc/CI_DESIGN.md", "docs"), ("apps/cli/src/web/server.zig", "packages"),
                                ("tests/cli_pty/cases/test_mcp_login.py", "tests"), ("scripts/eval/run.py", "eval"),
                                ("scripts/tests/test_lint.py", "tests"), ("build/checks.zig", "ci")):
             with self.subTest(path=path):
@@ -2809,7 +2809,7 @@ class InlineTestsTest(unittest.TestCase):
         self.assertEqual(ci_scope.inline_test_counts(inline_graph(), self.chosen("packages/low/src/util/a.zig")), (12, 7))
         self.assertTrue(ci_scope.in_namespaces(("core.a",), "core.a.Inner"))
         self.assertFalse(ci_scope.in_namespaces(("core.a",), "core.ab"))
-        self.assertEqual(ci_scope.module_namespace("apps/cli/src/main.zig", "apps/cli/src/repl/input.zig"), "repl.input")
+        self.assertEqual(ci_scope.module_namespace("apps/cli/src/main.zig", "apps/cli/src/web/server.zig"), "web.server")
 
     def test_the_local_run_passes_the_selection_to_zig_build(self) -> None:
         seen = []

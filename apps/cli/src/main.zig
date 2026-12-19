@@ -14,7 +14,6 @@ const hostStateRoot = process_startup.hostStateRoot;
 const http_surface = @import("metacodes-base").util.http_surface;
 pub const WebEnv = http_surface.Env;
 pub const resolveWebSurface = http_surface.resolve;
-const repl = @import("repl/loop.zig");
 const auth_sdk = @import("agentcore-sdk");
 const sign_in = @import("app/sign_in.zig");
 const SignIns = sign_in.Read;
@@ -33,15 +32,11 @@ pub const session_checkpoint = @import("session_checkpoint.zig");
 pub const wire_line = @import("wire_line.zig");
 pub const host_tools = @import("host_tools.zig");
 pub const web_abi_host = @import("web/abi_host.zig");
-pub const repl_abi_host = @import("repl/abi_host.zig");
 pub const permission_rules = @import("permission_rules.zig");
 pub const session_open = @import("session_open.zig");
-pub const repl_run_inputs = @import("repl/run_inputs.zig");
 pub const transcript = @import("transcript.zig");
-pub const repl_foreground = @import("repl/foreground.zig");
-pub const repl_skill_catalog = @import("skill_catalog.zig");
+pub const skill_catalog = @import("skill_catalog.zig");
 pub const teammates = @import("teammates.zig");
-pub const tui_agent_tree = @import("repl/tui/widget/agent_tree.zig");
 const runner_forward = @import("runner_forward.zig");
 const tui_handoff = @import("tui_handoff.zig");
 pub const host_shutdown = @import("host_shutdown.zig");
@@ -52,22 +47,8 @@ const VERSION = @import("metacodes-base").version.semver;
 
 pub const std_options = process_startup.std_options;
 
-/// Panics go through the default handler (message, stack trace, abort), after
-/// the TUI writes the reply text its merge window still holds (#328) and turns
-/// off the terminal modes it turned on.
-pub const panic = std.debug.FullPanic(panicAfterPendingOutput);
-
-fn panicAfterPendingOutput(msg: []const u8, first_trace_addr: ?usize) noreturn {
-    @branchHint(.cold);
-    _ = tui_render_region.flushPendingOnPanic();
-    @import("repl/input.zig").rescueTerminal();
-    std.debug.defaultPanic(msg, first_trace_addr);
-}
-
 const util_time = @import("metacodes-base").util.time;
 const platform_fs = @import("platform").fs;
-pub const repl_loop = @import("repl/loop.zig");
-pub const repl_cmd_output = @import("repl/cmd_output.zig");
 // Integration binds the MCP server here; all preparation and lifecycle
 // ownership remain in teamwork_command (stdin/stdout belong to the callback).
 pub const app_install = @import("app/install.zig");
@@ -77,12 +58,6 @@ pub const app_release_source = @import("app/release_source.zig");
 pub const app_archive_fixture = @import("app/archive_fixture.zig");
 pub const app_run_policy = @import("app/run_policy.zig");
 pub const mcp_status = @import("mcp_status.zig");
-pub const tui_render_region = @import("repl/tui/render_region.zig");
-pub const tui_backend = @import("repl/tui/tui_backend.zig");
-pub const repl_msg_queue = @import("repl/msg_queue.zig");
-pub const repl_history = @import("repl/history.zig");
-pub const repl_user_echo = @import("repl/user_echo.zig");
-pub const repl_replay = @import("repl/replay.zig");
 pub const web_backend = @import("web/backend.zig");
 pub const web_server = @import("web/server.zig");
 pub const web_session = @import("web/session.zig");
@@ -94,22 +69,6 @@ pub const daemon_app_driver = @import("daemon/app_driver.zig"); // U10-D:真 App
 pub const daemon_serve = @import("daemon/serve.zig"); // U10-D:serve(单 session daemon MVP)
 pub const daemon_serve_multi = @import("daemon/serve_multi.zig"); // U10-C/#254:multi-session daemon (component tests drive it)
 pub const daemon_uds = @import("daemon/uds.zig"); // U10-B:UDS+NDJSON 绑定(组件测试驱动 message op)
-pub const tui_status_bar = @import("repl/tui/widget/status_bar.zig");
-pub const tui_verbs = @import("repl/tui/verbs.zig");
-pub const tui_ui_state = @import("repl/tui/ui_state.zig");
-pub const tui_ui = @import("repl/tui/ui.zig");
-pub const tui_event = @import("repl/tui/event.zig");
-pub const tui_theme = @import("repl/tui/theme.zig");
-pub const session_theme = @import("repl/tui/session_theme.zig");
-pub const tui_term = @import("repl/tui/term.zig");
-pub const tool_card = @import("repl/tui/widget/tool_card.zig");
-pub const tui_test_capture = @import("repl/tui/test_capture.zig");
-pub const repl_input = @import("repl/input.zig");
-pub const tui_copy_select = @import("repl/tui/copy_select.zig");
-pub const repl_complete = @import("repl/complete.zig");
-pub const repl_model_picker = @import("repl/picker_catalog.zig").model;
-pub const repl_model_picker_view = @import("repl/model_picker_view.zig");
-pub const repl_picker_host = @import("repl/picker_host.zig");
 
 pub fn prepare(init: std.process.Init) !process_startup.Directories {
     const allocator = init.arena.allocator();
@@ -126,24 +85,39 @@ pub fn prepare(init: std.process.Init) !process_startup.Directories {
     return directories;
 }
 
-pub fn frontend(terminal: *repl.Terminal) process_startup.Frontend {
+var no_interface: u8 = 0;
+
+pub fn frontend() process_startup.Frontend {
     return .{
         .printHelp = printHelp,
         .printHelpAll = printHelpAll,
         .host = .{ .terminal = .{
             .command = maybeRunCommand,
             .offerUpdate = offerUpdateThenHandOver,
-            .ctx = terminal,
+            .ctx = &no_interface,
             .startKernel = startKernel,
             .interrupt = host_shutdown.request,
-            .beforeApp = repl.Terminal.beforeApp,
-            .afterApp = repl.Terminal.afterApp,
-            .abandon = repl.Terminal.abandon,
+            .beforeApp = NoInterface.beforeApp,
+            .afterApp = NoInterface.afterApp,
+            .abandon = NoInterface.abandon,
             .host = host,
-            .interact = repl.Terminal.interact,
+            .interact = NoInterface.interact,
         } },
     };
 }
+
+const NoInterface = struct {
+    fn beforeApp(_: *anyopaque, _: std.mem.Allocator, _: std.mem.Allocator, _: []const u8, _: bool, _: bool) void {}
+
+    fn afterApp(_: *anyopaque, _: std.mem.Allocator, _: []const u8) void {}
+
+    fn abandon(_: *anyopaque) void {}
+
+    fn interact(_: *anyopaque, _: @import("metacodes-base").app.session_host.Terminal, _: std.mem.Allocator, _: ?@import("metacodes-base").app.session_host.ResumedConversation) !void {
+        std.debug.print("error: interactive sessions run in {s}, which this start did not hand over to\nFix: reinstall so that {s} from the same release sits next to this executable, or run one prompt with -p\n", .{ tui_handoff.tui_file, tui_handoff.tui_file });
+        return error.InteractiveInterfaceMissing;
+    }
+};
 
 fn forwardKernelCommand(argv: []const [:0]const u8, leading: usize, allocator: std.mem.Allocator) void {
     const subcommand = runner_forward.forwardedCommand(argv, leading) orelse return;
@@ -2184,8 +2158,6 @@ test "Metask login dispatch uses JSON device flow except token import" {
 }
 
 test {
-    _ = &@import("repl/teamwork.zig");
-    _ = &@import("repl/teamwork_board.zig");
     _ = &@import("app/install.zig");
     _ = &@import("app/release_source.zig");
     _ = &@import("app/unit_archive.zig");
@@ -2193,7 +2165,6 @@ test {
     _ = &@import("app/update.zig");
     _ = &@import("app/uninstall.zig");
     _ = &@import("app/update_notice.zig");
-    _ = &@import("repl/feedback_flow.zig");
     _ = &@import("app/terminal_setup/jsonc.zig");
     _ = &@import("app/terminal_setup/files.zig");
     _ = &@import("app/terminal_setup/vscode.zig");
@@ -2215,47 +2186,6 @@ test {
     _ = &@import("tui_handoff.zig");
     _ = &@import("host_shutdown.zig");
     _ = &@import("permission_names.zig");
-    _ = &@import("repl/loop.zig");
-    _ = &@import("repl/replay.zig");
-    _ = &@import("repl/input.zig");
-    _ = &@import("repl/model_command.zig");
-    _ = &@import("repl/model_picker_view.zig");
-    _ = &@import("repl/picker_host.zig");
-    _ = &@import("repl/msg_queue.zig");
-    _ = &@import("repl/history.zig");
-    _ = &@import("repl/user_echo.zig");
-    _ = &@import("repl/cmd_output.zig");
-    _ = &@import("repl/dialogs.zig");
-    _ = &@import("repl/tui/dialog/pane.zig");
-    _ = &@import("repl/multiline.zig");
-    _ = &@import("repl/render.zig");
-    _ = &@import("repl/complete.zig");
-    _ = &@import("repl/paste.zig");
-    _ = &@import("repl/transcript_viewer.zig");
-    _ = &@import("repl/tui/ansi.zig");
-    _ = &@import("repl/tui/term.zig");
-    _ = &@import("repl/tui/overlay.zig");
-    _ = &@import("repl/tui/screen_mirror.zig");
-    _ = &@import("repl/tui/zero_width.zig");
-    _ = &@import("repl/tui/copy_select.zig");
-    _ = &@import("repl/tui/theme.zig");
-    _ = &@import("repl/tui/bg_probe.zig");
-    _ = &@import("repl/tui/splash.zig");
-    _ = &@import("repl/tui/splash_player.zig");
-    _ = &@import("repl/tui/layout.zig");
-    _ = &@import("repl/tui/test_capture.zig");
-    _ = &@import("repl/tui/render_region.zig");
-    _ = &@import("repl/tui/resize_wake.zig");
-    _ = &@import("repl/tui/tui_backend.zig");
-    _ = &@import("repl/tui/ui_state.zig");
-    _ = &@import("repl/tui/ui.zig");
-    _ = &@import("repl/tui/event.zig");
-    _ = &@import("repl/tui/dialog/permission.zig");
-    _ = &@import("repl/tui/widget/tool_card.zig");
-    _ = &@import("repl/tui/widget/agent_tree.zig");
-    _ = &@import("repl/tui/widget/thinking.zig");
-    _ = &@import("repl/tui/widget/pager.zig");
-    _ = &@import("repl/tui/config.zig");
     _ = &@import("app/mcp_cli.zig");
     _ = &@import("app/terminal_prompt.zig");
     _ = &@import("app/providers_cli.zig");

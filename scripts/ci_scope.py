@@ -1018,7 +1018,7 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
                            integration=cli_affected, product=cli_affected, release=cli_affected,
                            packages=affected, package_tests=package_tests, inline_tests=inline, inline_note=note)
     offline_eval = chosen.product and any(
-        kind not in ("docs", "script-test", "rust-tui") and not path.startswith(("apps/cli/src/repl/tui/", "apps/cli/tests/"))
+        kind not in ("docs", "script-test", "rust-tui") and not path.startswith("apps/cli/tests/")
         for path, kind in kinds.items()
     )
     chosen = replace(chosen, offline_eval=offline_eval,
