@@ -24,6 +24,15 @@ status, compatibility boundaries, and entry points are defined by
   longer lets the call through; a hook that exits with a code other than 0
   or 2 still does
   ([doc/API.md](doc/API.md#pretooluse-hooks-that-give-no-complete-verdict)).
+- **The text Ctrl+G hands to `$VISUAL`/`$EDITOR` no longer goes through a
+  file anyone could prepare in advance:** `metacodes-tui` wrote the draft to
+  `metacodes-edit-buffer-<pid>.txt` directly in `TMPDIR` (or `/tmp`),
+  following a symbolic link someone else had put at that name, so another
+  account on the machine could have the draft written over any file you can
+  write. The draft now goes to a new file in a new directory only you can
+  open (`metacodes-edit-buffer-<pid>-<n>/buffer.txt`), created without
+  following links, and the whole directory is removed when the editor exits.
+
 - **`disableBypassPermissionsMode` turns `auto` off too, and so does a settings
   file that cannot be read or parsed:** `auto` has no classifier and runs what
   `bypassPermissions` runs, so before this `/mode auto` or `--permission auto`
@@ -59,6 +68,20 @@ status, compatibility boundaries, and entry points are defined by
   access and cannot be allowed for the session. Sub-agents, `TaskBatch`
   workers, teammates and the `!` shell command behave the same
   ([doc/API.md](doc/API.md#stored-password-reads-and-writes)).
+- **A protected file can no longer be written through a link with no
+  target, a spelling a case-insensitive disk folds onto it, or an
+  `ApplyPatch` through a link:** on macOS's default disk `.proﬁle` (with
+  the `ﬁ` ligature) and `.ßh/authorized_keys` are `.profile` and
+  `.ssh/authorized_keys`, so a `Write` to a new file with such a name created
+  the protected file without asking; such letters (`ß`, `ẞ`, `ſ`, the Kelvin
+  sign, `ﬀ` `ﬁ` `ﬂ` `ﬃ` `ﬄ` `ﬅ` `ﬆ`) now count as the ASCII letters they
+  fold to on every platform. A `Write`, `Edit` or `NotebookEdit` through a
+  symbolic link whose target does not exist is denied in every mode, as it
+  would create whatever file the link names. `ApplyPatch` checked only the
+  path written in the patch: it now refuses a patch that adds, updates or
+  deletes a protected file through a link or a folded spelling, or moves a
+  protected file away, in every mode
+  ([doc/API.md](doc/API.md#permission-modes-at-startup)).
 
 ### Fixed
 
@@ -68,10 +91,53 @@ status, compatibility boundaries, and entry points are defined by
   hook's 5 s limit. A hook that should have blocked a call with `exit 2` could
   be stopped before it ran. The time before the shell starts the command now
   counts only against the shared time of the call's hooks.
+- **`install.sh` no longer installs into `/.local` when `HOME` is empty, and
+  no longer stops with `HOME: unbound variable` when it is unset:** an empty
+  `HOME` made the default prefix `/.local/opt/metacodes` and the launcher
+  directory `/.local/bin`, and an unset one ended the script before it read
+  its options. Without `HOME` it now says so and stops before installing,
+  unless `--prefix` and `--link` (or `--no-link`) name both directories, and
+  then installs or uninstalls there.
+- **`/resume` lists a session by the first line you typed, not by the
+  context the kernel added before it:** a session run through the kernel, a
+  chat or a Skill, was listed as `<system-reminder> The host application
+  provided the following context…`, because the date the kernel sends with
+  the first message is stored ahead of what you typed. The title now skips
+  that context and the notes the runtime adds itself, and a Skill call is
+  titled as you typed it, such as `/release-notes v1.2`. Sessions saved
+  before this fix are listed by the corrected title too: the list reads it
+  from the start of the saved conversation and leaves `meta.json` as it is.
+  This is not an ABI change: the `title` field keeps its place and type.
+
 - **`metacodes-tui` on Windows no longer drops symbols such as ★ that are
   typed or pasted:** the Windows console delivers a character that is not on
   the keyboard layout as an Alt code, which the TUI took for a released key
   and ignored, so pasting `a★b` gave `ab`.
+- **Ctrl+Backspace deletes a word in `metacodes-tui` on macOS and Linux:**
+  xterm, GNOME Terminal, kitty, Ghostty, WezTerm, Windows Terminal (in WSL or
+  over SSH) and tmux send Ctrl+Backspace as the byte Ctrl+H sends, and the
+  input box deleted one character for it. That byte now deletes a word, as
+  Alt+Backspace and Ctrl+W do, in the input box and in the `/model` filter.
+  In a terminal whose Backspace key itself sends that byte (`stty erase ^H`)
+  it stays a plain Backspace, and there it now also deletes in reverse
+  search (Ctrl+R), the sign-in fields, the skill and dialog filters, where it
+  did nothing before. Ctrl+H sent through the Kitty keyboard protocol still
+  deletes one character.
+- **Copying in `metacodes-tui` on a Linux desktop puts the text on the
+  clipboard even when the terminal ignores OSC 52:** after OSC 52 the TUI now
+  tries `wl-copy` (when `WAYLAND_DISPLAY` is set), then `xclip -selection
+  clipboard` and `xsel --clipboard --input` (when `DISPLAY` is set), and says
+  `✓ Copied <n> chars` when one of them took it. Over SSH it runs none of
+  them ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md#the-default-interface)).
+- **Ctrl+Z gives the shell its window title back:** while `metacodes-tui` is
+  stopped the terminal shows the title it had before metacodes started, and
+  `fg` puts metacodes's own title back. A `kill -TSTP` from outside does the
+  same, and so does a crash. `METACODES_NO_TERMINAL_TITLE` still keeps every
+  title sequence off.
+- **Ctrl+G opens the editor on systems without `/bin/sh`:** `metacodes-tui`
+  runs `$VISUAL`/`$EDITOR` through `/bin/sh -c`, and now through the `sh`
+  found on `PATH` when `/bin/sh` does not exist (some minimal containers and
+  NixOS setups), instead of failing.
 - **A Messages address ending in `/v1` no longer sends requests to
   `/v1/v1/messages`:** `--base-url` on an Anthropic Messages channel (a
   built-in one such as `--provider deepseek --channel anthropic`, or Metask's),
@@ -239,10 +305,25 @@ status, compatibility boundaries, and entry points are defined by
   A provider with no OpenAI route, or a `--channel` or `--offer` that names
   its Messages route, stops with exit code 2 and the reason before any request
   is sent. Metask keeps its own rule.
+- **`--response-format` on an Anthropic Messages or Bedrock Converse route
+  warns once instead of being dropped without a word:** neither has a
+  `response_format` field, so the request still goes without it, and the
+  session says so in one warning line that names the route (on stderr for
+  `-p`, under the banner in the built-in interface).
 - **`--response-format` on an Anthropic Messages route warns once instead of
   being dropped without a word:** Messages has no `response_format` field, so
   the request still goes without it, and the session says so in one warning
   line (on stderr for `-p`, under the banner in the built-in interface).
+- **A Metask sign-in with no chosen model starts on DeepSeek:** instead of
+  opening the model chooser, `metacodes-tui` starts on `deepseek-v4-pro` when
+  the Metask gateway lists it, otherwise on the first listed model whose id
+  starts with `deepseek` in any case (such as `DeepSeek-V3.2`). `-p`, `serve`
+  and the other runs without a terminal do the same instead of stopping with
+  `no chosen model`. The start says which model it took, once, in the TUI and
+  on stderr: `No model was chosen; started on <model>. /model chooses
+  another.` The model is not saved: `/model` or `--model` still choose
+  another, and a gateway that lists no DeepSeek model keeps the earlier
+  behavior (the chooser on a terminal, exit 2 without one).
 - **`/resume` without an argument opens a session picker in
   `metacodes-tui`:** instead of printing a numbered list to retype, it shows
   the saved sessions of the directory, newest first, each with its title or
@@ -276,6 +357,49 @@ status, compatibility boundaries, and entry points are defined by
   Skills (Chinese names included) and a lone `/` work as before, and without
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
+- **`metacodes-tui` takes `--openai-protocol`, `METACODES_OPENAI_PROTOCOL`
+  and `--auth-precedence` itself:** each used to hand the session to the
+  built-in interface with `note: metacodes-tui does not take ...` (or `does
+  not read METACODES_OPENAI_PROTOCOL`). The full-screen and line-mode TUI now
+  sends an OpenAI-wire route on the chosen protocol (`chat`,
+  `chat_completions` or `responses`), taking the provider's route on that
+  wire when it lists one and otherwise moving the route's endpoint to that
+  wire, and puts a Metask sign-in before a Metask key under `oauth-first`.
+  On a provider whose route speaks Anthropic Messages (or Gemini or Bedrock
+  Converse), the protocol moves the session to that provider's OpenAI route
+  and the start says so in one line (`the OpenAI protocol <p> moves
+  <provider> from its <wire> route to its OpenAI route: <endpoint>`); a
+  provider with no OpenAI route, or a `--channel` or `--offer` naming its
+  other route, exits 2 with the reason before any request, with the same
+  wording as `metacodes -p`.
+  A bad flag value or a `METACODES_OPENAI_PROTOCOL` that is not one of those
+  three words exits 2, Metask takes `chat_completions` only (`responses`
+  exits 2 with `Metask exposes the OpenAI chat/completions route, not
+  Responses API`), and a `/model` switch takes the protocol of the route it
+  switches to. Under `oauth-first` the OAuth token in `auth.json` also comes
+  before a Metask key from the shell, as it already did in `metacodes -p`
+  ([doc/API.md](doc/API.md#cli-surface)).
+- **`--openai-protocol` and `--auth-precedence` now win over
+  `METACODES_OPENAI_PROTOCOL` and `METACODES_AUTH_PRECEDENCE`, in
+  `metacodes -p`, the built-in interface and `metacodes-tui` alike.** The
+  variables used to override the flags; they now apply only when the flag
+  is not given. This changes only a start that sets both a flag and its
+  variable to different values; a start that sets only one is unchanged,
+  and so are the benchmark runs, which set only the variables. A
+  `METACODES_OPENAI_PROTOCOL` outside `chat`, `chat_completions` and
+  `responses` still exits 2 even when the flag is given.
+- **`serve` sends a `/` line that names no command or Skill to the model, as
+  `metacodes-tui` does:** `POST /command` (and the daemon's command op) with
+  `/vim`, `/theme`, `/kg`, `/cost` or any other name `metacodes-tui` does not
+  register used to be answered `CommandUnsupported` and run nothing. The line
+  now goes to the model exactly as typed, and its `command_result` has
+  `"ok":true` and the TUI's note as `message`: `/<name> is not a registered
+  command or skill, so it was sent as a message.` A line whose name is not a
+  command name, such as `/usr/local/bin/tool`, is plain text, answered like a
+  prompt. A command `metacodes-tui` registers that `serve` cannot run, such as
+  `/login`, `/status` or `/help`, and a Skill are still answered
+  `CommandUnsupported`
+  ([doc/WIRE_PROTOCOL.md](doc/WIRE_PROTOCOL.md#11-host-events)).
 - **A route whose base URL ends in another protocol's endpoint is refused:**
   where a Session runs on AgentCore (the interactive CLI, `serve`,
   `metacodes-tui`, `/model`), a `--base-url` or route that ends in
@@ -294,6 +418,55 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Removed
 
+- **The built-in terminal interface can no longer be reached: every
+  interactive session runs in `metacodes-tui`.** `metacodes-tui` already
+  handles a pipe on stdin, `TERM=dumb` and a Windows console without VT
+  processing in its line mode; `-p`, `-`, `serve` and the subcommands are
+  unchanged ([doc/API.md](doc/API.md#cli-surface)).
+  - `--zig-tui` (in any mode) and, for an interactive start,
+    `METACODES_TUI=zig` exit 2 with an `error:` line and a `Fix:` line that
+    names the flag to drop or the variable to unset.
+  - An interactive start without `metacodes-tui` beside `metacodes` exits 2
+    with `error: an interactive session runs in <path>, which is missing`
+    and a `Fix:` line (reinstall, or `scripts/install.sh --dev` from a
+    checkout); one whose `metacodes-tui` cannot start exits 2 with `error:
+    cannot start <path>: <reason>`. Neither falls back to another
+    interface.
+  - The flags that used to switch an interactive session to the built-in
+    interface now stop an interactive start with exit 2 and `error: <flag>
+    is not taken by an interactive session; pass -p/--print to run
+    headless`: `--prompt-cache-key`, `--parallel-tool-calls`,
+    `--response-format`, `--plugin-dir`, `--session`, `--record`,
+    `--agent-teams`, `--teammate-mode` and the evaluation and harness gates
+    (`--harnessmm`, `--rsi`, `--rsi-policy`, `--delivery-cadence*`,
+    `--no-progress-updates`, `--progress-updates-observe`, `--host-check`,
+    `--check-gate*`, `--learning-turn*`, `--verifier*`,
+    `--test-integrity*`). They work as before with `-p`, `serve`,
+    `--dump-prompt` and in teammate processes. `--openai-protocol` and
+    `--auth-precedence` are taken by `metacodes-tui` itself (above).
+  - `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` and
+    `METACODES_LONG_HORIZON_ARM` no longer switch interfaces: an interactive
+    start with one of them set (even to an empty value) exits 2 with
+    `error: an interactive session does not read <name>; unset it, or pass
+    -p/--print to run headless`. `metacodes -p` reads them as before.
+  - `--team-name`, `--parent-session-id`, `--teammate-lease-id` and
+    `--teammate-cwd` without `--agent-name` exit 2 in every mode instead of
+    being ignored.
+  - `metacodes-tui` started on its own exits 2 on an argument it does not
+    take, or one that is not UTF-8, instead of starting the `metacodes`
+    beside it.
+  - `scripts/install.sh --dev` needs `cargo`: without it the script stops
+    before it builds anything, and a Rust build that fails stops the
+    install, where both used to install without `metacodes-tui`. A stable
+    release unit without `metacodes-tui` is refused when its manifest is
+    written ([release/LAYOUT.md](release/LAYOUT.md)).
+  - The built-in interface itself (`apps/cli/src/repl/`, about 48,000 lines
+    of Zig) is deleted, so `metacodes` no longer carries it. For
+    contributors: `zig build test:picker` and `zig build test:scrollback`
+    are gone with it, `zig build test:terminal-io` now checks only the
+    permission prompt (`packages/guard/src/permission/prompt.zig`), and
+    `doc/TUI_STATE_ARCHITECTURE.md` and `doc/TUI_VIEWPORT_OWNERSHIP.md` moved
+    to `doc/history/`.
 - **The bundled browser UI is gone:** `GET /` no longer serves the
   single-page browser interface. Drive a session over the same HTTP routes
   (`/events`, `/message`, `/respond`, `/command`) or the UDS transport of
@@ -318,8 +491,8 @@ status, compatibility boundaries, and entry points are defined by
   one startup notice that names the file; when it held `mono`, the notice
   says to start with `--no-theme` or set `NO_COLOR=1`, which still turn the
   colors off. A typed `/theme` goes to the model as typed, with the note for
-  a line that names no command. The web and daemon interfaces answer
-  `/theme` as unsupported, as they answer `/vim`, and save nothing
+  a line that names no command. `serve` sends it to the model the same way
+  and saves nothing
   ([doc/API.md](doc/API.md#cli-surface)).
 - **`metacodes-tui` has no `/kg` command:** a typed `/kg` goes to the model
   as typed, with the same note. The KG tools the model uses and
@@ -5564,7 +5737,7 @@ installer again.
   whole milliseconds had read a 0.6 ms start as 0 ms. An RSS of 0 KB without
   `/usr/bin/time`, or a start it could not time, no longer passes either.
 - **The TUI's screen ownership is written down and enforced** (#332, #320).
-  [doc/TUI_VIEWPORT_OWNERSHIP.md](doc/TUI_VIEWPORT_OWNERSHIP.md) records who
+  [doc/TUI_VIEWPORT_OWNERSHIP.md](doc/history/TUI_VIEWPORT_OWNERSHIP.md) records who
   may write past the inline region and how: the scrollback only through the
   Renderer, erase/print/redraw in pairs inside one frame, the half-line
   snapshot taken at draw time, ED 0 only, no saved cursor, and the review

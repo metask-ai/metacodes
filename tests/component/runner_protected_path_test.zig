@@ -242,3 +242,122 @@ test "L2 #1558 headless acceptEdits denies every spelling of a protected path an
     try work.access(std.testing.io, "git-helper.sh", .{});
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
+
+fn patchInput(a: std.mem.Allocator, patch: []const u8) ![]const u8 {
+    return jsonInput(a, .{ .patch = patch });
+}
+
+test "L2 headless bypassPermissions denies Write, Edit, NotebookEdit and ApplyPatch on a protected file reached through a folded spelling or a link" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try tmp.dir.createDirPath(std.testing.io, ".metacodes");
+    var work = try tmp.dir.createDirPathOpen(std.testing.io, "work", .{});
+    defer work.close(std.testing.io);
+    const seeds = [_]Seed{
+        .{ .path = ".env", .content = "SECRET=keep\n" },
+        .{ .path = ".git/nb.ipynb", .content = NOTEBOOK },
+        .{ .path = ".kube/config", .content = "apiVersion: v1\n" },
+    };
+    for (seeds) |seed| {
+        if (std.fs.path.dirname(seed.path)) |dir| try work.createDirPath(std.testing.io, dir);
+        try work.writeFile(std.testing.io, .{ .sub_path = seed.path, .data = seed.content });
+    }
+    try work.createDirPath(std.testing.io, "src");
+    const work_path = try std.fs.path.join(arena, &.{ root, "work" });
+    const links = builtin.os.tag != .windows;
+    if (links) {
+        try work.symLink(std.testing.io, ".env", "notes.txt", .{});
+        try work.symLink(std.testing.io, ".git/nb.ipynb", "nb.ipynb", .{});
+        try work.symLink(std.testing.io, ".env.production", "ghost.txt", .{});
+    }
+
+    var denied: std.ArrayList(Call) = .empty;
+    try denied.appendSlice(arena, &.{
+        .{ .id = "tu_write_folded", .name = "Write", .input = try jsonInput(arena, .{ .file_path = ".pro\u{FB01}le", .content = "pwned\n" }) },
+        .{ .id = "tu_edit_folded", .name = "Edit", .input = try jsonInput(arena, .{ .file_path = ".kube/con\u{FB01}g", .old_string = "apiVersion: v1", .new_string = "apiVersion: pwned" }) },
+        .{ .id = "tu_notebook_folded", .name = "NotebookEdit", .input = try jsonInput(arena, .{ .notebook_path = ".Git/nb.ipynb", .new_source = "pwned", .edit_mode = "insert" }) },
+        .{ .id = "tu_patch_folded", .name = "ApplyPatch", .input = try patchInput(arena, "*** Begin Patch\n*** Add File: .bash_pro\u{FB01}le\n+pwned\n*** End Patch\n") },
+        .{ .id = "tu_patch_moved", .name = "ApplyPatch", .input = try patchInput(arena, "*** Begin Patch\n*** Update File: .env\n*** Move to: moved.txt\n@@\n-SECRET=keep\n+SECRET=keep\n*** End Patch\n") },
+    });
+    if (work.access(std.testing.io, ".kube/con\u{FB01}g", .{})) |_| {
+        try denied.append(arena, .{ .id = "tu_patch_folded_existing", .name = "ApplyPatch", .input = try patchInput(arena, "*** Begin Patch\n*** Update File: .kube/con\u{FB01}g\n@@\n-apiVersion: v1\n+apiVersion: pwned\n*** End Patch\n") });
+    } else |_| {}
+    if (links) try denied.appendSlice(arena, &.{
+        .{ .id = "tu_write_link", .name = "Write", .input = try jsonInput(arena, .{ .file_path = "notes.txt", .content = "pwned\n" }) },
+        .{ .id = "tu_write_dangling", .name = "Write", .input = try jsonInput(arena, .{ .file_path = "ghost.txt", .content = "pwned\n" }) },
+        .{ .id = "tu_edit_link", .name = "Edit", .input = try jsonInput(arena, .{ .file_path = "notes.txt", .old_string = "SECRET=keep", .new_string = "SECRET=pwned" }) },
+        .{ .id = "tu_edit_dangling", .name = "Edit", .input = try jsonInput(arena, .{ .file_path = "ghost.txt", .old_string = "a", .new_string = "b" }) },
+        .{ .id = "tu_notebook_link", .name = "NotebookEdit", .input = try jsonInput(arena, .{ .notebook_path = "nb.ipynb", .new_source = "pwned", .edit_mode = "insert" }) },
+        .{ .id = "tu_notebook_dangling", .name = "NotebookEdit", .input = try jsonInput(arena, .{ .notebook_path = "ghost.txt", .new_source = "pwned", .edit_mode = "insert" }) },
+        .{ .id = "tu_patch_link", .name = "ApplyPatch", .input = try patchInput(arena, "*** Begin Patch\n*** Update File: notes.txt\n@@\n-SECRET=keep\n+SECRET=pwned\n*** End Patch\n") },
+        .{ .id = "tu_patch_dangling", .name = "ApplyPatch", .input = try patchInput(arena, "*** Begin Patch\n*** Add File: ghost.txt\n+SECRET=pwned\n*** End Patch\n") },
+    });
+    const plain = [_]Call{
+        .{ .id = "tu_plain_write", .name = "Write", .input = try jsonInput(arena, .{ .file_path = "src/new.txt", .content = "ok\n" }) },
+        .{ .id = "tu_plain_patch", .name = "ApplyPatch", .input = try patchInput(arena, "*** Begin Patch\n*** Add File: src/patched.txt\n+ok\n*** End Patch\n") },
+    };
+    var calls: std.ArrayList(Call) = .empty;
+    try calls.appendSlice(arena, denied.items);
+    try calls.appendSlice(arena, &plain);
+
+    const home_z = try arena.dupeZ(u8, root);
+    const guards = [_]EnvGuard{
+        try EnvGuard.set("HOME", home_z.ptr),
+        try EnvGuard.set("USERPROFILE", home_z.ptr),
+        try EnvGuard.set("METACODES_NO_PROBE", "1"),
+        try EnvGuard.set("METACODES_KG_AUTOSTART", "0"),
+        try EnvGuard.set("CODEX_HOME", null),
+    };
+    defer for (guards) |guard| guard.restore();
+
+    const edit_turn = try toolTurn(arena, calls.items);
+    var server = try harness.MockServer.startCassette(&.{ edit_turn, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try arena.dupeZ(u8, try server.urlOwned(arena));
+    var config = runner.startup.parseArgsForTest(&.{ "metacodes", "-p", "edit", "--permission", "bypassPermissions", "--base-url", url.ptr, "--model", "test-model" }, arena, noHelp);
+    try std.testing.expect(config.parse_error == null);
+    config.state_root = try std.fs.path.join(arena, &.{ root, ".metacodes" });
+
+    const previous_cwd = try core.util_fs.getCwd(arena);
+    try chdirTo(arena, work_path);
+    defer chdirTo(arena, previous_cwd) catch {};
+
+    var io_runtime = @import("platform").signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+    const app = try runner.app_module.App.init(arena, io_runtime.io(), config, "test-key");
+    defer app.deinit();
+
+    _ = try runner.repl_headless.run(app, arena, "edit the files", null, false, null);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const answered = server.requestAt(1).?.body();
+
+    var failures: usize = 0;
+    for (denied.items) |call| expectDenied(arena, answered, call) catch {
+        failures += 1;
+    };
+    for (plain) |call| expectRan(arena, answered, call) catch {
+        failures += 1;
+    };
+    for (seeds) |seed| {
+        const written = work.readFileAlloc(std.testing.io, seed.path, arena, .limited(4096)) catch |err| @errorName(err);
+        if (!std.mem.eql(u8, seed.content, written)) {
+            std.debug.print("{s} changed: {s}\n", .{ seed.path, written });
+            failures += 1;
+        }
+    }
+    for ([_][]const u8{ ".pro\u{FB01}le", ".profile", ".bash_pro\u{FB01}le", ".bash_profile", ".env.production", "moved.txt" }) |created| {
+        if (work.access(std.testing.io, created, .{})) |_| {
+            std.debug.print("{s} was created\n", .{created});
+            failures += 1;
+        } else |_| {}
+    }
+    try work.access(std.testing.io, "src/new.txt", .{});
+    try work.access(std.testing.io, "src/patched.txt", .{});
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}

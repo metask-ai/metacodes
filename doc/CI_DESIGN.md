@@ -74,11 +74,18 @@ jobs it always starts and reports under its own names, with its steps
 behind `TUI_KERNEL` (below), so it can be required, or added to the gates'
 result jobs, without holding unrelated PRs; that is a maintainer decision
 (#1239). Windows is not in its matrix yet: `TUI (Rust, Windows)` links no
-kernel, and a Windows row is one more matrix entry once it does. No job of
-`ci.yml` other than these and the `TUI (Rust, …)` jobs builds or runs the
-Rust TUI: the CLI PTY job hands `metacodes-debug` over to a stub
-(`tui_stub`), and the release leg stages none, so a Rust TUI change is classified as §2 describes and `ci.yml`
-runs no Zig suite that tests nothing of it.
+kernel, and a Windows row is one more matrix entry once it does. Besides these
+and the `TUI (Rust, …)` jobs, only `CLI PTY (Linux)` builds the Rust TUI:
+`scripts/ci_cli_pty.sh` builds the tree's AgentCore bundle and
+`metacodes-tui` on it (`cargo build --features kernel`), and its
+first-start cases (`tests/cli_pty/cases/test_first_model_choice.py`) run
+that TUI beside the launcher, with the bundle's `rg` and
+`metacodes-fs-helper` next to it as an install has them, and fail when
+`METACODES_TEST_TUI_BIN` or `METACODES_TEST_BUNDLE_BIN` (the bundle's
+`bin`) is not set. Its other cases hand `metacodes-debug` over to a stub
+(`tui_stub`), and the release leg stages none, so a Rust TUI change is
+classified as §2 describes and `ci.yml` runs no Zig suite that tests
+nothing of it.
 
 The switches below select jobs and steps. The required Linux gate validates
 the scope and the switches that control worker allocation.
@@ -87,9 +94,9 @@ the scope and the switches that control worker allocation.
 |---|---|---|
 | `FAST_PATH` | `Release fast path` job (`scripts/release_fast_path.py`) | `true` for a generated release or reopen bump over a green base: only the checkout and the version state gate run ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §3). |
 | `SUITES` | `Change scope` job (`scripts/ci_scope.py`) | `false` for a documentation-only change: unrelated build, Lean, unit, integration, product and release steps are skipped. |
-| `PRODUCT` | `Change scope` job | Also read by `cli-pty`: `false` (no product suite runs) skips its steps, and the job still reports under its own name. |
+| `PRODUCT` | `Change scope` job | Also read by `cli-pty` and `cli-pty-windows`: `false` (no product suite runs) skips the steps of `cli-pty-windows`, and those of `cli-pty` when `TUI_KERNEL` is `false` too; each job still reports under its own name. |
 | `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, evaluation harness, Rust TUI, CLI-only changes, or script-test-only changes): the SDK steps skip. On Linux and macOS those jobs first run `zig build agentcore:test` in ReleaseSafe (the AgentCore ABI unit tests and the `tests/component/agentcore_abi_test.zig` L2 suite, which `zig build test` does not include); Windows runs it in `agentcore-windows.yml`. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
-| `TUI_KERNEL` | `Change scope` job | `false` when the change reaches nothing the `TUI kernel` job builds (§2, "The Rust TUI"): documentation, the evaluation harness, tests other than its fixtures, and `cli` files outside the hand-over. The steps skip and the macOS row reports from `ubuntu-latest`. |
+| `TUI_KERNEL` | `Change scope` job | `false` when the change reaches nothing the `TUI kernel` job builds (§2, "The Rust TUI"): documentation, the evaluation harness, tests other than its fixtures, and `cli` files outside the hand-over. The steps skip and the macOS row reports from `ubuntu-latest`. `cli-pty` also runs when it is not `false`, since it builds the same TUI. |
 | `TUI_RS` | `Change scope` job | `false` when the change reaches nothing the `TUI (Rust, …)` jobs build or read (§2, "The Rust TUI"): the same paths as `TUI_KERNEL` except the packages AgentCore and the launcher's startup are built from, which those jobs take from the locked release. The steps skip and the macOS and Windows rows report from `ubuntu-latest`; they also skip, and report from `ubuntu-latest`, when `FAST_PATH` is `true`. |
 | `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change affects neither `cli` nor `launcher`: the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
 | `DOC_REFERENCES` | `Change scope` job | Runs protocol path/pin validation on the Linux checks leg when a protocol-listed path changes, or the protocol's documentation path list changes. |
@@ -116,7 +123,7 @@ inputs; moving into a code/input tree takes the wider scope.
 |---|---|---|
 | `docs` | `doc/**`, top-level `*.md`, release-document sources, plus protocol edits limited to documentation paths; additions, edits and deletions | Documentation links/facts, their tests, gate manifest, version state and whitespace; independently selected protocol references and release-document checks |
 | `eval` | documentation, `scripts/eval/**` or `evals/**` | All three gates in full, and the CLI PTY job |
-| `tests` | one of the above, a test under `scripts/tests/test_*.py` or in the `tests` package, or a file of the Rust TUI (`apps/cli/tui-rs/**`) | A file of the `tests` package (the CLI PTY cases and helpers included) runs units, integration, product and the CLI PTY job. Script suites named by `build.zig` keep `test:units` on every platform. Other changed script suites run by name. A Rust TUI file selects no Zig suite, CLI PTY job or SDK job, since none of them builds it: it selects the `TUI kernel` job and the `TUI (Rust, …)` jobs, which test it against this tree's kernel and the released one (§1), and the gate legs still run their checks, whose `scripts/lint.py` reads its scripts. |
+| `tests` | one of the above, a test under `scripts/tests/test_*.py` or in the `tests` package, or a file of the Rust TUI (`apps/cli/tui-rs/**`) | A file of the `tests` package (the CLI PTY cases and helpers included) runs units, integration, product and the CLI PTY job. Script suites named by `build.zig` keep `test:units` on every platform. Other changed script suites run by name. A Rust TUI file selects no Zig suite, `CLI PTY (Windows)` or SDK job, since none of them builds it: it selects the `TUI kernel` job and the `TUI (Rust, …)` jobs, which test it against this tree's kernel and the released one (§1), and `CLI PTY (Linux)`, whose first-start cases run it on this tree's kernel; the gate legs still run their checks, whose `scripts/lint.py` reads its scripts. |
 | `packages` | one of the above, a file of a product package in `layers.zon`, or an AgentCore SDK binding file (`sdk/python/**`, `sdk/node/**`, `sdk/rust/**`, `sdk/metask/agentcore.h`, `sdk/zig/{protocol,root,build}.zig`), when every affected package is trusted (below) | The affected packages' `test:<package>` steps in place of `test:units` (skipping the ReleaseSafe core gate and native platform modules) plus contract snapshots. `SDK bindings` runs only when `agentcore` is affected; `TUI kernel` when `agentcore` or `runner` is affected or a hand-over file changed ("The Rust TUI"); `test:integration`, `test:product` (with the CLI PTY job) and CLI `release` steps run only when `cli` is affected. |
 | `ci` | one of the above, `.github/workflows/ci.yml`, `scripts/ci_scope.py` or a `build/<domain>.zig` file, when every changed CI file's affected jobs are known (below) | What the other paths select, plus the gate legs and jobs the CI files affect |
 | `products` | known package changes affecting every product package | All product gates, SDK and the CLI PTY job. |
@@ -129,8 +136,8 @@ run on main is a full run on all three platforms that saves the caches (§5).
 
 ### Affected packages
 
-On a narrowed package run confined to the terminal UI (`apps/cli/src/repl/tui/`),
-its package tests (`apps/cli/tests/`) and documentation, the product leg runs
+On a narrowed package run confined to the CLI package's tests
+(`apps/cli/tests/`) and documentation, the product leg runs
 `test:product-runtime`. This keeps the installed CLI and daemon smokes. Changes to the evaluation harness, shared inputs or
 core runtime keep the complete offline evaluation. The nightly run and a migration
 test-ID comparison include it too.
@@ -182,7 +189,7 @@ package by package as the migration empties the baseline, upper packages
 first, because a package's affected set includes everything above it. On
 the tree of 0b (#792) every product package but `agentcore` has entries, and
 `agentcore`'s set includes `cli`, so every product change is still `full`.
-`test:cli` runs the inline tests of `apps/cli/src`, the picker root, the
+`test:cli` runs the inline tests of `apps/cli/src`, the
 component suite in `apps/cli/tests/` and the termios spike. The more specific
 `cli_tests` path owns those fixtures. Changes there select the CLI tests.
 The executable at `apps/metacodes/main.zig` is in `launcher`, which depends on
@@ -294,6 +301,10 @@ nothing.
 The CLI PTY cases (`tests/cli_pty/`) drive the whole binary. The `cli-pty`
 job runs them whenever the product suite runs (`product`): a change to them,
 to another file of the `tests` package or to a product package selects it.
+It also runs when `tui_kernel` does, since it builds the Rust TUI on the
+tree's AgentCore; `cli-pty-windows` follows `product` alone. `zig build
+test:affected` runs `scripts/ci_cli_pty.sh` when it selects `product`, on
+Linux and macOS.
 `ci_scope.py replay --tests` reports how many component and integration
 test files each commit would run, and `--without-closures` reports the same
 without this narrowing.
@@ -344,9 +355,8 @@ not touch, and the `TUI kernel` job tests it. `scripts/tests/test_ci_scope.py`
 workflow other than `ci.yml` that runs Rust TUI checks on a pull request.
 
 Everything else leaves it off: documentation, the evaluation harness, CLI
-PTY cases and other tests, script suites, and the rest of `cli`. The built-in
-interface (`apps/cli/src/repl/`) starts only after the hand-over was
-declined, and `test:cli`'s component suite already runs the hand-over
+PTY cases and other tests, script suites, and the rest of `cli`.
+`test:cli`'s component suite already runs the hand-over
 against a stub when a `cli` change reaches it
 (`apps/cli/tests/component/tui_handoff_test.zig`); what this job adds is
 the real interface and the real kernel behind it. The `full` and
@@ -387,7 +397,7 @@ as `METACODES_TEST_SELECTION`, `build.zig` gives each package's group only
 to that package's inline binary as `METACODES_TEST_NAMESPACES`, and
 `scripts/recording_test_runner.zig` runs only the tests whose names start
 with one of them. The step's other binaries (the platform, provider and MCP
-roots, `apps/cli/tests`, the picker) run as before. A changed path that is
+roots, `apps/cli/tests`) run as before. A changed path that is
 neither Zig nor read by a Zig source (a C source, a README) runs every
 inline test, and so does a scope that runs `test:units`. `zig build
 test:affected` sets the same variable. Over the 100 merges up to
@@ -480,8 +490,12 @@ The remaining boundaries are deliberately narrow:
 - **Markdown outside `doc/` and the top level is an input.** Prompt templates
   are `@embedFile`'d, and agent and Skill fixtures are read by tests.
 - **The evaluation harness keeps the gates.** `zig build test` runs its suites
-  and the smokes against the built binary, for example
-  `scripts/eval/chained_memory_smoke.py`.
+  and the smokes against the built binary. The native E2E harness
+  (`tests/e2e/run_e2e.sh`, `tests/e2e/lib.sh`) and the runners on it
+  (`scripts/eval/paired_runner.py`, `scripts/eval/chained_runner.py`) drove
+  the built-in interactive interface, which is removed; they cannot run until
+  they are ported to `-p` in a follow-up, and `scripts/eval/chained_memory_smoke.py`
+  is out of `zig build test` until then.
 
 ## 3. PR-only validation and merge policy
 
@@ -577,7 +591,7 @@ over its platform's share:
 | `gates-macos-vm` | `all`, on a pool VM (§6) | Every flag of the `gates-macos` legs in one job |
 | `windows-gates` | `units`, `integration`, `product`, `release` | One flag each |
 | `windows-gates-vm` | `all`, on a pool VM (§6) | Every flag of the `windows-gates` legs in one job |
-| `cli-pty` | one | Every case of `tests/cli_pty`, on Linux |
+| `cli-pty` | one | Every case of `tests/cli_pty`, on Linux, through `scripts/ci_cli_pty.sh` |
 | `cli-pty-windows` | one | Every case of `tests/cli_pty` under ConPTY (pywinpty); cases that need a POSIX pty skip there |
 
 The Rust TUI's checks are not a leg of this table. They are the `TUI (Rust,
@@ -756,7 +770,7 @@ ones that land nowhere:
 | A Zig test in an existing root (`src/**`, `apps/cli/src/**`, a file the aggregate inventories `tests/integration_suite.zig` or `apps/cli/tests/suite.zig` import) | Nothing to wire | The part that compiles that root | The roots' own inventories and `scripts/test_coverage_audit.sh` |
 | A new test binary or build step | A test binary is created with `addRecordedTest` (its tests then appear in the test IDs); `test:units` if it needs no installed product, `test:integration` if it runs the installed CLI, `test:product` if it drives the built product end to end | Every platform's legs for that part | `test_gate_manifest.py`: `test` is exactly the three parts |
 | A module under `scripts/eval/tests/` | Nothing to wire, unless it shares state outside its own temporary directories with another module (the live checkout, a fixed path): then both declare one `EVAL_SHARD_GROUP`, and the group runs in one shard, in order | An evaluation suite shard of `test:product` | `test_run_shard.py`: the shards partition the modules and the plugin-v1 group stays in one shard |
-| A case under `tests/cli_pty/cases/` | Nothing to wire | The `cli-pty` job | `tests/cli_pty/run_cli_pty_tests.py` collects every `test_*` function |
+| A case under `tests/cli_pty/cases/` | Nothing to wire; a case that needs `metacodes-tui` takes the one `scripts/ci_cli_pty.sh` builds from `METACODES_TEST_TUI_BIN` | The `cli-pty` job | `tests/cli_pty/run_cli_pty_tests.py` collects every `test_*` function |
 | A suite under `scripts/tests/` | A command in a `test:*` part of `build.zig`, or a step with a leg flag in `ci.yml` | That part or leg | `test_gate_manifest.py`: every module runs on pull requests, or is listed with where it runs instead |
 | A guard that only reads the source (a `test_*_discipline.py` scan, a boundary gate) | `test:units`, and also `gate:static` in `build.zig` | First on every gate leg, and in `test:units` | `test_gate_manifest.py`: every discipline scan is in `gate:static`; `test_ci_scope.py`: every gate leg runs it before anything else that builds |
 | A step in `ci.yml` | The leg flag of the work it belongs to (`units`, `integration`, `product`, `release`, `checks`) | Those legs | `test_ci_scope.py`: only the listed setup steps carry no flag, and every flag is set by a leg |

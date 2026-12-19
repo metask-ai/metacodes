@@ -87,10 +87,10 @@ test "a run without credentials names the command that was run in its sign-in hi
     try tmp.dir.createDirPath(io, "other/bin");
     const cli: Cli = .{ .arena = a, .state_root = try std.fs.path.join(a, &.{ root, "state" }) };
 
-    try expectHint(a, try cli.run(exe, "", &.{}), "metacodes");
+    try expectHint(a, try cli.run(exe, "", &.{ "-p", "hi" }), "metacodes");
 
     try tmp.dir.symLink(io, exe, "link/metacodes-dev", .{});
-    try expectHint(a, try cli.run(try std.fs.path.join(a, &.{ root, "link/metacodes-dev" }), "", &.{}), "metacodes-dev");
+    try expectHint(a, try cli.run(try std.fs.path.join(a, &.{ root, "link/metacodes-dev" }), "", &.{ "-p", "hi" }), "metacodes-dev");
 
     try tmp.dir.writeFile(io, .{
         .sub_path = "bin/metacodes-dev",
@@ -98,9 +98,9 @@ test "a run without credentials names the command that was run in its sign-in hi
         .flags = .{ .permissions = .executable_file },
     });
     const launcher = try std.fs.path.join(a, &.{ root, "bin/metacodes-dev" });
-    try expectHint(a, try cli.run(launcher, "", &.{}), "metacodes-dev");
+    try expectHint(a, try cli.run(launcher, "", &.{ "-p", "hi" }), "metacodes-dev");
     // The Metask session message names it too.
-    const metask = try cli.run(launcher, "", &.{ "--provider", "metask" });
+    const metask = try cli.run(launcher, "", &.{ "--provider", "metask", "-p", "hi" });
     if (std.mem.indexOf(u8, metask, "run `metacodes-dev login --provider metask` to log in again") == null) {
         std.debug.print("expected the Metask session message for `metacodes-dev`; stderr:\n{s}\n", .{metask});
         return error.TestUnexpectedResult;
@@ -112,5 +112,5 @@ test "a run without credentials names the command that was run in its sign-in hi
         .data = try cc.app_install.launcherBody(a, try std.fs.path.join(a, &.{ root, "other/bin/metacodes" })),
         .flags = .{ .permissions = .executable_file },
     });
-    try expectHint(a, try cli.run(exe, try std.fs.path.join(a, &.{ root, "bin/metacodes-other" }), &.{}), "metacodes");
+    try expectHint(a, try cli.run(exe, try std.fs.path.join(a, &.{ root, "bin/metacodes-other" }), &.{ "-p", "hi" }), "metacodes");
 }

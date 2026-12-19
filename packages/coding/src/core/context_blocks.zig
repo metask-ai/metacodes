@@ -97,6 +97,18 @@ const footer =
     \\</system-reminder>
 ;
 
+const head = header ++ "\n";
+
+pub fn isRendered(text: []const u8) bool {
+    return text.len >= head.len + footer.len and
+        std.mem.startsWith(u8, text, head) and
+        std.mem.endsWith(u8, text, footer);
+}
+
+pub fn isRenderedPrefix(text: []const u8) bool {
+    return text.len > 0 and (std.mem.startsWith(u8, head, text) or std.mem.startsWith(u8, text, head));
+}
+
 /// Render validated blocks, in order, into one `<system-reminder>` text.
 /// No blocks render nothing (null): a Run without context adds no record.
 pub fn render(allocator: std.mem.Allocator, blocks: []const Block) !?[]u8 {
@@ -137,6 +149,27 @@ test "render wraps the blocks in order in one system-reminder" {
         \\</system-reminder>
     , text);
     try testing.expectEqual(@as(?[]u8, null), try render(testing.allocator, &.{}));
+}
+
+test "isRendered takes only the whole envelope render writes, not the tags anywhere else" {
+    const text = (try render(testing.allocator, &.{.{ .label = "currentDate", .text = "Today's date is 2026/10/02." }})).?;
+    defer testing.allocator.free(text);
+    try testing.expect(isRendered(text));
+    try testing.expect(isRenderedPrefix(text[0..80]));
+    try testing.expect(isRenderedPrefix(text));
+    const typed = [_][]const u8{
+        "",
+        "<system-reminder> is a tag I saw, what is it?",
+        "<system-reminder>\nhand written\n</system-reminder>",
+        "look at this: " ++ header ++ "\n# x\ny\n" ++ footer,
+        text[0 .. text.len - 1],
+        text[1..],
+        header ++ "\n</system-reminder>",
+    };
+    for (typed) |value| try testing.expect(!isRendered(value));
+    try testing.expect(!isRenderedPrefix(""));
+    try testing.expect(!isRenderedPrefix("<system-reminder> is a tag I saw"));
+    try testing.expect(!isRenderedPrefix("fix the bug"));
 }
 
 test "validate names the first broken rule" {

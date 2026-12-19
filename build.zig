@@ -2349,7 +2349,7 @@ pub fn build(b: *std.Build) void {
     const provider_test_step = b.step("test:provider", "Test the provider offer kernel in isolation (issue #16)");
     provider_test_step.dependOn(&addTestRunArtifact(b, provider_test).step);
 
-    // subsystem:boundary —— the provider kernel, the picker and the MCP client
+    // subsystem:boundary —— the provider kernel and the MCP client
     // may import only what their doc comments say, and so may every file they
     // reach; nothing metacodes-core reaches from `src/lib.zig` may import the
     // application side beyond a baseline that only shrinks (#448), and no
@@ -2377,22 +2377,10 @@ pub fn build(b: *std.Build) void {
     });
     const subsystem_boundary_step = b.step(
         "subsystem:boundary",
-        "Enforce the provider, picker, MCP client, metacodes-core and host import boundaries (#16, #405, #445, #448)",
+        "Enforce the provider, MCP client, metacodes-core and host import boundaries (#16, #405, #445, #448)",
     );
     subsystem_boundary_step.dependOn(&subsystem_boundary_run.step);
     subsystem_boundary_step.dependOn(&addTestRunArtifact(b, subsystem_boundary_unit).step);
-
-    // test:picker —— issue #16 cross-UI model picker, in isolation.
-    const picker_test_mod = b.createModule(.{
-        .root_source_file = b.path("apps/cli/src/picker_test_root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    addCliBase(b, picker_test_mod);
-    const picker_test = addRecordedTest(b, .{ .name = "picker-test", .root_module = picker_test_mod });
-    const picker_test_step = b.step("test:picker", "Test the cross-UI model picker in isolation (issue #16)");
-    picker_test_step.dependOn(&addTestRunArtifact(b, picker_test).step);
 
     // test:platform —— 可移植抽象层(sync/process/fs/signal/rng/paths)。platform 成独立命名模块后
     // 其测试不再聚合进 cc-test，故独立入口，并由 `test` 依赖。fork 真子进程的测试需
@@ -2500,14 +2488,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(integration_test_step);
     test_step.dependOn(product_test_step);
     // `test:cli` is the cli package's tests: the inline tests of apps/cli/src,
-    // the picker root, apps/cli/tests in its shards and the termios spike. It is
+    // apps/cli/tests in its shards and the termios spike. It is
     // part of `test:units`, and what CI runs for a change scripts/ci_scope.py
     // confines to the cli package.
     const facade_test_step = b.step("test:facade", "Run the facade package's tests: src/lib.zig and src/internal.zig (part of `test:units`)");
     units_test_step.dependOn(facade_test_step);
     const runner_test_step = b.step("test:runner", "Run the runner package's inline tests (part of `test:units`)");
     units_test_step.dependOn(runner_test_step);
-    const cli_test_step = b.step("test:cli", "Run the cli package's tests: apps/cli/src inline tests, the picker root and apps/cli/tests (part of `test:units`)");
+    const cli_test_step = b.step("test:cli", "Run the cli package's tests: apps/cli/src inline tests and apps/cli/tests (part of `test:units`)");
     const launcher_test_step = b.step("test:launcher", "Build the executable and run its CLI tests");
     launcher_test_step.dependOn(&debug_exe.step);
     launcher_test_step.dependOn(cli_test_step);
@@ -2550,7 +2538,6 @@ pub fn build(b: *std.Build) void {
     units_test_step.dependOn(subsystem_boundary_step);
     package_test_steps[packageIndex("ai")].dependOn(provider_test_step);
     package_test_steps[packageIndex("coding")].dependOn(mcp_test_step);
-    cli_test_step.dependOn(picker_test_step);
     package_test_steps[packageIndex("base")].dependOn(platform_test_step);
     package_test_steps[packageIndex("base")].dependOn(addBasePackageConsumer(b));
     const tinykg_contract_test_cmd = b.addSystemCommand(&.{
@@ -2615,7 +2602,6 @@ pub fn build(b: *std.Build) void {
     const io_threaded_test_cmd = checks_outputs.io_threaded_test_cmd;
     const thread_stack_test_cmd = checks_outputs.thread_stack_test_cmd;
     const terminal_io_test_cmd = checks_outputs.terminal_io_test_cmd;
-    const scrollback_test_cmd = checks_outputs.scrollback_test_cmd;
     const builtin_egress_test_cmd = checks_outputs.builtin_egress_test_cmd;
     const terminal_automation_test_cmd = checks_outputs.terminal_automation_test_cmd;
     const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
@@ -2661,7 +2647,6 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&io_threaded_test_cmd.step);
     gate_static_step.dependOn(&thread_stack_test_cmd.step);
     gate_static_step.dependOn(&terminal_io_test_cmd.step);
-    gate_static_step.dependOn(&scrollback_test_cmd.step);
     gate_static_step.dependOn(&builtin_egress_test_cmd.step);
     gate_static_step.dependOn(&terminal_automation_test_cmd.step);
     gate_static_step.dependOn(&http_answer_test_cmd.step);

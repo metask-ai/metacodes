@@ -212,6 +212,26 @@ fn a_skill_call_reads_as_the_line_the_user_typed_in_ctrl_o_and_resume() {
         apply_all(&mut state, fx, &mut kernel, &mut pending);
         let cleared = shown(state.transcript.cells());
         assert!(!cleared.contains("/alpha-skill one two"), "{cleared}");
+        if !kernel_support::skip_below_kernel_version(
+            (0, 23, 1),
+            "session titles that read a Skill call as typed",
+        ) {
+            let fx = metacodes_tui::app::submit(&mut state, "/resume".into());
+            apply_all(&mut state, fx, &mut kernel, &mut pending);
+            let picker = state.resume_picker.take().expect("the resume picker");
+            let rows: Vec<String> = metacodes_tui::view::sessions::lines(&picker, 100, 30)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
+            assert!(
+                rows.iter().any(|r| r.contains("/alpha-skill one two")),
+                "{rows:#?}"
+            );
+            for row in &rows {
+                clean("/resume picker", row);
+                assert!(!row.contains("system-reminder"), "{rows:#?}");
+            }
+        }
         let fx = metacodes_tui::app::submit(&mut state, format!("/resume {id}"));
         apply_all(&mut state, fx, &mut kernel, &mut pending);
         let replayed = shown(state.transcript.cells());
