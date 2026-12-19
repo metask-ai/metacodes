@@ -2,15 +2,12 @@ pub mod add_dir;
 mod agents_cmd;
 pub mod clear;
 mod compact;
-pub mod cost;
-mod edit;
 pub mod effort;
 mod exit;
 mod feedback_cmd;
 mod goal;
 mod help;
 mod hooks;
-mod kg;
 mod login;
 pub mod logout;
 pub mod macros;
@@ -25,7 +22,6 @@ mod skills_cmd;
 mod status;
 pub mod teamwork;
 pub mod terminal_setup;
-mod theme;
 mod transcript;
 
 use crate::app::Effect;
@@ -90,8 +86,6 @@ pub const REGISTRY: &[Command] = &[
     clear::COMMAND,
     macros::COMMIT,
     compact::COMMAND,
-    cost::COMMAND,
-    edit::COMMAND,
     effort::COMMAND,
     exit::COMMAND,
     feedback_cmd::FEEDBACK,
@@ -99,7 +93,6 @@ pub const REGISTRY: &[Command] = &[
     help::COMMAND,
     hooks::COMMAND,
     macros::INIT,
-    kg::COMMAND,
     login::COMMAND,
     logout::COMMAND,
     mcp::COMMAND,
@@ -114,7 +107,6 @@ pub const REGISTRY: &[Command] = &[
     status::COMMAND,
     teamwork::COMMAND,
     terminal_setup::COMMAND,
-    theme::COMMAND,
     transcript::COMMAND,
 ];
 
@@ -278,7 +270,6 @@ pub fn unregistered_hint(
 fn reaches_model(verb: &str, args: &str) -> bool {
     match verb {
         "retry" | "init" | "commit" | "review" | "compact" => true,
-        "edit" => !args.is_empty(),
         "goal" => args.split_whitespace().next() == Some("run"),
         _ => false,
     }

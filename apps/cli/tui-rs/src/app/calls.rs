@@ -7,19 +7,12 @@ use crate::kernel::CompactReport;
 use crate::kernel::GoalCall;
 use crate::kernel::Kernel;
 use crate::kernel::Reply;
-use crate::kernel::event::SavedMessage;
 use crate::route::credentials::Origin;
 use crate::transcript::CellKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
     Viewer,
-    EditList,
-    Edit {
-        position: u64,
-        text: String,
-        label: String,
-    },
     Retry,
     Compact,
     Sessions(String),
@@ -59,8 +52,7 @@ pub enum Ask {
 impl Ask {
     pub fn call(&self) -> Call {
         match self {
-            Ask::Viewer | Ask::EditList => Call::Conversation,
-            Ask::Edit { position, .. } => Call::Rewind(*position),
+            Ask::Viewer => Call::Conversation,
             Ask::Retry => Call::Retry,
             Ask::Compact => Call::Compact,
             Ask::Sessions(_) => Call::ListSessions,
@@ -322,113 +314,7 @@ pub fn bound_route<K: Kernel + ?Sized>(kernel: &K) -> String {
     .to_string()
 }
 
-pub const EDIT_USAGE: &str =
-    "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)";
 pub const NO_RETRY: &str = "No user message to retry";
-
-pub fn edit_refusal(name: &str) -> &'static str {
-    match name {
-        "MissingEditText" => EDIT_USAGE,
-        "InvalidPosition" => {
-            "edit refused: the message number must be a positive whole number (InvalidPosition)"
-        }
-        "PositionOutOfRange" => {
-            "edit refused: there is no message at that position (PositionOutOfRange)"
-        }
-        "NotUserMessage" => {
-            "edit refused: that message is not one you wrote; only your own messages can be edited (NotUserMessage)"
-        }
-        "PositionCompacted" => {
-            "edit refused: that message was compacted into a summary, so the context before it cannot be reconstructed (PositionCompacted)"
-        }
-        _ => "",
-    }
-}
-
-pub fn parse_edit(args: &str) -> Result<(u64, String, String), &'static str> {
-    let trimmed = args.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
-    let Some(split) = trimmed.find([' ', '\t', '\r', '\n']) else {
-        return Err("MissingEditText");
-    };
-    let text = trimmed[split..].trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
-    if text.is_empty() {
-        return Err("MissingEditText");
-    }
-    let number = &trimmed[..split];
-    match number.parse::<u64>() {
-        Ok(n) if n > 0 && number.bytes().all(|b| b.is_ascii_digit()) => {
-            Ok((n, text.to_string(), number.to_string()))
-        }
-        _ => Err("InvalidPosition"),
-    }
-}
-
-pub fn is_user_prompt(m: &SavedMessage) -> bool {
-    m.role == "user"
-        && m.origin == "participant"
-        && !m.blocks.is_empty()
-        && m.blocks
-            .iter()
-            .all(|b| b.kind == "text" || b.kind == "image")
-}
-
-fn prefix_end(text: &str, max: usize) -> usize {
-    if text.len() <= max {
-        return text.len();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-
-pub fn editable_messages(messages: &[SavedMessage]) -> String {
-    const PREVIEW_BYTES: usize = 72;
-    let mut out = String::new();
-    let mut listed = 0;
-    for m in messages {
-        if !is_user_prompt(m) {
-            continue;
-        }
-        let text = m
-            .blocks
-            .iter()
-            .filter(|b| b.kind == "text" && !b.host_injected)
-            .map(|b| super::strip_host_context(&b.text))
-            .find(|t| !t.trim().is_empty())
-            .unwrap_or("");
-        let images = m.blocks.iter().filter(|b| b.kind == "image").count();
-        if text.is_empty() && images == 0 {
-            continue;
-        }
-        listed += 1;
-        let body = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
-        let first_line =
-            body[..body.find('\n').unwrap_or(body.len())].trim_end_matches([' ', '\t', '\r']);
-        let end = prefix_end(first_line, PREVIEW_BYTES);
-        let more = end < first_line.len() || first_line.len() < body.len();
-        out.push_str(&format!(
-            "  {:>4}  {}{}",
-            m.index + 1,
-            &first_line[..end],
-            if more { " …" } else { "" }
-        ));
-        if images > 0 {
-            out.push_str(&format!(
-                " [{images} image{}]",
-                if images == 1 { "" } else { "s" }
-            ));
-        }
-        out.push('\n');
-    }
-    if listed == 0 {
-        out.push_str("No messages of yours to edit yet.");
-    } else {
-        out.push_str(EDIT_USAGE);
-    }
-    out
-}
 
 pub fn approx_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
@@ -466,13 +352,7 @@ pub fn compact_report(r: &CompactReport) -> String {
 }
 
 fn error_name(err: &str) -> &str {
-    let head = err.split(':').next().unwrap_or(err).trim();
-    for name in ["PositionOutOfRange", "NotUserMessage", "PositionCompacted"] {
-        if head == name || err.contains(name) {
-            return name;
-        }
-    }
-    head
+    err.split(':').next().unwrap_or(err).trim()
 }
 
 fn result(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
@@ -490,42 +370,6 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             }
             Ok(_) => Vec::new(),
             Err(err) => result(state, CellKind::ResultDanger, &err),
-        },
-        Ask::EditList => match outcome {
-            Ok(Reply::Messages(messages)) => {
-                let text = editable_messages(&messages);
-                result(state, CellKind::CommandResult, &text)
-            }
-            Ok(_) => Vec::new(),
-            Err(err) => result(state, CellKind::ResultDanger, &err),
-        },
-        Ask::Edit { text, label, .. } => match outcome {
-            Ok(_) => {
-                state.transcript.push(
-                    CellKind::ResultDim,
-                    &format!("Rewound to your message {label}; rerunning with the edited text."),
-                );
-                state.transcript.scroll_to_bottom();
-                state.start_generating();
-                vec![
-                    super::reports::ask(
-                        super::reports::Purpose::RefreshContext,
-                        crate::kernel::Slot::Describe,
-                        "{}".into(),
-                    ),
-                    Effect::RunInput(text),
-                    Effect::RedrawNow,
-                ]
-            }
-            Err(err) => {
-                let refusal = edit_refusal(error_name(&err));
-                let text = if refusal.is_empty() {
-                    format!("error: {}", error_name(&err))
-                } else {
-                    refusal.to_string()
-                };
-                result(state, CellKind::ResultWarn, &text)
-            }
         },
         Ask::Retry => match outcome {
             Ok(_) => {

@@ -119,8 +119,6 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
         ("clear", &[("", AfterReply)]),
         ("commit", &[("", AfterReply)]),
         ("compact", &[("", AfterReply)]),
-        ("cost", &[("", Now)]),
-        ("edit", &[("", Now), ("2 new text", AfterReply)]),
         ("effort", &[("", Now), ("high", NextTurn)]),
         ("exit", &[("", AfterReply)]),
         ("feedback", &[("", AfterReply)]),
@@ -140,7 +138,6 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
         ("help", &[("", Now)]),
         ("hooks", &[("", Now)]),
         ("init", &[("", AfterReply)]),
-        ("kg", &[("", Now), ("plan", Now), ("sync", AfterReply)]),
         ("login", &[("", AfterReply), ("openrouter", AfterReply)]),
         ("logout", &[("", AfterReply)]),
         (
@@ -178,7 +175,6 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
             ],
         ),
         ("terminal-setup", &[("", Now), ("status", Now)]),
-        ("theme", &[("", Now), ("dark", Now)]),
         ("transcript", &[("", Now)]),
     ];
     let listed: Vec<&str> = table.iter().map(|(name, _)| *name).collect();
@@ -269,7 +265,7 @@ fn the_slash_menu_and_completion_work_while_a_reply_streams() {
     assert!(d.state.is_generating());
     typed(&mut d, "/co");
     let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
-    assert_eq!(names, vec!["/commit", "/compact", "/cost"]);
+    assert_eq!(names, vec!["/commit", "/compact"]);
     let rows = d.rows().join("\n");
     assert!(rows.contains("  /compact"), "{rows}");
     assert!(rows.contains("esc to interrupt"), "{rows}");
@@ -278,10 +274,10 @@ fn the_slash_menu_and_completion_work_while_a_reply_streams() {
     d.event(key(KeyCode::Tab));
     assert_eq!(d.state.composer.text(), "/compact");
     d.state.composer.set_text("");
-    typed(&mut d, "/co");
+    typed(&mut d, "/pe");
     d.event(key(KeyCode::Up));
     d.event(key(KeyCode::Enter));
-    assert_eq!(texts(&d, CellKind::User).last().unwrap(), "/cost");
+    assert_eq!(texts(&d, CellKind::User).last().unwrap(), "/permissions");
     assert!(d.state.composer.is_empty());
     assert!(d.state.queued.is_empty());
     typed(&mut d, "see @Car");
@@ -540,7 +536,7 @@ fn a_slash_command_is_never_sent_to_the_model() {
     send(&mut d, "look at the tests");
     send(&mut d, "/compact");
     send(&mut d, "then tidy up");
-    send(&mut d, "/cost");
+    send(&mut d, "/permissions");
     assert_eq!(
         d.kernel.submitted,
         vec![(1, "look at the tests".to_string())]
@@ -549,7 +545,7 @@ fn a_slash_command_is_never_sent_to_the_model() {
         queued(&d),
         vec!["look at the tests", "/compact", "then tidy up"]
     );
-    assert_eq!(texts(&d, CellKind::User), vec!["q", "/cost"]);
+    assert_eq!(texts(&d, CellKind::User), vec!["q", "/permissions"]);
     d.advance(2);
     assert_eq!(
         d.kernel.inputs,
@@ -572,7 +568,7 @@ fn a_slash_command_is_never_sent_to_the_model() {
         texts(&d, CellKind::User),
         vec![
             "q",
-            "/cost",
+            "/permissions",
             "look at the tests",
             "/compact",
             "then tidy up"
@@ -719,17 +715,17 @@ fn kinds_and_texts(d: &Driver) -> Vec<(CellKind, String)> {
 #[test]
 fn the_reply_goes_on_below_what_a_command_printed() {
     let mut d = replying(REPLY);
-    send(&mut d, "/cost");
-    let cost = d.state.transcript.cells().last().unwrap().text.clone();
-    assert!(cost.starts_with("Total cost:"), "{cost}");
+    send(&mut d, "/permissions");
+    let shown = d.state.transcript.cells().last().unwrap().text.clone();
+    assert!(shown.starts_with("Permission mode: "), "{shown}");
     d.advance(1);
     assert_eq!(
         kinds_and_texts(&d),
         vec![
             (CellKind::User, "q".to_string()),
             (CellKind::Assistant, "a".to_string()),
-            (CellKind::User, "/cost".to_string()),
-            (CellKind::CommandResult, cost),
+            (CellKind::User, "/permissions".to_string()),
+            (CellKind::CommandResult, shown),
             (CellKind::Assistant, "b".to_string()),
         ]
     );
