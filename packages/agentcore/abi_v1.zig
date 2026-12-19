@@ -2049,6 +2049,21 @@ const AbiSession = struct {
         return accepted;
     }
 
+    fn unsentOverrides(raw: *anyopaque, session_id: core.session_id.SessionId, run_id: u64, unsent: core.agent_session.UnsentOverrides) bool {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        const callback = self.callbacks.on_event orelse return true;
+        const json = run_controls.encodeUnsentOverridesEvent(allocator, unsent) catch {
+            self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+            return false;
+        };
+        defer allocator.free(json);
+        const identity = core.agent_session.RunIdentity{ .session_id = session_id, .run_id = run_id };
+        const run = self.runContext(&identity);
+        const accepted = callback(self.callbacks.ctx, &run, view(json)) == wire.EVENT_CONTINUE;
+        if (!accepted) self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+        return accepted;
+    }
+
     fn configChanged(raw: *anyopaque, change: core.protocol.ui_event.ConfigChange) void {
         const self: *AbiSession = @ptrCast(@alignCast(raw));
         self.core_session.emitLifecycleEvent(.{ .config_changed = change });
@@ -4670,7 +4685,7 @@ const AbiSession = struct {
         var mcp_environment_live = mcp_environment != null;
         defer if (mcp_environment_live) mcp_environment.?.deinit();
 
-        var admitted = try self.core_session.admitRun(run_id, .{ .ctx = self, .emit = AbiSession.emit });
+        var admitted = try self.core_session.admitRun(run_id, .{ .ctx = self, .emit = AbiSession.emit, .unsent_overrides = AbiSession.unsentOverrides });
         errdefer _ = admitted.finishWithoutConversation() catch {};
         admitted.stream_retry_budget = stream_retry_budget;
         if (self.active_constraints) |constraints| admitted.constraints = constraints.native();
@@ -4716,7 +4731,7 @@ const AbiSession = struct {
                 .identity = identity,
                 .base_frame = root_frame,
                 .abort = &self.core_session.abort_signal,
-                .event_sink = .{ .ctx = self, .emit = AbiSession.emit },
+                .event_sink = .{ .ctx = self, .emit = AbiSession.emit, .unsent_overrides = AbiSession.unsentOverrides },
                 .max_turns = max_turns,
                 .base_surface = configured_base,
                 .base_policy = if (mcp_environment) |*environment|
@@ -4867,7 +4882,7 @@ const AbiSession = struct {
         defer if (!keep_mcp_run_view) if (mcp_run_view) |*run_view| run_view.deinit();
         var admitted = try self.core_session.admitRun(
             run_id,
-            .{ .ctx = self, .emit = AbiSession.emit },
+            .{ .ctx = self, .emit = AbiSession.emit, .unsent_overrides = AbiSession.unsentOverrides },
         );
         if (self.active_constraints) |constraints| admitted.constraints = constraints.native();
         if (!self.startRunState(self.core_session.session_id, run_id)) {
@@ -5076,6 +5091,7 @@ const MaterializedSkillRun = struct {
                     .event_sink = .{
                         .ctx = self.facade,
                         .emit = AbiSession.emit,
+                        .unsent_overrides = AbiSession.unsentOverrides,
                     },
                     .max_turns = max_turns,
                     .base_surface = if (configured_base) |surface| surface else if (mcp_environment) |*mcp_env|
@@ -5377,6 +5393,7 @@ const ForkExecutorContext = struct {
                     .event_sink = .{
                         .ctx = self.facade,
                         .emit = AbiSession.emit,
+                        .unsent_overrides = AbiSession.unsentOverrides,
                     },
                     .max_turns = self.max_turns,
                     .agent_depth = child_depth,

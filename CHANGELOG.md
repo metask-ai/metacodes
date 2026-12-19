@@ -232,6 +232,11 @@ status, compatibility boundaries, and entry points are defined by
   A provider with no OpenAI route, or a `--channel` or `--offer` that names
   its Messages route, stops with exit code 2 and the reason before any request
   is sent. Metask keeps its own rule.
+- **`--response-format` on an Anthropic Messages or Bedrock Converse route
+  warns once instead of being dropped without a word:** neither has a
+  `response_format` field, so the request still goes without it, and the
+  session says so in one warning line that names the route (on stderr for
+  `-p`, under the banner in the built-in interface).
 - **`--response-format` on an Anthropic Messages route warns once instead of
   being dropped without a word:** Messages has no `response_format` field, so
   the request still goes without it, and the session says so in one warning

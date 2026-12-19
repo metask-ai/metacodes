@@ -636,6 +636,7 @@ pub const Provider = struct {
     requestOverridesFn: *const fn (ctx: *anyopaque) request_overrides.RequestOverrides = defaultRequestOverrides,
     /// 可选 setter;不支持配置方言字段的 provider 可不实现(返 error.OverridesUnsupportedProvider)。
     setRequestOverridesFn: ?*const fn (ctx: *anyopaque, o: request_overrides.RequestOverrides) void = null,
+    unsentOverridesFn: ?*const fn (ctx: *anyopaque, o: request_overrides.RequestOverrides) request_overrides.OverrideFields = null,
 
     /// 能力查询(P2 真接表;P0 实现可恒按 Anthropic 能力答)。
     supportsFn: *const fn (ctx: *anyopaque, cap: Capability) bool,
@@ -731,6 +732,11 @@ pub const Provider = struct {
     pub inline fn setRequestOverrides(self: Provider, o: request_overrides.RequestOverrides) !void {
         const setter = self.setRequestOverridesFn orelse return error.OverridesUnsupportedProvider;
         setter(self.ctx, o);
+    }
+    pub fn unsentOverrides(self: Provider, o: request_overrides.RequestOverrides) request_overrides.OverrideFields {
+        if (self.unsentOverridesFn) |answer| return answer(self.ctx, o).intersect(o.requested());
+        if (self.setRequestOverridesFn == null) return o.requested();
+        return .{};
     }
     pub inline fn supports(self: Provider, cap: Capability) bool {
         return self.supportsFn(self.ctx, cap);
