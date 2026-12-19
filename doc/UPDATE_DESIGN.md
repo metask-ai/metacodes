@@ -166,7 +166,9 @@ member, `update_source`, and only a development install writes it:
    treats a lock older than 10 s as abandoned, and a development rebuild holds
    this one for minutes. Under the lock, remove `<prefix>/.update/run-*` left
    by runs that crashed, and (Windows) executables renamed aside by earlier
-   runs that have exited.
+   runs that have exited. A symbolic link or junction at `<prefix>/.update`
+   or at its `lock` stops the update with `UpdateDirLinked` before anything
+   is created or removed: the lock and the staging stay inside the install.
 3. **Measure the install.** It is `intact` when the record version equals
    the manifest version, every file the manifest lists is present with its
    digest, and so is every file of `sdk/agentcore/manifest.json` when that
