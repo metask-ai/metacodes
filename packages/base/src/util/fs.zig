@@ -493,6 +493,10 @@ const pfs = @import("platform").fs;
 /// same durability contract `config_store` uses, for the same reason: a partial
 /// write here costs the user their login.
 pub fn writeAtomicPrivate(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
+    return writeAtomicMode(allocator, path, bytes, 0o600);
+}
+
+pub fn writeAtomicMode(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8, mode: c_uint) !void {
     if (std.fs.path.dirname(path)) |dir| mkdirParents(dir) catch {};
     const temp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
     defer allocator.free(temp);
@@ -501,11 +505,7 @@ pub fn writeAtomicPrivate(allocator: std.mem.Allocator, path: []const u8, bytes:
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
 
-    // Remove a stale temp first, then create exclusively without following a
-    // pre-created symlink. The unlink+EXCL pair ensures the temp path cannot
-    // redirect token bytes to an attacker-chosen target.
-    _ = pfs.unlinkPath(temp_z) catch {};
-    const fd = pfs.open(temp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600);
+    const fd = openFreshTemp(temp_z, mode);
     if (fd < 0) return error.PersistFailed;
     var wrote: usize = 0;
     while (wrote < bytes.len) {
@@ -534,6 +534,19 @@ pub fn writeAtomicPrivate(allocator: std.mem.Allocator, path: []const u8, bytes:
     fsyncParentDir(allocator, path) catch {};
 }
 
+pub fn openFreshTemp(temp_z: [*:0]const u8, mode: c_uint) pfs.Fd {
+    pfs.unlinkPath(temp_z) catch {};
+    return pfs.open(temp_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, mode);
+}
+
+pub fn openPrivateWrite(path_z: [*:0]const u8) pfs.Fd {
+    return pfs.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+}
+
+pub fn openPrivateRead(path_z: [*:0]const u8) pfs.Fd {
+    return pfs.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+}
+
 fn fsyncParentDir(allocator: std.mem.Allocator, path: []const u8) !void {
     if (@import("builtin").os.tag == .windows) return;
     const dir = std.fs.path.dirname(path) orelse ".";
@@ -543,6 +556,71 @@ fn fsyncParentDir(allocator: std.mem.Allocator, path: []const u8) !void {
     if (fd < 0) return error.OpenFailed;
     defer _ = pfs.close(fd);
     try pfs.fsyncChecked(fd);
+}
+
+test "a child spawned while a fresh temporary file is open cannot write into it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const temp = try std.fmt.bufPrintZ(&path_buf, "{s}/auth.json.tmp", .{dir});
+    const fd = openFreshTemp(temp, 0o600);
+    try std.testing.expect(fd >= 0);
+    {
+        defer pfs.close(fd);
+        var script_buf: [64]u8 = undefined;
+        const script = try std.fmt.bufPrintZ(&script_buf, "printf leaked >&{d}", .{fd});
+        const child = try @import("platform").process.capture(&.{ "/bin/sh", "-c", script.ptr, null }, std.testing.allocator, .{ .timeout_ms = 10_000 });
+        std.testing.allocator.free(child.stdout);
+        std.testing.allocator.free(child.stderr);
+    }
+    var read_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("", try tmp.dir.readFile(std.testing.io, "auth.json.tmp", &read_buf));
+}
+
+test "a child spawned while a private file is open for writing cannot write into it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, "{s}/auth.json", .{dir});
+    const fd = openPrivateWrite(path);
+    try std.testing.expect(fd >= 0);
+    {
+        defer pfs.close(fd);
+        var script_buf: [64]u8 = undefined;
+        const script = try std.fmt.bufPrintZ(&script_buf, "printf leaked >&{d}", .{fd});
+        const child = try @import("platform").process.capture(&.{ "/bin/sh", "-c", script.ptr, null }, std.testing.allocator, .{ .timeout_ms = 10_000 });
+        std.testing.allocator.free(child.stdout);
+        std.testing.allocator.free(child.stderr);
+    }
+    var read_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("", try tmp.dir.readFile(std.testing.io, "auth.json", &read_buf));
+}
+
+test "a child spawned while a private file is open for reading cannot read it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "fixture-secret" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, "{s}/auth.json", .{dir});
+    const fd = openPrivateRead(path);
+    try std.testing.expect(fd >= 0);
+    defer pfs.close(fd);
+    var script_buf: [64]u8 = undefined;
+    const script = try std.fmt.bufPrintZ(&script_buf, "cat <&{d}", .{fd});
+    const child = try @import("platform").process.capture(&.{ "/bin/sh", "-c", script.ptr, null }, std.testing.allocator, .{ .timeout_ms = 10_000 });
+    defer std.testing.allocator.free(child.stdout);
+    defer std.testing.allocator.free(child.stderr);
+    try std.testing.expect(std.mem.indexOf(u8, child.stdout, "fixture-secret") == null);
+    try std.testing.expect(child.exit_code != 0);
 }
 
 test "removeTeamDirTree: 删 teams 子树 + 护栏拒非 teams 路径 + 不跟随 symlink" {

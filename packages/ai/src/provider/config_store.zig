@@ -219,7 +219,7 @@ pub const Store = struct {
     fn readAll(self: *const Store) StoreError![]u8 {
         const path_z = self.allocator.dupeZ(u8, self.path) catch return error.OutOfMemory;
         defer self.allocator.free(path_z);
-        const fd = pfs.open(path_z, .{ .ACCMODE = .RDONLY }, 0);
+        const fd = util_fs.openPrivateRead(path_z);
         if (fd < 0) {
             // Only a genuinely absent file is an empty document. Treating a
             // permission or I/O error the same way would make the next commit
@@ -267,11 +267,7 @@ pub const Store = struct {
         errdefer pfs.unlinkPath(temp_path) catch {};
 
         {
-            const fd = pfs.open(
-                temp_path,
-                .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
-                @as(c_uint, 0o600),
-            );
+            const fd = util_fs.openFreshTemp(temp_path, 0o600);
             if (fd < 0) return error.OpenFailed;
             defer pfs.close(fd);
             const written = pfs.write(fd, bytes);
@@ -1225,4 +1221,36 @@ test "removing a configured provider forgets the default the file stores, whatev
     var after = try store.load();
     defer after.deinit();
     try std.testing.expect(after.global_selection == null);
+}
+
+test "a commit never writes through a link planted at the temporary path" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "victim", .data = "keep me" });
+    const victim = try std.fs.path.join(a, &.{ dir, "victim" });
+    defer a.free(victim);
+    try tmp.dir.symLink(std.testing.io, victim, "config.json.tmp", .{});
+    const path = try std.fs.path.join(a, &.{ dir, "config.json" });
+    defer a.free(path);
+
+    var store = try Store.initPath(a, path);
+    defer store.deinit();
+    const Noop = struct {
+        fn run(_: *anyopaque, _: *Document) anyerror!void {}
+    };
+    var anchor: u8 = 0;
+    _ = try store.commit(.{ .mutation = .{ .ctx = @ptrCast(&anchor), .applyFn = Noop.run } });
+
+    var read_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("keep me", try tmp.dir.readFile(std.testing.io, "victim", &read_buf));
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+    try std.testing.expectEqual(pfs.PathStat.Kind.regular, (try pfs.statNoFollow(path_z)).kind);
+    const text = try store.readText();
+    defer a.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "config_revision") != null);
 }

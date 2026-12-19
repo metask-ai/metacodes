@@ -254,19 +254,10 @@ fn writeBindings(allocator: std.mem.Allocator, state_root: []const u8, bindings:
     w.writeAll("]}\n") catch return error.OutOfMemory;
 
     util_fs.mkdirParents(state_root) catch return error.WriteFailed;
-    const path_z = allocator.dupeZ(u8, path) catch return error.OutOfMemory;
-    defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-    if (fd < 0) return error.WriteFailed;
-    defer _ = pfs.close(fd);
-    _ = pfs.chmod(path_z.ptr, 0o600);
-    const bytes = out.written();
-    var pos: usize = 0;
-    while (pos < bytes.len) {
-        const n = pfs.write(fd, bytes[pos..]);
-        if (n <= 0) return error.WriteFailed;
-        pos += @intCast(n);
-    }
+    util_fs.writeAtomicPrivate(allocator, path, out.written()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.WriteFailed,
+    };
 }
 
 fn writeString(w: *std.Io.Writer, s: []const u8) !void {
@@ -276,7 +267,7 @@ fn writeString(w: *std.Io.Writer, s: []const u8) !void {
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = util_fs.openPrivateRead(path_z.ptr);
     if (fd < 0) return error.NotFound;
     defer _ = pfs.close(fd);
     var out: std.ArrayList(u8) = .empty;
@@ -347,4 +338,28 @@ test "bind, load, lookup and unbind round trip through the 0600 file" {
 
     try std.testing.expectError(error.InvalidRef, bind(a, root, "ssk_a", "bad ref", "x"));
     try std.testing.expectError(error.InvalidSecret, bind(a, root, "ssk_a", "ok", ""));
+}
+
+test "binding a secret never writes it through a link at the credentials file" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    const elsewhere = try std.fs.path.join(a, &.{ root, "elsewhere.json" });
+    defer a.free(elsewhere);
+    try tmp.dir.symLink(std.testing.io, elsewhere, FILE_NAME, .{});
+
+    try bind(a, root, "ssk_a", "erp-main", "s3cr3t");
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "elsewhere.json", .{}));
+    const path = try filePath(a, root);
+    defer a.free(path);
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+    try std.testing.expectEqual(pfs.PathStat.Kind.regular, (try pfs.statNoFollow(path_z)).kind);
+    var store = try load(a, root);
+    defer store.deinit();
+    try std.testing.expectEqualStrings("s3cr3t", store.lookup("ssk_a", "erp-main").?);
 }
