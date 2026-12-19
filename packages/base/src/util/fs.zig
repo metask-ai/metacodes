@@ -539,6 +539,10 @@ pub fn openFreshTemp(temp_z: [*:0]const u8, mode: c_uint) pfs.Fd {
     return pfs.open(temp_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, mode);
 }
 
+pub fn openPrivateWrite(path_z: [*:0]const u8) pfs.Fd {
+    return pfs.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+}
+
 pub fn openPrivateRead(path_z: [*:0]const u8) pfs.Fd {
     return pfs.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
 }
@@ -574,6 +578,28 @@ test "a child spawned while a fresh temporary file is open cannot write into it"
     }
     var read_buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("", try tmp.dir.readFile(std.testing.io, "auth.json.tmp", &read_buf));
+}
+
+test "a child spawned while a private file is open for writing cannot write into it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, "{s}/auth.json", .{dir});
+    const fd = openPrivateWrite(path);
+    try std.testing.expect(fd >= 0);
+    {
+        defer pfs.close(fd);
+        var script_buf: [64]u8 = undefined;
+        const script = try std.fmt.bufPrintZ(&script_buf, "printf leaked >&{d}", .{fd});
+        const child = try @import("platform").process.capture(&.{ "/bin/sh", "-c", script.ptr, null }, std.testing.allocator, .{ .timeout_ms = 10_000 });
+        std.testing.allocator.free(child.stdout);
+        std.testing.allocator.free(child.stderr);
+    }
+    var read_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("", try tmp.dir.readFile(std.testing.io, "auth.json", &read_buf));
 }
 
 test "a child spawned while a private file is open for reading cannot read it" {

@@ -23,6 +23,7 @@ metacodes-core.util_fs.testing.uniqueDir: fn uniqueDir(buf: []u8, tag: []const u
 metacodes-core.util_fs.writeAtomicPrivate: fn writeAtomicPrivate(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) !void
 metacodes-core.util_fs.writeAtomicMode: fn writeAtomicMode(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8, mode: c_uint) !void
 metacodes-core.util_fs.openFreshTemp: fn openFreshTemp(temp_z: [*:0]const u8, mode: c_uint) pfs.Fd
+metacodes-core.util_fs.openPrivateWrite: fn openPrivateWrite(path_z: [*:0]const u8) pfs.Fd
 metacodes-core.util_fs.openPrivateRead: fn openPrivateRead(path_z: [*:0]const u8) pfs.Fd
 metacodes-core.plugin: file
 metacodes-core.plugin.contract: file
