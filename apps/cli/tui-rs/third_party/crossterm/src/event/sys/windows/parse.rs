@@ -220,12 +220,7 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
                 // values.
                 let ch = std::char::from_u32(unicode_scalar_value as u32).unwrap();
                 let key_code = KeyCode::Char(ch);
-                let kind = if key_event.key_down {
-                    KeyEventKind::Press
-                } else {
-                    KeyEventKind::Release
-                };
-                let key_event = KeyEvent::new_with_kind(key_code, modifiers, kind);
+                let key_event = KeyEvent::new_with_kind(key_code, modifiers, KeyEventKind::Press);
                 return Some(WindowsKeyEvent::KeyEvent(key_event));
             }
         }

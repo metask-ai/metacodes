@@ -50,6 +50,10 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`metacodes-tui` on Windows no longer drops symbols such as ★ that are
+  typed or pasted:** the Windows console delivers a character that is not on
+  the keyboard layout as an Alt code, which the TUI took for a released key
+  and ignored, so pasting `a★b` gave `ab`.
 - **A Messages address ending in `/v1` no longer sends requests to
   `/v1/v1/messages`:** `--base-url` on an Anthropic Messages channel (a
   built-in one such as `--provider deepseek --channel anthropic`, or Metask's),
