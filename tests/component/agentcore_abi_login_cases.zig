@@ -742,19 +742,19 @@ test "L2 kernel login ABI: stored_session with no kept listing returns from begi
     try fixture.init();
     defer fixture.deinit();
     const a = fixture.arena();
-    var gateway = try harness.MockServer.startCassetteDelayedBurst(&.{KEPT_MODELS}, 0, 0, 800);
+    var gateway = try harness.MockServer.startCassette(&.{KEPT_MODELS}, 0);
     defer gateway.stop();
+    gateway.gateResponseAt(0);
     const origin = try originOf(a, gateway);
     try fixture.setEnv("METASK_SITE_URL", origin);
     _ = try fixture.importToken(try fixture.tokenJson(origin, "at-delayed"));
 
-    const started = core.util_time.nowMs();
     const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
     defer fixture.release(login);
-    try testing.expect(core.util_time.nowMs() - started < 400);
-    const initial = try fixture.poll(login);
-    try testing.expectEqualStrings("running", initial.get("state").?.string);
+    try gateway.waitUntilResponseGated();
+    try testing.expectEqualStrings("running", (try fixture.poll(login)).get("state").?.string);
 
+    gateway.releaseGatedResponse();
     const listed = try fixture.settle(login);
     try testing.expectEqualStrings("awaiting_completion", listed.get("state").?.string);
     try expectContains(listed.get("models_json").?.string, "glm-5-air");
@@ -766,26 +766,22 @@ test "L2 kernel login ABI: stored_session with no kept listing can be cancelled 
     try fixture.init();
     defer fixture.deinit();
     const a = fixture.arena();
-    var gateway = try harness.MockServer.startCassetteDelayedBurst(&.{KEPT_MODELS}, 0, 0, 600);
+    var gateway = try harness.MockServer.startCassette(&.{KEPT_MODELS}, 0);
+    defer gateway.stop();
+    gateway.gateResponseAt(0);
     const origin = try originOf(a, gateway);
     try fixture.setEnv("METASK_SITE_URL", origin);
     _ = try fixture.importToken(try fixture.tokenJson(origin, "at-cancel"));
 
-    const started = core.util_time.nowMs();
     const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
     defer fixture.release(login);
-    try testing.expect(core.util_time.nowMs() - started < 400);
-
-    var spins: usize = 0;
-    while (gateway.requestCount() == 0 and spins < 100) : (spins += 1) {
-        core.util_time.sleepMs(10);
-    }
-    try testing.expectEqual(@as(usize, 1), gateway.requestCount());
+    try gateway.waitUntilResponseGated();
     try testing.expectEqualStrings("running", (try fixture.poll(login)).get("state").?.string);
 
     try fixture.cancel(login);
     try testing.expectEqualStrings("cancelled", (try fixture.poll(login)).get("state").?.string);
-    gateway.stop();
-    core.util_time.sleepMs(100);
+    gateway.releaseGatedResponse();
+    abi.auth_login.waitLoginForTest(@ptrCast(@alignCast(login)));
+    try testing.expectEqual(@as(usize, 1), gateway.requestCount());
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "cache/models", .{}));
 }

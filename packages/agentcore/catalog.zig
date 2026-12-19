@@ -136,7 +136,8 @@ pub fn rememberMetask(root: []const u8, gateway: []const u8, body: []const u8) v
     remember(root, .session, gateway, body);
 }
 
-pub fn rememberSession(root: []const u8, gateway: []const u8, body: []const u8) void {
+pub fn keepAndRememberSession(root: []const u8, gateway: []const u8, body: []const u8) void {
+    metask_listing_mod.keep(allocator, root, .{ .session = .{ .gateway = gateway, .bearer = "" } }, body);
     remember(root, .session, gateway, body);
 }
 
@@ -234,7 +235,6 @@ pub fn build(failure: *Failure, root: []const u8, listing: Listing) Error!Built 
 pub const SessionFetch = union(enum) {
     listed: struct { gateway: []u8, body: []u8 },
     not_signed_in,
-    unreadable,
     cancelled,
     failed: struct { err: anyerror, reason: []const u8 },
 };
@@ -265,7 +265,7 @@ fn listingError(reason: []const u8) anyerror {
     return error.ConnectionFailed;
 }
 
-pub fn fetchLoadedSession(session: *provider_oauth.Session, root: []const u8, abort_signal: ?*const AbortSignal) SessionFetch {
+pub fn fetchLoadedSession(session: *provider_oauth.Session, abort_signal: ?*const AbortSignal) SessionFetch {
     if (abort_signal) |sig| if (sig.isAborted()) return .cancelled;
     if (session.tokens == null) return .not_signed_in;
     const io = auth.processIo();
@@ -308,7 +308,6 @@ pub fn fetchLoadedSession(session: *provider_oauth.Session, root: []const u8, ab
         allocator.free(body);
         return .cancelled;
     };
-    metask_listing_mod.keep(allocator, root, route, body);
     return .{ .listed = .{ .gateway = gateway, .body = body } };
 }
 
@@ -319,10 +318,12 @@ fn fetchSession(root: []const u8) SessionListed {
     const loaded = session.load() catch
         return .{ .outcome = .{ .failed = "the stored Metask sign-in could not be read" } };
     if (!loaded or session.tokens == null) return .{ .outcome = .not_signed_in };
-    return switch (fetchLoadedSession(&session, root, null)) {
-        .listed => |listed| .{ .listed = .{ .gateway = listed.gateway, .body = listed.body } },
+    return switch (fetchLoadedSession(&session, null)) {
+        .listed => |listed| blk: {
+            metask_listing_mod.keep(allocator, root, .{ .session = .{ .gateway = listed.gateway, .bearer = "" } }, listed.body);
+            break :blk .{ .listed = .{ .gateway = listed.gateway, .body = listed.body } };
+        },
         .not_signed_in => .{ .outcome = .not_signed_in },
-        .unreadable => .{ .outcome = .{ .failed = "the stored Metask sign-in could not be read" } },
         .cancelled => .{ .outcome = .{ .failed = "the model list request was cancelled" } },
         .failed => |failure| .{ .outcome = .{ .failed = failure.reason } },
     };

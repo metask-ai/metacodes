@@ -557,19 +557,20 @@ const StoredFetchCtx = struct {
     fn run(raw: *anyopaque, worker: *metask_sign_in.Worker) void {
         const self: *StoredFetchCtx = @ptrCast(@alignCast(raw));
         if (worker.isCancelled()) return worker.settleCancelled();
-        switch (offer_catalog.fetchLoadedSession(&self.session, self.root, &worker.abort_signal)) {
+        switch (offer_catalog.fetchLoadedSession(&self.session, &worker.abort_signal)) {
             .listed => |listed| {
+                worker.lockCommit();
+                defer worker.unlockCommit();
                 if (worker.isCancelled()) {
                     allocator.free(listed.gateway);
                     allocator.free(listed.body);
                     return worker.settleCancelled();
                 }
-                offer_catalog.rememberSession(self.root, listed.gateway, listed.body);
-                worker.finishStored(listed.gateway, listed.body);
+                offer_catalog.keepAndRememberSession(self.root, listed.gateway, listed.body);
+                worker.finishStoredLocked(listed.gateway, listed.body);
             },
             .cancelled => worker.settleCancelled(),
             .not_signed_in => worker.failStored(error.NotSignedIn),
-            .unreadable => worker.failStored(error.UnreadableSession),
             .failed => |fetch_failure| worker.failStored(fetch_failure.err),
         }
     }
@@ -1083,6 +1084,13 @@ pub fn cancelLogin(login: *Login) void {
         },
         .flow => |worker| worker.cancel(),
         .refused => {},
+    }
+}
+
+pub fn waitLoginForTest(login: *Login) void {
+    switch (login.stage) {
+        .metask => |worker| worker.waitForThread(),
+        else => {},
     }
 }
 

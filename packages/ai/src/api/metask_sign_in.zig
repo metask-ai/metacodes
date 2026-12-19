@@ -121,6 +121,7 @@ pub const Worker = struct {
     device_user_code: [128]u8 = undefined,
     device_user_code_len: usize = 0,
     transcript_mutex: sync.Mutex = .{},
+    commit_mutex: sync.Mutex = .{},
     transcript: [TRANSCRIPT_CAPACITY]u8 = undefined,
     transcript_len: usize = 0,
     paste_box: auth.PasteBox = .{},
@@ -251,14 +252,32 @@ pub const Worker = struct {
     }
 
     pub fn finishStored(self: *Worker, gateway_origin: []u8, models_json: []u8) void {
+        self.commit_mutex.lock();
+        defer self.commit_mutex.unlock();
         if (self.abort_signal.isAborted()) {
             self.allocator.free(gateway_origin);
             self.allocator.free(models_json);
             return self.settle(.cancelled);
         }
+        self.finishStoredLocked(gateway_origin, models_json);
+    }
+
+    pub fn lockCommit(self: *Worker) void {
+        self.commit_mutex.lock();
+    }
+
+    pub fn unlockCommit(self: *Worker) void {
+        self.commit_mutex.unlock();
+    }
+
+    pub fn finishStoredLocked(self: *Worker, gateway_origin: []u8, models_json: []u8) void {
         self.gateway = gateway_origin;
         self.models_json = models_json;
         self.settle(.models_ready);
+    }
+
+    pub fn waitForThread(self: *Worker) void {
+        self.join();
     }
 
     pub fn failStored(self: *Worker, err: anyerror) void {
@@ -416,6 +435,8 @@ pub const Worker = struct {
     /// Ends the wait for the browser at its next check; a request already
     /// sent finishes first. The state becomes `cancelled`.
     pub fn cancel(self: *Worker) void {
+        self.commit_mutex.lock();
+        defer self.commit_mutex.unlock();
         self.abort_signal.abort(.user_interrupt);
     }
 
