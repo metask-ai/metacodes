@@ -181,7 +181,7 @@ fn expectSubAgentDropsResponseFormat(comptime task_arguments: []const u8) !void 
     const aa = arena.allocator();
     const url = try server.urlOwned(aa);
     const base_url = try std.fmt.allocPrintSentinel(aa, "{s}/v1/chat/completions", .{url}, 0);
-    var config = runner.startup.parseArgsForTest(&.{ "metacodes", "--permission", "bypassPermissions", "--model", "test-model", "--base-url", base_url.ptr, "--temperature", "0.7", "--response-format", "json_object" }, aa, noHelp);
+    var config = runner.startup.parseArgsForTest(&.{ "metacodes", "--permission", "bypassPermissions", "--model", "test-model", "--base-url", base_url.ptr, "--temperature", "0.7", "--response-format", "json_object", "-p", "hi" }, aa, noHelp);
     try std.testing.expect(config.parse_error == null);
     config.provider_kind = .openai;
     config.openai_protocol = .chat_completions;

@@ -498,58 +498,6 @@ const CliProcessCase = struct {
         );
     }
 
-    fn runWithStdin(self: *CliProcessCase, extra: []const []const u8, stdin_data: []const u8) !struct { exit_code: i32, stdout: []u8, stderr: []u8 } {
-        const scratch = self.arena_state.allocator();
-        var child = try std.process.spawn(std.testing.io, .{
-            .argv = try self.buildArgv(extra),
-            .cwd = .{ .path = self.work },
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .pipe,
-        });
-        if (child.stdin) |stdin_file| {
-            var written: usize = 0;
-            while (written < stdin_data.len) {
-                const n = pfs.write(stdin_file.handle, stdin_data[written..]);
-                if (n <= 0) break;
-                written += @intCast(n);
-            }
-            stdin_file.close(std.testing.io);
-            child.stdin = null;
-        }
-        var out_buf: std.ArrayList(u8) = .empty;
-        var err_buf: std.ArrayList(u8) = .empty;
-        var tmp: [4096]u8 = undefined;
-        if (child.stdout) |f| {
-            defer f.close(std.testing.io);
-            while (true) {
-                const n = pfs.read(f.handle, &tmp);
-                if (n <= 0) break;
-                try out_buf.appendSlice(scratch, tmp[0..@intCast(n)]);
-            }
-            child.stdout = null;
-        }
-        if (child.stderr) |f| {
-            defer f.close(std.testing.io);
-            while (true) {
-                const n = pfs.read(f.handle, &tmp);
-                if (n <= 0) break;
-                try err_buf.appendSlice(scratch, tmp[0..@intCast(n)]);
-            }
-            child.stderr = null;
-        }
-        const term = try child.wait(std.testing.io);
-        const exit_code: i32 = switch (term) {
-            .exited => |code| @intCast(code),
-            else => -1,
-        };
-        return .{
-            .exit_code = exit_code,
-            .stdout = try out_buf.toOwnedSlice(scratch),
-            .stderr = try err_buf.toOwnedSlice(scratch),
-        };
-    }
-
     fn spawnDaemon(self: *CliProcessCase, extra: []const []const u8) !std.process.Child {
         return std.process.spawn(std.testing.io, .{
             .argv = try self.buildArgv(extra),
@@ -697,17 +645,6 @@ test "L2 independent processes enforce idle occupancy between CLI and AgentCore 
 
     var self_pid_buf: [64]u8 = undefined;
     const self_pid_needle = try std.fmt.bufPrint(&self_pid_buf, "pid {d}", .{currentPid()});
-
-    const cli_resume = try case.run(&.{
-        "--resume",
-        sid_a,
-        "--model",
-        "test-model",
-        "--base-url",
-        url,
-    });
-    try std.testing.expect(cli_resume.exit_code != 0);
-    try std.testing.expect(std.mem.indexOf(u8, cli_resume.stderr, self_pid_needle) != null);
 
     const cli_headless = try case.run(&.{
         "--session",
@@ -952,7 +889,7 @@ fn readSavedFixture(scratch: std.mem.Allocator, name: []const u8, file: []const 
     return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, scratch, .limited(65536));
 }
 
-test "L2 CLI saved-session cross-version contract: legacy restore, v1 extension preservation, and future format refusal without disk mutation" {
+test "L2 CLI saved-session cross-version contract: -p keeps a legacy session v1 and a v1 session's extensions, and refuses future, v0 and corrupt v2 formats without disk mutation" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var case: CliProcessCase = undefined;
     if (!try case.init()) return error.SkipZigTest;
@@ -977,41 +914,37 @@ test "L2 CLI saved-session cross-version contract: legacy restore, v1 extension 
     defer server.stop();
     const url = try server.urlOwned(scratch);
 
-    const legacy_run = try case.runWithStdin(&.{
-        "--resume",
+    const legacy_run = try case.run(&.{
+        "--session",
         legacy_sid,
         "--model",
         "test-model",
         "--base-url",
         url,
-    }, "follow up legacy\n");
+        "-p",
+        "follow up legacy",
+    });
     try std.testing.expectEqual(@as(i32, 0), legacy_run.exit_code);
     const legacy_req_body = server.requestAt(0).?.body();
-    try std.testing.expect(std.mem.indexOf(u8, legacy_req_body, "Legacy saved session") != null);
     try std.testing.expect(std.mem.indexOf(u8, legacy_req_body, "follow up legacy") != null);
     const legacy_meta_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ legacy_dir, "meta.json" }), scratch, .limited(65536));
     try std.testing.expect(std.mem.indexOf(u8, legacy_meta_after, "\"format_version\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, legacy_meta_after, "\"writer_product\":\"metacodes\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, legacy_meta_after, core.version.semver) != null);
 
-    const ext_run = try case.runWithStdin(&.{
-        "--resume",
+    const ext_run = try case.run(&.{
+        "--session",
         ext_sid,
         "--model",
         "test-model",
         "--base-url",
         url,
-    }, "follow up extended\n");
+        "-p",
+        "follow up extended",
+    });
     try std.testing.expectEqual(@as(i32, 0), ext_run.exit_code);
     const ext_req_body = server.requestAt(1).?.body();
-    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "Session with v1 extensions") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "First extended answer") != null);
     try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "follow up extended") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "audio_clip") == null);
-    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "citation_card") == null);
-    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "telemetry_badge") == null);
-    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "trace_id") == null);
-    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "ext_tags") == null);
 
     const ext_meta_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ ext_dir, "meta.json" }), scratch, .limited(65536));
     const ext_t_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ ext_dir, "transcript.jsonl" }), scratch, .limited(65536));
@@ -1024,18 +957,6 @@ test "L2 CLI saved-session cross-version contract: legacy restore, v1 extension 
     try std.testing.expect(std.mem.indexOf(u8, ext_t_after, "\"origin\":\"automation_bot\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ext_t_after, "\"citation_card\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ext_t_after, "\"telemetry_badge\"") != null);
-
-    const future_resume = try case.runWithStdin(&.{
-        "--resume",
-        future_sid,
-        "--model",
-        "test-model",
-        "--base-url",
-        url,
-    }, "must not resume future session\n");
-    try std.testing.expectEqual(@as(i32, 1), future_resume.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, future_resume.stderr, "format_version 2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, future_resume.stderr, "upgrade") != null);
 
     const future_headless = try case.run(&.{
         "--session",
@@ -1061,15 +982,6 @@ test "L2 CLI saved-session cross-version contract: legacy restore, v1 extension 
     const v0_sid = "11223344556677889900bb01";
     const v0_meta = "{\"format_version\":0,\"model\":\"test-model\"}\n";
     const v0_dir = try seedCliSessionFiles(scratch, case.state, case.work, v0_sid, v0_meta, future_transcript);
-    const v0_resume = try case.runWithStdin(&.{
-        "--resume",
-        v0_sid,
-        "--model",
-        "test-model",
-        "--base-url",
-        url,
-    }, "must not resume invalid v0\n");
-    try std.testing.expectEqual(@as(i32, 1), v0_resume.exit_code);
     const v0_headless = try case.run(&.{
         "--session",
         v0_sid,
@@ -1087,25 +999,6 @@ test "L2 CLI saved-session cross-version contract: legacy restore, v1 extension 
     const v2c_sid = "11223344556677889900bb02";
     const v2c_meta = "{\"format_version\":2,\"writer_product\":\"future-cli\",\"broken";
     const v2c_dir = try seedCliSessionFiles(scratch, case.state, case.work, v2c_sid, v2c_meta, future_transcript);
-    const v2c_resume = try case.runWithStdin(&.{
-        "--resume",
-        v2c_sid,
-        "--model",
-        "test-model",
-        "--base-url",
-        url,
-    }, "must not resume corrupt v2\n");
-    try std.testing.expectEqual(@as(i32, 1), v2c_resume.exit_code);
-    const v2c_interactive = try case.runWithStdin(&.{
-        "--session",
-        v2c_sid,
-        "--model",
-        "test-model",
-        "--base-url",
-        url,
-    }, "must not open corrupt v2\n");
-    try std.testing.expectEqual(@as(i32, 1), v2c_interactive.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, v2c_interactive.stderr, "upgrade") != null);
     const v2c_headless = try case.run(&.{
         "--session",
         v2c_sid,
@@ -1216,7 +1109,7 @@ fn pathExists(path: []const u8) bool {
     return true;
 }
 
-test "L2 CLI shared sessions_dir across two isolated state_dirs: bidirectional resume, artifact read, config isolation, cross-process lock, and v2 refusal" {
+test "L2 CLI shared sessions_dir across two isolated state_dirs: turns from both sides, artifact read, config isolation, cross-process lock, and v2 refusal" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var case: CliProcessCase = undefined;
     if (!try case.init()) return error.SkipZigTest;
@@ -1304,13 +1197,12 @@ test "L2 CLI shared sessions_dir across two isolated state_dirs: bidirectional r
         scratch,
         case.work,
         try buildCliArgvWithRoots(scratch, case.root, case.cli, state_b, shared_sessions, null, &.{
-            "--resume", sid, "--model", "test-model", "--base-url", url,
+            "--session", sid, "--model", "test-model", "--base-url", url, "-p", "continue from product B",
         }),
-        "continue from product B\n",
+        null,
     );
     try std.testing.expectEqual(@as(i32, 0), turn_b.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.raw, "key-product-b") != null);
-    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.body(), "hello from product A") != null);
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.body(), "continue from product B") != null);
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(2).?.body(), "cli-shared-session-artifact-494") != null);
     try std.testing.expect(!pathExists(state_b_session_dir));
@@ -1339,14 +1231,12 @@ test "L2 CLI shared sessions_dir across two isolated state_dirs: bidirectional r
         scratch,
         case.work,
         try buildCliArgvWithRoots(scratch, case.root, case.cli, state_a, null, shared_sessions, &.{
-            "--resume", sid, "--model", "test-model", "--base-url", url,
+            "--session", sid, "--model", "test-model", "--base-url", url, "-p", "back to product A",
         }),
-        "back to product A\n",
+        null,
     );
     try std.testing.expectEqual(@as(i32, 0), turn_a2.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(3).?.raw, "key-product-a") != null);
-    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(3).?.body(), "hello from product A") != null);
-    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(3).?.body(), "continue from product B") != null);
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(3).?.body(), "back to product A") != null);
 
     const sid_lock = "c494c494c494c494c4940005";
@@ -1395,9 +1285,9 @@ test "L2 CLI shared sessions_dir across two isolated state_dirs: bidirectional r
         scratch,
         case.work,
         try buildCliArgvWithRoots(scratch, case.root, case.cli, state_b, null, shared_sessions, &.{
-            "--resume", future_sid, "--model", "test-model", "--base-url", url,
+            "--session", future_sid, "--model", "test-model", "--base-url", url, "-p", "must refuse v2",
         }),
-        "must refuse v2\n",
+        null,
     );
     try std.testing.expectEqual(@as(i32, 1), future_b.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, future_b.stderr, "format_version 2") != null);

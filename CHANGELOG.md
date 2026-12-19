@@ -325,6 +325,37 @@ status, compatibility boundaries, and entry points are defined by
   Skills (Chinese names included) and a lone `/` work as before, and without
   a model the line is refused like any other prompt
   ([doc/API.md](doc/API.md#cli-surface)).
+- **`metacodes-tui` takes `--openai-protocol`, `METACODES_OPENAI_PROTOCOL`
+  and `--auth-precedence` itself:** each used to hand the session to the
+  built-in interface with `note: metacodes-tui does not take ...` (or `does
+  not read METACODES_OPENAI_PROTOCOL`). The full-screen and line-mode TUI now
+  sends an OpenAI-wire route on the chosen protocol (`chat`,
+  `chat_completions` or `responses`), taking the provider's route on that
+  wire when it lists one and otherwise moving the route's endpoint to that
+  wire, and puts a Metask sign-in before a Metask key under `oauth-first`.
+  On a provider whose route speaks Anthropic Messages (or Gemini or Bedrock
+  Converse), the protocol moves the session to that provider's OpenAI route
+  and the start says so in one line (`the OpenAI protocol <p> moves
+  <provider> from its <wire> route to its OpenAI route: <endpoint>`); a
+  provider with no OpenAI route, or a `--channel` or `--offer` naming its
+  other route, exits 2 with the reason before any request, with the same
+  wording as `metacodes -p`.
+  A bad flag value or a `METACODES_OPENAI_PROTOCOL` that is not one of those
+  three words exits 2, Metask takes `chat_completions` only (`responses`
+  exits 2 with `Metask exposes the OpenAI chat/completions route, not
+  Responses API`), and a `/model` switch takes the protocol of the route it
+  switches to. Under `oauth-first` the OAuth token in `auth.json` also comes
+  before a Metask key from the shell, as it already did in `metacodes -p`
+  ([doc/API.md](doc/API.md#cli-surface)).
+- **`--openai-protocol` and `--auth-precedence` now win over
+  `METACODES_OPENAI_PROTOCOL` and `METACODES_AUTH_PRECEDENCE`, in
+  `metacodes -p`, the built-in interface and `metacodes-tui` alike.** The
+  variables used to override the flags; they now apply only when the flag
+  is not given. This changes only a start that sets both a flag and its
+  variable to different values; a start that sets only one is unchanged,
+  and so are the benchmark runs, which set only the variables. A
+  `METACODES_OPENAI_PROTOCOL` outside `chat`, `chat_completions` and
+  `responses` still exits 2 even when the flag is given.
 - **`serve` sends a `/` line that names no command or Skill to the model, as
   `metacodes-tui` does:** `POST /command` (and the daemon's command op) with
   `/vim`, `/theme`, `/kg`, `/cost` or any other name `metacodes-tui` does not
@@ -355,6 +386,55 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Removed
 
+- **The built-in terminal interface can no longer be reached: every
+  interactive session runs in `metacodes-tui`.** `metacodes-tui` already
+  handles a pipe on stdin, `TERM=dumb` and a Windows console without VT
+  processing in its line mode; `-p`, `-`, `serve` and the subcommands are
+  unchanged ([doc/API.md](doc/API.md#cli-surface)).
+  - `--zig-tui` (in any mode) and, for an interactive start,
+    `METACODES_TUI=zig` exit 2 with an `error:` line and a `Fix:` line that
+    names the flag to drop or the variable to unset.
+  - An interactive start without `metacodes-tui` beside `metacodes` exits 2
+    with `error: an interactive session runs in <path>, which is missing`
+    and a `Fix:` line (reinstall, or `scripts/install.sh --dev` from a
+    checkout); one whose `metacodes-tui` cannot start exits 2 with `error:
+    cannot start <path>: <reason>`. Neither falls back to another
+    interface.
+  - The flags that used to switch an interactive session to the built-in
+    interface now stop an interactive start with exit 2 and `error: <flag>
+    is not taken by an interactive session; pass -p/--print to run
+    headless`: `--prompt-cache-key`, `--parallel-tool-calls`,
+    `--response-format`, `--plugin-dir`, `--session`, `--record`,
+    `--agent-teams`, `--teammate-mode` and the evaluation and harness gates
+    (`--harnessmm`, `--rsi`, `--rsi-policy`, `--delivery-cadence*`,
+    `--no-progress-updates`, `--progress-updates-observe`, `--host-check`,
+    `--check-gate*`, `--learning-turn*`, `--verifier*`,
+    `--test-integrity*`). They work as before with `-p`, `serve`,
+    `--dump-prompt` and in teammate processes. `--openai-protocol` and
+    `--auth-precedence` are taken by `metacodes-tui` itself (above).
+  - `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` and
+    `METACODES_LONG_HORIZON_ARM` no longer switch interfaces: an interactive
+    start with one of them set (even to an empty value) exits 2 with
+    `error: an interactive session does not read <name>; unset it, or pass
+    -p/--print to run headless`. `metacodes -p` reads them as before.
+  - `--team-name`, `--parent-session-id`, `--teammate-lease-id` and
+    `--teammate-cwd` without `--agent-name` exit 2 in every mode instead of
+    being ignored.
+  - `metacodes-tui` started on its own exits 2 on an argument it does not
+    take, or one that is not UTF-8, instead of starting the `metacodes`
+    beside it.
+  - `scripts/install.sh --dev` needs `cargo`: without it the script stops
+    before it builds anything, and a Rust build that fails stops the
+    install, where both used to install without `metacodes-tui`. A stable
+    release unit without `metacodes-tui` is refused when its manifest is
+    written ([release/LAYOUT.md](release/LAYOUT.md)).
+  - The built-in interface itself (`apps/cli/src/repl/`, about 48,000 lines
+    of Zig) is deleted, so `metacodes` no longer carries it. For
+    contributors: `zig build test:picker` and `zig build test:scrollback`
+    are gone with it, `zig build test:terminal-io` now checks only the
+    permission prompt (`packages/guard/src/permission/prompt.zig`), and
+    `doc/TUI_STATE_ARCHITECTURE.md` and `doc/TUI_VIEWPORT_OWNERSHIP.md` moved
+    to `doc/history/`.
 - **The bundled browser UI is gone:** `GET /` no longer serves the
   single-page browser interface. Drive a session over the same HTTP routes
   (`/events`, `/message`, `/respond`, `/command`) or the UDS transport of
@@ -5625,7 +5705,7 @@ installer again.
   whole milliseconds had read a 0.6 ms start as 0 ms. An RSS of 0 KB without
   `/usr/bin/time`, or a start it could not time, no longer passes either.
 - **The TUI's screen ownership is written down and enforced** (#332, #320).
-  [doc/TUI_VIEWPORT_OWNERSHIP.md](doc/TUI_VIEWPORT_OWNERSHIP.md) records who
+  [doc/TUI_VIEWPORT_OWNERSHIP.md](doc/history/TUI_VIEWPORT_OWNERSHIP.md) records who
   may write past the inline region and how: the scrollback only through the
   Renderer, erase/print/redraw in pairs inside one frame, the half-line
   snapshot taken at draw time, ED 0 only, no saved cursor, and the review

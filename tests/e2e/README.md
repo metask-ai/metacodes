@@ -5,6 +5,10 @@
 > ⚠️ 这不是单元/L2 测试。它需要**真网络 + 真 token**、消耗真实 model 用量,**不进默认 CI**。
 > 单元/L2 测试仍走 `zig build test`。
 
+> **暂停中:** `run_e2e.sh` 和 `lib.sh` 把场景用管道喂给内置的交互界面,而内置交互界面已经删除。
+> 在移植到 `-p` 之前(后续 PR),这个 harness 和依赖它的 `scripts/eval/paired_runner.py`、
+> `scripts/eval/chained_runner.py` 都不能用。下面不调用模型的 daemon、TinyKG 烟测不受影响。
+
 TinyKG 另有一个不调用模型的真进程启动恢复烟测(`zig build test` 在 POSIX 上自动跑):
 
 ```bash

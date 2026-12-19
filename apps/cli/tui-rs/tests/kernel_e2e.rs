@@ -595,6 +595,17 @@ fn two_state_dirs_share_saved_sessions_via_sessions_dir() {
                 .is_file()
         });
     assert!(!state_b_has_transcript);
+
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2);
+    let texts = kernel_support::user_texts(&bodies[1]);
+    let hi = texts.iter().position(|t| t.trim() == "hi");
+    let saved = texts.iter().position(|t| t.contains("第一家保存了"));
+    let go = texts.iter().position(|t| t.trim() == "go");
+    assert!(
+        matches!((hi, saved, go), (Some(h), Some(a), Some(g)) if h < a && a < g),
+        "{texts:#?}"
+    );
 }
 
 const STORED_PASSWORD: &str = "pw-4711-SECRET";
