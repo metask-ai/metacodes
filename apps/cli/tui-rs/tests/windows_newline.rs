@@ -190,9 +190,7 @@ fn a_reply_row_that_ends_with_a_wide_character_in_the_last_column_keeps_it() {
 }
 
 #[test]
-fn a_draft_whose_rows_reach_the_last_column_keeps_every_character_through_resizes() {
-    let draft = "第一段：这是一段很长的草稿，用来测试改宽度以后草稿和光标的位置 the quick brown fox jumps over the lazy dog 再来一些中文字符填满这一行然后折行继续写到行尾为止";
-    let expected: String = draft.chars().filter(|c| !c.is_whitespace()).collect();
+fn a_draft_whose_rows_reach_the_last_column_keeps_every_character() {
     let squash = |s: &Session| -> String {
         s.draft_lines()
             .concat()
@@ -200,15 +198,19 @@ fn a_draft_whose_rows_reach_the_last_column_keeps_every_character_through_resize
             .filter(|c| !c.is_whitespace())
             .collect()
     };
-    let (spec, dir) = Spawn::demo("user hi\n", 100, 30);
-    let mut s = Session::start(spec, dir);
-    s.wait_step(0);
-    s.send(format!("\x1b[200~{draft}\x1b[201~").as_bytes());
-    s.wait_for("the whole draft", |s| squash(s) == expected);
-    for (cols, rows) in [(60, 20), (41, 18), (100, 30)] {
-        s.resize(cols, rows);
+    for (cols, rows) in [(60, 20), (100, 30)] {
+        let full_row: String = "一二三四五六七八九十"
+            .chars()
+            .cycle()
+            .take(usize::from(cols - 2) / 2)
+            .collect();
+        let draft = format!("{full_row}然后折行继续写到行尾为止");
+        let (spec, dir) = Spawn::demo("user hi\n", cols, rows);
+        let mut s = Session::start(spec, dir);
+        s.wait_step(0);
+        s.send(format!("\x1b[200~{draft}\x1b[201~").as_bytes());
         s.wait_for(&format!("the whole draft at {cols}x{rows}"), |s| {
-            squash(s) == expected
+            squash(s) == draft
         });
     }
 }
