@@ -29117,6 +29117,45 @@ test "L2 run policy: request_overrides set temperature, top_p, max_tokens, promp
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, set_policy, gpt, "{\"request_overrides\":{\"temperature\":3}}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
 }
 
+const UnsentFieldProbe = struct {
+    mentions: std.atomic.Value(u32) = .init(0),
+
+    fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const encoded = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        if (std.mem.indexOf(u8, encoded, "response_format") != null) _ = self.mentions.fetchAdd(1, .monotonic);
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+test "L2 run policy: response_format on a Messages route is left out of the request and the Host gets one event naming it for the Session" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var probe = UnsentFieldProbe{};
+    const callbacks = eventCallbacks(&probe, UnsentFieldProbe.event);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+    defer host.deinit();
+
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("plain")).stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 0), probe.mentions.load(.monotonic));
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"request_overrides\":{\"response_format\":\"json_object\"}}"));
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("answer in json")).stop_reason_code);
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("again in json")).stop_reason_code);
+
+    try std.testing.expect(std.mem.startsWith(u8, requestLineOf(server.requestAt(1) orelse return error.NoRequestCaptured), "POST /v1/messages "));
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "response_format") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "response_format") == null);
+    try std.testing.expectEqual(@as(u32, 1), probe.mentions.load(.monotonic));
+}
+
 fn openaiToolSse(comptime id: []const u8, comptime name: []const u8, comptime arguments: []const u8) []const u8 {
     return "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"" ++ id ++ "\",\"type\":\"function\",\"function\":{\"name\":\"" ++ name ++ "\",\"arguments\":\"" ++ arguments ++ "\"}}]}}]}\n\n" ++
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
