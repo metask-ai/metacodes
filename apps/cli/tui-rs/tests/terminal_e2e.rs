@@ -1200,6 +1200,7 @@ fn open_viewer(s: &mut Session) {
 }
 
 const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
+const FRAME_MARK: &[u8] = b"\x1b]7717;";
 
 fn split_arrow(s: &mut Session, stalls: &Stalls, resize: bool, rest: &[u8]) -> Option<String> {
     let esc_sent = Instant::now();
@@ -1253,12 +1254,15 @@ fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) -> Timing {
     }
     s.settle(Duration::from_millis(300));
     assert!(viewer_open(&s), "{}", s.dump());
+    let frames = s.count(FRAME_MARK);
     s.send(b"q");
     s.wait_for("viewer closed by q", |s| !viewer_open(s));
     s.settle(Duration::from_millis(100));
-    s.wait_for("an empty prompt after the viewer", |s| {
-        s.draft_lines() == [""]
+    s.wait_for("the prompt drawn in a frame after q", |s| {
+        let (a, b) = s.input_rows();
+        !viewer_open(s) && s.count(FRAME_MARK) > frames && a < b && s.lines()[a].starts_with('❯')
     });
+    assert_eq!(s.draft_lines(), [""], "{}", s.dump());
     quit(&mut s);
     Timing::Kept
 }
