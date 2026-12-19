@@ -40,17 +40,16 @@ env:
 # Studio's `ci-host` account; Windows: off); the hosted legs take over when a
 # runner is off, busy or not taking jobs (doc/CI_DESIGN.md §6).
 # Each platform's hosted gates are split into legs that run in parallel on
-# separate runners, and the TTY suites into shards; a small result job per
-# platform reports the leg or shard results under the name the ruleset
-# requires (doc/CI_DESIGN.md §4).
+# separate runners; a small result job per platform reports the leg results
+# under the name the ruleset requires (doc/CI_DESIGN.md §4).
 # Within a leg, steps run cheapest-first for fail-fast. Every runner is
 # ephemeral: nothing persists between runs except the caches main's nightly
 # run saves and the other runs restore (doc/CI_DESIGN.md §5).
 jobs:
   # A release or reopen PR adds only what scripts/release_cut.py generates.
   # When that is proven against the merge commit, and the base commit already
-  # passed a full PR run with exact-tree evidence, the gate legs and TTY shards
-  # below report success without running the suites again: their steps check
+  # passed a full PR run with exact-tree evidence, the gate legs and the CLI
+  # PTY job below report success without running the suites again: their steps check
   # FAST_PATH, except the checkouts and the version state gate in the
   # `checks` legs.
   # Other changes use the scope below; every doubt runs the affected suites.
@@ -99,7 +98,7 @@ jobs:
   # doc/CI_DESIGN.md §2. Only documentation changed: the gates run the
   # documentation, version-state and gate-manifest checks and nothing that
   # builds. Only documentation and the evaluation harness changed: the gates
-  # run in full and the TTY suites do not. Only tests changed, or only
+  # run in full. Only tests changed, or only
   # packages layers.zon trusts and their tests: the suites they touch run.
   # It waits for the release fast path only to record it next to the scope:
   # a fast-path run reuses the base's suite results (`merged-scopes`).
@@ -114,9 +113,6 @@ jobs:
     outputs:
       scope: ${{ steps.decide.outputs.scope }}
       suites: ${{ steps.decide.outputs.suites }}
-      tty: ${{ steps.decide.outputs.tty }}
-      tty_domains: ${{ steps.decide.outputs.tty_domains }}
-      tty_cases: ${{ steps.decide.outputs.tty_cases }}
       sdk: ${{ steps.decide.outputs.sdk }}
       tui_kernel: ${{ steps.decide.outputs.tui_kernel }}
       tui_rs: ${{ steps.decide.outputs.tui_rs }}
@@ -1056,7 +1052,7 @@ jobs:
   sdk-bindings:
     name: SDK bindings (${{ matrix.os }})
     # A change confined to documentation or the evaluation harness (scope
-    # docs or eval, tty=false) cannot affect the packages, so the steps are
+    # docs or eval) cannot affect the packages, so the steps are
     # skipped; an empty scope output (the decision failed) runs them. The
     # job itself always runs and reports under its own name, like the
     # required jobs (doc/CI_DESIGN.md §1), so it can be made required
@@ -1287,43 +1283,16 @@ jobs:
       CARGO_TERM_COLOR: never
     steps: *tui-rs-steps
 
-  # The offline TTY suite (tests/tty) drives the debug binary in a pseudo
-  # terminal and asserts the screen a person would see. No workflow ran it
-  # before #222: twelve agent-tree cases stayed red for weeks (#218), and a
-  # Windows-only service stall looked like a slow machine. Run the cases with
-  # Python directly on POSIX (tests/tty/README.md: the build runner's stdio
-  # supervision disturbs pty timing); Windows goes through `windows:tty`.
-  #
-  # The cases run one at a time and mostly wait on the screen, so the suite is
-  # split into shards on separate runners rather than run concurrently on one
-  # (pty timing is what the cases assert). TTY_SHARD=K/N picks every N-th
-  # case of the sorted list, starting at the K-th (tests/tty/run_tty_tests.py;
-  # a TTY case checks that the shards partition the list); `zig build
-  # windows:tty` passes it through. Each shard builds the debug binary itself,
-  # a warm-cache build of seconds on Linux and about two minutes on Windows.
-  # 30 minutes: about 16 minutes of cases on POSIX and 28 under ConPTY in
-  # all, a third or an eighth of that per shard, plus a cold debug build.
-  tty-linux:
-    name: TTY (Linux) / ${{ matrix.shard }} of ${{ strategy.job-total }}
+  cli-pty:
+    name: CLI PTY (Linux)
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     needs: [release-fast-path, scope]
-    # A failed decision leaves FAST_PATH and TTY empty: run in full rather
-    # than skip.
-    if: ${{ !cancelled() && needs.release-fast-path.outputs.fast != 'true' && needs.scope.outputs.tty != 'false' }}
+    if: ${{ !cancelled() }}
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
-      # 'false' for a change confined to documentation and the evaluation
-      # harness, which the TTY suites neither build nor read.
-      TTY: ${{ needs.scope.outputs.tty }}
-      TTY_DOMAINS: ${{ needs.scope.outputs.tty_domains }}
-      TTY_CASES: ${{ needs.scope.outputs.tty_cases }}
-      TTY_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-    steps: &tty-steps
+      PRODUCT: ${{ needs.scope.outputs.product }}
+    steps:
       - name: Release fast path
         env:
           REASON: ${{ needs.release-fast-path.outputs.reason }}
@@ -1333,68 +1302,83 @@ jobs:
           REASON: ${{ needs.scope.outputs.reason }}
         run: echo "$REASON"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: env.FAST_PATH != 'true' && env.TTY != 'false'
-      # The binary embeds files byte for byte; see `windows-gates`.
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Restore the Zig cache main saved
+        if: env.WARM_CACHE != 'true' && env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
+      - name: CLI cases on a pseudo terminal
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        run: |
+          zig build dev runner test:harness
+          python3 tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug
+      - name: Save the Zig cache for pull requests
+        if: env.WARM_CACHE == 'true' && env.FAST_PATH != 'true' && env.PRODUCT != 'false'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-${{ github.run_id }}-${{ github.run_attempt }}
+
+  cli-pty-windows:
+    name: CLI PTY (Windows)
+    timeout-minutes: 30
+    runs-on: windows-latest
+    needs: [release-fast-path, scope]
+    if: ${{ !cancelled() }}
+    env:
+      FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
+      PRODUCT: ${{ needs.scope.outputs.product }}
+    steps:
+      - name: Release fast path
+        env:
+          REASON: ${{ needs.release-fast-path.outputs.reason }}
+        run: echo "$REASON"
+      - name: Change scope
+        env:
+          REASON: ${{ needs.scope.outputs.reason }}
+        run: echo "$REASON"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
       - name: Normalize line endings of the checkout
-        if: runner.os == 'Windows' && env.FAST_PATH != 'true' && env.TTY != 'false'
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
         shell: cmd
         run: |
           git config core.autocrlf false && git rm -q --cached -r . && git reset -q --hard
           git ls-files --eol | findstr /R "w/crlf w/mixed" && exit /b 1
           exit /b 0
-      # See `gates-linux` for the caches. Every shard builds the same
-      # binaries, so they share one cache line, which shard 1 saves.
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: env.FAST_PATH != 'true' && env.TTY != 'false'
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
         with:
           version: 0.16.0
           use-cache: false
       - name: Restore the Zig cache main saved
-        if: env.WARM_CACHE != 'true' && env.FAST_PATH != 'true' && env.TTY != 'false'
+        if: env.WARM_CACHE != 'true' && env.FAST_PATH != 'true' && env.PRODUCT != 'false'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
-          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tty-run-
-          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tty-run-
-      - name: Offline TTY suite (POSIX pty)
-        if: runner.os != 'Windows' && env.FAST_PATH != 'true' && env.TTY != 'false'
-        env:
-          TTY_SKIP_MODEL: "1"
-        run: |
-          zig build dev runner test:harness
-          python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug
-      # pywinpty provides the ConPTY backend of tests/tty/tty_driver.py; the
-      # version the Windows failures of #218-#220 were measured with.
-      - name: Offline TTY suite (ConPTY)
-        if: runner.os == 'Windows' && env.FAST_PATH != 'true' && env.TTY != 'false'
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
+      - name: CLI cases on a pseudo console (ConPTY)
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
         shell: cmd
         run: |
           python -m pip install pywinpty==3.0.5 || exit /b 1
-          zig build windows:tty -Dtarget=x86_64-windows-gnu
+          zig build dev runner test:harness -Dtarget=x86_64-windows-gnu || exit /b 1
+          python tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug.exe
       - name: Save the Zig cache for pull requests
-        if: env.WARM_CACHE == 'true' && matrix.shard == 1 && env.FAST_PATH != 'true' && env.TTY != 'false'
+        if: env.WARM_CACHE == 'true' && env.FAST_PATH != 'true' && env.PRODUCT != 'false'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
-          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tty-run-${{ github.run_id }}-${{ github.run_attempt }}
-
-  tty-windows:
-    name: TTY (Windows) / ${{ matrix.shard }} of ${{ strategy.job-total }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    runs-on: windows-latest
-    needs: [release-fast-path, scope]
-    if: ${{ !cancelled() && needs.release-fast-path.outputs.fast != 'true' && needs.scope.outputs.tty != 'false' }}
-    env:
-      FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
-      TTY: ${{ needs.scope.outputs.tty }}
-      TTY_DOMAINS: ${{ needs.scope.outputs.tty_domains }}
-      TTY_CASES: ${{ needs.scope.outputs.tty_cases }}
-      TTY_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-    steps: *tty-steps
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-${{ github.run_id }}-${{ github.run_attempt }}
 
   # Four hosted legs: the three parts of the repository-wide suite, and the
   # release unit with the Windows script suites. Each step reads its leg's
@@ -1797,12 +1781,11 @@ jobs:
         run: python3 scripts/ci_pool_plan.py watch --platform windows --pickup-timeout-minutes "$PICKUP_TIMEOUT_MINUTES" --github-output "$GITHUB_OUTPUT"
 
   # The checks the `Protect main` ruleset requires: Gates (Linux), Gates
-  # (macOS), Gates (Windows) and TTY (Linux) (doc/CI_DESIGN.md §1, §4). Each
-  # waits for its platform's legs or shards and passes only if every one of
-  # them succeeded. `always()`, not `!cancelled()`: a result job must never
-  # report skipped, which a required check counts as passing, so on a
-  # cancelled run it runs and fails. TTY (Windows) is not required; it reports
-  # the same way so that it can become required.
+  # (macOS) and Gates (Windows) (doc/CI_DESIGN.md §1, §4). Each waits for
+  # its platform's legs and passes only if every one of them succeeded.
+  # `always()`, not `!cancelled()`: a result job must never report skipped,
+  # which a required check counts as passing, so on a cancelled run it runs
+  # and fails.
   gates-linux-result:
     name: Gates (Linux)
     needs: [release-fast-path, scope, gates-linux, test-ids]
@@ -1816,7 +1799,7 @@ jobs:
           VERDICT: |
             .scope.outputs as $s | .["release-fast-path"].outputs.fast as $fast |
             .scope.result == "success" and .["release-fast-path"].result == "success" and
-            ([$fast, $s.suites, $s.sdk, $s.tty] | all(. == "true" or . == "false")) and
+            ([$fast, $s.suites, $s.sdk, $s.product] | all(. == "true" or . == "false")) and
             ($s.scope | type == "string" and length > 0) and
             .["gates-linux"].result == "success" and
             (.["test-ids"].result == "success" or .["test-ids"].result == "skipped")
@@ -1852,32 +1835,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci_pool_plan.py verdict --platform windows
-
-  tty-linux-result:
-    name: TTY (Linux)
-    needs: [release-fast-path, scope, tty-linux]
-    if: ${{ always() }}
-    timeout-minutes: 5
-    runs-on: ubuntu-latest
-    steps: &result-steps
-      - name: Every leg passed
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-          VERDICT: |
-            .scope.outputs.tty as $tty | .["release-fast-path"].outputs.fast as $fast |
-            .scope.result == "success" and .["release-fast-path"].result == "success" and
-            ([$tty, $fast] | all(. == "true" or . == "false")) and
-            ((.["tty-linux"] // .["tty-windows"]).result ==
-              (if $fast == "true" or $tty == "false" then "skipped" else "success" end))
-        run: jq -e "$VERDICT" <<< "$NEEDS"
-
-  tty-windows-result:
-    name: TTY (Windows)
-    needs: [release-fast-path, scope, tty-windows]
-    if: ${{ always() }}
-    timeout-minutes: 5
-    runs-on: ubuntu-latest
-    steps: *result-steps
 
   migration-baseline:
     name: Locate migration baseline
@@ -1969,7 +1926,7 @@ jobs:
           path: ${{ runner.temp }}/test-ids-raw
       - name: Collect the executed test IDs
         if: needs.scope.outputs.complete != 'false'
-        run: python3 scripts/test_ids.py collect --raw "$RUNNER_TEMP/test-ids-raw" --tty tests/tty/cases --output "$RUNNER_TEMP/test-ids/test-ids.tsv" --meta "$RUNNER_TEMP/test-ids/test-ids-meta.json"
+        run: python3 scripts/test_ids.py collect --raw "$RUNNER_TEMP/test-ids-raw" --output "$RUNNER_TEMP/test-ids/test-ids.tsv" --meta "$RUNNER_TEMP/test-ids/test-ids-meta.json"
       - name: Verify all full-scope Linux test ID sources
         if: needs.scope.outputs.scope == 'full' && needs.scope.outputs.complete == 'true'
         run: python3 scripts/test_id_baseline.py attest --directory "$RUNNER_TEMP/test-ids" --raw "$RUNNER_TEMP/test-ids-raw"
@@ -2019,7 +1976,7 @@ jobs:
     name: Full PR evidence
     # macOS and Windows through their result jobs: the pool job or the hosted
     # legs, wherever the gates ran (§6).
-    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, tty-linux, tty-windows, sdk-bindings, sdk-bindings-macos-result, tui-rs-linux]
+    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, cli-pty, cli-pty-windows, sdk-bindings, sdk-bindings-macos-result, tui-rs-linux]
     if: ${{ always() && github.event_name == 'pull_request' && needs.scope.outputs.scope == 'full' && needs.release-fast-path.outputs.fast == 'false' }}
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -2046,33 +2003,6 @@ jobs:
   # `unknown` without one). When the full run fails and the day's pull
   # requests ran narrowed scopes, the list names the candidates that skipped
   # the failing suite (doc/CI_DESIGN.md §2).
-  # main's nightly run also records which source files each TTY case file
-  # runs, with metacodes-debug built -Dtty-coverage, and uploads the map.
-  # Committed as tests/tty/coverage.json, it lets the scope run only the case
-  # files that ran a changed package file; a map older than
-  # TTY_COVERAGE_MAX_AGE_DAYS is ignored (doc/CI_DESIGN.md §2).
-  tty-coverage:
-    name: TTY coverage map
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
-    timeout-minutes: 60
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.16.0
-          use-cache: false
-      - name: Record the source files each TTY case file runs
-        run: |
-          zig build dev runner test:harness -Dtty-coverage
-          python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4 --output "$RUNNER_TEMP/coverage.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: tty-coverage-map
-          path: ${{ runner.temp }}/coverage.json
-          if-no-files-found: error
-          retention-days: 30
-
   merged-scopes:
     name: Scopes of the day's merges
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
