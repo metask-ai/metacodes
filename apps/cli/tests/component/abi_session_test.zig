@@ -57,7 +57,7 @@ const Recorder = struct {
         };
         if (!terminal and run_id == self.queued_run) if (self.queued) |text| {
             self.queued = null;
-            _ = self.session.?.submitInput(run_id, 1, text) catch |err| {
+            _ = self.session.?.submitInput(run_id, 2, text) catch |err| {
                 self.input_failure = err;
             };
         };
