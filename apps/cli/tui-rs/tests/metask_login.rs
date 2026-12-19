@@ -1321,6 +1321,17 @@ fn metask_model_unchosen_login_defaults_to_choose_model() {
     );
 
     send(&mut d, "/login");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(d.state.metask_kept.is_none());
+    assert_eq!(
+        texts(&d).last().unwrap().1,
+        "No model chosen yet · /model chooses one"
+    );
+
+    send(&mut d, "/login");
     key(&mut d, KeyCode::Enter);
     assert!(d.state.metask_kept.is_none());
     assert!(d.state.metask_dialog.is_some());
@@ -1429,10 +1440,24 @@ fn metask_model_unchosen_prompts_guide_model_not_login() {
         );
         line_state.info.unbound = Some(reminder);
         line_state.info.model_choice_pending = true;
+        line_state.info.model_line = metacodes_tui::app::startup::MODEL_UNCHOSEN_LINE.into();
+        line_state.transcript.clear();
+        line_state.push_banner();
         let mut out = Vec::new();
+        let mut tty_out = Vec::new();
         let mut reader = std::io::Cursor::new(b"hi\n/exit\n".to_vec());
         let mut recv = |_| Recv::Timeout;
         let mut mode = LineMode::new(&mut line_state, &mut kernel, 80);
+        mode.banner(true, &mut tty_out).unwrap();
+        let tty_banner = String::from_utf8(tty_out).unwrap();
+        assert!(
+            tty_banner.contains(metacodes_tui::app::startup::MODEL_UNCHOSEN_LINE),
+            "{label}: {tty_banner}"
+        );
+        assert!(
+            !tty_banner.contains(metacodes_tui::app::startup::NOT_SET_LINE),
+            "{label}: {tty_banner}"
+        );
         mode.banner(false, &mut out).unwrap();
         mode.run(&mut reader, &mut out, &mut recv).unwrap();
         let printed = String::from_utf8(out).unwrap();

@@ -888,6 +888,18 @@ fn a_metask_session_with_no_chosen_model_leaves_the_model_choice_pending() {
         let info = s.kernel().session_info();
         assert!(info.unbound.is_some());
         assert!(info.model_choice_pending);
+        assert_eq!(
+            info.model_line,
+            metacodes_tui::app::startup::MODEL_UNCHOSEN_LINE
+        );
+        assert_eq!(
+            s.kernel().unbound_refusal(),
+            metacodes_tui::kernel::real::MODEL_UNCHOSEN_REFUSAL
+        );
+        assert_eq!(
+            s.kernel().run_input("hello"),
+            Err(metacodes_tui::kernel::real::MODEL_UNCHOSEN_REFUSAL.to_string())
+        );
     });
 }
 
@@ -992,6 +1004,18 @@ fn a_metask_session_with_no_chosen_model_and_no_deepseek_model_listed_leaves_the
         let info = s.kernel().session_info();
         assert!(info.unbound.is_some());
         assert!(info.model_choice_pending);
+        assert_eq!(
+            info.model_line,
+            metacodes_tui::app::startup::MODEL_UNCHOSEN_LINE
+        );
+        assert_eq!(
+            s.kernel().unbound_refusal(),
+            metacodes_tui::kernel::real::MODEL_UNCHOSEN_REFUSAL
+        );
+        assert_eq!(
+            s.kernel().run_input("hello"),
+            Err(metacodes_tui::kernel::real::MODEL_UNCHOSEN_REFUSAL.to_string())
+        );
         assert!(
             !info
                 .notices

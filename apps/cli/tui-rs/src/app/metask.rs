@@ -90,6 +90,7 @@ pub struct KeptBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kept {
     ChooseModel,
+    Close,
     Keep,
     SignInAgain,
     SignOut,
@@ -108,6 +109,7 @@ impl KeptBox {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let unchosen = self.standing == Standing::ModelUnchosen;
         let len = self.labels().len();
+        let close = if unchosen { Kept::Close } else { Kept::Keep };
         let pick = |i: usize| match i {
             0 if unchosen => Kept::ChooseModel,
             0 => Kept::Keep,
@@ -115,8 +117,8 @@ impl KeptBox {
             _ => Kept::SignOut,
         };
         match key.code {
-            KeyCode::Esc => Some(Some(Kept::Keep)),
-            KeyCode::Char('c') if ctrl => Some(Some(Kept::Keep)),
+            KeyCode::Esc => Some(Some(close)),
+            KeyCode::Char('c') if ctrl => Some(Some(close)),
             KeyCode::Up => {
                 self.sel = if self.sel == 0 { len - 1 } else { self.sel - 1 };
                 Some(None)
@@ -686,15 +688,18 @@ pub fn kept_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
             };
             match choice {
                 Kept::ChooseModel => open_first_choice(state),
+                Kept::Close => say(
+                    state,
+                    CellKind::CommandResult,
+                    "No model chosen yet · /model chooses one",
+                ),
                 Kept::Keep => say(
                     state,
                     CellKind::CommandResult,
-                    match kept.standing {
-                        Standing::Refused => {
-                            "Kept the stored Metask sign-in · /login --reauth signs in again"
-                        }
-                        Standing::ModelUnchosen => "No model chosen yet · /model chooses one",
-                        _ => "Still signed in to Metask · /model to change the model",
+                    if kept.standing == Standing::Refused {
+                        "Kept the stored Metask sign-in · /login --reauth signs in again"
+                    } else {
+                        "Still signed in to Metask · /model to change the model"
                     },
                 ),
                 Kept::SignOut => {

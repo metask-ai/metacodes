@@ -3619,7 +3619,7 @@ impl RealKernel {
         self.binding.as_ref().is_some_and(|b| b.unbound.is_some())
     }
 
-    fn unbound_refusal(&self) -> &'static str {
+    pub fn unbound_refusal(&self) -> &'static str {
         if self
             .binding
             .as_ref()

@@ -458,7 +458,8 @@ Metask refused the sign-in in this session, or the session started without
 it, the step says so and *Sign in again* is selected. While the sign-in has
 no model chosen yet (and the session is unbound for that reason), the step
 says so and replaces *Keep this sign-in* with *Choose a model* (selected),
-which opens the stored-session model chooser.
+which opens the stored-session model chooser; Esc closes the panel without
+changing the state.
 `/login <id> [--device-code] [--no-browser] [--client-id <client>]` starts
 another provider's sign-in directly; it
 runs the kernel OAuth flow on a worker thread (`Esc` cancels it) and stores
