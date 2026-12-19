@@ -212,11 +212,11 @@ pub const Invocation = struct {
 };
 
 pub fn loadConfigFromEnv() ConfigLoad {
-    const raw_path = std.c.getenv("METACODES_FORMAL_KERNEL_PATH");
+    const path_opt = test_paths.formalKernelPathEnv();
     const raw_hash = std.c.getenv("METACODES_FORMAL_KERNEL_SHA256");
-    if (raw_path == null and raw_hash == null) return .missing;
-    if (raw_path == null or raw_hash == null) return .invalid;
-    const path = std.mem.span(raw_path.?);
+    if (path_opt == null and raw_hash == null) return .missing;
+    if (path_opt == null or raw_hash == null) return .invalid;
+    const path = path_opt.?;
     const hash = std.mem.span(raw_hash.?);
     if (!std.fs.path.isAbsolute(path) or path.len == 0) return .invalid;
     const expected = parseLowerHex64(hash) orelse return .invalid;
@@ -242,7 +242,7 @@ pub fn timeoutMsFromEnv() ?u64 {
 }
 
 pub fn loadConfig() ConfigLoad {
-    const path_set = std.c.getenv("METACODES_FORMAL_KERNEL_PATH") != null;
+    const path_set = test_paths.envIsSet("METACODES_FORMAL_KERNEL_PATH");
     const hash_set = std.c.getenv("METACODES_FORMAL_KERNEL_SHA256") != null;
     if (path_set or hash_set) return loadConfigFromEnv();
     const expected_raw = build_options.formal_kernel_expected_sha256 orelse return .missing;
@@ -281,6 +281,20 @@ test "formal Kernel loadConfig stays missing without compiled digest" {
     // The test build intentionally exports no formal digest, so adjacency is
     // fail-closed even if a file happens to exist beside the test executable.
     try std.testing.expectEqual(ConfigLoad.missing, loadConfig());
+}
+
+test "formal Kernel loadConfig treats an empty path variable as unset" {
+    test_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
+    test_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
+    test_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+    defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
+    defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
+    defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+    try test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", "");
+    try std.testing.expectEqual(ConfigLoad.missing, loadConfigFromEnv());
+    try std.testing.expectEqual(ConfigLoad.missing, loadConfig());
+    try test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    try std.testing.expectEqual(ConfigLoad.invalid, loadConfigFromEnv());
 }
 
 pub fn invoke(

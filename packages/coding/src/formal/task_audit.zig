@@ -14,6 +14,7 @@ const provenance = @import("metacodes-guard").formal.provenance;
 const projection = @import("../kg/task_projection.zig");
 const ToolContext = @import("../tools/context.zig").ToolContext;
 const pfs = @import("platform").fs;
+const paths = @import("platform").paths;
 const time = @import("metacodes-base").util.time;
 const util_json = @import("metacodes-base").util.json;
 
@@ -760,10 +761,12 @@ fn resolveTelemetryPath(
         if (!std.fs.path.isAbsolute(path)) return null;
         return try allocator.dupe(u8, path);
     }
-    if (std.c.getenv("METACODES_FORMAL_TELEMETRY_PATH")) |raw| {
-        const path = std.mem.span(raw);
-        if (!std.fs.path.isAbsolute(path) or path.len == 0) return null;
-        return try allocator.dupe(u8, path);
+    if (try paths.envOwned(allocator, "METACODES_FORMAL_TELEMETRY_PATH")) |path| {
+        if (!std.fs.path.isAbsolute(path) or path.len == 0) {
+            allocator.free(path);
+            return null;
+        }
+        return path;
     }
     if (state_root.len == 0) return null;
     return try std.fmt.allocPrint(
@@ -1410,6 +1413,25 @@ fn copyTestFile(source_path: []const u8, target_path: []const u8, max_bytes: u64
         }
     }
     if (copied != info.size) return error.FileChangedDuringRead;
+}
+
+test "resolveTelemetryPath treats an empty METACODES_FORMAL_TELEMETRY_PATH as unset" {
+    const a = std.testing.allocator;
+    const saved = try paths.envOwnedZ(a, "METACODES_FORMAL_TELEMETRY_PATH");
+    defer {
+        defer if (saved) |v| a.free(v);
+        paths.setEnvUtf8("METACODES_FORMAL_TELEMETRY_PATH", saved) catch {};
+    }
+    try paths.setEnvUtf8("METACODES_FORMAL_TELEMETRY_PATH", "");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const expected = try std.fmt.allocPrint(a, "{s}/research/formal-control/events-v1.jsonl", .{root});
+    defer a.free(expected);
+    const actual = (try resolveTelemetryPath(a, root, null)) orelse return error.TestUnexpectedResult;
+    defer a.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
 }
 
 fn writeTestFile(path: []const u8, bytes: []const u8) !void {

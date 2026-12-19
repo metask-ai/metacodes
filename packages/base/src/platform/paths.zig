@@ -42,6 +42,22 @@ var codex_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undef
 var launcher_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var invoked_command_utf8: if (is_windows) [256]u8 else void = undefined;
 var git_bash_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var formal_kernel_path_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var project_kernel_path_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var rg_bin_utf8: if (is_windows) [std.fs.max_path_bytes + 1]u8 else void = undefined;
+
+fn envNonEmptyZ(name: [*:0]const u8) ?[:0]const u8 {
+    const v = std.c.getenv(name) orelse return null;
+    const s = std.mem.span(v);
+    return if (s.len > 0) s else null;
+}
+
+fn envNonEmptyWZ(name: [*:0]const u16, out: []u8) ?[:0]const u8 {
+    if (out.len == 0) return null;
+    const s = envNonEmptyW(name, out[0 .. out.len - 1]) orelse return null;
+    out[s.len] = 0;
+    return out[0..s.len :0];
+}
 
 fn envNonEmptyW(name: [*:0]const u16, out: []u8) ?[]const u8 {
     var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
@@ -252,6 +268,21 @@ pub const git_bash_env_name = "METACODES_GIT_BASH_PATH";
 pub fn gitBashEnv() ?[]const u8 {
     if (!is_windows) return null;
     return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral(git_bash_env_name), &git_bash_utf8);
+}
+
+pub fn formalKernelPathEnv() ?[]const u8 {
+    if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("METACODES_FORMAL_KERNEL_PATH"), &formal_kernel_path_utf8);
+    return envNonEmpty("METACODES_FORMAL_KERNEL_PATH");
+}
+
+pub fn projectKernelPathEnv() ?[]const u8 {
+    if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("METACODES_PROJECT_KERNEL_PATH"), &project_kernel_path_utf8);
+    return envNonEmpty("METACODES_PROJECT_KERNEL_PATH");
+}
+
+pub fn rgBinEnv() ?[:0]const u8 {
+    if (is_windows) return envNonEmptyWZ(std.unicode.utf8ToUtf16LeStringLiteral("RG_BIN"), &rg_bin_utf8);
+    return envNonEmptyZ("RG_BIN");
 }
 
 /// 当前进程完整环境,`KEY=VALUE` UTF-8 串(arena 持有)。MCP stdio server 的子进程环境由此
@@ -770,4 +801,39 @@ test "W-P0-05 setEnvUtf8: a name of 256 bytes or a value of 1024 bytes is refuse
     try std.testing.expectError(error.ValueTooLong, setEnvUtf8("METACODES_TEST_ENV_LIMIT", "v" ** 1024));
     try setEnvUtf8("METACODES_TEST_ENV_LIMIT", "v" ** 1023);
     try setEnvUtf8("METACODES_TEST_ENV_LIMIT", null);
+}
+
+test "kernel and rg path env helpers treat empty as unset" {
+    const a = std.testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        get: *const fn () ?[]const u8,
+    }{
+        .{ .name = "METACODES_FORMAL_KERNEL_PATH", .get = formalKernelPathEnv },
+        .{ .name = "METACODES_PROJECT_KERNEL_PATH", .get = projectKernelPathEnv },
+    };
+    for (cases) |c| {
+        const saved = try envOwnedZ(a, c.name);
+        defer {
+            defer if (saved) |v| a.free(v);
+            setEnvUtf8(c.name, saved) catch {};
+        }
+        try setEnvUtf8(c.name, "");
+        try std.testing.expect(c.get() == null);
+        try setEnvUtf8(c.name, "C:\\Users\\张三\\kernel");
+        try std.testing.expectEqualStrings("C:\\Users\\张三\\kernel", c.get().?);
+        try setEnvUtf8(c.name, null);
+        try std.testing.expect(c.get() == null);
+    }
+    const saved_rg = try envOwnedZ(a, "RG_BIN");
+    defer {
+        defer if (saved_rg) |v| a.free(v);
+        setEnvUtf8("RG_BIN", saved_rg) catch {};
+    }
+    try setEnvUtf8("RG_BIN", "");
+    try std.testing.expect(rgBinEnv() == null);
+    try setEnvUtf8("RG_BIN", "C:\\Users\\张三\\rg.exe");
+    try std.testing.expectEqualStrings("C:\\Users\\张三\\rg.exe", rgBinEnv().?);
+    try setEnvUtf8("RG_BIN", null);
+    try std.testing.expect(rgBinEnv() == null);
 }

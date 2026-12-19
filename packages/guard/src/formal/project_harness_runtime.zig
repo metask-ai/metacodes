@@ -45,11 +45,11 @@ pub const Source = enum { env, adjacent };
 pub const ConfigLoad = union(enum) { missing, invalid, configured: Config };
 
 pub fn loadConfigFromEnv() ConfigLoad {
-    const raw_path = std.c.getenv("METACODES_PROJECT_KERNEL_PATH");
+    const path_opt = test_paths.projectKernelPathEnv();
     const raw_hash = std.c.getenv("METACODES_PROJECT_KERNEL_SHA256");
-    if (raw_path == null and raw_hash == null) return .missing;
-    if (raw_path == null or raw_hash == null) return .invalid;
-    const path = std.mem.span(raw_path.?);
+    if (path_opt == null and raw_hash == null) return .missing;
+    if (path_opt == null or raw_hash == null) return .invalid;
+    const path = path_opt.?;
     const expected = parseLowerHex64(std.mem.span(raw_hash.?)) orelse return .invalid;
     if (!std.fs.path.isAbsolute(path)) return .invalid;
     const timeout_ms = timeoutMsFromEnv() orelse return .invalid;
@@ -73,7 +73,7 @@ pub fn timeoutMsFromEnv() ?u64 {
 }
 
 pub fn loadConfig() ConfigLoad {
-    const path_set = std.c.getenv("METACODES_PROJECT_KERNEL_PATH") != null;
+    const path_set = test_paths.envIsSet("METACODES_PROJECT_KERNEL_PATH");
     const hash_set = std.c.getenv("METACODES_PROJECT_KERNEL_SHA256") != null;
     if (path_set or hash_set) return loadConfigFromEnv();
     const expected_raw = build_options.project_kernel_expected_sha256 orelse return .missing;
@@ -112,6 +112,20 @@ test "project Kernel loadConfig stays missing without compiled digest" {
     // The test build intentionally exports no project digest, so adjacency is
     // fail-closed even if a file happens to exist beside the test executable.
     try std.testing.expectEqual(ConfigLoad.missing, loadConfig());
+}
+
+test "project Kernel loadConfig treats an empty path variable as unset" {
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    test_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    defer test_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", "");
+    try std.testing.expectEqual(ConfigLoad.missing, loadConfigFromEnv());
+    try std.testing.expectEqual(ConfigLoad.missing, loadConfig());
+    try test_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    try std.testing.expectEqual(ConfigLoad.invalid, loadConfigFromEnv());
 }
 
 pub const Operation = enum {
