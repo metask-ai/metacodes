@@ -1,6 +1,8 @@
 # Splitting coding/core and cli/repl: candidate cuts and what they buy
 
 Status: proposal, waiting for a decision (§7). Nothing here is implemented.
+The `cli/repl` half no longer applies: `apps/cli/src/repl/`, the built-in Zig
+interface, has been removed.
 
 The question was whether splitting the two largest, most edited areas,
 `packages/coding/src/core` and `apps/cli/src/repl`, into packages of their

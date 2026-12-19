@@ -129,8 +129,8 @@ run on main is a full run on all three platforms that saves the caches (§5).
 
 ### Affected packages
 
-On a narrowed package run confined to the terminal UI (`apps/cli/src/repl/tui/`),
-its package tests (`apps/cli/tests/`) and documentation, the product leg runs
+On a narrowed package run confined to the CLI package's tests
+(`apps/cli/tests/`) and documentation, the product leg runs
 `test:product-runtime`. This keeps the installed CLI and daemon smokes. Changes to the evaluation harness, shared inputs or
 core runtime keep the complete offline evaluation. The nightly run and a migration
 test-ID comparison include it too.
@@ -182,7 +182,7 @@ package by package as the migration empties the baseline, upper packages
 first, because a package's affected set includes everything above it. On
 the tree of 0b (#792) every product package but `agentcore` has entries, and
 `agentcore`'s set includes `cli`, so every product change is still `full`.
-`test:cli` runs the inline tests of `apps/cli/src`, the picker root, the
+`test:cli` runs the inline tests of `apps/cli/src`, the
 component suite in `apps/cli/tests/` and the termios spike. The more specific
 `cli_tests` path owns those fixtures. Changes there select the CLI tests.
 The executable at `apps/metacodes/main.zig` is in `launcher`, which depends on
@@ -344,9 +344,8 @@ not touch, and the `TUI kernel` job tests it. `scripts/tests/test_ci_scope.py`
 workflow other than `ci.yml` that runs Rust TUI checks on a pull request.
 
 Everything else leaves it off: documentation, the evaluation harness, CLI
-PTY cases and other tests, script suites, and the rest of `cli`. The built-in
-interface (`apps/cli/src/repl/`) starts only after the hand-over was
-declined, and `test:cli`'s component suite already runs the hand-over
+PTY cases and other tests, script suites, and the rest of `cli`.
+`test:cli`'s component suite already runs the hand-over
 against a stub when a `cli` change reaches it
 (`apps/cli/tests/component/tui_handoff_test.zig`); what this job adds is
 the real interface and the real kernel behind it. The `full` and
@@ -387,7 +386,7 @@ as `METACODES_TEST_SELECTION`, `build.zig` gives each package's group only
 to that package's inline binary as `METACODES_TEST_NAMESPACES`, and
 `scripts/recording_test_runner.zig` runs only the tests whose names start
 with one of them. The step's other binaries (the platform, provider and MCP
-roots, `apps/cli/tests`, the picker) run as before. A changed path that is
+roots, `apps/cli/tests`) run as before. A changed path that is
 neither Zig nor read by a Zig source (a C source, a README) runs every
 inline test, and so does a scope that runs `test:units`. `zig build
 test:affected` sets the same variable. Over the 100 merges up to

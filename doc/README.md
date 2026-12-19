@@ -132,6 +132,7 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 - `doc/history/U2_SESSIONSERVICE_DESIGN.md` — U2 session service design.
 - `doc/history/U9_U10_DAEMON_TIER_DESIGN.md` — U9/U10 daemon tier design.
 - `doc/history/TUI_STATE_ARCHITECTURE.md` — state model of the removed built-in Zig interface.
+- `doc/history/TUI_VIEWPORT_OWNERSHIP.md` — screen ownership ADR of the removed built-in Zig interface.
 - `doc/history/inbound/` — inbound consumer requirements (formerly `doc/frommetawork/`)
   behind the shipped `output_semantics`/`file_change` contracts.
 

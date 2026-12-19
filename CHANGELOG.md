@@ -5538,7 +5538,7 @@ installer again.
   whole milliseconds had read a 0.6 ms start as 0 ms. An RSS of 0 KB without
   `/usr/bin/time`, or a start it could not time, no longer passes either.
 - **The TUI's screen ownership is written down and enforced** (#332, #320).
-  [doc/TUI_VIEWPORT_OWNERSHIP.md](doc/TUI_VIEWPORT_OWNERSHIP.md) records who
+  [doc/TUI_VIEWPORT_OWNERSHIP.md](doc/history/TUI_VIEWPORT_OWNERSHIP.md) records who
   may write past the inline region and how: the scrollback only through the
   Renderer, erase/print/redraw in pairs inside one frame, the half-line
   snapshot taken at draw time, ED 0 only, no saved cursor, and the review

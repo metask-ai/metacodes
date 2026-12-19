@@ -15,7 +15,7 @@ inventory below is the record that nothing was dropped on the way.
 | Connection and catalog management | `runtime.zig`, `instance_pool.zig`, `catalog.zig` | A connected server with its canonical catalog, leases, immutable generations, refresh, expiry, declarative apply |
 | Shared runtime integration | `core/tool_exec` (the kernel), `tool_invocation.zig`, `agentcore/mcp_session.zig`, `registry_bridge.zig` | Tool selection, permission, budget, result admission. Every call ends in `McpClient.invokeTool` under the same kernel |
 | CLI/App | `packages/runner/src/app.zig`, `packages/coding/src/mcp/startup.zig`, `apps/cli/src/app/mcp_cli.zig`, `packages/coding/src/mcp/config.zig`, `launch.zig`, `naming.zig`, `param_headers.zig` | Configuration imports, startup policy, standalone connection checks |
-| Host status | `apps/cli/src/mcp_status.zig`, `apps/cli/src/repl/tui/widget/footer.zig` | The REPL and Web read configured servers through `mcp.describe`. The terminal uses the same progress for `/tools` and the footer. Viewing `/mcp` dismisses the displayed failures once startup is complete. |
+| Host status | `apps/cli/src/mcp_status.zig` | The web host reads configured servers through `mcp.describe`. |
 | AgentCore facade | `packages/agentcore/abi_v1.zig`, `mcp_session.zig`, `mcp_checkpoint.zig` | Public contracts, handles, ABI conversion, callback bridging, Session selection, checkpoints |
 
 `zig build test:mcp` builds and runs the shared module alone, and

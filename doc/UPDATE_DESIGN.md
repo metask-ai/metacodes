@@ -424,7 +424,7 @@ inode, but it reaches the runtime assets again by path:
 |---|---|---|
 | `bin/metacodes` | — | keeps running the old image |
 | formal kernel | hashed against the compiled pin on **every** invocation (`packages/guard/src/formal/runtime.zig:324`) | next formal check fails closed: `checker_hash_mismatch` |
-| project kernel | hashed on every invocation; an active rule bundle re-attests it **every turn** (`packages/coding/src/core/project_rule_bundle.zig:489`) | the next turn is refused: "The project rules refused to start this turn" (`apps/cli/src/repl/loop.zig:985`) |
+| project kernel | hashed on every invocation; an active rule bundle re-attests it **every turn** (`packages/coding/src/core/project_rule_bundle.zig:489`) | the next Run is refused before any provider request or tool action (`packages/session/src/core/agent_session.zig`, `RunControlOpening.refused`) |
 | tinykg CLI, rg | path resolved once, not hash-checked | silently runs the new binary |
 | kgd + tinykgd | hashed once, at service start | keeps serving the old binaries |
 
