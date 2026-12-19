@@ -72,6 +72,11 @@ status, compatibility boundaries, and entry points are defined by
   that delivers a paste as keys sent `col1col2`, because the Tab was taken
   for completion. It is now kept and sent as written, as with a bracketed
   paste. A Tab typed on its own still completes.
+- **File links in `metacodes-tui` name the host in an SSH session on
+  Windows too:** over SSH a path in a reply became a `file://` link with no
+  host on Windows, so a terminal on another machine opened its own file of
+  that name; the link now carries the computer's DNS host name, as it does on
+  macOS and Linux.
 - **A Skill call reads as the line you typed when `metacodes-tui` shows the
   conversation again:** after `/alpha-skill one two`, Ctrl+O and `/resume`
   or `--resume` showed the call as its `metask.skill-invocation/v1` JSON
