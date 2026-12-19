@@ -107,6 +107,44 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`metacodes-tui` writes Windows paths with backslashes only in `/mcp`
+  and `/teamwork` messages:** on Windows `/mcp` showed a server's log as
+  `C:\Users\me\.metacodes\logs/mcp\files.log` and the file to approve a
+  project server in as `C:\Users\me\.metacodes/config.json`, and a
+  rejected or cancelled `/teamwork` named its spend record as
+  `...\.metacodes/teamwork/<run>/budget.jsonl`. These paths now use `\`
+  throughout, as do the Skill folders the TUI asks the kernel to read.
+- **The startup suggestion keeps the whole file name of a path git put in
+  quotes on Windows:** git writes a name with an unusual character in
+  quotes with escapes such as `\033`, and when the suggestion had to be
+  shortened `metacodes-tui` on Windows cut the name at the backslash of the
+  escape, so `"notes/a\033b.zig"` became `"033b.zig"`. It now cuts only at
+  the `/` git puts between folders, on every platform.
+- **A row of `metacodes-tui` that reaches the last column keeps its last
+  character:** a row holding CJK text, `⏎`, `⏺` or another non-ASCII
+  sign is rewritten whole and then had the rest of its line erased. When
+  the row reached the right edge, that erase took the character in the
+  last column on terminals that keep the cursor there, which includes
+  every Windows console (through ConPTY) and xterm-style terminals: the
+  setup notice `ctrl + j for newline · /terminal-setup makes shift + ⏎
+  work here` at 100 columns ended in `work her`, and a reply line ending in
+  a wide character lost that character. The erase is now left out when
+  the row already fills the line.
+- **A paste that ends in a line break no longer sends the draft on
+  Windows:** Windows delivers a paste to `metacodes-tui` as key presses,
+  so the line breaks arrive as Enter. When the paste reached the TUI with
+  a short pause inside it, the Enter after its last line sent the draft.
+  An Enter within a paste now always adds a line, and so does the Enter
+  after a paste too long to have been typed. An Enter you type still
+  sends the message, and so does an Enter right after a short one-line
+  burst such as an input-method commit.
+- **Large pastes fold into `[Pasted text #N +M lines]` on Windows too:**
+  a paste of more than three lines or 1600 bytes that arrives as key
+  presses, as every paste does on Windows, is now stored under the state
+  directory's `pastes/` and shown as one placeholder, as a bracketed paste
+  is on macOS and Linux, with the same limits; the model still receives
+  the whole text. Its last line break stays inside the paste, so the
+  placeholder is never split and nothing is sent.
 - **A hook's time limit now starts when its command starts, not when its
   shell is launched:** on Windows the hook runs in PowerShell, whose start can
   take several seconds on a busy machine, and that time counted against the

@@ -293,13 +293,17 @@ pub fn catalog_request(
     let state_root = state_root.map(|s| crate::kernel::without_verbatim(s.to_path_buf()));
     let root = crate::kernel::without_verbatim(Path::new(cwd).to_path_buf());
     let workspace = [
-        (root.join(".metacodes/skills"), "metacodes.workspace", 4),
-        (root.join(".claude/skills"), "claude.workspace", 2),
-        (root.join(".codex/skills"), "codex.workspace", 1),
+        (
+            root.join(".metacodes").join("skills"),
+            "metacodes.workspace",
+            4,
+        ),
+        (root.join(".claude").join("skills"), "claude.workspace", 2),
+        (root.join(".codex").join("skills"), "codex.workspace", 1),
     ];
     let codex_home = codex_home(std::env::var_os("CODEX_HOME"), &home);
     let mut user = vec![
-        (home.join(".claude/skills"), "claude.user", 2),
+        (home.join(".claude").join("skills"), "claude.user", 2),
         (codex_home.join("skills"), "codex.user", 1),
     ];
     if let Some(state) = state_root {

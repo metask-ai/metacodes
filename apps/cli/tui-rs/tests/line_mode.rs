@@ -465,7 +465,10 @@ fn skills_without_a_terminal_print_a_report() {
     );
     assert_eq!(
         run(Some(r#"{"skills":[],"issues":[]}"#)),
-        "> No skills installed. Put <name>/SKILL.md under any of:\n  /state/skills  ~/.agents/skills  ~/.claude/skills  ~/.codex/skills\n  <project>/.metacodes/skills  .agents/skills  .claude/skills  .codex/skills\n> Goodbye!\n"
+        format!(
+            "> No skills installed. Put <name>/SKILL.md under any of:\n  {}  ~/.agents/skills  ~/.claude/skills  ~/.codex/skills\n  <project>/.metacodes/skills  .agents/skills  .claude/skills  .codex/skills\n> Goodbye!\n",
+            std::path::Path::new("/state").join("skills").display()
+        )
     );
     assert_eq!(
         run(None),
