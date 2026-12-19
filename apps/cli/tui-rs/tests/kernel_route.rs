@@ -949,6 +949,13 @@ fn expect_started_on(s: &mut Started, model: &str) {
     let info = s.kernel().session_info();
     assert!(info.unbound.is_none(), "{:?}", info.unbound);
     assert!(!info.model_choice_pending);
+    let notice = format!("No model was chosen; started on {model}. /model chooses another.");
+    assert_eq!(
+        info.notices.iter().filter(|n| **n == notice).count(),
+        1,
+        "{:?}",
+        info.notices
+    );
     let route = s.kernel().route_summary().expect("route");
     assert_eq!(route.provider, "metask");
     assert_eq!(route.model, model);
@@ -985,6 +992,14 @@ fn a_metask_session_with_no_chosen_model_and_no_deepseek_model_listed_leaves_the
         let info = s.kernel().session_info();
         assert!(info.unbound.is_some());
         assert!(info.model_choice_pending);
+        assert!(
+            !info
+                .notices
+                .iter()
+                .any(|n| n.starts_with("No model was chosen")),
+            "{:?}",
+            info.notices
+        );
         assert!(s.kernel().route_summary().is_none());
         assert_eq!(model_list_requests(&s.boot.provider), 1);
     });

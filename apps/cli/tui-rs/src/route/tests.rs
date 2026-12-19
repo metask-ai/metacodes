@@ -1141,7 +1141,52 @@ fn a_metask_sign_in_with_no_chosen_model_starts_on_deepseek_v4_pro_when_the_gate
             )
         );
         assert_eq!(chosen.route.as_ref().unwrap().effort, None);
+        assert_eq!(
+            chosen
+                .notices
+                .iter()
+                .filter(|n| n.starts_with("No model was chosen"))
+                .collect::<Vec<_>>(),
+            vec!["No model was chosen; started on deepseek-v4-pro. /model chooses another."]
+        );
     }
+}
+
+#[test]
+fn a_metask_sign_in_with_no_chosen_model_matches_the_deepseek_prefix_in_any_case_and_deepseek_v4_pro_exactly()
+ {
+    let chosen = signed_in_with_no_model()
+        .gateway_lists(&["glm-5", "DeepSeek-V3.2", "deepseek-r2"])
+        .chosen();
+    assert_eq!(
+        bound(&chosen),
+        (
+            "metask",
+            "DeepSeek-V3.2",
+            "sk-unit-stored",
+            Origin::MetaskSignIn
+        )
+    );
+    assert!(
+        chosen
+            .notices
+            .iter()
+            .any(|n| n == "No model was chosen; started on DeepSeek-V3.2. /model chooses another."),
+        "{:?}",
+        chosen.notices
+    );
+    let chosen = signed_in_with_no_model()
+        .gateway_lists(&["DeepSeek-V4-Pro", "deepseek-v4-pro"])
+        .chosen();
+    assert_eq!(
+        bound(&chosen),
+        (
+            "metask",
+            "deepseek-v4-pro",
+            "sk-unit-stored",
+            Origin::MetaskSignIn
+        )
+    );
 }
 
 #[test]
@@ -1176,6 +1221,13 @@ fn a_metask_sign_in_with_no_chosen_model_and_no_deepseek_model_listed_stays_unch
         }
         let chosen = case.chosen();
         assert!(chosen.route.is_none(), "{chosen:?}");
+        assert!(
+            !chosen
+                .notices
+                .iter()
+                .any(|n| n.starts_with("No model was chosen")),
+            "{chosen:?}"
+        );
         assert_eq!(
             chosen.unbound,
             Some(crate::route::Unbound::MetaskModelUnchosen)
@@ -1193,6 +1245,13 @@ fn a_metask_key_with_no_chosen_model_keeps_the_first_listed_model() {
     assert_eq!(
         bound(&chosen),
         ("metask", "claude-opus", "sk-unit-metask", Origin::Metask)
+    );
+    assert!(
+        !chosen
+            .notices
+            .iter()
+            .any(|n| n.starts_with("No model was chosen")),
+        "{chosen:?}"
     );
 }
 

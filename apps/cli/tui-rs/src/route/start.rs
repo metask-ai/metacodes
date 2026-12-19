@@ -790,6 +790,9 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     if let (Some(route), Some(effort)) = (route.as_mut(), flags.reasoning_effort.clone()) {
         route.effort = Some(effort);
     }
+    if let (Some(route), Some(_)) = (route.as_ref(), listed_default.as_ref()) {
+        notices.push(listed_default_notice(&route.model));
+    }
     if let StoredDefault::LacksCredential(label) = &stored_default {
         notices.push(super::skipped_default_notice(label, route.as_ref()));
     }
@@ -832,11 +835,23 @@ pub fn metask_default_model<'a>(listed: impl IntoIterator<Item = &'a str>) -> Op
         if model == METASK_DEFAULT_MODEL {
             return Some(model.to_string());
         }
-        if family.is_none() && model.starts_with(METASK_DEFAULT_FAMILY) {
+        if family.is_none()
+            && model
+                .as_bytes()
+                .get(..METASK_DEFAULT_FAMILY.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(METASK_DEFAULT_FAMILY.as_bytes()))
+        {
             family = Some(model.to_string());
         }
     }
     family
+}
+
+fn listed_default_notice(model: &str) -> String {
+    format!(
+        "No model was chosen; started on {}. /model chooses another.",
+        crate::transcript::tool_card::printable_text(model)
+    )
 }
 
 fn listed_metask_default(catalog: &mut dyn Catalog) -> Option<String> {

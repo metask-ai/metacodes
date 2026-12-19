@@ -1602,6 +1602,24 @@ fn chooseListedDefault(config: *types.Config, allocator: std.mem.Allocator, list
     config.model = allocator.dupe(u8, chosen) catch routing.failNoModelChosen();
     config.model_explicit = true;
     @import("metacodes-internal").util.log.info("catalog", "no model is chosen for the Metask sign-in: the start takes {s} from its list", .{config.model});
+    std.debug.print("{s}", .{listedDefaultNotice(allocator, config.model) catch return});
+}
+
+fn listedDefaultNotice(allocator: std.mem.Allocator, model: []const u8) ![]const u8 {
+    var shown: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < model.len) : (index += 1) {
+        const byte = model[index];
+        if (byte < 0x20 or byte == 0x7f) {
+            try shown.appendSlice(allocator, "\u{FFFD}");
+        } else if (byte == 0xc2 and index + 1 < model.len and model[index + 1] >= 0x80 and model[index + 1] < 0xa0) {
+            try shown.appendSlice(allocator, "\u{FFFD}");
+            index += 1;
+        } else {
+            try shown.append(allocator, byte);
+        }
+    }
+    return std.fmt.allocPrint(allocator, "No model was chosen; started on {s}. /model chooses another.\n", .{shown.items});
 }
 
 const metask_default_model = "deepseek-v4-pro";
@@ -1612,7 +1630,7 @@ fn metaskDefaultModel(channels: []const provider_profile.ChannelDescriptor) ?[]c
     for (channels) |channel| for (channel.models) |model| {
         const id = model.request_model_id;
         if (std.mem.eql(u8, id, metask_default_model)) return id;
-        if (family == null and std.mem.startsWith(u8, id, metask_default_family)) family = id;
+        if (family == null and std.ascii.startsWithIgnoreCase(id, metask_default_family)) family = id;
     };
     return family;
 }
@@ -1890,12 +1908,14 @@ test "the sign-in hints name the command that was run, the default sign-in first
     , dev);
 }
 
-test "a Metask sign-in with no chosen model takes deepseek-v4-pro, else the first listed deepseek model, else none" {
+test "a Metask sign-in with no chosen model takes deepseek-v4-pro, else the first listed deepseek model in any case, else none" {
     const Case = struct { ids: []const []const u8, want: ?[]const u8 };
     const cases = [_]Case{
         .{ .ids = &.{ "glm-5", "deepseek-v3.2", "deepseek-v4-pro" }, .want = "deepseek-v4-pro" },
         .{ .ids = &.{ "glm-5", "deepseek-v3.2", "deepseek-r2" }, .want = "deepseek-v3.2" },
-        .{ .ids = &.{ "glm-5", "glm-5-air", "DeepSeek-V3" }, .want = null },
+        .{ .ids = &.{ "glm-5", "DeepSeek-V3", "deepseek-r2" }, .want = "DeepSeek-V3" },
+        .{ .ids = &.{ "DeepSeek-V4-Pro", "deepseek-v4-pro" }, .want = "deepseek-v4-pro" },
+        .{ .ids = &.{ "glm-5", "glm-5-air", "seek-deep" }, .want = null },
         .{ .ids = &.{}, .want = null },
     };
     for (cases) |case| {
@@ -1913,4 +1933,12 @@ test "isUsableConfiguredSession accepts stored_api_key with explicit model and n
     try std.testing.expect(isUsableConfiguredSession(with_model, .stored_api_key));
     const without_model = types.Config{ .model_explicit = false, .reasoning_effort = null };
     try std.testing.expect(!isUsableConfiguredSession(without_model, .stored_api_key));
+}
+
+test "the line a start on a listed DeepSeek model prints names the model with its control bytes replaced" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("No model was chosen; started on DeepSeek-V3. /model chooses another.\n", try listedDefaultNotice(arena, "DeepSeek-V3"));
+    try std.testing.expectEqualStrings("No model was chosen; started on deepseek-\u{FFFD}[2J\u{FFFD}x. /model chooses another.\n", try listedDefaultNotice(arena, "deepseek-\x1b[2J\xc2\x9bx"));
 }

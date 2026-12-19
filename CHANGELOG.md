@@ -219,11 +219,13 @@ status, compatibility boundaries, and entry points are defined by
 - **A Metask sign-in with no chosen model starts on DeepSeek:** instead of
   opening the model chooser, `metacodes-tui` starts on `deepseek-v4-pro` when
   the Metask gateway lists it, otherwise on the first listed model whose id
-  starts with `deepseek`. `-p`, `serve` and the other runs without a terminal
-  do the same instead of stopping with `no chosen model`. The model is not
-  saved: `/model` or `--model` still choose another, and a gateway that lists
-  no DeepSeek model keeps the earlier behavior (the chooser on a terminal,
-  exit 2 without one).
+  starts with `deepseek` in any case (such as `DeepSeek-V3.2`). `-p`, `serve`
+  and the other runs without a terminal do the same instead of stopping with
+  `no chosen model`. The start says which model it took, once, in the TUI and
+  on stderr: `No model was chosen; started on <model>. /model chooses
+  another.` The model is not saved: `/model` or `--model` still choose
+  another, and a gateway that lists no DeepSeek model keeps the earlier
+  behavior (the chooser on a terminal, exit 2 without one).
 - **`/resume` without an argument opens a session picker in
   `metacodes-tui`:** instead of printing a numbered list to retype, it shows
   the saved sessions of the directory, newest first, each with its title or

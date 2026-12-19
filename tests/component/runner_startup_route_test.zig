@@ -87,20 +87,21 @@ const Case = struct {
         return self.runWith(cli, self.work, env, args, no_probe);
     }
 
-    fn runCliBriefly(self: *Case, env: []const []const u8, args: []const []const u8, timeout_ms: u64) !?Run {
+    fn runCliBriefly(self: *Case, env: []const []const u8, args: []const []const u8, timeout_ms: u64, stderr_path: []const u8) !?Run {
         const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
         const cli = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, std.mem.span(raw_cli), self.arena());
-        return self.runTimed(cli, self.work, env, args, false, timeout_ms) catch |err| switch (err) {
+        const wrap = [_][]const u8{ "/bin/sh", "-c", "exec \"$@\" 2>\"$0\"", stderr_path };
+        return self.runTimed(&wrap, cli, self.work, env, args, false, timeout_ms) catch |err| switch (err) {
             error.Timeout => null,
             else => err,
         };
     }
 
     fn runWith(self: *Case, binary: []const u8, cwd: []const u8, env: []const []const u8, args: []const []const u8, no_probe: bool) !Run {
-        return self.runTimed(binary, cwd, env, args, no_probe, 60_000);
+        return self.runTimed(&.{}, binary, cwd, env, args, no_probe, 60_000);
     }
 
-    fn runTimed(self: *Case, binary: []const u8, cwd: []const u8, env: []const []const u8, args: []const []const u8, no_probe: bool, timeout_ms: u64) !Run {
+    fn runTimed(self: *Case, wrap: []const []const u8, binary: []const u8, cwd: []const u8, env: []const []const u8, args: []const []const u8, no_probe: bool, timeout_ms: u64) !Run {
         const a = self.arena();
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
         const base = [_][]const u8{
@@ -121,6 +122,7 @@ const Case = struct {
             try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         }
         for (env) |assignment| try argv.append(a, (try a.dupeZ(u8, assignment)).ptr);
+        for (wrap) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for ([_][]const u8{ binary, "--state-dir", self.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
@@ -597,6 +599,7 @@ test "runner start: a Metask session with no chosen model binds deepseek-v4-pro 
 
         const out = try case.runProbing(&.{}, args);
         try expectListingThenTurn(out, gateway, SESSION_TOKEN, "deepseek-v4-pro");
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "No model was chosen; started on deepseek-v4-pro. /model chooses another.\n"));
         try expectAbsent(out.stderr, UNCHOSEN);
         try expectAbsent(out.stderr, SESSION_TOKEN);
     }
@@ -613,7 +616,24 @@ test "runner start: a Metask session with no chosen model binds the first listed
 
     const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
     try expectListingThenTurn(out, gateway, SESSION_TOKEN, "deepseek-v3.2");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "No model was chosen; started on deepseek-v3.2. /model chooses another.\n"));
     try expectAbsent(out.stderr, UNCHOSEN);
+}
+
+const MIXED_CASE_DEEPSEEK_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"DeepSeek-V3.2\",\"max_input_tokens\":128000,\"max_tokens\":8000},{\"id\":\"deepseek-r2\",\"max_input_tokens\":128000,\"max_tokens\":8000}]}";
+
+test "runner start: a Metask session with no chosen model matches the deepseek prefix in any case for -p" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ MIXED_CASE_DEEPSEEK_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+
+    const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    try expectListingThenTurn(out, gateway, SESSION_TOKEN, "DeepSeek-V3.2");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "No model was chosen; started on DeepSeek-V3.2. /model chooses another.\n"));
 }
 
 test "runner start: a Metask session with no chosen model leaves the chosen model to a later start" {
@@ -644,11 +664,15 @@ test "runner start: serve on a Metask session with no chosen model lists the gat
         var gateway = try harness.MockServer.startCassette(&.{DEEPSEEK_V4_PRO_MODELS}, 0);
         defer gateway.stop();
         try case.storeSession(try originOf(a, gateway));
-        if (try case.runCliBriefly(&.{"METACODES_TUI=zig"}, &.{ "serve", "0" }, 8_000)) |out| {
-            std.debug.print("serve exited {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+        const stderr_path = try case.path("serve.stderr");
+        if (try case.runCliBriefly(&.{"METACODES_TUI=zig"}, &.{ "serve", "0" }, 8_000, stderr_path)) |out| {
+            std.debug.print("serve exited {d}\n", .{out.exit_code});
             return error.ServeExited;
         }
         try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+        const stderr = try case.tmp.dir.readFileAlloc(testing.io, "serve.stderr", a, .limited(1 << 20));
+        errdefer std.debug.print("serve stderr:\n{s}\n", .{stderr});
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, stderr, "No model was chosen; started on deepseek-v4-pro. /model chooses another.\n"));
     }
     {
         var case: Case = undefined;
@@ -658,10 +682,12 @@ test "runner start: serve on a Metask session with no chosen model lists the gat
         var gateway = try harness.MockServer.startCassette(&.{GATEWAY_MODELS}, 0);
         defer gateway.stop();
         try case.storeSession(try originOf(a, gateway));
-        const out = (try case.runCliBriefly(&.{"METACODES_TUI=zig"}, &.{ "serve", "0" }, 60_000)) orelse return error.ServeKeptRunning;
-        errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+        const out = (try case.runCliBriefly(&.{"METACODES_TUI=zig"}, &.{ "serve", "0" }, 60_000, try case.path("serve.stderr"))) orelse return error.ServeKeptRunning;
+        const stderr = try case.tmp.dir.readFileAlloc(testing.io, "serve.stderr", a, .limited(1 << 20));
+        errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, stderr });
         try testing.expectEqual(@as(i32, 2), out.exit_code);
-        try expectContains(out.stderr, UNCHOSEN);
+        try expectContains(stderr, UNCHOSEN);
+        try expectAbsent(stderr, "No model was chosen");
         try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
     }
 }
