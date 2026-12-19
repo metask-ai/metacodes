@@ -106,6 +106,13 @@ pub fn take_interrupt() -> bool {
     interrupt::take_pending()
 }
 
+pub fn erase_char() -> Option<u8> {
+    #[cfg(any(unix, windows))]
+    return rescue::erase_char();
+    #[cfg(not(any(unix, windows)))]
+    None
+}
+
 pub fn take_continued() -> bool {
     CONTINUED.swap(false, Ordering::SeqCst)
 }
@@ -114,12 +121,14 @@ pub struct TermOptions {
     pub keyboard: env::KeyboardPolicy,
     pub probe_background: bool,
     pub mouse: bool,
+    pub title: bool,
 }
 
 pub struct TermGuard {
     background: Option<(u8, u8, u8)>,
     kitty: bool,
     mouse: bool,
+    title: bool,
     startup_text: String,
 }
 
@@ -153,6 +162,7 @@ impl TermGuard {
             background: answer.background,
             kitty,
             mouse: options.mouse,
+            title: options.title,
             startup_text: probe::startup_text(&answer.typed),
         };
         if std::env::var_os(FAIL_RAW_ENV).is_some() {
@@ -187,7 +197,7 @@ impl TermGuard {
         }
         MOUSE.store(self.mouse, Ordering::SeqCst);
         #[cfg(any(unix, windows))]
-        rescue::arm(self.mouse && MOUSE_OVER_VT, self.kitty);
+        rescue::arm(self.mouse && MOUSE_OVER_VT, self.kitty, self.title);
         Ok(())
     }
 
@@ -223,7 +233,7 @@ impl TermGuard {
         back
     }
 
-    pub fn reconcile(&self) -> io::Result<()> {
+    pub fn reconcile(&self) -> io::Result<bool> {
         #[cfg(unix)]
         let left_by_stop = rescue::take_left_on_stop();
         #[cfg(not(unix))]
@@ -232,7 +242,8 @@ impl TermGuard {
             restore();
         }
         let _ = disable_raw_mode();
-        self.engage()
+        self.engage()?;
+        Ok(left_by_stop)
     }
 
     pub fn leave(self) -> io::Result<()> {

@@ -191,10 +191,14 @@ pub fn arm_mode_only() {
     install();
 }
 
-pub fn arm(mouse: bool, kitty: bool) {
+pub fn erase_char() -> Option<u8> {
+    None
+}
+
+pub fn arm(mouse: bool, kitty: bool, title: bool) {
     own_keys(Keys::Screen, "arm");
     ARMED.store(false, Ordering::Release);
-    let bytes = sequence(mouse, kitty);
+    let bytes = super::undo::rescue_bytes(mouse, kitty, title);
     let len = bytes.len().min(CAPACITY);
     unsafe {
         let slot = &mut *BYTES.0.get();

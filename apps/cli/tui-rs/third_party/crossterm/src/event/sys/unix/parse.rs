@@ -103,6 +103,10 @@ pub(crate) fn parse_event(
         b'\x7F' => Ok(Some(InternalEvent::Event(Event::Key(
             KeyCode::Backspace.into(),
         )))),
+        b'\x08' => Ok(Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+            KeyCode::Backspace,
+            KeyModifiers::CONTROL,
+        ))))),
         c @ b'\x01'..=b'\x1A' => Ok(Some(InternalEvent::Event(Event::Key(KeyEvent::new(
             KeyCode::Char((c - 0x1 + b'a') as char),
             KeyModifiers::CONTROL,
@@ -1005,6 +1009,42 @@ mod tests {
         assert_eq!(
             parse_event(b"\t", false).unwrap(),
             Some(InternalEvent::Event(Event::Key(KeyCode::Tab.into()))),
+        );
+    }
+
+    #[test]
+    fn test_parse_bs_byte_as_ctrl_backspace() {
+        assert_eq!(
+            parse_event(b"\x08", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::CONTROL
+            )))),
+        );
+        assert_eq!(
+            parse_event(b"\x1B\x08", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )))),
+        );
+        assert_eq!(
+            parse_event(b"\x7F", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Backspace.into()))),
+        );
+        assert_eq!(
+            parse_event(b"\x07", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char('g'),
+                KeyModifiers::CONTROL
+            )))),
+        );
+        assert_eq!(
+            parse_event(b"\x1B[104;5u", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char('h'),
+                KeyModifiers::CONTROL
+            )))),
         );
     }
 

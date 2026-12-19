@@ -3,6 +3,10 @@ pub const NO_MOUSE_ENV: &str = "METACODES_NO_MOUSE";
 pub const SSH_VARIABLES: [&str; 3] = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
 pub const WINDOWS_TERMINAL_VARIABLE: &str = "WT_SESSION";
 
+pub const WL_COPY: &[&str] = &["wl-copy"];
+pub const XCLIP: &[&str] = &["xclip", "-selection", "clipboard"];
+pub const XSEL: &[&str] = &["xsel", "--clipboard", "--input"];
+
 const VSCODE_TERM_PROGRAM: &str = "vscode";
 const KITTY_DENY_TERM_PROGRAMS: [&str; 3] = ["Apple_Terminal", VSCODE_TERM_PROGRAM, "Hyper"];
 const KITTY_TERM_PROGRAMS: [&str; 4] = ["iTerm.app", "WezTerm", "ghostty", "WarpTerminal"];
@@ -20,6 +24,8 @@ pub struct TerminalEnv {
     pub no_keyboard_enhancement: bool,
     pub no_mouse: bool,
     pub windows: bool,
+    pub wayland_display: bool,
+    pub x11_display: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +63,8 @@ impl TerminalEnv {
             no_keyboard_enhancement: get(NO_KEYBOARD_ENHANCEMENT_ENV).is_some(),
             no_mouse: get(NO_MOUSE_ENV).is_some(),
             windows: cfg!(windows),
+            wayland_display: non_empty("WAYLAND_DISPLAY"),
+            x11_display: non_empty("DISPLAY"),
         }
     }
 
@@ -135,6 +143,21 @@ impl TerminalEnv {
 
     pub fn copies_natively(&self) -> bool {
         (cfg!(target_os = "macos") || cfg!(windows)) && !self.ssh
+    }
+
+    pub fn clipboard_programs(&self) -> Vec<&'static [&'static str]> {
+        if self.ssh || self.windows {
+            return Vec::new();
+        }
+        let mut programs = Vec::new();
+        if self.wayland_display {
+            programs.push(WL_COPY);
+        }
+        if self.x11_display {
+            programs.push(XCLIP);
+            programs.push(XSEL);
+        }
+        programs
     }
 
     pub fn pastes_natively(&self) -> bool {

@@ -236,3 +236,117 @@ fn the_buffer_path_is_quoted_for_the_shell() {
     }
     assert_eq!(outcome, EditOutcome::Text("quoted".into()));
 }
+
+#[test]
+fn a_planted_link_at_the_old_buffer_path_is_not_followed() {
+    let _env = env_lock();
+    clear_editors();
+    let base = tempfile::tempdir().unwrap();
+    let victim = base.path().join("victim");
+    std::fs::write(&victim, "keep").unwrap();
+    let planted = base
+        .path()
+        .join(format!("metacodes-edit-buffer-{}.txt", std::process::id()));
+    std::os::unix::fs::symlink(&victim, &planted).unwrap();
+    let editor = fake_editor(base.path(), "planted.sh", r#"printf 'edited' > "$1""#);
+    let old = std::env::var_os("TMPDIR");
+    unsafe {
+        std::env::set_var("TMPDIR", base.path());
+    }
+    set_var("VISUAL", &editor);
+    let outcome = run_editor(&EditTarget::Draft, "draft");
+    clear_editors();
+    unsafe {
+        match old {
+            Some(value) => std::env::set_var("TMPDIR", value),
+            None => std::env::remove_var("TMPDIR"),
+        }
+    }
+    assert_eq!(outcome, EditOutcome::Text("edited".into()));
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+}
+
+#[test]
+fn the_buffer_lives_in_a_directory_only_the_user_can_enter() {
+    let _env = env_lock();
+    clear_editors();
+    let base = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let report = base.path().join("report");
+    let editor = fake_editor(
+        base.path(),
+        "where.sh",
+        &format!(
+            "ls -ld \"$(dirname \"$1\")\" | cut -c1-10 > '{}'\nprintf 'ok' > \"$1\"",
+            report.display()
+        ),
+    );
+    let old = std::env::var_os("TMPDIR");
+    unsafe {
+        std::env::set_var("TMPDIR", base.path());
+    }
+    set_var("VISUAL", &editor);
+    let outcome = run_editor(&EditTarget::Draft, "draft");
+    clear_editors();
+    unsafe {
+        match old {
+            Some(value) => std::env::set_var("TMPDIR", value),
+            None => std::env::remove_var("TMPDIR"),
+        }
+    }
+    assert_eq!(outcome, EditOutcome::Text("ok".into()));
+    assert_eq!(
+        std::fs::read_to_string(&report).unwrap().trim(),
+        "drwx------"
+    );
+    let left: Vec<_> = std::fs::read_dir(base.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("metacodes-edit-buffer-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn an_editor_with_arguments_still_runs_through_the_shell() {
+    let _env = env_lock();
+    clear_editors();
+    let dir = tempfile::tempdir().unwrap();
+    let editor = fake_editor(dir.path(), "args.sh", r#"printf '%s' "$1" > "$2""#);
+    unsafe {
+        std::env::set_var("VISUAL", format!("'{}' --wait", editor.display()));
+    }
+    let outcome = run_editor(&EditTarget::Draft, "draft");
+    clear_editors();
+    assert_eq!(outcome, EditOutcome::Text("--wait".into()));
+}
+
+#[test]
+fn a_memory_file_path_is_quoted_for_the_shell() {
+    let _env = env_lock();
+    clear_editors();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("it's $HOME `x`").join("MEMORY.md");
+    let editor = fake_editor(dir.path(), "memory.sh", r#"printf 'noted' > "$1""#);
+    set_var("EDITOR", &editor);
+    let outcome = run_editor(&EditTarget::Memory(target.clone()), "");
+    clear_editors();
+    assert_eq!(outcome, EditOutcome::Status(0));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "noted");
+}
+
+#[test]
+fn a_command_line_editor_without_a_script_runs_through_the_shell() {
+    let _env = env_lock();
+    clear_editors();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    std::fs::write(&source, "from cp").unwrap();
+    unsafe {
+        std::env::set_var("VISUAL", format!("cp '{}'", source.display()));
+    }
+    let outcome = run_editor(&EditTarget::Draft, "draft");
+    clear_editors();
+    assert_eq!(outcome, EditOutcome::Text("from cp".into()));
+}

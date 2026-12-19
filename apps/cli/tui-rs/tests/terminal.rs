@@ -1465,3 +1465,121 @@ fn incoming_transcript_stream_and_modal_open_clear_kept_selection() {
     assert!(d.state.selection.is_none());
     assert_reversed_matches(&drawn(&d), None);
 }
+
+#[test]
+fn linux_desktops_list_their_clipboard_programs_in_order() {
+    use metacodes_tui::term::env::WL_COPY;
+    use metacodes_tui::term::env::XCLIP;
+    use metacodes_tui::term::env::XSEL;
+    let both = env_of(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]);
+    assert_eq!(both.clipboard_programs(), vec![WL_COPY, XCLIP, XSEL]);
+    assert_eq!(
+        env_of(&[("WAYLAND_DISPLAY", "wayland-0")]).clipboard_programs(),
+        vec![WL_COPY]
+    );
+    assert_eq!(
+        env_of(&[("DISPLAY", ":0")]).clipboard_programs(),
+        vec![XCLIP, XSEL]
+    );
+    assert!(
+        env_of(&[("DISPLAY", ""), ("WAYLAND_DISPLAY", "")])
+            .clipboard_programs()
+            .is_empty()
+    );
+    assert!(env_of(&[]).clipboard_programs().is_empty());
+    assert!(
+        env_of(&[("DISPLAY", ":0"), ("SSH_CONNECTION", "1 2 3 4")])
+            .clipboard_programs()
+            .is_empty()
+    );
+    let mut windows = both.clone();
+    windows.windows = true;
+    assert!(windows.clipboard_programs().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn osc52_goes_out_first_and_the_first_clipboard_program_that_works_wins() {
+    let two = NonZeroUsize::new(2).unwrap();
+    let mut out = Vec::new();
+    let notice = clipboard::copy_then_programs(
+        "hi",
+        &[&["/usr/bin/false"], &["/no/such/xclip"], &["/usr/bin/true"]],
+        TmuxClipboard::Drops,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::SystemClipboard { chars: two }));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_then_programs(
+        "hi",
+        &[&["/usr/bin/false"], &[]],
+        TmuxClipboard::Unknown,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_then_programs("hi", &[], TmuxClipboard::Drops, &mut out);
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TmuxDropped));
+
+    let mut out = Vec::new();
+    let notice =
+        clipboard::copy_then_programs("", &[&["/usr/bin/true"]], TmuxClipboard::Unknown, &mut out);
+    assert_eq!(out, b"\x1b]52;c;\x07");
+    assert_eq!(notice, None);
+}
+
+#[test]
+fn ctrl_backspace_is_a_plain_backspace_only_where_the_terminal_erases_with_bs() {
+    use metacodes_tui::term::input::BS;
+    use metacodes_tui::term::input::erase_key;
+    let ctrl = KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL);
+    let ctrl_alt = KeyEvent::new(
+        KeyCode::Backspace,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    assert_eq!(
+        erase_key(ctrl, Some(BS)),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+    );
+    assert_eq!(
+        erase_key(ctrl_alt, Some(BS)),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT)
+    );
+    let released = KeyEvent::new_with_kind(
+        KeyCode::Backspace,
+        KeyModifiers::CONTROL,
+        KeyEventKind::Release,
+    );
+    assert_eq!(erase_key(released, Some(BS)).kind, KeyEventKind::Release);
+    for erase in [Some(0x7f), None, Some(0x15)] {
+        assert_eq!(erase_key(ctrl, erase), ctrl);
+        assert_eq!(erase_key(ctrl_alt, erase), ctrl_alt);
+    }
+    for other in [
+        KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+    ] {
+        assert_eq!(erase_key(other, Some(BS)), other);
+        assert_eq!(erase_key(other, Some(0x7f)), other);
+    }
+}
+
+#[test]
+fn the_rescue_bytes_give_the_title_back_only_when_titles_are_on() {
+    let restore = metacodes_tui::term::title::RESTORE;
+    for (mouse, kitty) in [(false, false), (true, true)] {
+        let with = metacodes_tui::term::undo::rescue_bytes(mouse, kitty, true);
+        let without = metacodes_tui::term::undo::rescue_bytes(mouse, kitty, false);
+        let modes = metacodes_tui::term::undo::sequence(mouse, kitty);
+        assert_eq!(with, format!("{modes}{restore}"));
+        assert_eq!(without, modes);
+    }
+    assert!(metacodes_tui::term::undo::rescue_bytes(true, true, true).len() <= 128);
+}

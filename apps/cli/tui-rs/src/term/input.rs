@@ -2,6 +2,7 @@ use std::sync::atomic::AtomicBool;
 
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use crossterm::event::MouseEventKind;
@@ -35,6 +36,21 @@ enum Stage {
 pub struct AnswerFilter {
     stage: Stage,
     held: Vec<Event>,
+}
+
+pub const BS: u8 = 0x08;
+
+pub fn erase_key(key: KeyEvent, erase: Option<u8>) -> KeyEvent {
+    if key.code != KeyCode::Backspace
+        || erase != Some(BS)
+        || !key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        return key;
+    }
+    KeyEvent {
+        modifiers: key.modifiers - KeyModifiers::CONTROL,
+        ..key
+    }
 }
 
 fn key_of(ev: &Event) -> Option<(KeyCode, KeyModifiers)> {
