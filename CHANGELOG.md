@@ -221,6 +221,15 @@ status, compatibility boundaries, and entry points are defined by
   chat_completions … needs an OpenAI route, and <endpoint> has none: its
   route speaks Anthropic Messages. …`). It used to send the turn to the
   Messages or Gemini endpoint.
+- **A Zig `SessionHost` refuses a `base_url` at another protocol's
+  endpoint, as AgentCore does:** a `base_url` that ends in the endpoint path
+  of another protocol than the route's `provider_kind` and `openai_protocol`
+  select (for example `/chat/completions` with `openai_protocol =
+  .responses`) is refused. `set_route` answers `command_result` with
+  `error_name` `invalid_base_url` and a message naming both protocols, and
+  the Session keeps its route; `open` is `error.InvalidBaseUrl`, fresh or
+  resumed, with no Session and no request. Both used to be accepted, and the
+  requests went to the wrong endpoint.
 - **`--response-format` on an Anthropic Messages route warns once instead of
   being dropped without a word:** Messages has no `response_format` field, so
   the request still goes without it, and the session says so in one warning

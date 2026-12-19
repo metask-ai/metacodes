@@ -2324,7 +2324,13 @@ leaving every Host to rebuild them:
   restores one from its transcript (`transcript.sessionDir` under the
   Session's state root). A fresh open under an id that has a transcript
   replaces that transcript at once. `open` and `acquire` return a counted
-  reference; `release` gives it back.
+  reference; `release` gives it back. A `config.base_url` that ends in the
+  endpoint path of another protocol than `provider_kind` and
+  `openai_protocol` select (`/messages`, `/chat/completions`, `/responses`,
+  `:generateContent`, `:streamGenerateContent`, `/converse`,
+  `/converse-stream`) is `error.InvalidBaseUrl`, fresh or resumed: no
+  Session, no session directory and no request. It is the open-time
+  counterpart of `set_route`'s `invalid_base_url`.
 - `HostedSession.submit(.{ .text, .trace_id, .replaces, .model, .permission_mode })` queues a Run.
   With `.replaces` (a `conversation.MessagePosition`, from
   `MessagePosition.fromOrdinal(n)`), the text replaces user message `n`: just
@@ -2438,7 +2444,13 @@ leaving every Host to rebuild them:
   CLI does, before its `command_result`; the credential is in neither. A
   refused route (an invalid model or credential, a search backend that is
   invalid or on another origin without its own key and model, a busy or
-  poisoned Session) changes nothing and journals no `config_changed`. The
+  poisoned Session) changes nothing and journals no `config_changed`. A
+  `base_url` that ends in the endpoint path of another protocol than the
+  route's `provider_kind` and `openai_protocol` select is refused the same
+  way, as AgentCore's `set_route` refuses it: `command_result` has
+  `error_name` `invalid_base_url` and a `message` naming both protocols
+  (`base_url ends in the OpenAI Chat Completions endpoint path, but
+  provider_kind and openai_protocol select OpenAI Responses`). The
   journal never carries the search backend's key either. Later
   `set_model` names resolve for the new provider kind, and a teammate the
   Session spawns afterwards runs on its route (`TeammateSpawn.lead_route`,
