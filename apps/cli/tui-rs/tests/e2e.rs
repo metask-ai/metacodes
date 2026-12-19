@@ -103,6 +103,7 @@ fn full_conversation_from_start_to_exit() {
     );
     assert!(!s.screen().hide_cursor(), "cursor left hidden");
     assert!(!s.screen().bracketed_paste(), "bracketed paste left on");
+    #[cfg(unix)]
     assert!(s.count(b"\x1b[<1u") >= 1, "kitty flags not popped");
     #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {

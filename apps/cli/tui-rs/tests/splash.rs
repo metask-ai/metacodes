@@ -449,10 +449,7 @@ fn startup_paste_over_4kib_lands_unsubmitted_and_enter_skip_leaves_prompt_empty(
         .collect();
     let text = lines.join("\n");
     assert!(text.len() > 4096);
-    let mut bytes = b"\x1b[200~".to_vec();
-    bytes.extend_from_slice(text.as_bytes());
-    bytes.extend_from_slice(b"\n\x1b[201~");
-    s.send(&bytes);
+    s.send(&bracketed_paste(&format!("{text}\n")));
     s.wait_for("the paste in the input box", |s| {
         s.draft_lines() == ["[Pasted text #1 +80 lines]"]
     });

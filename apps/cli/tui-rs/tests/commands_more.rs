@@ -363,7 +363,10 @@ fn add_dir_sends_the_absolute_directory_list() {
     assert_eq!(last(&d).1, "Usage: /add-dir <path>");
     d.kernel.json.insert(
         Slot::SetAdditionalDirectories,
-        Ok(serde_json::json!({"directories": [extra.canonicalize().unwrap()]}).to_string()),
+        Ok(
+            serde_json::json!({"directories": [metacodes_tui::kernel::real_path(&extra).unwrap()]})
+                .to_string(),
+        ),
     );
     send(&mut d, "/add-dir extra");
     assert_eq!(
@@ -377,7 +380,10 @@ fn add_dir_sends_the_absolute_directory_list() {
     assert_eq!(slot, Slot::SetAdditionalDirectories);
     assert_eq!(
         request["directories"][0].as_str().unwrap(),
-        extra.canonicalize().unwrap().display().to_string()
+        metacodes_tui::kernel::real_path(&extra)
+            .unwrap()
+            .display()
+            .to_string()
     );
     assert_eq!(d.state.additional_dirs.len(), 1);
 
@@ -1234,7 +1240,7 @@ fn skills_dialog_cycles_searches_and_saves_overrides() {
 #[test]
 fn skill_sources_keep_existing_directories_by_priority() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = metacodes_tui::kernel::real_path(dir.path()).unwrap();
     let work = root.join("work");
     let home = root.join("home");
     let state = root.join("state");
@@ -1510,7 +1516,10 @@ fn a_skill_steps_from_name_only_to_user_only() {
 #[test]
 fn add_dir_expands_a_home_relative_path() {
     let home = std::env::var("HOME").expect("HOME");
-    let want = std::fs::canonicalize(&home).unwrap().display().to_string();
+    let want = metacodes_tui::kernel::real_path(std::path::Path::new(&home))
+        .unwrap()
+        .display()
+        .to_string();
     assert_eq!(
         metacodes_tui::commands::add_dir::resolve("/nowhere", "~/"),
         want

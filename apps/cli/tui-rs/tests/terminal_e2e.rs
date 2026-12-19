@@ -5,15 +5,19 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(unix)]
 use std::time::Instant;
 
 use common::*;
 
+#[cfg(unix)]
 const MOUSE_ON: &[u8] = b"\x1b[?1002h\x1b[?1006h";
+#[cfg(unix)]
 const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1002l";
 const ALT_ON: &[u8] = b"\x1b[?1049h";
 #[cfg(unix)]
 const ALT_OFF: &[u8] = b"\x1b[?1049l";
+#[cfg(unix)]
 const KITTY_PUSH: &[u8] = b"\x1b[>1u";
 const KITTY_ASK: &[u8] = b"\x1b[?u";
 #[cfg(unix)]
@@ -103,6 +107,7 @@ fn quit(s: &mut Session) {
     s.wait_exit();
 }
 
+#[cfg(unix)]
 fn columns(line: &str, from: usize, to: usize) -> String {
     let mut out = String::new();
     let mut col = 0;
@@ -246,6 +251,7 @@ fn memory_edit_reports_an_editor_that_fails() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn mouse_reporting_is_on_by_default_and_off_by_config_or_env() {
     let mut s = launch(Setup::default());
@@ -269,6 +275,7 @@ fn mouse_reporting_is_on_by_default_and_off_by_config_or_env() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn mouse_on_scrolls_with_the_wheel_and_copies_a_drag_through_osc52() {
     let script = format!("{}end\n", stream_script(60));
@@ -418,6 +425,7 @@ fn keys_typed_while_the_probe_waits_land_in_the_draft_without_submitting() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_late_probe_answer_is_swallowed_not_typed() {
     let mut s = launch(Setup {
@@ -474,6 +482,7 @@ fn answers_that_arrive_long_after_the_probe_never_reach_the_draft() {
     assert!(!opened, "the BEL that ends an answer is not Ctrl+G");
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
     let mut s = launch(Setup::default());
@@ -494,6 +503,7 @@ fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_i_in_both_csi_u_encodings_completes_an_at_reference_like_tab_in_pty() {
     let mut s = launch(Setup {
@@ -537,6 +547,7 @@ fn a_tab_in_a_paste_without_markers_stays_in_the_draft_in_pty() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     let mut s = launch(Setup {
         env,
@@ -558,6 +569,7 @@ fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     (s.count(KITTY_ASK) > 0, pushed)
 }
 
+#[cfg(unix)]
 #[test]
 fn keyboard_protocol_is_asked_pushed_or_left_alone_by_terminal() {
     assert_eq!(keyboard_bytes(Vec::new()), (true, true));
@@ -617,6 +629,7 @@ fn a_stale_answer_queued_before_the_query_is_dropped_and_the_typing_kept() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_probe_that_times_out_waits_for_typing_as_long_as_it_waited_for_the_answer() {
     let mut s = launch(Setup {
@@ -1018,12 +1031,14 @@ fn a_lone_esc_closes_the_transcript_viewer_without_another_key() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 fn clear_draft(s: &mut Session) {
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
     s.settle(Duration::from_millis(60));
 }
 
+#[cfg(unix)]
 fn draft_after(s: &mut Session, keys: &[&[u8]], want: &[&str]) {
     for key in keys {
         s.send(key);
@@ -1034,10 +1049,12 @@ fn draft_after(s: &mut Session, keys: &[&[u8]], want: &[&str]) {
     s.wait_for(&what, move |s| s.draft_lines() == want);
 }
 
+#[cfg(unix)]
 fn esc_hint(s: &Session) -> bool {
     s.lines().iter().any(|l| l.contains("Esc again to clear"))
 }
 
+#[cfg(unix)]
 #[test]
 fn csi_u_key_matrix_and_capslock_numlock_bits_work_in_pty() {
     let mut s = launch(Setup {
@@ -1210,9 +1227,11 @@ fn csi_u_key_matrix_and_capslock_numlock_bits_work_in_pty() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 const CTRL_R: &[u8] = b"\x12";
 const ESC: &[u8] = b"\x1b";
 
+#[cfg(unix)]
 fn searching(s: &Session) -> bool {
     s.lines().iter().any(|l| l.contains("(reverse-search)"))
 }
@@ -1229,9 +1248,12 @@ fn open_viewer(s: &mut Session) {
     s.wait_for("transcript viewer", viewer_open);
 }
 
+#[cfg(unix)]
 const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
+#[cfg(unix)]
 const FRAME_MARK: &[u8] = b"\x1b]7717;";
 
+#[cfg(unix)]
 fn split_arrow(s: &mut Session, stalls: &Stalls, resize: bool, rest: &[u8]) -> Option<String> {
     let esc_sent = Instant::now();
     s.send(ESC);
@@ -1261,6 +1283,7 @@ fn split_arrow(s: &mut Session, stalls: &Stalls, resize: bool, rest: &[u8]) -> O
     })
 }
 
+#[cfg(unix)]
 fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) -> Timing {
     let stalls = Stalls::watch();
     let mut s = launch(Setup::default());
@@ -1297,16 +1320,19 @@ fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) -> Timing {
     Timing::Kept
 }
 
+#[cfg(unix)]
 #[test]
 fn an_arrow_key_split_by_a_resize_does_not_end_search_or_close_the_viewer() {
     retry_stalled(3, || arrow_split_in_search_and_viewer(true, b"[A"));
 }
 
+#[cfg(unix)]
 #[test]
 fn an_arrow_key_split_without_a_resize_does_not_end_search_or_close_the_viewer() {
     retry_stalled(3, || arrow_split_in_search_and_viewer(false, b"[A"));
 }
 
+#[cfg(unix)]
 #[test]
 fn an_ss3_arrow_key_split_after_its_esc_does_not_end_search_or_close_the_viewer() {
     retry_stalled(3, || arrow_split_in_search_and_viewer(false, b"OA"));

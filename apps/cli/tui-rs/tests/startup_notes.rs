@@ -103,7 +103,10 @@ fn model_line_says_where_the_key_came_from_or_that_none_is_set() {
 fn an_unconfigured_start_gets_the_first_start_notice() {
     assert_eq!(
         startup::first_start_notice(Some(Path::new("/state"))),
-        "To start: /login signs in to Metask, or put your own provider key in /state/.env and restart.\nHow to: https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md"
+        format!(
+            "To start: /login signs in to Metask, or put your own provider key in {} and restart.\nHow to: https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md",
+            Path::new("/state").join(".env").display()
+        )
     );
     assert_eq!(
         startup::first_start_notice(None),

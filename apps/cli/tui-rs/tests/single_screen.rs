@@ -305,6 +305,7 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
     }
 }
 
+#[cfg(unix)]
 fn typed_around(s: &mut Session, bytes: &[u8]) -> &'static str {
     s.send(b"a");
     s.wait_for("draft a", |s| {
@@ -328,6 +329,7 @@ fn typed_around(s: &mut Session, bytes: &[u8]) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
     let outcome = typed_around(s, bytes);
     s.send(CTRL_C);
@@ -336,14 +338,17 @@ fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
     outcome
 }
 
+#[cfg(unix)]
 const ESC_CR_ATTEMPTS: usize = 5;
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq)]
 enum Arrival {
     OneRead,
     Split,
 }
 
+#[cfg(unix)]
 fn esc_cr_attempt() -> (Arrival, &'static str, Vec<String>) {
     let mut s = start("user hi\n", 80, 24);
     let from = s.raw.len();
@@ -365,6 +370,7 @@ fn esc_cr_attempt() -> (Arrival, &'static str, Vec<String>) {
     (arrival, outcome, keys)
 }
 
+#[cfg(unix)]
 fn esc_cr_in_one_read() -> (&'static str, Vec<Vec<String>>) {
     let mut splits = Vec::new();
     for _ in 0..ESC_CR_ATTEMPTS {
@@ -377,6 +383,7 @@ fn esc_cr_in_one_read() -> (&'static str, Vec<Vec<String>>) {
     panic!("the pty split ESC CR across two reads in all {ESC_CR_ATTEMPTS} attempts: {splits:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_shift_enter_bytes_written_straight_to_the_pty() {
     let mut s = start("user hi\n", 80, 24);
@@ -392,6 +399,7 @@ fn check5_shift_enter_bytes_written_straight_to_the_pty() {
     assert_eq!(xterm, "newline");
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_modify_other_keys_ctrl_letters_reach_the_tui() {
     let mut s = start("user hi\n", 80, 24);
@@ -409,11 +417,13 @@ fn check5_modify_other_keys_ctrl_letters_reach_the_tui() {
     s.wait_for("Ctrl+C cleared the draft", |s| s.draft_lines() == [""]);
 }
 
+#[cfg(unix)]
 struct Tmux {
     socket: String,
     tmpdir: std::path::PathBuf,
 }
 
+#[cfg(unix)]
 impl Drop for Tmux {
     fn drop(&mut self) {
         let _ = std::process::Command::new("tmux")
@@ -424,6 +434,7 @@ impl Drop for Tmux {
     }
 }
 
+#[cfg(unix)]
 fn tmux_outcomes(
     conf: &str,
     label: &str,
@@ -475,6 +486,7 @@ fn tmux_outcomes(
     Some(results)
 }
 
+#[cfg(unix)]
 fn tmux_draft(s: &Session) -> Vec<String> {
     let lines = s.lines();
     let is_rule = |l: &String| !l.is_empty() && l.chars().all(|c| c == '─');
@@ -492,6 +504,7 @@ fn tmux_draft(s: &Session) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn tmux_shift_enter(s: &mut Session, bytes: &[u8]) -> &'static str {
     s.send(b"a");
     s.wait_for("draft a", |s| {
@@ -524,6 +537,7 @@ fn tmux_shift_enter(s: &mut Session, bytes: &[u8]) -> &'static str {
     outcome
 }
 
+#[cfg(unix)]
 fn tmux_case(i: usize, name: &str, conf: &str, prefix: &str) {
     let Some(outcomes) = tmux_outcomes(conf, &format!("c{i}"), prefix) else {
         println!("tmux not found; skipped");
@@ -537,19 +551,24 @@ fn tmux_case(i: usize, name: &str, conf: &str, prefix: &str) {
     assert!(outcomes.contains(&("ESC CR", "newline")), "{line}");
 }
 
+#[cfg(unix)]
 const REQUEST_MOK: &str = "printf '\\033[>4;1m'; ";
+#[cfg(unix)]
 const EK_ON_CSIU: &str = "set -g extended-keys on\nset -g extended-keys-format csi-u\n";
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_default() {
     tmux_case(0, "default", "", "");
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_extended_keys_on_csi_u() {
     tmux_case(1, "on + csi-u", EK_ON_CSIU, "");
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_extended_keys_always_csi_u() {
     tmux_case(
@@ -560,6 +579,7 @@ fn check5_tmux_extended_keys_always_csi_u() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_csi_u_with_modify_other_keys_request() {
     tmux_case(
@@ -570,6 +590,7 @@ fn check5_tmux_csi_u_with_modify_other_keys_request() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_xterm_format_when_the_tui_asks_for_modified_keys() {
     let Some(outcomes) = tmux_outcomes("set -g extended-keys on\n", "c5", "") else {
@@ -587,6 +608,7 @@ fn check5_tmux_xterm_format_when_the_tui_asks_for_modified_keys() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_xterm_format_with_modify_other_keys_request() {
     tmux_case(
@@ -600,7 +622,7 @@ fn check5_tmux_xterm_format_with_modify_other_keys_request() {
 #[test]
 fn check7_multiline_paste_arrives_in_one_piece() {
     let mut s = start("user hi\n", 80, 24);
-    s.send(b"\x1b[200~line one\nline two\nline three\x1b[201~");
+    s.send(&bracketed_paste("line one\nline two\nline three"));
     s.wait_for("bracketed paste", |s| s.draft_lines().len() == 3);
     assert_eq!(s.draft_lines(), ["line one", "line two", "line three"]);
     assert!(
@@ -612,7 +634,7 @@ fn check7_multiline_paste_arrives_in_one_piece() {
     s.wait_for("cleared", |s| s.draft_lines() == [""]);
     s.settle(Duration::from_millis(50));
 
-    s.send(b"burst alpha\rburst beta\rburst gamma");
+    s.send(&burst("burst alpha\rburst beta\rburst gamma"));
     s.wait_for("unbracketed burst", |s| s.draft_lines().len() == 3);
     s.settle(Duration::from_millis(100));
     assert_eq!(
@@ -639,7 +661,7 @@ fn check7_multiline_paste_arrives_in_one_piece() {
 #[test]
 fn check7_line_feeds_pasted_without_markers_stay_one_draft() {
     let mut s = start("user hi\n", 80, 24);
-    s.send(b"lf alpha\nlf beta\nlf gamma\n");
+    s.send(&burst("lf alpha\nlf beta\nlf gamma\n"));
     s.wait_for("unbracketed line feeds", |s| s.draft_lines().len() == 4);
     s.settle(Duration::from_millis(150));
     assert_eq!(s.draft_lines(), ["lf alpha", "lf beta", "lf gamma", ""]);
@@ -842,6 +864,7 @@ fn exit_restores_terminal_and_prints_transcript() {
     );
     assert!(!s.screen().hide_cursor(), "cursor left hidden");
     assert!(!s.screen().bracketed_paste(), "bracketed paste left on");
+    #[cfg(unix)]
     assert!(s.count(b"\x1b[<1u") >= 1, "kitty flags not popped");
     let text = s.screen().contents();
     assert!(text.contains("❯ 退出前的最后一句"), "{text}");
@@ -892,6 +915,7 @@ fn panic_restores_terminal() {
     }
 }
 
+#[cfg(unix)]
 fn banner_rows(s: &Session) -> (String, String) {
     let lines = s.lines();
     let bottom = lines
@@ -902,6 +926,7 @@ fn banner_rows(s: &Session) -> (String, String) {
     (lines[0].clone(), bottom)
 }
 
+#[cfg(unix)]
 fn assert_banner_whole(s: &Session) {
     let (top, bottom) = banner_rows(s);
     let width = s.cols as usize - 1;
@@ -921,6 +946,7 @@ fn assert_banner_whole(s: &Session) {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_resize_that_brings_no_event_still_lays_the_screen_out_again() {
     let Some(perl) = which("perl") else {
@@ -1271,10 +1297,7 @@ fn pasted_with(separator: &str, filler: usize) -> (Vec<String>, String) {
     let lines: Vec<String> = (0..80)
         .map(|i| format!("pasted line {i:02}{}", "x".repeat(filler)))
         .collect();
-    let mut bytes = b"\x1b[200~".to_vec();
-    bytes.extend_from_slice(lines.join(separator).as_bytes());
-    bytes.extend_from_slice(b"\x1b[201~");
-    s.send(&bytes);
+    s.send(&bracketed_paste(&lines.join(separator)));
     s.wait_for("the placeholder", |s| {
         s.draft_lines()
             .iter()

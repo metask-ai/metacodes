@@ -78,6 +78,7 @@ fn history_is_written_to_the_state_root_on_exit_and_read_back_on_start() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn legacy_key_sequences_edit_the_input_box() {
     let state = tempfile::tempdir().unwrap();
