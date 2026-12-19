@@ -142,7 +142,7 @@ impl TerminalEnv {
     }
 
     pub fn link_host(&self) -> Option<String> {
-        if self.windows || !self.ssh {
+        if !self.ssh {
             return None;
         }
         hostname().filter(|h| !h.is_empty() && h.len() <= 255)
@@ -199,7 +199,60 @@ fn hostname() -> Option<String> {
     String::from_utf8(buf[..end].to_vec()).ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn hostname() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::ComputerNameDnsHostname;
+    use windows_sys::Win32::System::SystemInformation::GetComputerNameExW;
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 {
+        return None;
+    }
+    String::from_utf16(buf.get(..len as usize)?).ok()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn hostname() -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn system_hostname() -> String {
+        let out = std::process::Command::new("hostname")
+            .output()
+            .expect("run hostname");
+        assert!(out.status.success(), "hostname: {}", out.status);
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn the_host_name_is_the_one_the_system_reports() {
+        assert_eq!(hostname(), Some(system_hostname()));
+    }
+
+    #[test]
+    fn an_ssh_session_on_windows_names_the_host_like_one_on_posix() {
+        for windows in [false, true] {
+            let env = TerminalEnv {
+                ssh: true,
+                windows,
+                ..TerminalEnv::default()
+            };
+            assert_eq!(
+                env.link_host(),
+                Some(system_hostname()),
+                "windows={windows}"
+            );
+            let local = TerminalEnv {
+                ssh: false,
+                windows,
+                ..TerminalEnv::default()
+            };
+            assert_eq!(local.link_host(), None, "windows={windows}");
+        }
+    }
 }
