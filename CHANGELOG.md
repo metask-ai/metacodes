@@ -214,6 +214,15 @@ status, compatibility boundaries, and entry points are defined by
   A provider with no OpenAI route, or a `--channel` or `--offer` that names
   its Messages route, stops with exit code 2 and the reason before any request
   is sent. Metask keeps its own rule.
+- **An explicit OpenAI protocol with no `--provider` is no longer ignored
+  either:** a start that names no provider (the model name picks the wire,
+  `--base-url` is the full endpoint) has no OpenAI route to move to. With
+  `--openai-protocol` or `METACODES_OPENAI_PROTOCOL` and a model name that
+  does not pick OpenAI, it now stops with exit code 2 before any request,
+  with the same line, naming the endpoint (`error: the OpenAI protocol
+  chat_completions … needs an OpenAI route, and <endpoint> has none: its
+  route speaks Anthropic Messages. …`). It used to send the turn to the
+  Messages or Gemini endpoint.
 - **`--response-format` on an Anthropic Messages route warns once instead of
   being dropped without a word:** Messages has no `response_format` field, so
   the request still goes without it, and the session says so in one warning
