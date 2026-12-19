@@ -2268,11 +2268,14 @@ metacodes-core.tool_result_artifact.FileSnapshot: struct
 metacodes-core.tool_result_artifact.FileSnapshot.sha256: [ID_HEX_BYTES]u8
 metacodes-core.tool_result_artifact.FileSnapshot.bytes: u64
 metacodes-core.tool_result_artifact.sealFileCopy: fn sealFileCopy(allocator: std.mem.Allocator, session_root: []const u8, source_path: []const u8, expected: FileSnapshot) !SealedSpool
+metacodes-core.tool_result_artifact.sealFileCopyAt: fn sealFileCopyAt(allocator: std.mem.Allocator, session_root: []const u8, source: pfs.FileRef, expected: FileSnapshot) !SealedSpool
 metacodes-core.tool_result_artifact.persist: fn persist(allocator: std.mem.Allocator, session_root: []const u8, bytes: []const u8) !Receipt
 metacodes-core.tool_result_artifact.persistFile: fn persistFile(allocator: std.mem.Allocator, session_root: []const u8, source_path: []const u8) !Receipt
 metacodes-core.tool_result_artifact.persistInspectedFile: fn persistInspectedFile( allocator: std.mem.Allocator, session_root: []const u8, source_path: []const u8, expected: FileSnapshot, ) !Receipt
 metacodes-core.tool_result_artifact.inspectFile: fn inspectFile(allocator: std.mem.Allocator, source_path: []const u8) !FileSnapshot
+metacodes-core.tool_result_artifact.inspectFileAt: fn inspectFileAt(source: pfs.FileRef) !FileSnapshot
 metacodes-core.tool_result_artifact.observeFileBytes: fn observeFileBytes(allocator: std.mem.Allocator, source_path: []const u8) !u64
+metacodes-core.tool_result_artifact.observeFileBytesAt: fn observeFileBytesAt(source: pfs.FileRef) !u64
 metacodes-core.tool_result_artifact.storageErrorCode: fn storageErrorCode(err: anyerror) []const u8
 metacodes-core.tool_result_artifact.SessionUsage: struct
 metacodes-core.tool_result_artifact.SessionUsage.used_bytes: u64
@@ -4185,7 +4188,10 @@ metacodes-core.job_registry.JobEntry.kind: JobKind = .plain
 metacodes-core.job_registry.JobEntry.watchdog: ?Watchdog = null
 metacodes-core.job_registry.JobEntry.stop_in_progress: bool = false
 metacodes-core.job_registry.JobEntry.supervision: Supervision = .unwatched
+metacodes-core.job_registry.JobEntry.spool_dir: pfs.DirRef
 metacodes-core.job_registry.JobEntry.idSlice: fn idSlice(self: *const JobEntry) []const u8
+metacodes-core.job_registry.JobEntry.stdoutSpool: fn stdoutSpool(self: *const JobEntry) pfs.FileRef
+metacodes-core.job_registry.JobEntry.stderrSpool: fn stderrSpool(self: *const JobEntry) pfs.FileRef
 metacodes-core.job_registry.JobExitEvent: struct
 metacodes-core.job_registry.JobExitEvent.id: [12]u8
 metacodes-core.job_registry.JobExitEvent.status: JobStatus
@@ -4203,11 +4209,14 @@ metacodes-core.job_registry.JobRegistry.allocator: std.mem.Allocator
 metacodes-core.job_registry.JobRegistry.jobs: std.ArrayList(JobEntry)
 metacodes-core.job_registry.JobRegistry.index: std.AutoHashMap([12]u8, usize)
 metacodes-core.job_registry.JobRegistry.base_dir: []const u8
+metacodes-core.job_registry.JobRegistry.base_origin: SpoolOrigin
+metacodes-core.job_registry.JobRegistry.spool_dir: pfs.PinnedDir
 metacodes-core.job_registry.JobRegistry.mu: sync.Mutex = .{}
 metacodes-core.job_registry.JobRegistry.sweeper: ?std.Thread = null
 metacodes-core.job_registry.JobRegistry.sweeper_quit: bool = false
 metacodes-core.job_registry.JobRegistry.sweeper_wake: sync.Condition = .{}
 metacodes-core.job_registry.JobRegistry.init: fn init(allocator: std.mem.Allocator) !JobRegistry
+metacodes-core.job_registry.JobRegistry.initIn: fn initIn(allocator: std.mem.Allocator, temp_dir: []const u8) !JobRegistry
 metacodes-core.job_registry.JobRegistry.deinit: fn deinit(self: *JobRegistry) void
 metacodes-core.job_registry.JobRegistry.releaseSpool: fn releaseSpool(self: *JobRegistry, id: []const u8) void
 metacodes-core.job_registry.JobRegistry.promoteToBackground: fn promoteToBackground(self: *JobRegistry, id: []const u8) void
@@ -4234,6 +4243,8 @@ metacodes-core.job_registry.JobRegistry.BackgroundView.ended_ms: ?util_time.Mill
 metacodes-core.job_registry.JobRegistry.BackgroundView.command_preview: []const u8
 metacodes-core.job_registry.JobRegistry.BackgroundView.stdout_path: ?[]const u8
 metacodes-core.job_registry.JobRegistry.BackgroundView.stderr_path: ?[]const u8
+metacodes-core.job_registry.JobRegistry.BackgroundView.stdout: ?pfs.FileRef
+metacodes-core.job_registry.JobRegistry.BackgroundView.stderr: ?pfs.FileRef
 metacodes-core.job_registry.JobRegistry.backgroundJobsForOwner: fn backgroundJobsForOwner(self: *JobRegistry, allocator: std.mem.Allocator, owner: SessionId) ![]BackgroundView
 metacodes-core.job_registry.JobRegistry.backgroundJobForOwner: fn backgroundJobForOwner(self: *JobRegistry, id: []const u8, owner: SessionId) ?BackgroundView
 metacodes-core.job_registry.JobRegistry.reapExited: fn reapExited(self: *JobRegistry) void
@@ -4264,6 +4275,8 @@ metacodes-core.job_registry.SpoolTail: struct
 metacodes-core.job_registry.SpoolTail.bytes: []u8
 metacodes-core.job_registry.SpoolTail.total: u64
 metacodes-core.job_registry.readSpoolTailAlloc: fn readSpoolTailAlloc(allocator: std.mem.Allocator, path: []const u8, max: usize) !SpoolTail
+metacodes-core.job_registry.readSpoolTailAt: fn readSpoolTailAt(allocator: std.mem.Allocator, spool: pfs.FileRef, max: usize) !SpoolTail
+metacodes-core.job_registry.testSwapSpoolDir: fn testSwapSpoolDir(allocator: std.mem.Allocator, base_dir: []const u8, decoy: []const u8) ![]u8
 metacodes-core.job_notification: file
 metacodes-core.job_notification.TASK_NOTIFICATION_TAG: const = "task-notification"
 metacodes-core.job_notification.render: fn render(allocator: std.mem.Allocator, events: []const JobExitEvent) ![]u8
@@ -4462,6 +4475,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.abortAllRunning: fn abortAllR
 metacodes-core.agent_job_registry.AgentJobRegistry.abortAllRunningForSession: fn abortAllRunningForSession(self: *AgentJobRegistry, session: SessionId) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.makeProvider: fn makeProvider(self: *AgentJobRegistry) !pf.OwnedProvider
 metacodes-core.agent_job_registry.AgentJobRegistry.makeProviderFor: fn makeProviderFor(self: *AgentJobRegistry, model_override: ?[]const u8) !pf.OwnedProvider
+metacodes-core.agent_job_registry.AgentJobRegistry.makeTeammateProvider: fn makeTeammateProvider(self: *AgentJobRegistry, model: ?[]const u8) !pf.OwnedProvider
 metacodes-core.agent_job_registry.AgentJobRegistry.providerFactory: fn providerFactory(self: *AgentJobRegistry) pf.Factory
 metacodes-core.agent_job_registry.AgentJobRegistry.registerForeground: fn registerForeground(self: *AgentJobRegistry, agent_type: []const u8, desc: []const u8, prompt: []const u8) ?*JobEntry
 metacodes-core.agent_job_registry.AgentJobRegistry.registerForegroundForSession: fn registerForegroundForSession( self: *AgentJobRegistry, agent_type: []const u8, desc: []const u8, prompt: []const u8, session: SessionId, ) ?*JobEntry
@@ -5434,6 +5448,7 @@ metacodes-core.swarm_context.SwarmContext.dialect: dialect_mod.DialectDeclaratio
 metacodes-core.swarm_context.SwarmContext.dialect_resolver: dialect_mod.Resolver = .builtin()
 metacodes-core.swarm_context.SwarmContext.limits: ?@import("model_limits.zig").ModelLimitsSource = null
 metacodes-core.swarm_context.SwarmContext.token_renewal: @import("client.zig").TokenRenewal = .{}
+metacodes-core.swarm_context.SwarmContext.agent_jobs: ?*AgentJobRegistry = null
 metacodes-core.swarm_context.SwarmContext.reapDeadProcessTeammates: fn reapDeadProcessTeammates(self: *SwarmContext) usize
 metacodes-core.swarm_context.SwarmContext.terminateProcessTeammates: fn terminateProcessTeammates(self: *SwarmContext, grace_ms: u64) void
 metacodes-core.swarm_context.SwarmContext.hasUntrackedProcessMember: fn hasUntrackedProcessMember(self: *SwarmContext) bool

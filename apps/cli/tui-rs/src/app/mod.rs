@@ -332,6 +332,7 @@ pub enum Event {
     },
     RunReverted {
         reverted: Option<String>,
+        notices: Vec<String>,
         context: Option<calls::ContextReading>,
     },
     KernelReply {
@@ -1438,7 +1439,18 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         }
         Event::OpenRouterStarted(result) => openrouter::started(state, result),
         Event::ModelSelected { commit, result } => model_selected(state, commit, result),
-        Event::RunReverted { reverted, context } => run_reverted(state, reverted, context),
+        Event::RunReverted {
+            reverted,
+            notices,
+            context,
+        } => {
+            for notice in &notices {
+                state
+                    .transcript
+                    .push(CellKind::Warning, &lines::inert(notice));
+            }
+            run_reverted(state, reverted, context)
+        }
         Event::AgentStopped { desc, result } => {
             let (kind, text) = match result {
                 Err(err) if !err.contains("already ended") => (
@@ -1689,7 +1701,9 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::Warning(text) => {
-            state.transcript.push(CellKind::Warning, &text);
+            state
+                .transcript
+                .push(CellKind::Warning, &lines::inert(&text));
             vec![Effect::Redraw]
         }
         KernelMsg::Script(action) => match action {
@@ -1887,6 +1901,11 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             } else {
                 return Vec::new();
             }
+        }
+        CoreEvent::Notification(n) => {
+            state
+                .transcript
+                .push(CellKind::Warning, &lines::inert(&n.message));
         }
         CoreEvent::AutoCompact(c) => {
             let text = if c.cause.starts_with("context_window_exceeded") {
@@ -3270,6 +3289,7 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if key.kind == KeyEventKind::Release {
         return Vec::new();
     }
+    let key = pasted_tab_as_text(state, key, now);
     let plain_char = matches!(key.code, KeyCode::Char(_))
         && !key
             .modifiers
@@ -3281,6 +3301,21 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     let mut fx = settle_burst(state, now);
     fx.extend(dispatch_key_inner(state, key, now));
     fx
+}
+
+fn pasted_tab_as_text(state: &UiState, key: KeyEvent, now: Instant) -> KeyEvent {
+    if key.code == KeyCode::Tab
+        && key.modifiers == KeyModifiers::NONE
+        && state.dialog.is_none()
+        && state.viewer.is_none()
+        && state.composer.burst_continues_at(now)
+    {
+        return KeyEvent {
+            code: KeyCode::Char('\t'),
+            ..key
+        };
+    }
+    key
 }
 
 fn settle_burst(state: &mut UiState, now: Instant) -> Vec<Effect> {

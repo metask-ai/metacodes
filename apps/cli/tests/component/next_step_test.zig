@@ -23,7 +23,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const model_select = @import("../helpers/model_select.zig");
 const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
@@ -310,7 +310,7 @@ test "the line names the provider a /model pick moved the session to" {
     const on_metask = (try app.nextStepFor(a, rejected, .interactive)) orelse return error.NoNextStep;
     try testing.expectEqualStrings("Your Metask sign-in is no longer valid. Sign in again: /login", on_metask);
 
-    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
+    try testing.expect(model_select.select(app.modelRoutes(), "relay-model") == .switched);
     const on_relay = (try app.nextStepFor(a, rejected, .interactive)) orelse return error.NoNextStep;
     try testing.expectEqualStrings(try std.fmt.allocPrint(
         a,

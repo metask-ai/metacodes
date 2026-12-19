@@ -113,4 +113,17 @@ zig:U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/compa
 zig:L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM's dialect, not the lead's Claude entry's	zig:L2 dialect: on the Metask gateway a child or teammate on glm-5.2 uses the Metask dialect, not GLM inference
 zig:terminal environment agrees across setup, keyboard, color and reflow	zig:detect: a multiplexer hides the terminal inside it, and LC_TERMINAL names iTerm2
 zig:SSH terminal signals reach the process consumers and screen never enables mouse reporting	zig:Env.fromProcess: the terminal signals an SSH session passes on reach detect
+zig:banner: every kind together names each command once	zig:problems: every kind is counted on its own
+zig:L2 OpenRouter: a sign-in's list downloads in the background; /model says so, and fills in with the filter kept (#572)	zig:L2 OpenRouter: a sign-in's list downloads in the background; the model routes say so, and offer its models once it arrives (#572)
+zig:L2 OpenRouter: a dropped connection is tried once more; failing again, /model says why and Ctrl+R fetches again (#572)	zig:L2 OpenRouter: a dropped connection is tried once more; failing again, the model routes say why and a retry fetches again (#572)
+zig:L2 OpenRouter: a refused key is not tried again, and /model says to sign in again, not Ctrl+R (#572)	zig:L2 OpenRouter: a refused key is not tried again, and the model routes offer no retry for it (#572)
+zig:L2: a picker-driven selection reaches the endpoint, path, and wire model it named	zig:L2: a route picked from the model routes snapshot reaches the endpoint, path, and wire model it named
+zig:L2: the TUI picker and a second client see one catalog and one selection	zig:L2: two clients of the model routes see one catalog and one selection
+zig:state .env: a provider whose two key names disagree stays listed, and a pick says why, not where a key goes (#488)	zig:state .env: a provider whose two key names disagree stays listed, and a pick fails naming why, with no setup (#488)
+zig:state .env: a pick whose key went away after the picker opened shows the provider's setup, not the bare error (#483)	zig:state .env: a pick whose key went away after the list was read answers with the provider's setup, not the bare error (#483)
+zig:state .env: a session that started without a key lists no provider, and /model points at /login and this install's .env (#488)	zig:state .env: a session that started without a key lists no provider, and the model routes point at this install's .env (#488)
+zig:REPL: the first request's system prompt names the command the REPL was run by, as the CLI's does	zig:a session's first request's system prompt names the command it was run by, as the CLI's does
+zig:L2 REPL a server added outside the working directories connects before the next turn	zig:L2 a server added outside the working directories connects before the next turn
+zig:L2 REPL a server removed from the configuration is reaped and the next turn is told	zig:L2 a server removed from the configuration is reaped and the next turn is told
+zig:L2 REPL a server that changes its tool list is announced on the next turn	zig:L2 a server that changes its tool list is announced on the next turn
 zig:Env.fromProcess reads METACODES_NO_KEYBOARD_ENHANCEMENT the way the REPL does	zig:Env.fromProcess takes METACODES_NO_KEYBOARD_ENHANCEMENT as set whatever its value

@@ -5,6 +5,8 @@ use std::io::IsTerminal;
 use std::io::Stdout;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -59,7 +61,7 @@ pub struct RunOptions {
 enum Incoming {
     Term(crossterm::event::Event, Instant),
     Kernel(KernelMsg),
-    Advance,
+    Advance(Arc<AtomicUsize>),
     InputClosed,
     Ending,
 }
@@ -1280,10 +1282,16 @@ enum Round {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handled {
+    Done,
+    Stepped,
+}
+
 trait Pump {
     fn now(&self) -> Instant;
     fn take(&mut self, queued: &mut VecDeque<Incoming>);
-    fn handle(&mut self, incoming: Incoming);
+    fn handle(&mut self, incoming: Incoming) -> Handled;
     fn quit(&self) -> bool;
     fn frame_ready(&self, now: Instant) -> bool;
     fn tick(&mut self);
@@ -1299,7 +1307,10 @@ fn pump_round(pump: &mut impl Pump, queued: &mut VecDeque<Incoming>, due: Instan
         if matches!(incoming, Incoming::InputClosed | Incoming::Ending) {
             return Round::Closed;
         }
-        pump.handle(incoming);
+        if pump.handle(incoming) == Handled::Stepped {
+            pump.take(queued);
+            continue;
+        }
         let now = pump.now();
         if now.saturating_duration_since(started) >= FRAME_WINDOW || pump.frame_ready(now) {
             break;
@@ -1337,20 +1348,21 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
         take_waiting(self.rx, queued);
     }
 
-    fn handle(&mut self, incoming: Incoming) {
+    fn handle(&mut self, incoming: Incoming) -> Handled {
         if let (Some(keys), Incoming::Term(crossterm::event::Event::Key(key), _)) =
             (self.keys.as_deref_mut(), &incoming)
             && key.kind == crossterm::event::KeyEventKind::Press
         {
             keys.push(key_mark(key));
         }
+        let steps = self.kernel.debug_steps();
         let (event, at) = match incoming {
             Incoming::Term(ev, read_at) => {
                 (translate(ev, crossterm::terminal::size), Some(read_at))
             }
             Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
-            Incoming::Advance => {
-                self.kernel.debug_advance();
+            Incoming::Advance(due) => {
+                advance_due(self.kernel, &due);
                 self.pending.dirty = true;
                 (None, None)
             }
@@ -1359,6 +1371,11 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
         if let Some(event) = event {
             let fx = dispatch(self.state, event, at.unwrap_or_else(Instant::now));
             apply_all(self.state, fx, self.kernel, self.pending);
+        }
+        if self.kernel.debug_steps() == steps {
+            Handled::Done
+        } else {
+            Handled::Stepped
         }
     }
 
@@ -1414,15 +1431,30 @@ fn take_waiting(rx: &mpsc::Receiver<Incoming>, queued: &mut VecDeque<Incoming>) 
     }
 }
 
-fn spawn_ticker(tx: mpsc::Sender<Incoming>, interval: Duration) {
+fn spawn_ticker(tx: mpsc::Sender<Incoming>, interval: Duration) -> thread::JoinHandle<()> {
+    let due = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
         loop {
             thread::sleep(interval);
-            if tx.send(Incoming::Advance).is_err() {
+            if due.fetch_add(1, Ordering::AcqRel) > 0 {
+                if Arc::strong_count(&due) == 1 {
+                    return;
+                }
+                continue;
+            }
+            if tx.send(Incoming::Advance(Arc::clone(&due))).is_err() {
                 return;
             }
         }
-    });
+    })
+}
+
+fn advance_due<K: Kernel + ?Sized>(kernel: &mut K, due: &AtomicUsize) {
+    for _ in 0..due.swap(0, Ordering::AcqRel) {
+        if !kernel.debug_advance() {
+            return;
+        }
+    }
 }
 
 fn write_stderr_from_thread(text: String) {
@@ -1454,6 +1486,7 @@ mod pump_tests {
     use crossterm::event::KeyModifiers;
 
     use super::FRAME_WINDOW;
+    use super::Handled;
     use super::Incoming;
     use super::Pump;
     use super::Round;
@@ -1471,6 +1504,7 @@ mod pump_tests {
         quit_on: Option<String>,
         quit_on_tick: bool,
         quit: bool,
+        steps_on: Option<(String, Vec<Incoming>)>,
         log: Vec<String>,
     }
 
@@ -1487,6 +1521,7 @@ mod pump_tests {
                 quit_on: None,
                 quit_on_tick: false,
                 quit: false,
+                steps_on: None,
                 log: Vec::new(),
             }
         }
@@ -1523,16 +1558,26 @@ mod pump_tests {
             queued.extend(self.waiting.drain(..));
         }
 
-        fn handle(&mut self, incoming: Incoming) {
+        fn handle(&mut self, incoming: Incoming) -> Handled {
             let name = name(&incoming);
             self.clock += self.cost;
             self.dirty_since.get_or_insert(self.clock);
             if self.quit_on.as_deref() == Some(name.as_str()) {
                 self.quit = true;
             }
-            self.log.push(name);
+            self.log.push(name.clone());
             if self.waiting.is_empty() {
                 self.waiting.extend(self.arrive_at_tick_check.drain(..));
+            }
+            match self.steps_on.take() {
+                Some((on, sent)) if on == name => {
+                    self.waiting.extend(sent);
+                    Handled::Stepped
+                }
+                other => {
+                    self.steps_on = other;
+                    Handled::Done
+                }
             }
         }
 
@@ -1601,8 +1646,8 @@ mod pump_tests {
                     queued.push_back(key('l'));
                 }
             }
-            fn handle(&mut self, incoming: Incoming) {
-                self.0.handle(incoming);
+            fn handle(&mut self, incoming: Incoming) -> Handled {
+                self.0.handle(incoming)
             }
             fn quit(&self) -> bool {
                 self.0.quit()
@@ -1621,6 +1666,30 @@ mod pump_tests {
         assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Open);
         assert_eq!(pump.0.log, ["chunk slow"]);
         assert!(matches!(queued.front(), Some(Incoming::Term(..))));
+    }
+
+    #[test]
+    fn a_kernel_step_is_drawn_together_with_what_it_sent() {
+        let mut pump = FakePump::new();
+        pump.clock += FRAME_WINDOW;
+        pump.steps_on = Some(("key s".into(), vec![chunk("stepped")]));
+        let due = pump.clock + Duration::from_secs(1);
+        let mut queued = VecDeque::from([key('s')]);
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Open);
+        assert_eq!(pump.log, ["key s", "chunk stepped"]);
+        assert!(queued.is_empty());
+    }
+
+    #[test]
+    fn a_chunk_that_arrives_without_a_step_is_handled_before_the_frame_it_makes_due() {
+        let mut pump = FakePump::new();
+        pump.clock += FRAME_WINDOW;
+        let due = pump.clock + Duration::from_secs(1);
+        let mut queued = VecDeque::from([chunk("last")]);
+        assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Open);
+        assert_eq!(pump.log, ["chunk last"]);
+        assert!(queued.is_empty());
+        assert!(pump.frame_ready(pump.now()));
     }
 
     #[test]
@@ -1661,5 +1730,94 @@ mod pump_tests {
         let mut queued = VecDeque::from([key('a'), Incoming::InputClosed, key('b')]);
         assert_eq!(pump_round(&mut pump, &mut queued, due), Round::Closed);
         assert_eq!(pump.log, ["key a"]);
+    }
+}
+
+#[cfg(test)]
+mod ticker_tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use super::Incoming;
+    use super::advance_due;
+    use super::spawn_ticker;
+    use super::take_waiting;
+    use crate::kernel::CoreEvent;
+    use crate::kernel::Kernel;
+    use crate::kernel::KernelMsg;
+    use crate::kernel::KernelSink;
+    use crate::kernel::fake::FakeKernel;
+    use crate::kernel::fake::Pace;
+    use crate::kernel::fake::Script;
+
+    #[test]
+    fn a_ticker_whose_advance_is_not_taken_queues_no_second_one() {
+        let (tx, rx) = mpsc::channel();
+        let _ticker = spawn_ticker(tx, Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(80));
+        let waiting = rx
+            .try_iter()
+            .filter(|m| matches!(m, Incoming::Advance { .. }))
+            .count();
+        assert_eq!(waiting, 1);
+    }
+
+    #[test]
+    fn the_waiting_advance_carries_every_tick_it_missed() {
+        let (tx, rx) = mpsc::channel();
+        let _ticker = spawn_ticker(tx, Duration::from_millis(1));
+        let Ok(Incoming::Advance(due)) = rx.recv_timeout(Duration::from_secs(5)) else {
+            panic!("no advance");
+        };
+        let gone = Instant::now() + Duration::from_secs(5);
+        while due.load(std::sync::atomic::Ordering::Acquire) < 20 && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(due.load(std::sync::atomic::Ordering::Acquire) >= 20);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_missed_steps_run_together_and_their_chunks_join() {
+        let (tx, rx) = mpsc::channel::<Incoming>();
+        let sink: KernelSink = Arc::new(move |msg| {
+            let _ = tx.send(Incoming::Kernel(msg));
+        });
+        let script = Script::parse("think one\nthink two\nthink three\nthink four\n").unwrap();
+        let mut kernel = FakeKernel::new(script, Pace::Manual, sink);
+        while rx.try_recv().is_ok() {}
+        advance_due(&mut kernel, &AtomicUsize::new(3));
+        assert_eq!(kernel.debug_steps(), 3);
+        let mut queued = VecDeque::new();
+        take_waiting(&rx, &mut queued);
+        let thinking: Vec<&str> = queued
+            .iter()
+            .filter_map(|q| match q {
+                Incoming::Kernel(KernelMsg::Event(CoreEvent::ThinkingChunk(text))) => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, ["onetwothree"]);
+    }
+
+    #[test]
+    fn the_ticker_ends_once_its_waiting_advance_is_dropped_unread() {
+        let (tx, rx) = mpsc::channel();
+        let ticker = spawn_ticker(tx, Duration::from_millis(1));
+        let first = rx.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(first, Ok(Incoming::Advance(_))));
+        drop(first);
+        drop(rx);
+        let gone = Instant::now() + Duration::from_secs(5);
+        while !ticker.is_finished() && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ticker.is_finished());
     }
 }

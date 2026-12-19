@@ -29,6 +29,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Debug, Clone)]
 pub enum Step {
     Text(String),
+    Usage(u64, String),
     Tool(String, Value),
     Tools(Vec<(String, Value)>),
     Json(String),
@@ -146,6 +147,9 @@ fn serve(
         };
         match step {
             Step::After(..) => {}
+            Step::Usage(input, text) => {
+                write_sse(&mut writer, &usage_text_events(index, input, &text));
+            }
             Step::Text(text) => {
                 if is_chat_completions {
                     write_sse(&mut writer, &openai_text_events(index, &text));
@@ -274,12 +278,16 @@ fn sse(events: &[(&str, Value)]) -> String {
 }
 
 fn start(index: usize) -> (&'static str, Value) {
+    start_with(index, 11)
+}
+
+fn start_with(index: usize, input_tokens: u64) -> (&'static str, Value) {
     (
         "message_start",
         json!({"type": "message_start", "message": {
             "id": format!("msg_{index}"), "type": "message", "role": "assistant",
             "model": "mock-model", "content": [], "stop_reason": null,
-            "stop_sequence": null, "usage": {"input_tokens": 11, "output_tokens": 1}}}),
+            "stop_sequence": null, "usage": {"input_tokens": input_tokens, "output_tokens": 1}}}),
     )
 }
 
@@ -304,6 +312,17 @@ fn finish(stop_reason: &str) -> Vec<(&'static str, Value)> {
         ),
         ("message_stop", json!({"type": "message_stop"})),
     ]
+}
+
+fn usage_text_events(index: usize, input_tokens: u64, text: &str) -> String {
+    let mut events = vec![start_with(index, input_tokens)];
+    events.extend(text_block(text));
+    events.push((
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": 0}),
+    ));
+    events.extend(finish("end_turn"));
+    sse(&events)
 }
 
 fn text_events(index: usize, text: &str) -> String {
@@ -451,6 +470,13 @@ pub fn channel_sink() -> (KernelSink, Inbox) {
 }
 
 impl Inbox {
+    pub fn drain(&mut self) -> &[KernelMsg] {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.seen.push(msg);
+        }
+        &self.seen
+    }
+
     pub fn wait_for<F: Fn(&KernelMsg) -> bool>(&mut self, pred: F) -> KernelMsg {
         let deadline = Instant::now() + TIMEOUT;
         loop {

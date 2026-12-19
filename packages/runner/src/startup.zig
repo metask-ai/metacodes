@@ -493,6 +493,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         std.debug.print("error: Metask exposes the OpenAI chat/completions route, not Responses API\n", .{});
         platform_term.exitProcess(2);
     }
+    routing.alignOpenAiEndpoint(&config, allocator);
 
     if (teammate_key) |key| {
         try applyMetaskWire(&config, allocator);

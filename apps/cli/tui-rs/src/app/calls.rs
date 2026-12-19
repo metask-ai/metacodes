@@ -84,6 +84,14 @@ impl Ask {
 }
 
 pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
+    if matches!(ask, Ask::GoalContinue)
+        && let Ok(crate::kernel::Wakeup::Pending(_)) = kernel.pending_wakeup()
+    {
+        return Event::KernelReply {
+            ask,
+            result: Err(super::goal::WAKEUP_HOLDS_LOOP.to_string()),
+        };
+    }
     if let Ask::Mode(Some(mode)) = &ask {
         let result = kernel
             .set_permission_mode(mode)
@@ -280,8 +288,13 @@ pub fn describe_context<K: Kernel + ?Sized>(kernel: &mut K) -> Option<ContextRea
 
 pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {
     let reverted = kernel.run_finished().then(|| bound_route(&*kernel));
+    let notices = kernel.take_notices();
     let context = describe_context(kernel);
-    Some(Event::RunReverted { reverted, context })
+    Some(Event::RunReverted {
+        reverted,
+        notices,
+        context,
+    })
 }
 
 pub fn scrub(text: &mut String) {
@@ -378,7 +391,6 @@ pub fn editable_messages(messages: &[SavedMessage]) -> String {
         if !is_user_prompt(m) {
             continue;
         }
-        listed += 1;
         let text = m
             .blocks
             .iter()
@@ -387,6 +399,10 @@ pub fn editable_messages(messages: &[SavedMessage]) -> String {
             .find(|t| !t.trim().is_empty())
             .unwrap_or("");
         let images = m.blocks.iter().filter(|b| b.kind == "image").count();
+        if text.is_empty() && images == 0 {
+            continue;
+        }
+        listed += 1;
         let body = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
         let first_line =
             body[..body.find('\n').unwrap_or(body.len())].trim_end_matches([' ', '\t', '\r']);
@@ -626,6 +642,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 state.start_generating();
                 vec![Effect::RedrawNow]
             }
+            Err(err) if err == super::goal::WAKEUP_HOLDS_LOOP => super::goal::held_by_wakeup(state),
             Err(_) => {
                 state.loop_remaining = None;
                 Vec::new()

@@ -371,6 +371,49 @@ fn uppercase_ctrl_letter_from_caps_lock_still_clears_the_draft() {
 }
 
 #[test]
+fn ctrl_i_completes_an_at_reference_like_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "@al");
+    press(&mut d.state, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    assert_eq!(d.state.composer.text(), "@alpha.txt");
+}
+
+#[test]
+fn an_i_typed_plain_or_with_alt_or_shift_is_never_taken_for_tab() {
+    use metacodes_tui::composer::normalize_key;
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::SUPER,
+    ] {
+        let key = KeyEvent::new(KeyCode::Char('i'), mods);
+        assert_eq!(normalize_key(key), key, "{mods:?}");
+    }
+    for mods in [
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ] {
+        let key = KeyEvent::new(KeyCode::Char('I'), mods);
+        assert_ne!(normalize_key(key).code, KeyCode::Tab, "{mods:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "@al");
+    press(&mut d.state, KeyCode::Char('i'), KeyModifiers::ALT);
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "@al");
+    press(&mut d.state, KeyCode::Char('i'), KeyModifiers::NONE);
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "@ali");
+}
+
+#[test]
 fn a_bracket_typed_plain_or_with_alt_or_shift_is_never_taken_for_esc() {
     use metacodes_tui::composer::normalize_key;
     for mods in [
