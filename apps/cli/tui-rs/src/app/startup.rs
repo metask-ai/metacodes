@@ -28,16 +28,34 @@ pub fn push_recovered_notice(state: &mut UiState, text: &str) {
     state.transcript.push(CellKind::Notice, text);
 }
 
-pub fn ignored_config_notice(state_root: &Path) -> Option<String> {
+pub fn ignored_config_notices(state_root: &Path) -> Vec<String> {
     let path = state_root.join("config.json");
-    let text = std::fs::read_to_string(&path).ok()?;
-    let root: serde_json::Value = serde_json::from_str(&text).ok()?;
-    root.as_object()?.contains_key("permission_mode").then(|| {
-        format!(
+    let Some(root) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(keys) = root.as_object() else {
+        return Vec::new();
+    };
+    let mut notices = Vec::new();
+    if keys.contains_key("permission_mode") {
+        notices.push(format!(
             "{}: permission_mode is ignored; set the start mode with --permission or permissions.defaultMode in .claude/settings.json",
             path.display()
-        )
-    })
+        ));
+    }
+    if let Some(theme) = keys.get("theme") {
+        let why = match theme.as_str() {
+            Some("mono" | "monochrome") => {
+                "to turn the colors off, start with --no-theme or set NO_COLOR=1"
+            }
+            _ => "the colors follow the terminal background",
+        };
+        notices.push(format!("{}: theme is ignored; {why}", path.display()));
+    }
+    notices
 }
 
 pub fn model_line(model: &str, origin: Option<&str>, bound: bool) -> String {

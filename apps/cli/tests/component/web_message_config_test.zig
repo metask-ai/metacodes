@@ -1357,6 +1357,45 @@ test "parity: /vim is no verb, so web/daemon answer it as unsupported and nothin
     try std.testing.expectEqualStrings(unsupported, lines[0]);
 }
 
+test "parity: web/daemon answer /theme as unsupported, as they answer /vim, and save no theme" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var host = try DefaultRunHost.open(fx.app, false);
+    defer host.close() catch unreachable;
+    const wb = &host.resources.backend;
+    const a = std.testing.allocator;
+
+    const session = host.abi.session;
+    try session.refresh();
+    const messages_before = session.message_count;
+    for ([_][]const u8{ "/theme light", "/theme" }) |line| {
+        const cursor = wb.journal.count();
+        var batch: cc.web_session.CommandBatch = .{};
+        defer batch.deinit(a);
+        cc.web_session.execAbiCommand(&host.abi, wb, a, line, &batch);
+        try std.testing.expect(!batch.run_planned);
+        try std.testing.expectEqual(@as(usize, 0), batch.inputs.items.len);
+
+        const lines = (try wb.journal.waitSince(a, cursor, 1)) orelse return error.NoJournal;
+        defer {
+            for (lines) |journal_line| a.free(journal_line);
+            a.free(lines);
+        }
+        const unsupported = try std.fmt.allocPrint(a, "{{\"v\":1,\"type\":\"command_result\",\"data\":{{\"command\":\"theme\",\"ok\":false,\"error_name\":\"CommandUnsupported\",\"message\":\"unsupported here: {s}\"}}}}", .{line});
+        defer a.free(unsupported);
+        try std.testing.expectEqual(@as(usize, 1), lines.len);
+        try std.testing.expectEqualStrings(unsupported, lines[0]);
+    }
+    try session.refresh();
+    try std.testing.expectEqual(messages_before, session.message_count);
+    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
+    if (fx.tmp.dir.readFileAlloc(std.testing.io, "config.json", a, .limited(1 << 16))) |config| {
+        defer a.free(config);
+        try std.testing.expect(std.mem.indexOf(u8, config, "theme") == null);
+    } else |err| try std.testing.expectEqual(error.FileNotFound, err);
+}
+
 test "L2 web ABI commands: edit rewinds the real history and a refused edit starts no run" {
     const a = std.testing.allocator;
     var fx: AppFixture = undefined;

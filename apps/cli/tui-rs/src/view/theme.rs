@@ -56,27 +56,6 @@ pub enum Variant {
     Monochrome,
 }
 
-impl Variant {
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "auto" => Some(Self::Auto),
-            "dark" => Some(Self::Dark),
-            "light" => Some(Self::Light),
-            "mono" | "monochrome" => Some(Self::Monochrome),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Dark => "dark",
-            Self::Light => "light",
-            Self::Monochrome => "monochrome",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Look {
     #[default]
@@ -113,14 +92,12 @@ impl Look {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Theme {
-    pub variant: Variant,
     pub look: Look,
 }
 
 impl Theme {
     pub fn new(variant: Variant, cap: ColorCapability) -> Self {
         Self {
-            variant,
             look: Look::select(variant, cap),
         }
     }
@@ -228,12 +205,6 @@ pub fn apply(buf: &mut Buffer, area: Rect, look: Look) {
     }
 }
 
-pub fn persisted_variant(state_root: &Path) -> Option<Variant> {
-    let text = std::fs::read_to_string(state_root.join("config.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    Variant::parse(value.get("theme")?.as_str()?)
-}
-
 pub fn persisted_startup_animation(state_root: &Path) -> Option<bool> {
     let text = std::fs::read_to_string(state_root.join("config.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -244,25 +215,6 @@ pub fn persisted_mouse(state_root: &Path) -> Option<bool> {
     let text = std::fs::read_to_string(state_root.join("config.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value.get("mouse")?.as_bool()
-}
-
-pub fn save_variant(state_root: &Path, variant: Variant) -> std::io::Result<()> {
-    std::fs::create_dir_all(state_root)?;
-    let path = state_root.join("config.json");
-    let mut value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
-    let name = match variant {
-        Variant::Monochrome => "mono",
-        other => other.name(),
-    };
-    value["theme"] = serde_json::Value::String(name.to_string());
-    let text = serde_json::to_string_pretty(&value).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, format!("{text}\n"))?;
-    std::fs::rename(&tmp, &path)
 }
 
 pub fn is_light(r: u8, g: u8, b: u8) -> bool {
