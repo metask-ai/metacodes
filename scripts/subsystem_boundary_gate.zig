@@ -32,8 +32,8 @@
 //! baseline does not name. The baseline may only shrink: an entry whose edge
 //! is gone fails too, and no file under `packages/coding/src/core/` may have one at all.
 //!
-//! The last rule is a ratchet for #445: `serve` and `--web` are to become
-//! transports over `packages/session/src/core/session_host.zig`, so no file under `apps/cli/src/daemon/`
+//! The last rule is a ratchet for #445: `serve` is to become a
+//! transport over `packages/session/src/core/session_host.zig`, so no file under `apps/cli/src/daemon/`
 //! or `apps/cli/src/web/` may drive the kernel by importing `packages/coding/src/core/agent_loop.zig`.
 //! `HOST_KERNEL`'s baseline is empty: both run through `HostedSession` now.
 //!
