@@ -871,7 +871,10 @@ fn open_search(s: &mut Session) {
     });
 }
 
-fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) {
+const EXIT_LIMIT: Duration = Duration::from_secs(4);
+
+fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) -> Timing {
+    let stalls = Stalls::watch();
     let mut s = launch(Setup::default());
     ready(&mut s);
     open(&mut s);
@@ -881,10 +884,11 @@ fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) 
         libc::kill(pid, signal);
     }
     let (_, died_of) = s.wait_end();
+    let took = sent.elapsed();
+    let stall = stalls.longest_since(sent);
     assert!(
-        sent.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        sent.elapsed()
+        took.saturating_sub(stall) < EXIT_LIMIT,
+        "{name} took {took:?} to end the process; the test process stalled for at most {stall:?} meanwhile"
     );
     assert_eq!(s.count(ALT_OFF), s.count(ALT_ON), "left the screen");
     assert!(!s.screen().alternate_screen(), "{}", s.dump());
@@ -898,13 +902,20 @@ fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) 
     assert!(cooked(&s), "terminal mode restored");
     let died_of = died_of.unwrap_or_default();
     assert!(died_of.contains(name), "ends like the signal: {died_of:?}");
+    if took < EXIT_LIMIT {
+        Timing::Kept
+    } else {
+        Timing::Stalled(format!(
+            "{name} took {took:?}, the test process stalled for {stall:?}"
+        ))
+    }
 }
 
 #[test]
 fn sigterm_and_sighup_while_help_the_viewer_or_search_is_open_restore_the_terminal() {
     for open in [open_help, open_transcript, open_search] {
-        signalled_with_open(open, libc::SIGTERM, "Terminated");
-        signalled_with_open(open, libc::SIGHUP, "Hangup");
+        retry_stalled(3, || signalled_with_open(open, libc::SIGTERM, "Terminated"));
+        retry_stalled(3, || signalled_with_open(open, libc::SIGHUP, "Hangup"));
     }
 }
 
