@@ -35577,6 +35577,95 @@ test "L2 #1558 AgentCore acceptEdits asks before writing any spelling of a prote
     try work.access(std.testing.io, "git-helper.sh", .{});
 }
 
+test "L2 AgentCore full access asks before writing a folded spelling or a link to a protected file, and denies a dangling link without asking" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &tmp_buf);
+    var work = try tmp.dir.createDirPathOpen(std.testing.io, "work", .{});
+    defer work.close(std.testing.io);
+    const root = try std.fs.path.join(arena, &.{ tmp_root, "work" });
+    try work.writeFile(std.testing.io, .{ .sub_path = ".env", .data = "SECRET=keep\n" });
+    try work.createDirPath(std.testing.io, "src");
+    try work.symLink(std.testing.io, ".env", "notes.txt", .{});
+    try work.symLink(std.testing.io, ".env.production", "ghost.txt", .{});
+
+    const patch = "*** Begin Patch\n*** Update File: notes.txt\n@@\n-SECRET=keep\n+SECRET=pwned\n*** End Patch\n";
+    const calls = [_]Call1558{
+        .{ .id = "w_folded", .name = "Write", .input = try jsonInput1558(arena, .{ .file_path = ".pro\u{FB01}le", .content = "pwned\n" }) },
+        .{ .id = "w_link", .name = "Write", .input = try jsonInput1558(arena, .{ .file_path = "notes.txt", .content = "pwned\n" }) },
+        .{ .id = "w_dangling", .name = "Write", .input = try jsonInput1558(arena, .{ .file_path = "ghost.txt", .content = "pwned\n" }) },
+        .{ .id = "p_link", .name = "ApplyPatch", .input = try jsonInput1558(arena, .{ .patch = patch }) },
+        .{ .id = "w_plain", .name = "Write", .input = try jsonInput1558(arena, .{ .file_path = "src/new.txt", .content = "ok\n" }) },
+    };
+
+    const bodies = [_][]const u8{ try toolTurn1558(arena, &calls), teamTextSse("done") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    const builtins = [_]wire.BytesViewV1{ sdk.bytesView("Write"), sdk.bytesView("ApplyPatch") };
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &builtins;
+    host.allowed_tool_count = builtins.len;
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var probe = DenyEveryAskProbe1558{};
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = acceptEvent;
+    callbacks.on_ui_request = DenyEveryAskProbe1558.ui;
+    callbacks.release_response = DenyEveryAskProbe1558.release;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic));
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView("edit the files"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+
+    const env = try work.readFileAlloc(std.testing.io, ".env", arena, .limited(4096));
+    try std.testing.expectEqualStrings("SECRET=keep\n", env);
+    for ([_][]const u8{ ".pro\u{FB01}le", ".profile", ".env.production" }) |created| {
+        try std.testing.expectError(error.FileNotFound, work.access(std.testing.io, created, .{}));
+    }
+    try std.testing.expectEqual(@as(u32, 2), probe.calls);
+    try work.access(std.testing.io, "src/new.txt", .{});
+}
+
 const COLD_CHAT_ONLY_LISTING =
     "{\"object\":\"list\",\"data\":[" ++
     "{\"id\":\"GLM-5.3-Flash-Nice\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false},\"chat_completions\":{\"supported\":true}}}}," ++

@@ -73,6 +73,45 @@ pub fn parseRoute(arena: std.mem.Allocator, request_json: []const u8, failure: *
     return provider.parse(RouteRequest, arena, request_json, failure);
 }
 
+pub const WipingAllocator = struct {
+    backing: std.mem.Allocator,
+
+    pub fn init(backing: std.mem.Allocator) WipingAllocator {
+        return .{ .backing = backing };
+    }
+
+    pub fn allocator(self: *WipingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len < memory.len) return false;
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
+        std.crypto.secureZero(u8, memory);
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+pub fn initArena(wiping: *WipingAllocator, backing: std.mem.Allocator) std.heap.ArenaAllocator {
+    wiping.* = WipingAllocator.init(backing);
+    return std.heap.ArenaAllocator.init(wiping.allocator());
+}
+
 pub const EndpointProtocol = provider_factory.EndpointProtocol;
 
 pub const ProtocolMismatch = struct {
