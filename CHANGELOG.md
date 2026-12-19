@@ -73,6 +73,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`metacodes-tui` no longer defaults `/login` to "Keep this sign-in" or
+  prints "Sign in to Metask: /login" when a Metask sign-in has no model chosen
+  yet:** in that state (`MetaskModelUnchosen`, when no default DeepSeek model
+  or model list is available at start), `/login` opens with "Choose a model"
+  selected instead of "Keep this sign-in", and Enter opens the stored-session
+  model chooser. The unbound reminder, banner/status line, and refusal text
+  direct the user to `/model` instead of asking them to sign in again. Once a
+  model is chosen, `/login` keeps "Keep this sign-in" selected as before
+  ([#1620](https://github.com/metask-ai/metacodes/issues/1620)).
+
 - **`install.sh` no longer installs into `/.local` when `HOME` is empty, and
   no longer stops with `HOME: unbound variable` when it is unset:** an empty
   `HOME` made the default prefix `/.local/opt/metacodes` and the launcher
