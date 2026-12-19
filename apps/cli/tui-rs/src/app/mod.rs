@@ -1271,8 +1271,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 }
                 let mut fx = settle_burst(state, now);
                 match stored {
-                    Some(placeholder) => state.composer.handle_placeholder(placeholder, now),
-                    None => state.composer.handle_paste(text, now),
+                    Some(placeholder) => {
+                        composer_step(state, |c| c.handle_placeholder(placeholder, now))
+                    }
+                    None => composer_step(state, |c| c.handle_paste(text, now)),
                 }
                 state.menu_sel = 0;
                 fx.push(Effect::Redraw);
@@ -1349,7 +1351,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 fx.push(Effect::TakeDue);
             }
             fx.extend(mcp::tick(state, now));
-            match state.composer.flush_paste_burst_if_due(now) {
+            match composer_step(state, |c| c.flush_paste_burst_if_due(now)) {
                 Flushed::Idle => {}
                 Flushed::Changed => {
                     state.menu_sel = 0;
@@ -3317,13 +3319,23 @@ fn pasted_tab_as_text(state: &UiState, key: KeyEvent, now: Instant) -> KeyEvent 
     key
 }
 
+fn composer_step<T>(state: &mut UiState, step: impl FnOnce(&mut Composer) -> T) -> T {
+    state
+        .composer
+        .fold_large_bursts_into(state.state_root.as_deref());
+    let out = step(&mut state.composer);
+    let folded = state.composer.take_folded();
+    state.session_pastes.extend(folded);
+    out
+}
+
 fn settle_burst(state: &mut UiState, now: Instant) -> Vec<Effect> {
     let before = state.composer.text().len();
-    let fx = match state.composer.flush_paste_burst_if_due(now) {
+    let fx = match composer_step(state, |c| c.flush_paste_burst_if_due(now)) {
         Flushed::Submitted(text) => submit_composed(state, text),
         Flushed::Idle | Flushed::Changed => Vec::new(),
     };
-    state.composer.flush_burst(now);
+    composer_step(state, |c| c.flush_burst(now));
     if state.composer.text().len() != before {
         state.menu_sel = 0;
     }
@@ -3630,7 +3642,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     if plain && matches!(key.code, KeyCode::Char(_)) {
         state.paste_hint = false;
     }
-    let action = state.composer.handle_key(key, now);
+    let action = composer_step(state, |c| c.handle_key(key, now));
     if let Some(shell) = state.composer.take_mode_restored() {
         state.shell_mode = shell;
     }

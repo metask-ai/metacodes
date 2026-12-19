@@ -71,6 +71,21 @@ status, compatibility boundaries, and entry points are defined by
   footer under a multi-line draft moved one column too far. On Windows the
   TUI now counts `⏎` as two columns wherever it lays out these hints; the
   sign itself is unchanged, and other platforms keep one column.
+- **A paste that ends in a line break no longer sends the draft on
+  Windows:** Windows delivers a paste to `metacodes-tui` as key presses,
+  so the line breaks arrive as Enter. When the paste reached the TUI with
+  a short pause inside it, the Enter after its last line sent the draft.
+  An Enter within a paste now always adds a line, and so does the Enter
+  after a paste too long to have been typed. An Enter you type still
+  sends the message, and so does an Enter right after a short one-line
+  burst such as an input-method commit.
+- **Large pastes fold into `[Pasted text #N +M lines]` on Windows too:**
+  a paste of more than three lines or 1600 bytes that arrives as key
+  presses, as every paste does on Windows, is now stored under the state
+  directory's `pastes/` and shown as one placeholder, as a bracketed paste
+  is on macOS and Linux, with the same limits; the model still receives
+  the whole text. Its last line break stays inside the paste, so the
+  placeholder is never split and nothing is sent.
 - **`metacodes-tui` takes Ctrl+I as Tab in terminals that report keys with
   the Kitty keyboard protocol or xterm's modified-key form:** there Ctrl+I
   arrives as `CSI 105;5u` or `CSI 27;5;105~` and did nothing, so `@R` with

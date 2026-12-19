@@ -129,3 +129,50 @@ fn a_newline_notice_that_fills_the_row_keeps_its_last_letter() {
         .collect();
     assert_eq!(words, [want], "{}", s.dump());
 }
+
+fn pasted_records(text: &str) -> Vec<u8> {
+    let records: Vec<String> = text
+        .chars()
+        .flat_map(|c| {
+            let (vk, scan, unit) = match c {
+                '\r' | '\n' => (13, 28, 13),
+                _ => (0, 0, c as u32),
+            };
+            [1, 0].map(|down| format!("{vk};{scan};{unit};{down};0;1"))
+        })
+        .collect();
+    let records: Vec<&str> = records.iter().map(String::as_str).collect();
+    key_records(&records)
+}
+
+#[test]
+fn a_paste_of_key_records_ending_in_a_line_break_folds_and_sends_nothing() {
+    let (mut spec, dir) = Spawn::demo("await-input\nassistant hello\nend\n", 100, 30);
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    spec.args.push("--state-dir".into());
+    spec.args.push(state.to_string_lossy().into_owned());
+    let mut s = Session::start(spec, dir);
+    assert!(
+        s.try_wait_for(FIRST_FRAME, |s| s.draft_lines() == [""]),
+        "no input box\n{}",
+        s.dump()
+    );
+    s.send(&pasted_records("lf alpha\rlf beta\rlf gamma\r"));
+    s.wait_for("the folded paste", |s| {
+        s.draft_lines() == ["[Pasted text #1 +3 lines]"]
+    });
+    s.settle(TYPING_PAUSE);
+    assert_eq!(s.draft_lines(), ["[Pasted text #1 +3 lines]"]);
+    assert_eq!(sent_messages(&s), Vec::<String>::new(), "{}", s.dump());
+    let stored = s.dir.path().join("state").join("pastes").join("1.txt");
+    assert_eq!(
+        std::fs::read_to_string(stored).unwrap(),
+        "lf alpha\nlf beta\nlf gamma\n"
+    );
+
+    s.send(&key_records(&PLAIN_ENTER));
+    s.wait_for("the message is sent", |s| {
+        sent_messages(s) == ["❯ [Pasted text #1 +3 lines]"]
+    });
+}
