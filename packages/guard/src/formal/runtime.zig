@@ -212,24 +212,42 @@ pub const Invocation = struct {
     }
 };
 
-var env_path_mutex: sync.Mutex = .{};
-var env_path_utf8: if (builtin.os.tag == .windows) [std.fs.max_path_bytes]u8 else void = undefined;
+const EnvPathCache = struct {
+    mutex: sync.Mutex = .{},
+    last: ?[]const u8 = null,
+
+    fn intern(self: *EnvPathCache, allocator: std.mem.Allocator, value: []const u8) error{OutOfMemory}![]const u8 {
+        _ = self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.last) |cached| {
+            if (std.mem.eql(u8, cached, value)) return cached;
+        }
+        const owned = try allocator.dupe(u8, value);
+        self.last = owned;
+        return owned;
+    }
+};
+
+var env_path_cache: if (builtin.os.tag == .windows) EnvPathCache else void = if (builtin.os.tag == .windows) .{} else {};
 
 pub fn loadConfigFromEnv() ConfigLoad {
-    const path_opt = if (builtin.os.tag == .windows) blk: {
-        _ = env_path_mutex.lock();
-        defer env_path_mutex.unlock();
-        break :blk test_paths.formalKernelPathEnv(&env_path_utf8);
-    } else test_paths.formalKernelPathEnv(&.{});
+    var stack_buf: if (builtin.os.tag == .windows) [std.fs.max_path_bytes]u8 else void = undefined;
+    const raw_path = if (builtin.os.tag == .windows)
+        test_paths.formalKernelPathEnv(&stack_buf)
+    else
+        test_paths.formalKernelPathEnv(&.{});
     const raw_hash = std.c.getenv("METACODES_FORMAL_KERNEL_SHA256");
-    if (path_opt == null and raw_hash == null) return .missing;
-    if (path_opt == null or raw_hash == null) return .invalid;
-    const path = path_opt.?;
+    if (raw_path == null and raw_hash == null) return .missing;
+    if (raw_path == null or raw_hash == null) return .invalid;
     const hash = std.mem.span(raw_hash.?);
-    if (!std.fs.path.isAbsolute(path) or path.len == 0) return .invalid;
+    if (!std.fs.path.isAbsolute(raw_path.?) or raw_path.?.len == 0) return .invalid;
     const expected = parseLowerHex64(hash) orelse return .invalid;
 
     const timeout_ms = timeoutMsFromEnv() orelse return .invalid;
+    const path = if (builtin.os.tag == .windows)
+        env_path_cache.intern(std.heap.page_allocator, raw_path.?) catch return .invalid
+    else
+        raw_path.?;
     return .{ .configured = .{
         .checker_path = path,
         .expected_sha256 = expected,
@@ -303,6 +321,53 @@ test "formal Kernel loadConfig treats an empty path variable as unset" {
     try std.testing.expectEqual(ConfigLoad.missing, loadConfig());
     try test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     try std.testing.expectEqual(ConfigLoad.invalid, loadConfigFromEnv());
+}
+
+test "formal Kernel EnvPathCache keeps prior slices immutable across updates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cache: EnvPathCache = .{};
+    const first = try cache.intern(arena.allocator(), "/first-formal-kernel");
+    const same = try cache.intern(arena.allocator(), "/first-formal-kernel");
+    try std.testing.expectEqual(first.ptr, same.ptr);
+    const second = try cache.intern(arena.allocator(), "/second-formal-kernel");
+    try std.testing.expectEqualStrings("/first-formal-kernel", first);
+    try std.testing.expectEqualStrings("/second-formal-kernel", second);
+    try std.testing.expect(first.ptr != second.ptr);
+}
+
+test "formal Kernel loadConfigFromEnv preserves prior slice across repeated calls" {
+    test_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
+    test_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
+    test_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+    defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
+    defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
+    defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+    const first_path = if (builtin.os.tag == .windows) "C:\\formal-kernel-one" else "/tmp/formal-kernel-one";
+    const second_path = if (builtin.os.tag == .windows) "C:\\formal-kernel-two" else "/tmp/formal-kernel-two-longer";
+    try test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", first_path);
+    try test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    const first = switch (loadConfigFromEnv()) {
+        .configured => |cfg| cfg.checker_path,
+        else => return error.TestUnexpectedResult,
+    };
+    const same = switch (loadConfigFromEnv()) {
+        .configured => |cfg| cfg.checker_path,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings(first_path, first);
+    try std.testing.expectEqualStrings(first_path, same);
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectEqual(first.ptr, same.ptr);
+        try test_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", second_path);
+        const second = switch (loadConfigFromEnv()) {
+            .configured => |cfg| cfg.checker_path,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqualStrings(first_path, first);
+        try std.testing.expectEqualStrings(second_path, second);
+        try std.testing.expect(first.ptr != second.ptr);
+    }
 }
 
 pub fn invoke(
