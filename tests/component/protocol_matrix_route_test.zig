@@ -190,7 +190,10 @@ fn evaluate(arena: std.mem.Allocator, row: Row, run: Run, gw: *gateway.ProtocolG
         }
     }
     if (expect.stdout) |text| if (std.mem.indexOf(u8, run.stdout, text) == null) return try std.fmt.allocPrint(arena, "stdout lacks `{s}`", .{text});
-    if (expect.stderr) |text| if (std.mem.indexOf(u8, run.stderr, text) == null) return try std.fmt.allocPrint(arena, "stderr lacks `{s}`", .{text});
+    if (expect.stderr) |raw| {
+        const text = try withOrigin(arena, raw, try gw.origin(arena));
+        if (std.mem.indexOf(u8, run.stderr, text) == null) return try std.fmt.allocPrint(arena, "stderr lacks `{s}`", .{text});
+    }
     if (expect.stderr_absent) |text| if (std.mem.indexOf(u8, run.stderr, text) != null) return try std.fmt.allocPrint(arena, "stderr carries `{s}`", .{text});
     for (SECRETS) |secret| {
         if (std.mem.indexOf(u8, run.stdout, secret) != null or std.mem.indexOf(u8, run.stderr, secret) != null)
