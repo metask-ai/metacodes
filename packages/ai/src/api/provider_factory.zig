@@ -41,23 +41,35 @@ pub const OwnedRoute = struct {
     web_search_model: ?[]u8,
     web_search_source: types.WebSearchRoute.Source = .same_offer,
     web_search_secret: ?[]u8 = null,
+    auth_scheme: ?auth_header_mod.AuthScheme = null,
 
-    fn copy(a: std.mem.Allocator, secret: []const u8, model: []const u8, base_url: ?[]const u8, web_search: ?types.WebSearchRoute) !OwnedRoute {
+    fn copy(
+        a: std.mem.Allocator,
+        secret: []const u8,
+        model: []const u8,
+        base_url: ?[]const u8,
+        auth_scheme: ?auth_header_mod.AuthScheme,
+        web_search: ?types.WebSearchRoute,
+    ) !OwnedRoute {
         const secret_owned = try a.dupe(u8, secret);
         errdefer secure.free(a, secret_owned);
         const model_owned = try a.dupe(u8, model);
         errdefer a.free(model_owned);
         const url_owned: ?[]u8 = if (base_url) |url| try a.dupe(u8, url) else null;
         errdefer if (url_owned) |url| a.free(url);
+        const scheme_owned = try dupeAuthScheme(a, auth_scheme);
+        errdefer freeAuthScheme(a, scheme_owned);
         const search_url: ?[]u8 = if (web_search) |route| try a.dupe(u8, route.url) else null;
         errdefer if (search_url) |url| a.free(url);
         const search_model: ?[]u8 = if (web_search) |route| try a.dupe(u8, route.model) else null;
         errdefer if (search_model) |name| a.free(name);
         const search_secret: ?[]u8 = if (backendKey(web_search)) |bytes| try a.dupe(u8, bytes) else null;
         errdefer if (search_secret) |bytes| secure.free(a, bytes);
+        const search_scheme = try dupeAuthScheme(a, backendAuthScheme(web_search));
+        errdefer freeAuthScheme(a, search_scheme);
         const source: types.WebSearchRoute.Source = if (web_search) |route| switch (route.source) {
             .same_offer => .same_offer,
-            .backend => |backend| .{ .backend = .{ .api_key = search_secret, .auth_scheme = backend.auth_scheme, .follows_model = backend.follows_model } },
+            .backend => |backend| .{ .backend = .{ .api_key = search_secret, .auth_scheme = search_scheme, .follows_model = backend.follows_model } },
         } else .same_offer;
         return .{
             .secret = secret_owned,
@@ -67,6 +79,7 @@ pub const OwnedRoute = struct {
             .web_search_model = search_model,
             .web_search_source = source,
             .web_search_secret = search_secret,
+            .auth_scheme = scheme_owned,
         };
     }
 
@@ -75,6 +88,14 @@ pub const OwnedRoute = struct {
         return switch (route.source) {
             .same_offer => null,
             .backend => |backend| backend.api_key,
+        };
+    }
+
+    fn backendAuthScheme(web_search: ?types.WebSearchRoute) ?auth_header_mod.AuthScheme {
+        const route = web_search orelse return null;
+        return switch (route.source) {
+            .same_offer => null,
+            .backend => |backend| backend.auth_scheme,
         };
     }
 
@@ -90,11 +111,44 @@ pub const OwnedRoute = struct {
         secure.free(a, self.secret);
         a.free(self.model);
         if (self.base_url) |url| a.free(url);
+        freeAuthScheme(a, self.auth_scheme);
         if (self.web_search_url) |url| a.free(url);
         if (self.web_search_model) |name| a.free(name);
         if (self.web_search_secret) |bytes| secure.free(a, bytes);
+        switch (self.web_search_source) {
+            .same_offer => {},
+            .backend => |backend| freeAuthScheme(a, backend.auth_scheme),
+        }
     }
 };
+
+fn dupeAuthScheme(a: std.mem.Allocator, scheme: ?auth_header_mod.AuthScheme) error{OutOfMemory}!?auth_header_mod.AuthScheme {
+    const value = scheme orelse return null;
+    return switch (value) {
+        .bearer => .bearer,
+        .api_key_header => |name| .{ .api_key_header = try a.dupe(u8, name) },
+        .signed_adapter => |name| .{ .signed_adapter = try a.dupe(u8, name) },
+        .custom_header => |custom| blk: {
+            const name = try a.dupe(u8, custom.name);
+            errdefer a.free(name);
+            break :blk .{ .custom_header = .{
+                .name = name,
+                .value_prefix = try a.dupe(u8, custom.value_prefix),
+            } };
+        },
+    };
+}
+
+fn freeAuthScheme(a: std.mem.Allocator, scheme: ?auth_header_mod.AuthScheme) void {
+    switch (scheme orelse return) {
+        .bearer => {},
+        .api_key_header, .signed_adapter => |name| a.free(name),
+        .custom_header => |custom| {
+            a.free(custom.name);
+            a.free(custom.value_prefix);
+        },
+    }
+}
 
 pub const OwnedProvider = struct {
     io: *std.Io.Threaded,
@@ -280,13 +334,14 @@ pub fn makeProviderOwningRouteFor(
         .fixed => |bytes| bytes,
         .replaceable => "",
     };
-    const route = try OwnedRoute.copy(a, secret, model, base_url, options.web_search);
+    const route = try OwnedRoute.copy(a, secret, model, base_url, options.auth_scheme, options.web_search);
     errdefer route.deinit(a);
     const routed: credential_mod.Credential = switch (credential) {
         .fixed => .{ .fixed = route.secret },
         .replaceable => |cell| .{ .replaceable = cell },
     };
     var routed_options = options;
+    routed_options.auth_scheme = route.auth_scheme;
     routed_options.web_search = route.webSearch();
     var owned = try makeProviderWithOptions(a, kind, routed, route.model, route.base_url, openai_protocol, dialect_resolver, routed_options);
     owned.route = route;
@@ -731,6 +786,91 @@ test "a provider owning its route keeps its own copy of the search backend's key
     defer a.free(header.value);
     try std.testing.expectEqualStrings("Bearer sk-search-owned", header.value);
     try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", search.base_url);
+}
+
+test "a provider owning its route keeps its own copies of main and search backend auth schemes" {
+    const a = std.testing.allocator;
+    inline for (.{ types.ProviderKind.anthropic, types.ProviderKind.openai, types.ProviderKind.bedrock }) |kind| {
+        const header_name = try a.dupe(u8, "x-route-key");
+        const search_name = try a.dupe(u8, "x-search-key");
+        const search_prefix = try a.dupe(u8, "Token ");
+        var owned = try makeProviderOwningRoute(a, kind, "sk-route", "route-model", null, .chat_completions, .builtin(), .{
+            .auth_scheme = .{ .api_key_header = header_name },
+            .web_search = .{
+                .url = "http://127.0.0.1:9/v1/messages",
+                .model = "search-model",
+                .source = .{ .backend = .{
+                    .api_key = "sk-search",
+                    .auth_scheme = .{ .custom_header = .{ .name = search_name, .value_prefix = search_prefix } },
+                } },
+            },
+        });
+        defer owned.deinit();
+        for ([_][]u8{ header_name, search_name, search_prefix }) |bytes| {
+            @memset(bytes, 'x');
+            a.free(bytes);
+        }
+
+        const credential, const scheme = switch (owned.client) {
+            .anthropic => |c| .{ c.credential, c.auth_scheme },
+            .openai => |c| .{ c.credential, c.auth_scheme },
+            .bedrock => |c| .{ c.credential, c.auth_scheme },
+            else => unreachable,
+        };
+        const main_header = try credential.header(a, scheme);
+        defer a.free(main_header.value);
+        try std.testing.expectEqualStrings("x-route-key", main_header.name);
+        try std.testing.expectEqualStrings("sk-route", main_header.value);
+
+        const search = owned.webSearchClient().?;
+        const search_header = try search.credential.header(a, search.auth_scheme);
+        defer a.free(search_header.value);
+        try std.testing.expectEqualStrings("x-search-key", search_header.name);
+        try std.testing.expectEqualStrings("Token sk-search", search_header.value);
+    }
+
+    const custom_name = try a.dupe(u8, "x-custom-route");
+    const custom_prefix = try a.dupe(u8, "Key ");
+    const search_api_header = try a.dupe(u8, "x-search-api");
+    var inherited = try makeProviderOwningRoute(a, .openai, "sk-route", "route-model", null, .chat_completions, .builtin(), .{
+        .auth_scheme = .{ .custom_header = .{ .name = custom_name, .value_prefix = custom_prefix } },
+        .web_search = .{
+            .url = "http://127.0.0.1:9/v1/messages",
+            .model = "search-model",
+            .source = .{ .backend = .{ .auth_scheme = .{ .api_key_header = search_api_header } } },
+        },
+    });
+    defer inherited.deinit();
+    for ([_][]u8{ custom_name, custom_prefix, search_api_header }) |bytes| {
+        @memset(bytes, 'x');
+        a.free(bytes);
+    }
+    const inherited_main = try inherited.client.openai.credential.header(a, inherited.client.openai.auth_scheme);
+    defer a.free(inherited_main.value);
+    try std.testing.expectEqualStrings("x-custom-route", inherited_main.name);
+    try std.testing.expectEqualStrings("Key sk-route", inherited_main.value);
+    const inherited_search = try inherited.webSearchClient().?.credential.header(a, inherited.webSearchClient().?.auth_scheme);
+    defer a.free(inherited_search.value);
+    try std.testing.expectEqualStrings("x-search-api", inherited_search.name);
+    try std.testing.expectEqualStrings("sk-route", inherited_search.value);
+
+    const adapter_name = try a.dupe(u8, "sigv4");
+    const search_adapter = try a.dupe(u8, "search-sig");
+    var signed = try makeProviderOwningRoute(a, .bedrock, "sk-route", "route-model", null, .chat_completions, .builtin(), .{
+        .auth_scheme = .{ .signed_adapter = adapter_name },
+        .web_search = .{
+            .url = "http://127.0.0.1:9/v1/messages",
+            .model = "search-model",
+            .source = .{ .backend = .{ .auth_scheme = .{ .signed_adapter = search_adapter } } },
+        },
+    });
+    defer signed.deinit();
+    @memset(adapter_name, 'x');
+    a.free(adapter_name);
+    @memset(search_adapter, 'x');
+    a.free(search_adapter);
+    try std.testing.expectEqualStrings("sigv4", signed.client.bedrock.auth_scheme.?.signed_adapter);
+    try std.testing.expectEqualStrings("search-sig", signed.webSearchClient().?.auth_scheme.?.signed_adapter);
 }
 
 test "a search backend's origin is compared with the route's base URL, or with its protocol's default endpoint" {

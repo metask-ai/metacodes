@@ -612,3 +612,73 @@ test "L2 #1551 AgentSession refuses a backend on another origin without its own 
     try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", kept.base_url);
     try std.testing.expect(kept.api_key == null and kept.model == null);
 }
+
+test "L2 #1589 a detached provider keeps its main and search backend auth header names after setRoute frees the old route" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try workspaceRoot(&tmp, &root_buffer);
+    var main = try harness.MockServer.startCassette(&[_][]const u8{CHAT_FINAL_SSE}, 0);
+    defer main.stop();
+    var backend = try harness.MockServer.startCassette(&[_][]const u8{MAIN_FINAL_SSE}, 0);
+    defer backend.stop();
+    const main_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/chat/completions", .{main.port});
+    defer a.free(main_url);
+    const backend_url = try backend.urlOwned(a);
+    defer a.free(backend_url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{"WebSearch"} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .openai,
+        .api_key = "route-key",
+        .model = "route-model",
+        .base_url = main_url,
+        .auth_scheme = .{ .api_key_header = "x-initial-route-key" },
+        .permission_mode = .bypass_permissions,
+        .workspace = .{ .root = root },
+        .allowed_tools = &.{"WebSearch"},
+        .web_search = .{
+            .base_url = backend_url,
+            .model = "search-model",
+            .api_key = "search-key",
+            .auth_scheme = .{ .api_key_header = "x-initial-search-key" },
+        },
+    });
+    defer session.destroy() catch unreachable;
+    var detached = try session.makeDetachedProvider();
+    defer detached.deinit();
+
+    try session.setRoute(.{
+        .provider_kind = .openai,
+        .api_key = "next-key",
+        .model = "next-model",
+        .base_url = "http://127.0.0.1:9/v1/chat/completions",
+        .auth_scheme = .{ .api_key_header = "x-next-route-key" },
+        .web_search = .{
+            .base_url = "http://127.0.0.1:9/v1/messages",
+            .model = "next-search",
+            .api_key = "next-search-key",
+            .auth_scheme = .{ .api_key_header = "x-next-search-key" },
+        },
+    });
+
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+
+    var conv_main = cc.conversation.Conversation.init(detached.allocator);
+    defer conv_main.deinit();
+    try conv_main.appendText(.user, "ping main");
+    _ = try cc.agent_loop.run(&conv_main, detached.provider(), &.{}, &perm, .{ .max_turns = 1 }, &be, detached.allocator);
+    try std.testing.expectEqual(@as(usize, 1), main.requestCount());
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(main.requestAt(0).?.raw, "x-initial-route-key: next-key") != null);
+
+    var conv_search = cc.conversation.Conversation.init(detached.allocator);
+    defer conv_search.deinit();
+    try conv_search.appendText(.user, "ping search");
+    _ = try cc.agent_loop.run(&conv_search, detached.webSearchClient().?.provider(), &.{}, &perm, .{ .max_turns = 1 }, &be, detached.allocator);
+    try std.testing.expectEqual(@as(usize, 1), backend.requestCount());
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(backend.requestAt(0).?.raw, "x-initial-search-key: search-key") != null);
+}
