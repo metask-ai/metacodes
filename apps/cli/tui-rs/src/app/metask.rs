@@ -65,9 +65,16 @@ pub const KEPT_LABELS: [&str; 3] = [
     "Sign out",
 ];
 
+pub const MODEL_UNCHOSEN_LABELS: [&str; 3] = [
+    "Choose a model",
+    "Sign in again (another account, or a fresh sign-in)",
+    "Sign out",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
     Refused,
+    ModelUnchosen,
     SignedIn,
     OnModel(String),
 }
@@ -82,15 +89,27 @@ pub struct KeptBox {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kept {
+    ChooseModel,
     Keep,
     SignInAgain,
     SignOut,
 }
 
 impl KeptBox {
+    pub fn labels(&self) -> &[&'static str] {
+        if self.standing == Standing::ModelUnchosen {
+            &MODEL_UNCHOSEN_LABELS
+        } else {
+            &KEPT_LABELS
+        }
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Option<Option<Kept>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let unchosen = self.standing == Standing::ModelUnchosen;
+        let len = self.labels().len();
         let pick = |i: usize| match i {
+            0 if unchosen => Kept::ChooseModel,
             0 => Kept::Keep,
             1 => Kept::SignInAgain,
             _ => Kept::SignOut,
@@ -99,15 +118,11 @@ impl KeptBox {
             KeyCode::Esc => Some(Some(Kept::Keep)),
             KeyCode::Char('c') if ctrl => Some(Some(Kept::Keep)),
             KeyCode::Up => {
-                self.sel = if self.sel == 0 {
-                    KEPT_LABELS.len() - 1
-                } else {
-                    self.sel - 1
-                };
+                self.sel = if self.sel == 0 { len - 1 } else { self.sel - 1 };
                 Some(None)
             }
             KeyCode::Down => {
-                self.sel = (self.sel + 1) % KEPT_LABELS.len();
+                self.sel = (self.sel + 1) % len;
                 Some(None)
             }
             KeyCode::Enter => Some(Some(pick(self.sel))),
@@ -610,6 +625,9 @@ fn standing(state: &UiState) -> Standing {
     if state.metask_refused || state.info.started_without_metask_sign_in {
         return Standing::Refused;
     }
+    if state.info.model_choice_pending && state.info.unbound.is_some() {
+        return Standing::ModelUnchosen;
+    }
     if !state.metask_sign_in || state.info.model.is_empty() {
         return Standing::SignedIn;
     }
@@ -667,13 +685,16 @@ pub fn kept_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
                 return Vec::new();
             };
             match choice {
+                Kept::ChooseModel => open_first_choice(state),
                 Kept::Keep => say(
                     state,
                     CellKind::CommandResult,
-                    if kept.standing == Standing::Refused {
-                        "Kept the stored Metask sign-in · /login --reauth signs in again"
-                    } else {
-                        "Still signed in to Metask · /model to change the model"
+                    match kept.standing {
+                        Standing::Refused => {
+                            "Kept the stored Metask sign-in · /login --reauth signs in again"
+                        }
+                        Standing::ModelUnchosen => "No model chosen yet · /model chooses one",
+                        _ => "Still signed in to Metask · /model to change the model",
                     },
                 ),
                 Kept::SignOut => {
