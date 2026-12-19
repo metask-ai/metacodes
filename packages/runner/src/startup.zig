@@ -424,12 +424,12 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
         };
     }
-    if (stops_unbound and !config.model_explicit and !preset_applied and !metask_legacy_requested and startup_facts.metask_session and
-        std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask"))
-    {
+    const headless_sign_in_unchosen = unchosen: {
+        if (!(stops_unbound and !config.model_explicit and !preset_applied and !metask_legacy_requested and startup_facts.metask_session and
+            std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask"))) break :unchosen false;
         applyStoredLoginSelection(allocator, &config) catch {};
-        if (!config.model_explicit) routing.failNoModelChosen();
-    }
+        break :unchosen !config.model_explicit;
+    };
     const requested_base_url = config.base_url;
     const infer_metask_gateway = requested_base_url == null and !metask_legacy_requested;
     if (infer_metask_gateway and std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")) {
@@ -736,6 +736,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         if (start_secret != null and lists_at_start) {
             const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, start_secret.?, !config.model_explicit);
             metask_start_listing = listed.handed;
+            if (headless_sign_in_unchosen) chooseListedDefault(&config, allocator, listed);
             switch (listed.handed) {
                 .live => |live| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }),
                 .kept => |body| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }),
@@ -754,6 +755,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         }
         if (unbound == null and teammate_key == null) try applyMetaskWire(&config, allocator);
     };
+    if (headless_sign_in_unchosen and !config.model_explicit) routing.failNoModelChosen();
     if (metask_scope) if (resolved_credential) |credential| if (!isUsableConfiguredSession(config, credential.source)) {
         // A sign-in without a key and model to run: the TUI opens unbound
         // (the reminder says so; `/login` finishes it), anything else stops.
@@ -1586,6 +1588,35 @@ fn bindPendingModel(config: *types.Config, allocator: std.mem.Allocator, start_k
     }
 }
 
+fn chooseListedDefault(config: *types.Config, allocator: std.mem.Allocator, listed: ListedAtStart) void {
+    const body = switch (listed.handed) {
+        .live => |live| live.body,
+        .kept => |body| body,
+        .failed, .not_needed => routing.failNoModelChosen(),
+    };
+    const probe = provider_host.Host.create(allocator) catch routing.failNoModelChosen();
+    defer probe.destroy();
+    probe.ingestMetask(listed.gateway, body, listed.wires) catch routing.failNoModelChosen();
+    const profile = probe.metaskProfile() orelse routing.failNoModelChosen();
+    const chosen = metaskDefaultModel(profile.channels) orelse routing.failNoModelChosen();
+    config.model = allocator.dupe(u8, chosen) catch routing.failNoModelChosen();
+    config.model_explicit = true;
+    @import("metacodes-internal").util.log.info("catalog", "no model is chosen for the Metask sign-in: the start takes {s} from its list", .{config.model});
+}
+
+const metask_default_model = "deepseek-v4-pro";
+const metask_default_family = "deepseek";
+
+fn metaskDefaultModel(channels: []const provider_profile.ChannelDescriptor) ?[]const u8 {
+    var family: ?[]const u8 = null;
+    for (channels) |channel| for (channel.models) |model| {
+        const id = model.request_model_id;
+        if (std.mem.eql(u8, id, metask_default_model)) return id;
+        if (family == null and std.mem.startsWith(u8, id, metask_default_family)) family = id;
+    };
+    return family;
+}
+
 const ListedAtStart = struct {
     handed: app_mod.App.MetaskStartListing,
     gateway: []const u8 = "",
@@ -1857,6 +1888,24 @@ test "the sign-in hints name the command that was run, the default sign-in first
         \\No token value was printed.
         \\
     , dev);
+}
+
+test "a Metask sign-in with no chosen model takes deepseek-v4-pro, else the first listed deepseek model, else none" {
+    const Case = struct { ids: []const []const u8, want: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .ids = &.{ "glm-5", "deepseek-v3.2", "deepseek-v4-pro" }, .want = "deepseek-v4-pro" },
+        .{ .ids = &.{ "glm-5", "deepseek-v3.2", "deepseek-r2" }, .want = "deepseek-v3.2" },
+        .{ .ids = &.{ "glm-5", "glm-5-air", "DeepSeek-V3" }, .want = null },
+        .{ .ids = &.{}, .want = null },
+    };
+    for (cases) |case| {
+        var models: [3]provider_profile.ModelEntry = undefined;
+        for (case.ids, 0..) |id, index| models[index] = .{ .request_model_id = id, .display_name = id };
+        var channel: provider_profile.ChannelDescriptor = undefined;
+        channel.models = models[0..case.ids.len];
+        const chosen = metaskDefaultModel(&.{channel});
+        if (case.want) |want| try std.testing.expectEqualStrings(want, chosen orelse "") else try std.testing.expect(chosen == null);
+    }
 }
 
 test "isUsableConfiguredSession accepts stored_api_key with explicit model and null reasoning_effort" {

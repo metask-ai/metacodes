@@ -929,6 +929,67 @@ fn a_metask_session_that_already_chose_a_model_is_not_pending() {
     });
 }
 
+const DEEPSEEK_V4_PRO_MODELS: &str = r#"{"data":[{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000},{"id":"deepseek-v3.2","max_tokens":8192,"max_input_tokens":128000},{"id":"deepseek-v4-pro","max_tokens":8192,"max_input_tokens":128000}]}"#;
+const OTHER_DEEPSEEK_MODELS: &str = r#"{"data":[{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000},{"id":"deepseek-v3.2","max_tokens":8192,"max_input_tokens":128000},{"id":"deepseek-r2","max_tokens":8192,"max_input_tokens":128000}]}"#;
+const NO_DEEPSEEK_MODELS: &str = r#"{"data":[{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000},{"id":"glm-5.3-air","max_tokens":8192,"max_input_tokens":128000}]}"#;
+
+fn signed_in_on_a_gateway_listing(models: &str) -> Started {
+    let mut boot = Boot::new();
+    boot.provider = MockProvider::start(vec![
+        Step::Json(models.into()),
+        Step::Text("ok".into()),
+        Step::Text("ok".into()),
+    ]);
+    let gateway = boot.provider.origin();
+    boot.file("oauth/metask.json", &metask_session_file(&gateway))
+        .start()
+}
+
+fn expect_started_on(s: &mut Started, model: &str) {
+    let info = s.kernel().session_info();
+    assert!(info.unbound.is_none(), "{:?}", info.unbound);
+    assert!(!info.model_choice_pending);
+    let route = s.kernel().route_summary().expect("route");
+    assert_eq!(route.provider, "metask");
+    assert_eq!(route.model, model);
+    assert_eq!(route.origin, Origin::MetaskSignIn);
+    assert_eq!(model_list_requests(&s.boot.provider), 1);
+    let (head, body) = s.first_request();
+    assert!(carries(&head, "tok-session-8888"), "{head:?}");
+    assert_eq!(body["model"], model);
+    let auth = std::fs::read_to_string(s.boot.sandbox.state.join("auth.json")).unwrap_or_default();
+    assert!(!auth.contains(model), "{auth}");
+}
+
+#[test]
+fn a_metask_session_with_no_chosen_model_starts_on_deepseek_v4_pro_when_the_gateway_lists_it() {
+    locked(|| {
+        let mut s = signed_in_on_a_gateway_listing(DEEPSEEK_V4_PRO_MODELS);
+        expect_started_on(&mut s, "deepseek-v4-pro");
+    });
+}
+
+#[test]
+fn a_metask_session_with_no_chosen_model_starts_on_the_first_listed_deepseek_model_without_deepseek_v4_pro()
+ {
+    locked(|| {
+        let mut s = signed_in_on_a_gateway_listing(OTHER_DEEPSEEK_MODELS);
+        expect_started_on(&mut s, "deepseek-v3.2");
+    });
+}
+
+#[test]
+fn a_metask_session_with_no_chosen_model_and_no_deepseek_model_listed_leaves_the_choice_pending() {
+    locked(|| {
+        let mut s = signed_in_on_a_gateway_listing(NO_DEEPSEEK_MODELS);
+        let info = s.kernel().session_info();
+        assert!(info.unbound.is_some());
+        assert!(info.model_choice_pending);
+        assert!(s.kernel().route_summary().is_none());
+        assert_eq!(model_list_requests(&s.boot.provider), 1);
+    });
+}
+
 #[test]
 fn a_metask_login_moves_the_unbound_session_onto_the_new_sign_in() {
     locked(|| {

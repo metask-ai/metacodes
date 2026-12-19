@@ -216,6 +216,14 @@ status, compatibility boundaries, and entry points are defined by
   being dropped without a word:** Messages has no `response_format` field, so
   the request still goes without it, and the session says so in one warning
   line (on stderr for `-p`, under the banner in the built-in interface).
+- **A Metask sign-in with no chosen model starts on DeepSeek:** instead of
+  opening the model chooser, `metacodes-tui` starts on `deepseek-v4-pro` when
+  the Metask gateway lists it, otherwise on the first listed model whose id
+  starts with `deepseek`. `-p`, `serve` and the other runs without a terminal
+  do the same instead of stopping with `no chosen model`. The model is not
+  saved: `/model` or `--model` still choose another, and a gateway that lists
+  no DeepSeek model keeps the earlier behavior (the chooser on a terminal,
+  exit 2 without one).
 - **`/resume` without an argument opens a session picker in
   `metacodes-tui`:** instead of printing a numbered list to retype, it shows
   the saved sessions of the directory, newest first, each with its title or

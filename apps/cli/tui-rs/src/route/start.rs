@@ -589,22 +589,35 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         _ => None,
     };
     let mut unchosen_local = Vec::new();
+    let named_session_route = decision == Decision::Named
+        && named_provider
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(METASK))
+        && credentials.metask_key(file_key_counts).is_none()
+        && credentials.metask_session().is_some();
+    let sign_in_unchosen = (named_session_route || decision == Decision::MetaskSession)
+        && model.is_none()
+        && auth.selected_model.is_none();
+    let listed_default = if sign_in_unchosen {
+        listed_metask_default(catalog)
+    } else {
+        None
+    };
     let bound: Result<Option<Route>, Bind> = match decision {
         Decision::Named => {
-            let session_route = named_provider
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(METASK))
-                && credentials.metask_key(file_key_counts).is_none()
-                && credentials.metask_session().is_some();
+            let session_route = named_session_route;
             let stored_model = if session_route && model.is_none() {
                 auth.selected_model.clone()
             } else {
                 None
             };
-            if session_route && model.is_none() && stored_model.is_none() {
+            if sign_in_unchosen && listed_default.is_none() {
                 Err(Bind::Missing(Unbound::MetaskModelUnchosen))
             } else {
-                let chosen_model = model.clone().or(stored_model.clone());
+                let chosen_model = model
+                    .clone()
+                    .or(stored_model.clone())
+                    .or(listed_default.clone());
                 let want = Want {
                     provider: named_provider.as_deref(),
                     channel: flags.channel.as_deref(),
@@ -675,11 +688,14 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                 .bind(catalog, &picked, base_url.as_deref(), stored.effort.clone())
                 .map(Some)
         }
-        Decision::MetaskSession if model.is_none() && auth.selected_model.is_none() => {
+        Decision::MetaskSession if sign_in_unchosen && listed_default.is_none() => {
             Err(Bind::Missing(Unbound::MetaskModelUnchosen))
         }
         Decision::MetaskKey | Decision::MetaskSession => {
-            let chosen_model = model.clone().or(auth.selected_model.clone());
+            let chosen_model = model
+                .clone()
+                .or(auth.selected_model.clone())
+                .or(listed_default.clone());
             let want = Want {
                 provider: Some(METASK),
                 model: chosen_model.as_deref(),
@@ -805,6 +821,34 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         endpoint_override,
         preset,
     })
+}
+
+pub const METASK_DEFAULT_MODEL: &str = "deepseek-v4-pro";
+const METASK_DEFAULT_FAMILY: &str = "deepseek";
+
+pub fn metask_default_model<'a>(listed: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut family = None;
+    for model in listed {
+        if model == METASK_DEFAULT_MODEL {
+            return Some(model.to_string());
+        }
+        if family.is_none() && model.starts_with(METASK_DEFAULT_FAMILY) {
+            family = Some(model.to_string());
+        }
+    }
+    family
+}
+
+fn listed_metask_default(catalog: &mut dyn Catalog) -> Option<String> {
+    let request = json!({ "provider": METASK, "refresh": true, "metask": { "via": "session" } });
+    let listed = catalog.offers(&request.to_string()).ok()?;
+    let offers = parse_offers(&listed);
+    metask_default_model(
+        offers
+            .iter()
+            .filter(|offer| offer.provider == METASK)
+            .map(|offer| offer.model.as_str()),
+    )
 }
 
 impl From<String> for Bind {
