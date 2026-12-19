@@ -7,6 +7,7 @@ import fnmatch
 import hashlib
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -844,6 +845,7 @@ def _run_once(
     binary derives the domain from the workspace's git root, which is a new
     run directory every invocation.
     """
+    require_single_segment_scenarios(repo_root, scenario_glob)
     runs_dir = repo_root / "tests/e2e/runs"
     before = (
         {path.resolve() for path in runs_dir.iterdir() if path.is_dir()}
@@ -970,6 +972,39 @@ def _run_once(
             f"{variant} trial {trial}: expected one new run directory, found {created}"
         )
     return created[0]
+
+
+MULTI_SEGMENT_REFUSAL = (
+    "multi-segment scenarios need -p --session to resume and a cross-process "
+    "eval channel; not yet supported"
+)
+SCENARIO_SEGMENT_SEPARATOR = re.compile(r"---[ \t\r\v\f]*")
+
+
+def scenario_segment_count(path: Path) -> int:
+    count = 0
+    segment = ""
+    for line in path.read_text(encoding="utf-8").split("\n"):
+        if SCENARIO_SEGMENT_SEPARATOR.fullmatch(line):
+            count += segment != ""
+            segment = ""
+        else:
+            segment = line if segment == "" else f"{segment} {line}"
+    return count + (segment != "")
+
+
+def require_single_segment_scenarios(repo_root: Path, selector: str) -> None:
+    scenarios = repo_root / "tests/e2e/scenarios"
+    multi = sorted(
+        {
+            path.stem
+            for pattern in selector.split(",")
+            for path in scenarios.glob(f"{pattern}.txt")
+            if scenario_segment_count(path) > 1
+        }
+    )
+    if multi:
+        raise ValidationError(f"{', '.join(multi)}: {MULTI_SEGMENT_REFUSAL}")
 
 
 def _require_sha256(path: Path, expected: str, label: str) -> None:
@@ -1154,6 +1189,7 @@ def run_paired(
     }
     if not expected_tasks:
         raise ValidationError(f"scenario glob matches no scored suite tasks: {scenario_glob}")
+    require_single_segment_scenarios(repo_root, scenario_selector(list(expected_tasks)))
     revisions = {
         "baseline": baseline_revision.strip(),
         "candidate": candidate_revision.strip(),
@@ -1333,6 +1369,9 @@ def run_multi_arm(
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Execute a resumable three-arm experiment from its frozen contract."""
     validate_experiment(experiment, repo_root, suite)
+    require_single_segment_scenarios(
+        repo_root, scenario_selector([task["id"] for task in suite["tasks"]])
+    )
     if not allow_paid_rollouts:
         raise ValidationError("multi-arm execution requires explicit --allow-paid-rollouts")
     if not experiment["budget"]["paid_rollouts_enabled"]:
