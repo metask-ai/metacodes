@@ -679,14 +679,12 @@ test "L2 kernel login ABI: stored_session with no kept listing refuses with the 
     try fixture.setEnv("METASK_SITE_URL", origin);
     _ = try fixture.importToken(try fixture.tokenJson(origin, "at-refused"));
 
-    var login: ?*wire.LoginHandle = null;
-    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-    const code = fixture.api.auth().beginLogin()(fixture.runtime, sdk.bytesView("{\"method\":\"stored_session\",\"progress\":false}"), &login, &diagnostic);
-    const message = try fixture.take(&diagnostic);
-    try testing.expectEqual(wire.STATUS_INVALID_STATE, code);
-    try testing.expect(login == null);
-    try expectContains(message, "refused");
-    try testing.expect(std.mem.indexOf(u8, message, "sign in again") == null);
+    const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(login);
+    const settled = try fixture.settle(login);
+    try testing.expectEqualStrings("failed", settled.get("state").?.string);
+    try testing.expectEqualStrings("models", settled.get("failure_step").?.string);
+    try testing.expectEqualStrings("Unauthorized", settled.get("failure").?.string);
     try testing.expectEqual(@as(usize, 1), site.requestCount());
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "cache/models", .{}));
 }
@@ -717,8 +715,77 @@ test "L2 kernel login ABI: stored_session renews an expired session before fetch
     try testing.expectEqualStrings("awaiting_completion", listed.get("state").?.string);
     try expectContains(listed.get("models_json").?.string, "glm-5-air");
     try testing.expectEqual(@as(usize, 1), site.requestCount());
+    const refresh_req = site.requestAt(0).?;
+    try testing.expectEqualStrings("POST /api/oauth/token HTTP/1.1", requestLine(refresh_req));
+    try expectContains(refresh_req.body(), "mrt-expired");
     try testing.expectEqual(@as(usize, 1), gateway.requestCount());
-    try expectContains(gateway.requestAt(0).?.raw, "Bearer at-renewed");
+    const models_req = gateway.requestAt(0).?;
+    try testing.expectEqualStrings("GET /v1/models HTTP/1.1", requestLine(models_req));
+    try expectContains(models_req.raw, "Bearer at-renewed");
+    var cache_dir = try fixture.tmp.dir.openDir(testing.io, "cache/models", .{ .iterate = true });
+    defer cache_dir.close(testing.io);
+    var it = cache_dir.iterate();
+    var cache_files: usize = 0;
+    while (try it.next(testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        cache_files += 1;
+        const cached_bytes = try cache_dir.readFileAlloc(testing.io, entry.name, a, .limited(1 << 20));
+        try expectContains(cached_bytes, "glm-5-air");
+    }
+    try testing.expectEqual(@as(usize, 1), cache_files);
     const stored = try fixture.read("oauth/metask.json");
     try expectContains(stored, "at-renewed");
+}
+
+test "L2 kernel login ABI: stored_session with no kept listing returns from begin_login without blocking while the gateway delays" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var gateway = try harness.MockServer.startCassetteDelayedBurst(&.{KEPT_MODELS}, 0, 0, 800);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    _ = try fixture.importToken(try fixture.tokenJson(origin, "at-delayed"));
+
+    const started = core.util_time.nowMs();
+    const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(login);
+    try testing.expect(core.util_time.nowMs() - started < 400);
+    const initial = try fixture.poll(login);
+    try testing.expectEqualStrings("running", initial.get("state").?.string);
+
+    const listed = try fixture.settle(login);
+    try testing.expectEqualStrings("awaiting_completion", listed.get("state").?.string);
+    try expectContains(listed.get("models_json").?.string, "glm-5-air");
+    try testing.expectEqual(@as(usize, 1), gateway.requestCount());
+}
+
+test "L2 kernel login ABI: stored_session with no kept listing can be cancelled while the fetch is in flight" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var gateway = try harness.MockServer.startCassetteDelayedBurst(&.{KEPT_MODELS}, 0, 0, 600);
+    const origin = try originOf(a, gateway);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    _ = try fixture.importToken(try fixture.tokenJson(origin, "at-cancel"));
+
+    const started = core.util_time.nowMs();
+    const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(login);
+    try testing.expect(core.util_time.nowMs() - started < 400);
+
+    var spins: usize = 0;
+    while (gateway.requestCount() == 0 and spins < 100) : (spins += 1) {
+        core.util_time.sleepMs(10);
+    }
+    try testing.expectEqual(@as(usize, 1), gateway.requestCount());
+    try testing.expectEqualStrings("running", (try fixture.poll(login)).get("state").?.string);
+
+    try fixture.cancel(login);
+    try testing.expectEqualStrings("cancelled", (try fixture.poll(login)).get("state").?.string);
+    gateway.stop();
+    core.util_time.sleepMs(100);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "cache/models", .{}));
 }

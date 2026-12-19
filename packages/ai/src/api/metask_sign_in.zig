@@ -79,6 +79,12 @@ pub const Step = enum { sign_in, token_response, models };
 
 pub const Given = union(enum) { token_response: []const u8, api_key: []const u8 };
 
+pub const StoredTask = struct {
+    ctx: *anyopaque,
+    run: *const fn (ctx: *anyopaque, worker: *Worker) void,
+    deinit: *const fn (ctx: *anyopaque) void,
+};
+
 pub const Worker = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -105,6 +111,7 @@ pub const Worker = struct {
     /// line that says who signed in (owned); null when it could not be had.
     account_name: ?[]u8 = null,
     api_key: ?[]u8 = null,
+    stored_task: ?StoredTask = null,
 
     failure_name: [64]u8 = undefined,
     failure_len: usize = 0,
@@ -174,6 +181,7 @@ pub const Worker = struct {
             std.crypto.secureZero(u8, key);
             allocator.free(key);
         }
+        if (self.stored_task) |task| task.deinit(task.ctx);
         self.* = undefined;
         allocator.destroy(self);
     }
@@ -224,6 +232,39 @@ pub const Worker = struct {
         self.settle(.models_ready);
     }
 
+    pub fn startStored(self: *Worker, task: StoredTask) error{ AlreadyStarted, ThreadSpawnFailed }!void {
+        try self.begin(.idle, .signing_in);
+        self.stored_task = task;
+        self.spawnStep(runStored) catch |err| {
+            self.stored_task = null;
+            self.state.store(@intFromEnum(State.idle), .release);
+            return err;
+        };
+    }
+
+    pub fn isCancelled(self: *const Worker) bool {
+        return self.abort_signal.isAborted();
+    }
+
+    pub fn settleCancelled(self: *Worker) void {
+        self.settle(.cancelled);
+    }
+
+    pub fn finishStored(self: *Worker, gateway_origin: []u8, models_json: []u8) void {
+        if (self.abort_signal.isAborted()) {
+            self.allocator.free(gateway_origin);
+            self.allocator.free(models_json);
+            return self.settle(.cancelled);
+        }
+        self.gateway = gateway_origin;
+        self.models_json = models_json;
+        self.settle(.models_ready);
+    }
+
+    pub fn failStored(self: *Worker, err: anyerror) void {
+        self.fail(.models, err);
+    }
+
     fn begin(self: *Worker, from: State, to: State) error{AlreadyStarted}!void {
         if (self.state.cmpxchgStrong(@intFromEnum(from), @intFromEnum(to), .acq_rel, .acquire) != null) return error.AlreadyStarted;
     }
@@ -231,6 +272,14 @@ pub const Worker = struct {
     fn runSignIn(self: *Worker) void {
         defer self.finishStep();
         self.signIn();
+    }
+
+    fn runStored(self: *Worker) void {
+        defer self.finishStep();
+        const task = self.stored_task.?;
+        self.stored_task = null;
+        defer task.deinit(task.ctx);
+        task.run(task.ctx, self);
     }
 
     /// The token endpoint's answer: by the device code (`device_code`), or

@@ -54,10 +54,11 @@ status, compatibility boundaries, and entry points are defined by
   listing instead of asking you to sign in again:** when `oauth/metask.json`
   exists with no cached listing under `cache/models/` (for example after
   upgrading from a release before 0.18.2), the stored-session model chooser now
-  fetches the model list from the gateway once (renewing an expired access
-  token when needed), saves it to `cache/models/`, and proceeds, instead of
-  failing with `"no model list is kept for the stored Metask sign-in; sign in
-  again"`. It refuses only when the fetch fails, reporting why
+  fetches the model list from the gateway once in the background (renewing an
+  expired access token when needed), saves it to `cache/models/`, and proceeds,
+  instead of failing with `"no model list is kept for the stored Metask
+  sign-in; sign in again"`. The fetch can be cancelled with `Esc` and reports
+  the fetch error if it fails
   ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
   [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
 - **`/resume` lists a session by the first line you typed, not by the
