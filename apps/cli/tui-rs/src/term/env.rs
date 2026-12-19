@@ -142,7 +142,7 @@ impl TerminalEnv {
     }
 
     pub fn link_host(&self) -> Option<String> {
-        if self.windows || !self.ssh {
+        if !self.ssh {
             return None;
         }
         hostname().filter(|h| !h.is_empty() && h.len() <= 255)
@@ -199,7 +199,20 @@ fn hostname() -> Option<String> {
     String::from_utf8(buf[..end].to_vec()).ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn hostname() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::ComputerNameDnsHostname;
+    use windows_sys::Win32::System::SystemInformation::GetComputerNameExW;
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 {
+        return None;
+    }
+    String::from_utf16(buf.get(..len as usize)?).ok()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn hostname() -> Option<String> {
     None
 }
