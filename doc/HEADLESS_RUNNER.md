@@ -22,7 +22,7 @@ the base package and pass the selected directories to the product runtime.
 | `packages/runner/src/model_listing.zig` | live session offers, credential readiness, provider notes and the selection submitted to the kernel. The terminal owns the picker in `apps/cli/src/repl/model_picker.zig` |
 | `packages/runner/src/next_step.zig` | looks up the route behind the failed request, including a provider disabled after selection. The CLI and `-p` classify the failure and format the last line with `packages/base/src/next_step.zig` |
 | `packages/runner/src/teamwork_host.zig` | the `App` as Teamwork's host (`teamwork.command.AppHost`), for `teamwork run` and the TUI's `/teamwork` |
-| `packages/runner/src/web_surface.zig` | how `--web` and `serve` expose their HTTP server (`Surface`): the bind address, the `--web-token` check, `--web-allow-unauth` and the default `--max-sessions` |
+| `packages/runner/src/web_surface.zig` | how `serve` exposes its HTTP server (`Surface`): the bind address, the `--web-token` check, `--web-allow-unauth` and the default `--max-sessions` |
 | `packages/runner/src/headless.zig`, `stream_json_backend.zig` | the print-mode run and its NDJSON output |
 | `packages/runner/src/kernel_commands.zig`, `sealed_cli.zig`, `import_cli.zig` | the kernel's own subcommands: `doctor`, `import`, `kg`, `kgd`, `ledger` and `sealed` |
 | `packages/runner/src/root.zig` | the `metacodes-runner` module, used by the product launcher and runner fixtures |
@@ -31,7 +31,7 @@ the base package and pass the selected directories to the product runtime.
 `metacodes` (`apps/metacodes/main.zig`) calls the same `startup.start`.
 The CLI module at `apps/cli/src/main.zig` supplies
 what belongs to the terminal UI through `base.app.startup.Frontend`: the help text, the
-update offer, the theme and splash, `--web`, `serve` and the interactive
+update offer, the theme and splash, `serve` and the interactive
 session. `metacodes -p …` and `metacodes-runner -p …` therefore run the same
 code.
 
@@ -78,7 +78,6 @@ provider, MCP server or session starts:
 | Invocation | Error |
 |---|---|
 | no prompt, no `--resume-response` | `no prompt: pass -p <prompt>, \`-\` to read it from stdin, or --resume-response <json> …` |
-| `--web <port>` | `--web belongs to \`metacodes\`; …` |
 | `serve <port>` | `serve belongs to \`metacodes\`; …` |
 
 `login`, `logout`, `install`, `update`, `mcp`, `providers` and

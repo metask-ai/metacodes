@@ -159,7 +159,7 @@ test "out-of-vocabulary flag values fail closed" {
         .{ .argv = .{ "metacodes", "--reasoning-effort", "bogus" }, .needle = "invalid value 'bogus'" },
         .{ .argv = .{ "metacodes", "--teammate-mode", "bogus" }, .needle = "invalid value 'bogus' for --teammate-mode" },
         .{ .argv = .{ "metacodes", "--temperature", "warm" }, .needle = "invalid value 'warm' for --temperature" },
-        .{ .argv = .{ "metacodes", "--web", "70000" }, .needle = "invalid port '70000'" },
+        .{ .argv = .{ "metacodes", "serve", "70000" }, .needle = "invalid port '70000'" },
     };
     for (cases) |case| {
         const config = cli_args.parse(&case.argv, a);
@@ -227,12 +227,12 @@ test "teammate-mode accepts its documented vocabulary" {
     try std.testing.expect(!config.teammate_out_of_process);
 }
 
-test "in-range optional web port still parses" {
+test "in-range optional serve port still parses" {
     const a = std.testing.allocator;
-    const argv = [_][*:0]const u8{ "metacodes", "--web", "8080" };
+    const argv = [_][*:0]const u8{ "metacodes", "serve", "8080" };
     const config = cli_args.parse(&argv, a);
     try std.testing.expect(config.parse_error == null);
-    try std.testing.expectEqual(@as(?u16, 8080), config.web_port);
+    try std.testing.expectEqual(@as(?u16, 8080), config.serve_port);
 }
 
 test "argv0 alone yields a clean default config" {
@@ -304,7 +304,8 @@ test "L2 pruned flags, non-headless flags, and bad values exit 2 cleanly without
         .{ .args = &.{"bench"}, .needle = "unexpected positional argument 'bench'" },
         .{ .args = &.{ "--parallel-tool-calls", "maybe" }, .needle = "invalid value 'maybe' for --parallel-tool-calls" },
         .{ .args = &.{"-p"}, .needle = "missing value for -p" },
-        .{ .args = &.{ "--web", "--check-gate" }, .needle = "--check-gate is not supported in --web or serve mode" },
+        .{ .args = &.{ "serve", "--check-gate" }, .needle = "--check-gate is not supported in serve mode" },
+        .{ .args = &.{ "--web", "0" }, .needle = "--web was removed; use `metacodes serve [port]`, which serves the same HTTP routes" },
     };
     for (cases) |c| {
         const result = try runCliProcess(a, c.args);

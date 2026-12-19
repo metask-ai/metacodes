@@ -783,7 +783,7 @@ pub fn run(terminal: session_host.Terminal, allocator: std.mem.Allocator, startu
                     continue;
                 },
                 .theme => {
-                    handleTheme(&svc, command.args);
+                    handleTheme(state_root, command.args);
                     continue;
                 },
                 .@"terminal-setup" => {
@@ -5042,24 +5042,23 @@ fn handlePermissions(gpa: std.mem.Allocator, interaction: *const session_host.In
 }
 
 /// /theme:列当前 / 切预设(dark / light / mono / auto)
-fn handleTheme(svc: *session_service.SessionService, rest: []const u8) void {
+fn handleTheme(state_root: []const u8, rest: []const u8) void {
     const theme_mod = @import("tui/theme.zig");
     if (rest.len == 0) {
         cmd_output.print("Theme: {s}\n", .{theme_mod.variantName(session_theme.variant)});
         cmd_output.print("Available: auto, dark, light, mono · /theme <name> to switch\n", .{});
         return;
     }
-    // U11:解析+设置经 SessionService.setTheme(canonical),渲染留此。
-    const o = svc.setTheme(rest);
-    if (o.kind == .err) {
+    const variant = theme_mod.parseVariant(rest) orelse {
         cmd_output.print("Unknown theme '{s}'. Available: auto, dark, light, mono\n", .{rest});
         return;
-    }
+    };
+    _ = session_theme.set(variant, state_root) catch |e| {
+        cmd_output.print("Theme set to {s}\n", .{theme_mod.variantName(session_theme.variant)});
+        cmd_output.print("{s}Not saved: {s}{s}\n", .{ session_theme.theme.warn, @errorName(e), session_theme.theme.reset });
+        return;
+    };
     cmd_output.print("Theme set to {s}\n", .{theme_mod.variantName(session_theme.variant)});
-    switch (o.data) {
-        .err_name => |e| cmd_output.print("{s}Not saved: {s}{s}\n", .{ session_theme.theme.warn, e, session_theme.theme.reset }),
-        else => {},
-    }
 }
 
 /// `/terminal-setup [restore | status]` (#386): bind Shift+Enter to a newline

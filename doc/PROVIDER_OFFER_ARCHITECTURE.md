@@ -78,7 +78,7 @@ Replacement is validated and capacity-reserved before anything mutates, so a set
 of profiles installs atomically: the registry never ends up holding profiles
 that borrow an arena the same call is about to release.
 
-Nothing in `AgentLoop`, the client factory, the TUI, or the Web UI changes. A
+Nothing in `AgentLoop`, the client factory, the TUI, or `serve` changes. A
 provider discovered at runtime (user-defined instance, plugin-supplied profile)
 goes through the same `ProviderRegistry.register` call, including validation.
 
@@ -278,9 +278,8 @@ community guidelines name personal, interactive use, and the GLM Coding
 Plan's subscription agreement the tools Zhipu lists — so a start with nobody
 at the keyboard (`-p`, `serve`, a resumed suspension, the REPL reading a pipe)
 prints one `warning:` line on stderr saying so. It never refuses and never
-changes the exit code: the terms are the vendor's to enforce. `--web` is a
-person in a browser and a teammate answers to its lead's session; neither
-prints it. A provider the user defines can say it is one too
+changes the exit code: the terms are the vendor's to enforce. A teammate
+answers to its lead's session and does not print it. A provider the user defines can say it is one too
 (`"subscription_plan": true` in `custom_providers`, written by
 `metacodes providers add --subscription-plan`): the coding plans of Alibaba
 Cloud Model Studio and Volcano Engine Ark are reached that way, and their
@@ -499,7 +498,7 @@ downloaded when it is not on the machine (#622). Found there, it is used as
 stored. Not found, the terminal UI still opens: it passes a global selection
 over for the levels below, as it does one whose provider has no credential,
 opens unbound on a preset, and says why in one red line under the banner that
-points to `/model`. `-p`, `serve`, `--web` and a piped REPL stop with that
+points to `/model`. `-p`, `serve` and a piped REPL stop with that
 reason and what to do. `metacodes logout` finds a global selection on a gateway
 route the same way, in the kept copy and then in the list the gateway serves,
 before it revokes the sign-in, so it forgets it as `/logout` does.
@@ -946,7 +945,7 @@ identity in an `ActualRouteEvent`.
 
 ## Control plane
 
-One kernel API serves the TUI, Web UI, CLI, and future clients:
+One kernel API serves the TUI, `serve`, CLI, and future clients:
 `model.list`, `model.describe`, `selection.validate`, `selection.resolve`,
 `selection.commit`, plus a replayable event journal. Clients never read provider
 environment variables, probe endpoints, refresh tokens, instantiate provider

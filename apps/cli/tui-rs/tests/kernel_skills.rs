@@ -124,7 +124,7 @@ fn a_bound_skill_runs_from_its_slash_row() {
 }
 
 #[test]
-fn a_skill_call_reads_as_the_line_the_user_typed_in_edit_ctrl_o_and_resume() {
+fn a_skill_call_reads_as_the_line_the_user_typed_in_ctrl_o_and_resume() {
     use metacodes_tui::app::Event;
     use metacodes_tui::app::run::Pending;
     use metacodes_tui::app::run::apply_all;
@@ -197,15 +197,6 @@ fn a_skill_call_reads_as_the_line_the_user_typed_in_edit_ctrl_o_and_resume() {
         let Ok(Reply::Messages(messages)) = kernel.call(&Call::Conversation) else {
             panic!("conversation");
         };
-        let listed = metacodes_tui::app::calls::editable_messages(&messages);
-        clean("/edit", &listed);
-        assert!(listed.contains("1  /alpha-skill one two"), "{listed}");
-        let entries = listed
-            .lines()
-            .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()))
-            .count();
-        assert_eq!(entries, 1, "{listed}");
-
         let calls: HashMap<String, (String, String)> = HashMap::new();
         let viewer = messages
             .iter()

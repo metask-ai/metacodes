@@ -6,7 +6,7 @@ three places:
 
 - **The session's span store**, `<session dir>/spans.jsonl`: on by default,
   next to the transcript.
-- **The web trace view**: `GET /trace` on `--web` and `serve` shows the whole
+- **The web trace view**: `GET /trace` on `serve` shows the whole
   conversation as a waterfall, from `GET /spans`.
 - **An OTLP/HTTP collector** (Jaeger, Tempo, Phoenix, Langfuse, an
   OpenTelemetry Collector...): when the standard `OTEL_*` variables configure
@@ -128,9 +128,9 @@ the store off (export is unaffected).
 
 ## The web trace view
 
-`metacodes --web` and `metacodes serve` serve the trace view of the session at
-`GET /trace` (under `/s/<id>/` in the multi-session daemon); the chat page links
-to it (`trace ↗`). It shows:
+`metacodes serve` serves the trace view of the session at
+`GET /trace` (under `/s/<id>/` in the multi-session daemon); the landing page
+at `GET /` links to it. It shows:
 
 - the session's totals: runs, spans, wall time, tokens in, out and cached,
   tool calls, errors;

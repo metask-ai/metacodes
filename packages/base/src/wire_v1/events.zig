@@ -76,13 +76,13 @@ pub const HostEvent = union(enum) {
     /// it failed. `model_error` says why, when the stop was a model failure.
     run_done: struct { run_id: u64, trace_id: ?[]const u8 = null, stop_reason: ?[]const u8 = null, error_name: ?[]const u8 = null, model_error: ?@import("../api/model_error.zig").View = null },
     /// A configuration command was applied (`ok`) or refused. `command` names
-    /// it: SessionHost's `Command` tag, or the verb of a `--web`/`serve`
+    /// it: SessionHost's `Command` tag, or the verb of a `serve`
     /// `/command` line (`mode`, `edit`, …; `shell` for `!cmd`, `prompt` for
     /// plain text). `error_name` is set exactly when `ok` is false. `message`
-    /// is what the command reports for a person (`--web`/`serve`: its outcome
+    /// is what the command reports for a person (`serve`: its outcome
     /// or a shell command's output); SessionHost has none.
     command_result: struct { command: []const u8, ok: bool, error_name: ?[]const u8 = null, message: ?[]const u8 = null },
-    /// A message (`--web`/`serve` `POST /message`, UDS `message`; a
+    /// A message (`serve` `POST /message`, UDS `message`; a
     /// SessionHost `Submission`) started no Run: its `model` or
     /// `permission_mode` was refused, neither was applied
     /// and its `text` stayed out of the conversation. It takes the place of

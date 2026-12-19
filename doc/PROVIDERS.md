@@ -56,8 +56,8 @@ Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`) and chooses
 no model takes the first model of the gateway's model list. It reads the list
 when it starts, waits for it at most 5 seconds, and keeps a copy on this
 machine; when the gateway does not answer it uses that copy, and with neither
-the terminal UI opens without a model (choose one with `/model`) while `-p`,
-`serve` and `--web` stop with exit 2. Pass `--model` to choose one. A key used
+the terminal UI opens without a model (choose one with `/model`) while `-p`
+and `serve` stop with exit 2. Pass `--model` to choose one. A key used
 without naming Metask (`--api-key`, or `METASK_API_KEY` alone) still starts on
 the CLI's default model. Naming the `anthropic` alias instead of `metask`
 (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model starts
@@ -260,7 +260,10 @@ metacodes providers add my-relay --base-url https://relay.example.com/v1 --proto
 
   For `anthropic_messages` and `gemini_generate_content` the address works
   with or without its trailing `/v1` or `/v1beta`: relay documentation
-  publishes both, and the root (`{root}`) is stored without it.
+  publishes both, and the root (`{root}`) is stored without it. An
+  `anthropic_messages` address ending in `/v1` that reaches a request another
+  way (written by hand into `config.json`, or `--base-url`) loses the `/v1`
+  there too, so requests go to `{root}/v1/messages`.
 
   A relay that serves several protocols is **one provider with one channel
   per protocol**: repeat `--protocol`. `--protocol <wire>=<url>` gives that
