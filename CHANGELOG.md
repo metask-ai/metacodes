@@ -244,6 +244,14 @@ status, compatibility boundaries, and entry points are defined by
   single-page browser interface. Drive a session over the same HTTP routes
   (`/events`, `/message`, `/respond`, `/command`) or the UDS transport of
   `serve`, or use the terminal UI; the trace view at `GET /trace` stays.
+- **`--web [port]` is gone, and `Config.web_port` with it from the Zig source
+  API:** `metacodes --web` and `metacodes-runner --web` exit 2, and the error
+  says to use `metacodes serve [port]`, which serves the same HTTP routes. `metacodes serve [port]` runs one
+  session on the same routes, admission and token rules. `--web-bind`,
+  `--web-token`, `--web-allow-unauth`, `METACODES_WEB_BIND` and
+  `METACODES_WEB_TOKEN` stay and now shape `serve` only; without `serve` they
+  are an argument error, as before without `--web` or `serve`
+  ([doc/API.md](doc/API.md#web-and-daemon-http-surface)).
 - **`config.json` has no `permission_mode` any more, and `FileConfig.permission_mode`
   is gone from the Zig source API:** the field was read and never applied. A
   `config.json` that still holds it at the top level is ignored with one startup

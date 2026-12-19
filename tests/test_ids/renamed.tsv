@@ -127,3 +127,10 @@ zig:L2 REPL a server added outside the working directories connects before the n
 zig:L2 REPL a server removed from the configuration is reaped and the next turn is told	zig:L2 a server removed from the configuration is reaped and the next turn is told
 zig:L2 REPL a server that changes its tool list is announced on the next turn	zig:L2 a server that changes its tool list is announced on the next turn
 zig:Env.fromProcess reads METACODES_NO_KEYBOARD_ENHANCEMENT the way the REPL does	zig:Env.fromProcess takes METACODES_NO_KEYBOARD_ENHANCEMENT as set whatever its value
+zig:--web: the journal GET /events streams for one Run, and its provider requests	zig:serve: the journal GET /events streams for one Run, and its provider requests
+zig:unbound: without a credential -p, serve, --web and a piped REPL stop at once, non-zero, sending nothing (#484)	zig:unbound: without a credential -p, serve and a piped REPL stop at once, non-zero, sending nothing (#484)
+zig:runner start #1276: with no model list and no kept copy, -p, serve and --web stop with exit 2 and send nothing	zig:runner start #1276: with no model list and no kept copy, -p and serve stop with exit 2 and send nothing
+zig:web and serve modes reject all 14 unforwarded run-policy gate flags	zig:serve mode rejects all 14 unforwarded run-policy gate flags
+zig:L2 web: --web 解析(带端口/裸 flag 默认 7777/后跟别的 flag 不误吞)	zig:L2 serve: serve 解析(带端口/裸 serve 默认 7777/后跟别的 flag 不误吞);--web 已删除,指向 serve
+zig:in-range optional web port still parses	zig:in-range optional serve port still parses
+zig:#254 without the multi-session daemon the /sessions routes are 404 (--web, single-session serve)	zig:#254 without the multi-session daemon the /sessions routes are 404 (single-session serve)

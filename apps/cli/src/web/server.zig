@@ -1,4 +1,4 @@
-//! WebServer —— 最小 HTTP/1.1 + SSE 服务器(`--web`、`serve`、`serve --sessions/--uds` 的 HTTP 面)。
+//! WebServer —— 最小 HTTP/1.1 + SSE 服务器(`serve`、`serve --sessions/--uds` 的 HTTP 面)。
 //!
 //! 职责:把 web 前端的 HTTP 动词翻成协议层动作,自身不懂任何业务语义:
 //!   GET  /health      → {"status":"ok","version":"<v>","sessions":N}(进程存活探针,#251)
@@ -284,9 +284,9 @@ pub const Deps = struct {
     spans_fn: ?SpansFn = null,
     /// **U10-C:多 session 解析器**。非 null 时,路径 `/s/<id>/rest` 按 id 租用 session(`Lease`,未知
     /// 或正在销毁→404);无 /s/ 前缀的非 `/`、非 `/health`、非 `/sessions` 路径→404。null=单 session
-    /// 模式(--web,直用上面字段)。
+    /// 模式(单 session `serve`,直用上面字段)。
     resolver: ?Resolver = null,
-    /// #254: the `/sessions` routes. Null (`--web`, single-session `serve`)
+    /// #254: the `/sessions` routes. Null (single-session `serve`)
     /// makes them 404 like any unknown path.
     lifecycle: ?Lifecycle = null,
     /// **U10-C:`GET /` 落地页覆盖**。非 null → `GET /` 调它取 HTML(caller-allocated,route 用完 free);
@@ -544,8 +544,8 @@ pub const WebServer = struct {
                 return;
             }
         }
-        // U10-C:解析 session view + 有效路径。单 session(resolver=null)直取 self.deps(向后兼容
-        // --web);多 session 路径 /s/<id>/rest 经 resolver 按 id 租用(未知/销毁中→404),rest 作有效
+        // U10-C:解析 session view + 有效路径。单 session(resolver=null)直取 self.deps;
+        // 多 session 路径 /s/<id>/rest 经 resolver 按 id 租用(未知/销毁中→404),rest 作有效
         // 路径。The lease covers the whole request, the SSE stream included,
         // and goes back exactly once here (#254).
         var eff_path = line.path;

@@ -148,7 +148,7 @@ See [PLUGIN_ARCHITECTURE](doc/PLUGIN_ARCHITECTURE.md),
 | AgentCore C ABI v1 revision 36 | C, C++, Zig and Rust bindings ship in [sdk/](sdk/README.md); JNA, .NET P/Invoke and any other FFI load the shared library |
 | Python and Node packages | `import metacodes` / `require('metacodes')`: Runtime, Session, streaming events, tools written in Python or JavaScript ([sdk/python](sdk/python/README.md), [sdk/node](sdk/node/README.md); experimental) |
 | Headless `-p --json` / `--stream-json` | Any language that can spawn a process and read NDJSON |
-| `serve` daemon (HTTP and UDS, multi-session) and `--web` | Services, desktop apps, remote UIs |
+| `serve` daemon (HTTP and UDS, multi-session) | Services, desktop apps, remote UIs |
 
 What a host gets:
 
@@ -261,7 +261,6 @@ uses `scripts\install.ps1` with the release zip. Then:
 metacodes login                            # sign in to Metask in the browser (or /login in the TUI)
 metacodes                                  # interactive TUI
 metacodes -p "explain src/main.zig" --json # headless, one NDJSON result
-metacodes --web                            # one-session HTTP+SSE service on 127.0.0.1:7777
 metacodes doctor                           # where every runtime asset resolves from
 metacodes update                           # move this install to the latest release
 metacodes uninstall                        # remove this install; keep an outside state root
