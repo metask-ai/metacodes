@@ -236,9 +236,14 @@ checkpoint 必须列出同一组尝试；任何断裂都在下一个付费 rollo
 （会话、导入见证、store 导出、证据导入、commit），runner 都追加一行 `failed` 账本行，journal 里
 这笔交易保持 authorized、按整份单次上限计入；恢复时拒绝该链，绝不自动重跑一次付费尝试。runner
 在写这一行之前被杀时，journal 里那笔无 checkpoint 的 authorized 交易同样让恢复拒绝。
-`scripts/eval/chained_memory_smoke.py`（`zig build test` 接线，loopback provider，零付费）用真实
-二进制、真实 E2E harness、TinyKG daemon 和 journal 证明第 1 次写的 lesson 进了第 2 次的请求，
-且去掉固定 domain 后进不去。
+`scripts/eval/chained_memory_smoke.py`（loopback provider，零付费）用真实二进制、真实 E2E
+harness、TinyKG daemon 和 journal 证明第 1 次写的 lesson 进了第 2 次的请求，且去掉固定 domain
+后进不去。
+
+> **暂停中：** 原生 E2E harness（`tests/e2e/run_e2e.sh`、`tests/e2e/lib.sh`）把场景用管道喂给
+> 内置的交互界面，而内置交互界面已经删除。在 harness 移植到 `-p` 之前（后续 PR），
+> `tests/e2e/lib.sh`、`scripts/eval/paired_runner.py`（配对、多臂）和 `scripts/eval/chained_runner.py`
+> 都不能用，`chained_memory_smoke.py` 也不在 `zig build test` 里跑。
 
 ### 5.1 三臂长程机制实验（分级合同 v2）
 
