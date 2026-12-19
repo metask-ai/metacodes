@@ -1773,9 +1773,12 @@ mod ticker_tests {
         let Ok(Incoming::Advance(due)) = rx.recv_timeout(Duration::from_secs(5)) else {
             panic!("no advance");
         };
-        std::thread::sleep(Duration::from_millis(80));
-        assert!(rx.try_recv().is_err());
+        let gone = Instant::now() + Duration::from_secs(5);
+        while due.load(std::sync::atomic::Ordering::Acquire) < 20 && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(due.load(std::sync::atomic::Ordering::Acquire) >= 20);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
