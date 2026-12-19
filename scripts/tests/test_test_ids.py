@@ -29,7 +29,7 @@ def raw(*records, root=""):
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp, "zig-suite-Debug--1.tsv").write_text(f"root\t{root}\n" + "".join(f"pass\t{name}\n" for name in records),
                                                        encoding="utf-8")
-        return test_ids.collect(Path(tmp), None)[0]
+        return test_ids.collect(Path(tmp))[0]
 
 
 def missing(base, head, renamed=(), removed=None):
@@ -69,7 +69,7 @@ class CollectTest(unittest.TestCase):
         self.write("zig-metacodes-core-test-Debug-1of2--b2.tsv", "root\tsrc\npass\ttools.a.test.same name\npass\tcore.a.test_0\n")
         self.write("zig-provider-test-Debug--c3.tsv", "root\tsrc/provider\npass\tcapability.test.unique\n")
         self.write("py-scripts-tests--abc.tsv", "root\t\npass\tscripts.tests.test_x.XTest.test_one\n")
-        counts, sources = test_ids.collect(self.raw, None)
+        counts, sources = test_ids.collect(self.raw)
         self.assertEqual(test_ids.format_ids(counts),
                          "py:XTest.test_one\tscripts.tests.test_x\tpass\t1\n"
                          "zig:<unnamed>\tsrc.core.a\tpass\t1\n"
@@ -84,34 +84,18 @@ class CollectTest(unittest.TestCase):
     def test_a_failed_run_is_not_a_test_id_set(self):
         self.write("zig-suite-Debug--1.tsv", "root\tsrc\nfail\tcore.a.test.broken\n")
         with self.assertRaisesRegex(test_ids.TestIdError, "1 tests failed"):
-            test_ids.collect(self.raw, None)
+            test_ids.collect(self.raw)
 
     def test_malformed_and_missing_records_fail(self):
         with self.assertRaisesRegex(test_ids.TestIdError, "no test ID records"):
-            test_ids.collect(self.raw, None)
+            test_ids.collect(self.raw)
         self.write("zig-suite-Debug--1.tsv", "root\tsrc\nok core.a.test.x\n")
         with self.assertRaisesRegex(test_ids.TestIdError, "malformed record"):
-            test_ids.collect(self.raw, None)
+            test_ids.collect(self.raw)
         self.write("zig-suite-Debug--1.tsv", "pass\tcore.a.test.x\n")
         with self.assertRaisesRegex(test_ids.TestIdError, "without the test root"):
-            test_ids.collect(self.raw, None)
+            test_ids.collect(self.raw)
 
-    def test_tty_cases_are_listed_by_function_name(self):
-        cases = self.raw / "cases"
-        cases.mkdir()
-        (cases / "test_menu.py").write_text("from x import test_helper\n\ndef test_opens():\n    pass\n\ndef helper():\n    pass\n",
-                                            encoding="utf-8")
-        (cases / "helpers.py").write_text("def test_not_a_case():\n    pass\n", encoding="utf-8")
-        self.write("py-eval--1.tsv", "root\tscripts/eval/tests\npass\ttest_a.ATest.test_a\n")
-        counts, sources = test_ids.collect(self.raw, cases)
-        self.assertEqual(counts[("tty:test_opens", "test_menu", "listed")], 1)
-        self.assertEqual(sources["tty-cases"], Counter(listed=1))
-
-    def test_the_repository_tty_cases_are_listed(self):
-        self.assertGreater(len(test_ids.tty_cases(ROOT / test_ids.TTY_CASES)), 100)
-
-
-class RecordingTest(unittest.TestCase):
     def test_a_unittest_run_records_what_it_ran(self):
         with tempfile.TemporaryDirectory() as tmp:
             suite_dir = Path(tmp) / "suite"
@@ -129,7 +113,7 @@ class RecordingTest(unittest.TestCase):
                        "unittest.TextTestRunner(resultclass=test_ids.recording_result_class('sample', 'suite')).run(suite)\n")
             subprocess.run([sys.executable, "-c", program, str(ROOT), str(suite_dir)], check=True, capture_output=True,
                            env={**os.environ, test_ids.IDS_DIR_ENV: str(raw_dir)})
-            counts, sources = test_ids.collect(raw_dir, None)
+            counts, sources = test_ids.collect(raw_dir)
         self.assertEqual(test_ids.format_ids(counts),
                          "py:SampleTest.test_runs\tsuite.test_sample\tpass\t1\npy:SampleTest.test_skipped\tsuite.test_sample\tskip\t1\n")
         self.assertEqual(list(sources), ["py-sample"])
@@ -403,7 +387,7 @@ class MigrationBaselineTest(unittest.TestCase):
             (directory / 'revision.json').write_text(json.dumps([self.base, self.pin['tree'], leg]))
         self.head = self.root / 'head' / baseline.TSV
         self.head.parent.mkdir()
-        self.head.write_text(test_ids.format_ids(test_ids.collect(raw, None)[0]))
+        self.head.write_text(test_ids.format_ids(test_ids.collect(raw)[0]))
         self.stamp_head()
         self.args = SimpleNamespace(raw=raw, head=self.head, directory=self.root / 'baseline', mode='replay',
                                     scope='full', complete='true', fast='false')

@@ -153,8 +153,8 @@ def collect_base(pin, raw, output):
         checkout = Path(tmp) / 'base'
         subprocess.run(['git', 'worktree', 'add', '--quiet', '--detach', str(checkout), pin['base']], check=True)
         try:
-            subprocess.run(['python3', 'scripts/test_ids.py', 'collect', '--raw', str(raw.resolve()), '--tty',
-                            'tests/tty/cases', '--output', str(output.resolve())], cwd=checkout, check=True)
+            subprocess.run(['python3', 'scripts/test_ids.py', 'collect', '--raw', str(raw.resolve()),
+                            '--output', str(output.resolve())], cwd=checkout, check=True)
         finally:
             subprocess.run(['git', 'worktree', 'remove', '--force', str(checkout)], check=True)
 
