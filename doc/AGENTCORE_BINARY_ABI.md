@@ -4692,7 +4692,9 @@ sends what it sent before. `temperature` is 0 to 2, `top_p` 0 to 1,
 `json_object` or `json_schema`; anything else is `invalid_run_policy` with
 `problem` `request_overrides`. They reach the Session's provider through the
 same client fields the CLI sets, so each provider dialect sends the ones it
-takes, as the CLI does (OpenAI Chat Completions sends no `max_tokens`). A change
+takes, as the CLI does (OpenAI Chat Completions sends no `max_tokens`;
+Anthropic Messages has no `response_format`, which the CLI says once per session
+and a Session leaves out without an event). A change
 rebuilds the Session's provider while idle; a later `set_model` or `set_route`
 and the Session's sub-agents keep them.
 

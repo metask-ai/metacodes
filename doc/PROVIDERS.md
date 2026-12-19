@@ -260,7 +260,10 @@ metacodes providers add my-relay --base-url https://relay.example.com/v1 --proto
 
   For `anthropic_messages` and `gemini_generate_content` the address works
   with or without its trailing `/v1` or `/v1beta`: relay documentation
-  publishes both, and the root (`{root}`) is stored without it.
+  publishes both, and the root (`{root}`) is stored without it. An
+  `anthropic_messages` address ending in `/v1` that reaches a request another
+  way (written by hand into `config.json`, or `--base-url`) loses the `/v1`
+  there too, so requests go to `{root}/v1/messages`.
 
   A relay that serves several protocols is **one provider with one channel
   per protocol**: repeat `--protocol`. `--protocol <wire>=<url>` gives that
