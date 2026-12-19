@@ -574,9 +574,9 @@ end
             .map(|s| s["root"].as_str().unwrap())
             .collect();
         let want = [
-            work.join(".metacodes/skills"),
+            work.join(".metacodes").join("skills"),
             state.join("skills"),
-            home.join(".claude/skills"),
+            home.join(".claude").join("skills"),
         ];
         assert_eq!(roots.len(), want.len(), "{request}");
         for (root, want) in roots.iter().zip(want) {
@@ -1189,4 +1189,22 @@ fn a_quoted_git_path_is_cut_at_its_forward_slashes_only() {
         .filter(|r| r.starts_with(LEAD))
         .collect();
     assert_eq!(rows, vec![format!("{LEAD}\"a\\033b.zig\"")]);
+}
+
+#[test]
+fn the_empty_skill_report_names_the_state_root_skills_folder_with_the_platform_separator() {
+    use metacodes_tui::app::lines::skills_report;
+    use metacodes_tui::app::skills::SkillsDialog;
+    use metacodes_tui::app::skills::parse_catalog;
+    let root = Path::new("state");
+    let catalog = parse_catalog(r#"{"skills":[],"issues":[]}"#).unwrap();
+    let dialog = SkillsDialog::new(Some(catalog), Vec::new());
+    let report = skills_report(&dialog, Some(&root.display().to_string()));
+    assert!(
+        report.contains(&format!(
+            ":\n  {}  ~/.agents/skills",
+            root.join("skills").display()
+        )),
+        "{report}"
+    );
 }
