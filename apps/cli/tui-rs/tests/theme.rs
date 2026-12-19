@@ -36,18 +36,6 @@ fn buffer(d: &Driver) -> Buffer {
     term.backend().buffer().clone()
 }
 
-fn typed(d: &mut Driver, text: &str) {
-    d.event(Event::Paste(text.to_string()));
-    d.event(Event::Key(KeyEvent::new(
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-    )));
-}
-
-fn last_result(d: &Driver) -> String {
-    d.state.transcript.cells().last().unwrap().text.clone()
-}
-
 fn with_theme(variant: Variant, cap: ColorCapability) -> Driver {
     let mut d = Driver::new(
         "user hi\nassistant hello\nend\n",
@@ -88,9 +76,6 @@ fn theme_selection_follows_the_zig_table() {
     );
     assert!(Look::NoColor.unicode());
     assert!(!Look::Monochrome.unicode());
-    assert_eq!(Variant::parse("mono"), Some(Variant::Monochrome));
-    assert_eq!(Variant::parse("monochrome"), Some(Variant::Monochrome));
-    assert_eq!(Variant::parse("solarized"), None);
 }
 
 #[test]
@@ -505,74 +490,9 @@ fn monochrome_ask_dialog_uses_bracket_chips() {
 }
 
 #[test]
-fn theme_command_shows_switches_and_saves() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut d = Driver::new("", 80, 24, dir.path());
-    d.state.state_root = Some(dir.path().to_path_buf());
-    d.state.theme = Theme::new(Variant::Dark, ColorCapability::Truecolor);
-    typed(&mut d, "/theme");
-    assert_eq!(
-        last_result(&d),
-        "Theme: dark\nAvailable: auto, dark, light, mono · /theme <name> to switch"
-    );
-    typed(&mut d, "/theme sepia");
-    assert_eq!(
-        last_result(&d),
-        "Unknown theme 'sepia'. Available: auto, dark, light, mono"
-    );
-    typed(&mut d, "/theme mono");
-    assert_eq!(last_result(&d), "Theme set to monochrome");
-    assert_eq!(d.state.theme.look, Look::Monochrome);
-    let saved: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path().join("config.json")).unwrap())
-            .unwrap();
-    assert_eq!(saved["theme"], "mono");
-    assert!(d.rows().iter().any(|r| r.starts_with("------")));
-    assert_eq!(
-        startup_variant(false, Some(dir.path())),
-        Variant::Monochrome
-    );
-    typed(&mut d, "/theme light");
-    assert_eq!(last_result(&d), "Theme set to light");
-    assert_eq!(startup_variant(false, Some(dir.path())), Variant::Light);
-}
-
-#[test]
-fn theme_command_keeps_other_settings_and_says_when_it_cannot_save() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("config.json"),
-        r#"{"mouse": true, "theme": "dark"}"#,
-    )
-    .unwrap();
-    let mut d = Driver::new("", 80, 24, dir.path());
-    d.state.state_root = Some(dir.path().to_path_buf());
-    typed(&mut d, "/theme light");
-    let saved: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path().join("config.json")).unwrap())
-            .unwrap();
-    assert_eq!(saved["mouse"], true);
-    assert_eq!(saved["theme"], "light");
-    let blocker = dir.path().join("file");
-    std::fs::write(&blocker, "x").unwrap();
-    d.state.state_root = Some(blocker.join("root"));
-    typed(&mut d, "/theme dark");
-    assert!(
-        last_result(&d).starts_with("Not saved: "),
-        "{}",
-        last_result(&d)
-    );
-    assert_eq!(d.state.theme.variant, Variant::Dark);
-}
-
-#[test]
-fn startup_theme_takes_no_theme_then_the_saved_one_then_the_probe() {
-    let dir = tempfile::tempdir().unwrap();
-    assert_eq!(startup_variant(false, Some(dir.path())), Variant::Auto);
-    assert_eq!(startup_variant(false, None), Variant::Auto);
-    std::fs::write(dir.path().join("config.json"), r#"{"theme":"light"}"#).unwrap();
-    assert_eq!(startup_variant(false, Some(dir.path())), Variant::Light);
-    assert_eq!(startup_variant(true, Some(dir.path())), Variant::Monochrome);
+fn startup_theme_takes_no_theme_then_the_probe() {
+    assert_eq!(startup_variant(false), Variant::Auto);
+    assert_eq!(startup_variant(true), Variant::Monochrome);
     assert!(wants_background_probe(
         Variant::Auto,
         ColorCapability::Truecolor,

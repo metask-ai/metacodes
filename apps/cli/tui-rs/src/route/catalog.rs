@@ -643,13 +643,22 @@ pub fn build(
     })
 }
 
+const MESSAGES_PATH: &str = "/v1/messages";
+
 pub fn overridden(endpoint: &str, channel_base: &str, url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    if endpoint.trim_end_matches('/').ends_with(MESSAGES_PATH) {
+        if url.ends_with(MESSAGES_PATH) {
+            return url.to_string();
+        }
+        let root = url.strip_suffix("/v1").unwrap_or(url);
+        return format!("{root}{MESSAGES_PATH}");
+    }
     let base = channel_base.trim_end_matches('/');
     let suffix = match endpoint.strip_prefix(base) {
         Some(rest) if !base.is_empty() => rest,
         _ => origin_of(endpoint).1,
     };
-    let url = url.trim_end_matches('/');
     if suffix.is_empty() || url.ends_with(suffix) {
         url.to_string()
     } else {

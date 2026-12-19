@@ -113,8 +113,7 @@
           {"line": "POST /anthropic/v1/messages HTTP/1.1", "wire": "messages", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
         ],
         "stdout": "matrix messages reply"
-      },
-      "pending": {"cell": "K6", "reason": "owner 12-18: a Messages base ending in /v1 drops the extra /v1, as providers add does; fix PR A"}
+      }
     },
     {
       "id": "A9",
@@ -220,8 +219,7 @@
           {"line": "POST /v1/messages HTTP/1.1", "wire": "messages", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-metask"}]}
         ],
         "stdout": "matrix messages reply"
-      },
-      "pending": {"cell": "K7", "reason": "owner 12-18: the Metask base drops a trailing /v1 as well (with K6); fix PR A"}
+      }
     },
     {
       "id": "A14",
@@ -312,9 +310,9 @@
         "requests": [
           {"line": "POST /relay/v1/chat/completions HTTP/1.1", "wire": "chat", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}], "absent_headers": ["anthropic-version"]}
         ],
-        "stdout": "matrix chat reply"
-      },
-      "pending": {"cell": "K9", "reason": "owner 12-18: an explicit OpenAI protocol on a Messages route moves to the provider's OpenAI route and says so in one line; it is ignored today; fix PR A"}
+        "stdout": "matrix chat reply",
+        "stderr": "note: the OpenAI protocol chat_completions moves Matrix relay from its Anthropic Messages route to its OpenAI route: {origin}/relay/v1/chat/completions\n"
+      }
     },
     {
       "id": "A31b",
@@ -325,9 +323,9 @@
       "args": ["--provider", "matrix-relay", "--model", "relay-model", "--openai-protocol", "chat_completions", "-p", "hi"],
       "expect": {
         "exit": 2,
-        "requests": []
-      },
-      "pending": {"cell": "K9", "reason": "owner 12-18: with no OpenAI route the start stops and says why; today the protocol is ignored and the turn goes to Messages; fix PR A"}
+        "requests": [],
+        "stderr": "error: the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and Matrix relay has none: its route speaks Anthropic Messages."
+      }
     },
     {
       "id": "A32",
@@ -396,8 +394,7 @@
           {"line": "POST /relay/v1/messages HTTP/1.1", "wire": "messages", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]}
         ],
         "stdout": "matrix messages reply"
-      },
-      "pending": {"cell": "K6", "reason": "owner 12-18: a hand-written Anthropic base ending in /v1 drops the extra /v1, as providers add does; fix PR A"}
+      }
     },
     {
       "id": "A25",
@@ -551,8 +548,7 @@
         ],
         "stdout": "matrix messages reply",
         "stderr": "response_format"
-      },
-      "pending": {"cell": "K11", "reason": "owner 12-18: a Messages route cannot carry response_format and warns once per session instead of dropping it silently; fix PR A"}
+      }
     },
     {
       "id": "R2",

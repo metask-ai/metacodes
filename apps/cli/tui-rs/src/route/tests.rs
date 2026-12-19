@@ -702,6 +702,55 @@ fn a_base_url_moves_the_endpoint_and_keeps_its_path() {
 }
 
 #[test]
+fn a_messages_base_url_ending_in_v1_drops_it_before_v1_messages() {
+    let mut case = Case::new().env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell");
+    case.flags.provider = Some("deepseek".into());
+    case.flags.channel = Some("anthropic".into());
+    case.flags.base_url = Some("http://127.0.0.1:9/anthropic/v1".into());
+    assert_eq!(
+        case.chosen().route.unwrap().base_url,
+        "http://127.0.0.1:9/anthropic/v1/messages"
+    );
+    let mut case = Case::new().env("METASK_API_KEY", "sk-unit-metask");
+    case.flags.provider = Some("metask".into());
+    case.flags.base_url = Some("http://127.0.0.1:9/v1/".into());
+    assert_eq!(
+        case.chosen().route.unwrap().base_url,
+        "http://127.0.0.1:9/v1/messages"
+    );
+    for url in [
+        "http://h/anthropic/v1",
+        "http://h/anthropic/v1/",
+        "http://h/anthropic",
+    ] {
+        assert_eq!(
+            overridden(
+                "https://api.deepseek.example/anthropic/v1/messages",
+                "https://api.deepseek.example/anthropic",
+                url
+            ),
+            "http://h/anthropic/v1/messages"
+        );
+    }
+    assert_eq!(
+        overridden(
+            "http://127.0.0.1:9/relay/v1/messages",
+            "http://127.0.0.1:9/relay/v1",
+            "http://h/relay"
+        ),
+        "http://h/relay/v1/messages"
+    );
+    assert_eq!(
+        overridden(
+            "https://api.deepseek.example/chat/completions",
+            "https://api.deepseek.example",
+            "http://h/v1"
+        ),
+        "http://h/v1/chat/completions"
+    );
+}
+
+#[test]
 fn the_reasoning_flag_overrides_the_route_level() {
     let mut case = Case::new().env("METASK_API_KEY", "sk-unit-metask");
     case.flags.reasoning_effort = Some("max".into());

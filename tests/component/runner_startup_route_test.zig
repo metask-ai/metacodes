@@ -1530,6 +1530,162 @@ test "runner -p: --auth-precedence wins over METACODES_AUTH_PRECEDENCE, and the 
     }
 }
 
+const HOUSE_KEY_ENV = "HOUSE_MESSAGES_KEY";
+const HOUSE_KEY = "sk-placeholder-house-messages-key";
+
+fn houseConfig(a: std.mem.Allocator, origin: []const u8, messages_base: []const u8, with_openai: bool) ![]const u8 {
+    const openai_channel = if (with_openai)
+        try std.fmt.allocPrint(a, ", {{\"id\": \"openai\", \"base_url\": \"{s}/relay/v1\", \"protocol\": \"openai_chat\"}}", .{origin})
+    else
+        "";
+    return std.fmt.allocPrint(a,
+        \\{{"custom_providers": {{"house-messages": {{
+        \\  "display_name": "House messages",
+        \\  "credential_kinds": ["api_key"],
+        \\  "env_aliases": [{{"name": "{s}", "kind": "api_key", "canonical": true}}],
+        \\  "channels": [{{"id": "anthropic", "base_url": "{s}{s}", "protocol": "anthropic_messages"}}{s}],
+        \\  "models": [{{"request_model_id": "house-model", "display_name": "House model"}}]}}}}}}
+    , .{ HOUSE_KEY_ENV, origin, messages_base, openai_channel });
+}
+
+fn runBinary(case: *Case, binary: KeyRouteBinary, env: []const []const u8, args: []const []const u8) !Run {
+    return switch (binary) {
+        .runner => try case.run(env, args),
+        .cli => try case.runCli(env, args, true),
+    };
+}
+
+fn expectMessagesBaseDropsV1(binary: KeyRouteBinary) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+
+    var deepseek = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer deepseek.stop();
+    const deepseek_base = try std.fmt.allocPrint(a, "{s}/anthropic/v1", .{try originOf(a, deepseek)});
+    const flag = try runBinary(&case, binary, &.{"DEEPSEEK_API_KEY=" ++ DEEPSEEK_KEY}, &.{ "--provider", "deepseek", "--channel", "anthropic", "--model", "deepseek-flash", "--base-url", deepseek_base, "-p", "hi" });
+    try expectRequest(flag, deepseek, 1, "/anthropic/v1/messages", DEEPSEEK_KEY, "deepseek-flash");
+    try expectAbsent(flag.stderr, DEEPSEEK_KEY);
+
+    var metask = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer metask.stop();
+    const metask_base = try std.fmt.allocPrint(a, "{s}/v1", .{try originOf(a, metask)});
+    const metask_run = try runBinary(&case, binary, &.{"METASK_API_KEY=" ++ METASK_KEY}, &.{ "--provider", "metask", "--model", "glm-5.3", "--base-url", metask_base, "-p", "hi" });
+    try expectRequest(metask_run, metask, 1, "/v1/messages", METASK_KEY, "glm-5.3");
+    try expectAbsent(metask_run.stderr, METASK_KEY);
+
+    var relay = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try houseConfig(a, try originOf(a, relay), "/relay/v1/", false));
+    const config_run = try runBinary(&case, binary, &.{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY}, &.{ "--provider", "house-messages", "--model", "house-model", "-p", "hi" });
+    try expectRequest(config_run, relay, 1, "/relay/v1/messages", HOUSE_KEY, "house-model");
+    try expectAbsent(config_run.stderr, HOUSE_KEY);
+}
+
+test "runner -p protocol route: metacodes-runner sends a Messages base ending in /v1 to <base>/messages: --base-url on a built-in channel, a Metask --base-url, and a hand-written config.json channel" {
+    try expectMessagesBaseDropsV1(.runner);
+}
+
+test "runner -p protocol route: metacodes sends a Messages base ending in /v1 to <base>/messages: --base-url on a built-in channel, a Metask --base-url, and a hand-written config.json channel" {
+    try expectMessagesBaseDropsV1(.cli);
+}
+
+fn expectChatBody(captured: harness.CapturedRequest) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, captured.body(), .{});
+    defer parsed.deinit();
+    const body = parsed.value.object;
+    try testing.expect(body.get("messages") != null);
+    try testing.expect(body.get("stream_options") != null);
+    try testing.expect(body.get("input") == null);
+}
+
+const PROTOCOL_MOVE_NOTE = "note: the OpenAI protocol chat_completions moves House messages from its Anthropic Messages route to its OpenAI route: ";
+
+fn expectExplicitProtocolMoves(binary: KeyRouteBinary) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{ OPENAI_SSE, OPENAI_SSE }, 0);
+    defer relay.stop();
+    const origin = try originOf(a, relay);
+    try case.write("state/config.json", try houseConfig(a, origin, "/relay", true));
+    const note = try std.fmt.allocPrint(a, "{s}{s}/relay/v1/chat/completions\n", .{ PROTOCOL_MOVE_NOTE, origin });
+
+    const flag = try runBinary(&case, binary, &.{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY}, &.{ "--provider", "house-messages", "--model", "house-model", "--openai-protocol", "chat_completions", "-p", "hi" });
+    try expectRequest(flag, relay, 1, "/relay/v1/chat/completions", HOUSE_KEY, "house-model");
+    try testing.expect(headerValue(relay.lastRequest().?, "anthropic-version") == null);
+    try expectChatBody(relay.lastRequest().?);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, flag.stderr, note));
+
+    const env = try runBinary(&case, binary, &.{ HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY, "METACODES_OPENAI_PROTOCOL=chat" }, &.{ "--provider", "house-messages", "--model", "house-model", "-p", "hi" });
+    try expectRequest(env, relay, 2, "/relay/v1/chat/completions", HOUSE_KEY, "house-model");
+    try expectChatBody(relay.lastRequest().?);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, env.stderr, note));
+    try expectAbsent(env.stderr, HOUSE_KEY);
+}
+
+test "runner -p protocol route: metacodes-runner with an explicit OpenAI protocol on a provider whose default route is Messages moves to its OpenAI route and says so in one line" {
+    try expectExplicitProtocolMoves(.runner);
+}
+
+test "runner -p protocol route: metacodes with an explicit OpenAI protocol on a provider whose default route is Messages moves to its OpenAI route and says so in one line" {
+    try expectExplicitProtocolMoves(.cli);
+}
+
+test "runner -p protocol route: an explicit OpenAI protocol on a provider with only a Messages route, or with --channel naming its Messages route, exits 2 before any request and says why" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{ ANTHROPIC_SSE, ANTHROPIC_SSE }, 0);
+    defer relay.stop();
+    const origin = try originOf(a, relay);
+
+    try case.write("state/config.json", try houseConfig(a, origin, "/relay", false));
+    const only_messages = try case.run(&.{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY}, &.{ "--provider", "house-messages", "--model", "house-model", "--openai-protocol", "chat_completions", "-p", "hi" });
+    errdefer std.debug.print("only Messages: exit {d}; stderr:\n{s}\n", .{ only_messages.exit_code, only_messages.stderr });
+    try testing.expectEqual(@as(i32, 2), only_messages.exit_code);
+    try testing.expectEqual(@as(usize, 0), relay.requestCount());
+    try testing.expectEqualStrings("error: the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and House messages has none: its route speaks Anthropic Messages. Drop the protocol, or choose a provider with an OpenAI route.", lastLine(only_messages.stderr));
+
+    try case.write("state/config.json", try houseConfig(a, origin, "/relay", true));
+    const named_channel = try case.run(&.{ HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY, "METACODES_OPENAI_PROTOCOL=chat_completions" }, &.{ "--provider", "house-messages", "--channel", "anthropic", "--model", "house-model", "-p", "hi" });
+    errdefer std.debug.print("--channel anthropic: exit {d}; stderr:\n{s}\n", .{ named_channel.exit_code, named_channel.stderr });
+    try testing.expectEqual(@as(i32, 2), named_channel.exit_code);
+    try testing.expectEqual(@as(usize, 0), relay.requestCount());
+    try testing.expectEqualStrings("error: --channel or --offer chose the Anthropic Messages route of House messages, and the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route. Drop one of them, or choose its OpenAI route: --channel openai", lastLine(named_channel.stderr));
+}
+
+const RESPONSE_FORMAT_WARNING = "warning: --response-format json_object is not sent: Anthropic Messages has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).\n";
+
+test "runner -p protocol route: --response-format on a Messages route is left out of the request with one warning; without it, or on an OpenAI route, there is none" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{ ANTHROPIC_SSE, ANTHROPIC_SSE, OPENAI_SSE }, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try houseConfig(a, try originOf(a, relay), "/relay", true));
+    const env = [_][]const u8{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY};
+
+    const asked = try case.run(&env, &.{ "--provider", "house-messages", "--model", "house-model", "--response-format", "json_object", "-p", "hi" });
+    try expectRequest(asked, relay, 1, "/relay/v1/messages", HOUSE_KEY, "house-model");
+    try testing.expect(relay.lastRequest().?.jsonField("response_format") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, asked.stderr, RESPONSE_FORMAT_WARNING));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, asked.stderr, "response_format"));
+
+    const plain = try case.run(&env, &.{ "--provider", "house-messages", "--model", "house-model", "-p", "hi" });
+    try expectRequest(plain, relay, 2, "/relay/v1/messages", HOUSE_KEY, "house-model");
+    try expectAbsent(plain.stderr, "response_format");
+
+    const chat = try case.run(&env, &.{ "--provider", "house-messages", "--channel", "openai", "--model", "house-model", "--response-format", "json_object", "-p", "hi" });
+    try expectRequest(chat, relay, 3, "/relay/v1/chat/completions", HOUSE_KEY, "house-model");
+    try testing.expectEqualStrings("{\"type\":\"json_object\"}", relay.lastRequest().?.jsonField("response_format") orelse "");
+    try expectAbsent(chat.stderr, "response_format");
+}
+
 const RESPONSES_SSE =
     "event: response.output_text.delta\n" ++
     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"ok\"}\n\n" ++
@@ -1618,4 +1774,23 @@ test "runner -p: --openai-protocol chat on a provider that lists only Chat Compl
 
     const out = try case.run(&.{RELAY_ENV ++ "=" ++ RELAY_KEY}, &.{ "--provider", "house-relay", "--model", "relay-model", "--openai-protocol", "chat", "-p", "hi" });
     try expectOpenAiTurn(out, relay, "/relay/v1/chat/completions", .chat_completions);
+}
+
+test "runner -p protocol route: an explicit responses protocol on a provider whose only OpenAI channel speaks Chat Completions moves there, sends to /responses, and the note names /responses" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{RESPONSES_SSE}, 0);
+    defer relay.stop();
+    const origin = try originOf(a, relay);
+    try case.write("state/config.json", try houseConfig(a, origin, "/relay", true));
+    const note = try std.fmt.allocPrint(a, "note: the OpenAI protocol responses moves House messages from its Anthropic Messages route to its OpenAI route: {s}/relay/v1/responses\n", .{origin});
+
+    const out = try case.run(&.{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY}, &.{ "--provider", "house-messages", "--model", "house-model", "--openai-protocol", "responses", "-p", "hi" });
+    try expectOpenAiTurn(out, relay, "/relay/v1/responses", .responses);
+    try testing.expectEqual(@as(usize, 1), relay.requestCount());
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, note));
+    try expectAbsent(out.stderr, "/relay/v1/chat/completions");
+    try expectAbsent(out.stderr, HOUSE_KEY);
 }

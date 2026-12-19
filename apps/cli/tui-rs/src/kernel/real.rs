@@ -2911,6 +2911,12 @@ impl RuleViews {
 
 impl RealKernel {
     fn read_session(&mut self, id: &str) -> Vec<SavedMessage> {
+        let mut messages = self.read_pages(id);
+        super::event::show_skill_calls(&mut messages);
+        messages
+    }
+
+    fn read_pages(&mut self, id: &str) -> Vec<SavedMessage> {
         let Some(call) = self.api.transcript().read_messages() else {
             return Vec::new();
         };

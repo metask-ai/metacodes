@@ -214,15 +214,15 @@ fn slash_opens_the_command_menu_with_zig_names_hints_and_descriptions() {
     typed(&mut d, "/");
     let rows = menu_rows(&d);
     assert_eq!(rows.len(), 10);
-    assert_eq!(rows[0], "  /add-dir <path>   Add a working directory");
-    assert_eq!(rows[1], "  /agents           List available subagents");
+    assert_eq!(rows[0], "  /add-dir <path>  Add a working directory");
+    assert_eq!(rows[1], "  /agents          List available subagents");
     assert!(rows.iter().all(|r| !r.contains("/alias")));
     for _ in 0..11 {
         d.event(key(KeyCode::Down));
     }
     let rows = menu_rows(&d);
     assert!(rows[0].starts_with("  /bug"), "{rows:#?}");
-    assert!(rows[9].starts_with("  /goal"), "{rows:#?}");
+    assert!(rows[9].starts_with("  /hooks"), "{rows:#?}");
 }
 
 #[test]
@@ -233,7 +233,7 @@ fn slash_menu_matches_prefix_first_then_substring() {
             .map(|c| c.name)
             .collect()
     };
-    assert_eq!(names("/co"), vec!["/commit", "/compact", "/cost"]);
+    assert_eq!(names("/co"), vec!["/commit", "/compact"]);
     assert_eq!(names("/config"), Vec::<&str>::new());
     assert_eq!(names("/ode"), vec!["/mode", "/model"]);
     assert_eq!(names("/x y"), Vec::<&str>::new());
@@ -244,18 +244,26 @@ fn slash_menu_matches_prefix_first_then_substring() {
 fn arrows_move_the_highlight_and_enter_runs_the_selected_command() {
     let dir = project();
     let mut d = Driver::new("", 80, 24, dir.path());
-    typed(&mut d, "/co");
+    typed(&mut d, "/m");
+    let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
+    assert_eq!(&names[..4], ["/mcp", "/memory", "/mode", "/model"]);
     d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Down));
     assert_eq!(d.state.menu_sel, 2);
-    d.event(key(KeyCode::Down));
+    for _ in 2..names.len() {
+        d.event(key(KeyCode::Down));
+    }
     assert_eq!(d.state.menu_sel, 0);
     d.event(key(KeyCode::Up));
-    assert_eq!(d.state.menu_sel, 2);
+    assert_eq!(d.state.menu_sel, names.len() - 1);
+    for _ in 0..names.len() - 1 {
+        d.event(key(KeyCode::Up));
+    }
+    assert_eq!(d.state.menu_sel, 0);
     d.event(key(KeyCode::Enter));
-    assert_eq!(texts(&d, CellKind::User).last().unwrap(), "/cost");
+    assert_eq!(texts(&d, CellKind::User).last().unwrap(), "/mcp");
     assert!(d.state.composer.is_empty());
-    assert_eq!(d.state.history.last().unwrap(), "/cost");
+    assert_eq!(d.state.history.last().unwrap(), "/mcp");
 }
 
 #[test]
@@ -320,8 +328,10 @@ fn esc_closes_the_menu_keeps_the_draft_and_the_next_edit_reopens_it() {
     assert_eq!(d.kernel.inputs, vec!["/co".to_string()]);
     typed(&mut d, "/co");
     d.event(key(KeyCode::Esc));
-    typed(&mut d, "s");
-    assert_eq!(menu_rows(&d).len(), 1);
+    typed(&mut d, "mm");
+    let rows = menu_rows(&d);
+    assert!(rows[0].starts_with("  /commit "), "{rows:#?}");
+    assert!(rows[1..].iter().all(|r| r.is_empty()), "{rows:#?}");
 }
 
 #[test]
@@ -363,7 +373,7 @@ fn menus_open_while_a_reply_streams_and_tab_completes() {
     d.advance(2);
     typed(&mut d, "/co");
     let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
-    assert_eq!(names, vec!["/commit", "/compact", "/cost"]);
+    assert_eq!(names, vec!["/commit", "/compact"]);
     d.event(key(KeyCode::Tab));
     assert_eq!(d.state.composer.text(), "/commit");
 }
@@ -1375,6 +1385,25 @@ fn a_typed_line_feed_between_two_letters_keeps_both_in_one_draft() {
 }
 
 #[test]
+fn a_tab_in_a_paste_without_markers_is_sent_as_a_tab() {
+    let mut d = driver("");
+    unbracketed_burst(&mut d, "col1\tcol2");
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "col1\tcol2");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.inputs, vec!["col1\tcol2".to_string()]);
+}
+
+#[test]
+fn a_tab_typed_after_a_pause_still_completes() {
+    let mut d = driver("");
+    unbracketed_burst(&mut d, "/hel");
+    settle_burst(&mut d);
+    d.event(key(KeyCode::Tab));
+    assert_eq!(d.state.composer.text(), "/help");
+}
+
+#[test]
 fn a_question_mark_inside_a_burst_is_text_not_the_help_toggle() {
     let mut d = driver("");
     console_records(&mut d, "a?", std::time::Duration::from_micros(100));
@@ -1732,6 +1761,7 @@ fn unbracketed_burst(d: &mut Driver, text: &str) {
     for ch in text.chars() {
         let code = match ch {
             '\r' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
             c => KeyCode::Char(c),
         };
         d.event(key(code));

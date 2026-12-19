@@ -374,6 +374,25 @@ impl PasteBurst {
         EnterDecision::Submit
     }
 
+    pub fn continues_at(&self, now: Instant) -> bool {
+        let within = |at: Instant, limit: Duration| now.saturating_duration_since(at) <= limit;
+        if self
+            .held_enter
+            .is_some_and(|at| within(at, PASTE_BURST_CHAR_INTERVAL))
+        {
+            return true;
+        }
+        let limit = if self.is_active_internal() {
+            PASTE_BURST_ACTIVE_IDLE_TIMEOUT
+        } else {
+            PASTE_BURST_CHAR_INTERVAL
+        };
+        self.is_active()
+            && self
+                .last_plain_char_time
+                .is_some_and(|at| within(at, limit))
+    }
+
     pub fn holds_enter(&self) -> bool {
         self.held_enter.is_some()
     }

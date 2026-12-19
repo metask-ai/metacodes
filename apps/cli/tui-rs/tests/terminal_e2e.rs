@@ -3,6 +3,7 @@ mod common;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::Instant;
 
 use common::*;
 
@@ -14,6 +15,8 @@ const KITTY_PUSH: &[u8] = b"\x1b[>1u";
 const KITTY_ASK: &[u8] = b"\x1b[?u";
 const CTRL_Z: &[u8] = b"\x1a";
 const CTRL_G: &[u8] = b"\x07";
+const LEFT: &[u8] = b"\x1b[D";
+const BACKSPACE: &[u8] = b"\x7f";
 
 struct Setup<'a> {
     script: &'a str,
@@ -21,6 +24,7 @@ struct Setup<'a> {
     answers: Answers,
     config: Option<&'a str>,
     editor: Option<&'a str>,
+    files: &'a [&'a str],
 }
 
 impl Default for Setup<'_> {
@@ -31,6 +35,7 @@ impl Default for Setup<'_> {
             answers: Answers::default(),
             config: None,
             editor: None,
+            files: &[],
         }
     }
 }
@@ -47,6 +52,9 @@ fn launch(setup: Setup<'_>) -> Session {
     spec.answers = setup.answers;
     spec.env
         .push(("TMPDIR".into(), dir.path().to_string_lossy().into_owned()));
+    for name in setup.files {
+        std::fs::write(dir.path().join(name), "x").unwrap();
+    }
     if let Some(body) = setup.editor {
         let path = dir.path().join("editor.sh");
         runnable::script(&path, body);
@@ -469,6 +477,49 @@ fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
         s.wait_for("second esc clears", |s| s.draft_lines() == [""]);
         s.settle(Duration::from_millis(60));
     }
+    quit(&mut s);
+}
+
+#[test]
+fn ctrl_i_in_both_csi_u_encodings_completes_an_at_reference_like_tab_in_pty() {
+    let mut s = launch(Setup {
+        files: &["README.md"],
+        ..Setup::default()
+    });
+    ready(&mut s);
+    assert!(
+        find(&s.raw, KITTY_PUSH).is_some(),
+        "the keyboard protocol is on"
+    );
+    for tab in [&b"\x1b[105;5u"[..], b"\x1b[27;5;105~", b"\x1b[105;69u"] {
+        type_draft(&mut s, "@R");
+        s.wait_for("file menu", |s| {
+            s.lines().iter().any(|l| l.contains("+ README.md"))
+        });
+        s.send(tab);
+        s.wait_for("completed reference", |s| s.draft_lines() == ["@README.md"]);
+        clear_draft(&mut s);
+    }
+    quit(&mut s);
+}
+
+#[test]
+fn a_tab_in_a_paste_without_markers_stays_in_the_draft_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"col1\tcol2");
+    s.wait_for("pasted text", |s| {
+        s.draft_lines()
+            .first()
+            .is_some_and(|l| l.starts_with("col1") && l.trim_end().ends_with("col2"))
+    });
+    s.settle(Duration::from_millis(100));
+    s.send_slowly(&[LEFT, LEFT, LEFT, LEFT, BACKSPACE]);
+    s.wait_for("the Tab before col2 deleted", |s| {
+        s.draft_lines() == ["col1col2"]
+    });
+    s.settle(Duration::from_millis(100));
+    assert_eq!(s.draft_lines(), ["col1col2"]);
     quit(&mut s);
 }
 
@@ -1148,7 +1199,11 @@ fn open_viewer(s: &mut Session) {
     s.wait_for("transcript viewer", viewer_open);
 }
 
-fn split_arrow(s: &mut Session, resize: bool, rest: &[u8]) {
+const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
+const FRAME_MARK: &[u8] = b"\x1b]7717;";
+
+fn split_arrow(s: &mut Session, stalls: &Stalls, resize: bool, rest: &[u8]) -> Option<String> {
+    let esc_sent = Instant::now();
     s.send(ESC);
     std::thread::sleep(Duration::from_millis(5));
     if resize {
@@ -1166,9 +1221,18 @@ fn split_arrow(s: &mut Session, resize: bool, rest: &[u8]) {
     }
     std::thread::sleep(Duration::from_millis(5));
     s.send(rest);
+    let apart = esc_sent.elapsed();
+    (apart >= LONE_ESC_WAIT).then(|| {
+        format!(
+            "ESC and {:?} were written {apart:?} apart, the test process stalled for {:?}",
+            String::from_utf8_lossy(rest),
+            stalls.longest_since(esc_sent)
+        )
+    })
 }
 
-fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) {
+fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) -> Timing {
+    let stalls = Stalls::watch();
     let mut s = launch(Setup::default());
     ready(&mut s);
     s.send(CTRL_R);
@@ -1177,35 +1241,45 @@ fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) {
     s.wait_for("query", |s| {
         s.lines().iter().any(|l| l.contains("(reverse-search)`zz'"))
     });
-    split_arrow(&mut s, resize, rest);
+    if let Some(why) = split_arrow(&mut s, &stalls, resize, rest) {
+        return Timing::Stalled(why);
+    }
     s.wait_for("search ended", |s| !searching(s));
     s.settle(Duration::from_millis(300));
     assert_eq!(s.draft_lines(), [""], "{}", s.dump());
 
     open_viewer(&mut s);
-    split_arrow(&mut s, resize, rest);
+    if let Some(why) = split_arrow(&mut s, &stalls, resize, rest) {
+        return Timing::Stalled(why);
+    }
     s.settle(Duration::from_millis(300));
     assert!(viewer_open(&s), "{}", s.dump());
+    let frames = s.count(FRAME_MARK);
     s.send(b"q");
     s.wait_for("viewer closed by q", |s| !viewer_open(s));
     s.settle(Duration::from_millis(100));
+    s.wait_for("the prompt drawn in a frame after q", |s| {
+        let (a, b) = s.input_rows();
+        !viewer_open(s) && s.count(FRAME_MARK) > frames && a < b && s.lines()[a].starts_with('❯')
+    });
     assert_eq!(s.draft_lines(), [""], "{}", s.dump());
     quit(&mut s);
+    Timing::Kept
 }
 
 #[test]
 fn an_arrow_key_split_by_a_resize_does_not_end_search_or_close_the_viewer() {
-    arrow_split_in_search_and_viewer(true, b"[A");
+    retry_stalled(3, || arrow_split_in_search_and_viewer(true, b"[A"));
 }
 
 #[test]
 fn an_arrow_key_split_without_a_resize_does_not_end_search_or_close_the_viewer() {
-    arrow_split_in_search_and_viewer(false, b"[A");
+    retry_stalled(3, || arrow_split_in_search_and_viewer(false, b"[A"));
 }
 
 #[test]
 fn an_ss3_arrow_key_split_after_its_esc_does_not_end_search_or_close_the_viewer() {
-    arrow_split_in_search_and_viewer(false, b"OA");
+    retry_stalled(3, || arrow_split_in_search_and_viewer(false, b"OA"));
 }
 
 #[test]
