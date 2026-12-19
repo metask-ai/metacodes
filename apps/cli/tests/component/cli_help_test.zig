@@ -88,7 +88,7 @@ test "top-level --help-all names no built-in terminal interface and marks the fl
         var needle_buf: [64]u8 = undefined;
         const at = std.mem.indexOf(u8, full.stdout, try std.fmt.bufPrint(&needle_buf, "  {s} ", .{flag})) orelse return error.TestUnexpectedResult;
         const line_end = std.mem.indexOfScalarPos(u8, full.stdout, at, '\n') orelse full.stdout.len;
-        try std.testing.expect(std.mem.endsWith(u8, full.stdout[at..line_end], "not interactive)"));
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, full.stdout[at..line_end], "\r"), "not interactive)"));
     }
     try expectHelp(&.{"--help-all"}, "Evaluation & harness gates (headless -p):");
 }
