@@ -29,7 +29,7 @@ fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
 // 从前的窄字符 `_open`/`_mkdir` 恰好用同一个代码页解回去,所以"看起来能用"。这里改从
 // `GetEnvironmentVariableW` 读、转成 UTF-8 写进**每个公开函数自己的静态缓冲**(#121 输入侧)。
 // 静态缓冲:homeDir/tempDir 的返回值被调用方长期持有(App 配置),不能借用栈;每次调用都重新
-// 读环境(测试会 setEnv 后再调),并发调用写入同样的字节,无害。
+// 读环境(测试会 setEnv 后再调),并发调用会数据竞争,后续调用也会覆盖此前返回的切片。
 var home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var userprofile_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var home_resolved_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
@@ -42,6 +42,20 @@ var codex_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undef
 var launcher_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var invoked_command_utf8: if (is_windows) [256]u8 else void = undefined;
 var git_bash_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var rg_bin_utf8: if (is_windows) [std.fs.max_path_bytes + 1]u8 else void = undefined;
+
+fn envNonEmptyZ(name: [*:0]const u8) ?[:0]const u8 {
+    const v = std.c.getenv(name) orelse return null;
+    const s = std.mem.span(v);
+    return if (s.len > 0) s else null;
+}
+
+fn envNonEmptyWZ(name: [*:0]const u16, out: []u8) ?[:0]const u8 {
+    if (out.len == 0) return null;
+    const s = envNonEmptyW(name, out[0 .. out.len - 1]) orelse return null;
+    out[s.len] = 0;
+    return out[0..s.len :0];
+}
 
 fn envNonEmptyW(name: [*:0]const u16, out: []u8) ?[]const u8 {
     var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
@@ -52,6 +66,7 @@ fn envNonEmptyW(name: [*:0]const u16, out: []u8) ?[]const u8 {
     return if (len > 0) out[0..len] else null;
 }
 extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;
+extern "kernel32" fn SetLastError(dwErrCode: u32) callconv(.winapi) void;
 
 pub fn windowsHomeFrom(home: ?[]const u8, userprofile: ?[]const u8, homedrive: ?[]const u8, homepath: ?[]const u8, out: []u8) ?[]const u8 {
     if (home) |raw| {
@@ -220,6 +235,66 @@ pub fn envOwnedZ(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[
     return try gpa.dupeZ(u8, value);
 }
 
+pub const RawEnvValue = union(enum) {
+    unset,
+    empty,
+    value: []const u8,
+    too_long,
+};
+
+pub fn envRaw(name: []const u8, out: []u8) RawEnvValue {
+    if (is_windows) {
+        var wname: [256:0]u16 = undefined;
+        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return .too_long;
+        if (wlen >= wname.len) return .too_long;
+        wname[wlen] = 0;
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        SetLastError(0);
+        const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
+        if (n == 0) {
+            return switch (std.os.windows.GetLastError()) {
+                .ENVVAR_NOT_FOUND => .unset,
+                .SUCCESS => .empty,
+                else => .too_long,
+            };
+        }
+        if (n >= wbuf.len) return .too_long;
+        const utf8_len = wideEnvUtf8Len(wbuf[0..n]) orelse return .too_long;
+        if (utf8_len == 0) return .empty;
+        if (utf8_len > out.len) return .too_long;
+        const len = std.unicode.utf16LeToUtf8(out[0..utf8_len], wbuf[0..n]) catch return .too_long;
+        return if (len == 0) .empty else .{ .value = out[0..len] };
+    }
+    var zname: [256:0]u8 = undefined;
+    if (name.len >= zname.len) return .too_long;
+    @memcpy(zname[0..name.len], name);
+    zname[name.len] = 0;
+    const raw = std.c.getenv(zname[0..name.len :0].ptr) orelse return .unset;
+    const s = std.mem.span(raw);
+    if (s.len == 0) return .empty;
+    if (s.len > out.len) return .too_long;
+    @memcpy(out[0..s.len], s);
+    return .{ .value = out[0..s.len] };
+}
+
+pub fn envIsPresent(name: []const u8) bool {
+    if (is_windows) {
+        var wname: [256:0]u16 = undefined;
+        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return true;
+        if (wlen >= wname.len) return true;
+        wname[wlen] = 0;
+        var tiny: [1]u16 = undefined;
+        SetLastError(0);
+        const n = GetEnvironmentVariableW(&wname, &tiny, tiny.len);
+        return !(n == 0 and std.os.windows.GetLastError() == .ENVVAR_NOT_FOUND);
+    }
+    var zname: [256:0]u8 = undefined;
+    if (name.len >= zname.len) return true;
+    @memcpy(zname[0..name.len], name);
+    zname[name.len] = 0;
+    return std.c.getenv(zname[0..name.len :0].ptr) != null;
+}
+
 pub fn envIsSet(name: []const u8) bool {
     if (is_windows) {
         var wname: [256:0]u16 = undefined;
@@ -252,6 +327,21 @@ pub const git_bash_env_name = "METACODES_GIT_BASH_PATH";
 pub fn gitBashEnv() ?[]const u8 {
     if (!is_windows) return null;
     return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral(git_bash_env_name), &git_bash_utf8);
+}
+
+pub fn formalKernelPathEnv(out: []u8) ?[]const u8 {
+    if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("METACODES_FORMAL_KERNEL_PATH"), out);
+    return envNonEmpty("METACODES_FORMAL_KERNEL_PATH");
+}
+
+pub fn projectKernelPathEnv(out: []u8) ?[]const u8 {
+    if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("METACODES_PROJECT_KERNEL_PATH"), out);
+    return envNonEmpty("METACODES_PROJECT_KERNEL_PATH");
+}
+
+pub fn rgBinEnv() ?[:0]const u8 {
+    if (is_windows) return envNonEmptyWZ(std.unicode.utf8ToUtf16LeStringLiteral("RG_BIN"), &rg_bin_utf8);
+    return envNonEmptyZ("RG_BIN");
 }
 
 /// 当前进程完整环境,`KEY=VALUE` UTF-8 串(arena 持有)。MCP stdio server 的子进程环境由此
@@ -745,6 +835,34 @@ test "envIsSet: an empty variable is unset, a set non-empty one is set" {
     try std.testing.expect(!envIsSet("METACODES_TEST_ENV_SET"));
 }
 
+test "envRaw and envIsPresent distinguish unset, empty, value, and too_long" {
+    const name = "METACODES_TEST_ENV_RAW";
+    defer setEnvUtf8(name, null) catch {};
+    var buf: [4]u8 = undefined;
+    try setEnvUtf8(name, null);
+    try std.testing.expectEqual(RawEnvValue.unset, envRaw(name, &buf));
+    try std.testing.expect(!envIsPresent(name));
+    try setEnvUtf8(name, "");
+    try std.testing.expectEqual(RawEnvValue.empty, envRaw(name, &buf));
+    try std.testing.expect(envIsPresent(name));
+    try setEnvUtf8(name, "abcd");
+    switch (envRaw(name, &buf)) {
+        .value => |v| try std.testing.expectEqualStrings("abcd", v),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(envIsPresent(name));
+    try setEnvUtf8(name, "abcde");
+    try std.testing.expectEqual(RawEnvValue.too_long, envRaw(name, &buf));
+    try std.testing.expect(envIsPresent(name));
+    if (is_windows) {
+        const wname = std.unicode.utf8ToUtf16LeStringLiteral(name);
+        const bad = [_:0]u16{0xD800};
+        try std.testing.expect(SetEnvironmentVariableW(wname, &bad) != 0);
+        try std.testing.expectEqual(RawEnvValue.too_long, envRaw(name, &buf));
+        try std.testing.expect(envIsPresent(name));
+    }
+}
+
 test "W-P1-08 windowsHomeFrom: a verbatim prefix is stripped before the checks, as the TUI does" {
     var out: [std.fs.max_path_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("C:\\home\\a", windowsHomeFrom("\\\\?\\C:\\home\\a", null, null, null, &out).?);
@@ -770,4 +888,49 @@ test "W-P0-05 setEnvUtf8: a name of 256 bytes or a value of 1024 bytes is refuse
     try std.testing.expectError(error.ValueTooLong, setEnvUtf8("METACODES_TEST_ENV_LIMIT", "v" ** 1024));
     try setEnvUtf8("METACODES_TEST_ENV_LIMIT", "v" ** 1023);
     try setEnvUtf8("METACODES_TEST_ENV_LIMIT", null);
+}
+
+test "kernel and rg path env helpers treat empty as unset" {
+    const a = std.testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        get: *const fn ([]u8) ?[]const u8,
+    }{
+        .{ .name = "METACODES_FORMAL_KERNEL_PATH", .get = formalKernelPathEnv },
+        .{ .name = "METACODES_PROJECT_KERNEL_PATH", .get = projectKernelPathEnv },
+    };
+    var buf1: [std.fs.max_path_bytes]u8 = undefined;
+    var buf2: [std.fs.max_path_bytes]u8 = undefined;
+    for (cases) |c| {
+        const saved = try envOwnedZ(a, c.name);
+        defer {
+            defer if (saved) |v| a.free(v);
+            setEnvUtf8(c.name, saved) catch {};
+        }
+        try setEnvUtf8(c.name, "");
+        try std.testing.expect(c.get(&buf1) == null);
+        try setEnvUtf8(c.name, "C:\\Users\\张三\\kernel");
+        const first = c.get(&buf1).?;
+        try std.testing.expectEqualStrings("C:\\Users\\张三\\kernel", first);
+        if (is_windows) {
+            try setEnvUtf8(c.name, "C:\\Users\\张三\\other");
+            const second = c.get(&buf2).?;
+            try std.testing.expectEqualStrings("C:\\Users\\张三\\kernel", first);
+            try std.testing.expectEqualStrings("C:\\Users\\张三\\other", second);
+        }
+        try setEnvUtf8(c.name, null);
+        try std.testing.expect(c.get(&buf1) == null);
+    }
+    const saved_rg = try envOwnedZ(a, "RG_BIN");
+    defer {
+        defer if (saved_rg) |v| a.free(v);
+        setEnvUtf8("RG_BIN", saved_rg) catch {};
+    }
+    try setEnvUtf8("RG_BIN", "");
+    try std.testing.expect(rgBinEnv() == null);
+    try setEnvUtf8("RG_BIN", "C:\\Users\\张三\\rg.exe");
+    try std.testing.expectEqualStrings("C:\\Users\\张三\\rg.exe", rgBinEnv().?);
+    try std.testing.expectEqualStrings("C:\\Users\\张三\\rg.exe", std.mem.span(rgBinEnv().?.ptr));
+    try setEnvUtf8("RG_BIN", null);
+    try std.testing.expect(rgBinEnv() == null);
 }

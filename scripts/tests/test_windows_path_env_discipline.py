@@ -14,12 +14,20 @@ PATH_ENV_NAMES = (
     "METACODES_LOG_FILE",
     "METACODES_KG_CONFIG",
     "METACODES_RECORD_DIR",
+    "METACODES_LEDGER_DIR",
+    "METACODES_FORMAL_KERNEL_PATH",
+    "METACODES_PROJECT_KERNEL_PATH",
+    "METACODES_FORMAL_TELEMETRY_PATH",
+    "RG_BIN",
+    "PATH",
+    "PATHEXT",
 )
 HOME_ENV_NAMES = ("HOME", "USERPROFILE")
 HOME_ALLOWED = {"packages/base/src/platform/paths.zig"}
+PATH_ALLOWED = {"packages/base/src/platform/paths.zig"}
 TEST_OPEN = re.compile(r"^\s*test\b.*\{\s*$")
 CONST_STRING = re.compile(r"\bconst\s+(?P<name>\w+)\s*=\s*\"(?P<value>[A-Z_]+)\"\s*;")
-FN_HEADER = re.compile(r"\bfn\s+(?P<name>\w+)\(\s*(?P<param>\w+)\s*:")
+FN_HEADER = re.compile(r"\bfn\s+(?P<name>\w+)\(\s*(?:comptime\s+)?(?P<param>\w+)\s*:")
 
 
 def code_lines(text: str):
@@ -85,7 +93,7 @@ def violations(root: Path) -> list[str]:
                     name = arg[1:-1]
                 else:
                     name = names.get(arg.split(".")[-1].removesuffix(".ptr"), "")
-                if name in PATH_ENV_NAMES:
+                if name in PATH_ENV_NAMES and rel not in PATH_ALLOWED:
                     problems.append(
                         f"{rel}:{number}: {name} read through getenv; use platform.paths.envOwnedZ (value) or envIsSet (presence)"
                     )
@@ -110,6 +118,10 @@ class WindowsPathEnvDiscipline(unittest.TestCase):
                 "    const v = std.c.getenv(name.ptr) orelse return null;\n"
                 "    return std.mem.span(v);\n"
                 "}\n"
+                "fn envSpan(comptime name: [*:0]const u8) ?[]const u8 {\n"
+                "    const v = std.c.getenv(name) orelse return null;\n"
+                "    return std.mem.span(v);\n"
+                "}\n"
                 "fn a() void {\n"
                 "    const p = envGet(\"METACODES_KG_CONFIG\");\n"
                 "    const ok = std.c.getenv(\"METACODES_LOG_FILE\") != null;\n"
@@ -117,12 +129,13 @@ class WindowsPathEnvDiscipline(unittest.TestCase):
                 "    const s = platform.paths.envIsSet(\"METACODES_KG_CONFIG\");\n"
                 "    const v = try platform.paths.envOwnedZ(allocator, \"METACODES_LOG_FILE\");\n"
                 "    const h = std.c.getenv(\"HOME\");\n"
+                "    const e = envSpan(\"PATHEXT\");\n"
                 "}\n",
                 encoding="utf-8",
             )
             problems = violations(root)
             flagged_lines = sorted({int(p.split(":")[1]) for p in problems if p.startswith("packages/coding/src/probe.zig:")})
-            self.assertEqual([7, 8, 9, 12], flagged_lines, problems)
+            self.assertEqual([11, 12, 13, 16, 17], flagged_lines, problems)
 
 
 if __name__ == "__main__":

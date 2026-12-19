@@ -29,6 +29,7 @@
 //! symlinked `rg` on PATH is legitimate.
 const std = @import("std");
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const toolchain = @import("metacodes-base").util.toolchain;
 const kg_client = @import("../kg/client.zig");
 const formal_runtime = @import("metacodes-guard").formal.runtime;
@@ -372,8 +373,8 @@ fn pinDigest(pin: ?[]const u8) error{InvalidPin}!?[64]u8 {
 
 fn resolveKernel(name: toolchain.KernelName, expected: ?[]const u8, exe_override: ?[]const u8, override_buf: []u8) KernelResolution {
     const env_present = switch (name) {
-        .formal => std.c.getenv("METACODES_FORMAL_KERNEL_PATH") != null or std.c.getenv("METACODES_FORMAL_KERNEL_SHA256") != null,
-        .project => std.c.getenv("METACODES_PROJECT_KERNEL_PATH") != null or std.c.getenv("METACODES_PROJECT_KERNEL_SHA256") != null,
+        .formal => platform_paths.envIsSet("METACODES_FORMAL_KERNEL_PATH") or platform_paths.envIsPresent("METACODES_FORMAL_KERNEL_SHA256"),
+        .project => platform_paths.envIsSet("METACODES_PROJECT_KERNEL_PATH") or platform_paths.envIsPresent("METACODES_PROJECT_KERNEL_SHA256"),
     };
     if (env_present) {
         // The runtime's own parser decides what the pair means; doctor only
@@ -1757,6 +1758,62 @@ test "doctor env pair the runtime rejects is reported as env with nothing resolv
     defer out.deinit();
     try writeText(&out.writer, &report);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "project_kernel unresolved source=env ") != null);
+}
+
+test "doctor treats empty kernel path variables as unset" {
+    const allocator = std.testing.allocator;
+    var stage = try KernelStage.init(allocator, .project);
+    defer stage.deinit(allocator);
+    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
+    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
+    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+    clearKernelEnv();
+    defer {
+        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
+        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
+        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+        env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", null) catch {};
+        env_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", null) catch {};
+        clearKernelEnv();
+    }
+    try env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", "");
+    try env_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", "");
+    var report = try run(allocator, .{ .ripgrep_sha256 = null, .tinykg_sha256 = null, .exe_path_override = stage.exe });
+    defer report.deinit(allocator);
+    try std.testing.expect(report.checks[2].source == null);
+    try std.testing.expect(report.checks[3].source == null);
+}
+
+test "doctor treats empty kernel SHA256 set via setEnvUtf8 as invalid env" {
+    const allocator = std.testing.allocator;
+    var stage = try KernelStage.init(allocator, .project);
+    defer stage.deinit(allocator);
+    try stage.writeProjectSidecar(allocator);
+    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
+    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
+    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+    clearKernelEnv();
+    defer {
+        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
+        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
+        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
+        env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", null) catch {};
+        env_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", null) catch {};
+        clearKernelEnv();
+    }
+    try env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", "");
+    try env_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", "");
+    var report = try run(allocator, .{
+        .ripgrep_sha256 = null,
+        .tinykg_sha256 = null,
+        .project_kernel_sha256 = &stage.binary_sha256,
+        .exe_path_override = stage.exe,
+    });
+    defer report.deinit(allocator);
+    try std.testing.expectEqual(Source.env, report.checks[2].source.?);
+    try std.testing.expect(report.checks[2].resolved_path == null);
+    try std.testing.expectEqual(Source.env, report.checks[3].source.?);
+    try std.testing.expect(report.checks[3].resolved_path == null);
 }
 
 test "doctor Kernel reached through a symlink is not trusted" {

@@ -10,6 +10,9 @@ const PATH_VARIABLES = [_][]const u8{
     "METACODES_KG_CONFIG",
     "METACODES_LOG_FILE",
     "METACODES_RECORD_DIR",
+    "METACODES_FORMAL_KERNEL_PATH",
+    "METACODES_PROJECT_KERNEL_PATH",
+    "RG_BIN",
 };
 
 const Run = struct {

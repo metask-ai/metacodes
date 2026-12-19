@@ -15,6 +15,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const is_windows = builtin.os.tag == .windows;
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const sync = @import("platform").sync;
 
 const RG_NAME = if (is_windows) "rg.exe" else "rg";
@@ -243,8 +244,8 @@ pub fn ripgrepResolution() error{RipgrepNotFound}!RipgrepResolution {
 
 fn resolve() ?RipgrepResolution {
     for (resolutionOrder(current_layout)) |step| switch (step) {
-        .env => if (std.c.getenv("RG_BIN")) |env_c| {
-            if (pfs.exists(env_c)) return .{ .path = std.mem.span(env_c), .source = .env };
+        .env => if (platform_paths.rgBinEnv()) |env_p| {
+            if (pfs.exists(env_p.ptr)) return .{ .path = env_p, .source = .env };
         },
         .path => if (searchPath()) |p| return .{ .path = p, .source = .path },
         .adjacent => if (nextToExecutable()) |p| return .{ .path = p, .source = .adjacent },
@@ -397,8 +398,8 @@ pub fn kernelAdjacentPath(name: KernelName) ?[:0]const u8 {
 
 /// PATH 逐目录拼 <dir><sep>rg[.exe],存在即返回(写进 path_buf,静态)。
 fn searchPath() ?[:0]const u8 {
-    const path_env = std.c.getenv("PATH") orelse return null;
-    const path = std.mem.span(path_env);
+    const path = (platform_paths.envOwned(std.heap.page_allocator, "PATH") catch return null) orelse return null;
+    defer std.heap.page_allocator.free(path);
     const list_sep: u8 = if (is_windows) ';' else ':';
     const dir_sep: u8 = if (is_windows) '\\' else '/';
     var it = std.mem.splitScalar(u8, path, list_sep);
@@ -595,3 +596,27 @@ test "kernelPathBeside finds an adjacent Kernel without dot segments" {
     try tmp.dir.deleteFile(std.testing.io, file);
     try std.testing.expect(kernelPathBeside(exe, .formal, &out) == null);
 }
+
+test "searchPath returns null for empty PATH" {
+    if (is_windows) {
+        const path_w = std.unicode.utf8ToUtf16LeStringLiteral("PATH");
+        var saved: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const saved_len = GetEnvironmentVariableW(path_w, &saved, saved.len);
+        if (saved_len < saved.len) saved[saved_len] = 0;
+        defer _ = SetEnvironmentVariableW(path_w, if (saved_len == 0) null else @ptrCast(&saved));
+        try std.testing.expect(SetEnvironmentVariableW(path_w, std.unicode.utf8ToUtf16LeStringLiteral("")) != 0);
+        try std.testing.expect(searchPath() == null);
+        return;
+    }
+    const a = std.testing.allocator;
+    const saved = try platform_paths.envOwnedZ(a, "PATH");
+    defer {
+        defer if (saved) |v| a.free(v);
+        if (saved) |v| platform_paths.setEnv("PATH", v) else platform_paths.unsetEnv("PATH");
+    }
+    try platform_paths.setEnvUtf8("PATH", "");
+    try std.testing.expect(searchPath() == null);
+}
+
+extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;
+extern "kernel32" fn SetEnvironmentVariableW(lpName: [*:0]const u16, lpValue: ?[*:0]const u16) callconv(.winapi) c_int;
