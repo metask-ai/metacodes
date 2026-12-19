@@ -3271,6 +3271,7 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if key.kind == KeyEventKind::Release {
         return Vec::new();
     }
+    let key = pasted_tab_as_text(state, key, now);
     let plain_char = matches!(key.code, KeyCode::Char(_))
         && !key
             .modifiers
@@ -3282,6 +3283,21 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     let mut fx = settle_burst(state, now);
     fx.extend(dispatch_key_inner(state, key, now));
     fx
+}
+
+fn pasted_tab_as_text(state: &UiState, key: KeyEvent, now: Instant) -> KeyEvent {
+    if key.code == KeyCode::Tab
+        && key.modifiers == KeyModifiers::NONE
+        && state.dialog.is_none()
+        && state.viewer.is_none()
+        && state.composer.burst_continues_at(now)
+    {
+        return KeyEvent {
+            code: KeyCode::Char('\t'),
+            ..key
+        };
+    }
+    key
 }
 
 fn settle_burst(state: &mut UiState, now: Instant) -> Vec<Effect> {

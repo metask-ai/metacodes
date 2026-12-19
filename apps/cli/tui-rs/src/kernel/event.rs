@@ -320,6 +320,60 @@ pub struct SavedMessage {
     pub blocks: Vec<SavedBlock>,
 }
 
+const SKILL_INVOCATION: &str = "metask.skill-invocation/v1";
+
+pub fn skill_invocation_line(text: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Arguments {
+        #[serde(default)]
+        values: Vec<String>,
+    }
+    #[derive(Deserialize)]
+    struct Record {
+        #[serde(rename = "type")]
+        kind: String,
+        invocation_name: String,
+        #[serde(default)]
+        arguments: Option<Arguments>,
+    }
+    if !text.contains(SKILL_INVOCATION) {
+        return None;
+    }
+    let record: Record = serde_json::from_str(text).ok()?;
+    if record.kind != SKILL_INVOCATION {
+        return None;
+    }
+    let mut line = format!("/{}", record.invocation_name);
+    for value in record.arguments.map(|a| a.values).unwrap_or_default() {
+        line.push(' ');
+        let plain = !value.is_empty() && !value.contains([' ', '\t', '\n', '"', '\'', '\\']);
+        if plain {
+            line.push_str(&value);
+        } else {
+            line.push_str(&serde_json::Value::String(value).to_string());
+        }
+    }
+    Some(crate::transcript::tool_card::printable_text(&line))
+}
+
+pub fn show_skill_calls(messages: &mut [SavedMessage]) {
+    let mut after_invocation = false;
+    for m in messages.iter_mut() {
+        let user = m.role == "user";
+        let mut invocation = false;
+        for b in m.blocks.iter_mut().filter(|b| user && b.kind == "text") {
+            if after_invocation {
+                b.host_injected = true;
+            }
+            if let Some(line) = skill_invocation_line(&b.text) {
+                b.text = line;
+                invocation = true;
+            }
+        }
+        after_invocation = invocation;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SavedPage {
     #[serde(default)]

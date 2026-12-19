@@ -14,6 +14,8 @@ const KITTY_PUSH: &[u8] = b"\x1b[>1u";
 const KITTY_ASK: &[u8] = b"\x1b[?u";
 const CTRL_Z: &[u8] = b"\x1a";
 const CTRL_G: &[u8] = b"\x07";
+const LEFT: &[u8] = b"\x1b[D";
+const BACKSPACE: &[u8] = b"\x7f";
 
 struct Setup<'a> {
     script: &'a str,
@@ -21,6 +23,7 @@ struct Setup<'a> {
     answers: Answers,
     config: Option<&'a str>,
     editor: Option<&'a str>,
+    files: &'a [&'a str],
 }
 
 impl Default for Setup<'_> {
@@ -31,6 +34,7 @@ impl Default for Setup<'_> {
             answers: Answers::default(),
             config: None,
             editor: None,
+            files: &[],
         }
     }
 }
@@ -47,6 +51,9 @@ fn launch(setup: Setup<'_>) -> Session {
     spec.answers = setup.answers;
     spec.env
         .push(("TMPDIR".into(), dir.path().to_string_lossy().into_owned()));
+    for name in setup.files {
+        std::fs::write(dir.path().join(name), "x").unwrap();
+    }
     if let Some(body) = setup.editor {
         let path = dir.path().join("editor.sh");
         runnable::script(&path, body);
@@ -472,6 +479,49 @@ fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
     quit(&mut s);
 }
 
+#[test]
+fn ctrl_i_in_both_csi_u_encodings_completes_an_at_reference_like_tab_in_pty() {
+    let mut s = launch(Setup {
+        files: &["README.md"],
+        ..Setup::default()
+    });
+    ready(&mut s);
+    assert!(
+        find(&s.raw, KITTY_PUSH).is_some(),
+        "the keyboard protocol is on"
+    );
+    for tab in [&b"\x1b[105;5u"[..], b"\x1b[27;5;105~", b"\x1b[105;69u"] {
+        type_draft(&mut s, "@R");
+        s.wait_for("file menu", |s| {
+            s.lines().iter().any(|l| l.contains("+ README.md"))
+        });
+        s.send(tab);
+        s.wait_for("completed reference", |s| s.draft_lines() == ["@README.md"]);
+        clear_draft(&mut s);
+    }
+    quit(&mut s);
+}
+
+#[test]
+fn a_tab_in_a_paste_without_markers_stays_in_the_draft_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"col1\tcol2");
+    s.wait_for("pasted text", |s| {
+        s.draft_lines()
+            .first()
+            .is_some_and(|l| l.starts_with("col1") && l.trim_end().ends_with("col2"))
+    });
+    s.settle(Duration::from_millis(100));
+    s.send_slowly(&[LEFT, LEFT, LEFT, LEFT, BACKSPACE]);
+    s.wait_for("the Tab before col2 deleted", |s| {
+        s.draft_lines() == ["col1col2"]
+    });
+    s.settle(Duration::from_millis(100));
+    assert_eq!(s.draft_lines(), ["col1col2"]);
+    quit(&mut s);
+}
+
 fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     let mut s = launch(Setup {
         env,
@@ -871,7 +921,10 @@ fn open_search(s: &mut Session) {
     });
 }
 
-fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) {
+const EXIT_LIMIT: Duration = Duration::from_secs(4);
+
+fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) -> Timing {
+    let stalls = Stalls::watch();
     let mut s = launch(Setup::default());
     ready(&mut s);
     open(&mut s);
@@ -881,10 +934,11 @@ fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) 
         libc::kill(pid, signal);
     }
     let (_, died_of) = s.wait_end();
+    let took = sent.elapsed();
+    let stall = stalls.longest_since(sent);
     assert!(
-        sent.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        sent.elapsed()
+        took.saturating_sub(stall) < EXIT_LIMIT,
+        "{name} took {took:?} to end the process; the test process stalled for at most {stall:?} meanwhile"
     );
     assert_eq!(s.count(ALT_OFF), s.count(ALT_ON), "left the screen");
     assert!(!s.screen().alternate_screen(), "{}", s.dump());
@@ -898,13 +952,20 @@ fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) 
     assert!(cooked(&s), "terminal mode restored");
     let died_of = died_of.unwrap_or_default();
     assert!(died_of.contains(name), "ends like the signal: {died_of:?}");
+    if took < EXIT_LIMIT {
+        Timing::Kept
+    } else {
+        Timing::Stalled(format!(
+            "{name} took {took:?}, the test process stalled for {stall:?}"
+        ))
+    }
 }
 
 #[test]
 fn sigterm_and_sighup_while_help_the_viewer_or_search_is_open_restore_the_terminal() {
     for open in [open_help, open_transcript, open_search] {
-        signalled_with_open(open, libc::SIGTERM, "Terminated");
-        signalled_with_open(open, libc::SIGHUP, "Hangup");
+        retry_stalled(3, || signalled_with_open(open, libc::SIGTERM, "Terminated"));
+        retry_stalled(3, || signalled_with_open(open, libc::SIGHUP, "Hangup"));
     }
 }
 
@@ -1115,5 +1176,187 @@ fn csi_u_key_matrix_and_capslock_numlock_bits_work_in_pty() {
         !s.lines().iter().any(|l| l.contains("esc cancel")) && s.draft_lines() == [""]
     });
 
+    quit(&mut s);
+}
+
+const CTRL_R: &[u8] = b"\x12";
+const ESC: &[u8] = b"\x1b";
+
+fn searching(s: &Session) -> bool {
+    s.lines().iter().any(|l| l.contains("(reverse-search)"))
+}
+
+fn viewer_open(s: &Session) -> bool {
+    s.lines()
+        .iter()
+        .any(|l| l.contains("Showing detailed transcript"))
+}
+
+fn open_viewer(s: &mut Session) {
+    type_draft(s, "/transcript");
+    s.send(ENTER);
+    s.wait_for("transcript viewer", viewer_open);
+}
+
+fn split_arrow(s: &mut Session, resize: bool, rest: &[u8]) {
+    s.send(ESC);
+    std::thread::sleep(Duration::from_millis(5));
+    if resize {
+        let cols = if s.cols == 80 { 70 } else { 80 };
+        s.parser.screen_mut().set_size(s.rows, cols);
+        s.cols = cols;
+        s.master
+            .resize(portable_pty::PtySize {
+                rows: s.rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("resize");
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    s.send(rest);
+}
+
+fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(CTRL_R);
+    s.wait_for("reverse search", searching);
+    s.send(b"zz");
+    s.wait_for("query", |s| {
+        s.lines().iter().any(|l| l.contains("(reverse-search)`zz'"))
+    });
+    split_arrow(&mut s, resize, rest);
+    s.wait_for("search ended", |s| !searching(s));
+    s.settle(Duration::from_millis(300));
+    assert_eq!(s.draft_lines(), [""], "{}", s.dump());
+
+    open_viewer(&mut s);
+    split_arrow(&mut s, resize, rest);
+    s.settle(Duration::from_millis(300));
+    assert!(viewer_open(&s), "{}", s.dump());
+    s.send(b"q");
+    s.wait_for("viewer closed by q", |s| !viewer_open(s));
+    s.settle(Duration::from_millis(100));
+    assert_eq!(s.draft_lines(), [""], "{}", s.dump());
+    quit(&mut s);
+}
+
+#[test]
+fn an_arrow_key_split_by_a_resize_does_not_end_search_or_close_the_viewer() {
+    arrow_split_in_search_and_viewer(true, b"[A");
+}
+
+#[test]
+fn an_arrow_key_split_without_a_resize_does_not_end_search_or_close_the_viewer() {
+    arrow_split_in_search_and_viewer(false, b"[A");
+}
+
+#[test]
+fn an_ss3_arrow_key_split_after_its_esc_does_not_end_search_or_close_the_viewer() {
+    arrow_split_in_search_and_viewer(false, b"OA");
+}
+
+#[test]
+fn a_lone_esc_still_closes_the_viewer_at_once() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    open_viewer(&mut s);
+    s.settle(Duration::from_millis(100));
+    let sent = std::time::Instant::now();
+    s.send(ESC);
+    s.wait_for("viewer closed by Esc", |s| !viewer_open(s));
+    let took = sent.elapsed();
+    assert!(took < Duration::from_millis(300), "Esc took {took:?}");
+    s.settle(Duration::from_millis(200));
+    assert_eq!(s.draft_lines(), [""], "{}", s.dump());
+    quit(&mut s);
+}
+
+#[test]
+fn esc_and_a_letter_in_one_write_are_still_alt_with_that_letter() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "ab cd");
+    s.settle(Duration::from_millis(100));
+    s.send(b"\x1bb");
+    s.settle(Duration::from_millis(200));
+    s.send(b"X");
+    s.wait_for("X typed before the last word", |s| {
+        s.draft_lines() == ["ab Xcd"]
+    });
+    quit(&mut s);
+}
+
+fn esc_then(s: &mut Session, key: &[u8]) {
+    s.send(ESC);
+    s.settle(Duration::from_millis(30));
+    s.send(key);
+}
+
+#[test]
+fn esc_then_enter_in_separate_writes_submits_instead_of_adding_a_line() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "abc");
+    s.settle(Duration::from_millis(100));
+    esc_then(&mut s, ENTER);
+    s.wait_for("abc submitted", |s| {
+        s.transcript_rows().iter().any(|l| l == "❯ abc")
+    });
+    s.settle(Duration::from_millis(200));
+    assert_ne!(s.draft_lines(), ["abc", ""], "{}", s.dump());
+    quit(&mut s);
+}
+
+#[test]
+fn esc_then_a_letter_in_separate_writes_types_the_letter() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "ab cd");
+    s.settle(Duration::from_millis(100));
+    esc_then(&mut s, b"b");
+    s.settle(Duration::from_millis(300));
+    assert_eq!(s.draft_lines(), ["ab cdb"], "{}", s.dump());
+    quit(&mut s);
+}
+
+const PERMISSION_SCRIPT: &str =
+    "await-input\npermission Bash {\"command\":\"ls\"}\nassistant done\nend\n";
+
+fn permission_box_open(draft: &str) -> Session {
+    let mut s = launch(Setup {
+        script: PERMISSION_SCRIPT,
+        ..Setup::default()
+    });
+    ready(&mut s);
+    type_draft(&mut s, "go");
+    s.send(ENTER);
+    s.wait_for("generating", |s| s.status().contains("generating"));
+    if !draft.is_empty() {
+        type_draft(&mut s, draft);
+    }
+    s.send(F12);
+    s.wait_for("permission box", |s| s.status().contains("dialog"));
+    s.settle(Duration::from_millis(700));
+    s
+}
+
+#[test]
+fn esc_then_y_in_separate_writes_denies_the_permission_and_types_y() {
+    let mut s = permission_box_open("");
+    esc_then(&mut s, b"y");
+    s.wait_for("permission box closed", |s| !s.status().contains("dialog"));
+    s.wait_for("y in the prompt", |s| s.draft_lines() == ["y"]);
+    quit(&mut s);
+}
+
+#[test]
+fn esc_then_enter_in_separate_writes_denies_the_permission_and_enter_reaches_the_prompt() {
+    let mut s = permission_box_open("abc");
+    esc_then(&mut s, ENTER);
+    s.wait_for("permission box closed", |s| !s.status().contains("dialog"));
+    s.wait_for("enter took the draft", |s| s.draft_lines() == [""]);
     quit(&mut s);
 }

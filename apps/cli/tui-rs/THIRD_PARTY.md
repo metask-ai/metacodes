@@ -42,7 +42,7 @@ of the registry crate with `[patch.crates-io]`, so ratatui uses it too. The
 files are those of the 0.29.0 `.crate` with line endings normalized to LF
 (upstream ships most of them with CRLF), less the upstream repository files
 `.github/`, `.gitignore`, `.travis.yml`, `docs/`, `README.md`, `CHANGELOG.md`
-and `examples/README.md`, plus two patches:
+and `examples/README.md`, plus these patches:
 
 - `src/event/sys/unix/parse.rs`, `parse_csi_special_key_code`: a sequence
   `CSI 27 ; <modifiers> ; <code> ~` (xterm modifyOtherKeys, and tmux's
@@ -58,8 +58,36 @@ and `examples/README.md`, plus two patches:
   dependency enables `consoleapi`, `wincon` and `impl-default` for it. The
   test `unknown_input_record_type_is_skipped` in that file writes an
   `EventType` 0 record and a key press to the console input buffer.
+- `src/event/source/unix/mio.rs` (`Parser`, `try_read`,
+  `release_held_escape`), `src/event/source.rs`, `src/event/read.rs` and
+  `src/event.rs`: a read that ends in a lone ESC no longer yields the Esc key
+  at once. The parser holds the ESC for up to 100 ms (`LONE_ESC_WAIT`). If the
+  next read starts with `[` or `O` within that time, it continues the ESC as a
+  CSI or SS3 sequence, so `ESC` and `[A` read apart are still the Up key; any
+  other byte (Enter, a letter, Backspace, another ESC) first yields the held
+  ESC as Esc, so a quick Esc then Enter or `y` is never read as Alt+Enter or
+  Alt+y. ESC and a letter in one read stay Alt with that letter, as upstream.
+  When the wait has run out, the source first asks `FIONREAD` whether bytes
+  have already arrived: if so it reads them and a `[` or `O` still continues
+  the sequence, so a reader thread scheduled late does not split a key that
+  came in time; if not, the ESC is yielded as Esc and joins nothing read
+  later. End of input yields it as well. The new public function
+  `crossterm::event::release_held_escape` (a no-op `EventSource` default,
+  implemented by this source) yields a held ESC as Esc at once and tells
+  whether there was one; the TUI's input thread calls it before it lends the
+  terminal (Ctrl+G editor, Ctrl+Z) and reads that Esc only when there was one,
+  so nothing typed after the terminal comes back joins it. While an ESC is
+  held, the source reads again only when `FIONREAD` reports waiting bytes and
+  otherwise goes back to poll, because the terminal fd is blocking. crossterm
+  0.29.0 yields Esc whenever a read ends right after the ESC of a sequence,
+  which ended Ctrl+R search and closed the transcript viewer and typed the
+  rest of the sequence into the prompt. The tests in `mio.rs` cover the parser
+  and the source; the split-key tests in `tests/terminal_e2e.rs` cover the TUI
+  end to end.
 
 Drop the directory and the `[patch.crates-io]` entry when an upgrade to a
 crossterm that parses this form on its own and no longer panics on an unknown
-input record type lands; `tests/single_screen.rs` (`check5_*`) and
-`unknown_input_record_type_is_skipped` show whether it does.
+input record type, and that waits for the rest of a sequence after a lone
+ESC, lands; `tests/single_screen.rs` (`check5_*`),
+`unknown_input_record_type_is_skipped` and the split-arrow tests in
+`tests/terminal_e2e.rs` show whether it does.
