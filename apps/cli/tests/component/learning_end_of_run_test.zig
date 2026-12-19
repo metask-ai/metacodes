@@ -21,13 +21,13 @@ test "L2 learning-turn flags: no verdict source is refused, like --check-gate wi
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const resolve = startup.resolveLearningTurn;
-    // Alone, in either mode, REPL or print mode: refused.
+    // Alone, in either mode, --dump-prompt or print mode: refused.
     for ([_][]const [*:0]const u8{
-        &.{ "metacodes", "--learning-turn" },
-        &.{ "metacodes", "--learning-turn-observe" },
+        &.{ "metacodes", "--dump-prompt", "--learning-turn" },
+        &.{ "metacodes", "--dump-prompt", "--learning-turn-observe" },
         &.{ "metacodes", "-p", "hi", "--learning-turn" },
         // --host-check without the gate gives the in-run turn no verdict.
-        &.{ "metacodes", "--host-check", "make check", "--learning-turn" },
+        &.{ "metacodes", "--dump-prompt", "--host-check", "make check", "--learning-turn" },
     }) |argv| {
         var config = parse(arena, argv);
         try std.testing.expect(config.parse_error == null);
@@ -36,12 +36,12 @@ test "L2 learning-turn flags: no verdict source is refused, like --check-gate wi
     }
     // The env source counts only in print mode.
     {
-        var config = parse(arena, &.{ "metacodes", "--learning-turn" });
+        var config = parse(arena, &.{ "metacodes", "--dump-prompt", "--learning-turn" });
         try std.testing.expect(resolve(&config, .{ .host_check_armed = true }, arena) != null);
     }
     // The check gate is a source anywhere; the env host check in print mode.
     {
-        var config = parse(arena, &.{ "metacodes", "--host-check", "make check", "--check-gate-observe", "--learning-turn" });
+        var config = parse(arena, &.{ "metacodes", "--dump-prompt", "--host-check", "make check", "--check-gate-observe", "--learning-turn" });
         try std.testing.expect(resolve(&config, .{}, arena) == null);
         try std.testing.expect(config.learning_turn);
     }

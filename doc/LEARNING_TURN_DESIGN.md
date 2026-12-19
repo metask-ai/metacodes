@@ -5,7 +5,7 @@ Status: all eight steps of §11 implemented 2026-10-17. The in-run path
 `packages/coding/src/core/agent_loop.zig`, `packages/coding/src/tools/kg_tools.zig` and
 `packages/coding/src/kg/scoped_recall.zig`; the end-of-run form in
 `packages/coding/src/core/learning_end_of_run.zig` and `packages/coding/src/core/host_check.zig`; the flags
-in `packages/runner/src/startup.zig` (`resolveLearningTurn`), `apps/cli/src/repl/loop.zig` and
+in `packages/runner/src/startup.zig` (`resolveLearningTurn`) and
 `packages/runner/src/headless.zig`; the proofs in
 `control-plane/lean/MetaCodesControl/LearningTurn.lean`; the protocol in
 [learning-turn-v1.md](../evals/experiments/learning-turn-v1.md), not yet run.

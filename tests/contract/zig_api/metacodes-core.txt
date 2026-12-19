@@ -735,6 +735,11 @@ metacodes-core.agent_session.Config = metacodes-core.agent_session.SessionConfig
 metacodes-core.agent_session.EventSink: struct
 metacodes-core.agent_session.EventSink.ctx: *anyopaque
 metacodes-core.agent_session.EventSink.emit: *const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, event: CoreEvent) bool
+metacodes-core.agent_session.EventSink.unsent_overrides: ?*const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, unsent: UnsentOverrides) bool = null
+metacodes-core.agent_session.UnsentOverrides: struct
+metacodes-core.agent_session.UnsentOverrides.fields: @import("request_overrides.zig").OverrideFields
+metacodes-core.agent_session.UnsentOverrides.kind: types.ProviderKind
+metacodes-core.agent_session.UnsentOverrides.openai_protocol: types.OpenAIProtocol
 metacodes-core.agent_session.SessionEventSink: struct
 metacodes-core.agent_session.SessionEventSink.ctx: *anyopaque
 metacodes-core.agent_session.SessionEventSink.emit: *const fn (ctx: *anyopaque, session_id: SessionId, event: CoreEvent) void
@@ -923,6 +928,7 @@ metacodes-core.agent_session.AgentSession.abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.compact_abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.shell_abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.active_sink: ?EventSink = null
+metacodes-core.agent_session.AgentSession.reported_unsent_overrides: @import("request_overrides.zig").OverrideFields = .{}
 metacodes-core.agent_session.AgentSession.session_event_sink: ?SessionEventSink = null
 metacodes-core.agent_session.AgentSession.host_pending_input: ?HostPendingInputProbe = null
 metacodes-core.agent_session.AgentSession.response_observer: ?@import("response_candidate.zig").Observer = null
@@ -1035,6 +1041,7 @@ metacodes-core.agent_session.AgentSession.discardShellRecord: fn discardShellRec
 metacodes-core.agent_session.AgentSession.rewindToUserMessage: fn rewindToUserMessage(self: *AgentSession, position: conversation_mod.MessagePosition) RewindMutationError!void
 metacodes-core.agent_session.AgentSession.lastPromptManifest: fn lastPromptManifest(self: *const AgentSession) ?prompt_sections.Manifest
 metacodes-core.agent_session.AgentSession.renderSubagentPrompt: fn renderSubagentPrompt(self: *const AgentSession, allocator: std.mem.Allocator) !prompt_sections.Rendered
+metacodes-core.agent_session.AgentSession.unsentOverrides: fn unsentOverrides(self: *AgentSession) UnsentOverrides
 metacodes-core.agent_session.AgentSession.compact: fn compact( self: *AgentSession, operation_id: u64, options: CompactOptions, ) CompactError!compact_kernel.Report
 metacodes-core.agent_session.AgentSession.compactUsingBorrowedProvider: fn compactUsingBorrowedProvider( self: *AgentSession, operation_id: u64, options: CompactOptions, provider_override: provider_mod.Provider, ) CompactError!compact_kernel.Report
 metacodes-core.agent_session.AgentSession.ContextUsage: struct
@@ -4574,6 +4581,7 @@ metacodes-core.transcript.FormatInfo.kernel_version: []const u8 = ""
 metacodes-core.transcript.FormatInfo.deinit: fn deinit(self: FormatInfo, allocator: std.mem.Allocator) void
 metacodes-core.transcript.FormatInfo.isFutureFormat: fn isFutureFormat(self: FormatInfo) bool
 metacodes-core.transcript.formatUnsupportedDiagnostic: fn formatUnsupportedDiagnostic(allocator: std.mem.Allocator, info: FormatInfo) error{OutOfMemory}![]u8
+metacodes-core.transcript.LEGACY_TITLE_SCAN_BYTES: const usize = 512 * 1024
 metacodes-core.transcript.MAX_META_BYTES: const usize = 1 * 1024 * 1024
 metacodes-core.transcript.genSessionId: fn genSessionId() SessionId
 metacodes-core.transcript.hashCwd: fn hashCwd(cwd: []const u8) [16]u8
@@ -5261,6 +5269,8 @@ metacodes-core.context_blocks.Diagnostic.index: usize
 metacodes-core.context_blocks.Diagnostic.issue: Issue
 metacodes-core.context_blocks.Diagnostic.format: fn format(self: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void
 metacodes-core.context_blocks.validate: fn validate(blocks: []const Block, limits: Limits) ?Diagnostic
+metacodes-core.context_blocks.isRendered: fn isRendered(text: []const u8) bool
+metacodes-core.context_blocks.isRenderedPrefix: fn isRenderedPrefix(text: []const u8) bool
 metacodes-core.context_blocks.render: fn render(allocator: std.mem.Allocator, blocks: []const Block) !?[]u8
 metacodes-core.time_context: file
 metacodes-core.time_context.label: const = "currentDate"
@@ -8048,6 +8058,7 @@ metacodes-core.client.AnthropicProvider.reasoningEffortFn: *const fn (ctx: *anyo
 metacodes-core.client.AnthropicProvider.setReasoningEffortFn: ?*const fn (ctx: *anyopaque, effort: ?types.ReasoningEffort) void = null
 metacodes-core.client.AnthropicProvider.requestOverridesFn: *const fn (ctx: *anyopaque) request_overrides.RequestOverrides = defaultRequestOverrides
 metacodes-core.client.AnthropicProvider.setRequestOverridesFn: ?*const fn (ctx: *anyopaque, o: request_overrides.RequestOverrides) void = null
+metacodes-core.client.AnthropicProvider.unsentOverridesFn: ?*const fn (ctx: *anyopaque, o: request_overrides.RequestOverrides) request_overrides.OverrideFields = null
 metacodes-core.client.AnthropicProvider.supportsFn: *const fn (ctx: *anyopaque, cap: Capability) bool
 metacodes-core.client.AnthropicProvider.supportsForModelFn: ?*const fn (ctx: *anyopaque, cap: Capability, model: []const u8) bool = null
 metacodes-core.client.AnthropicProvider.imageInputFn: ?*const fn (ctx: *anyopaque, model: []const u8) image_capability.Resolution = null
@@ -8074,6 +8085,7 @@ metacodes-core.client.AnthropicProvider.reasoningEffort: fn reasoningEffort(self
 metacodes-core.client.AnthropicProvider.setReasoningEffort: fn setReasoningEffort(self: Provider, effort: ?types.ReasoningEffort) !void
 metacodes-core.client.AnthropicProvider.requestOverrides: fn requestOverrides(self: Provider) request_overrides.RequestOverrides
 metacodes-core.client.AnthropicProvider.setRequestOverrides: fn setRequestOverrides(self: Provider, o: request_overrides.RequestOverrides) !void
+metacodes-core.client.AnthropicProvider.unsentOverrides: fn unsentOverrides(self: Provider, o: request_overrides.RequestOverrides) request_overrides.OverrideFields
 metacodes-core.client.AnthropicProvider.supports: fn supports(self: Provider, cap: Capability) bool
 metacodes-core.client.AnthropicProvider.supportsForModel: fn supportsForModel(self: Provider, cap: Capability, model_override: ?[]const u8) bool
 metacodes-core.client.AnthropicProvider.imageInput: fn imageInput(self: Provider, model_override: ?[]const u8) image_capability.Resolution
@@ -8620,6 +8632,7 @@ metacodes-core.api_provider_factory.OwnedRoute.web_search_url: ?[]u8
 metacodes-core.api_provider_factory.OwnedRoute.web_search_model: ?[]u8
 metacodes-core.api_provider_factory.OwnedRoute.web_search_source: types.WebSearchRoute.Source = .same_offer
 metacodes-core.api_provider_factory.OwnedRoute.web_search_secret: ?[]u8 = null
+metacodes-core.api_provider_factory.OwnedRoute.auth_scheme: ?auth_header_mod.AuthScheme = null
 metacodes-core.api_provider_factory.OwnedProvider: struct
 metacodes-core.api_provider_factory.OwnedProvider.io: *std.Io.Threaded
 metacodes-core.api_provider_factory.OwnedProvider.allocator: std.mem.Allocator
@@ -9395,6 +9408,24 @@ metacodes-core.api_request_overrides.RequestOverrides.temperature: ?f32 = null
 metacodes-core.api_request_overrides.RequestOverrides.top_p: ?f32 = null
 metacodes-core.api_request_overrides.RequestOverrides.isEmpty: fn isEmpty(self: RequestOverrides) bool
 metacodes-core.api_request_overrides.RequestOverrides.merge: fn merge(self: RequestOverrides, other: RequestOverrides) RequestOverrides
+metacodes-core.api_request_overrides.RequestOverrides.requested: fn requested(self: RequestOverrides) OverrideFields
+metacodes-core.api_request_overrides.OverrideFields: struct(u8)
+metacodes-core.api_request_overrides.OverrideFields.temperature: bool = false
+metacodes-core.api_request_overrides.OverrideFields.top_p: bool = false
+metacodes-core.api_request_overrides.OverrideFields.prompt_cache_key: bool = false
+metacodes-core.api_request_overrides.OverrideFields.parallel_tool_calls: bool = false
+metacodes-core.api_request_overrides.OverrideFields.response_format: bool = false
+metacodes-core.api_request_overrides.OverrideFields._unused: u3 = 0
+metacodes-core.api_request_overrides.OverrideFields.Field: enum
+metacodes-core.api_request_overrides.OverrideFields.Field.temperature
+metacodes-core.api_request_overrides.OverrideFields.Field.top_p
+metacodes-core.api_request_overrides.OverrideFields.Field.prompt_cache_key
+metacodes-core.api_request_overrides.OverrideFields.Field.parallel_tool_calls
+metacodes-core.api_request_overrides.OverrideFields.Field.response_format
+metacodes-core.api_request_overrides.OverrideFields.isEmpty: fn isEmpty(self: OverrideFields) bool
+metacodes-core.api_request_overrides.OverrideFields.eql: fn eql(self: OverrideFields, other: OverrideFields) bool
+metacodes-core.api_request_overrides.OverrideFields.has: fn has(self: OverrideFields, field: Field) bool
+metacodes-core.api_request_overrides.OverrideFields.intersect: fn intersect(self: OverrideFields, other: OverrideFields) OverrideFields
 metacodes-core.model_adapter: file
 metacodes-core.model_adapter.ThinkingMode: enum
 metacodes-core.model_adapter.ThinkingMode.none
@@ -9656,6 +9687,7 @@ metacodes-core.types.Config.answers_file: ?[]const u8 = null
 metacodes-core.types.Config.base_url: ?[]const u8 = null
 metacodes-core.types.Config.web_search: ?WebSearchRoute = null
 metacodes-core.types.Config.auth_precedence: AuthPrecedence = .api_key_first
+metacodes-core.types.Config.auth_precedence_explicit: bool = false
 metacodes-core.types.Config.record_dir: ?[]const u8 = null
 metacodes-core.types.Config.state_dir: ?[]const u8 = null
 metacodes-core.types.Config.state_root: []const u8 = ""
@@ -10731,6 +10763,11 @@ metacodes-core.permission_decision.Context.path_check_allocator: ?std.mem.Alloca
 metacodes-core.permission_decision.effectiveMode: fn effectiveMode(mode: Mode, settings: ?*const settings_mod.MergedSettings) Mode
 metacodes-core.permission_decision.check: fn check(ctx: *const Context, tool_name: []const u8, args: []const u8) Decision
 metacodes-core.permission_decision.checkClassified: fn checkClassified( ctx: *const Context, tool_name: []const u8, args: []const u8, category_override: ?category.ToolCategory, ) Decision
+metacodes-core.permission_decision.PathProtection: enum
+metacodes-core.permission_decision.PathProtection.unprotected
+metacodes-core.permission_decision.PathProtection.protected
+metacodes-core.permission_decision.PathProtection.dangling_link
+metacodes-core.permission_decision.pathProtection: fn pathProtection(gpa: std.mem.Allocator, path: []const u8) PathProtection
 metacodes-core.permission_rule_spec: file
 metacodes-core.permission_rule_spec.Spec: union(enum)
 metacodes-core.permission_rule_spec.Spec.all
@@ -10766,7 +10803,12 @@ metacodes-core.permission_rule_spec.RuleMode.ask
 metacodes-core.permission_rule_spec.matchesMode: fn matchesMode(spec: *const RuleSpec, mctx: *const MatchContext, tool_name: []const u8, args: []const u8, mode: RuleMode) bool
 metacodes-core.permission_rule_spec.toolPathArg: fn toolPathArg(tool_name: []const u8, args: []const u8) []const u8
 metacodes-core.permission_rule_spec.resolveToolPath: fn resolveToolPath(gpa: std.mem.Allocator, escaped: []const u8, mctx: *const MatchContext) error{OutOfMemory}!?[]u8
+metacodes-core.permission_rule_spec.PhysicalPath: union(enum)
+metacodes-core.permission_rule_spec.PhysicalPath.resolved: []u8
+metacodes-core.permission_rule_spec.PhysicalPath.unresolved
+metacodes-core.permission_rule_spec.PhysicalPath.dangling_link
 metacodes-core.permission_rule_spec.physicalPath: fn physicalPath(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]u8
+metacodes-core.permission_rule_spec.physicalTarget: fn physicalTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!PhysicalPath
 metacodes-core.permission_rule_spec.commandFromArgs: fn commandFromArgs(gpa: std.mem.Allocator, args: []const u8) error{OutOfMemory}!?[]u8
 metacodes-core.permission_rule_spec.matchesBashPattern: fn matchesBashPattern(pattern: []const u8, cmd: []const u8) bool
 metacodes-core.permission_rule_spec.isInWorkingDirs: fn isInWorkingDirs(mctx: *const MatchContext, file_path: []const u8) bool

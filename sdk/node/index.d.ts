@@ -10,7 +10,13 @@ export const DEFAULT_TOOLS: readonly string[];
 export type AgentEvent = Record<string, unknown> & {
   teamwork_snapshot?: TeamworkSnapshot;
   teamwork_event?: { change: TeamworkChange; snapshot: TeamworkSnapshot };
+  request_overrides_unsent?: RequestOverridesUnsent;
 };
+export interface RequestOverridesUnsent {
+  fields: Array<'temperature' | 'top_p' | 'prompt_cache_key' | 'parallel_tool_calls' | 'response_format'>;
+  protocol: 'anthropic_messages' | 'openai_chat' | 'openai_responses' | 'gemini_generate_content' | 'bedrock_converse';
+  message: string;
+}
 export interface TeamworkSnapshot {
   run_id: string;
   goal: string;
