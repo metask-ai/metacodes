@@ -11,13 +11,15 @@ use metacodes_tui::kernel::fake::FakeKernel;
 use metacodes_tui::kernel::fake::Pace;
 use metacodes_tui::kernel::fake::Script;
 use metacodes_tui::kernel::protections::StallGate;
+use metacodes_tui::route::OpenAiProtocol;
 use metacodes_tui::route::Secret;
+use metacodes_tui::route::credentials::AuthPrecedence;
 use metacodes_tui::route::start::Flags;
 use metacodes_tui::term::newline::Newline;
 use metacodes_tui::zig_interface;
 use metacodes_tui::zig_interface::HandBack;
 
-const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--temperature <n>] [--top-p <n>] [--max-tokens <n>] [--permission <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--sessions-dir <dir>] [--resume <session id>] [--stall-gate | --stall-gate-observe | --no-stall-gate] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
+const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--temperature <n>] [--top-p <n>] [--max-tokens <n>] [--openai-protocol chat_completions|responses] [--auth-precedence api-key-first|oauth-first] [--permission <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--sessions-dir <dir>] [--resume <session id>] [--stall-gate | --stall-gate-observe | --no-stall-gate] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
        metacodes-tui --version
        metacodes-tui (--demo | --fake-script <file>) [--pace manual|instant|auto:<ms>] [--state-dir <dir>]";
 
@@ -177,6 +179,32 @@ fn parse(argv: Vec<String>) -> Parsed {
                 };
                 *slot = Some(v);
             }
+            "--openai-protocol" => {
+                let Some(v) = args.next() else {
+                    return missing();
+                };
+                match OpenAiProtocol::parse(&v) {
+                    Some(protocol) => a.flags.openai_protocol = Some(protocol),
+                    None => {
+                        return Parsed::Refused(format!(
+                            "invalid value '{v}' for --openai-protocol (chat|chat_completions|responses)"
+                        ));
+                    }
+                }
+            }
+            "--auth-precedence" => {
+                let Some(v) = args.next() else {
+                    return missing();
+                };
+                match AuthPrecedence::parse(&v) {
+                    Some(precedence) => a.flags.auth_precedence = Some(precedence),
+                    None => {
+                        return Parsed::Refused(format!(
+                            "invalid value '{v}' for --auth-precedence (api-key-first|oauth-first)"
+                        ));
+                    }
+                }
+            }
             "--reasoning-effort" | "--thinking" => {
                 let Some(v) = args.next() else {
                     return missing();
@@ -311,6 +339,16 @@ fn main() -> ExitCode {
     if args.show_version {
         println!("metacodes {}", env!("METACODES_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if let Some(value) = std::env::var_os(metacodes_tui::route::OPENAI_PROTOCOL_ENV) {
+        let value = value.to_string_lossy();
+        if OpenAiProtocol::parse(&value).is_none() {
+            eprintln!(
+                "error: invalid {} '{value}'",
+                metacodes_tui::route::OPENAI_PROTOCOL_ENV
+            );
+            return ExitCode::from(2);
+        }
     }
     let code = if !args.demo && args.script_path.is_none() {
         run_kernel(*args, newline, recovered)

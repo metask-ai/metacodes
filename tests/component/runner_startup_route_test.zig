@@ -1459,6 +1459,77 @@ test "runner start #1559: a subagent of a session on a model the list serves on 
     try testing.expectEqual(@as(usize, 3), messagesTurns(gateway));
 }
 
+test "runner -p: --openai-protocol wins over METACODES_OPENAI_PROTOCOL, and the variable applies without the flag" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var flagged = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer flagged.stop();
+    const flagged_url = try std.fmt.allocPrint(a, "{s}/v1/chat/completions", .{try originOf(a, flagged)});
+    const out = try case.run(&.{"METACODES_OPENAI_PROTOCOL=responses"}, &.{ "--api-key", "sk-openai-test", "--base-url", flagged_url, "--openai-protocol", "chat", "--model", "gpt-5.3-codex", "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    const chat_turn = flagged.requestAt(0) orelse return error.NoRequestCaptured;
+    try testing.expect(chat_turn.jsonField("messages") != null);
+    try testing.expect(chat_turn.jsonField("input") == null);
+
+    var by_variable = try harness.MockServer.startCassette(&.{RESPONSES_SSE}, 0);
+    defer by_variable.stop();
+    const variable_url = try std.fmt.allocPrint(a, "{s}/v1/chat/completions", .{try originOf(a, by_variable)});
+    const variable_out = try case.run(&.{"METACODES_OPENAI_PROTOCOL=responses"}, &.{ "--api-key", "sk-openai-test", "--base-url", variable_url, "--model", "gpt-5.3-codex", "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ variable_out.exit_code, variable_out.stderr });
+    try testing.expectEqual(@as(i32, 0), variable_out.exit_code);
+    const responses_turn = by_variable.requestAt(0) orelse return error.NoRequestCaptured;
+    try testing.expect(responses_turn.jsonField("input") != null);
+    try testing.expect(responses_turn.jsonField("messages") == null);
+}
+
+test "runner -p: --auth-precedence wins over METACODES_AUTH_PRECEDENCE, and the variable applies without the flag" {
+    const shell_key = "sk-metask-shell-precedence";
+    const stored_token = "at-auth-json-precedence";
+    const Row = struct { flag: ?[]const u8, variable: []const u8, shell_key_sent: bool };
+    for ([_]Row{
+        .{ .flag = "api-key-first", .variable = "oauth-first", .shell_key_sent = true },
+        .{ .flag = "oauth-first", .variable = "api-key-first", .shell_key_sent = false },
+        .{ .flag = null, .variable = "oauth-first", .shell_key_sent = false },
+        .{ .flag = null, .variable = "api-key-first", .shell_key_sent = true },
+    }) |row| {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var creds = core.core_auth.StoredCredentials{ .oauth = .{
+            .access_token = try testing.allocator.dupe(u8, stored_token),
+            .refresh_token = try testing.allocator.dupe(u8, "rt-auth-json-precedence"),
+            .expires_at = 4102444800,
+        } };
+        defer creds.deinit(testing.allocator);
+        try core.core_auth.saveToPath(testing.allocator, try std.fs.path.join(a, &.{ case.state, "auth.json" }), creds);
+        var server = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+        defer server.stop();
+        const env = [_][]const u8{
+            "METASK_API_KEY=" ++ shell_key,
+            try std.fmt.allocPrint(a, "METACODES_AUTH_PRECEDENCE={s}", .{row.variable}),
+            try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}/v1/messages", .{try originOf(a, server)}),
+        };
+        const with_flag = [_][]const u8{ "--auth-precedence", row.flag orelse "", "--model", "glm-5", "-p", "hi" };
+        const args: []const []const u8 = if (row.flag != null) &with_flag else with_flag[2..];
+        const out = try case.run(&env, args);
+        errdefer std.debug.print("flag {?s} variable {s}\n", .{ row.flag, row.variable });
+        if (row.shell_key_sent) {
+            try expectRequest(out, server, 1, "/v1/messages", shell_key, "glm-5");
+        } else {
+            errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+            try testing.expectEqual(@as(i32, 1), out.exit_code);
+            try expectContains(out.stderr, "Metask login is incomplete.");
+            try testing.expectEqual(@as(usize, 0), server.requestCount());
+        }
+        try expectAbsent(out.stderr, shell_key);
+        try expectAbsent(out.stderr, stored_token);
+    }
+}
+
 const HOUSE_KEY_ENV = "HOUSE_MESSAGES_KEY";
 const HOUSE_KEY = "sk-placeholder-house-messages-key";
 

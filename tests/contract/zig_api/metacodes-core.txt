@@ -9656,6 +9656,7 @@ metacodes-core.types.Config.answers_file: ?[]const u8 = null
 metacodes-core.types.Config.base_url: ?[]const u8 = null
 metacodes-core.types.Config.web_search: ?WebSearchRoute = null
 metacodes-core.types.Config.auth_precedence: AuthPrecedence = .api_key_first
+metacodes-core.types.Config.auth_precedence_explicit: bool = false
 metacodes-core.types.Config.record_dir: ?[]const u8 = null
 metacodes-core.types.Config.state_dir: ?[]const u8 = null
 metacodes-core.types.Config.state_root: []const u8 = ""
