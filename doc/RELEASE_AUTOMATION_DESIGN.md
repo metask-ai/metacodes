@@ -651,8 +651,8 @@ Two facts must both hold:
    expired or mismatched proof takes the full path immediately. The optional
    wait is bounded and defaults to zero; no main push run is awaited.
 
-On the fast path the required `Gates (Linux|macOS|Windows)` and `TTY (Linux)`
-checks still run and report: every step of their legs and shards checks
+On the fast path the required `Gates (Linux|macOS|Windows)` checks and
+`CLI PTY (Linux)` still run and report: every step of their legs checks
 `FAST_PATH`, except the checkouts and the version state gate in the POSIX
 `checks` legs, which runs without `--rehearse`. `TUI (Rust, Linux)`, `TUI (Rust,
 macOS)` and `TUI (Rust, Windows)` also report from `ubuntu-latest` with
