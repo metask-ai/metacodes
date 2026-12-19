@@ -1,12 +1,12 @@
 //! L2: the component-test virtual terminal (apps/cli/tests/component/vterm.zig, #319)
-//! behaves like tests/tty/screen.py, and its additions work.
+//! behaves like apps/cli/tui-rs/tests/support/screen.py, and its additions work.
 //!
 //! Parity: tests/fixtures/vterm/screen_parity.jsonl is screen.py's complete
 //! state (every cell, the scrollback, cursor, pending wrap, sync depth, alt
 //! screen, buffered partial sequence) after each of a fixed corpus of byte
-//! streams and resizes — semantic cases ported from tests/tty/cases plus a
-//! seeded random corpus (tests/tty/vterm_parity.py). Every vector is replayed
-//! here and must reach the same state. tests/tty/cases/test_vterm_parity.py
+//! streams and resizes — semantic cases plus a seeded random corpus
+//! (tests/cli_pty/vterm_parity.py). Every vector is replayed
+//! here and must reach the same state. tests/cli_pty/cases/test_vterm_parity.py
 //! keeps the fixture equal to what screen.py answers today.
 
 const std = @import("std");

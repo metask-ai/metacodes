@@ -281,7 +281,7 @@ fn echo(allocator: std.mem.Allocator, target: Target, text: []const u8) error{Ou
 }
 
 // ============================================================================
-// Tests (the plan; the screen it produces is covered by tests/tty/cases/test_resume.py)
+// Tests (the plan)
 // ============================================================================
 
 const testing = std.testing;

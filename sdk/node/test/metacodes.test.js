@@ -1169,6 +1169,27 @@ test('the openai provider speaks chat completions', { skip, timeout: TIMEOUT }, 
 });
 
 
+test('a baseUrl at another protocol\'s endpoint is refused', { skip, timeout: TIMEOUT }, (t) => {
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  for (const [options, endpoint, selected] of [
+    [{ provider: 'openai', openaiProtocol: 'responses', baseUrl: 'http://127.0.0.1:9/v1/chat/completions' }, 'OpenAI Chat Completions', 'OpenAI Responses'],
+    [{ provider: 'openai', baseUrl: 'http://127.0.0.1:9/v1/responses' }, 'OpenAI Responses', 'OpenAI Chat Completions'],
+    [{ provider: 'anthropic', baseUrl: 'http://127.0.0.1:9/v1/chat/completions' }, 'OpenAI Chat Completions', 'Anthropic Messages'],
+  ]) {
+    assert.throws(() => runtime.session('mock-model', { ...options, apiKey: 'test-key', workspace: workspace(t) }), (error) => {
+      assert.equal(error.code, 'INVALID_ARGUMENT');
+      assert.equal(error.message, `session.create failed: INVALID_ARGUMENT: base_url ends in the ${endpoint} endpoint path, but provider_kind_code and protocol_kind_code select ${selected}`);
+      return true;
+    });
+  }
+  assert.equal(runtime.sessions.size, 0);
+  const session = runtime.session('mock-model', {
+    provider: 'openai', openaiProtocol: 'responses', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'test-key', workspace: workspace(t),
+  });
+  session.close();
+});
+
 test('webSearch offers WebSearch on OpenAI Chat and Responses routes, which leave it out without one', { skip, timeout: TIMEOUT }, async (t) => {
   const backend = await withProvider(t, []);
   const routes = [
