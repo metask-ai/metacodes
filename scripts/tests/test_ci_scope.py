@@ -242,7 +242,7 @@ jobs:
     steps: *gates-steps
   cli-pty:
     steps:
-      - run: python3 tests/cli_pty/run_cli_pty_tests.py
+      - run: scripts/ci_cli_pty.sh x86_64-linux-gnu
   sdk-bindings:
     steps:
       - run: zig build agentcore:bundle
@@ -291,7 +291,8 @@ class CiChangeTest(unittest.TestCase):
                          every)
 
     def test_the_cli_pty_sdk_and_nightly_jobs_run_themselves(self) -> None:
-        self.assertEqual(self.legs(edited("run_cli_pty_tests.py", "run_cli_pty_tests.py -k login")), {"product"})
+        self.assertEqual(self.legs(edited("ci_cli_pty.sh x86_64-linux-gnu", "ci_cli_pty.sh aarch64-linux-gnu")),
+                         {"product", "tui_kernel"})
         self.assertEqual(self.legs(edited("agentcore:bundle", "agentcore:gate")), {"sdk"})
         self.assertEqual(self.legs(edited("ci_scope.py merged", "ci_scope.py merged --since 2d")), frozenset())
 
@@ -324,7 +325,7 @@ class CiChangeTest(unittest.TestCase):
         self.assertEqual(self.requirement([("M", "build/release.zig")]), {"checks", "units", "release"})
         self.assertEqual(self.requirement([("A", "build/eval.zig")]), {"checks", "product"})
         self.assertEqual(self.requirement([("M", ci_scope.CI_WORKFLOW_PATH)], after=edited(
-            "run_cli_pty_tests.py", "run_cli_pty_tests.py -k login")), {"checks", "product"})
+            "ci_cli_pty.sh x86_64-linux-gnu", "ci_cli_pty.sh aarch64-linux-gnu")), {"checks", "product", "tui_kernel"})
         self.assertEqual(self.requirement([("M", "doc/A.md")]), frozenset())
 
     def test_agentcore_build_changes_select_the_product_suite_and_the_cli_pty_job(self) -> None:
@@ -783,7 +784,7 @@ class LayoutTest(unittest.TestCase):
             self.assertIn(f"test:{package}", layout.test_steps)
         # A change confined to the cli package, sources or tests, runs test:cli
         # and skips the unrelated AgentCore SDK job.
-        for path in ("apps/cli/src/repl/tui/widget/status_bar.zig", "apps/cli/tests/component/ui_render_test.zig"):
+        for path in ("apps/cli/src/web/server.zig", "apps/cli/tests/component/web_ui_test.zig"):
             with self.subTest(path=path):
                 changes = [("M", path)]
                 scope, reason = ci_scope.classify([path], layout=layout)
@@ -812,8 +813,7 @@ class LayoutTest(unittest.TestCase):
                 self.assertTrue(chosen.sdk and chosen.units and chosen.integration and chosen.product and chosen.release)
                 self.assertEqual(ci_scope.local_commands(scope, chosen, "zig"),
                                  [["zig", "build", "test:agentcore", "test:cli", "test:launcher", "test:integration", "test:product", "test:contract"],
-                                  ["zig", "build", "dev", "runner", "test:harness"],
-                                  [sys.executable, ci_scope.CLI_PTY_RUNNER, "--bin", "zig-out/bin/metacodes-debug"]])
+                                  ["bash", ci_scope.CLI_PTY_SCRIPT]])
         mixed_ac_pty = [("M", "packages/agentcore/abi_v1.zig"), ("M", "tests/cli_pty/cases/test_mcp_login.py")]
         scope, _ = ci_scope.classify([p for _, p in mixed_ac_pty], layout=layout)
         self.assertEqual(scope, "packages")
@@ -972,9 +972,9 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(scope, "full")
         self.assertIn("migration", reason)
 
-    def test_product_runtime_still_runs_for_a_tui_only_change(self) -> None:
+    def test_product_runtime_still_runs_for_a_cli_test_only_change(self) -> None:
         layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
-        paths = ["apps/cli/src/repl/tui/theme.zig", "apps/cli/tests/component/theme_test.zig", "README.md"]
+        paths = ["apps/cli/tests/component/web_ui_test.zig", "README.md"]
         for extra, target in (([], "test:product-runtime"), (["scripts/eval/cli.py"], "test:product"),
                               (["tests/cli_pty/slow_mock_server.py"], "test:product")):
             changes = [("M", path) for path in paths + extra]
@@ -1000,16 +1000,15 @@ class LayoutTest(unittest.TestCase):
         self.assertIn([sys.executable, "-m", "unittest", "scripts.tests.test_lint"], local)
         self.assertEqual(ci_scope.local_commands("full", ci_scope.select("full"), "zig", scripts=("scripts.tests.test_x",))[1][1:],
                          ["-m", "unittest", "scripts.tests.test_x"])
-        self.assertIn(["zig", "build", "dev", "runner", "test:harness"], commands)
-        self.assertIn([sys.executable, ci_scope.CLI_PTY_RUNNER, "--bin", "zig-out/bin/metacodes-debug"], commands)
-        self.assertNotIn([sys.executable, ci_scope.CLI_PTY_RUNNER, "--bin", "zig-out/bin/metacodes-debug"],
+        self.assertIn(["bash", ci_scope.CLI_PTY_SCRIPT], commands)
+        self.assertNotIn(["bash", ci_scope.CLI_PTY_SCRIPT],
                          ci_scope.local_commands("packages", narrowed, "zig", windows=True))
         self.assertEqual(ci_scope.local_commands("full", ci_scope.select("full"), "zig"), [
             ["zig", "build", "test"],
         ])
         self.assertEqual(ci_scope.local_commands("docs", ci_scope.select("docs"), "zig"), [])
         scripts_only = ci_scope.select("tests", [("M", "scripts/tests/test_lint.py")], layout)
-        self.assertNotIn(ci_scope.CLI_PTY_RUNNER, [part for command in ci_scope.local_commands("tests", scripts_only, "zig")
+        self.assertNotIn(ci_scope.CLI_PTY_SCRIPT, [part for command in ci_scope.local_commands("tests", scripts_only, "zig")
                                                     for part in command])
 
     def test_the_local_run_never_reaches_a_real_model(self) -> None:
@@ -1260,7 +1259,8 @@ class PackageScopeMainTest(unittest.TestCase):
         self.assertEqual((got["scope"], got["product"], got["units"]), ("tests", "true", "true"))
         summary = (self.repo / "summary.md").read_text(encoding="utf-8")
         self.assertIn("| A | tests/cli&#95;pty/cases/b.py | tests |", summary)
-        self.assertIn("| CLI PTY | Run |", summary)
+        self.assertIn("| CLI PTY (Linux) | Run |", summary)
+        self.assertIn("| CLI PTY (Windows) | Run |", summary)
 
     def test_replay_reports_each_merge_with_its_scope(self) -> None:
         self.edit("src/mid/a.zig")
@@ -1712,9 +1712,25 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("strategy", spec)
         self.assertEqual(spec["if"], "${{ !cancelled() }}")
         run = next(step for step in spec["steps"] if step.get("name") == "CLI cases on a pseudo terminal")["run"]
-        self.assertIn("zig build dev runner test:harness", run)
-        self.assertIn(f"python3 {ci_scope.CLI_PTY_RUNNER} --bin zig-out/bin/metacodes-debug", run)
-        self.assertEqual(ci_scope.JOB_LEGS["cli-pty"], ("product",))
+        self.assertEqual(run, f"{ci_scope.CLI_PTY_SCRIPT} x86_64-linux-gnu")
+        script = (ROOT / ci_scope.CLI_PTY_SCRIPT).read_text(encoding="utf-8")
+        self.assertIn('zig build agentcore:rust ${target:+-Dtarget=$target} -Doptimize=ReleaseSafe', script)
+        self.assertIn('METASK_AGENTCORE_BUNDLE_DIR="$bundle" cargo build --locked --features kernel --bin metacodes-tui',
+                      script)
+        self.assertIn("zig build dev runner test:harness", script)
+        self.assertIn(f'METACODES_TEST_TUI_BIN="$tui_bin" METACODES_TEST_BUNDLE_BIN="$bundle/bin" python3 '
+                      f'{ci_scope.CLI_PTY_RUNNER} --bin zig-out/bin/metacodes-debug', script)
+        self.assertNotIn("agentcore-lock", script)
+        cases = (ROOT / "tests/cli_pty/cases/test_first_model_choice.py").read_text(encoding="utf-8")
+        self.assertIn('TUI_BIN_ENV = "METACODES_TEST_TUI_BIN"', cases)
+        self.assertIn('BUNDLE_BIN_ENV = "METACODES_TEST_BUNDLE_BIN"', cases)
+        self.assertEqual(spec["env"]["TUI_KERNEL"], "${{ needs.scope.outputs.tui_kernel }}")
+        for step in spec["steps"]:
+            if step_label(step) in ECHO_STEPS:
+                continue
+            with self.subTest(step=step_label(step)):
+                self.assertIn("(env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')", step.get("if", ""))
+        self.assertEqual(ci_scope.JOB_LEGS["cli-pty"], ("product", "tui_kernel"))
         windows = self.jobs["cli-pty-windows"]
         self.assertEqual(windows["name"], "CLI PTY (Windows)")
         self.assertEqual(windows["runs-on"], "windows-latest")
@@ -2198,7 +2214,7 @@ class RustTuiTest(unittest.TestCase):
         self.assertEqual(ci_scope.path_kind(self.ZIG, self.layout), "package")
         self.assertEqual(ci_scope.path_kind("apps/cli/src/tui_handoff.zig", self.layout), "package")
 
-    def test_a_rust_only_change_runs_the_checks_and_no_zig_suite_cli_pty_or_sdk(self) -> None:
+    def test_a_rust_only_change_runs_the_checks_and_the_linux_cli_pty_job_and_no_zig_suite_or_sdk(self) -> None:
         for changes in ([("M", self.RUST)], [("A", "apps/cli/tui-rs/src/new.rs"), ("D", "apps/cli/tui-rs/src/old.rs")],
                         [("M", self.RUST), ("M", "doc/TUI_RS.md")]):
             with self.subTest(changes=changes):
@@ -2216,6 +2232,7 @@ class RustTuiTest(unittest.TestCase):
                 outputs = ci_scope.scope_outputs(scope, chosen)
                 self.assertEqual((outputs["suites"], outputs["units"], outputs["product"]),
                                  ("true", "false", "false"))
+                self.assertEqual(outputs["tui_kernel"], "true")
 
     def test_the_screen_model_runs_the_suites_and_the_tui_kernel_job(self) -> None:
         for path in ci_scope.TTY_SCREEN_MODEL:
@@ -2327,7 +2344,7 @@ class TuiKernelTest(unittest.TestCase):
                 self.assertTrue(chosen.tui_kernel)
 
     def test_what_neither_the_tui_the_kernel_nor_the_hand_over_reads_does_not_run_it(self) -> None:
-        for path, expected in (("apps/cli/src/repl/loop.zig", "packages"), ("apps/cli/src/web/server.zig", "packages"),
+        for path, expected in (("apps/cli/src/session_service.zig", "packages"), ("apps/cli/src/web/server.zig", "packages"),
                                ("apps/cli/src/app/update_notice.zig", "packages"),
                                ("apps/cli/tests/component/tui_handoff_test.zig", "packages"),
                                ("tests/cli_pty/cases/test_mcp_login.py", "tests"), ("tests/cli_pty/pty_cli.py", "tests"),
@@ -2468,7 +2485,7 @@ class TuiRsTest(unittest.TestCase):
                 self.assertEqual(ci_scope.scope_outputs(scope, chosen)["tui_rs"], "false")
 
     def test_documentation_tests_and_the_rest_of_cli_do_not_run_it(self) -> None:
-        for path, expected in (("doc/CI_DESIGN.md", "docs"), ("apps/cli/src/repl/loop.zig", "packages"),
+        for path, expected in (("doc/CI_DESIGN.md", "docs"), ("apps/cli/src/web/server.zig", "packages"),
                                ("tests/cli_pty/cases/test_mcp_login.py", "tests"), ("scripts/eval/run.py", "eval"),
                                ("scripts/tests/test_lint.py", "tests"), ("build/checks.zig", "ci")):
             with self.subTest(path=path):
@@ -2810,7 +2827,7 @@ class InlineTestsTest(unittest.TestCase):
         self.assertEqual(ci_scope.inline_test_counts(inline_graph(), self.chosen("packages/low/src/util/a.zig")), (12, 7))
         self.assertTrue(ci_scope.in_namespaces(("core.a",), "core.a.Inner"))
         self.assertFalse(ci_scope.in_namespaces(("core.a",), "core.ab"))
-        self.assertEqual(ci_scope.module_namespace("apps/cli/src/main.zig", "apps/cli/src/repl/input.zig"), "repl.input")
+        self.assertEqual(ci_scope.module_namespace("apps/cli/src/main.zig", "apps/cli/src/web/server.zig"), "web.server")
 
     def test_the_local_run_passes_the_selection_to_zig_build(self) -> None:
         seen = []

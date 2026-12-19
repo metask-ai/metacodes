@@ -23,7 +23,7 @@ metacodes-core 是一个**无 UI、无 CLI** 的 LLM 编码-agent 引擎。它�
 
 ### 1.1 四条 load-bearing 设计不变式(前端开发者必须知道)
 
-1. **core↔UI 隔离**。`src/lib.zig` 的 import 闭包不得进入应用侧(`apps/cli/src/` 下的 `repl/`、`web/`、
+1. **core↔UI 隔离**。`src/lib.zig` 的 import 闭包不得进入应用侧(`apps/cli/src/` 下的 `web/`、
    `daemon/`、`app/`、`main.zig`、`session_service.zig`、`session_intent.zig`,以及 `packages/runner/`)。
    `zig build test:lib` 只证明库能单独编译:惰性分析不编译没人调用的 import,证明不了隔离。
    `zig build subsystem:boundary`(`scripts/subsystem_boundary_gate.zig`)在源码层沿每条
@@ -229,7 +229,7 @@ pub const UiBackend = struct {
 - **借用切片纪律**:emit 的 ev 内所有 `[]const u8` 在 emit 返回后失效。in-process 后端立即拷进
   自己的缓冲;out-of-process 后端在 emit 内同步序列化(CoreEvent 全可序列化,见 §6.4)。
 - **线程性**:emit 可能在 agent_loop 线程或工具 worker 线程被调(`tool_progress` 跨线程);后端
-  实现自负线程安全(TuiBackend 内部持 RenderRegion 锁)。
+  实现自负线程安全。
 
 ### 3.2 CoreEvent — core 告诉前端"发生了什么"(语义事件,非渲染指令)
 
@@ -513,9 +513,7 @@ pub const Phase = enum(u8) { input = 0, generating = 1 };
 **本 Run 的下一次请求就带上它**(空白消息丢弃;slice 用传给 `run()` 的 allocator 释放,in-process
 后端须用同一个 allocator 分配);`interrupt` 在边界结束本 Run(`aborted`,`evaluation_budget` →
 `budget`),它补充而不取代 AbortSignal 的动中断;max_tokens 续写边界不 poll(续写段必须仍是同一个
-答案)。生产方决定什么可转向:TuiBackend 只交出普通 prompt,`/命令`、`!shell`、`exit` 留在队列由
-REPL 在 Run 结束后派发。REPL 里 Run 内的边界由 `run()` 消费,Run 结束时仍留在队列里的由 loop.zig
-合并成下一个 Run 的输入。AgentCore Session 的 backend.poll 恒返 null:Session 的活动 Run 输入走
+答案)。生产方决定什么可转向。AgentCore Session 的 backend.poll 恒返 null:Session 的活动 Run 输入走
 带类型的第二条缝 `Options.run_inputs`(`core/run_input.zig` 的 `Queue`,#270)——同一个边界、同样
 跳过续写边界,但每条输入有 Host 给的 id、按接受序采纳(逐条追加原文、不 trim)、每条采纳发
 `CoreEvent.input_adopted{input_id, sequence, turn}`,Run 结束时关窗得 accepted/adopted 两个计数

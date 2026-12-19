@@ -498,6 +498,20 @@ test "macOS security: dump-keychain -d and export write secrets out" {
     try expectClass(.writes_secret, "/usr/bin/security export -k login.keychain -t identities -f pkcs12 -o id.p12");
 }
 
+test "macOS SECURITY in uppercase is classified the same as security" {
+    try std.testing.expect(isSecurityTool("SECURITY"));
+    try expectClass(.attributes, "SECURITY find-generic-password -s \"Metacode MCP Credentials\"");
+    try expectClass(.attributes, "SECURITY list-keychains");
+    try expectClass(.reads_secret, "SECURITY find-generic-password -s \"Metacode MCP Credentials\" -w");
+    try expectClass(.writes_secret, "SECURITY dump-keychain -d login.keychain");
+}
+
+test "macOS /usr/bin/SECURITY in uppercase is classified the same as /usr/bin/security" {
+    try expectClass(.writes_secret, "/usr/bin/SECURITY export -k login.keychain -t identities -f pkcs12 -o id.p12");
+    try expectClass(.attributes, "/usr/bin/SECURITY list-keychains");
+    try expectClass(.reads_secret, "/usr/bin/SECURITY find-generic-password -s \"Metacode MCP Credentials\" -w");
+}
+
 test "a global security option before the subcommand does not hide the subcommand" {
     try expectClass(.reads_secret, "security -q find-generic-password -s x -w");
     try expectClass(.writes_secret, "security -q export -k login.keychain -o x.p12");

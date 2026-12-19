@@ -374,8 +374,7 @@
           {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-metask"}]}
         ],
         "stdout": "matrix chat reply"
-      },
-      "pending": {"cell": "K4", "reason": "the variable overrides the flag today; the owner decided the flag wins (12-18)"}
+      }
     },
     {
       "id": "A21",

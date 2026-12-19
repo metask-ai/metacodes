@@ -1,8 +1,10 @@
 # UI 解耦框架:UiBackend vtable + CoreEvent 协议
 
 > 状态:已实现(2026-06-05,commit acb21c4)。阶段 A–E 全部落地。
-> 关联:[TUI_STATE_ARCHITECTURE](TUI_STATE_ARCHITECTURE.md)(状态驱动渲染,本框架的下游消费者之一)、
+> 关联:[TUI_STATE_ARCHITECTURE](history/TUI_STATE_ARCHITECTURE.md)(已删除的内置界面的状态驱动渲染,历史)、
 > [PERF_MEMORY_PRINCIPLES](PERF_MEMORY_PRINCIPLES.md)(热路径零堆分配约束)。
+> 内置 Zig 界面(`apps/cli/src/repl/`,含 TuiBackend、RenderRegion、`repl/loop.zig`)已删除;交互会话由
+> `metacodes-tui` 经 AgentCore ABI 承担。下文提到 TuiBackend 的地方是历史记录。
 
 ## 1. 动机
 
@@ -25,7 +27,7 @@ agent_loop(纯逻辑,0 依赖 UI 实现)
    │             clear_current_tool/tool_result/usage/auto_compact/retry_notice/stream_done)
    │ ↑ UiEvent   (interrupt / queue_message)
 [UiBackend vtable 接口]  ← 显式契约
-   ├─ TuiBackend     ── 终端渲染 + owns 生成期键盘 watcher + spinner tick
+   ├─ TuiBackend     ── 终端渲染 + owns 生成期键盘 watcher + spinner tick(已随内置界面删除)
    ├─ WriterBackend  ── print-only sink(headless/subagent/cron/job buffer)
    ├─ HeadlessBackend── CoreEvent → JSON 行(机器消费 / 跨进程隧道)
    └─ (未来) GuiBackend / VoiceBackend / WsBackend
@@ -164,11 +166,11 @@ pub const UiBackend = struct {
 - `packages/guard/src/core/protocol/ui_event.zig` —— CoreEvent / UiEvent / Phase(原 repl/ui_event.zig)
 - `packages/guard/src/core/protocol/ui_backend.zig` —— UiBackend vtable(原 repl/ui_backend.zig)
 - `packages/guard/src/core/protocol/ui_request.zig` —— UiRequest/UiResponse/UiRequestFn(原 repl/ui_request.zig)
-- `apps/cli/src/repl/tui/tui_backend.zig` —— TuiBackend(渲染 + 键盘 + tick)
+- `apps/cli/src/repl/tui/tui_backend.zig` —— TuiBackend(渲染 + 键盘 + tick;已删除)
 - `packages/coding/src/core/writer_backend.zig` —— WriterBackend(print-only sink)
 - `packages/coding/src/core/headless_backend.zig` —— HeadlessBackend(JSON 行)
 - `packages/coding/src/core/agent_loop.zig` —— `run(... backend: *const UiBackend ...)`,只发 CoreEvent
-- `apps/cli/src/repl/loop.zig` —— 编排:构造 backend、startInput/stopInput
+- `apps/cli/src/repl/loop.zig` —— 编排:构造 backend、startInput/stopInput(已删除)
 
 
 ## 6. 可测试性(本框架最大收益之一)

@@ -85,8 +85,9 @@ What a Host adds around the kernel's events, as
   `message` is the text to show; otherwise `model_error` is `null`.
 - `command_result.command` names the command: `SessionHost`'s `Command` tag
   (`set_model`, …), or the verb of a `serve` `/command` line (`mode`,
-  `edit`, `compact`, …; the name of a skill, `shell` for `!cmd`, `prompt` for
-  plain text). `error_name` is set exactly when `ok` is false. On
+  `edit`, `compact`, …; the name of a skill or of a line sent to the model as
+  typed, `shell` for `!cmd`, `prompt` for plain text). `error_name` is set
+  exactly when `ok` is false. On
   `serve` it is the error the command failed with, if it has one;
   `CommandUnsupported` for a line that surface does not run (a terminal verb
   such as `/help`, a skill, a listing such as `/model` alone); and
@@ -99,6 +100,13 @@ What a Host adds around the kernel's events, as
   the OpenAI Chat Completions endpoint path, but provider_kind and
   openai_protocol select OpenAI Responses`). `message` was appended under
   §4's additive rule 2.
+- A `serve` `/command` line whose name `metacodes-tui` does not register
+  (`/vim`, `/theme`) and no Skill has is sent to the model as typed, as the
+  TUI sends it: its `command_result` has `ok` true, `command` the name, and
+  `message` the TUI's note, `/<name> is not a registered command or skill, so
+  it was sent as a message.`, then the Run's `user_message` carries the line.
+  A line whose name is not a command name (`/usr/local/bin/tool`) is plain
+  text, `prompt` and `queued for run`.
 - `message_rejected` (added under §4's rule 1) is a `serve` message,
   or a `SessionHost` submission (#445), whose `model` or `permission_mode`
   was refused. Neither is applied, its `text` stays out of the
