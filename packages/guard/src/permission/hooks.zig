@@ -1015,7 +1015,7 @@ fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const
             error.Aborted => .aborted,
             error.OutOfMemory => .out_of_memory,
             error.ReadError => .unreadable,
-            error.Timeout => .{ .timed_out = .{ .limit_ms = runMs(limit) } },
+            error.Timeout => timeoutCause(limit, false, null),
             error.SpawnFailed, error.PipeFailed, error.ChildChdirFailed, error.ChildExecFailed => .not_started,
         };
         log.warn("hook", "hook did not run to the end ({s}: {s}): {s}", .{ @tagName(cause), @errorName(e), cmd });
@@ -1063,9 +1063,14 @@ fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const
             if (trimmed.len > 0) result.reason = alloc.dupe(u8, trimmed) catch null;
         }
     }
-    if (r.timed_out) return .{ .cut_short = .{ .partial = result, .cause = .{ .timed_out = .{ .limit_ms = runMs(limit) } } } };
+    if (r.timed_out) return .{ .cut_short = .{ .partial = result, .cause = timeoutCause(limit, mark != null, r.timeout_stage) } };
     if (!r.capture_complete) return .{ .cut_short = .{ .partial = result, .cause = .output_cut_off } };
     return .{ .answered = result };
+}
+
+fn timeoutCause(limit: HookLimit, marked: bool, stage: ?process.TimeoutStage) LostCause {
+    if (marked and stage == .before_first_stdout) return .budget_exhausted;
+    return .{ .timed_out = .{ .limit_ms = runMs(limit) } };
 }
 
 fn runMs(limit: HookLimit) i64 {
@@ -1245,6 +1250,23 @@ test "runPreToolUse: a hook that times out before it answers blocks and names th
     const notice = try std.fmt.bufPrint(&buf, "{f}", .{r.outcome.lost});
     try testing.expect(std.mem.indexOf(u8, notice, cmds[0]) != null);
     try testing.expect(std.mem.indexOf(u8, notice, "timed out after 300 ms; the tool call was blocked") != null);
+}
+
+test "runPreToolUseFull: shared time that runs out while the shell starts is reported as the budget, not the hook's limit" {
+    const alloc = testing.allocator;
+    test_before_start = switch (shell_mod.detectDefault().kind) {
+        .powershell => "Start-Sleep -Seconds 30; ",
+        .cmd => return error.SkipZigTest,
+        else => "sleep 30\n",
+    };
+    defer test_before_start = "";
+    const cmds = [_][]const u8{"exit 0"};
+    const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
+    const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
+    const r = runPreToolUseFullWithBudget(&set, alloc, "Bash", "{}", null, .{ .deadline_ms = util_time.nowMs() + 500 });
+    defer if (r.modified_input) |mi| alloc.free(mi);
+    try testing.expect(r.decision() == .block);
+    try expectLost(r, .budget_exhausted);
 }
 
 test "LostVerdict: the notice names the hook in whole seconds and keeps control bytes off the screen" {

@@ -282,7 +282,7 @@ test "hooks: every malformed piece is reported; the well-formed hooks load and r
         const probe = hooks_mod.HookSet{ .pre_tool_use = &first_only, .allocator = std.testing.allocator };
         const result = hooks_mod.runPreToolUseFull(&probe, std.testing.allocator, "Bash", "{\"command\":\"ls\"}", null);
         defer if (result.modified_input) |m| std.testing.allocator.free(m);
-        try std.testing.expectEqual(hooks_mod.HookDecision.block, result.decision());
+        try std.testing.expect(result.outcome == .block);
     }
 
     const report = (try fx.report(.hooks)).hooks;

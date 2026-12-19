@@ -110,6 +110,8 @@ fn spawnFailureError(failure: SpawnFailure) CaptureError {
 }
 
 /// abort 轮询回调：返 true=应中止。tick 回调：周期报告 elapsed_ms + 命令 label。
+pub const TimeoutStage = enum { before_first_stdout, after_first_stdout };
+
 pub const TimeoutClock = union(enum) {
     from_spawn,
     from_first_stdout: struct { start_within_ms: u64 },
@@ -146,6 +148,7 @@ pub const Captured = struct {
     exit_code: i32,
     timed_out: bool = false, // 仅 timeout_partial=true 时有意义：超时被 kill 但返了部分输出。
     capture_complete: bool = true,
+    timeout_stage: ?TimeoutStage = null,
     // 超时(非 timeout_partial) → error.Timeout；abort → error.Aborted；cap 命中 → Ok（返部分，进程已 kill）。
 };
 
@@ -1703,6 +1706,7 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
     var status: c_int = 0;
     var exit_wait: ExitWait = .{};
     var first_stdout_ms: ?i64 = null;
+    var timeout_stage: ?TimeoutStage = null;
     while (true) {
         if (written == data.len and stdin_fd >= 0) {
             _ = std.c.close(stdin_fd);
@@ -1722,6 +1726,7 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
         if (captureTimedOut(opts, start, first_stdout_ms, start + elapsed)) {
             killGroupPosix(pid);
             timed_out = true;
+            timeout_stage = if (first_stdout_ms == null) .before_first_stdout else .after_first_stdout;
             break;
         }
         if (opts.tick_cb) |cb| {
@@ -1795,6 +1800,7 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
         .exit_code = posixExitCode(status),
         .timed_out = timed_out,
         .capture_complete = capture_complete and !timed_out,
+        .timeout_stage = timeout_stage,
     };
 }
 
@@ -2404,6 +2410,7 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
     // 分片轮询等进程：每 100ms 查 abort/timeout/tick。
     var last_tick = start;
     var timed_out = false;
+    var timeout_stage: ?TimeoutStage = null;
     var aborted = false;
     const label = labelOf(argv);
     while (true) {
@@ -2431,6 +2438,7 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
         if (captureTimedOut(opts, start, first_stdout_ms, start + elapsed)) {
             terminate(tree);
             timed_out = true;
+            timeout_stage = if (first_stdout_ms == null) .before_first_stdout else .after_first_stdout;
             break;
         }
         if (opts.tick_cb) |cb| {
@@ -2464,6 +2472,7 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
         .exit_code = @bitCast(code),
         .timed_out = timed_out,
         .capture_complete = !capped.load(.acquire) and !timed_out,
+        .timeout_stage = timeout_stage,
     };
 }
 
@@ -2956,6 +2965,7 @@ test "capture: a first-stdout clock leaves the time before the first output out 
     defer a.free(from_first.stdout);
     defer a.free(from_first.stderr);
     try std.testing.expect(!from_first.timed_out);
+    try std.testing.expect(from_first.timeout_stage == null);
     try std.testing.expectEqual(@as(i32, 2), from_first.exit_code);
     try std.testing.expect(std.mem.startsWith(u8, from_first.stdout, "started"));
 
@@ -2963,6 +2973,7 @@ test "capture: a first-stdout clock leaves the time before the first output out 
     defer a.free(from_spawn.stdout);
     defer a.free(from_spawn.stderr);
     try std.testing.expect(from_spawn.timed_out);
+    try std.testing.expect(from_spawn.timeout_stage == .before_first_stdout);
 
     const no_output = try capture(argv, a, .{
         .timeout_ms = 60_000,
@@ -2972,7 +2983,22 @@ test "capture: a first-stdout clock leaves the time before the first output out 
     defer a.free(no_output.stdout);
     defer a.free(no_output.stderr);
     try std.testing.expect(no_output.timed_out);
+    try std.testing.expect(no_output.timeout_stage == .before_first_stdout);
     try std.testing.expectEqual(@as(usize, 0), no_output.stdout.len);
+
+    const late_argv: []const ?[*:0]const u8 = if (is_windows)
+        &.{ "cmd.exe", "/c", "echo started& ping -n 12 127.0.0.1 >nul", null }
+    else
+        &.{ "/bin/sh", "-c", "echo started; sleep 10", null };
+    const after_output = try capture(late_argv, a, .{
+        .timeout_ms = 400,
+        .timeout_partial = true,
+        .timeout_clock = .{ .from_first_stdout = .{ .start_within_ms = 60_000 } },
+    });
+    defer a.free(after_output.stdout);
+    defer a.free(after_output.stderr);
+    try std.testing.expect(after_output.timed_out);
+    try std.testing.expect(after_output.timeout_stage == .after_first_stdout);
 }
 
 test "capture: large unread stdin respects the timeout" {
