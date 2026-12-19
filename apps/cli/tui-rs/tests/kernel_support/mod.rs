@@ -585,6 +585,17 @@ pub fn skip_below_abi_revision(revision: u32) -> bool {
     false
 }
 
+pub fn skip_below_kernel_version(min: (u32, u32, u32), needs: &str) -> bool {
+    let version = metacodes_tui::kernel::real::BUNDLE_VERSION;
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let parts: Vec<u32> = core.split('.').filter_map(|s| s.parse().ok()).collect();
+    if matches!(parts.as_slice(), [maj, minor, patch] if (*maj, *minor, *patch) >= min) {
+        return false;
+    }
+    eprintln!("skipped: AgentCore {version} predates {needs}");
+    true
+}
+
 pub fn sandbox() -> Sandbox {
     let state = process_root().state.clone();
     let dir = tempfile::tempdir().expect("tempdir");

@@ -97,6 +97,17 @@ empty `### Migration`.
 
 ### Fixed
 
+- `transcript->list_sessions` and `transcript->resolve_session_id` give a
+  session's `title` as the first text the user typed. Before, a session whose
+  first Run carried context blocks, including the date AgentCore adds by
+  default, had the rendered `<system-reminder>` context as its title, and a
+  Skill Run had its invocation record; now the title skips the context
+  envelope and runtime-written host text, and a Skill invocation is titled
+  `/<invocation_name> <arguments>`. A session saved before this fix gets the
+  same title from the start of its transcript, read within a fixed byte
+  budget; `meta.json` is not rewritten. Not an ABI change: the `title` field
+  and the ABI revision are unchanged, and a Host needs no migration.
+
 - A teammate a Zig `SessionHost` opens through `InheritLead` now takes its
   lead's `WebSearch` search backend with the lead's route (`Route.web_search`),
   so its searches go to that backend with the backend's model and key. A
