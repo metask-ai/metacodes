@@ -64,6 +64,21 @@ empty `### Migration`.
   Zig embedders: `AgentJobRegistry.makeProviderFor(model_override)`,
   `AgentJobRegistry.web_search_backend` and
   `types.WebSearchRoute.Backend.follows_model` are new.
+- Session create, restore, `initialize` and `set_route` refuse a `base_url`
+  whose path ends in another protocol's endpoint than the one
+  `provider_kind_code` and `protocol_kind_code` select (`/chat/completions`,
+  `/responses`, `/messages`, Gemini's `:generateContent` and
+  `:streamGenerateContent`, Bedrock's `/converse` and `/converse-stream`;
+  query, fragment and trailing slashes ignored, case ignored). Create,
+  restore and `initialize` return `INVALID_ARGUMENT` with the diagnostic
+  `base_url ends in the <protocol> endpoint path, but provider_kind_code and
+  protocol_kind_code select <protocol>` and create no Session; `set_route`
+  returns `INVALID_ARGUMENT` with `{"error":"invalid_base_url","base_url":…,
+  "problem":"protocol_mismatch"}` and the Session keeps its route. Before, the
+  request went out as given, for example a Responses body to
+  `…/v1/chat/completions`. The Python SDK raises `AgentCoreError` and the Node
+  SDK throws an `Error` with `code` `INVALID_ARGUMENT`, both carrying the
+  diagnostic. A `base_url` without an endpoint path is used as before.
 
 ### Fixed
 
@@ -143,6 +158,14 @@ empty `### Migration`.
 - A Host tool that checks `RunContextV1` for identity must accept a non-empty
   `job_id` (a background sub-agent's call); an empty one is the Run's own path.
 - Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
+- A Host that passes a full endpoint in `base_url` makes it agree with the
+  protocol it selects: `…/v1/responses` with `OPENAI_PROTOCOL_RESPONSES`
+  (Python `openai_protocol="responses"`, Node `openaiProtocol: 'responses'`),
+  `…/v1/chat/completions` with OpenAI's default protocol, `…/v1/messages`
+  with Anthropic, or a `base_url` without an endpoint path. A Host that
+  handles a `set_route` refusal by its `error` treats `invalid_base_url`
+  with `"problem":"protocol_mismatch"` as a route to correct, not a
+  malformed URL.
 
 - A Host that shows an MCP tool's permission request names it
   `mcp__<server>__<name>` from `tool.server` and `tool.name`.
