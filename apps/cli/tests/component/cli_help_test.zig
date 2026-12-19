@@ -182,7 +182,7 @@ test "top-level --help-all prints full reference, works after valid flags, refus
         "Web & daemon server:",
         "Plugins, debugging & headless tools:",
         "Evaluation & harness gates (headless -p):",
-        "--web ",
+        "--web-bind ",
         "--zig-tui ",
         "--verification-final-gate",
         "--delivery-cadence",

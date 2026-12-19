@@ -1,6 +1,6 @@
-//! L2 组件测试:web UI 全链 —— HTTP/SSE 面驱动 agent_loop(MockServer 假模型)。
+//! L2 组件测试:HTTP/SSE 面全链 —— HTTP/SSE 面驱动 agent_loop(MockServer 假模型)。
 //!
-//! DoD(声明=接线=测试):--web 声明的能力必须有跨模块端到端断言:
+//! DoD(声明=接线=测试):serve 的 HTTP 面声明的能力必须有跨模块端到端断言:
 //!   ① CoreEvent 流:agent_loop → WebBackend.emit → journal → GET /events(SSE 帧带 id)
 //!   ② UiRequest 往返:AskUserQuestion 工具 → journal ui_request → POST /respond 回填
 //!      → 工具拿到答案 → 模型收到 tool_result → 继续到 end_turn
@@ -310,27 +310,34 @@ test "L2 web: /command 无 handler → 501" {
 
 // ── Round 1 Linus review 回归测试 ──────────────────────────────────────────
 
-// P2#5(声明=接线=测试):--web flag → Config.web_port。
-test "L2 web: --web 解析(带端口/裸 flag 默认 7777/后跟别的 flag 不误吞)" {
+// P2#5(声明=接线=测试):serve → Config.serve_port。
+test "L2 serve: serve 解析(带端口/裸 serve 默认 7777/后跟别的 flag 不误吞);--web 已删除,指向 serve" {
     const a = std.testing.allocator;
     {
-        const argv = [_][*:0]const u8{ "metacodes", "--web", "8080" };
-        try std.testing.expectEqual(@as(?u16, 8080), cli_args.parse(&argv, a).web_port);
+        const argv = [_][*:0]const u8{ "metacodes", "serve", "8080" };
+        try std.testing.expectEqual(@as(?u16, 8080), cli_args.parse(&argv, a).serve_port);
     }
     {
-        const argv = [_][*:0]const u8{ "metacodes", "--web" };
-        try std.testing.expectEqual(@as(?u16, 7777), cli_args.parse(&argv, a).web_port);
+        const argv = [_][*:0]const u8{ "metacodes", "serve" };
+        try std.testing.expectEqual(@as(?u16, 7777), cli_args.parse(&argv, a).serve_port);
     }
     {
-        // 裸 --web 后跟非数字 flag:不吞 --verbose,双双生效
-        const argv = [_][*:0]const u8{ "metacodes", "--web", "--verbose" };
+        // 裸 serve 后跟非数字 flag:不吞 --verbose,双双生效
+        const argv = [_][*:0]const u8{ "metacodes", "serve", "--verbose" };
         const config = cli_args.parse(&argv, a);
-        try std.testing.expectEqual(@as(?u16, 7777), config.web_port);
+        try std.testing.expectEqual(@as(?u16, 7777), config.serve_port);
         try std.testing.expect(config.verbose);
     }
     {
         const argv = [_][*:0]const u8{"metacodes"};
-        try std.testing.expectEqual(@as(?u16, null), cli_args.parse(&argv, a).web_port);
+        try std.testing.expectEqual(@as(?u16, null), cli_args.parse(&argv, a).serve_port);
+    }
+    for ([_][]const [*:0]const u8{ &.{ "metacodes", "--web" }, &.{ "metacodes", "--web", "8080" } }) |argv| {
+        const config = cli_args.parse(argv, a);
+        const message = config.parse_error orelse return error.TestExpectedParseError;
+        defer a.free(message);
+        try std.testing.expectEqualStrings("--web was removed; use `metacodes serve [port]`, which serves the same HTTP routes", message);
+        try std.testing.expectEqual(@as(?u16, null), config.serve_port);
     }
 }
 

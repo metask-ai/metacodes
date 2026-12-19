@@ -1393,7 +1393,7 @@ pub const Client = struct {
         };
         defer secureFree(client.allocator, auth.value);
 
-        // keep_alive=false:长驻(serve/--web)复用连接池,空闲后服务端关连接,首个 sendBody 撞
+        // keep_alive=false:长驻(serve)复用连接池,空闲后服务端关连接,首个 sendBody 撞
         // WriteFailed → 重试风暴(isTransientNetworkError 注释的病根)。新连接的握手洪峰由
         // process-wide connection_gate(MAX_CONNECTING_REQUESTS) 限制，不重新引入陈旧池连接。
         // std 只在收到响应头后才执行 keep_alive=false:receiveHead 失败它自己关连接,

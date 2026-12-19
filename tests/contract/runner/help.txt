@@ -27,6 +27,6 @@ It takes the print-mode options of `metacodes`, among them --provider,
 doctor, feedback, import, kg, kgd, ledger, sealed and teamwork take the same arguments and
 print the same output as the `metacodes` subcommands of the same name.
 
-An interactive session, --web and serve belong to `metacodes`; so do
+An interactive session and serve belong to `metacodes`; so do
 login, logout, install, update, mcp, providers and terminal-setup.
 --- stderr

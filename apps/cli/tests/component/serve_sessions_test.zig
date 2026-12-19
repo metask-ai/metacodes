@@ -1083,6 +1083,8 @@ test "#254 --sessions 0 starts empty and accepts a create; startup sessions are 
         const page = try fx.call("GET", "/", "");
         defer a.free(page);
         try std.testing.expect(std.mem.indexOf(u8, page, "POST /sessions/create") != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "--web") == null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "<script") == null);
 
         const id = try fx.create("");
         try fx.expectHealth(1);
@@ -1309,7 +1311,7 @@ test "#254 with a token the /sessions routes need it; a refused create builds no
     try std.testing.expectEqual(@as(u16, 200), try fx.status("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), ""));
 }
 
-test "#254 without the multi-session daemon the /sessions routes are 404 (--web, single-session serve)" {
+test "#254 without the multi-session daemon the /sessions routes are 404 (single-session serve)" {
     const a = std.testing.allocator;
     var journal = core.event_journal.EventJournal.init(a);
     defer journal.deinit();
@@ -1370,7 +1372,6 @@ test "#254 flags: --sessions N ≥ 0 and --max-sessions M ≥ 1 for serve only; 
         .{ .argv = &.{ "metacodes", "serve", "--sessions", "1", "--max-sessions", "0" }, .ok = false },
         .{ .argv = &.{ "metacodes", "serve", "--max-sessions", "4" }, .ok = false }, // single-session serve has no cap
         .{ .argv = &.{ "metacodes", "--sessions", "2" }, .ok = false }, // not serving
-        .{ .argv = &.{ "metacodes", "--web", "--max-sessions", "2" }, .ok = false },
         .{ .argv = &.{ "metacodes", "--uds", "/tmp/x.sock" }, .ok = false },
     };
     for (cases) |case| {

@@ -1,8 +1,8 @@
 //! L2 (#473): on an App host an MCP tool asks before it runs, mode by mode, as
 //! it does on AgentCore.
 //!
-//! A real App (`App.init`, with the `.app_init` MCP join that `-p`, `--web`
-//! and `serve` start with) connects the stdio mock server named in the user's
+//! A real App (`App.init`, with the `.app_init` MCP join that `-p` and
+//! `serve` start with) connects the stdio mock server named in the user's
 //! `config.json` and registers its tools through `registry_bridge`. Each case
 //! runs one turn on the Run options the TUI, web and serve hosts assemble
 //! (`hosted_run.buildRunOptions`), with a scripted host in place of their
@@ -233,7 +233,7 @@ const Session = struct {
     }
 
     /// One turn on the canonical host Run options with `host` answering
-    /// permission requests, as `--web` and `serve` attach their dialog.
+    /// permission requests, as `serve` attaches its dialog.
     fn turn(self: *Session, host: *Host) !core.agent_loop.StopReason {
         const app = self.app;
         try app.conversation.appendText(.user, "set the conveyor speed");
