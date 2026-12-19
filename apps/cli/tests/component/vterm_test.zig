@@ -10,7 +10,6 @@
 //! keeps the fixture equal to what screen.py answers today.
 
 const std = @import("std");
-const cc = @import("cc");
 const vterm = @import("vterm.zig");
 
 const testing = std.testing;
@@ -150,22 +149,6 @@ test "vterm agrees with screen.py on every golden vector" {
     // A truncated fixture must not pass by checking nothing.
     try testing.expect(hand >= 40);
     try testing.expect(count >= hand + 80);
-}
-
-test "the TUI never counts a character narrower than the reference terminal draws it" {
-    var cp: u21 = 0;
-    while (cp <= 0x10FFFF) : (cp += 1) {
-        if (cp >= 0xD800 and cp <= 0xDFFF) continue;
-        var buf: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
-        const tui = cc.tui_term.displayWidth(buf[0..n]);
-        const drawn = vterm.charWidth(cp);
-        const kept_wider = (drawn == 0 and tui == 1) or (cp >= 0x1F1E6 and cp <= 0x1F1FF and drawn == 1 and tui == 2);
-        if (tui < drawn or (tui != drawn and !kept_wider)) {
-            std.debug.print("U+{X:0>4}: term.zig width {d}, reference terminal {d}\n", .{ cp, tui, drawn });
-            return error.TestExpectedEqual;
-        }
-    }
 }
 
 test "vterm scrollback keeps the content of the lines that left the screen, bounded" {

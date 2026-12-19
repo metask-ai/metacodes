@@ -1361,31 +1361,15 @@ protocols, and accounts, so a name-only broadcast announces a change an
 out-of-process client cannot tell apart from another. The credential reference
 travels; the secret never does.
 
-`apps/cli/src/repl/model_picker.zig` holds the state machine. Each terminal
-keeps its filter, cursor and pending options across input and generation.
-`picker_catalog.zig` instantiates the picker with the rows, controls and
-selection intent defined by `app.model_offers` in the base package.
-The product runtime copies the active session's listing into an owned
-snapshot. `picker_host.zig` takes the frame lock only to publish the
-finished snapshot and update the UI.
-The snapshot owns its display strings and control vocabularies. A catalog
-refresh cannot change the account or option shown in an older frame.
-The terminal requests a fresh listing on open and at the input handoff.
-A completed account, Metask sign-in or OpenRouter model fetch updates an
-open picker before redraw, preserving its filter. With the picker closed,
-the live catalog alone takes the update. The runner retains no display page.
-The `/models` account menu belongs to one input phase. Its reasoning choice
-travels with the submitted `/model use` command and applies only after a
-successful switch, including a model known only to the session's proxy.
+The terminal's model picker is `metacodes-tui`'s
+(`apps/cli/tui-rs/src/view/model_picker.rs`); the built-in Zig interface's
+picker (`model_picker.zig`, `picker_catalog.zig`, `picker_host.zig`) was
+removed with that interface.
 The picker submits the opaque offer ID, revision, chosen scope and explicit
 option values through `app.model_routes.Session`. The runtime copies the
 new billing name before committing, binds the route and reports any save
 failure separately. The terminal can then distinguish a rejected switch
 from a live switch that could not be saved.
-`zig build test:picker` compiles the picker and view independently of the
-runner and kernel. `zig build subsystem:boundary` checks the shared
-`model_offers.zig` file along with the picker. Both use only the standard
-library. The view can also use the platform module and its UI helpers.
 
 `/model use <id>` still works. It resolves against the offer catalog first, so a
 model served by another provider or protocol switches in place; a name carried
@@ -1510,9 +1494,6 @@ session from then on.
 | `packages/ai/src/api/provider_login.zig` | the login entry both the CLI and `/login` call: typed refusals, then grant + durable import (#33), or the checked pasted key |
 | `packages/ai/src/api/login_worker.zig` | a prepared login on a worker thread: `AbortSignal` cancellation, bounded `Notify` transcript, atomic state (#67) |
 | `packages/ai/src/api/catalog_fetch.zig` | catalog GET, bounded and status-classified |
-| `apps/cli/src/repl/model_picker.zig` | picker state machine (pure) |
-| `apps/cli/src/repl/model_picker_view.zig` | picker rendering |
-| `apps/cli/src/repl/picker_host.zig` | publish the snapshot and present route outcomes |
 | `packages/runner/src/app/model_routes.zig` | read the session catalog, submit a route or resolve a selector |
 | `packages/ai/src/api/auth_header.zig` | transport-side auth materialization |
 | `packages/base/src/util/json_merge.zig` | order-preserving JSON object merge |
@@ -1521,13 +1502,12 @@ session from then on.
 `zig build test:provider` compiles the subsystem from a narrow root, proving it
 builds standalone. It does **not** enforce the import boundary — that root sits
 at `src/`, so every file below it is importable, and adding `packages/ai/src/client.zig`
-compiles cleanly. `zig build test` runs it and `test:picker`.
+compiles cleanly. `zig build test` runs it.
 
 `zig build subsystem:boundary` enforces the rule where the rule lives, in the
 source: every `@import` in `packages/ai/src/provider/**` must resolve inside the subsystem,
 to one of seven named leaf files or the five files they reach, or to
-`std`/`builtin`/`platform`; the picker's two files may reach the provider kernel
-and the terminal theme and nothing else. The rule covers the closure, not just
+`std`/`builtin`/`platform`. The rule covers the closure, not just
 the first hop: each file a subsystem reaches is held to the same lists, test
 blocks included, because an isolation root compiles every test in every file it
 reaches. A file of the other subsystem is entered but not followed, since its
@@ -1568,8 +1548,7 @@ omission — and none of them is an acceptance criterion of the issue.
 - **Defined providers while a session runs.** The host reads
   `custom_providers` once, when it starts; `metacodes providers` changes apply
   from the next start, and `/providers refresh` never re-reads
-  `custom_providers`: in the built-in interface it re-reads OpenRouter's list
-  and `provider_catalogs`, in `metacodes-tui` Metask's and OpenRouter's lists.
+  `custom_providers`: in `metacodes-tui` it re-reads Metask's and OpenRouter's lists.
   Re-adopting definitions live would free strings a running route may still
   borrow.
 

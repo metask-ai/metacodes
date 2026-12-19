@@ -1,5 +1,8 @@
 # TUI viewport ownership (ADR)
 
+> Historical record. The built-in Zig interface (`apps/cli/src/repl/`) this ADR
+> governed has been removed, and with it `zig build test:scrollback` and its script.
+
 Who may put bytes on the terminal while the interactive REPL runs, and what
 they may do with them.
 
@@ -255,7 +258,7 @@ A change under `apps/cli/src/repl/` that writes to the terminal:
 ### Enforcement
 
 `zig build test:scrollback` runs
-[`scripts/tests/test_scrollback_discipline.py`](../scripts/tests/test_scrollback_discipline.py)
+[`scripts/tests/test_scrollback_discipline.py`](https://github.com/metask-ai/metacodes/blob/00c992f08/scripts/tests/test_scrollback_discipline.py)
 over `apps/cli/src/repl/` (comments and `test` blocks excluded; string literals decoded
 as Zig reads them) and fails the build on:
 

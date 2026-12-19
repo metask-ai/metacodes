@@ -76,9 +76,21 @@ test "subcommand help writes to stdout" {
     }
 }
 
-test "top-level --help-all names the way to keep the built-in terminal interface" {
-    try expectHelp(&.{"--help-all"}, "  --zig-tui ");
-    try expectHelp(&.{"--help-all"}, "(env METACODES_TUI=zig)");
+test "top-level --help-all names no built-in terminal interface and marks the flags an interactive session refuses" {
+    const a = std.testing.allocator;
+    const full = try runCli(a, &.{"--help-all"});
+    defer a.free(full.stdout);
+    defer a.free(full.stderr);
+    try std.testing.expectEqual(@as(i32, 0), full.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, full.stdout, "--zig-tui") == null);
+    try std.testing.expect(std.mem.indexOf(u8, full.stdout, "METACODES_TUI") == null);
+    for ([_][]const u8{ "--prompt-cache-key", "--parallel-tool-calls", "--response-format", "--plugin-dir", "--record", "--session", "--agent-teams", "--teammate-mode" }) |flag| {
+        var needle_buf: [64]u8 = undefined;
+        const at = std.mem.indexOf(u8, full.stdout, try std.fmt.bufPrint(&needle_buf, "  {s} ", .{flag})) orelse return error.TestUnexpectedResult;
+        const line_end = std.mem.indexOfScalarPos(u8, full.stdout, at, '\n') orelse full.stdout.len;
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, full.stdout[at..line_end], "\r"), "not interactive)"));
+    }
+    try expectHelp(&.{"--help-all"}, "Evaluation & harness gates (headless -p):");
 }
 
 fn runCliInEmptyHome(a: std.mem.Allocator, home: []const u8, args: []const []const u8) !core.tools_common.SpawnOut {
@@ -183,7 +195,6 @@ test "top-level --help-all prints full reference, works after valid flags, refus
         "Plugins, debugging & headless tools:",
         "Evaluation & harness gates (headless -p):",
         "--web-bind ",
-        "--zig-tui ",
         "--verification-final-gate",
         "--delivery-cadence",
         "--harnessmm",

@@ -216,12 +216,12 @@ test "--add-dir without a value fails closed instead of starting without it" {
 
 test "teammate-mode accepts its documented vocabulary" {
     const a = std.testing.allocator;
-    const process_argv = [_][*:0]const u8{ "metacodes", "--teammate-mode", "process" };
+    const process_argv = [_][*:0]const u8{ "metacodes", "--dump-prompt", "--teammate-mode", "process" };
     var config = cli_args.parse(&process_argv, a);
     try std.testing.expect(config.parse_error == null);
     try std.testing.expect(config.teammate_out_of_process);
     // "thread" is the in-process name documented in --help.
-    const thread_argv = [_][*:0]const u8{ "metacodes", "--teammate-mode", "thread" };
+    const thread_argv = [_][*:0]const u8{ "metacodes", "--dump-prompt", "--teammate-mode", "thread" };
     config = cli_args.parse(&thread_argv, a);
     try std.testing.expect(config.parse_error == null);
     try std.testing.expect(!config.teammate_out_of_process);

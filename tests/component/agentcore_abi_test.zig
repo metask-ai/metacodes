@@ -33388,6 +33388,9 @@ test "L2 saved-session ABI contract: RuntimeSettingsV1.writer_product validation
     );
     defer destroyTranscriptSession(&fixture, &session);
     try runTranscriptText(&fixture, session, 1, "continue legacy session");
+    const legacy_body = server.requestAt(0).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, legacy_body, "Legacy saved session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_body, "continue legacy session") != null);
     destroyTranscriptSession(&fixture, &session);
 
     const listed_after = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().listSessions(), cwd_req));

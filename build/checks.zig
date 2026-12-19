@@ -18,7 +18,6 @@ pub const Outputs = struct {
     io_threaded_test_cmd: *std.Build.Step.Run,
     thread_stack_test_cmd: *std.Build.Step.Run,
     terminal_io_test_cmd: *std.Build.Step.Run,
-    scrollback_test_cmd: *std.Build.Step.Run,
     builtin_egress_test_cmd: *std.Build.Step.Run,
     terminal_automation_test_cmd: *std.Build.Step.Run,
     http_answer_test_cmd: *std.Build.Step.Run,
@@ -59,8 +58,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const thread_stack_test_step = b.step("test:thread-stack", "Test that production threads spawn through platform.thread.spawn with a stated stack");
     thread_stack_test_step.dependOn(&thread_stack_test_cmd.step);
     units_test_step.dependOn(&thread_stack_test_cmd.step);
-    // The REPL's SIGWINCH handler has no SA_RESTART: its terminal reads retry
-    // EINTR and its terminal writes go through pfs.writeAll (#340).
+    // The permission prompt's terminal read retries EINTR and its terminal
+    // writes go through pfs.writeAll (#340).
     const terminal_io_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "-m",
@@ -68,22 +67,9 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         "scripts.tests.test_terminal_io_discipline",
         "-v",
     });
-    const terminal_io_test_step = b.step("test:terminal-io", "Test that REPL terminal reads retry EINTR and writes go through pfs.writeAll");
+    const terminal_io_test_step = b.step("test:terminal-io", "Test that the permission prompt's terminal reads retry EINTR and writes go through pfs.writeAll");
     terminal_io_test_step.dependOn(&terminal_io_test_cmd.step);
     units_test_step.dependOn(&terminal_io_test_cmd.step);
-    // Only the Renderer writes past the inline viewport: no ED 1/2/3 outside
-    // RenderRegion.resetScreen, no cursor save/restore, no direct terminal
-    // write outside the listed functions (doc/TUI_VIEWPORT_OWNERSHIP.md).
-    const scrollback_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_scrollback_discipline",
-        "-v",
-    });
-    const scrollback_test_step = b.step("test:scrollback", "Test that only the TUI Renderer erases the screen and writes the scrollback");
-    scrollback_test_step.dependOn(&scrollback_test_cmd.step);
-    units_test_step.dependOn(&scrollback_test_cmd.step);
     // No built-in destination that is on by default is cleartext to a public
     // host (#474): the product's `http://` literals name loopback only, except
     // the Jev default no host takes, and the CLI's decision stays off.
@@ -329,7 +315,6 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .io_threaded_test_cmd = io_threaded_test_cmd,
         .thread_stack_test_cmd = thread_stack_test_cmd,
         .terminal_io_test_cmd = terminal_io_test_cmd,
-        .scrollback_test_cmd = scrollback_test_cmd,
         .builtin_egress_test_cmd = builtin_egress_test_cmd,
         .terminal_automation_test_cmd = terminal_automation_test_cmd,
         .http_answer_test_cmd = http_answer_test_cmd,

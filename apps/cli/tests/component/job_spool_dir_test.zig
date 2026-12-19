@@ -109,18 +109,3 @@ test "L2 a read-only metacodes-jobs left in TMPDIR by another account does not s
     try fixture.expectBashReached();
     try testing.expect(std.mem.indexOf(u8, out.stdout, "done") != null);
 }
-
-test "L2 a read-only metacodes-jobs left in TMPDIR by another account does not refuse a piped session" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    if (std.c.geteuid() == 0) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-
-    const out = try fixture.run("/mode\nrun the spool check\n", &.{});
-    errdefer std.debug.print("exit {d}; stdout:\n{s}\nstderr:\n{s}\n", .{ out.exit_code, out.stdout, out.stderr });
-    try testing.expectEqual(@as(i32, 0), out.exit_code);
-    try testing.expect(std.mem.indexOf(u8, out.stderr, "permission mode: ") != null);
-    try testing.expect(std.mem.indexOf(u8, out.stderr, "Refused") == null);
-    try fixture.expectBashReached();
-}

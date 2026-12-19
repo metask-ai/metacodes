@@ -9,19 +9,16 @@
 //! locked here is that every such case reaches the user:
 //!   - `App.hook_diagnostics` / the Skill catalog / `AgentSet` hold a typed
 //!     record of it after a real `App.init`;
-//!   - `/hooks`, `/skills` and `/agents` render it (`writeHooksReport`, ...);
-//!   - the startup banner and `/doctor` count it (`formatConfigProblems`);
 //!   - the well-formed configuration next to it loads and works as before,
 //!     and a well-formed file reports nothing (both sides).
 //!
 //! Cross-module: app (init, loadSettings, loadHooks) + permission/hooks +
 //! permission/loader + skills runtime catalog + cli_adapter + agents/set +
-//! agents/def + repl/loop renderers. chdir is process-wide: the fixture
+//! agents/def. chdir is process-wide: the fixture
 //! restores the process cwd.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("cc");
 const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
@@ -509,7 +506,7 @@ test "problems: every kind is counted on its own" {
     try std.testing.expectEqual(@as(usize, 1), problems.agents);
 }
 
-test "a saved config and settings that still carry the removed vim setting start quietly, and the rest of the file still applies" {
+test "a saved config and settings that still carry the removed vim setting start quietly" {
     const saved_config = "{\"theme\":\"light\",\"vim_mode\":true,\"vim\":true,\"editorMode\":\"vim\"}";
     var fx: Fixture = undefined;
     try fx.setup(&.{
@@ -522,16 +519,4 @@ test "a saved config and settings that still carry the removed vim setting start
     const state_root = fx.app.stateRoot();
     try std.testing.expect(std.mem.startsWith(u8, state_root, fx.home) and std.mem.endsWith(u8, state_root, ".metacodes"));
     try std.testing.expectEqual(@as(usize, 0), fx.app.configProblems().total());
-
-    const theme_before = cc.session_theme.theme;
-    const variant_before = cc.session_theme.variant;
-    defer {
-        cc.session_theme.theme = theme_before;
-        cc.session_theme.variant = variant_before;
-    }
-    const a = std.testing.allocator;
-    try std.testing.expectEqual(cc.tui_theme.Variant.light, cc.session_theme.resolveInteractiveTerminal(a, false, state_root));
-
-    try std.testing.expect(try cc.session_theme.set(.dark, state_root));
-    try std.testing.expectEqual(cc.tui_theme.Variant.dark, cc.session_theme.resolveInteractiveTerminal(a, false, state_root));
 }
