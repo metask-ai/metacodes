@@ -226,10 +226,20 @@ SCOPE_CHECK_FAILED = "full scope: the scope check failed"
 SHOWN = 5
 
 
+def is_changelog_fragment(path: str) -> bool:
+    for prefix in ("changelog.d/", "sdk/changelog.d/"):
+        if path.startswith(prefix):
+            name = path[len(prefix):]
+            return "/" not in name and name.endswith(".md")
+    return False
+
+
 def is_docs(path: str, release_sources: Sequence[str] = RELEASE_DOCS) -> bool:
     if path in release_sources:
         return True
     if path.startswith("doc/"):
+        return True
+    if is_changelog_fragment(path):
         return True
     return "/" not in path and path.endswith(".md")
 

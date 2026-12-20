@@ -204,7 +204,9 @@ all ([doc/API.md](doc/API.md#preview-features)). When you add a preview feature:
 - Document it in the same change: the feature table in
   [doc/API.md](doc/API.md#preview-features), the feature list in
   [doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md#preview-features), the `--preview`
-  help text in `apps/cli/src/main.zig`, and `CHANGELOG.md`.
+  help text in `apps/cli/src/main.zig`, and a `changelog.d/<pr>.added.md`
+  fragment (plus `sdk/changelog.d/<pr>.<category>.md` when the change affects
+  the AgentCore ABI or Host-visible SDK surface).
 - The AgentCore ABI selects features one bit each: `RuntimeConfigV1.preview`
   has a `METASK_AGENTCORE_PREVIEW_<NAME>` bit per `PreviewFeature`, in enum
   order (`packages/agentcore/abi_v1.zig` fails to compile otherwise). Adding a

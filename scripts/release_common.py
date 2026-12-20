@@ -12,12 +12,14 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 ZON = "build.zig.zon"
 VERSION_ZIG = "packages/base/src/version.zig"
 CHANGELOG = "CHANGELOG.md"
+FRAGMENTS_DIR = "changelog.d"
+FRAGMENTS_README = "README.md"
 PROTOCOL = "evals/plugin-v1/protocol.json"
 
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-dev)?$")
@@ -27,7 +29,7 @@ TAG_RE = re.compile(r"^\d+\.\d+\.\d+$")
 SUBJECT_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)(\([^)]*\))?(!)?:\s")
 UNRELEASED = "## Unreleased"
 RELEASE_HEADING_RE = re.compile(r"^## (\d+\.\d+\.\d+) — (\d{4}-\d{2}-\d{2})$")
-SUBSECTIONS = ("Added", "Changed", "Deprecated", "Removed", "Fixed", "Security")
+SUBSECTIONS = ("Security", "Added", "Changed", "Deprecated", "Removed", "Fixed")
 
 LEVELS = ("none", "patch", "minor", "major")
 MINOR_TYPES = {"feat"}
@@ -104,9 +106,104 @@ def set_version_text(text: str, pattern: re.Pattern, version: str, label: str) -
     return new
 
 
-def rewrite_changelog(text: str, version: str, date: str, label: str = CHANGELOG, subsections: Sequence[str] = SUBSECTIONS) -> Tuple[str, str]:
-    """Turn `## Unreleased` into `## <version> — <date>` and reinsert an empty
-    Unreleased block. Returns (new text, the released section). Fails closed."""
+def fragment_pattern(subsections: Sequence[str] = SUBSECTIONS) -> re.Pattern:
+    cats = "|".join(re.escape(name.lower()) for name in subsections)
+    return re.compile(rf"^[a-z0-9][a-z0-9._-]*\.({cats})\.md$")
+
+
+def is_fragment_name(name: str, subsections: Sequence[str] = SUBSECTIONS) -> bool:
+    return fragment_pattern(subsections).match(name) is not None
+
+
+def is_fragment_path(path: str, frag_dir: str = FRAGMENTS_DIR, subsections: Sequence[str] = SUBSECTIONS) -> bool:
+    prefix = frag_dir.rstrip("/") + "/"
+    if not path.startswith(prefix):
+        return False
+    name = path[len(prefix):]
+    if "/" in name or name == FRAGMENTS_README:
+        return False
+    return is_fragment_name(name, subsections)
+
+
+def validate_fragment(
+    name: str,
+    raw: bytes,
+    subsections: Sequence[str] = SUBSECTIONS,
+    label: str = "",
+) -> Tuple[str, List[str]]:
+    display = label or name
+    match = fragment_pattern(subsections).match(name)
+    if match is None:
+        allowed = ", ".join(s.lower() for s in subsections)
+        raise CutError(f"{display}: invalid fragment name; expected <slug>.<category>.md with category in {allowed}")
+    category = next(s for s in subsections if s.lower() == match.group(1))
+    if b"\r" in raw:
+        raise CutError(f"{display}: fragment must use LF line endings")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CutError(f"{display}: fragment is not valid UTF-8: {exc}") from None
+    lines = text.splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        raise CutError(f"{display}: fragment is empty")
+    for line in lines:
+        if line.startswith("#"):
+            raise CutError(f"{display}: fragment must not contain heading lines: {line[:80]}")
+        if line.strip() and not (line.startswith("- ") or line[0].isspace()):
+            raise CutError(f"{display}: fragment lines must start with '- ' or be indented continuations: {line[:80]}")
+    if not lines[0].startswith("- ") or not any(line.startswith("- ") for line in lines):
+        raise CutError(f"{display}: fragment must start with a '- ' entry")
+    return category, lines
+
+
+def collect_fragments(
+    root: Path,
+    frag_dir: str = FRAGMENTS_DIR,
+    subsections: Sequence[str] = SUBSECTIONS,
+) -> Tuple[Dict[str, List[List[str]]], List[str]]:
+    directory = root / frag_dir
+    if directory.is_symlink():
+        raise CutError(f"{frag_dir}: fragment directory must not be a symlink")
+    if not directory.exists():
+        return {}, []
+    if not directory.is_dir():
+        raise CutError(f"{frag_dir}: fragment path is not a directory")
+    grouped: Dict[str, List[List[str]]] = {}
+    consumed: List[str] = []
+    for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+        rel = f"{frag_dir}/{entry.name}"
+        if entry.is_symlink():
+            raise CutError(f"{rel}: symlinks are not allowed in {frag_dir}/")
+        if entry.name == FRAGMENTS_README:
+            if not entry.is_file():
+                raise CutError(f"{rel}: must be a regular file")
+            continue
+        if not entry.is_file():
+            raise CutError(f"{rel}: only regular fragment files are allowed in {frag_dir}/")
+        category, body = validate_fragment(entry.name, entry.read_bytes(), subsections, rel)
+        grouped.setdefault(category, []).append(body)
+        consumed.append(rel)
+    return grouped, consumed
+
+
+def remove_fragments(root: Path, paths: Sequence[str]) -> None:
+    for rel in paths:
+        (root / rel).unlink()
+
+
+def fold_fragments(
+    text: str,
+    version: str,
+    date: str,
+    fragments: Dict[str, List[List[str]]],
+    label: str = CHANGELOG,
+    subsections: Sequence[str] = SUBSECTIONS,
+    frag_dir: str = FRAGMENTS_DIR,
+) -> Tuple[str, str]:
     lines = text.splitlines()
     heads = [i for i, line in enumerate(lines) if line == UNRELEASED]
     if len(heads) != 1:
@@ -117,15 +214,23 @@ def rewrite_changelog(text: str, version: str, date: str, label: str = CHANGELOG
             raise CutError(f"{label}: '## {version}' already exists")
     start = heads[0]
     end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-    block = lines[start + 1:end]
-    for line in block:
-        if line.startswith("### ") and line[4:] not in subsections:
-            raise CutError(f"{label}: subsection '{line}' is not one of {', '.join(subsections)}")
+    existing = lines[start + 1:end]
+    if any(line.strip() for line in existing):
+        raise CutError(f"{label}: '{UNRELEASED}' must be empty; move entries into {frag_dir}/ fragments")
+    block: List[str] = []
+    for category in subsections:
+        items = fragments.get(category)
+        if not items:
+            continue
+        block.extend(["", f"### {category}"])
+        for item in items:
+            block.append("")
+            block.extend(item)
     if not any(line.startswith("- ") for line in block):
-        raise CutError(f"{label}: the '{UNRELEASED}' block has no '- ' entry; a release needs release notes")
+        raise CutError(f"{label}: no fragments in {frag_dir}/; a release needs release notes")
     heading = f"## {version} — {date}"
     section = "\n".join([heading] + block).rstrip("\n") + "\n"
-    new_lines = lines[:start] + [UNRELEASED, "", heading] + block + lines[end:]
+    new_lines = lines[:start] + [UNRELEASED, "", heading] + block + ([""] if end < len(lines) else []) + lines[end:]
     return "\n".join(new_lines).rstrip("\n") + "\n", section
 
 

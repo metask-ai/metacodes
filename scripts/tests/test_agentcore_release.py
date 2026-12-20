@@ -35,11 +35,9 @@ DIGEST = "a" * 64
 CHANGES = """# AgentCore changelog
 
 ## Unreleased
-
-### Added
-
-- a Host-visible feature.
 """
+SDK_FRAGMENT = f"{contract.SDK_FRAGMENTS_DIR}/1.added.md"
+SDK_FRAGMENT_BODY = "- a Host-visible feature.\n"
 TARGET = "riscv64-linux-gnu"  # no host can load it, so nothing tries to
 TAG = "manylinux_2_28_riscv64"
 
@@ -55,6 +53,8 @@ def write_tree(root: Path, version: str = "0.13.0-dev", revision: int = 26, main
         contract.PY_INIT: f'__version__ = "{contract.python_version(version)}"\n',
         contract.NODE_PACKAGE: json.dumps({"name": "metacodes", "version": contract.node_version(version)}, indent=2) + "\n",
         contract.SDK_CHANGELOG: CHANGES,
+        f"{contract.SDK_FRAGMENTS_DIR}/README.md": "# readme\n",
+        SDK_FRAGMENT: SDK_FRAGMENT_BODY,
         contract.LEDGER: contract.dump_ledger(contract.Ledger()),
         contract.ABI_AUTHORITY: f"pub const ABI_VERSION_V1: u32 = 1;\npub const ABI_REVISION: u32 = {revision};\n",
         "sdk/metask/agentcore.h": f"#define METASK_AGENTCORE_ABI_REVISION {revision}u\n",
@@ -145,8 +145,9 @@ class Tree(unittest.TestCase):
 
     def change_input(self, text: str = "pub const x = 2;\n") -> None:
         (self.root / "src" / "lib.zig").write_text(text, encoding="utf-8")
-        changes = (self.root / contract.SDK_CHANGELOG).read_text(encoding="utf-8")
-        (self.root / contract.SDK_CHANGELOG).write_text(changes + "\n### Fixed\n\n- a fix.\n", encoding="utf-8")
+        frag = self.root / contract.SDK_FRAGMENTS_DIR / "2.fixed.md"
+        frag.parent.mkdir(parents=True, exist_ok=True)
+        frag.write_text("- a fix.\n", encoding="utf-8")
 
 
 class VersionMappingTest(unittest.TestCase):
@@ -230,8 +231,15 @@ class InputDigestTest(Tree):
         contract.set_sdk_version(self.root, "0.13.0")
         rc.apply_version(self.root, "0.10.0")
         (self.root / contract.SDK_CHANGELOG).write_text("# changed\n", encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "extra.added.md").write_text("- extra.\n", encoding="utf-8")
+        git(self.root, "add", f"{contract.SDK_FRAGMENTS_DIR}/extra.added.md")
         (self.root / contract.LEDGER).write_text(contract.dump_ledger(contract.Ledger()) + "\n", encoding="utf-8")
         (self.root / "doc" / "note.md").write_text("changed\n", encoding="utf-8")
+        self.assertEqual(release.input_digest(self.root), before)
+        (self.root / contract.SDK_FRAGMENTS_DIR / "extra.added.md").write_text("- modified.\n", encoding="utf-8")
+        self.assertEqual(release.input_digest(self.root), before)
+        (self.root / contract.SDK_FRAGMENTS_DIR / "extra.added.md").unlink()
+        git(self.root, "rm", "-q", f"{contract.SDK_FRAGMENTS_DIR}/extra.added.md")
         self.assertEqual(release.input_digest(self.root), before)
 
     def test_inputs_are(self) -> None:
@@ -282,6 +290,8 @@ class InputDigestTest(Tree):
             self.assertIn(expected, paths)
         for version_record in (contract.SDK_VERSION, contract.LEDGER, contract.SDK_CHANGELOG, common.VERSION_ZIG):
             self.assertNotIn(version_record, paths)
+        for path in paths:
+            self.assertFalse(path.startswith(f"{contract.SDK_FRAGMENTS_DIR}/"), path)
 
     def test_runner_runtime_bytes_and_staging_change_the_release_input_digest(self) -> None:
         for rel in ("vendor/tinykg/manifest.json", "vendor/tinykg/bin/tinykg", "vendor/tinykg/LICENSE",
@@ -386,13 +396,17 @@ class AbiBumpTest(Tree):
 
     def test_the_cut_records_the_new_mapping_and_needs_migration(self) -> None:
         self.bump()
-        (self.root / contract.SDK_CHANGELOG).write_text(CHANGES, encoding="utf-8")
-        with self.assertRaisesRegex(common.CutError, "### Migration"):
+        (self.root / contract.SDK_FRAGMENTS_DIR / "9.added.md").write_text("- added note.\n", encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "9.security.md").write_text("- security note.\n", encoding="utf-8")
+        with self.assertRaisesRegex(common.CutError, r"\*\.migration\.md"):
             release.apply_cut(self.root, "0.14.0", "2026-11-02")
-        (self.root / contract.SDK_CHANGELOG).write_text(CHANGES + "\n### Migration\n\n- rebuild against 27.\n", encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "9.migration.md").write_text("- rebuild against 27.\n", encoding="utf-8")
         with self.assertRaisesRegex(common.CutError, "needs at least a minor"):
             release.apply_cut(self.root, "0.13.1", "2026-11-02")
         release.apply_cut(self.root, "0.14.0", "2026-11-02")
+        section = common.release_section(common.read(self.root, contract.SDK_CHANGELOG), "0.14.0", contract.SDK_CHANGELOG)
+        self.assertLess(section.index("### Security"), section.index("### Added"))
+        self.assertLess(section.index("### Added"), section.index("### Migration"))
         latest = contract.load_ledger(self.root).latest
         self.assertEqual((latest.version, latest.abi_revision), ("0.14.0", 27))
         self.assertEqual(contract.load_ledger(self.root).by_version("0.13.0").abi_revision, 26)
@@ -427,8 +441,17 @@ class ApplyCutTest(Tree):
             release.apply_cut(self.root, "0.12.0", "2026-11-01")
 
     def test_an_empty_changelog_is_refused(self) -> None:
-        (self.root / contract.SDK_CHANGELOG).write_text("# x\n\n## Unreleased\n", encoding="utf-8")
+        (self.root / SDK_FRAGMENT).unlink()
         with self.assertRaisesRegex(common.CutError, "a release needs release notes"):
+            release.apply_cut(self.root, "0.13.0", "2026-11-01")
+
+    def test_sdk_cut_rejects_nonempty_unreleased_and_unknown_suffix(self) -> None:
+        (self.root / contract.SDK_CHANGELOG).write_text(CHANGES + "\n### Added\n\n- leftover.\n", encoding="utf-8")
+        with self.assertRaisesRegex(common.CutError, "must be empty"):
+            release.apply_cut(self.root, "0.13.0", "2026-11-01")
+        (self.root / contract.SDK_CHANGELOG).write_text(CHANGES, encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "1.bogus.md").write_text("- bad.\n", encoding="utf-8")
+        with self.assertRaisesRegex(common.CutError, "invalid fragment name"):
             release.apply_cut(self.root, "0.13.0", "2026-11-01")
 
     def test_unchanged_inputs_have_nothing_to_release(self) -> None:
@@ -1222,7 +1245,7 @@ class NotesTest(Tree):
         (self.root / common.CHANGELOG).write_text("# Changelog\n\n## Unreleased\n\n## 0.10.0 — 2026-11-01\n\n### Fixed\n\n- main fix.\n\n## 0.10.1 — 2026-11-02\n\n### Fixed\n\n- main fix 2.\n", encoding="utf-8")
 
     def test_agentcore_notes_name_version_abi_changes_and_migration(self) -> None:
-        common.write(self.root, contract.SDK_CHANGELOG, CHANGES + "\n### Migration\n\n- do this.\n")
+        common.write(self.root, f"{contract.SDK_FRAGMENTS_DIR}/2.migration.md", "- do this.\n")
         release.apply_cut(self.root, "0.13.0", "2026-11-01")
         notes = release_notes.release_notes(self.root, "agentcore-v0.13.0")
         self.assertTrue(notes.startswith("## AgentCore 0.13.0\n"))
@@ -1251,8 +1274,8 @@ class NotesTest(Tree):
             release_notes.release_notes(self.root, "agentcore-v0.13.0")
 
     def test_long_agentcore_notes_fit_a_release(self) -> None:
-        long = "## Unreleased\n\n### Added\n\n" + "".join(f"- entry {i} {'x' * 200}\n" for i in range(2000))
-        common.write(self.root, contract.SDK_CHANGELOG, long)
+        long = "".join(f"- entry {i} {'x' * 200}\n" for i in range(2000))
+        common.write(self.root, SDK_FRAGMENT, long)
         release.apply_cut(self.root, "0.13.0", "2026-11-01")
         notes = release_notes.release_notes(self.root, "agentcore-v0.13.0")
         self.assertLessEqual(len(notes.encode("utf-8")), release_notes.RELEASE_BODY_LIMIT)
@@ -1264,7 +1287,9 @@ class CutCommandTest(Tree):
 
     def setUp(self) -> None:
         super().setUp()
-        common.write(self.root, common.CHANGELOG, "# Changelog\n\n## Unreleased\n\n### Added\n\n- main feature.\n")
+        common.write(self.root, common.CHANGELOG, "# Changelog\n\n## Unreleased\n")
+        (self.root / rc.FRAGMENTS_DIR).mkdir(exist_ok=True)
+        common.write(self.root, f"{rc.FRAGMENTS_DIR}/1.added.md", "- main feature.\n")
         (self.root / rc.PROTOCOL).parent.mkdir(parents=True)
         common.write(self.root, rc.PROTOCOL, "{}\n")
         self.commit("feat: a feature")
@@ -1277,7 +1302,7 @@ class CutCommandTest(Tree):
             patcher = mock.patch.object(rc, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = mock.patch.object(rc, "open_pr", side_effect=lambda root, branch, title, body, label, dry_run: self.opened.update(branch=branch, title=title, body=body, label=label))
+        patcher = mock.patch.object(rc, "open_pr", side_effect=lambda root, branch, title, body, label, dry_run, removed_fragments=(): self.opened.update(branch=branch, title=title, body=body, label=label, removed_fragments=list(removed_fragments)))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -1493,24 +1518,24 @@ class RehearseTest(Tree):
         outcome = self.run_rehearse()
         self.assertIn("rehearsed a formal AgentCore 0.14.0", outcome)
 
-        # Also covers an already-present but empty `### Migration` heading.
-        common.write(self.root, contract.SDK_CHANGELOG, CHANGES + "\n### Migration\n")
-        self.commit("docs: empty migration heading")
+        common.write(self.root, SDK_FRAGMENT, SDK_FRAGMENT_BODY)
+        self.commit("docs: non-migration fragment only")
         outcome = self.run_rehearse()
         self.assertIn("rehearsed a formal AgentCore 0.14.0", outcome)
 
-        with self.assertRaisesRegex(common.CutError, "### Migration"):
+        with self.assertRaisesRegex(common.CutError, r"\*\.migration\.md"):
             release.apply_cut(self.root, "0.14.0", "2026-11-02")
 
     def test_malformed_changelog_is_still_refused_by_rehearse(self) -> None:
         self.release_built()
         rc.apply_version(self.root, "0.10.1-dev")
         (self.root / "src" / "lib.zig").write_text("pub const x = 2;\n", encoding="utf-8")
-        common.write(self.root, contract.SDK_CHANGELOG, "# AgentCore changelog\n\n## Unreleased\n\n### Bogus\n")
-        self.commit("fix: bogus subsection")
-        with self.assertRaisesRegex(common.CutError, "### Bogus"):
+        common.write(self.root, f"{contract.SDK_FRAGMENTS_DIR}/1.bogus.md", "- bad.\n")
+        self.commit("fix: bogus fragment")
+        with self.assertRaisesRegex(common.CutError, "invalid fragment name"):
             self.run_rehearse()
 
+        (self.root / contract.SDK_FRAGMENTS_DIR / "1.bogus.md").unlink()
         common.write(self.root, contract.SDK_CHANGELOG, "# AgentCore changelog\n")
         self.commit("fix: missing unreleased")
         with self.assertRaisesRegex(common.CutError, "expected exactly one '## Unreleased'"):

@@ -28,18 +28,6 @@ Intro paragraph.
 
 ## Unreleased
 
-### Fixed
-
-- one fix.
-
-### Changed
-
-- one change.
-
-### Fixed
-
-- a second Fixed block is legal (the real file has several).
-
 ## 0.1.0 — 2026-08-29
 
 ### Added
@@ -126,41 +114,117 @@ class VersionFilesTest(unittest.TestCase):
 
 
 class ChangelogTest(unittest.TestCase):
+    def _write_fragments(self, root: Path, items: dict[str, str], frag_dir: str = rc.FRAGMENTS_DIR) -> None:
+        directory = root / frag_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / rc.FRAGMENTS_README).write_text("# readme\n", encoding="utf-8")
+        for name, body in items.items():
+            with open(directory / name, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(body)
+
     def test_unreleased_becomes_the_release_and_an_empty_block_is_reinserted(self):
-        new, section = rc.rewrite_changelog(CHANGELOG_FIXTURE, "0.2.0", "2026-09-22")
-        self.assertTrue(section.startswith("## 0.2.0 — 2026-09-22\n"))
-        self.assertIn("- one fix.", section)
-        self.assertIn("- a second Fixed block is legal", section)
-        self.assertNotIn("first release", section)
-        lines = new.splitlines()
-        self.assertEqual(lines.count("## Unreleased"), 1)
-        self.assertLess(lines.index("## Unreleased"), lines.index("## 0.2.0 — 2026-09-22"))
-        self.assertLess(lines.index("## 0.2.0 — 2026-09-22"), lines.index("## 0.1.0 — 2026-08-29"))
-        # the new Unreleased block is empty: nothing between it and the release heading
-        between = lines[lines.index("## Unreleased") + 1: lines.index("## 0.2.0 — 2026-09-22")]
-        self.assertEqual([line for line in between if line.strip()], [])
-        # the released section is retrievable and identical
-        self.assertEqual(rc.release_section(new, "0.2.0"), section)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_fragments(
+                root,
+                {
+                    "b.fixed.md": "- one fix.\n",
+                    "a.fixed.md": "- earlier fix.\n",
+                    "c.changed.md": "- one change.\n",
+                    "d.security.md": "- one security fix.\n",
+                },
+            )
+            fragments, consumed = rc.collect_fragments(root, rc.FRAGMENTS_DIR, rc.SUBSECTIONS)
+            new, section = rc.fold_fragments(CHANGELOG_FIXTURE, "0.2.0", "2026-09-22", fragments, rc.CHANGELOG, rc.SUBSECTIONS, rc.FRAGMENTS_DIR)
+            rc.remove_fragments(root, consumed)
+            self.assertTrue(section.startswith("## 0.2.0 — 2026-09-22\n"))
+            self.assertLess(section.index("### Security"), section.index("### Changed"))
+            self.assertLess(section.index("### Changed"), section.index("### Fixed"))
+            self.assertLess(section.index("- earlier fix."), section.index("- one fix."))
+            self.assertNotIn("first release", section)
+            lines = new.splitlines()
+            self.assertEqual(lines.count("## Unreleased"), 1)
+            self.assertLess(lines.index("## Unreleased"), lines.index("## 0.2.0 — 2026-09-22"))
+            self.assertLess(lines.index("## 0.2.0 — 2026-09-22"), lines.index("## 0.1.0 — 2026-08-29"))
+            between = lines[lines.index("## Unreleased") + 1: lines.index("## 0.2.0 — 2026-09-22")]
+            self.assertEqual([line for line in between if line.strip()], [])
+            self.assertEqual(rc.release_section(new, "0.2.0"), section)
+            self.assertEqual([p.name for p in (root / rc.FRAGMENTS_DIR).iterdir()], [rc.FRAGMENTS_README])
+
+    def test_fragments_sort_deterministically_by_filename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_fragments(
+                root,
+                {
+                    "20-second.added.md": "- second.\n",
+                    "10-first.added.md": "- first.\n",
+                    "30-third.added.md": "- third.\n",
+                },
+            )
+            fragments, consumed = rc.collect_fragments(root, rc.FRAGMENTS_DIR, rc.SUBSECTIONS)
+            self.assertEqual(
+                consumed,
+                [
+                    "changelog.d/10-first.added.md",
+                    "changelog.d/20-second.added.md",
+                    "changelog.d/30-third.added.md",
+                ],
+            )
+            _, section = rc.fold_fragments(CHANGELOG_FIXTURE, "0.2.0", "2026-09-22", fragments)
+            self.assertLess(section.index("- first."), section.index("- second."))
+            self.assertLess(section.index("- second."), section.index("- third."))
 
     def test_second_cut_of_the_same_version_is_refused(self):
-        new, _ = rc.rewrite_changelog(CHANGELOG_FIXTURE, "0.2.0", "2026-09-22")
+        fragments = {"Added": [["- one feature."]]}
+        new, _ = rc.fold_fragments(CHANGELOG_FIXTURE, "0.2.0", "2026-09-22", fragments)
         with self.assertRaisesRegex(rc.CutError, "already exists"):
-            rc.rewrite_changelog(new, "0.2.0", "2026-09-23")
-        with self.assertRaisesRegex(rc.CutError, "no '- ' entry"):
-            rc.rewrite_changelog(new, "0.2.1", "2026-09-23")
+            rc.fold_fragments(new, "0.2.0", "2026-09-23", fragments)
+        with self.assertRaisesRegex(rc.CutError, "no fragments"):
+            rc.fold_fragments(new, "0.2.1", "2026-09-23", {})
+
+    def test_nonempty_unreleased_refused_during_cut(self):
+        dirty = CHANGELOG_FIXTURE.replace("## Unreleased\n", "## Unreleased\n\n### Fixed\n\n- leftover.\n")
+        with self.assertRaisesRegex(rc.CutError, "must be empty"):
+            rc.fold_fragments(dirty, "0.2.0", "2026-09-22", {"Fixed": [["- fragment."]]})
 
     def test_malformed_blocks_fail_closed(self):
+        fragments = {"Added": [["- one feature."]]}
         with self.assertRaisesRegex(rc.CutError, "exactly one"):
-            rc.rewrite_changelog(CHANGELOG_FIXTURE.replace("## 0.1.0 — 2026-08-29", "## Unreleased"), "0.2.0", "d")
+            rc.fold_fragments(CHANGELOG_FIXTURE.replace("## 0.1.0 — 2026-08-29", "## Unreleased"), "0.2.0", "d", fragments)
         with self.assertRaisesRegex(rc.CutError, "exactly one"):
-            rc.rewrite_changelog(CHANGELOG_FIXTURE.replace("## Unreleased", "## unreleased"), "0.2.0", "d")
-        with self.assertRaisesRegex(rc.CutError, "not one of"):
-            rc.rewrite_changelog(CHANGELOG_FIXTURE.replace("### Changed", "### Misc"), "0.2.0", "d")
+            rc.fold_fragments(CHANGELOG_FIXTURE.replace("## Unreleased", "## unreleased"), "0.2.0", "d", fragments)
         with self.assertRaisesRegex(rc.CutError, "already exists"):
-            rc.rewrite_changelog(CHANGELOG_FIXTURE, "0.1.0", "d")
+            rc.fold_fragments(CHANGELOG_FIXTURE, "0.1.0", "d", fragments)
+        for name, body, pattern in (
+            ("1.misc.md", b"- x.\n", "invalid fragment name"),
+            ("Bad.fixed.md", b"- x.\n", "invalid fragment name"),
+            ("1.fixed.md", b"  \n", "empty"),
+            ("1.fixed.md", b"### Fixed\n\n- x.\n", "heading"),
+            ("1.fixed.md", b"plain line.\n", "start with '- '"),
+            ("1.fixed.md", b"- x.\r\n", "LF"),
+            ("1.fixed.md", b"\xff", "UTF-8"),
+        ):
+            with self.subTest(name=name, body=body), self.assertRaisesRegex(rc.CutError, pattern):
+                rc.validate_fragment(name, body, rc.SUBSECTIONS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / rc.FRAGMENTS_DIR / "nested").mkdir(parents=True)
+            with self.assertRaisesRegex(rc.CutError, "regular fragment"):
+                rc.collect_fragments(root, rc.FRAGMENTS_DIR, rc.SUBSECTIONS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / rc.FRAGMENTS_DIR).mkdir()
+            outside = root / "outside.md"
+            outside.write_text("- x.\n", encoding="utf-8")
+            os.symlink(outside, root / rc.FRAGMENTS_DIR / "1.fixed.md")
+            with self.assertRaisesRegex(rc.CutError, "symlinks"):
+                rc.collect_fragments(root, rc.FRAGMENTS_DIR, rc.SUBSECTIONS)
 
     def test_reopen_restores_an_unreleased_block_once(self):
-        released, _ = rc.rewrite_changelog(CHANGELOG_FIXTURE, "0.2.0", "2026-09-22")
+        released, _ = rc.fold_fragments(CHANGELOG_FIXTURE, "0.2.0", "2026-09-22", {"Fixed": [["- one fix."]]})
         without = released.replace("## Unreleased\n\n", "", 1)
         self.assertNotIn("## Unreleased", without)
         restored = rc.ensure_unreleased(without)
@@ -168,18 +232,23 @@ class ChangelogTest(unittest.TestCase):
         self.assertEqual(rc.ensure_unreleased(restored), restored)
 
     def test_real_changelog_has_the_shape_the_cut_parses(self):
-        # Structural only: right after a cut the real Unreleased block is empty
-        # by design, so cut eligibility is tested on the fixture, not here.
+        self.assertEqual(rc.SUBSECTIONS[0], "Security")
+        self.assertEqual(agentcore_contract.SDK_SUBSECTIONS[0], "Security")
+        self.assertEqual(agentcore_contract.SDK_SUBSECTIONS[-1], "Migration")
+        for changelog, frag_dir, subsections in (
+            (rc.CHANGELOG, rc.FRAGMENTS_DIR, rc.SUBSECTIONS),
+            (agentcore_contract.SDK_CHANGELOG, agentcore_contract.SDK_FRAGMENTS_DIR, agentcore_contract.SDK_SUBSECTIONS),
+        ):
+            lines = (ROOT / changelog).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines.count(rc.UNRELEASED), 1)
+            releases = [line for line in lines if rc.RELEASE_HEADING_RE.match(line)]
+            self.assertTrue(releases)
+            self.assertLess(lines.index(rc.UNRELEASED), lines.index(releases[0]))
+            start = lines.index(rc.UNRELEASED)
+            end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("## "))
+            self.assertEqual([line for line in lines[start + 1:end] if line.strip()], [])
+            rc.collect_fragments(ROOT, frag_dir, subsections)
         lines = (ROOT / rc.CHANGELOG).read_text(encoding="utf-8").splitlines()
-        self.assertEqual(lines.count(rc.UNRELEASED), 1)
-        releases = [line for line in lines if rc.RELEASE_HEADING_RE.match(line)]
-        self.assertIn("## 0.1.0 — 2026-08-29", releases)
-        self.assertLess(lines.index(rc.UNRELEASED), lines.index(releases[0]))
-        start = lines.index(rc.UNRELEASED)
-        end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("## "))
-        for line in lines[start + 1:end]:
-            if line.startswith("### "):
-                self.assertIn(line[4:], rc.SUBSECTIONS, line)
         self.assertEqual(rc.release_section("\n".join(lines) + "\n", "0.1.0").splitlines()[0], "## 0.1.0 — 2026-08-29")
 
     def test_pr_body_lists_drivers_and_unknowns(self):
@@ -412,8 +481,9 @@ class Utf8OutputTest(unittest.TestCase):
         _git("init", "-q", "--bare", "-b", "main", str(self.origin), cwd=base)
         _git("init", "-q", "-b", "main", str(self.root), cwd=base)
         write_tree(self.root, main_version="0.2.0-dev")
-        changelog = CHANGELOG_FIXTURE.replace("- one fix.", "- one fix: 1.9 µs ↔ ✓.")
-        (self.root / rc.CHANGELOG).write_text(changelog, encoding="utf-8")
+        (self.root / rc.CHANGELOG).write_text(CHANGELOG_FIXTURE, encoding="utf-8")
+        (self.root / rc.FRAGMENTS_DIR).mkdir(exist_ok=True)
+        (self.root / rc.FRAGMENTS_DIR / "1.fixed.md").write_text("- one fix: 1.9 µs ↔ ✓.\n", encoding="utf-8")
         _git("add", "-A", cwd=self.root)
         _git("commit", "-q", "-m", "chore: init", cwd=self.root)
         _git("tag", "0.1.0", cwd=self.root)

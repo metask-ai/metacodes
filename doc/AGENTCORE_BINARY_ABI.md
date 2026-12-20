@@ -5532,8 +5532,9 @@ names the script or test enforcing each rule):
 
 - A patch version never changes `abi_revision`: a consumer upgrades within a
   minor by changing only its lock.
-- A minor version may change it, and then `sdk/CHANGELOG.md` carries a
-  `### Migration` entry for that release.
+- A minor version may change it, and then `sdk/changelog.d/` carries a
+  `*.migration.md` fragment (folded into `### Migration` in `sdk/CHANGELOG.md`
+  at release cut).
 - While v1 is experimental a consumer matches exactly. Its lock pins one
   bundle by SHA-256 and the revision that bundle implements; a development
   bundle (`X.Y.Z-dev+<commit12>`, published for every `main` commit) may
