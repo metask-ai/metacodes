@@ -1373,7 +1373,6 @@ fn stageRealUnit(env: *Env) ![]const u8 {
     var sources: std.ArrayList([2][]const u8) = .empty;
     for ([_][2][]const u8{
         .{ "bin/metacodes", "METACODES_TEST_CLI_BIN" },
-        .{ "bin/metacodes-runner", "METACODES_TEST_RUNNER_BIN" },
         .{ "vendor/tinykg/tinykg", "METACODES_TEST_TINYKG_BIN" },
         .{ "vendor/tinykg/tinykgd", "METACODES_TEST_TINYKGD_BIN" },
     }) |entry| {
@@ -2489,4 +2488,48 @@ test "update: upgrading from dual-kernel 0.18.2 layout removes both old kernels 
     for (new_files) |f| {
         try testing.expectEqualStrings(f.data, try readFile(a, env.prefix, f.rel));
     }
+}
+
+test "install --upgrade from 0.18.x removes the dropped bin/metacodes-runner file" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const runner_rel = if (is_windows) "bin/metacodes-runner.exe" else "bin/metacodes-runner";
+
+    const old_unit = try env.stage(.{ .version = "0.18.3" });
+    const old_manifest_path = try std.fs.path.join(a, &.{ old_unit.dir, "manifest.json" });
+    const old_runner_path = try std.fs.path.join(a, &.{ old_unit.dir, runner_rel });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(old_runner_path).?);
+    const old_runner_bytes = "legacy-runner";
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = old_runner_path, .data = old_runner_bytes });
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(old_runner_bytes, &digest, .{});
+    const old_manifest_raw = try std.Io.Dir.cwd().readFileAlloc(testing.io, old_manifest_path, a, .limited(1 << 20));
+    var old_manifest = try std.json.parseFromSliceLeaky(install.UnitManifest, a, old_manifest_raw, .{ .ignore_unknown_fields = true });
+    var old_files: std.ArrayList(install.FileEntry) = .empty;
+    try old_files.appendSlice(a, old_manifest.files);
+    try old_files.append(a, .{ .path = runner_rel, .sha256 = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) });
+    old_manifest.files = old_files.items;
+    const patched_manifest = try std.json.Stringify.valueAlloc(a, .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "0.18.3", .channel = "stable" },
+        .source = .{ .commit = "0123456789ab", .dirty = false },
+        .target = .{ .id = update.hostTargetId() },
+        .files = old_manifest.files,
+    }, .{ .whitespace = .indent_2 });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = old_manifest_path, .data = patched_manifest });
+
+    var log: std.Io.Writer.Allocating = .init(a);
+    _ = try install.run(a, testing.io, old_unit.dir, .{ .prefix = env.prefix, .self_check = false }, &log.writer);
+    const installed_runner = try std.fs.path.join(a, &.{ env.prefix, runner_rel });
+    _ = try std.Io.Dir.cwd().statFile(testing.io, installed_runner, .{});
+
+    const new_unit = try env.stage(.{ .version = "0.19.0" });
+    var upgrade_log: std.Io.Writer.Allocating = .init(a);
+    const outcome = try install.run(a, testing.io, new_unit.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false }, &upgrade_log.writer);
+    try testing.expectEqual(install.Detail.brief, outcome.detail);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, installed_runner, .{}));
+    try testing.expect(std.mem.indexOf(u8, upgrade_log.written(), "removed ") != null);
 }

@@ -1,9 +1,7 @@
 import glob
-import http.server
 import json
 import os
 import shutil
-import socketserver
 import subprocess
 import threading
 import time
@@ -19,7 +17,6 @@ def _install_with_stub(bin_path):
     install = case_tmpdir("cc-cli-feedback-bin-")
     launcher = os.path.join(install, "metacodes" + EXE)
     shutil.copy2(os.path.abspath(bin_path), launcher)
-    shutil.copy2(os.path.join(beside, "metacodes-runner" + EXE), os.path.join(install, "metacodes-runner" + EXE))
     shutil.copy2(os.path.join(beside, "tui_stub" + EXE), os.path.join(install, "metacodes-tui" + EXE))
     return launcher, os.path.join(install, "tui.log")
 
@@ -73,51 +70,6 @@ def test_reproduce_restores_a_reported_session_and_hands_it_to_the_interface(bin
     assert glob.glob(os.path.join(handoff, "metacodes-restored-*.json")) == []
 
 
-def test_failed_reproduce_does_not_open_an_unwritten_handoff_fifo(bin_path):
-    if os.name != "posix":
-        return
-    import signal
-    state = case_tmpdir("cc-cli-feedback-failed-")
-    handoff = case_tmpdir("cc-cli-feedback-failed-handoff-")
-    arrived = threading.Event()
-    reply = threading.Event()
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            arrived.set()
-            if reply.wait(15):
-                self.send_error(404)
-
-        def log_message(self, *args):
-            pass
-
-    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as service:
-        service.daemon_threads = True
-        worker = threading.Thread(target=service.serve_forever, daemon=True)
-        worker.start()
-        env = dict(os.environ, METACODES_HOME=state, HOME=state, TMPDIR=handoff,
-                   METACODES_FEEDBACK_URL="http://127.0.0.1:%d" % service.server_address[1],
-                   METACODES_FEEDBACK_TOKEN="test-token")
-        proc = None
-        try:
-            proc = subprocess.Popen([os.path.abspath(bin_path), "feedback", "reproduce", "FB-20261203-ABCDEFGH"],
-                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-            path = os.path.join(handoff, "metacodes-restored-%d.json" % proc.pid)
-            assert arrived.wait(15), "the runner never requested the report"
-            os.mkfifo(path)
-            reply.set()
-            _, stderr = proc.communicate(timeout=10)
-            assert proc.returncode != 0, stderr.decode(errors="replace")
-            assert not os.path.exists(path), "failed reproduce left its handoff behind"
-        finally:
-            reply.set()
-            if proc is not None and proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.communicate(timeout=10)
-            service.shutdown()
-            worker.join()
-
-
 def test_ctrl_c_while_reproduce_downloads_stops_everything_and_restores_nothing(bin_path):
     if os.name != "posix":
         return
@@ -161,7 +113,7 @@ def test_ctrl_c_while_reproduce_downloads_stops_everything_and_restores_nothing(
             left = []
             for line in listing.splitlines():
                 fields = line.split()
-                if len(fields) > 3 and os.path.basename(fields[1]) in ("metacodes", "metacodes-runner") \
+                if len(fields) > 3 and os.path.basename(fields[1]) == "metacodes" \
                         and fields[2:4] == ["feedback", "reproduce"]:
                     left.append(line)
             if not left:

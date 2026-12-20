@@ -37,7 +37,6 @@ pub const session_open = @import("session_open.zig");
 pub const transcript = @import("transcript.zig");
 pub const skill_catalog = @import("skill_catalog.zig");
 pub const teammates = @import("teammates.zig");
-const runner_forward = @import("runner_forward.zig");
 const tui_handoff = @import("tui_handoff.zig");
 pub const host_shutdown = @import("host_shutdown.zig");
 pub const permission_names = @import("permission_names.zig");
@@ -76,7 +75,6 @@ pub fn prepare(init: std.process.Init) !process_startup.Directories {
     tui_handoff.begin(argv);
     const directories = process_startup.Directories.parse(argv);
     invocation.recordInvocation(argv);
-    forwardKernelCommand(argv, directories.consumed, allocator);
     process_startup.initializeProcess(argv, null, printHelp);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "--help-all")) {
         printHelpAll();
@@ -118,13 +116,6 @@ const NoInterface = struct {
         return error.InteractiveInterfaceMissing;
     }
 };
-
-fn forwardKernelCommand(argv: []const [:0]const u8, leading: usize, allocator: std.mem.Allocator) void {
-    const subcommand = runner_forward.forwardedCommand(argv, leading) orelse return;
-    const command_name = invokedCommand(allocator);
-    if (runner_forward.opensRestoredSession(argv, leading)) runner_forward.reproduceThenOpen(allocator, argv, command_name);
-    runner_forward.run(allocator, argv, subcommand, command_name);
-}
 
 fn startKernel(input: process_startup.KernelStart) void {
     const uses_session = input.session != null;
@@ -2015,6 +2006,7 @@ const core_help =
     \\  import                    Import a saved session from another coding agent
     \\  teamwork                  Run or inspect an approved Teamwork SWE loop
     \\  feedback                  Send, export, or reproduce a feedback report
+    \\  runner                    Run one prompt or kernel subcommand without a terminal UI
     \\
     \\Options:
     \\  -h, --help                Show this help and exit
@@ -2180,7 +2172,6 @@ test {
     _ = &@import("wire_line.zig");
     _ = &@import("web/abi_host.zig");
     _ = &@import("kernel_auth.zig");
-    _ = &@import("runner_forward.zig");
     _ = &@import("tui_handoff.zig");
     _ = &@import("host_shutdown.zig");
     _ = &@import("permission_names.zig");

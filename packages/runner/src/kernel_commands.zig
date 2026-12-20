@@ -21,27 +21,44 @@ const localConfigAllowlist = configuration.localConfigAllowlist;
 const feedback_reproduce = @import("feedback_reproduce.zig");
 const KernelCommand = @import("metacodes-internal").kernel_command.KernelCommand;
 
+pub const Outcome = union(enum) {
+    not_kernel,
+    exit: u8,
+    resume_session: feedback_reproduce.RestoredSession,
+};
+
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, directories: launch.Directories) ?u8 {
+    return switch (runOutcome(init, allocator, directories, false)) {
+        .not_kernel => null,
+        .exit => |code| code,
+        .resume_session => 0,
+    };
+}
+
+pub fn runOutcome(init: std.process.Init, allocator: std.mem.Allocator, directories: launch.Directories, resume_reproduce: bool) Outcome {
     var args = launch.argsIter(init);
     defer args.deinit();
     _ = args.next();
     for (0..directories.consumed) |_| _ = args.next();
-    const cmd = args.next() orelse return null;
-    const command = std.meta.stringToEnum(KernelCommand, cmd) orelse return null;
-    const state_dir = if (command == .doctor) "" else launch.hostStateRoot() catch return 2;
-    const sessions_dir = if (command == .doctor) "" else launch.hostSessionsRoot() catch return 2;
+    const cmd = args.next() orelse return .not_kernel;
+    const command = std.meta.stringToEnum(KernelCommand, cmd) orelse return .not_kernel;
+    const state_dir = if (command == .doctor) "" else launch.hostStateRoot() catch return .{ .exit = 2 };
+    const sessions_dir = if (command == .doctor) "" else launch.hostSessionsRoot() catch return .{ .exit = 2 };
     const explicit_state_dir: ?[]const u8 = if (directories.state_dir != null) state_dir else null;
     const explicit_sessions_dir: ?[]const u8 = if (directories.sessions_dir != null) sessions_dir else null;
     const command_name = @import("metacodes-base").app.invocation.invokedCommand(allocator);
     startup.configureNativeKernel(state_dir);
     return switch (command) {
-        .doctor => runDoctor(&args, allocator, init.io),
-        .feedback => feedback_reproduce.run(&args, allocator, init.io, state_dir, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name),
-        .import => import_cli.run(&args, allocator, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name),
-        .kgd => runKgd(&args, allocator),
-        .kg => runKg(&args, allocator),
-        .sealed => sealed_cli.run(&args, allocator, init.io, state_dir),
-        .ledger => runLedger(&args, allocator, state_dir),
+        .doctor => .{ .exit = runDoctor(&args, allocator, init.io) },
+        .feedback => switch (feedback_reproduce.runWithOutcome(&args, allocator, init.io, state_dir, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name, resume_reproduce)) {
+            .exit => |code| .{ .exit = code },
+            .resume_session => |restored| .{ .resume_session = restored },
+        },
+        .import => .{ .exit = import_cli.run(&args, allocator, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name) },
+        .kgd => .{ .exit = runKgd(&args, allocator) },
+        .kg => .{ .exit = runKg(&args, allocator) },
+        .sealed => .{ .exit = sealed_cli.run(&args, allocator, init.io, state_dir) },
+        .ledger => .{ .exit = runLedger(&args, allocator, state_dir) },
     };
 }
 

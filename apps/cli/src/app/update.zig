@@ -300,6 +300,18 @@ fn refuseLink(arena: std.mem.Allocator, path: []const u8) !void {
 
 /// Staging of runs that crashed, and (Windows) executables renamed aside by
 /// earlier runs that have exited since.
+const product_executable = @import("metacodes-base").util.product_executable;
+
+fn removeOldExecutables(io: std.Io, bin: []const u8) void {
+    var dir = std.Io.Dir.cwd().openDir(io, bin, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind == .file and product_executable.isOldExecutableName(entry.name))
+            dir.deleteFile(io, entry.name) catch {};
+    }
+}
+
 fn allDigits(slice: []const u8) bool {
     if (slice.len == 0) return false;
     for (slice) |ch| if (!std.ascii.isDigit(ch)) return false;
@@ -342,17 +354,7 @@ fn removeLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, upd
         }
     } else |_| {}
     if (!is_windows) return;
-    if (std.fs.path.join(arena, &.{ prefix, "bin" })) |bin| {
-        if (cwd.openDir(io, bin, .{ .iterate = true })) |opened| {
-            var dir = opened;
-            defer dir.close(io);
-            var it = dir.iterate();
-            while (it.next(io) catch null) |entry| {
-                if (entry.kind == .file and std.mem.startsWith(u8, entry.name, "metacodes.exe.") and std.mem.endsWith(u8, entry.name, ".old"))
-                    dir.deleteFile(io, entry.name) catch {};
-            }
-        } else |_| {}
-    } else |_| {}
+    if (std.fs.path.join(arena, &.{ prefix, "bin" })) |bin| removeOldExecutables(io, bin) else |_| {}
     removeLibexecOldLeftovers(arena, io, prefix);
 }
 
@@ -990,4 +992,34 @@ test "update writeInstallerWarnings forwards only warning lines" {
     defer out.deinit();
     writeInstallerWarnings(&out.writer, "installed metacodes\nwarning: lean kernel unavailable\r\nordinary line\nwarning: second\n");
     try testing.expectEqualStrings("warning: lean kernel unavailable\nwarning: second\n", out.written());
+}
+
+test "update removeOldExecutables removes renamed product executables only" {
+    const old_runner = product_executable.names[1] ++ ".exe.22.old";
+    const live_runner = product_executable.names[1] ++ ".exe";
+    try testing.expect(product_executable.isOldExecutableName("metacodes.exe.123.old"));
+    try testing.expect(product_executable.isOldExecutableName(old_runner));
+    try testing.expect(!product_executable.isOldExecutableName("metacodes.exe"));
+    try testing.expect(!product_executable.isOldExecutableName(live_runner));
+    try testing.expect(!product_executable.isOldExecutableName("other.exe.789.old"));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "bin");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/metacodes.exe.11.old", .data = "old" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/" ++ old_runner, .data = "old" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/keep.exe.33.old", .data = "keep" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/metacodes.exe", .data = "live" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const bin = try std.fs.path.join(arena_state.allocator(), &.{ buf[0..len], "bin" });
+
+    removeOldExecutables(testing.io, bin);
+
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "bin/metacodes.exe.11.old", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "bin/" ++ old_runner, .{}));
+    _ = try tmp.dir.statFile(testing.io, "bin/keep.exe.33.old", .{});
+    _ = try tmp.dir.statFile(testing.io, "bin/metacodes.exe", .{});
 }

@@ -2789,6 +2789,11 @@ test "-p and metacodes-runner on a Metask sign-in with no model chosen stop befo
         try expectContains(out.stderr, NO_MODEL_STOPS);
         try expectAbsent(out.stderr, SESSION_TOKEN);
     }
+    const merged = try runCli(&case, cli, &.{}, &.{ "runner", "-p", "hi" });
+    errdefer std.debug.print("metacodes runner: exit {d}; stderr:\n{s}\n", .{ merged.exit_code, merged.stderr });
+    try testing.expectEqual(@as(i32, 2), merged.exit_code);
+    try expectContains(merged.stderr, NO_MODEL_STOPS);
+    try expectAbsent(merged.stderr, SESSION_TOKEN);
     try testing.expectEqual(@as(usize, 0), gateway.requestCount());
 }
 

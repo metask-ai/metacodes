@@ -285,7 +285,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         }
         try expectDigest(arena, io, destination, file.sha256);
     }
-    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, detail_log);
+    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, log);
     if (!in_place) {
         try placeFile(arena, io, try std.fs.path.join(arena, &.{ source_root, "manifest.json" }), try std.fs.path.join(arena, &.{ prefix, "manifest.json" }));
     }
@@ -848,6 +848,7 @@ pub fn fileDigest(io: std.Io, path: []const u8) ![64]u8 {
 const RemoveOps = struct {
     ctx: *anyopaque,
     allow_rename_aside: bool = is_windows,
+    pid: ?u64 = null,
     delete_file: *const fn (*anyopaque, std.Io, []const u8) anyerror!void,
     rename_aside: *const fn (*anyopaque, std.Io, []const u8, []const u8) anyerror!void,
 };
@@ -859,6 +860,10 @@ fn defaultDeleteFile(_: *anyopaque, io: std.Io, path: []const u8) anyerror!void 
 fn defaultRenameAside(_: *anyopaque, io: std.Io, from: []const u8, to: []const u8) anyerror!void {
     const cwd = std.Io.Dir.cwd();
     try cwd.rename(from, cwd, to, io);
+}
+
+fn isDroppedExecutable(path: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(path, ".exe");
 }
 
 fn isLockError(err: anyerror) bool {
@@ -877,7 +882,7 @@ fn removeDroppedWithOps(
     log: *std.Io.Writer,
     ops: RemoveOps,
 ) !void {
-    const pid = @import("platform").process.currentPid();
+    const pid = ops.pid orelse @as(u64, @intCast(@import("platform").process.currentPid()));
     outer: for (old.files) |file| {
         checkRelative(file.path) catch continue;
         for (new.files) |kept| if (std.mem.eql(u8, kept.path, file.path)) continue :outer;
@@ -885,7 +890,7 @@ fn removeDroppedWithOps(
         ops.delete_file(ops.ctx, io, path) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => {
-                if (ops.allow_rename_aside and isLockError(err)) {
+                if (ops.allow_rename_aside and isDroppedExecutable(file.path) and isLockError(err)) {
                     var renamed = false;
                     var last_err: anyerror = err;
                     for (0..65) |attempt| {
@@ -898,7 +903,11 @@ fn removeDroppedWithOps(
                             if (rename_err == error.PathAlreadyExists or isLockError(rename_err)) continue;
                             return replaceError(err);
                         };
-                        try log.print("renamed locked {s} aside for next cleanup\n", .{file.path});
+                        if (attempt == 0) {
+                            try log.print("moved {s} aside to {s}.{d}.old (in use; will be removed on the next update)\n", .{ file.path, file.path, pid });
+                        } else {
+                            try log.print("moved {s} aside to {s}.{d}.{d}.old (in use; will be removed on the next update)\n", .{ file.path, file.path, pid, attempt });
+                        }
                         renamed = true;
                         break;
                     }
@@ -3736,4 +3745,112 @@ test "install judgeKernelOnlyDoctorJson accepts only kernel failures with health
     const ok_project = "{\"name\":\"project_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}";
     const none_failed_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, ok_formal, ok_project);
     try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, none_failed_doc, "/opt/mc/state") == null);
+}
+
+test "removeDropped renames a locked Windows executable aside and refuses non-executable or POSIX lock failures" {
+    const State = struct {
+        delete_err: ?anyerror = null,
+        rename_ok: bool = true,
+        renamed_from: ?[]const u8 = null,
+        renamed_to: ?[]const u8 = null,
+        arena: std.mem.Allocator,
+
+        fn delete(ctx: *anyopaque, _: std.Io, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.delete_err) |err| return err;
+        }
+
+        fn rename(ctx: *anyopaque, _: std.Io, from: []const u8, to: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.renamed_from = self.arena.dupe(u8, from) catch return error.Unexpected;
+            self.renamed_to = self.arena.dupe(u8, to) catch return error.Unexpected;
+            if (!self.rename_ok) return error.Unexpected;
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dropped_rel = "bin/" ++ @import("metacodes-base").util.product_executable.names[1] ++ ".exe";
+    const old_exe: UnitManifest = .{
+        .schema_version = unit_schema,
+        .name = unit_name,
+        .release = .{ .version = "0.18.0", .channel = "stable" },
+        .files = &.{.{ .path = dropped_rel, .sha256 = "0" ** 64 }},
+    };
+    const new_empty: UnitManifest = .{
+        .schema_version = unit_schema,
+        .name = unit_name,
+        .release = .{ .version = "0.19.0", .channel = "stable" },
+        .files = &.{},
+    };
+    const prefix = if (is_windows) "C:\\prefix" else "/prefix";
+    const expected_from = try std.fs.path.join(arena, &.{ prefix, dropped_rel });
+    const expected_to = try std.fmt.allocPrint(arena, "{s}.4242.old", .{expected_from});
+    const expected_notice = try std.fmt.allocPrint(arena, "moved {s} aside to {s}.4242.old", .{ dropped_rel, dropped_rel });
+
+    for ([_]anyerror{ error.AccessDenied, error.PermissionDenied, error.InUse, error.FileBusy }) |lock_err| {
+        var state: State = .{ .delete_err = lock_err, .arena = arena };
+        var log: std.Io.Writer.Allocating = .init(arena);
+        try removeDroppedWithOps(arena, testing.io, prefix, old_exe, new_empty, &log.writer, .{
+            .allow_rename_aside = true,
+            .pid = 4242,
+            .ctx = @ptrCast(&state),
+            .delete_file = State.delete,
+            .rename_aside = State.rename,
+        });
+        try testing.expectEqualStrings(expected_from, state.renamed_from.?);
+        try testing.expectEqualStrings(expected_to, state.renamed_to.?);
+        try testing.expect(std.mem.indexOf(u8, log.written(), expected_notice) != null);
+    }
+
+    var failed_rename: State = .{ .delete_err = error.AccessDenied, .rename_ok = false, .arena = arena };
+    var failed_log: std.Io.Writer.Allocating = .init(arena);
+    try testing.expectError(error.ReplaceRefused, removeDroppedWithOps(arena, testing.io, prefix, old_exe, new_empty, &failed_log.writer, .{
+        .allow_rename_aside = true,
+        .pid = 4242,
+        .ctx = @ptrCast(&failed_rename),
+        .delete_file = State.delete,
+        .rename_aside = State.rename,
+    }));
+
+    var posix_state: State = .{ .delete_err = error.AccessDenied, .arena = arena };
+    var posix_log: std.Io.Writer.Allocating = .init(arena);
+    try testing.expectError(error.ReplaceRefused, removeDroppedWithOps(arena, testing.io, prefix, old_exe, new_empty, &posix_log.writer, .{
+        .allow_rename_aside = false,
+        .pid = 4242,
+        .ctx = @ptrCast(&posix_state),
+        .delete_file = State.delete,
+        .rename_aside = State.rename,
+    }));
+    try testing.expect(posix_state.renamed_from == null);
+
+    const old_asset: UnitManifest = .{
+        .schema_version = unit_schema,
+        .name = unit_name,
+        .release = .{ .version = "0.18.0", .channel = "stable" },
+        .files = &.{.{ .path = "share/doc/old.md", .sha256 = "0" ** 64 }},
+    };
+    var asset_state: State = .{ .delete_err = error.AccessDenied, .arena = arena };
+    var asset_log: std.Io.Writer.Allocating = .init(arena);
+    try testing.expectError(error.ReplaceRefused, removeDroppedWithOps(arena, testing.io, prefix, old_asset, new_empty, &asset_log.writer, .{
+        .allow_rename_aside = true,
+        .pid = 4242,
+        .ctx = @ptrCast(&asset_state),
+        .delete_file = State.delete,
+        .rename_aside = State.rename,
+    }));
+    try testing.expect(asset_state.renamed_from == null);
+
+    var missing_state: State = .{ .delete_err = error.FileNotFound, .arena = arena };
+    var missing_log: std.Io.Writer.Allocating = .init(arena);
+    try removeDroppedWithOps(arena, testing.io, prefix, old_exe, new_empty, &missing_log.writer, .{
+        .allow_rename_aside = true,
+        .pid = 4242,
+        .ctx = @ptrCast(&missing_state),
+        .delete_file = State.delete,
+        .rename_aside = State.rename,
+    });
+    try testing.expect(missing_state.renamed_from == null);
+    try testing.expectEqual(@as(usize, 0), missing_log.written().len);
 }
