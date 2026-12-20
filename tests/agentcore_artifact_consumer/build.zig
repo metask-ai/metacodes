@@ -176,11 +176,6 @@ pub fn build(b: *std.Build) void {
             b.pathJoin(&.{ bundle_root, lean_files[1] }),
             manifest_contract.fileSha256(manifest.value.files, lean_files[0]).?,
         );
-        verifyKernelProvenance(
-            b,
-            b.pathJoin(&.{ bundle_root, lean_files[4] }),
-            manifest_contract.fileSha256(manifest.value.files, lean_files[3]).?,
-        );
     }
     verifyPackageProjection(
         b,

@@ -229,9 +229,17 @@ const EnvPathCache = struct {
 };
 
 var env_path_cache: if (builtin.os.tag == .windows) EnvPathCache else void = if (builtin.os.tag == .windows) .{} else {};
+var legacy_env_warned: std.atomic.Value(bool) = .init(false);
+
+pub fn warnLegacyEnvOnce() void {
+    const legacy_name = test_paths.legacyKernelEnvSet() orelse return;
+    if (legacy_env_warned.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+        std.debug.print("warning: ignoring legacy env {s}; use METACODES_LEAN_KERNEL_*\n", .{legacy_name});
+    }
+}
 
 pub fn loadConfigFromEnv() ConfigLoad {
-    if (test_paths.legacyKernelEnvSet() != null) return .invalid;
+    warnLegacyEnvOnce();
     var stack_buf: if (builtin.os.tag == .windows) [std.fs.max_path_bytes]u8 else void = undefined;
     const raw_path = if (builtin.os.tag == .windows)
         test_paths.leanKernelPathEnv(&stack_buf)
@@ -261,7 +269,7 @@ pub fn loadConfigFromEnv() ConfigLoad {
 }
 
 pub fn timeoutMsFromEnv() ?u64 {
-    if (test_paths.legacyKernelEnvSet() != null) return null;
+    warnLegacyEnvOnce();
     var timeout_buf: [64]u8 = undefined;
     const raw = switch (test_paths.envRaw("METACODES_LEAN_KERNEL_TIMEOUT_MS", &timeout_buf)) {
         .unset => return 5_000,
@@ -274,7 +282,7 @@ pub fn timeoutMsFromEnv() ?u64 {
 }
 
 pub fn loadConfig() ConfigLoad {
-    if (test_paths.legacyKernelEnvSet() != null) return .invalid;
+    warnLegacyEnvOnce();
     const path_set = test_paths.envIsSet("METACODES_LEAN_KERNEL_PATH");
     const hash_set = test_paths.envIsPresent("METACODES_LEAN_KERNEL_SHA256");
     if (path_set or hash_set) return loadConfigFromEnv();
@@ -330,7 +338,7 @@ test "formal Kernel loadConfig treats an empty path variable as unset" {
     try std.testing.expectEqual(ConfigLoad.invalid, loadConfigFromEnv());
 }
 
-test "formal Kernel loadConfig fails closed on legacy kernel environment variables" {
+test "formal Kernel loadConfig ignores legacy kernel environment variables" {
     const legacy = [_][:0]const u8{
         "METACODES_FORMAL_KERNEL_PATH",
         "METACODES_FORMAL_KERNEL_SHA256",
@@ -339,13 +347,14 @@ test "formal Kernel loadConfig fails closed on legacy kernel environment variabl
         "METACODES_PROJECT_KERNEL_SHA256",
         "METACODES_PROJECT_KERNEL_TIMEOUT_MS",
     };
-    inline for (legacy) |name| test_paths.unsetEnv(name);
-    defer inline for (legacy) |name| test_paths.unsetEnv(name);
+    inline for (legacy) |name| test_paths.setEnvUtf8(name, null) catch {};
+    defer inline for (legacy) |name| test_paths.setEnvUtf8(name, null) catch {};
     inline for (legacy) |name| {
+        legacy_env_warned.store(false, .release);
         try test_paths.setEnvUtf8(name, "1");
-        try std.testing.expectEqual(ConfigLoad.invalid, loadConfigFromEnv());
-        try std.testing.expectEqual(ConfigLoad.invalid, loadConfig());
-        try std.testing.expectEqual(@as(?u64, null), timeoutMsFromEnv());
+        try std.testing.expectEqual(ConfigLoad.missing, loadConfigFromEnv());
+        try std.testing.expect(loadConfig() != .invalid);
+        try std.testing.expectEqual(@as(?u64, 5_000), timeoutMsFromEnv());
         try test_paths.setEnvUtf8(name, null);
     }
 }

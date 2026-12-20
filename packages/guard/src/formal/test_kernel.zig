@@ -17,6 +17,7 @@
 //! binary fails the test rather than vouching for itself.
 
 const std = @import("std");
+const paths = @import("platform").paths;
 
 pub const Kind = enum {
     formal,
@@ -48,25 +49,58 @@ pub const Error = error{
 const sidecar_suffix = ".provenance.json";
 const max_sidecar_bytes = 16 * 1024;
 
-pub fn resolve(io: std.Io, kind: Kind) Error!?Kernel {
-    const legacy_vars = [_][:0]const u8{
+var legacy_test_env_warned: std.atomic.Value(bool) = .init(false);
+
+fn warnLegacyTestEnvOnce() void {
+    const legacy_vars = [_][]const u8{
         "METACODES_TEST_FORMAL_KERNEL_PATH",
         "METACODES_TEST_FORMAL_KERNEL_SHA256",
         "METACODES_TEST_PROJECT_KERNEL_PATH",
         "METACODES_TEST_PROJECT_KERNEL_SHA256",
     };
+    var buf: [256]u8 = undefined;
     inline for (legacy_vars) |name| {
-        if (std.c.getenv(name.ptr)) |val| {
-            if (std.mem.span(val).len > 0) return error.InvalidTestKernelConfig;
+        switch (paths.envRaw(name, &buf)) {
+            .unset, .empty => {},
+            .value, .too_long => {
+                if (legacy_test_env_warned.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+                    std.debug.print("warning: ignoring legacy test env {s}; use METACODES_TEST_LEAN_KERNEL_*\n", .{name});
+                }
+                return;
+            },
         }
     }
-    const raw_path = std.c.getenv(kind.pathVariable().ptr);
-    const raw_digest = std.c.getenv(kind.digestVariable().ptr);
-    return resolveFrom(
-        io,
-        if (raw_path) |value| std.mem.span(value) else null,
-        if (raw_digest) |value| std.mem.span(value) else null,
-    );
+}
+
+const PathCache = struct {
+    buf: [std.fs.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+    fn store(self: *PathCache, value: []const u8) []const u8 {
+        @memcpy(self.buf[0..value.len], value);
+        self.len = value.len;
+        return self.buf[0..self.len];
+    }
+};
+
+var path_cache: PathCache = .{};
+
+pub fn resolve(io: std.Io, kind: Kind) Error!?Kernel {
+    warnLegacyTestEnvOnce();
+    var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var digest_buf: [256]u8 = undefined;
+    const raw_path: ?[]const u8 = switch (paths.envRaw(kind.pathVariable(), &stack_buf)) {
+        .unset => null,
+        .empty => "",
+        .too_long => return error.InvalidTestKernelConfig,
+        .value => |v| path_cache.store(v),
+    };
+    const raw_digest = switch (paths.envRaw(kind.digestVariable(), &digest_buf)) {
+        .unset => null,
+        .empty => "",
+        .too_long => return error.InvalidTestKernelConfig,
+        .value => |v| v,
+    };
+    return resolveFrom(io, raw_path, raw_digest);
 }
 
 /// Same precedence as `resolve`, over explicit values.
@@ -162,4 +196,41 @@ test "path alone without a usable sidecar fails instead of skipping" {
     try std.testing.expectError(error.TestKernelSidecarUnavailable, resolveFrom(std.testing.io, path, null));
     try writeFixture(tmp.dir, "kernel.provenance.json", "not json");
     try std.testing.expectError(error.TestKernelSidecarUnavailable, resolveFrom(std.testing.io, path, null));
+}
+
+test "resolve warns and ignores legacy test kernel environment variables" {
+    const legacy_vars = [_][:0]const u8{
+        "METACODES_TEST_FORMAL_KERNEL_PATH",
+        "METACODES_TEST_FORMAL_KERNEL_SHA256",
+        "METACODES_TEST_PROJECT_KERNEL_PATH",
+        "METACODES_TEST_PROJECT_KERNEL_SHA256",
+    };
+    const saved_path = try paths.envOwnedZ(std.testing.allocator, "METACODES_TEST_LEAN_KERNEL_PATH");
+    defer {
+        defer if (saved_path) |v| std.testing.allocator.free(v);
+        paths.setEnvUtf8("METACODES_TEST_LEAN_KERNEL_PATH", saved_path) catch {};
+    }
+    const saved_sha = try paths.envOwnedZ(std.testing.allocator, "METACODES_TEST_LEAN_KERNEL_SHA256");
+    defer {
+        defer if (saved_sha) |v| std.testing.allocator.free(v);
+        paths.setEnvUtf8("METACODES_TEST_LEAN_KERNEL_SHA256", saved_sha) catch {};
+    }
+    defer inline for (legacy_vars) |name| paths.setEnvUtf8(name, null) catch {};
+    inline for (legacy_vars) |name| paths.setEnvUtf8(name, null) catch {};
+    try paths.setEnvUtf8("METACODES_TEST_LEAN_KERNEL_PATH", null);
+    try paths.setEnvUtf8("METACODES_TEST_LEAN_KERNEL_SHA256", null);
+
+    inline for (legacy_vars) |name| {
+        legacy_test_env_warned.store(false, .release);
+        try paths.setEnvUtf8(name, "/tmp/old-test-kernel");
+        try std.testing.expectEqual(@as(?Kernel, null), try resolve(std.testing.io, .formal));
+        try paths.setEnvUtf8(name, null);
+    }
+
+    try paths.setEnvUtf8("METACODES_TEST_FORMAL_KERNEL_PATH", "/tmp/old-test-kernel");
+    try paths.setEnvUtf8("METACODES_TEST_LEAN_KERNEL_PATH", "/nonexistent/merged-kernel");
+    try paths.setEnvUtf8("METACODES_TEST_LEAN_KERNEL_SHA256", digest_a);
+    const resolved = (try resolve(std.testing.io, .project)).?;
+    try std.testing.expectEqualStrings("/nonexistent/merged-kernel", resolved.path);
+    try std.testing.expectEqualStrings(digest_a, &resolved.expected_sha256);
 }

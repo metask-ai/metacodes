@@ -74,7 +74,7 @@ pub const Check = struct {
     kernel_bytes: ?u64 = null,
     /// A short account of a valid provenance (`tinykg 0.3.0 @0b04014`), shown
     /// by the human report; empty when there is nothing to say.
-    note_buf: [64]u8 = undefined,
+    note_buf: [128]u8 = undefined,
     note_len: u8 = 0,
 
     pub fn note(self: *const Check) []const u8 {
@@ -142,7 +142,6 @@ const Resolved = struct {
 const KernelResolution = union(enum) {
     absent,
     invalid_env,
-    legacy_env,
     found: Resolved,
 
     fn resolved(self: KernelResolution) ?Resolved {
@@ -332,15 +331,13 @@ pub fn run(allocator: std.mem.Allocator, expected: Expectations) !Report {
     errdefer checks[1].deinit(allocator);
     checks[1].provenance = try receiptProvenance(allocator, &checks[1], .cli);
 
+    const legacy_env = platform_paths.legacyKernelEnvSet();
     var formal_override_buf: [std.fs.max_path_bytes]u8 = undefined;
     const formal = resolveKernel(.formal, expected.formal_kernel_sha256, expected.exe_path_override, &formal_override_buf);
     checks[2] = try Check.init(allocator, "formal_kernel", formal.resolved(), try pinDigest(expected.formal_kernel_sha256));
     errdefer checks[2].deinit(allocator);
     if (formal == .invalid_env) checks[2].source = .env;
-    if (formal == .legacy_env) {
-        checks[2].source = .env;
-        checks[2].setNote("use METACODES_LEAN_KERNEL_* instead of legacy env", .{});
-    }
+    if (legacy_env) |legacy_name| checks[2].setNote("ignored legacy env {s}; use METACODES_LEAN_KERNEL_*", .{legacy_name});
     checks[2].provenance = try kernelProvenance(allocator, .formal, &checks[2]);
 
     var project_override_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -348,10 +345,7 @@ pub fn run(allocator: std.mem.Allocator, expected: Expectations) !Report {
     checks[3] = try Check.init(allocator, "project_kernel", project.resolved(), try pinDigest(expected.project_kernel_sha256));
     errdefer checks[3].deinit(allocator);
     if (project == .invalid_env) checks[3].source = .env;
-    if (project == .legacy_env) {
-        checks[3].source = .env;
-        checks[3].setNote("use METACODES_LEAN_KERNEL_* instead of legacy env", .{});
-    }
+    if (legacy_env) |legacy_name| checks[3].setNote("ignored legacy env {s}; use METACODES_LEAN_KERNEL_*", .{legacy_name});
     checks[3].provenance = try kernelProvenance(allocator, .project, &checks[3]);
     var tinykgd = try kg_client.KgClient.resolveTinykgdBinary(allocator, .{ .state_root = "", .domain = "" });
     defer if (tinykgd) |*found| found.deinit(allocator);
@@ -381,7 +375,6 @@ fn pinDigest(pin: ?[]const u8) error{InvalidPin}!?[64]u8 {
 }
 
 fn resolveKernel(name: toolchain.KernelName, expected: ?[]const u8, exe_override: ?[]const u8, override_buf: []u8) KernelResolution {
-    if (platform_paths.legacyKernelEnvSet() != null) return .legacy_env;
     const env_present = platform_paths.envIsSet("METACODES_LEAN_KERNEL_PATH") or platform_paths.envIsPresent("METACODES_LEAN_KERNEL_SHA256");
     if (env_present) {
         // The runtime's own parser decides what the pair means; doctor only
@@ -784,7 +777,7 @@ pub fn writeHuman(w: *std.Io.Writer, report: *const Report, options: HumanOption
             .skipped => .skip,
             .fail => .fail,
         };
-        if (status == .fail) fails += 1;
+        if (status == .fail) fails += 1 else if (isKernel(check.name) and check.note().len > 0) warns += 1;
         try writeMark(w, style, mark);
         try writePadded(w, componentLabel(check.name), 15);
         const shown = if (check.resolved_path) |path| displayPath(path, report.install_prefix, options.home, &buf) else "not found";
@@ -918,6 +911,9 @@ fn writeCheckDetail(w: *std.Io.Writer, style: Style, check: *const Check, status
         } else {
             try w.print("{s}not built (optional in a development build){s}", .{ style.on(DIM), style.off() });
         }
+        if (isKernel(check.name) and check.note().len > 0) {
+            try w.print(" \u{00b7} {s}warning: {s}{s}", .{ style.on(YELLOW), check.note(), style.off() });
+        }
         return;
     }
     if (check.match) |matched| {
@@ -949,6 +945,9 @@ fn writeCheckDetail(w: *std.Io.Writer, style: Style, check: *const Check, status
         try w.print(" \u{00b7} {s}provenance missing{s}", .{ style.on(RED), style.off() });
     }
     if (sourceNote(check.source)) |where| try w.print(" {s}[{s}]{s}", .{ style.on(DIM), where, style.off() });
+    if (kernel and check.note().len > 0) {
+        try w.print(" \u{00b7} {s}warning: {s}{s}", .{ style.on(YELLOW), check.note(), style.off() });
+    }
 }
 
 /// The `doctor --json` document: `{"checks":[{name, resolved_path, sha256,
@@ -1001,8 +1000,30 @@ pub fn writeJson(w: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!v
         .malformed_lines = d.malformed_lines,
         .permissions = if (d.permissions) |mode| std.fmt.bufPrint(&mode_buf, "{o:0>4}", .{mode}) catch null else null,
     } else null;
-    try w.writeAll("{\"checks\":");
-    try std.json.Stringify.value(entries, .{}, w);
+    try w.writeAll("{\"checks\":[");
+    for (&report.checks, &entries, 0..) |*check, entry, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll("{\"name\":");
+        try std.json.Stringify.value(entry.name, .{}, w);
+        try w.writeAll(",\"resolved_path\":");
+        try std.json.Stringify.value(entry.resolved_path, .{}, w);
+        try w.writeAll(",\"sha256\":");
+        try std.json.Stringify.value(entry.sha256, .{}, w);
+        try w.writeAll(",\"expected_sha256\":");
+        try std.json.Stringify.value(entry.expected_sha256, .{}, w);
+        try w.writeAll(",\"match\":");
+        try std.json.Stringify.value(entry.match, .{}, w);
+        try w.writeAll(",\"source\":");
+        try std.json.Stringify.value(entry.source, .{}, w);
+        try w.writeAll(",\"provenance\":");
+        try std.json.Stringify.value(entry.provenance, .{}, w);
+        if (isKernel(check.name) and check.note().len > 0) {
+            try w.writeAll(",\"warning\":");
+            try std.json.Stringify.value(check.note(), .{}, w);
+        }
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
     if (kg) |value| {
         try w.writeAll(",\"kg\":");
         try std.json.Stringify.value(value, .{}, w);
@@ -1686,15 +1707,18 @@ test "doctor formal Kernel rejects a project-schema sidecar" {
 const env_paths = @import("platform").paths;
 
 fn clearKernelEnv() void {
-    env_paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
-    env_paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
-    env_paths.unsetEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS");
-    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
-    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
-    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
-    env_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
-    env_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
-    env_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
+    const names = [_][:0]const u8{
+        "METACODES_LEAN_KERNEL_PATH",
+        "METACODES_LEAN_KERNEL_SHA256",
+        "METACODES_LEAN_KERNEL_TIMEOUT_MS",
+        "METACODES_FORMAL_KERNEL_PATH",
+        "METACODES_FORMAL_KERNEL_SHA256",
+        "METACODES_FORMAL_KERNEL_TIMEOUT_MS",
+        "METACODES_PROJECT_KERNEL_PATH",
+        "METACODES_PROJECT_KERNEL_SHA256",
+        "METACODES_PROJECT_KERNEL_TIMEOUT_MS",
+    };
+    inline for (names) |name| env_paths.setEnvUtf8(name, null) catch {};
 }
 
 test "doctor env pair holds the kernel to the pair's digest, not the pin" {
@@ -1802,7 +1826,7 @@ test "doctor treats empty kernel SHA256 set via setEnvUtf8 as invalid env" {
     try std.testing.expect(report.checks[3].resolved_path == null);
 }
 
-test "doctor rejects legacy kernel environment variables with migration note" {
+test "doctor warns and ignores legacy kernel environment variables without failing strict" {
     const allocator = std.testing.allocator;
     var stage = try KernelStage.init(allocator, .project);
     defer stage.deinit(allocator);
@@ -1818,12 +1842,24 @@ test "doctor rejects legacy kernel environment variables with migration note" {
         .exe_path_override = stage.exe,
     });
     defer report.deinit(allocator);
-    try std.testing.expectEqual(Source.env, report.checks[2].source.?);
-    try std.testing.expect(report.checks[2].resolved_path == null);
+    try std.testing.expectEqual(Source.adjacent, report.checks[2].source.?);
+    try std.testing.expectEqualStrings(stage.kernel_path, report.checks[2].resolved_path.?);
+    try std.testing.expectEqual(@as(?bool, true), report.checks[2].match);
+    try std.testing.expectEqual(@as(?bool, true), report.checks[2].provenance);
     try std.testing.expect(std.mem.indexOf(u8, report.checks[2].note(), "METACODES_LEAN_KERNEL_") != null);
-    try std.testing.expectEqual(Source.env, report.checks[3].source.?);
-    try std.testing.expect(report.checks[3].resolved_path == null);
-    try std.testing.expect(!report.healthy());
+    try std.testing.expectEqual(Source.adjacent, report.checks[3].source.?);
+    try std.testing.expectEqualStrings(stage.kernel_path, report.checks[3].resolved_path.?);
+    try std.testing.expect(std.mem.indexOf(u8, report.checks[3].note(), "METACODES_LEAN_KERNEL_") != null);
+    try std.testing.expectEqual(CheckStatus.ok, checkStatus(&report.checks[2]));
+    try std.testing.expectEqual(CheckStatus.ok, checkStatus(&report.checks[3]));
+    var json_out: std.Io.Writer.Allocating = .init(allocator);
+    defer json_out.deinit();
+    try writeJson(&json_out.writer, &report);
+    try std.testing.expect(std.mem.indexOf(u8, json_out.written(), "\"warning\":\"ignored legacy env METACODES_FORMAL_KERNEL_PATH; use METACODES_LEAN_KERNEL_*\"") != null);
+    var human_out: std.Io.Writer.Allocating = .init(allocator);
+    defer human_out.deinit();
+    try writeHuman(&human_out.writer, &report, .{ .home = null });
+    try std.testing.expect(std.mem.indexOf(u8, human_out.written(), "warning: ignored legacy env METACODES_FORMAL_KERNEL_PATH") != null);
 }
 
 test "doctor Kernel reached through a symlink is not trusted" {

@@ -1979,13 +1979,13 @@ class DevelopmentWorkflowTest(unittest.TestCase):
         names = [step.get("name", step.get("uses", "")) for step in steps]
         tools = next(i for i, step in enumerate(steps) if step.get("with", {}).get("path") == ".agentcore-tools")
         self.assertEqual(steps[tools]["with"]["ref"], "${{ github.event.repository.default_branch }}")
-        self.assertLess(names.index("Build the Lean kernels and their pins"), names.index("Build the AgentCore archive"))
+        self.assertLess(names.index("Build the Lean kernel and its pin"), names.index("Build the AgentCore archive"))
         self.assertLess(names.index("Build the AgentCore archive"), tools)
         self.assertLess(tools, names.index("Lock entry"))
         archive_step = steps[names.index("Build the AgentCore archive")]
         self.assertIn("-Dlean-kernels=on", archive_step["run"])
         self.assertIn("$KERNEL_PINS", archive_step["run"])
-        pins_step = steps[names.index("Build the Lean kernels and their pins")]
+        pins_step = steps[names.index("Build the Lean kernel and its pin")]
         self.assertIn("set -euo pipefail", pins_step["run"])
         self.assertIn("pins=$(", pins_step["run"])
         self.assertNotIn("KERNEL_PINS=$(", pins_step["run"])
@@ -2009,7 +2009,7 @@ class DevelopmentWorkflowTest(unittest.TestCase):
     def test_kernel_pins_step_fails_closed_when_kernels_are_missing_or_mismatched(self) -> None:
         pins_step = next(
             step for step in self.job["steps"]
-            if step.get("name") == "Build the Lean kernels and their pins"
+            if step.get("name") == "Build the Lean kernel and its pin"
         )
         script = pins_step["run"].replace("${{ matrix.python }}", sys.executable)
         with tempfile.TemporaryDirectory() as directory:

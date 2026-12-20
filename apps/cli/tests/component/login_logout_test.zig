@@ -2839,3 +2839,58 @@ test "metacodes login --provider metask --no-browser stores the sign-in and name
 fn storedAuthJson(case: *Case) ![]const u8 {
     return case.tmp.dir.readFileAlloc(testing.io, "state/auth.json", case.arena(), .limited(1 << 20)) catch "";
 }
+
+test "legacy kernel env vars do not block version or offline -p and doctor warns without failing strict" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway), SESSION_TOKEN);
+    try case.write("state/auth.json", "{\"selected_model\":\"glm-5\",\"reasoning_effort\":\"low\"}");
+    const legacy_env = [_][]const u8{
+        "METACODES_FORMAL_KERNEL_PATH=/tmp/old-formal",
+        "METACODES_PROJECT_KERNEL_PATH=/tmp/old-project",
+    };
+
+    const ver = try runCli(&case, cli, &legacy_env, &.{"--version"});
+    errdefer std.debug.print("version exit {d}; stderr:\n{s}\n", .{ ver.exit_code, ver.stderr });
+    try testing.expectEqual(@as(i32, 0), ver.exit_code);
+
+    const turn = try runCli(&case, cli, &legacy_env, &.{ "-p", "hi" });
+    errdefer std.debug.print("headless exit {d}; stderr:\n{s}\n", .{ turn.exit_code, turn.stderr });
+    try testing.expectEqual(@as(i32, 0), turn.exit_code);
+    try testing.expect(gateway.requestCount() >= 1);
+
+    const pinned_rg = if (std.c.getenv("METACODES_TEST_PINNED_RG")) |v| std.mem.span(v) else null;
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    for ([_][]const u8{
+        "/usr/bin/env",
+        try std.fmt.allocPrint(a, "HOME={s}", .{case.home}),
+        "PATH=/usr/bin:/bin",
+        "METACODES_KG_AUTOSTART=0",
+        "METACODES_JEV_URL=off",
+        "METACODES_NO_PROBE=1",
+        legacy_env[0],
+        legacy_env[1],
+    }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+    if (pinned_rg) |rg_path| {
+        try argv.append(a, (try std.fmt.allocPrintSentinel(a, "RG_BIN={s}", .{rg_path}, 0)).ptr);
+    }
+    for ([_][]const u8{
+        cli,
+        "--state-dir",
+        case.state,
+        "doctor",
+        "--json",
+        "--strict",
+    }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+    try argv.append(a, null);
+    const doctor_out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
+    errdefer std.debug.print("doctor exit {d}; stdout:\n{s}\nstderr:\n{s}\n", .{ doctor_out.exit_code, doctor_out.stdout, doctor_out.stderr });
+    try testing.expectEqual(@as(i32, 0), doctor_out.exit_code);
+    try expectContains(doctor_out.stdout, "\"warning\":\"ignored legacy env METACODES_FORMAL_KERNEL_PATH; use METACODES_LEAN_KERNEL_*\"");
+}

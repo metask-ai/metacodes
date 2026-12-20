@@ -331,6 +331,158 @@ def _build_vectors() -> list[tuple[str, str, list[str], bytes, int, bytes | None
         "policy": policy_agg,
     })
 
+    effect_bindings = {
+        "schema_version": "metacodes-project-rule-spec-v3",
+        "target_kind": "effect_class",
+        "target": "existing_file_rewrite",
+        "target_scope": "all",
+        "deny_target": False,
+        "max_input_bytes": 8192,
+        "max_agent_depth": 4,
+        "authoritative_only": True,
+        "effect_requirement": "file_mutation_v1_reobserved",
+    }
+    proj_post_block = _canonical({
+        "schema_version": "metacodes-project-harness-request-v3",
+        "request_id": HEX_A,
+        "operation": "post_decision",
+        "expected_checker_version": "metacodes-project-harness-kernel-v3",
+        "kernel_sha256": HEX_A,
+        "candidate_id": HEX_B,
+        "project_sha256": HEX_C,
+        "bundle_sha256": HEX_D,
+        "bundle_revision": 1,
+        "rule_spec": effect_bindings,
+        "payload": {
+            "post": {
+                "pre": {
+                    "tool": "Edit",
+                    "input_bytes": 10,
+                    "agent_depth": 0,
+                    "authoritative": True,
+                    "file_target_state": "regular_existing",
+                    "exact_recovery_material_ready": False,
+                    "file_mutating": True,
+                    "within_root": True,
+                },
+                "succeeded": True,
+                "effect_valid": True,
+                "has_file_mutation_v1": True,
+                "post_reobserved": False,
+            },
+        },
+    })
+    proj_promote_admit = _canonical({
+        "schema_version": "metacodes-project-harness-request-v3",
+        "request_id": HEX_A,
+        "operation": "promote",
+        "expected_checker_version": "metacodes-project-harness-kernel-v3",
+        "kernel_sha256": HEX_A,
+        "candidate_id": HEX_B,
+        "project_sha256": HEX_C,
+        "bundle_sha256": HEX_D,
+        "bundle_revision": 1,
+        "rule_spec": proj_rule,
+        "payload": {
+            "promotion": {
+                "source_kind": "rule_author",
+                "source_receipt_bound": True,
+                "proposer": HEX_A,
+                "builder": HEX_B,
+                "auditor": HEX_C,
+                "replay_evaluator": HEX_D,
+                "shadow_evaluator": "e" * 64,
+                "promoter": "f" * 64,
+                "replay_checker": HEX_A,
+                "shadow_checker": HEX_A,
+                "build_receipt": HEX_A,
+                "axiom_predecessor": HEX_A,
+                "axiom_receipt": HEX_B,
+                "replay_predecessor": HEX_B,
+                "replay_receipt": HEX_C,
+                "shadow_predecessor": HEX_C,
+                "build_manifest": HEX_D,
+                "rule_spec_sha256": "e" * 64,
+                "sdk_olean": "f" * 64,
+                "build_completed": True,
+                "axiom_completed": True,
+                "forbidden_declaration_count": 0,
+                "unexpected_axiom_count": 0,
+                "replay_completed": True,
+                "replay_positive_cases": 1,
+                "replay_negative_cases": 1,
+                "replay_false_positive_count": 0,
+                "replay_false_negative_count": 0,
+                "shadow_completed": True,
+                "shadow_observed_decisions": 1,
+                "shadow_divergence_count": 0,
+                "shadow_side_effect_count": 0,
+                "previous_revision": 0,
+                "previous_bundle_sha256": "0" * 64,
+                "previous_rule_count": 0,
+                "bundle_rule_count": 1,
+                "candidate_occurrences": 1,
+            },
+        },
+    })
+    proj_recovery_pre_admit = _canonical({
+        "schema_version": "metacodes-project-harness-request-v3",
+        "request_id": HEX_A,
+        "operation": "recovery_pre_decision",
+        "expected_checker_version": "metacodes-project-harness-kernel-v3",
+        "kernel_sha256": HEX_A,
+        "candidate_id": HEX_B,
+        "project_sha256": HEX_C,
+        "bundle_sha256": HEX_D,
+        "bundle_revision": 1,
+        "rule_spec": proj_rule,
+        "payload": {
+            "recovery_pre": {
+                "tool": "Edit",
+                "input_bytes": 20,
+                "agent_depth": 0,
+                "authoritative": True,
+                "target_matches": True,
+                "material_available": True,
+                "current_matches_source": True,
+                "old_matches_current": True,
+                "new_matches_blocked": True,
+            },
+        },
+    })
+    proj_recovery_post_admit = _canonical({
+        "schema_version": "metacodes-project-harness-request-v3",
+        "request_id": HEX_A,
+        "operation": "recovery_post_decision",
+        "expected_checker_version": "metacodes-project-harness-kernel-v3",
+        "kernel_sha256": HEX_A,
+        "candidate_id": HEX_B,
+        "project_sha256": HEX_C,
+        "bundle_sha256": HEX_D,
+        "bundle_revision": 1,
+        "rule_spec": proj_rule,
+        "payload": {
+            "recovery_post": {
+                "pre": {
+                    "tool": "Edit",
+                    "input_bytes": 20,
+                    "agent_depth": 0,
+                    "authoritative": True,
+                    "target_matches": True,
+                    "material_available": True,
+                    "current_matches_source": True,
+                    "old_matches_current": True,
+                    "new_matches_blocked": True,
+                },
+                "succeeded": True,
+                "effect_valid": True,
+                "has_file_mutation_v1": True,
+                "post_reobserved": True,
+                "observed_matches_blocked": True,
+            },
+        },
+    })
+
     return [
         ("formal_task_audit_admit", "formal", [], formal_admit, 0, b'"decision":"admit"', b""),
         ("formal_task_audit_block", "formal", [], formal_block, 0, b'"claim_without_owner"', b""),
@@ -352,6 +504,10 @@ def _build_vectors() -> list[tuple[str, str, list[str], bytes, int, bytes | None
         ("formal_artifact_transition_block", "formal", [], artifact_block, 0, b'"artifact_provider_not_authorized"', b""),
         ("project_pre_decision_admit", "project", [], proj_admit, 0, b'"decision":"admit"', b""),
         ("project_pre_decision_deny", "project", [], proj_deny, 0, b'"recover_edit_existing_file_exact"', b""),
+        ("project_post_decision_block", "project", [], proj_post_block, 0, b'"decision":"block"', b""),
+        ("project_promote_admit", "project", [], proj_promote_admit, 0, b'"decision":"admit"', b""),
+        ("project_recovery_pre_admit", "project", [], proj_recovery_pre_admit, 0, b'"decision":"admit"', b""),
+        ("project_recovery_post_admit", "project", [], proj_recovery_post_admit, 0, b'"decision":"admit"', b""),
         ("project_batch_normal", "project", [], proj_batch, 0, b'"schema_version":"metacodes-project-harness-batch-verdict-v3"', b""),
         ("project_batch_empty", "project", [], proj_batch_empty, 64, b"", b"invalid project harness request:"),
         ("project_single_over_128kib", "project", [], b"x" * (128 * 1024 + 1), 64, b"", b"single request exceeds 128KiB"),
@@ -387,8 +543,8 @@ def main(argv: list[str]) -> int:
 
     kernel = str(args.kernel)
     vectors = _build_vectors()
-    if len(vectors) != 22:
-        print(f"expected 22 vectors, got {len(vectors)}", file=sys.stderr)
+    if len(vectors) != 26:
+        print(f"expected 26 vectors, got {len(vectors)}", file=sys.stderr)
         return 2
 
     failures: list[str] = []
@@ -432,7 +588,7 @@ def main(argv: list[str]) -> int:
             print(f"FAIL {line}", file=sys.stderr)
         return 1
     compared = bool(args.compare_formal and args.compare_project)
-    print(f"ALL {len(vectors)}/22 VECTORS PASSED (byte_parity_compared={compared})")
+    print(f"ALL {len(vectors)}/{len(vectors)} VECTORS PASSED (byte_parity_compared={compared})")
     return 0
 
 

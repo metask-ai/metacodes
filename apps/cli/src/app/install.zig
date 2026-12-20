@@ -847,6 +847,7 @@ pub fn fileDigest(io: std.Io, path: []const u8) ![64]u8 {
 
 const RemoveOps = struct {
     ctx: *anyopaque,
+    allow_rename_aside: bool = is_windows,
     delete_file: *const fn (*anyopaque, std.Io, []const u8) anyerror!void,
     rename_aside: *const fn (*anyopaque, std.Io, []const u8, []const u8) anyerror!void,
 };
@@ -884,10 +885,24 @@ fn removeDroppedWithOps(
         ops.delete_file(ops.ctx, io, path) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => {
-                if (isLockError(err)) {
-                    const aside = try std.fmt.allocPrint(arena, "{s}.{d}.old", .{ path, pid });
-                    ops.rename_aside(ops.ctx, io, path, aside) catch return replaceError(err);
-                    try log.print("renamed locked {s} aside for next cleanup\n", .{file.path});
+                if (ops.allow_rename_aside and isLockError(err)) {
+                    var renamed = false;
+                    var last_err: anyerror = err;
+                    for (0..65) |attempt| {
+                        const aside = if (attempt == 0)
+                            try std.fmt.allocPrint(arena, "{s}.{d}.old", .{ path, pid })
+                        else
+                            try std.fmt.allocPrint(arena, "{s}.{d}.{d}.old", .{ path, pid, attempt });
+                        ops.rename_aside(ops.ctx, io, path, aside) catch |rename_err| {
+                            last_err = rename_err;
+                            if (rename_err == error.PathAlreadyExists or isLockError(rename_err)) continue;
+                            return replaceError(err);
+                        };
+                        try log.print("renamed locked {s} aside for next cleanup\n", .{file.path});
+                        renamed = true;
+                        break;
+                    }
+                    if (!renamed) return replaceError(last_err);
                     continue;
                 }
                 return replaceError(err);
@@ -953,6 +968,7 @@ test "install removeDropped renames locked dropped files to .old" {
     };
     try removeDroppedWithOps(arena_state.allocator(), testing.io, "/prefix", old, new, &log_writer.writer, .{
         .ctx = @ptrCast(&state),
+        .allow_rename_aside = true,
         .delete_file = delete_fn,
         .rename_aside = rename_fn,
     });
@@ -960,6 +976,130 @@ test "install removeDropped renames locked dropped files to .old" {
     try testing.expectEqual(@as(usize, 1), state.renamed);
     try testing.expect(std.mem.endsWith(u8, state.last_to[0..state.last_to_len], ".old"));
     try testing.expect(std.mem.indexOf(u8, state.last_to[0..state.last_to_len], "metacodes-formal-kernel.exe.") != null);
+}
+
+test "install removeDropped suffixes .old when target exists and refuses rename on posix" {
+    const State = struct {
+        renamed: usize = 0,
+        last_to: [std.fs.max_path_bytes]u8 = undefined,
+        last_to_len: usize = 0,
+    };
+    const delete_fn = struct {
+        fn call(_: *anyopaque, _: std.Io, _: []const u8) anyerror!void {
+            return error.AccessDenied;
+        }
+    }.call;
+    const rename_fn = struct {
+        fn call(raw: *anyopaque, _: std.Io, _: []const u8, to: []const u8) anyerror!void {
+            const state: *State = @ptrCast(@alignCast(raw));
+            state.renamed += 1;
+            if (state.renamed == 1) return error.PathAlreadyExists;
+            @memcpy(state.last_to[0..to.len], to);
+            state.last_to_len = to.len;
+        }
+    }.call;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const old: UnitManifest = .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "0.18.0" },
+        .files = &.{.{ .path = "libexec/metacodes/metacodes-formal-kernel.exe", .sha256 = "0" ** 64 }},
+    };
+    const new: UnitManifest = .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "0.19.0" },
+        .files = &.{.{ .path = "libexec/metacodes/metacodes-lean-kernel.exe", .sha256 = "0" ** 64 }},
+    };
+    var log_buf: [256]u8 = undefined;
+    var log_writer: std.Io.Writer.Discarding = .init(&log_buf);
+    var posix_state: State = .{};
+    try testing.expectError(error.ReplaceRefused, removeDroppedWithOps(arena_state.allocator(), testing.io, "/prefix", old, new, &log_writer.writer, .{
+        .ctx = @ptrCast(&posix_state),
+        .allow_rename_aside = false,
+        .delete_file = delete_fn,
+        .rename_aside = rename_fn,
+    }));
+    try testing.expectEqual(@as(usize, 0), posix_state.renamed);
+
+    var win_state: State = .{};
+    try removeDroppedWithOps(arena_state.allocator(), testing.io, "/prefix", old, new, &log_writer.writer, .{
+        .ctx = @ptrCast(&win_state),
+        .allow_rename_aside = true,
+        .delete_file = delete_fn,
+        .rename_aside = rename_fn,
+    });
+    try testing.expectEqual(@as(usize, 2), win_state.renamed);
+    try testing.expect(std.mem.endsWith(u8, win_state.last_to[0..win_state.last_to_len], ".1.old"));
+}
+
+test "install retry after removeDropped failure recovers to new manifest" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(a, &.{ root, "prefix" });
+    const old_unit = try std.fs.path.join(a, &.{ root, "old-unit" });
+    const new_unit = try std.fs.path.join(a, &.{ root, "new-unit" });
+    const cwd = std.Io.Dir.cwd();
+
+    const writeUnit = struct {
+        fn call(alloc: std.mem.Allocator, dir: []const u8, ver: []const u8, entries: []const struct { rel: []const u8, data: []const u8 }) !void {
+            const c = std.Io.Dir.cwd();
+            var files: std.ArrayList(FileEntry) = .empty;
+            for (entries) |e| {
+                const full = try std.fs.path.join(alloc, &.{ dir, e.rel });
+                try c.createDirPath(testing.io, std.fs.path.dirname(full).?);
+                try c.writeFile(testing.io, .{ .sub_path = full, .data = e.data });
+                var d: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(e.data, &d, .{});
+                try files.append(alloc, .{ .path = e.rel, .sha256 = try alloc.dupe(u8, &std.fmt.bytesToHex(d, .lower)) });
+            }
+            const m = try std.json.Stringify.valueAlloc(alloc, .{
+                .schema_version = 2,
+                .name = "metacodes-cli",
+                .release = .{ .version = ver, .channel = "stable" },
+                .source = .{ .commit = "0123456789ab", .dirty = false },
+                .target = .{ .id = "x86_64-linux-gnu" },
+                .files = files.items,
+            }, .{ .whitespace = .indent_2 });
+            try c.writeFile(testing.io, .{ .sub_path = try std.fs.path.join(alloc, &.{ dir, "manifest.json" }), .data = m });
+        }
+    }.call;
+
+    try writeUnit(a, old_unit, "0.18.2", &.{
+        .{ .rel = "bin/metacodes", .data = "old-bin" },
+        .{ .rel = "libexec/metacodes/metacodes-formal-kernel", .data = "old-formal" },
+    });
+    try writeUnit(a, new_unit, "0.19.0", &.{
+        .{ .rel = "bin/metacodes", .data = "new-bin" },
+        .{ .rel = "libexec/metacodes/metacodes-lean-kernel", .data = "new-kernel" },
+    });
+    var log_buf: [1024]u8 = undefined;
+    var discarding: std.Io.Writer.Discarding = .init(&log_buf);
+    _ = try run(a, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &discarding.writer);
+
+    const old_formal = try std.fs.path.join(a, &.{ prefix, "libexec", "metacodes", "metacodes-formal-kernel" });
+    try cwd.deleteFile(testing.io, old_formal);
+    try cwd.createDirPath(testing.io, try std.fs.path.join(a, &.{ old_formal, "blocker" }));
+    try testing.expectError(error.IsDir, run(a, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &discarding.writer));
+    const mid_manifest = try readUnitManifest(a, testing.io, prefix);
+    try testing.expectEqualStrings("0.18.2", mid_manifest.release.version);
+
+    try cwd.deleteTree(testing.io, old_formal);
+    try cwd.writeFile(testing.io, .{ .sub_path = old_formal, .data = "old-formal" });
+    _ = try run(a, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &discarding.writer);
+    const final_manifest = try readUnitManifest(a, testing.io, prefix);
+    try testing.expectEqualStrings("0.19.0", final_manifest.release.version);
+    try testing.expectError(error.FileNotFound, cwd.access(testing.io, old_formal, .{}));
+    const new_kernel = try std.fs.path.join(a, &.{ prefix, "libexec", "metacodes", "metacodes-lean-kernel" });
+    const kernel_bytes = try cwd.readFileAlloc(testing.io, new_kernel, a, .limited(1024));
+    try testing.expectEqualStrings("new-kernel", kernel_bytes);
 }
 
 /// The manifest of an unpacked AgentCore SDK bundle.

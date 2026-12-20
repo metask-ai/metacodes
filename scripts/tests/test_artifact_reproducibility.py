@@ -105,6 +105,10 @@ class FormalKernelArtifactIdentityReproducibilityTest(unittest.TestCase):
                     PROJECT_ROOT / "scripts/check_kernel_self_contained.py",
                     root / "scripts/check_kernel_self_contained.py",
                 )
+                shutil.copy2(
+                    PROJECT_ROOT / "scripts/verify_install_prefix.py",
+                    root / "scripts/verify_install_prefix.py",
+                )
                 shutil.copytree(
                     PROJECT_ROOT / "control-plane/lean",
                     root / "control-plane/lean",

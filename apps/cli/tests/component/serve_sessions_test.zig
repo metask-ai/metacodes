@@ -1795,3 +1795,29 @@ test "#447 serve --sessions: HTTP and UDS fill one session's 64-item queue; the 
     try expectSessionQueued(&fx, held, 64);
     try std.testing.expectEqual(requests_while_held + 2, fx.provider.requestCount());
 }
+
+test "serve completes a Run when legacy kernel env vars are set" {
+    const paths = @import("platform").paths;
+    const saved_formal = try paths.envOwnedZ(std.testing.allocator, "METACODES_FORMAL_KERNEL_PATH");
+    defer {
+        defer if (saved_formal) |v| std.testing.allocator.free(v);
+        paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", saved_formal) catch {};
+    }
+    const saved_project = try paths.envOwnedZ(std.testing.allocator, "METACODES_PROJECT_KERNEL_PATH");
+    defer {
+        defer if (saved_project) |v| std.testing.allocator.free(v);
+        paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", saved_project) catch {};
+    }
+    try paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", "/tmp/old-formal");
+    try paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", "/tmp/old-project");
+
+    var fx: Fixture = undefined;
+    try fx.setup(.{});
+    defer fx.deinit();
+    const id = try fx.create("");
+    const sse = try Stream.openSse(&fx, id);
+    defer sse.destroy();
+    try fx.message(id, "hello with legacy env");
+    try sse.waitFor("hello from the provider");
+    try sse.waitFor("\"run_done\"");
+}

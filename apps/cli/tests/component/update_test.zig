@@ -161,12 +161,19 @@ const Mirror = struct {
 
 const Content = union(enum) { text: []const u8, probe };
 
+const ExtraFile = struct {
+    rel: []const u8,
+    data: []const u8,
+    exec: bool = false,
+};
+
 const Release = struct {
     version: []const u8,
     tinykgd: Content = .{ .text = "tinykgd-1" },
     /// What the manifest says, when it is not `version` (a mislabelled release).
     manifest_version: ?[]const u8 = null,
     target: []const u8 = update.hostTargetId(),
+    extra_files: []const ExtraFile = &.{},
 };
 
 const Env = struct {
@@ -231,15 +238,19 @@ const Env = struct {
             .text => |t| .{ .rel = "vendor/tinykg/" ++ TINYKGD, .data = t, .exec = false },
             .probe => .{ .rel = "vendor/tinykg/" ++ TINYKGD, .data = self.probe, .exec = true },
         };
-        const items = [_]Item{
+        var items: std.ArrayList(Item) = .empty;
+        try items.appendSlice(a, &.{
             .{ .rel = "bin/" ++ EXE, .data = self.probe, .exec = true },
             .{ .rel = "vendor/tinykg/" ++ (if (is_windows) "tinykg.exe" else "tinykg"), .data = "tinykg-1", .exec = false },
             tinykgd,
             .{ .rel = "share/doc/README.md", .data = try std.fmt.allocPrint(a, "metacodes {s}\n", .{release.version}), .exec = false },
-        };
+        });
+        for (release.extra_files) |extra| {
+            try items.append(a, .{ .rel = extra.rel, .data = extra.data, .exec = extra.exec });
+        }
         var files: std.ArrayList(install.FileEntry) = .empty;
         var members: std.ArrayList(archive_fixture.Member) = .empty;
-        for (items) |item| {
+        for (items.items) |item| {
             const path = try std.fs.path.join(a, &.{ dir, item.rel });
             try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
             try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = item.data, .flags = .{ .permissions = if (item.exec) .executable_file else .default_file } });
@@ -2443,4 +2454,39 @@ test "startup: a <prefix>/state that cannot be read leaves the start working, sa
     try testing.expect(std.mem.indexOf(u8, second.stderr, try std.fmt.allocPrint(a, "recovered sign-in, settings, 3 sessions, history and the knowledge graph from {s} (left in place)\n", .{roots.legacy})) != null);
     try testing.expectEqualStrings("# edited\n", try readFile(a, roots.shared, "models.toml"));
     _ = try readFile(a, roots.shared, MARKER);
+}
+
+test "update: upgrading from dual-kernel 0.18.2 layout removes both old kernels and sidecars" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const ext = if (is_windows) ".exe" else "";
+    const old_files = [_]ExtraFile{
+        .{ .rel = try std.fmt.allocPrint(a, "libexec/metacodes/metacodes-formal-kernel{s}", .{ext}), .data = "old-formal", .exec = true },
+        .{ .rel = try std.fmt.allocPrint(a, "libexec/metacodes/metacodes-formal-kernel{s}.provenance.json", .{ext}), .data = "{}\n" },
+        .{ .rel = try std.fmt.allocPrint(a, "libexec/metacodes/metacodes-formal-kernel{s}.build-receipt.json", .{ext}), .data = "{}\n" },
+        .{ .rel = try std.fmt.allocPrint(a, "libexec/metacodes/metacodes-project-kernel{s}", .{ext}), .data = "old-project", .exec = true },
+        .{ .rel = try std.fmt.allocPrint(a, "libexec/metacodes/metacodes-project-kernel{s}.provenance.json", .{ext}), .data = "{}\n" },
+        .{ .rel = try std.fmt.allocPrint(a, "libexec/metacodes/metacodes-project-kernel{s}.build-receipt.json", .{ext}), .data = "{}\n" },
+    };
+    const new_files = [_]ExtraFile{
+        .{ .rel = try std.fmt.allocPrint(a, "libexec/metacodes/metacodes-lean-kernel{s}", .{ext}), .data = "merged-kernel", .exec = true },
+        .{ .rel = try std.fmt.allocPrint(a, "libexec/metacodes/metacodes-lean-kernel{s}.provenance.json", .{ext}), .data = "{\"schema_version\":\"metacodes-lean-kernel-artifact-v1\"}\n" },
+        .{ .rel = try std.fmt.allocPrint(a, "libexec/metacodes/metacodes-lean-kernel{s}.build-receipt.json", .{ext}), .data = "{\"schema_version\":\"metacodes-lean-kernel-build-receipt-v1\"}\n" },
+    };
+    try env.installDirect(.{ .version = "0.18.2", .extra_files = &old_files }, try env.mirrorSource());
+    for (old_files) |f| {
+        try testing.expectEqualStrings(f.data, try readFile(a, env.prefix, f.rel));
+    }
+    try env.publish(.{ .version = "0.19.0", .extra_files = &new_files }, false);
+    try env.setLatest("0.19.0");
+    const result = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, result.action);
+    for (old_files) |f| {
+        try expectMissing(a, env.prefix, f.rel);
+    }
+    for (new_files) |f| {
+        try testing.expectEqualStrings(f.data, try readFile(a, env.prefix, f.rel));
+    }
 }

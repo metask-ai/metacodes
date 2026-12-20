@@ -204,38 +204,15 @@ else
 fi
 
 if [[ "$host_os" == "Darwin" ]]; then
-  "$python" - "$output" <<'PY'
-import struct
+  "$python" - "$repo_dir/scripts" "$output" <<'PY'
 import sys
 from pathlib import Path
 
-data = Path(sys.argv[1]).read_bytes()
-magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
-if magic != 0xFEEDFACF:
-    raise SystemExit(f"build-lean-kernel: unexpected Mach-O magic {magic:#x}")
-offset = 32
-end = offset + sizeofcmds
-has_local = False
-for _ in range(ncmds):
-    if offset + 8 > end or offset + 8 > len(data):
-        raise SystemExit("build-lean-kernel: truncated Mach-O load command")
-    cmd, cmdsize = struct.unpack_from("<II", data, offset)
-    if cmdsize < 8 or offset + cmdsize > end:
-        raise SystemExit("build-lean-kernel: invalid Mach-O load command size")
-    if cmd == 0x2:
-        if cmdsize < 24:
-            raise SystemExit("build-lean-kernel: truncated LC_SYMTAB")
-        _, _, symoff, nsyms, _, _ = struct.unpack_from("<IIIIII", data, offset)
-        for index in range(nsyms):
-            entry = symoff + index * 16
-            if entry + 16 > len(data):
-                raise SystemExit("build-lean-kernel: truncated Mach-O symbol table")
-            n_type = data[entry + 4]
-            if (n_type & 0xE0) == 0 and (n_type & 0x0E) == 0x0E and (n_type & 0x01) == 0:
-                has_local = True
-                break
-    offset += cmdsize
-if has_local:
+sys.path.insert(0, sys.argv[1])
+from verify_install_prefix import macho_has_local_symbols
+
+data = Path(sys.argv[2]).read_bytes()
+if macho_has_local_symbols(data):
     raise SystemExit("build-lean-kernel: stripped macOS binary still contains N_SECT local symbols")
 PY
 fi

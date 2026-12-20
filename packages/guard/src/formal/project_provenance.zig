@@ -154,6 +154,7 @@ test "project Kernel loader rejects schema drift, missing receipt, wider axiom p
     defer std.testing.allocator.free(bound_other);
     const other_bound = try std.mem.replaceOwned(u8, std.testing.allocator, manifest, bound_needle, bound_other);
     defer std.testing.allocator.free(other_bound);
+    try std.testing.expect(!std.mem.eql(u8, other_bound, manifest));
     try sidecar.writeManifest(other_bound);
     try std.testing.expectError(error.ProvenanceSchemaMismatch, sidecar.load());
 
@@ -169,6 +170,7 @@ test "project Kernel loader rejects schema drift, missing receipt, wider axiom p
 
     const bad_hash = try std.mem.replaceOwned(u8, std.testing.allocator, manifest, "\"rule_source_sha256\":\"" ++ ("0" ** 64) ++ "\"", "\"rule_source_sha256\":\"" ++ ("0" ** 63) ++ "G\"");
     defer std.testing.allocator.free(bad_hash);
+    try std.testing.expect(!std.mem.eql(u8, bad_hash, manifest));
     try sidecar.writeManifest(bad_hash);
     try std.testing.expectError(error.InvalidProvenanceHash, sidecar.load());
 }

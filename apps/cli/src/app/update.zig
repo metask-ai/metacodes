@@ -300,6 +300,37 @@ fn refuseLink(arena: std.mem.Allocator, path: []const u8) !void {
 
 /// Staging of runs that crashed, and (Windows) executables renamed aside by
 /// earlier runs that have exited since.
+fn allDigits(slice: []const u8) bool {
+    if (slice.len == 0) return false;
+    for (slice) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
+fn isKernelOldLeftover(name: []const u8) bool {
+    if (!std.mem.endsWith(u8, name, ".old")) return false;
+    const without_old = name[0 .. name.len - ".old".len];
+    const last_dot = std.mem.lastIndexOfScalar(u8, without_old, '.') orelse return false;
+    const last_seg = without_old[last_dot + 1 ..];
+    if (!allDigits(last_seg)) return false;
+    const before_last = without_old[0..last_dot];
+    return std.mem.startsWith(u8, before_last, "metacodes-");
+}
+
+fn removeLibexecOldLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8) void {
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" })) |libexec| {
+        if (cwd.openDir(io, libexec, .{ .iterate = true })) |opened| {
+            var dir = opened;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (entry.kind == .file and isKernelOldLeftover(entry.name))
+                    dir.deleteFile(io, entry.name) catch {};
+            }
+        } else |_| {}
+    } else |_| {}
+}
+
 fn removeLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, update_dir: []const u8) void {
     const cwd = std.Io.Dir.cwd();
     if (cwd.openDir(io, update_dir, .{ .iterate = true })) |opened| {
@@ -322,17 +353,7 @@ fn removeLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, upd
             }
         } else |_| {}
     } else |_| {}
-    if (std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" })) |libexec| {
-        if (cwd.openDir(io, libexec, .{ .iterate = true })) |opened| {
-            var dir = opened;
-            defer dir.close(io);
-            var it = dir.iterate();
-            while (it.next(io) catch null) |entry| {
-                if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".old"))
-                    dir.deleteFile(io, entry.name) catch {};
-            }
-        } else |_| {}
-    } else |_| {}
+    removeLibexecOldLeftovers(arena, io, prefix);
 }
 
 fn stagingDir(arena: std.mem.Allocator, io: std.Io, update_dir: []const u8) ![]const u8 {
@@ -921,4 +942,31 @@ test "update hostTargetId" {
 
 test "update: with no --release-base, every install reads CloudBase" {
     try testing.expectEqualStrings(release_source.cloudbase_release_base, (Hooks{}).release_base);
+}
+
+test "update removeLibexecOldLeftovers deletes only metacodes pid-suffixed .old files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const prefix = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try tmp.dir.createDirPath(testing.io, "libexec/metacodes");
+    const removed = [_][]const u8{
+        "libexec/metacodes/metacodes-formal-kernel.exe.1234.old",
+        "libexec/metacodes/metacodes-project-kernel.exe.1234.1.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe.99.old",
+    };
+    const kept = [_][]const u8{
+        "libexec/metacodes/custom.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe.abc.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe",
+    };
+    for (removed) |rel| try tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "old" });
+    for (kept) |rel| try tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "keep" });
+    removeLibexecOldLeftovers(a, testing.io, prefix);
+    for (removed) |rel| try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, rel, .{}));
+    for (kept) |rel| try tmp.dir.access(testing.io, rel, .{});
 }

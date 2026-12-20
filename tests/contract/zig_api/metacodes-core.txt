@@ -7708,6 +7708,7 @@ metacodes-core.formal_runtime.Invocation.verdict_sha256: ?[64]u8 = null
 metacodes-core.formal_runtime.Invocation.verdict: ?Verdict = null
 metacodes-core.formal_runtime.Invocation.deinit: fn deinit(self: *Invocation, allocator: std.mem.Allocator) void
 metacodes-core.formal_runtime.Invocation.checkerAdmitted: fn checkerAdmitted(self: *const Invocation) bool
+metacodes-core.formal_runtime.warnLegacyEnvOnce: fn warnLegacyEnvOnce() void
 metacodes-core.formal_runtime.loadConfigFromEnv: fn loadConfigFromEnv() ConfigLoad
 metacodes-core.formal_runtime.timeoutMsFromEnv: fn timeoutMsFromEnv() ?u64
 metacodes-core.formal_runtime.loadConfig: fn loadConfig() ConfigLoad
@@ -9911,7 +9912,7 @@ metacodes-core.doctor.Check.match: ?bool
 metacodes-core.doctor.Check.source: ?Source
 metacodes-core.doctor.Check.provenance: ?bool
 metacodes-core.doctor.Check.kernel_bytes: ?u64 = null
-metacodes-core.doctor.Check.note_buf: [64]u8 = undefined
+metacodes-core.doctor.Check.note_buf: [128]u8 = undefined
 metacodes-core.doctor.Check.note_len: u8 = 0
 metacodes-core.doctor.Check.note: fn note(self: *const Check) []const u8
 metacodes-core.doctor.Check.deinit: fn deinit(self: *Check, allocator: std.mem.Allocator) void
