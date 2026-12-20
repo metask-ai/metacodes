@@ -19,6 +19,11 @@ const usage =
     \\
 ;
 
+pub const Outcome = union(enum) {
+    exit: u8,
+    resume_session: RestoredSession,
+};
+
 pub fn run(
     args: anytype,
     gpa: std.mem.Allocator,
@@ -29,22 +34,39 @@ pub fn run(
     explicit_sessions_dir: ?[]const u8,
     command_name: []const u8,
 ) u8 {
+    return switch (runWithOutcome(args, gpa, io, state_root, sessions_root, explicit_state_dir, explicit_sessions_dir, command_name, false)) {
+        .exit => |code| code,
+        .resume_session => 0,
+    };
+}
+
+pub fn runWithOutcome(
+    args: anytype,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    state_root: []const u8,
+    sessions_root: []const u8,
+    explicit_state_dir: ?[]const u8,
+    explicit_sessions_dir: ?[]const u8,
+    command_name: []const u8,
+    resume_when_done: bool,
+) Outcome {
     const action = args.next() orelse {
         std.debug.print("{s}", .{usage});
-        return 2;
+        return .{ .exit = 2 };
     };
     if (std.mem.eql(u8, action, "--help") or std.mem.eql(u8, action, "-h")) {
         std.debug.print("{s}", .{usage});
-        return 0;
+        return .{ .exit = 0 };
     }
     if (std.mem.eql(u8, action, "--draft-stdio")) {
-        if (args.next() != null) return 2;
-        return feedback_send.runDraft(gpa, io, state_root) catch 1;
+        if (args.next() != null) return .{ .exit = 2 };
+        return .{ .exit = feedback_send.runDraft(gpa, io, state_root) catch 1 };
     }
-    if (std.meta.stringToEnum(feedback_send.Action, action)) |sending| return feedback_send.run(sending, args, gpa, io, state_root);
+    if (std.meta.stringToEnum(feedback_send.Action, action)) |sending| return .{ .exit = feedback_send.run(sending, args, gpa, io, state_root) };
     if (!std.mem.eql(u8, action, "reproduce")) {
         std.debug.print("error: unknown feedback command '{s}'\n{s}", .{ action, usage });
-        return 2;
+        return .{ .exit = 2 };
     }
     var source: ?[]const u8 = null;
     var restored_json: ?[]const u8 = null;
@@ -54,54 +76,66 @@ pub fn run(
         } else if (std.mem.eql(u8, arg, "--restored-json")) {
             restored_json = args.next() orelse {
                 std.debug.print("error: --restored-json needs a file\n{s}", .{usage});
-                return 2;
+                return .{ .exit = 2 };
             };
         } else if (source == null and !std.mem.startsWith(u8, arg, "-")) {
             source = arg;
         } else {
             std.debug.print("error: unknown feedback reproduce argument '{s}'\n{s}", .{ arg, usage });
-            return 2;
+            return .{ .exit = 2 };
         }
     }
     const target = source orelse {
         std.debug.print("{s}", .{usage});
-        return 2;
+        return .{ .exit = 2 };
     };
     const effective_sessions = if (sessions_root.len > 0) sessions_root else state_root;
     if (state_root.len == 0 or effective_sessions.len == 0) {
         std.debug.print("error: there is no state root to restore the session into (set HOME or --state-dir)\n", .{});
-        return 1;
+        return .{ .exit = 1 };
     }
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const restored = reproduce(arena, io, state_root, effective_sessions, target) catch |err| {
         std.debug.print("error: {s}\n", .{describe(err)});
-        return 1;
+        return .{ .exit = 1 };
     };
     std.debug.print("{s}", .{restored.summary});
     std.debug.print("Restored as session {s} in {s}\n", .{ restored.session_id, restored.session_dir });
+    if (resume_when_done and restored_json == null) {
+        const session_id = gpa.dupe(u8, restored.session_id) catch return .{ .exit = 1 };
+        const owned_state = gpa.dupe(u8, state_root) catch return .{ .exit = 1 };
+        const owned_sessions = gpa.dupe(u8, effective_sessions) catch return .{ .exit = 1 };
+        const owned_model = if (restored.model) |model| gpa.dupe(u8, model) catch return .{ .exit = 1 } else null;
+        return .{ .resume_session = .{
+            .session_id = session_id,
+            .state_root = owned_state,
+            .sessions_root = owned_sessions,
+            .model = owned_model,
+        } };
+    }
     const json_path = restored_json orelse {
         var hint_buf: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&hint_buf);
         resume_hint.writeResumeCommand(&w, command_name, explicit_state_dir, explicit_sessions_dir, restored.session_id, null) catch {
             std.debug.print("Resume it with: {s} --resume {s}\n", .{ command_name, restored.session_id });
-            return 0;
+            return .{ .exit = 0 };
         };
         std.debug.print("Resume it with: {s}\n", .{w.buffered()});
-        return 0;
+        return .{ .exit = 0 };
     };
     const restored_line = std.json.Stringify.valueAlloc(arena, RestoredSession{
         .session_id = restored.session_id,
         .state_root = state_root,
         .sessions_root = effective_sessions,
         .model = restored.model,
-    }, .{}) catch return 1;
+    }, .{}) catch return .{ .exit = 1 };
     util_fs.writeAtomicPrivate(arena, json_path, restored_line) catch |err| {
         std.debug.print("error: cannot write {s} ({s})\n", .{ json_path, @errorName(err) });
-        return 1;
+        return .{ .exit = 1 };
     };
-    return 0;
+    return .{ .exit = 0 };
 }
 
 pub const RestoredSession = struct {

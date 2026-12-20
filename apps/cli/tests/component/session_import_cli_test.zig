@@ -167,23 +167,19 @@ test "metacodes --sessions-dir import writes to sessions dir and prints shell-qu
     try testing.expect(std.mem.indexOf(u8, out.stdout, hint) != null);
 }
 
-test "metacodes doctor without metacodes-runner beside it names the missing file and the fix, and does nothing else" {
+test "metacodes doctor runs standalone without metacodes-runner beside it" {
     var case: Case = undefined;
     if (!try case.init()) return error.SkipZigTest;
     defer case.deinit();
     const a = case.arena_state.allocator();
     try case.tmp.dir.createDirPath(testing.io, "lonely");
-    try std.Io.Dir.cwd().copyFile(case.cli, case.tmp.dir, "lonely/metacodes", testing.io, .{});
-    const lonely = try std.fs.path.join(a, &.{ case.root, "lonely", "metacodes" });
-    const missing = try std.fs.path.join(a, &.{ case.root, "lonely", "metacodes-runner" });
+    const lonely_name = if (@import("builtin").os.tag == .windows) "metacodes.exe" else "metacodes";
+    const lonely_rel = try std.fs.path.join(a, &.{ "lonely", lonely_name });
+    try std.Io.Dir.cwd().copyFile(case.cli, case.tmp.dir, lonely_rel, testing.io, .{});
+    const lonely = try std.fs.path.join(a, &.{ case.root, lonely_rel });
 
-    const out = try case.runAs(lonely, &.{"doctor"});
-    try testing.expectEqual(@as(i32, 2), out.exit_code);
-    try testing.expectEqual(@as(usize, 0), out.stdout.len);
-    const message = try std.fmt.allocPrint(a, "error: metacodes doctor runs in {s}, which is missing\nFix: reinstall so that metacodes-runner from the same release sits next to {s}\n", .{ missing, lonely });
-    testing.expectEqualStrings(message, out.stderr) catch |err| return err;
-    var state = try case.tmp.dir.openDir(testing.io, "state", .{ .iterate = true });
-    defer state.close(testing.io);
-    var entries = state.iterate();
-    try testing.expect((try entries.next(testing.io)) == null);
+    const out = try case.runAs(lonely, &.{ "doctor", "--json" });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expect(report.object.get("checks").?.array.items.len > 0);
 }

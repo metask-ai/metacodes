@@ -31,7 +31,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-ALLOWED_ENTRIES = frozenset(("bin", "bin/metacodes", "bin/metacodes.exe", "bin/metacodes-fs-helper", "bin/metacodes-runner", "bin/metacodes-runner.exe", "vendor", "vendor/tinykg", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
+ALLOWED_ENTRIES = frozenset(("bin", "bin/metacodes", "bin/metacodes.exe", "bin/metacodes-fs-helper", "vendor", "vendor/tinykg", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
 RIPGREP_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/ripgrep-LICENSE-MIT", "bin/rg", "bin/rg.exe"))
 TUI_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/metacodes-tui-NOTICES.md"))
 BUSYBOX_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/busybox-LICENSE", "bin/busybox", "bin/busybox.exe"))
@@ -67,7 +67,7 @@ KERNEL_SIDECARS = {
     "libexec/metacodes/metacodes-project-kernel": (".provenance.json",),
 }
 RELEASE_CHANGELOG_PREFIX = "share/doc/CHANGELOG-"
-CLI_EXECUTABLES = ("bin/metacodes", "bin/metacodes-runner")
+CLI_EXECUTABLES = ("bin/metacodes",)
 SANDBOX_HELPER = "bin/metacodes-fs-helper"
 ELF_UNSTRIPPED_SECTIONS = (".symtab", ".debug_")
 MACHO_SYMTAB = 0x2
@@ -218,10 +218,8 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str
     if any(p.endswith(".exe") for p in actual if p.startswith("bin/")):
         expected.remove("bin/metacodes")
         expected.remove(SANDBOX_HELPER)
-        expected.remove("bin/metacodes-runner")
     else:
         expected.remove("bin/metacodes.exe")
-        expected.remove("bin/metacodes-runner.exe")
     if ripgrep:
         if "bin/rg.exe" in actual:
             expected.remove("bin/rg")

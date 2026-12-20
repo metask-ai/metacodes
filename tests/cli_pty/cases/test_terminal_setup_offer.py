@@ -39,7 +39,6 @@ class Cursor:
         install = case_tmpdir("cc-cli-offer-bin-")
         self.launcher = os.path.join(install, "metacodes" + EXE)
         shutil.copy2(os.path.abspath(bin_path), self.launcher)
-        shutil.copy2(os.path.join(beside, "metacodes-runner" + EXE), os.path.join(install, "metacodes-runner" + EXE))
         shutil.copy2(os.path.join(beside, "tui_stub" + EXE), os.path.join(install, "metacodes-tui" + EXE))
         self.log = os.path.join(install, "tui.log")
 

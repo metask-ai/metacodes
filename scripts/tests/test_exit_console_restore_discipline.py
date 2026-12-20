@@ -13,9 +13,6 @@ EXIT = re.compile(r"\bstd\.process\.exit\(")
 TEST_OPEN = re.compile(r"^\s*test\b.*\{\s*$")
 
 ALLOWED_EXITS = {
-    "apps/cli/src/runner_forward.zig": (
-        "forwardKernelCommand runs before initializeProcess in apps/cli/src/main.zig; no code page was switched"
-    ),
     "apps/cli/src/tui_handoff.zig": (
         "begin runs before initializeProcess; handOver restores the code page before it execs the TUI"
     ),

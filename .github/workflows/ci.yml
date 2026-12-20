@@ -751,7 +751,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for name in metacodes metacodes-runner; do
+          for name in metacodes; do
             executable="$RELEASE_WORK_DIR/release-prefix/bin/$name"
             echo "$name"
             readelf -n "$executable"

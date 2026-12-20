@@ -365,6 +365,28 @@ test "runner: help text and the exit codes of the main error paths" {
     try expectCliCases((try Env.load()).asRunner(), "metacodes-runner", "runner", &runner_cases);
 }
 
+test "merged runner: help text and the exit codes of the main error paths match runner snapshots" {
+    const env = try Env.load();
+    var checker: Checker = .{ .store = env.store() };
+    for (runner_cases) |case| {
+        var scratch: Scratch = undefined;
+        try scratch.init();
+        defer scratch.deinit();
+        const a = scratch.arena();
+        var args: std.ArrayList([]const u8) = .empty;
+        try args.appendSlice(a, &.{ "--state-dir", scratch.state, "runner" });
+        try args.appendSlice(a, case.args);
+        const run = try runCli(&scratch, env, &.{}, args.items);
+        var text: std.ArrayList(u8) = .empty;
+        try text.print(a, "$ metacodes-runner --state-dir {s}", .{scratch.state});
+        for (case.args) |arg| try text.print(a, " {s}", .{arg});
+        try text.print(a, "\nexit: {d}\n--- stdout\n{s}--- stderr\n{s}", .{ run.exit_code, run.stdout, run.stderr });
+        const normalized = try normalize.apply(a, text.items, .{ .literals = try literals(&scratch, env, &.{}) });
+        try checker.expect(a, try std.fmt.allocPrint(a, "runner/{s}.txt", .{case.name}), normalized);
+    }
+    try checker.finish();
+}
+
 test "runner: the fixed scenarios send the same provider requests and print the same stream-json events and session files as metacodes" {
     const env = (try Env.load()).asRunner();
     var checker: Checker = .{ .store = env.store() };
@@ -412,6 +434,25 @@ test "runner: doctor, import, kg, kgd, ledger, sealed and teamwork print what th
         const runner = try kernelCommand(outer.allocator(), env.asRunner(), case.args);
         if (!std.mem.eql(u8, cli, runner)) {
             std.debug.print("{s}: metacodes and metacodes-runner differ\n--- metacodes\n{s}--- metacodes-runner\n{s}", .{ case.name, cli, runner });
+            differing += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), differing);
+}
+
+test "merged runner: doctor, import, kg, kgd, ledger, sealed and teamwork match metacodes output and exit code" {
+    const env = try Env.load();
+    var outer = std.heap.ArenaAllocator.init(testing.allocator);
+    defer outer.deinit();
+    var differing: usize = 0;
+    for (kernel_command_cases) |case| {
+        var with_runner: std.ArrayList([]const u8) = .empty;
+        try with_runner.append(outer.allocator(), "runner");
+        try with_runner.appendSlice(outer.allocator(), case.args);
+        const cli = try kernelCommand(outer.allocator(), env, case.args);
+        const merged = try kernelCommand(outer.allocator(), env, with_runner.items);
+        if (!std.mem.eql(u8, cli, merged)) {
+            std.debug.print("{s}: metacodes and metacodes runner differ\n--- metacodes\n{s}--- metacodes runner\n{s}", .{ case.name, cli, merged });
             differing += 1;
         }
     }

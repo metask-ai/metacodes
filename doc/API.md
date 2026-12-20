@@ -446,7 +446,7 @@ during a reply* under [CLI surface](#cli-surface)).
 is confirmed on any device, then the sign-in is stored with no model chosen,
 as `/login` stores it (#527); the first `metacodes` opened in a terminal
 chooses the model and reasoning level, and `/login metask` chooses them at once.
-A headless run (`metacodes -p`, `metacodes-runner`) with no model chosen
+A headless run (`metacodes -p`, `metacodes runner`, `metacodes-runner`) with no model chosen
 stops and names `--model`, and never picks a model from the list. In an SSH session
 `/login` alone asks which way, the device grant selected, and says why;
 `/login --no-browser` keeps the browser sign-in there (#722).
@@ -935,7 +935,8 @@ ignored, because evaluation harnesses pass treatment configuration through
 this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
 NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
-`metacodes-runner` takes the same print-mode options and prints the same
+`metacodes runner` (and the AgentCore bundle's standalone `metacodes-runner`)
+takes the same print-mode options and prints the same
 output without the terminal UI; see [HEADLESS_RUNNER.md](HEADLESS_RUNNER.md).
 It also has the kernel's own subcommands, `doctor`, `kg`, `kgd`, `ledger`,
 `sealed` and `teamwork`, with the same arguments, output and exit codes as

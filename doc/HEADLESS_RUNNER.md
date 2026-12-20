@@ -1,9 +1,11 @@
 # Headless runner
 
-`metacodes-runner` runs one prompt without a terminal UI and exits. It is the
-kernel's own executable: Bench, `scripts/eval` and other automation drive it
-instead of the `metacodes` CLI, so they do not depend on the TUI. Its command
-line and its stdout are a contract, held by `zig build test:contract`.
+`metacodes runner` runs one prompt without a terminal UI and exits. In the CLI
+release unit it is built directly into `bin/metacodes` rather than shipped as a
+separate `bin/metacodes-runner` executable; the AgentCore SDK bundle continues
+to carry standalone `bin/metacodes-runner[.exe]` for consumers that do not ship
+the CLI. Its command line and its stdout are a contract, held by
+`zig build test:contract`.
 
 ## Where it lives
 
@@ -32,15 +34,16 @@ the base package and pass the selected directories to the product runtime.
 The CLI module at `apps/cli/src/main.zig` supplies
 what belongs to the terminal UI through `base.app.startup.Frontend`: the help text, the
 update offer, the theme and splash, `serve` and the interactive
-session. `metacodes -p …` and `metacodes-runner -p …` therefore run the same
-code.
+session. `metacodes -p …`, `metacodes runner -p …` and the AgentCore bundle's
+`metacodes-runner -p …` therefore run the same code.
 
-`zig build` installs it as `bin/metacodes-runner` beside `bin/metacodes`
-(`zig build runner` builds only the runner), and every release unit ships it
-([release/LAYOUT.md](../release/LAYOUT.md)); `release:verify` checks that its
-`--version --json` is byte-identical to the CLI's.
+`zig build` installs only `bin/metacodes` for the CLI release unit
+([release/LAYOUT.md](../release/LAYOUT.md)); `release:verify` checks that
+`bin/metacodes runner --version --json` is byte-identical to
+`bin/metacodes --version --json`. `zig build runner` still builds the standalone
+`bin/metacodes-runner` for the AgentCore SDK bundle and runner fixtures.
 
-Bench defaults to `metacodes-runner` (AgentCore bundle or CLI release bundle)
+Bench defaults to `metacodes-runner` from the AgentCore bundle
 and still allows selecting `metacodes` per job via `--ak executable=metacodes`
 on the Harbor agent or `METACODES_HARBOR_EXECUTABLE=metacodes`. The adapter
 smoke takes the same choice,
@@ -49,20 +52,20 @@ smoke takes the same choice,
 ## Command line
 
 ```text
-metacodes-runner [--state-dir <dir>] [options] -p <prompt>
-metacodes-runner [--state-dir <dir>] [options] - < <prompt-file>
-metacodes-runner [--state-dir <dir>] [options] --resume-response <json>
-metacodes-runner [--state-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
-metacodes-runner [--state-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
-metacodes-runner [--state-dir <dir>] doctor [--json | --plain] [--strict]
-metacodes-runner [--state-dir <dir>] feedback reproduce <FB-id | report.zip>
-metacodes-runner [--state-dir <dir>] feedback send | export [...]
-metacodes-runner [--state-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
-metacodes-runner [--state-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
-metacodes-runner [--state-dir <dir>] kgd [--config <path>] [--store <path>]
-metacodes-runner [--state-dir <dir>] ledger metask
-metacodes-runner [--state-dir <dir>] sealed <install|list|bind|unbind|ledger|serve> [...]
-metacodes-runner --version [--verbose | --json]
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] [options] -p <prompt>
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] [options] - < <prompt-file>
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] [options] --resume-response <json>
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] doctor [--json | --plain] [--strict]
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] feedback reproduce <FB-id | report.zip>
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] feedback send | export [...]
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] kgd [--config <path>] [--store <path>]
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] ledger metask
+metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] sealed <install|list|bind|unbind|ledger|serve> [...]
+metacodes runner --version [--verbose | --json]
 ```
 
 The options are the print-mode options of `metacodes`
@@ -90,19 +93,17 @@ provider, MCP server or session starts:
 `status`, `resume` and the teamwork MCP server) only read and write kernel
 state and print text or JSON, so they belong to the runner.
 
-`metacodes doctor`, `feedback`, `import`, `kg`, `kgd`, `ledger` and `sealed` start the
-`bin/metacodes-runner` beside `bin/metacodes` (found through the CLI's own
-physical path) with the whole argv unchanged, a leading `--state-dir <dir>`
-included, before the CLI changes any process state
-(`apps/cli/src/runner_forward.zig`). On POSIX the runner replaces the CLI
-process (`execve`); on Windows it runs as a child that inherits only the
-standard input, output and error, inside a Job Object that ends with the CLI
-process, and the CLI exits with its exit code. Either way stdin, stdout,
-stderr and the exit code are the runner's. The CLI passes the command the user
-ran as `METACODES_INVOKED_COMMAND`, so the runner's hints (`import`'s
-`… --resume <id>`) name it. Without the runner beside it, `metacodes doctor`
-exits 2 and names the missing file; `install` and `update` stay in the CLI,
-so a broken install can still be repaired. `teamwork` still goes through
+`metacodes doctor`, `feedback`, `import`, `kg`, `kgd`, `ledger` and `sealed` run
+directly in `apps/metacodes/main.zig` before `cli.prepare(init)`, with
+`feedback.build` and `toolchain.layout` set explicitly from `build_info`. For
+`feedback reproduce` without `--no-resume` or `--restored-json`, the session is
+restored in-process and the launcher replaces itself (`execReplacing`) with
+`--resume <id>` (and `--model` when reported), without a child runner process
+or temporary handoff file. `install` and `update` stay in the CLI. On Windows,
+when upgrading from a release that listed `bin/metacodes-runner.exe`, if the
+dropped executable cannot be deleted because another process holds it open,
+`install` renames it to `bin/metacodes-runner.exe.<pid>.old` and `update`
+removes it on a later run. `teamwork` still goes through
 `startup.start` in both executables.
 
 `feedback reproduce` is split, since the runner opens no interactive session.
