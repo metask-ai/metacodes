@@ -469,7 +469,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
 
     const saved_selection = stored_default_applied or preset_applied;
     if (stored_default_applied and requested_base_url != null and selectedProfileIsMetask(config)) {
-        config.base_url = metaskEndpointBase(requested_base_url.?);
+        config.base_url = routing.providerBaseUrl(allocator, "metask", requested_base_url.?);
         applyProviderRoute(&config, allocator, "metask");
     } else if (pending_model == null and infer_metask_gateway and startup_metask == null and std.ascii.eqlIgnoreCase(config.resolved_provider_id orelse "", "metask")) {
         const session = try loadStartupMetask(&startup_metask, init.gpa, config.state_root);
@@ -493,9 +493,15 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             config.openai_protocol = from_env;
         }
     }
-    if (std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask") and config.openai_protocol_explicit and config.openai_protocol == .responses) {
-        std.debug.print("error: Metask exposes the OpenAI chat/completions route, not Responses API\n", .{});
-        platform_term.exitProcess(2);
+    if (config.openai_protocol_explicit and config.openai_protocol == .responses) {
+        const is_metask = if (config.provider_profile) |name|
+            routing.providerIsMetask(allocator, name)
+        else
+            std.ascii.eqlIgnoreCase(config.resolved_provider_id orelse "", "metask");
+        if (is_metask) {
+            std.debug.print("error: Metask exposes the OpenAI chat/completions route, not Responses API\n", .{});
+            platform_term.exitProcess(2);
+        }
     }
     const protocol_notice: ?[]const u8 = if (pending_model == null) routing.applyExplicitOpenAiProtocol(&config, allocator, .{
         .requested_base_url = requested_base_url,
@@ -630,7 +636,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             // stored route, as the historical path would; so does a Metask
             // preset (#489).
             if (no_sign_in and saved_selection) if (browserSignInKey(allocator, config.state_root)) |key| {
-                config.base_url = if (requested_base_url) |url| metaskEndpointBase(url) else null;
+                config.base_url = if (requested_base_url) |url| routing.providerBaseUrl(allocator, "metask", url) else null;
                 applyProviderRoute(&config, allocator, "metask");
                 pending_model = null;
                 browser_key = true;
@@ -1202,7 +1208,6 @@ fn applyDecidedPreset(config: *types.Config, allocator: std.mem.Allocator, local
 const browserSignInKey = routing.browserSignInKey;
 const skippedDefaultNotice = routing.skippedDefaultNotice;
 const loadStartupMetask = routing.loadStartupMetask;
-const metaskEndpointBase = routing.metaskEndpointBase;
 fn applyMetaskWire(config: *types.Config, allocator: std.mem.Allocator) !void {
     return routing.applyMetaskWire(config, allocator, invokedCommand);
 }

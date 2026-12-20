@@ -656,16 +656,23 @@ pub fn baseUrlFollowsFlag(final: ?[]const u8, flag: ?[]const u8) bool {
     return url.len == base.len or url[base.len] == '/';
 }
 
-test "providerBaseUrl: a Metask base URL, named by id or by its alias anthropic, loses its endpoint suffix, another provider's is kept" {
+test "providerBaseUrl strips chat/completions for Metask and its alias anthropic and leaves Messages suffixes to endpointFor" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/messages"));
-    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "Metask", "http://127.0.0.1:9/v1/messages/"));
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/messages"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", try metask_listing.keyMessagesUrl(&buf, providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/messages")));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages/", providerBaseUrl(a, "Metask", "http://127.0.0.1:9/v1/messages/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", try metask_listing.keyMessagesUrl(&buf, providerBaseUrl(a, "Metask", "http://127.0.0.1:9/v1/messages/")));
+    const double_messages = providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/messages/v1/messages");
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages/v1/messages", double_messages);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages/v1/messages", try metask_listing.keyMessagesUrl(&buf, double_messages));
     try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/chat/completions"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/chat/completions/"));
     try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9"));
-    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages"));
-    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", try metask_listing.keyMessagesUrl(&buf, providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages")));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", try metask_listing.keyMessagesUrl(&buf, providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages/")));
     try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", providerBaseUrl(a, "deepseek", "http://127.0.0.1:9/v1/chat/completions"));
     try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", providerBaseUrl(a, null, "http://127.0.0.1:9/v1/messages"));
 }
@@ -697,6 +704,18 @@ test "applyMetaskWire switches Metask's alias anthropic to the chat/completions 
     try applyMetaskWire(&config, a, testCommandName);
     try std.testing.expectEqual(types.ProviderKind.openai, config.provider_kind);
     try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", config.base_url.?);
+
+    var responses_config = types.Config{
+        .provider_profile = "anthropic",
+        .provider_kind = .anthropic,
+        .openai_protocol = .responses,
+        .openai_protocol_explicit = true,
+        .base_url = try a.dupe(u8, "http://127.0.0.1:9/v1/messages"),
+    };
+    defer if (responses_config.base_url) |url| a.free(url);
+    try applyMetaskWire(&responses_config, a, testCommandName);
+    try std.testing.expectEqual(types.ProviderKind.anthropic, responses_config.provider_kind);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", responses_config.base_url.?);
 }
 
 pub fn storedPin(arena: std.mem.Allocator, target: provider_selection.SelectionTarget) ![]const u8 {
@@ -935,8 +954,11 @@ pub fn loadStartupMetask(slot: *?provider_oauth_mod.Session, allocator: std.mem.
 
 pub fn providerBaseUrl(allocator: std.mem.Allocator, profile_name: ?[]const u8, base_url: []const u8) []const u8 {
     const name = profile_name orelse return base_url;
-    if (!std.ascii.eqlIgnoreCase(name, "metask") and !providerIsMetask(allocator, name)) return base_url;
-    return metaskEndpointBase(base_url);
+    if (!providerIsMetask(allocator, name)) return base_url;
+    const url = std.mem.trimEnd(u8, base_url, "/");
+    const chat_suffix = "/v1/chat/completions";
+    if (std.mem.endsWith(u8, url, chat_suffix)) return url[0 .. url.len - chat_suffix.len];
+    return base_url;
 }
 
 pub fn metaskEndpointBase(endpoint: []const u8) []const u8 {
@@ -949,7 +971,7 @@ pub fn metaskEndpointBase(endpoint: []const u8) []const u8 {
 
 pub fn applyMetaskWire(config: *types.Config, allocator: std.mem.Allocator, command_name: configuration.CommandName) !void {
     const name = config.provider_profile orelse return;
-    if (!config.openai_protocol_explicit or !providerIsMetask(allocator, name)) return;
+    if (!config.openai_protocol_explicit or config.openai_protocol != .chat_completions or !providerIsMetask(allocator, name)) return;
     const current = config.base_url orelse {
         std.debug.print("error: Metask gateway route has no endpoint; run `{s} login --provider metask`\n", .{command_name(allocator)});
         platform_term.exitProcess(2);

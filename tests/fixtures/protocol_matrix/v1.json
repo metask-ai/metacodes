@@ -296,6 +296,30 @@
       }
     },
     {
+      "id": "A17b",
+      "group": "protocol",
+      "cell": "--provider anthropic (the Metask alias) --openai-protocol responses",
+      "env": ["METASK_API_KEY=sk-matrix-metask"],
+      "args": ["--provider", "anthropic", "--model", "glm-5.3", "--base-url", "{origin}", "--openai-protocol", "responses", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "Metask exposes the OpenAI chat/completions route, not Responses API"
+      }
+    },
+    {
+      "id": "A17c",
+      "group": "protocol",
+      "cell": "METACODES_OPENAI_PROTOCOL=responses alone, --provider anthropic (the Metask alias)",
+      "env": ["METASK_API_KEY=sk-matrix-metask", "METACODES_OPENAI_PROTOCOL=responses"],
+      "args": ["--provider", "anthropic", "--model", "glm-5.3", "--base-url", "{origin}", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "Metask exposes the OpenAI chat/completions route, not Responses API"
+      }
+    },
+    {
       "id": "A33",
       "group": "protocol",
       "cell": "METACODES_OPENAI_PROTOCOL=chat_completions alone, --provider metask",
