@@ -22,16 +22,14 @@ CHANGELOG = """# Changelog
 
 ## Unreleased
 
-### Added
-
-- a feature.
-
 ## 0.4.0 — 2026-10-10
 
 ### Added
 
 - an older feature.
 """
+MAIN_FRAGMENT = "changelog.d/1.added.md"
+MAIN_FRAGMENT_BODY = "- a feature.\n"
 
 
 def fake_repin(tree: Path) -> None:
@@ -64,7 +62,10 @@ class Repo:
         (tmp / "evals" / "plugin-v1").mkdir(parents=True)
         (tmp / rc.ZON).write_text(f'.{{\n    .name = .metacodes,\n    .version = "{version}",\n}}\n', encoding="utf-8")
         (tmp / rc.VERSION_ZIG).write_text(f'pub const semver = "{version}";\n', encoding="utf-8")
-        (tmp / rc.CHANGELOG).write_text(changelog, encoding="utf-8")
+        (tmp / rc.CHANGELOG).write_bytes(changelog.encode("utf-8"))
+        (tmp / rc.FRAGMENTS_DIR).mkdir(exist_ok=True)
+        (tmp / rc.FRAGMENTS_DIR / rc.FRAGMENTS_README).write_bytes(b"# readme\n")
+        (tmp / MAIN_FRAGMENT).write_bytes(MAIN_FRAGMENT_BODY.encode("utf-8"))
         (tmp / "src" / "main.zig").write_text("pub fn main() void {}\n", encoding="utf-8")
         fake_repin(tmp)
         self.commit("base")
@@ -78,7 +79,13 @@ class Repo:
     def cut(self, version: str = "0.5.0", date: str = "2026-10-11") -> None:
         rc.apply_version(self.root, version)
         text = rc.read(self.root, rc.CHANGELOG)
-        rc.write(self.root, rc.CHANGELOG, rc.rewrite_changelog(text, version, date)[0])
+        fragments, consumed = rc.collect_fragments(self.root, rc.FRAGMENTS_DIR, rc.SUBSECTIONS)
+        rc.write(
+            self.root,
+            rc.CHANGELOG,
+            rc.fold_fragments(text, version, date, fragments, rc.CHANGELOG, rc.SUBSECTIONS, rc.FRAGMENTS_DIR)[0],
+        )
+        rc.remove_fragments(self.root, consumed)
         fake_repin(self.root)
 
     def reopen(self, version: str = "0.5.1-dev") -> None:
@@ -110,7 +117,8 @@ class VerifyBumpTest(unittest.TestCase):
         self.repo.cut()
         candidate = self.repo.commit("release: 0.5.0")
         self.assertEqual(("cut", "0.5.0"), self.verify(candidate))
-        # The scratch worktree is gone again.
+        self.assertFalse((self.repo.root / MAIN_FRAGMENT).exists())
+        self.assertTrue((self.repo.root / rc.FRAGMENTS_DIR / rc.FRAGMENTS_README).exists())
         self.assertNotIn("base", git(self.repo.root, "worktree", "list"))
 
     def test_a_generated_reopen_is_a_bump(self) -> None:
@@ -125,9 +133,45 @@ class VerifyBumpTest(unittest.TestCase):
         released = self.repo.commit("release(agentcore): 0.13.0")
         self.assertEqual(("cut", "AgentCore 0.13.0"), self.verify(released))
         self.assertEqual(rc.current_versions(self.repo.root)[0], "0.4.1-dev")
+        self.assertTrue((self.repo.root / MAIN_FRAGMENT).exists())
+        self.assertFalse((self.repo.root / ac.SDK_FRAGMENTS_DIR / "1.added.md").exists())
         self.repo.agentcore_reopen()
         reopen = self.repo.commit("chore: reopen agentcore 0.13.1-dev")
         self.assertEqual(("reopen", "AgentCore 0.13.1-dev"), fp.verify_bump(self.repo.root, released, reopen, fake_repin))
+
+    def test_a_cut_with_leftover_fragment_takes_the_full_path(self) -> None:
+        self.repo.cut()
+        (self.repo.root / MAIN_FRAGMENT).write_bytes(MAIN_FRAGMENT_BODY.encode("utf-8"))
+        fake_repin(self.repo.root)
+        candidate = self.repo.commit("release: 0.5.0 with leftover fragment")
+        with self.assertRaisesRegex(fp.NotABump, "changelog.d/ differs"):
+            self.verify(candidate)
+
+    def test_a_cut_with_added_or_edited_fragment_takes_the_full_path(self) -> None:
+        self.repo.cut()
+        (self.repo.root / rc.FRAGMENTS_DIR / "2.fixed.md").write_bytes(b"- extra.\n")
+        fake_repin(self.repo.root)
+        added = self.repo.commit("release: 0.5.0 with added fragment")
+        with self.assertRaisesRegex(fp.NotABump, "2.fixed.md"):
+            self.verify(added)
+
+        git(self.repo.root, "reset", "--hard", self.repo.base)
+        (self.repo.root / rc.FRAGMENTS_DIR / "2.fixed.md").write_bytes(b"- extra.\n")
+        self.repo.base = self.repo.commit("add second fragment")
+        self.repo.cut()
+        (self.repo.root / rc.FRAGMENTS_DIR / "2.fixed.md").write_bytes(b"- edited.\n")
+        fake_repin(self.repo.root)
+        edited = self.repo.commit("release: 0.5.0 with edited fragment")
+        with self.assertRaisesRegex(fp.NotABump, "2.fixed.md"):
+            self.verify(edited)
+
+    def test_a_main_cut_leaves_agentcore_fragments_alone(self) -> None:
+        self.repo.cut()
+        (self.repo.root / ac.SDK_FRAGMENTS_DIR / "1.added.md").unlink()
+        fake_repin(self.repo.root)
+        candidate = self.repo.commit("release: 0.5.0 deleting sdk fragment")
+        with self.assertRaisesRegex(fp.NotABump, "sdk/changelog.d/1.added.md"):
+            self.verify(candidate)
 
     def test_an_edited_agentcore_file_takes_the_full_path(self) -> None:
         cases = (

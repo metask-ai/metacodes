@@ -122,7 +122,7 @@ inputs; moving into a code/input tree takes the wider scope.
 
 | Scope | Every changed path is | What runs |
 |---|---|---|
-| `docs` | `doc/**`, top-level `*.md`, release-document sources, plus protocol edits limited to documentation paths; additions, edits and deletions | Documentation links/facts, their tests, gate manifest, version state and whitespace; independently selected protocol references and release-document checks |
+| `docs` | `doc/**`, top-level `*.md`, single-level `changelog.d/*.md` and `sdk/changelog.d/*.md`, release-document sources, plus protocol edits limited to documentation paths; additions, edits and deletions | Documentation links/facts, their tests, gate manifest, version state, changelog fragment validation and whitespace; independently selected protocol references and release-document checks |
 | `eval` | documentation, `scripts/eval/**` or `evals/**` | All three gates in full, and the CLI PTY job |
 | `tests` | one of the above, a test under `scripts/tests/test_*.py` or in the `tests` package, or a file of the Rust TUI (`apps/cli/tui-rs/**`) | A file of the `tests` package (the CLI PTY cases and helpers included) runs units, integration, product and the CLI PTY job. Script suites named by `build.zig` keep `test:units` on every platform. Other changed script suites run by name. A Rust TUI file selects no Zig suite, `CLI PTY (Windows)` or SDK job, since none of them builds it: it selects the `TUI kernel` job and the `TUI (Rust, …)` jobs, which test it against this tree's kernel and the released one (§1), and `CLI PTY (Linux)`, whose first-start cases run it on this tree's kernel; the gate legs still run their checks, whose `scripts/lint.py` reads its scripts. |
 | `packages` | one of the above, a file of a product package in `layers.zon`, or an AgentCore SDK binding file (`sdk/python/**`, `sdk/node/**`, `sdk/rust/**`, `sdk/metask/agentcore.h`, `sdk/zig/{protocol,root,build}.zig`), when every affected package is trusted (below) | The affected packages' `test:<package>` steps in place of `test:units` (skipping the ReleaseSafe core gate and native platform modules) plus contract snapshots. `SDK bindings` runs only when `agentcore` is affected; `TUI kernel` when `agentcore` or `runner` is affected or a hand-over file changed ("The Rust TUI"); `test:integration`, `test:product` (with the CLI PTY job) and CLI `release` steps run only when `cli` is affected. |
@@ -478,9 +478,9 @@ The document checks have separate boundaries:
   and licences. `zig build release:docs:check --prefix <empty-directory>`
   additionally checks generated notices and verifies that each installed byte
   matches its source (for the changelog, the section of the declared version:
-  `## <version> — <date>`, or `## Unreleased` for `X.Y.Z-dev`), the versioned
-  changelog name is correct, and the prefix contains exactly the document
-  inventory. README, changelog, notices and
+  `## <version> — <date>`, or the empty `## Unreleased` heading for `X.Y.Z-dev`),
+  the versioned changelog name is correct, and the prefix contains exactly the
+  document inventory. README, changelog, notices and
   listed licence changes trigger this check without compiling binaries.
 - **Type changes and unknown metadata.** A file changed into a symlink, an
   unreadable source manifest or an unclassifiable protocol edit takes the

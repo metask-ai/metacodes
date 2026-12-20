@@ -313,7 +313,7 @@ when the change can affect the SDK. What is reused is the Zig cache.
 | Rule | Enforced by |
 |---|---|
 | A patch version keeps the ABI revision, so a consumer upgrades by changing only its lock | `contract.validated` refuses a ledger in which the revision moves without at least a minor (`LedgerTest.test_refusals`, `AbiBumpTest.test_the_cut_records_the_new_mapping_and_needs_migration`); `plan_cut` raises a moved revision to at least a minor |
-| A minor version may move the ABI revision and then carries migration notes | `apply_cut` refuses a moved revision without a `### Migration` entry in `sdk/CHANGELOG.md`, and the release notes print it (`AbiBumpTest.test_the_cut_records_the_new_mapping_and_needs_migration`, `NotesTest`) |
+| A minor version may move the ABI revision and then carries migration notes | `apply_cut` refuses a moved revision without a `sdk/changelog.d/*.migration.md` fragment, folds it into `### Migration` in `sdk/CHANGELOG.md`, and the release notes print it (`AbiBumpTest.test_the_cut_records_the_new_mapping_and_needs_migration`, `NotesTest`) |
 | While ABI v1 is experimental a consumer matches exactly: the bundle by SHA-256, the revision by equality | `fetch-bundle` (`LockedBundleTest`); at load time the Zig, Rust, Python and Node bindings refuse a library whose revision differs from theirs. A C or C++ consumer must call `metask_agentcore_api_v1_is_compatible` itself: nothing enforces that it does |
 | Every commit of `main` and of `release/X.Y` has a lockable bundle | `agentcore-dev.yml` (`DevelopmentWorkflowTest`) |
 | A `release/X.Y` branch takes fixes and publishes their bundles | `release_cut.py --maintenance X.Y` reopens it at the next patch `-dev` with `agentcore-dev.yml` (`MaintenanceLineTest`) |
@@ -353,12 +353,16 @@ month. The script (Python 3.9, stdlib only, tested under `scripts/tests/`):
 2. Rewrites, in one commit on branch `release/<version>`:
    - `build.zig.zon` `.version = "<version>"`, `packages/base/src/version.zig`
      `pub const semver = "<version>";`
-   - `CHANGELOG.md`: the `## Unreleased` block becomes `## <version> — <UTC
-     date>` with its `### Added/Changed/Fixed/…` subsections; an empty
-     `## Unreleased` is reinserted above it. The parser fails closed: exactly
-     one `## Unreleased` heading, at least one `- ` entry under it, no existing
-     `## <version>` heading, headings only from the Keep-a-Changelog set;
-     anything else refuses the cut with the offending line.
+   - `CHANGELOG.md`: collects `changelog.d/*.md` fragments (skipping
+     `README.md`), orders categories `Security`, `Added`, `Changed`,
+     `Deprecated`, `Removed`, `Fixed` (sorted by filename within each
+     category), writes `## <version> — <UTC date>` below an empty
+     `## Unreleased`, and removes the consumed fragments. The parser fails
+     closed: exactly one `## Unreleased` heading and it must be empty, at
+     least one valid fragment, no existing `## <version>` heading, valid
+     lowercase fragment filenames with allowed category suffixes, UTF-8 LF
+     bodies starting with `- ` and no heading lines, no symlinks or
+     subdirectories; anything else refuses the cut.
    - `evals/plugin-v1/protocol.json` implementation fingerprint via
      `python3 scripts/eval/plugin_release_gate.py
      --refresh-implementation-fingerprint` (last, as always).
@@ -382,7 +386,8 @@ scripts/release_cut.py --agentcore [--level ...] [--dry-run]` refuses unless
 `sdk/VERSION` carries `-dev` and AgentCore's inputs changed since its latest
 release, then rewrites `sdk/VERSION`, `sdk/python/pyproject.toml`,
 `sdk/python/src/metacodes/__init__.py`, `sdk/node/package.json`,
-`sdk/agentcore-releases.json` and `sdk/CHANGELOG.md` and the fingerprint on
+`sdk/agentcore-releases.json`, `sdk/CHANGELOG.md` (deleting consumed
+`sdk/changelog.d/*.md` fragments) and the fingerprint on
 branch `release/agentcore-<version>`, and opens `release(agentcore): <version>`
 with the `release` label. The main project's version files are left alone, as the
 main-project cut leaves AgentCore's alone. One release PR is in flight at a time.
@@ -628,10 +633,13 @@ Two facts must both hold:
 
 1. **Content.** The paths that differ between the merge commit's base
    (`HEAD^1`) and the merge commit are among `build.zig.zon`,
-   `packages/base/src/version.zig`, `CHANGELOG.md`, `evals/plugin-v1/protocol.json` and
-   AgentCore's generated files (`agentcore_contract.GENERATED`), and
-   regenerating those files from the base in a scratch worktree with
-   `release_cut.py`'s own functions reproduces them byte for byte: a bare
+   `packages/base/src/version.zig`, `CHANGELOG.md`, `evals/plugin-v1/protocol.json`,
+   AgentCore's generated files (`agentcore_contract.GENERATED`), and (for a cut
+   only) deletions of consumed fragments in `changelog.d/` (main cut) or
+   `sdk/changelog.d/` (AgentCore cut). Regenerating those files from the base
+   in a scratch worktree with `release_cut.py`'s own functions reproduces
+   them byte for byte, and both fragment directories match the regenerated
+   file sets and contents exactly: a bare
    version over a `-dev` base is checked as a cut (with the date in its
    heading), a `-dev` version over a bare base as a reopen, and the
    fingerprint and the ledger's input digest are recomputed, not trusted.
@@ -735,9 +743,9 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
   rule blocks the merge; re-running the cut on the same branch recomputes the
   level and rewrites the changelog section (idempotent by construction: it
   always regenerates from `<last tag>..HEAD`).
-- **CHANGELOG drift**: PR authors forget the `## Unreleased` entry. The cut
-  script's body lists every commit without a changelog line so the reviewer
-  can add them in the release PR; the doc gate does not need a new rule.
+- **CHANGELOG drift**: PR authors forget to add a `changelog.d/` fragment. The
+  cut script's body lists every commit without a changelog line so the reviewer
+  can add them before cutting; the doc gate does not need a new rule.
 - **Tag exists but build failed**: re-run `release.yml` for the tag; nothing
   is republished automatically because the draft is human-published.
 - **Fingerprint race**: the cut PR repins last; if `main` moves after, the
@@ -747,7 +755,8 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
   build through the `push: tags` trigger and the same publish rules.
 - **Draft exists / artifacts expired**: rerun rebuilds from the tag and updates
   the existing draft (§3 C).
-- **Malformed changelog**: the cut refuses with the line; nothing is pushed.
+- **Malformed changelog**: the cut refuses malformed fragments or a non-empty
+  `## Unreleased` block; nothing is pushed.
 - **The `opened` event lacks the release label** (0.2.1): `gh pr create
   --label` labels the PR after creating it, so the event payload can predate
   the label and the version state gate would refuse the release PR. `ci.yml`
@@ -786,7 +795,7 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
 | `release/LAYOUT.md` | fix "ReleaseSafe" (the executable is `ReleaseSmall`, `build.zig`), publish flow with stages A–D |
 | `README.md` | Lean kernels are not in the release unit (matches `release/LAYOUT.md`) |
 | `doc/RELEASE_RUNNER.md` | replace "Enabling the tag trigger" TODO with the stage C description |
-| `CHANGELOG.md` | keep; the `## Unreleased` block becomes a hard requirement for a cut |
+| `CHANGELOG.md`, `changelog.d/`, `sdk/changelog.d/` | keep `## Unreleased` empty between cuts; per-PR fragments live under `changelog.d/` and `sdk/changelog.d/` and are folded and deleted by `release_cut.py` |
 | `.github/workflows/agentcore-dev.yml` (new, §2b) | a development bundle for every `main` and `release/X.Y` commit, fetched back by its lock and linked |
 | `scripts/release_cut.py --maintenance` (§4) | open a `release/X.Y` maintenance line, reopened and carrying `agentcore-dev.yml` |
 | `scripts/agentcore_release.py` `lock`, `fetch-bundle` (§2b) | the lock entry; download, verify and unpack a locked bundle, then optionally link the consumer fixture |

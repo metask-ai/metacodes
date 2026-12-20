@@ -81,11 +81,65 @@ def bump_kind(base_version: str, version: str, release: Callable[[str], bool]) -
     raise NotABump(f"{base_version} -> {version} is neither a cut nor a reopen")
 
 
+def parse_name_status(raw: bytes) -> list[Tuple[str, str]]:
+    parts = raw.decode("utf-8").split("\0")
+    entries: list[Tuple[str, str]] = []
+    i = 0
+    while i < len(parts):
+        status = parts[i]
+        if not status:
+            i += 1
+            continue
+        entries.append((status, parts[i + 1]))
+        i += 2
+    return entries
+
+
+def snapshot_dir(tree: Path, rel_dir: str) -> dict[str, Tuple[bool, bytes]]:
+    directory = tree / rel_dir
+    if not directory.exists() and not directory.is_symlink():
+        return {}
+    if directory.is_symlink():
+        return {rel_dir: (True, directory.readlink().as_posix().encode("utf-8"))}
+    result: dict[str, Tuple[bool, bytes]] = {}
+    for entry in sorted(directory.rglob("*"), key=lambda p: p.as_posix()):
+        rel = entry.relative_to(tree).as_posix()
+        if entry.is_symlink():
+            result[rel] = (True, entry.readlink().as_posix().encode("utf-8"))
+        elif entry.is_file():
+            result[rel] = (False, entry.read_bytes())
+    return result
+
+
+def candidate_dir(root: Path, candidate: str, rel_dir: str) -> dict[str, Tuple[bool, bytes]]:
+    raw = git(root, "ls-tree", "-r", "-z", candidate, "--", rel_dir)
+    result: dict[str, Tuple[bool, bytes]] = {}
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        meta, _, path_bytes = item.partition(b"\t")
+        mode, _, sha = meta.decode("ascii").split(" ", 2)
+        path = path_bytes.decode("utf-8")
+        content = git(root, "cat-file", "blob", sha)
+        result[path] = (mode == "120000", content)
+    return result
+
+
+def is_any_fragment_path(path: str) -> bool:
+    return (
+        release_cut.is_fragment_path(path, release_cut.FRAGMENTS_DIR, release_cut.SUBSECTIONS)
+        or release_cut.is_fragment_path(path, agentcore_contract.SDK_FRAGMENTS_DIR, agentcore_contract.SDK_SUBSECTIONS)
+    )
+
+
 def regenerate_main(root: Path, tree: Path, candidate: str, kind: str, version: str) -> None:
     release_cut.apply_version(tree, version)
     text = release_cut.read(tree, release_cut.CHANGELOG)
     if kind == "cut":
-        text = release_cut.rewrite_changelog(text, version, changelog_date(show(root, candidate, release_cut.CHANGELOG).decode("utf-8"), version))[0]
+        fragments, consumed = release_cut.collect_fragments(tree, release_cut.FRAGMENTS_DIR, release_cut.SUBSECTIONS)
+        date = changelog_date(show(root, candidate, release_cut.CHANGELOG).decode("utf-8"), version)
+        text = release_cut.fold_fragments(text, version, date, fragments, release_cut.CHANGELOG, release_cut.SUBSECTIONS, release_cut.FRAGMENTS_DIR)[0]
+        release_cut.remove_fragments(tree, consumed)
     else:
         text = release_cut.ensure_unreleased(text)
     release_cut.write(tree, release_cut.CHANGELOG, text)
@@ -107,10 +161,15 @@ def verify_bump(
     """(kind, version) when `candidate` is exactly the cut or the reopen that
     release_cut generates from `base`, for the main project or for AgentCore;
     NotABump with the reason otherwise."""
-    changed = [p for p in git(root, "diff", "--name-only", "--no-renames", base, candidate).decode("utf-8").splitlines() if p]
+    name_status = parse_name_status(git(root, "diff", "--name-status", "--no-renames", "-z", base, candidate))
+    changed = [p for _, p in name_status]
     if not changed:
         raise NotABump("the candidate changes nothing against the base")
-    extra = sorted(set(changed) - set(GENERATED))
+    extra = sorted(
+        path
+        for status, path in name_status
+        if path not in GENERATED and not (status == "D" and is_any_fragment_path(path))
+    )
     if extra:
         shown = ", ".join(extra[:5]) + (f" and {len(extra) - 5} more" if len(extra) > 5 else "")
         raise NotABump(f"it changes files release_cut does not generate: {shown}")
@@ -123,13 +182,23 @@ def verify_bump(
         version = zon_version(show(root, candidate, release_cut.ZON).decode("utf-8"))
         kind = bump_kind(base_version, version, lambda v: release_cut.TAG_RE.match(v) is not None)
         regenerate = regenerate_main
+        allowed_frag_dir = release_cut.FRAGMENTS_DIR if kind == "cut" else None
+        allowed_subsections = release_cut.SUBSECTIONS
         label = version
     else:
         base_version = show(root, base, agentcore_contract.SDK_VERSION).decode("utf-8").strip()
         version = show(root, candidate, agentcore_contract.SDK_VERSION).decode("utf-8").strip()
         kind = bump_kind(base_version, version, lambda v: agentcore_contract.BARE_RE.match(v) is not None)
         regenerate = regenerate_agentcore
+        allowed_frag_dir = agentcore_contract.SDK_FRAGMENTS_DIR if kind == "cut" else None
+        allowed_subsections = agentcore_contract.SDK_SUBSECTIONS
         label = f"AgentCore {version}"
+
+    for status, path in name_status:
+        if path in GENERATED:
+            continue
+        if allowed_frag_dir is None or status != "D" or not release_cut.is_fragment_path(path, allowed_frag_dir, allowed_subsections):
+            raise NotABump(f"it changes files release_cut does not generate: {path}")
 
     with tempfile.TemporaryDirectory() as scratch:
         tree = Path(scratch) / "base"
@@ -140,6 +209,9 @@ def verify_bump(
                 repin(tree)
             except release_cut.CutError as exc:
                 raise NotABump(f"release_cut cannot generate it from the base: {exc}") from None
+            for frag_dir in (release_cut.FRAGMENTS_DIR, agentcore_contract.SDK_FRAGMENTS_DIR):
+                if snapshot_dir(tree, frag_dir) != candidate_dir(root, candidate, frag_dir):
+                    raise NotABump(f"{frag_dir}/ differs from what release_cut generates from the base")
             for rel in GENERATED:
                 if (tree / rel).read_bytes() != show(root, candidate, rel):
                     raise NotABump(f"{rel} differs from what release_cut generates from the base")

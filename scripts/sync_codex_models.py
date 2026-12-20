@@ -221,7 +221,7 @@ def format_issue_body(
             "```sh",
             "python3 scripts/sync_codex_models.py",
             "```",
-            "Then update any affected contract snapshots (`tests/contract/*/check-providers-empty.txt`) and `CHANGELOG.md`, run the PR gate, and open a PR.",
+            "Then update any affected contract snapshots (`tests/contract/*/check-providers-empty.txt`) and add a `changelog.d/` fragment, run the PR gate, and open a PR.",
         ]
     )
     return "\n".join(body) + "\n"
