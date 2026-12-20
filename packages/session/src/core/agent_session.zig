@@ -2276,7 +2276,9 @@ pub const AgentSession = struct {
         overrides.prompt_cache_key = sent.prompt_cache_key;
         overrides.parallel_tool_calls = sent.parallel_tool_calls;
         overrides.response_format = sent.response_format;
-        provider.setRequestOverrides(overrides) catch {};
+        provider.setRequestOverrides(overrides) catch |err| switch (err) {
+            error.OverridesUnsupportedProvider => {},
+        };
     }
 
     /// The route a provider is built for. Every byte slice is borrowed and
@@ -3502,6 +3504,33 @@ pub const AgentSession = struct {
     pub fn setRunPolicy(self: *AgentSession, policy: run_policy_mod.RunPolicy) RunPolicyMutationError!void {
         var next = try run_policy_mod.Owned.initCopy(self.allocator, policy);
         errdefer next.deinit();
+
+        self.mutex.lock();
+        switch (self.state) {
+            .idle => {},
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
+                self.mutex.unlock();
+                return error.SessionBusy;
+            },
+            .poisoned, .destroying => {
+                self.mutex.unlock();
+                return error.InvalidSessionState;
+            },
+        }
+        const overrides_changed = !next.policy.request_overrides.eql(self.request_overrides);
+        const max_tokens_changed = next.policy.request_overrides.max_tokens != self.request_overrides.max_tokens;
+        if (overrides_changed and self.in_flight_provider_cancels != 0) {
+            self.mutex.unlock();
+            return error.SessionBusy;
+        }
+        self.state = .mutating;
+        self.mutex.unlock();
+        errdefer self.cancelMutation();
+
+        if (self.agent_jobs) |*registry| {
+            if ((max_tokens_changed or overrides_changed) and registry.isClosing()) return error.InvalidSessionState;
+        }
+
         const reused = next.policy.rsi and self.rsi_policy != null and
             std.mem.eql(u8, self.run_policy.policy.rsi_policy orelse "", next.policy.rsi_policy.?);
         const loaded: ?*rsi_mod.Loaded = if (next.policy.rsi and !reused) blk: {
@@ -3519,10 +3548,8 @@ pub const AgentSession = struct {
         };
         var wanted = next.policy.request_overrides;
         wanted.prompt_cache_key = try self.keepCacheKey(wanted.prompt_cache_key);
-        const max_tokens_changed = wanted.max_tokens != self.request_overrides.max_tokens;
-        const overrides_changed = !wanted.eql(self.request_overrides);
         var replacement: ?provider_factory.OwnedProvider = null;
-        defer if (replacement) |*unused| unused.deinit();
+        errdefer if (replacement) |*unused| unused.deinit();
         if (overrides_changed) {
             replacement = buildProvider(self.allocator, self.currentProviderSpec(), .{
                 .purpose = .session,
@@ -3534,12 +3561,30 @@ pub const AgentSession = struct {
                 else => |other| other,
             };
         }
-        try self.commitRunPolicy(&next, policy, loaded, reused, wanted, &replacement);
+        const tiers = if (next.policy.model_tiers) |table| try self.keepTiers(table) else null;
+        if (loaded != null) try self.rsi_policies.ensureUnusedCapacity(self.allocator, 1);
+
         if (self.agent_jobs) |*registry| {
-            if (max_tokens_changed)
-                registry.setLimits(limitsFor(wanted, &self.runtime.model_context, if (self.model_catalog) |*catalog| catalog else null)) catch {};
-            if (overrides_changed) registry.setRequestOverrides(providerOverrides(wanted)) catch {};
+            if (max_tokens_changed or overrides_changed) {
+                registry.setLimitsAndOverrides(
+                    if (max_tokens_changed)
+                        limitsFor(wanted, &self.runtime.model_context, if (self.model_catalog) |*catalog| catalog else null)
+                    else
+                        null,
+                    if (overrides_changed) providerOverrides(wanted) else null,
+                ) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.RegistryClosed => error.InvalidSessionState,
+                };
+            }
         }
+
+        var previous_provider = self.commitRunPolicy(&next, policy, loaded, reused, tiers, wanted, replacement);
+        if (previous_provider) |*old| old.deinit();
+        self.mutex.lock();
+        std.debug.assert(self.state == .mutating);
+        self.state = .idle;
+        self.mutex.unlock();
     }
 
     fn commitRunPolicy(
@@ -3548,31 +3593,28 @@ pub const AgentSession = struct {
         policy: run_policy_mod.RunPolicy,
         loaded: ?*rsi_mod.Loaded,
         reused: bool,
+        tiers: ?*const model_tiers_mod.ProviderTiers,
         wanted: run_policy_mod.RequestOverrides,
-        replacement: *?provider_factory.OwnedProvider,
-    ) RunPolicyMutationError!void {
+        replacement: ?provider_factory.OwnedProvider,
+    ) ?provider_factory.OwnedProvider {
         self.mutex.lock();
         defer self.mutex.unlock();
-        switch (self.state) {
-            .idle => {},
-            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => return error.SessionBusy,
-            .poisoned, .destroying => return error.InvalidSessionState,
-        }
-        if (replacement.* != null and self.in_flight_provider_cancels != 0) return error.SessionBusy;
-        const tiers = if (next.policy.model_tiers) |table| try self.keepTiers(table) else null;
-        if (loaded) |kept| try self.rsi_policies.append(self.allocator, kept);
+        std.debug.assert(self.state == .mutating);
+        if (loaded) |kept| self.rsi_policies.appendAssumeCapacity(kept);
         const instructions_changed = self.run_policy.policy.project_instructions != policy.project_instructions or
             self.run_policy.policy.session_start_date != policy.session_start_date;
         self.run_policy.deinit();
         self.run_policy = next.*;
         self.model_tiers = tiers;
         self.request_overrides = wanted;
-        if (replacement.*) |rebuilt| {
-            replacement.* = self.provider;
+        var previous: ?provider_factory.OwnedProvider = null;
+        if (replacement) |rebuilt| {
+            previous = self.provider;
             self.provider = rebuilt;
         }
         if (!reused) self.rsi_policy = if (loaded) |kept| &kept.parsed.value else null;
         if (instructions_changed) self.resetFirstUserContext();
+        return previous;
     }
 
     fn keepCacheKey(self: *AgentSession, key: ?[]const u8) error{OutOfMemory}!?[]const u8 {
@@ -5715,6 +5757,96 @@ test "request overrides outlive the run policy that named them, and a Task sub-a
     try std.testing.expect(session.provider.provider().requestOverrides().prompt_cache_key == null);
     try std.testing.expectEqual(@as(?u32, null), session.agent_jobs.?.limits.?.max_tokens_override);
     try std.testing.expect(session.agent_jobs.?.request_overrides.isEmpty());
+}
+
+test "#1570 setRunPolicy surfaces registry OOM and closed errors without mutating session or registry" {
+    const a = std.testing.allocator;
+    const runtime = try AgentRuntime.create(a, .{ .builtin_tools = &.{ "Read", "Task" } });
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer a.free(cwd);
+    const session = try runtime.createSession(.{
+        .provider_kind = .openai,
+        .api_key = "test-key",
+        .model = "kimi-k2",
+        .permission_mode = .default,
+        .workspace = .{ .root = cwd },
+        .allowed_tools = &.{ "Read", "Task" },
+    });
+    defer session.destroy() catch unreachable;
+
+    var catalog = @import("metacodes-ai").api.catalog.Catalog.init(a);
+    try catalog.loadFromModelsListJson("{\"data\":[{\"id\":\"kimi-k2\",\"max_tokens\":4096,\"max_input_tokens\":65536}]}");
+    try session.setModelCatalog(catalog);
+
+    try session.setRunPolicy(.{
+        .cost_budget_usd = 2,
+        .request_overrides = .{ .temperature = 0.25, .prompt_cache_key = "cache-old", .max_tokens = 500 },
+    });
+
+    const registry = &session.agent_jobs.?;
+    const saved_override_child = registry.override_strings.child_allocator;
+    var failing_overrides = std.testing.FailingAllocator.init(saved_override_child, .{ .fail_index = 0, .resize_fail_index = 0 });
+    registry.override_strings.child_allocator = failing_overrides.allocator();
+    defer registry.override_strings.child_allocator = saved_override_child;
+    const huge_key = "k" ** 8192;
+    try std.testing.expectError(error.OutOfMemory, session.setRunPolicy(.{
+        .cost_budget_usd = 9,
+        .request_overrides = .{ .temperature = 0.9, .prompt_cache_key = huge_key, .max_tokens = 999 },
+    }));
+    registry.override_strings.child_allocator = saved_override_child;
+
+    try std.testing.expectEqual(@as(?f64, 2), session.runPolicy().cost_budget_usd);
+    try std.testing.expectEqual(@as(?u32, 500), session.request_overrides.max_tokens);
+    try std.testing.expectEqual(@as(?f32, 0.25), session.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", session.request_overrides.prompt_cache_key.?);
+    try std.testing.expectEqualStrings("cache-old", session.provider.provider().requestOverrides().prompt_cache_key.?);
+    try std.testing.expectEqual(@as(?f32, 0.25), session.provider.provider().requestOverrides().temperature);
+    try std.testing.expectEqual(@as(?u32, 500), registry.limits.?.max_tokens_override);
+    try std.testing.expectEqual(@as(?f32, 0.25), registry.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", registry.request_overrides.prompt_cache_key.?);
+    try std.testing.expect(session.state == .idle);
+
+    const saved_registry_alloc = registry.allocator;
+    var failing_limits = std.testing.FailingAllocator.init(saved_registry_alloc, .{ .fail_index = 0 });
+    registry.allocator = failing_limits.allocator();
+    defer registry.allocator = saved_registry_alloc;
+    try std.testing.expectError(error.OutOfMemory, session.setRunPolicy(.{
+        .cost_budget_usd = 9,
+        .request_overrides = .{ .temperature = 0.8, .prompt_cache_key = "cache-new", .max_tokens = 888 },
+    }));
+    registry.allocator = saved_registry_alloc;
+
+    try std.testing.expectEqual(@as(?f64, 2), session.runPolicy().cost_budget_usd);
+    try std.testing.expectEqual(@as(?u32, 500), session.request_overrides.max_tokens);
+    try std.testing.expectEqual(@as(?f32, 0.25), session.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", session.request_overrides.prompt_cache_key.?);
+    try std.testing.expectEqual(@as(?u32, 500), registry.limits.?.max_tokens_override);
+    try std.testing.expectEqual(@as(?f32, 0.25), registry.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", registry.request_overrides.prompt_cache_key.?);
+    try std.testing.expect(session.state == .idle);
+
+    try session.stopBackgroundWork();
+    const override_arena_before = session.override_strings.queryCapacity();
+    const tier_arena_before = session.tier_tables.queryCapacity();
+    var closed_tier = "tier-after-close".*;
+    try std.testing.expectError(error.InvalidSessionState, session.setRunPolicy(.{
+        .cost_budget_usd = 9,
+        .model_tiers = .{ .low = .{ .model = &closed_tier } },
+        .request_overrides = .{ .temperature = 0.8, .prompt_cache_key = "cache-new", .max_tokens = 888 },
+    }));
+    try std.testing.expectEqual(override_arena_before, session.override_strings.queryCapacity());
+    try std.testing.expectEqual(tier_arena_before, session.tier_tables.queryCapacity());
+
+    try std.testing.expectEqual(@as(?f64, 2), session.runPolicy().cost_budget_usd);
+    try std.testing.expectEqual(@as(?u32, 500), session.request_overrides.max_tokens);
+    try std.testing.expectEqual(@as(?f32, 0.25), session.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", session.request_overrides.prompt_cache_key.?);
+    try std.testing.expectEqualStrings("cache-old", session.provider.provider().requestOverrides().prompt_cache_key.?);
+    try std.testing.expectEqual(@as(?u32, 500), registry.limits.?.max_tokens_override);
+    try std.testing.expectEqual(@as(?f32, 0.25), registry.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", registry.request_overrides.prompt_cache_key.?);
+    try std.testing.expect(session.state == .idle);
 }
 
 test "each provider the Session builds is configured as its path's row says" {

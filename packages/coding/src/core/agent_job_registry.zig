@@ -679,16 +679,14 @@ pub const AgentJobRegistry = struct {
         self.allocator.free(old);
     }
 
-    /// Publish an owned catalog snapshot. Workers never inspect App's mutable catalog.
-    pub fn setLimits(self: *AgentJobRegistry, source: @import("metacodes-ai").api.model_limits.ModelLimitsSource) !void {
-        // Clone while holding the registry lock.  The source normally borrows
-        // App's catalog, and App teardown closes this registry before freeing
-        // that catalog; keeping the lock across the clone prevents a caller
-        // racing close from reading the borrowed catalog after teardown starts.
+    pub fn isClosing(self: *AgentJobRegistry) bool {
         self.listLock();
         defer self.listUnlock();
-        if (self.closing) return error.RegistryClosed;
-        try self.installLimits(source);
+        return self.closing;
+    }
+
+    pub fn setLimits(self: *AgentJobRegistry, source: @import("metacodes-ai").api.model_limits.ModelLimitsSource) !void {
+        return self.setLimitsAndOverrides(source, null);
     }
 
     fn installLimits(self: *AgentJobRegistry, source: @import("metacodes-ai").api.model_limits.ModelLimitsSource) error{OutOfMemory}!void {
@@ -700,10 +698,41 @@ pub const AgentJobRegistry = struct {
     }
 
     pub fn setRequestOverrides(self: *AgentJobRegistry, overrides: RequestOverrides) error{ OutOfMemory, RegistryClosed }!void {
+        return self.setLimitsAndOverrides(null, overrides);
+    }
+
+    pub fn setLimitsAndOverrides(
+        self: *AgentJobRegistry,
+        limits_source: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource,
+        overrides_update: ?RequestOverrides,
+    ) error{ OutOfMemory, RegistryClosed }!void {
+        if (limits_source == null and overrides_update == null) return;
         self.listLock();
         defer self.listUnlock();
         if (self.closing) return error.RegistryClosed;
-        try self.installRequestOverrides(overrides);
+
+        var next_snapshot: ?@import("metacodes-ai").api.catalog.Catalog = if (limits_source) |source|
+            if (source.catalog) |catalog| try catalog.clone(self.allocator) else null
+        else
+            null;
+        errdefer if (next_snapshot) |*snapshot| snapshot.deinit();
+
+        const next_overrides: ?RequestOverrides = if (overrides_update) |overrides| blk: {
+            var inherited = overrides;
+            inherited.response_format = null;
+            break :blk try cloneOverrides(self.override_strings.allocator(), inherited);
+        } else null;
+
+        if (limits_source) |source| {
+            if (self.catalog_snapshot) |*old| old.deinit();
+            self.catalog_snapshot = next_snapshot;
+            next_snapshot = null;
+            self.limits = source;
+            self.limits.?.catalog = null;
+        }
+        if (next_overrides) |overrides| {
+            self.request_overrides = overrides;
+        }
     }
 
     fn installRequestOverrides(self: *AgentJobRegistry, overrides: RequestOverrides) error{OutOfMemory}!void {
@@ -2471,6 +2500,67 @@ test "AgentJobRegistry builds foreground and background providers from one route
     var cleared = try regs[1].makeProvider();
     defer cleared.deinit();
     try std.testing.expect(cleared.provider().requestOverrides().isEmpty());
+}
+
+test "#1570 setLimitsAndOverrides leaves limits and overrides unchanged on OOM and RegistryClosed" {
+    const a = std.testing.allocator;
+    var initial_catalog = @import("metacodes-ai").api.catalog.Catalog.init(a);
+    defer initial_catalog.deinit();
+    try initial_catalog.loadFromModelsListJson("{\"data\":[{\"id\":\"m1\",\"max_tokens\":400,\"max_input_tokens\":50000}]}");
+    var next_catalog = @import("metacodes-ai").api.catalog.Catalog.init(a);
+    defer next_catalog.deinit();
+    try next_catalog.loadFromModelsListJson("{\"data\":[{\"id\":\"m1\",\"max_tokens\":900,\"max_input_tokens\":80000}]}");
+
+    var reg = try AgentJobRegistry.init(a, "test-key", null, "m1", .openai);
+    defer reg.deinit();
+    try reg.setLimitsAndOverrides(
+        .{ .catalog = &initial_catalog, .max_tokens_override = 400 },
+        .{ .temperature = 0.25, .prompt_cache_key = "cache-old" },
+    );
+
+    const saved_override_child = reg.override_strings.child_allocator;
+    var failing_overrides = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    reg.override_strings.child_allocator = failing_overrides.allocator();
+    defer reg.override_strings.child_allocator = saved_override_child;
+    const huge_key = "k" ** 8192;
+    try std.testing.expectError(error.OutOfMemory, reg.setLimitsAndOverrides(
+        .{ .catalog = &next_catalog, .max_tokens_override = 900 },
+        .{ .temperature = 0.9, .prompt_cache_key = huge_key },
+    ));
+    reg.override_strings.child_allocator = saved_override_child;
+
+    try std.testing.expectEqual(@as(?u32, 400), reg.limits.?.max_tokens_override);
+    try std.testing.expectEqual(@as(?f32, 0.25), reg.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", reg.request_overrides.prompt_cache_key.?);
+    try std.testing.expectEqual(@as(u32, 400), reg.catalog_snapshot.?.maxTokensFor("m1", null));
+    try std.testing.expectEqual(@as(u32, 50000), reg.catalog_snapshot.?.maxInputTokensFor("m1"));
+    var probe = try reg.makeProvider();
+    defer probe.deinit();
+    try std.testing.expectEqual(@as(?f32, 0.25), probe.provider().requestOverrides().temperature);
+    try std.testing.expectEqualStrings("cache-old", probe.provider().requestOverrides().prompt_cache_key.?);
+
+    const saved_alloc = reg.allocator;
+    var failing_catalog = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    reg.allocator = failing_catalog.allocator();
+    defer reg.allocator = saved_alloc;
+    try std.testing.expectError(error.OutOfMemory, reg.setLimitsAndOverrides(
+        .{ .catalog = &next_catalog, .max_tokens_override = 900 },
+        .{ .temperature = 0.9, .prompt_cache_key = "cache-new" },
+    ));
+    reg.allocator = saved_alloc;
+
+    try std.testing.expectEqual(@as(?u32, 400), reg.limits.?.max_tokens_override);
+    try std.testing.expectEqual(@as(?f32, 0.25), reg.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", reg.request_overrides.prompt_cache_key.?);
+
+    _ = reg.beginClosing();
+    try std.testing.expectError(error.RegistryClosed, reg.setLimitsAndOverrides(
+        .{ .catalog = &next_catalog, .max_tokens_override = 900 },
+        .{ .temperature = 0.9, .prompt_cache_key = "cache-new" },
+    ));
+    try std.testing.expectEqual(@as(?u32, 400), reg.limits.?.max_tokens_override);
+    try std.testing.expectEqual(@as(?f32, 0.25), reg.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", reg.request_overrides.prompt_cache_key.?);
 }
 
 test "a child provider keeps its route after setRoute and setModel free the registry's copies" {
