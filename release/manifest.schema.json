@@ -70,8 +70,8 @@
     },
     "components": {
       "type": "array",
-      "minItems": 6,
-      "maxItems": 7,
+      "minItems": 5,
+      "maxItems": 6,
       "items": {
         "type": "object",
         "additionalProperties": false,
