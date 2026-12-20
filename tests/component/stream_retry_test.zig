@@ -612,6 +612,7 @@ test "L2 #1568 guard: agent_loop asks request_gate once across a connect retry" 
 
     const CountingGate = struct {
         asked: usize = 0,
+        last_input_bound: u64 = 0,
 
         fn gate(self: *@This()) cc.request_gate.Gate {
             return .{ .ctx = @ptrCast(self), .allows_fn = allows, .allows_request_fn = allowsRequest };
@@ -623,7 +624,9 @@ test "L2 #1568 guard: agent_loop asks request_gate once across a connect retry" 
             return true;
         }
 
-        fn allowsRequest(raw: *anyopaque, _: cc.request_gate.RequestBound) bool {
+        fn allowsRequest(raw: *anyopaque, bound: cc.request_gate.RequestBound) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last_input_bound = bound.max_input_tokens;
             return allows(raw);
         }
     };
@@ -646,4 +649,5 @@ test "L2 #1568 guard: agent_loop asks request_gate once across a connect retry" 
     try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
     try std.testing.expectEqual(@as(usize, 1), counting_gate.asked);
+    try std.testing.expect(counting_gate.last_input_bound > 0);
 }

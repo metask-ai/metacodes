@@ -4594,9 +4594,10 @@ root-Run policy; model-tool children retain their existing defaults.
 `on_request(ctx, run_context, request_bound)` runs once before each semantic
 provider request at the existing Gate's boundary (including compaction, context
 recovery and same-turn re-issues that restart the request, such as
-rejected-image, mid-stream, overload and stream-turn retries). A Run request's
-connection retries, its replay after a token refresh, and its resend after
-dropping `cache_control` do not ask the gate again.
+rejected-image, mid-stream (including overload) and stream-turn retries). A Run
+request's connection retries (including connect-phase HTTP 503/529 retries),
+its replay after a token refresh, and its resend after dropping
+`cache_control` do not ask the gate again.
 `RequestBoundV1` is 24 bytes: size, zero reserved word, then the two u64 token
 bounds (`max_input_tokens`, `max_output_tokens`). These are the serializer's
 reservation and model output ceiling, rather than actual usage. Inputs are
