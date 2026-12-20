@@ -211,7 +211,7 @@ class WorkBuddyPaidLaunchGateL2Test(unittest.TestCase):
             )
             self.assertEqual(
                 observed["project_control"]["kernel"]["relative_path"],
-                "libexec/metacodes-project-kernel",
+                "libexec/metacodes-lean-kernel",
             )
             self.assertEqual(
                 observed["project_control"]["rules"]["relative_path"],
@@ -2355,7 +2355,7 @@ with urllib.request.urlopen(
                 b"metacodes-project-identity-v1\x00/workspace"
             ).hexdigest()
             rules_relative = "share/metacodes/workbuddy-w05/project-rules"
-            kernel_relative = "libexec/metacodes-project-kernel"
+            kernel_relative = "libexec/metacodes-lean-kernel"
             resolved = {
                 "selected_tasks": ["code-task-a"],
                 "model_connection": "local_proxy",
@@ -2372,7 +2372,7 @@ with urllib.request.urlopen(
                         "METACODES_PROJECT_RULES_SOURCE": (
                             "/opt/metacodes/" + rules_relative
                         ),
-                        "METACODES_PROJECT_KERNEL_PATH": (
+                        "METACODES_LEAN_KERNEL_PATH": (
                             "/opt/metacodes/" + kernel_relative
                         ),
                     },
@@ -2467,7 +2467,7 @@ with urllib.request.urlopen(
                 b"metacodes-project-identity-v1\x00/workspace"
             ).hexdigest()
             rules_relative = "share/metacodes/workbuddy-w05/project-rules"
-            kernel_relative = "libexec/metacodes-project-kernel"
+            kernel_relative = "libexec/metacodes-lean-kernel"
             manifest = {
                 "model": {"backend_model_name": "glm-5.2"},
                 "evaluation_treatment": {"project_control": "disabled"},

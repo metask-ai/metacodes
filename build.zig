@@ -16,8 +16,7 @@ pub const eval = @import("build/eval.zig");
 // 是 packages/base 包声明的依赖;主构建经 base 包取 metacodes-base、platform 和同一个 hl 模块
 // (doc/BASE_PACKAGE.md)。tree-sitter 已于 2026-07-13 整体移除。
 var g_code_mod: ?*std.Build.Module = null;
-var g_formal_kernel_sha256: ?[]const u8 = null;
-var g_project_kernel_sha256: ?[]const u8 = null;
+var g_lean_kernel_sha256: ?[]const u8 = null;
 var g_sandbox_helper_install: ?*std.Build.Step = null;
 var g_sandbox_helper_path: ?[]const u8 = null;
 fn addHl(b: *std.Build, mod: *std.Build.Module) void {
@@ -69,8 +68,7 @@ fn addProjectHarnessOptions(b: *std.Build, mod: *std.Build.Module, evaluation_sh
     if (slot.* == null) {
         const project_harness_options = b.addOptions();
         project_harness_options.addOption(bool, "evaluation_shadow", evaluation_shadow);
-        project_harness_options.addOption(?[]const u8, "formal_kernel_expected_sha256", g_formal_kernel_sha256);
-        project_harness_options.addOption(?[]const u8, "project_kernel_expected_sha256", g_project_kernel_sha256);
+        project_harness_options.addOption(?[]const u8, "lean_kernel_expected_sha256", g_lean_kernel_sha256);
         slot.* = project_harness_options.createModule();
     }
     mod.addImport("project_harness_build_options", slot.*.?);
@@ -522,8 +520,7 @@ fn buildInfoOptions(
     else
         null;
     options.addOption(?[]const u8, "tinykgd_expected_sha256", daemon_pin);
-    options.addOption(?[]const u8, "formal_kernel_expected_sha256", g_formal_kernel_sha256);
-    options.addOption(?[]const u8, "project_kernel_expected_sha256", g_project_kernel_sha256);
+    options.addOption(?[]const u8, "lean_kernel_expected_sha256", g_lean_kernel_sha256);
     return options;
 }
 
@@ -776,26 +773,21 @@ const StagedLeanKernel = struct {
 };
 
 pub const StagedLeanKernelArtifacts = struct {
-    formal_bin: std.Build.LazyPath,
-    formal_provenance: std.Build.LazyPath,
-    formal_receipt: std.Build.LazyPath,
-    project_bin: std.Build.LazyPath,
-    project_provenance: std.Build.LazyPath,
+    bin: std.Build.LazyPath,
+    provenance: std.Build.LazyPath,
+    receipt: std.Build.LazyPath,
 };
 
 pub const StagedLeanKernels = struct {
-    formal: ?StagedLeanKernel = null,
-    project: ?StagedLeanKernel = null,
+    kernel: ?StagedLeanKernel = null,
     artifacts: ?StagedLeanKernelArtifacts = null,
     unavailable_reason: ?[]const u8 = null,
 };
 
 pub fn wireLeanKernelTestInputs(run: *std.Build.Step.Run, staged: StagedLeanKernels) void {
-    for ([_]?StagedLeanKernel{ staged.formal, staged.project }) |maybe| {
-        const kernel = maybe orelse continue;
-        run.step.dependOn(kernel.install_step);
-        run.setEnvironmentVariable(kernel.path_variable, kernel.installed_path);
-    }
+    const kernel = staged.kernel orelse return;
+    run.step.dependOn(kernel.install_step);
+    run.setEnvironmentVariable(kernel.path_variable, kernel.installed_path);
 }
 
 /// The `lake` the kernel scripts run: `$LAKE`, else PATH, else elan's default
@@ -946,15 +938,10 @@ fn stageLeanKernels(
         // staged kernel inherits the failure instead of skipping.
         const env = &b.graph.environ_map;
         return .{
-            .formal = if (env.get("METACODES_TEST_FORMAL_KERNEL_PATH") != null) null else .{
+            .kernel = if (env.get("METACODES_TEST_LEAN_KERNEL_PATH") != null) null else .{
                 .install_step = fail,
                 .installed_path = "",
-                .path_variable = "METACODES_TEST_FORMAL_KERNEL_PATH",
-            },
-            .project = if (env.get("METACODES_TEST_PROJECT_KERNEL_PATH") != null) null else .{
-                .install_step = fail,
-                .installed_path = "",
-                .path_variable = "METACODES_TEST_PROJECT_KERNEL_PATH",
+                .path_variable = "METACODES_TEST_LEAN_KERNEL_PATH",
             },
             .unavailable_reason = reason,
         };
@@ -962,54 +949,33 @@ fn stageLeanKernels(
     const lake = findLake(b).?;
     const bash = findBash(b).?;
     const dir: std.Build.InstallDir = .{ .custom = "libexec/metacodes" };
-    // The executable resolves `<prefix>/libexec/metacodes/<kernel>[.exe]`
-    // (packages/base/src/util/toolchain.zig); the scripts run under Git Bash on Windows.
     const exe_suffix = if (target.result.os.tag == .windows) ".exe" else "";
-    const formal_name = b.fmt("metacodes-formal-kernel{s}", .{exe_suffix});
-    const project_name = b.fmt("metacodes-project-kernel{s}", .{exe_suffix});
+    const kernel_name = b.fmt("metacodes-lean-kernel{s}", .{exe_suffix});
 
-    const formal = addKernelScript(b, bash, "build formal kernel", "lean-formal-kernel", "scripts/build-formal-kernel.sh", lake);
-    const formal_bin = formal.addOutputFileArg(formal_name);
-    const formal_provenance = formal.addOutputFileArg(b.fmt("{s}.provenance.json", .{formal_name}));
-    const formal_receipt = formal.addOutputFileArg(b.fmt("{s}.build-receipt.json", .{formal_name}));
-    addLeanSourceInputs(b, formal);
+    const kernel = addKernelScript(b, bash, "build lean kernel", "lean-kernel", "scripts/build-lean-kernel.sh", lake);
+    const kernel_bin = kernel.addOutputFileArg(kernel_name);
+    const kernel_provenance = kernel.addOutputFileArg(b.fmt("{s}.provenance.json", .{kernel_name}));
+    const kernel_receipt = kernel.addOutputFileArg(b.fmt("{s}.build-receipt.json", .{kernel_name}));
+    addLeanSourceInputs(b, kernel);
 
-    const project = addKernelScript(b, bash, "build project kernel", "lean-project-kernel", "scripts/build-project-harness-kernel.sh", lake);
-    const project_bin = project.addOutputFileArg(project_name);
-    const project_provenance = project.addOutputFileArg(b.fmt("{s}.provenance.json", .{project_name}));
-    addLeanSourceInputs(b, project);
-    // Both scripts drive Lake in the same control-plane/lean/.lake.
-    project.step.dependOn(&formal.step);
-
-    const install_formal = b.addInstallFileWithDir(formal_bin, dir, formal_name);
-    const install_formal_provenance = b.addInstallFileWithDir(formal_provenance, dir, b.fmt("{s}.provenance.json", .{formal_name}));
-    const install_formal_receipt = b.addInstallFileWithDir(formal_receipt, dir, b.fmt("{s}.build-receipt.json", .{formal_name}));
-    install_formal.step.dependOn(&install_formal_provenance.step);
-    install_formal.step.dependOn(&install_formal_receipt.step);
-    const install_project = b.addInstallFileWithDir(project_bin, dir, project_name);
-    const install_project_provenance = b.addInstallFileWithDir(project_provenance, dir, b.fmt("{s}.provenance.json", .{project_name}));
-    install_project.step.dependOn(&install_project_provenance.step);
-    stage_step.dependOn(&install_formal.step);
-    stage_step.dependOn(&install_project.step);
+    const install_kernel = b.addInstallFileWithDir(kernel_bin, dir, kernel_name);
+    const install_provenance = b.addInstallFileWithDir(kernel_provenance, dir, b.fmt("{s}.provenance.json", .{kernel_name}));
+    const install_receipt = b.addInstallFileWithDir(kernel_receipt, dir, b.fmt("{s}.build-receipt.json", .{kernel_name}));
+    install_kernel.step.dependOn(&install_provenance.step);
+    install_kernel.step.dependOn(&install_receipt.step);
+    stage_step.dependOn(&install_kernel.step);
 
     const env = &b.graph.environ_map;
     return .{
-        .formal = if (env.get("METACODES_TEST_FORMAL_KERNEL_PATH") != null) null else .{
-            .install_step = &install_formal.step,
-            .installed_path = b.getInstallPath(dir, formal_name),
-            .path_variable = "METACODES_TEST_FORMAL_KERNEL_PATH",
-        },
-        .project = if (env.get("METACODES_TEST_PROJECT_KERNEL_PATH") != null) null else .{
-            .install_step = &install_project.step,
-            .installed_path = b.getInstallPath(dir, project_name),
-            .path_variable = "METACODES_TEST_PROJECT_KERNEL_PATH",
+        .kernel = if (env.get("METACODES_TEST_LEAN_KERNEL_PATH") != null) null else .{
+            .install_step = &install_kernel.step,
+            .installed_path = b.getInstallPath(dir, kernel_name),
+            .path_variable = "METACODES_TEST_LEAN_KERNEL_PATH",
         },
         .artifacts = .{
-            .formal_bin = formal_bin,
-            .formal_provenance = formal_provenance,
-            .formal_receipt = formal_receipt,
-            .project_bin = project_bin,
-            .project_provenance = project_provenance,
+            .bin = kernel_bin,
+            .provenance = kernel_provenance,
+            .receipt = kernel_receipt,
         },
     };
 }
@@ -1402,12 +1368,9 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const target_was_explicit = b.user_input_options.contains("target");
     const optimize = b.standardOptimizeOption(.{});
-    g_formal_kernel_sha256 = b.option([]const u8, "formal-kernel-sha256", "SHA-256 of the adjacent formal governance kernel");
-    if (g_formal_kernel_sha256) |value| if (!isLowerSha256(value))
-        @panic("-Dformal-kernel-sha256 must be 64 lowercase hex characters");
-    g_project_kernel_sha256 = b.option([]const u8, "project-kernel-sha256", "SHA-256 of the adjacent project governance kernel");
-    if (g_project_kernel_sha256) |value| if (!isLowerSha256(value))
-        @panic("-Dproject-kernel-sha256 must be 64 lowercase hex characters");
+    g_lean_kernel_sha256 = b.option([]const u8, "lean-kernel-sha256", "SHA-256 of the adjacent Lean governance kernel");
+    if (g_lean_kernel_sha256) |value| if (!isLowerSha256(value))
+        @panic("-Dlean-kernel-sha256 must be 64 lowercase hex characters");
     // TinyKG source remains outside the Metacodes graph. Normal builds select a
     // checked-in, manifest-pinned target binary. A maintainer may override it
     // with an absolute path plus digest. Native staging validates version and a
@@ -1722,9 +1685,9 @@ pub fn build(b: *std.Build) void {
         ).step);
     }
     release_stage_step.dependOn(kernels_stage_step);
-    if (release_layout and (g_formal_kernel_sha256 == null or g_project_kernel_sha256 == null)) {
+    if (release_layout and g_lean_kernel_sha256 == null) {
         release_stage_step.dependOn(&b.addFail(
-            "release:stage pins the kernels it ships: build them first (`zig build kernels:stage --prefix <dir>`) and pass their digests, e.g. `$(python3 scripts/kernel_pins.py <dir>)`",
+            "release:stage pins the kernel it ships: build it first (`zig build kernels:stage --prefix <dir>`) and pass its digest, e.g. `$(python3 scripts/kernel_pins.py <dir>)`",
         ).step);
     }
     const target_family = b.fmt("{s}-{s}", .{ @tagName(target.result.cpu.arch), @tagName(target.result.os.tag) });
@@ -2087,8 +2050,7 @@ pub fn build(b: *std.Build) void {
         .tinykgd = staged_tinykgd,
         .lean_kernels_mode = lean_kernels_mode,
         .lean_kernels = staged_lean_kernels,
-        .formal_kernel_sha256 = g_formal_kernel_sha256,
-        .project_kernel_sha256 = g_project_kernel_sha256,
+        .lean_kernel_sha256 = g_lean_kernel_sha256,
     });
     const agentcore_manifest_types_mod = agentcore_outputs.agentcore_manifest_types_mod;
     const agentcore_abi_test_mod = agentcore_outputs.agentcore_abi_test_mod;
@@ -2194,7 +2156,7 @@ pub fn build(b: *std.Build) void {
     // default aggregate so routine CI health does not pay Lean-build latency.
     const project_harness_kernel_cmd = b.addSystemCommand(&.{
         "bash",
-        "scripts/build-project-harness-kernel.sh",
+        "scripts/build-lean-kernel.sh",
     });
     const project_harness_python = if (@import("builtin").os.tag == .windows) "python" else "python3";
     const project_harness_binary_boundary_cmd = b.addSystemCommand(&.{
@@ -2227,7 +2189,7 @@ pub fn build(b: *std.Build) void {
     project_harness_binary_boundary_cmd.addArtifactArg(project_harness_lifecycle_driver);
     project_harness_binary_boundary_cmd.addArgs(&.{
         "--kernel",
-        b.pathFromRoot("zig-out/libexec/metacodes/metacodes-project-kernel"),
+        b.pathFromRoot("zig-out/libexec/metacodes/metacodes-lean-kernel"),
         "--builder",
         b.pathFromRoot("scripts/build_project_rule.py"),
         "--output",
@@ -2247,7 +2209,7 @@ pub fn build(b: *std.Build) void {
     rule_impact_driver_l2_cmd.addArtifactArg(rule_impact_driver);
     rule_impact_driver_l2_cmd.addArgs(&.{
         "--kernel",
-        b.pathFromRoot("zig-out/libexec/metacodes/metacodes-project-kernel"),
+        b.pathFromRoot("zig-out/libexec/metacodes/metacodes-lean-kernel"),
     });
     rule_impact_driver_l2_cmd.step.dependOn(&project_harness_kernel_cmd.step);
     const rule_impact_driver_l2_step = b.step(

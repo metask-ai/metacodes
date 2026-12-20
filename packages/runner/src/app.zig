@@ -7693,7 +7693,7 @@ var g_terminate_requested = std.atomic.Value(bool).init(false);
 /// How long a requested termination may take before the process is ended
 /// outright. A stopped Run with project rules re-attests its bundle before it
 /// gives its lease up, and the project kernel may take up to 30 s
-/// (`METACODES_PROJECT_KERNEL_TIMEOUT_MS`); ending the process inside that
+/// (`METACODES_LEAN_KERNEL_TIMEOUT_MS`); ending the process inside that
 /// would leave the session closed. Usually the process is gone in well under
 /// a second. (Windows ends a process ~5 s after its console closes.)
 const terminate_grace_s: c_uint = 45;

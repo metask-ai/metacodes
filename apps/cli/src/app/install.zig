@@ -285,10 +285,10 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         }
         try expectDigest(arena, io, destination, file.sha256);
     }
+    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, log);
     if (!in_place) {
         try placeFile(arena, io, try std.fs.path.join(arena, &.{ source_root, "manifest.json" }), try std.fs.path.join(arena, &.{ prefix, "manifest.json" }));
     }
-    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, log);
     try detail_log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
     const kept_record = if (previous_root) |root| std.mem.eql(u8, root, recorded_root) else false;
     try detail_log.print("state root: {s}{s}\n", .{ resolved_root, if (kept_record) " (kept from the install record)" else "" });
@@ -845,79 +845,270 @@ pub fn fileDigest(io: std.Io, path: []const u8) ![64]u8 {
     return std.fmt.bytesToHex(hashing.hasher.finalResult(), .lower);
 }
 
-const RemoveDroppedOps = struct {
-    windows: bool,
-    pid: u64,
-    ctx: ?*anyopaque = null,
-    delete: *const fn (ctx: ?*anyopaque, io: std.Io, path: []const u8) anyerror!void,
-    rename: *const fn (ctx: ?*anyopaque, from: []const u8, to: []const u8) bool,
+const RemoveOps = struct {
+    ctx: *anyopaque,
+    allow_rename_aside: bool = is_windows,
+    pid: ?u64 = null,
+    delete_file: *const fn (*anyopaque, std.Io, []const u8) anyerror!void,
+    rename_aside: *const fn (*anyopaque, std.Io, []const u8, []const u8) anyerror!void,
 };
 
-fn isLockedExecutableError(err: anyerror) bool {
-    return switch (err) {
-        error.AccessDenied, error.PermissionDenied, error.InUse, error.FileBusy => true,
-        else => false,
-    };
+fn defaultDeleteFile(_: *anyopaque, io: std.Io, path: []const u8) anyerror!void {
+    try std.Io.Dir.cwd().deleteFile(io, path);
+}
+
+fn defaultRenameAside(_: *anyopaque, io: std.Io, from: []const u8, to: []const u8) anyerror!void {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.rename(from, cwd, to, io);
 }
 
 fn isDroppedExecutable(path: []const u8) bool {
     return std.ascii.endsWithIgnoreCase(path, ".exe");
 }
 
-fn defaultDeleteFile(_: ?*anyopaque, io: std.Io, path: []const u8) anyerror!void {
-    try std.Io.Dir.cwd().deleteFile(io, path);
-}
-
-fn defaultRenameReplace(ctx: ?*anyopaque, from: []const u8, to: []const u8) bool {
-    const arena: *std.mem.Allocator = @ptrCast(@alignCast(ctx.?));
-    const from_z = arena.dupeZ(u8, from) catch return false;
-    const to_z = arena.dupeZ(u8, to) catch return false;
-    return @import("platform").fs.renameReplace(from_z.ptr, to_z.ptr) == 0;
-}
-
-/// Files the replaced unit listed and this one does not: a renamed or dropped
-/// asset must not linger beside the new executable. Only manifest paths, each
-/// held inside the prefix, are ever removed.
-fn removeDropped(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, old: UnitManifest, new: UnitManifest, log: *std.Io.Writer) !void {
-    var arena_ptr = arena;
-    const ops: RemoveDroppedOps = .{
-        .windows = is_windows,
-        .pid = @intCast(@import("platform").process.currentPid()),
-        .ctx = @ptrCast(&arena_ptr),
-        .delete = defaultDeleteFile,
-        .rename = defaultRenameReplace,
+fn isLockError(err: anyerror) bool {
+    return switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.InUse, error.FileBusy => true,
+        else => false,
     };
-    return removeDroppedWith(arena, io, prefix, old, new, log, ops);
 }
 
-fn removeDroppedWith(
+fn removeDroppedWithOps(
     arena: std.mem.Allocator,
     io: std.Io,
     prefix: []const u8,
     old: UnitManifest,
     new: UnitManifest,
     log: *std.Io.Writer,
-    ops: RemoveDroppedOps,
+    ops: RemoveOps,
 ) !void {
+    const pid = ops.pid orelse @as(u64, @intCast(@import("platform").process.currentPid()));
     outer: for (old.files) |file| {
         checkRelative(file.path) catch continue;
         for (new.files) |kept| if (std.mem.eql(u8, kept.path, file.path)) continue :outer;
         const path = try std.fs.path.join(arena, &.{ prefix, file.path });
-        ops.delete(ops.ctx, io, path) catch |err| switch (err) {
+        ops.delete_file(ops.ctx, io, path) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => {
-                if (ops.windows and isDroppedExecutable(file.path) and isLockedExecutableError(err)) {
-                    const aside = try std.fmt.allocPrint(arena, "{s}.{d}.old", .{ path, ops.pid });
-                    if (ops.rename(ops.ctx, path, aside)) {
-                        try log.print("moved {s} aside to {s}.{d}.old (in use; will be removed on the next update)\n", .{ file.path, file.path, ops.pid });
-                        continue;
+                if (ops.allow_rename_aside and isDroppedExecutable(file.path) and isLockError(err)) {
+                    var renamed = false;
+                    var last_err: anyerror = err;
+                    for (0..65) |attempt| {
+                        const aside = if (attempt == 0)
+                            try std.fmt.allocPrint(arena, "{s}.{d}.old", .{ path, pid })
+                        else
+                            try std.fmt.allocPrint(arena, "{s}.{d}.{d}.old", .{ path, pid, attempt });
+                        ops.rename_aside(ops.ctx, io, path, aside) catch |rename_err| {
+                            last_err = rename_err;
+                            if (rename_err == error.PathAlreadyExists or isLockError(rename_err)) continue;
+                            return replaceError(err);
+                        };
+                        if (attempt == 0) {
+                            try log.print("moved {s} aside to {s}.{d}.old (in use; will be removed on the next update)\n", .{ file.path, file.path, pid });
+                        } else {
+                            try log.print("moved {s} aside to {s}.{d}.{d}.old (in use; will be removed on the next update)\n", .{ file.path, file.path, pid, attempt });
+                        }
+                        renamed = true;
+                        break;
                     }
+                    if (!renamed) return replaceError(last_err);
+                    continue;
                 }
                 return replaceError(err);
             },
         };
         try log.print("removed {s} (not part of this version)\n", .{file.path});
     }
+}
+
+fn removeDropped(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, old: UnitManifest, new: UnitManifest, log: *std.Io.Writer) !void {
+    var dummy: u8 = 0;
+    try removeDroppedWithOps(arena, io, prefix, old, new, log, .{
+        .ctx = @ptrCast(&dummy),
+        .delete_file = defaultDeleteFile,
+        .rename_aside = defaultRenameAside,
+    });
+}
+
+test "install removeDropped renames locked dropped files to .old" {
+    const State = struct {
+        deleted: usize = 0,
+        renamed: usize = 0,
+        last_to: [std.fs.max_path_bytes]u8 = undefined,
+        last_to_len: usize = 0,
+    };
+    const delete_fn = struct {
+        fn call(raw: *anyopaque, _: std.Io, _: []const u8) anyerror!void {
+            const state: *State = @ptrCast(@alignCast(raw));
+            state.deleted += 1;
+            return error.AccessDenied;
+        }
+    }.call;
+    const rename_fn = struct {
+        fn call(raw: *anyopaque, _: std.Io, _: []const u8, to: []const u8) anyerror!void {
+            const state: *State = @ptrCast(@alignCast(raw));
+            state.renamed += 1;
+            @memcpy(state.last_to[0..to.len], to);
+            state.last_to_len = to.len;
+        }
+    }.call;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var state: State = .{};
+    var log_buf: [256]u8 = undefined;
+    var log_writer: std.Io.Writer.Discarding = .init(&log_buf);
+    const old: UnitManifest = .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "0.18.0" },
+        .files = &.{
+            .{ .path = "libexec/metacodes/metacodes-formal-kernel.exe", .sha256 = "0" ** 64 },
+            .{ .path = "bin/metacodes.exe", .sha256 = "0" ** 64 },
+        },
+    };
+    const new: UnitManifest = .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "0.19.0" },
+        .files = &.{
+            .{ .path = "libexec/metacodes/metacodes-lean-kernel.exe", .sha256 = "0" ** 64 },
+            .{ .path = "bin/metacodes.exe", .sha256 = "0" ** 64 },
+        },
+    };
+    try removeDroppedWithOps(arena_state.allocator(), testing.io, "/prefix", old, new, &log_writer.writer, .{
+        .ctx = @ptrCast(&state),
+        .allow_rename_aside = true,
+        .delete_file = delete_fn,
+        .rename_aside = rename_fn,
+    });
+    try testing.expectEqual(@as(usize, 1), state.deleted);
+    try testing.expectEqual(@as(usize, 1), state.renamed);
+    try testing.expect(std.mem.endsWith(u8, state.last_to[0..state.last_to_len], ".old"));
+    try testing.expect(std.mem.indexOf(u8, state.last_to[0..state.last_to_len], "metacodes-formal-kernel.exe.") != null);
+}
+
+test "install removeDropped suffixes .old when target exists and refuses rename on posix" {
+    const State = struct {
+        renamed: usize = 0,
+        last_to: [std.fs.max_path_bytes]u8 = undefined,
+        last_to_len: usize = 0,
+    };
+    const delete_fn = struct {
+        fn call(_: *anyopaque, _: std.Io, _: []const u8) anyerror!void {
+            return error.AccessDenied;
+        }
+    }.call;
+    const rename_fn = struct {
+        fn call(raw: *anyopaque, _: std.Io, _: []const u8, to: []const u8) anyerror!void {
+            const state: *State = @ptrCast(@alignCast(raw));
+            state.renamed += 1;
+            if (state.renamed == 1) return error.PathAlreadyExists;
+            @memcpy(state.last_to[0..to.len], to);
+            state.last_to_len = to.len;
+        }
+    }.call;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const old: UnitManifest = .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "0.18.0" },
+        .files = &.{.{ .path = "libexec/metacodes/metacodes-formal-kernel.exe", .sha256 = "0" ** 64 }},
+    };
+    const new: UnitManifest = .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "0.19.0" },
+        .files = &.{.{ .path = "libexec/metacodes/metacodes-lean-kernel.exe", .sha256 = "0" ** 64 }},
+    };
+    var log_buf: [256]u8 = undefined;
+    var log_writer: std.Io.Writer.Discarding = .init(&log_buf);
+    var posix_state: State = .{};
+    try testing.expectError(error.ReplaceRefused, removeDroppedWithOps(arena_state.allocator(), testing.io, "/prefix", old, new, &log_writer.writer, .{
+        .ctx = @ptrCast(&posix_state),
+        .allow_rename_aside = false,
+        .delete_file = delete_fn,
+        .rename_aside = rename_fn,
+    }));
+    try testing.expectEqual(@as(usize, 0), posix_state.renamed);
+
+    var win_state: State = .{};
+    try removeDroppedWithOps(arena_state.allocator(), testing.io, "/prefix", old, new, &log_writer.writer, .{
+        .ctx = @ptrCast(&win_state),
+        .allow_rename_aside = true,
+        .delete_file = delete_fn,
+        .rename_aside = rename_fn,
+    });
+    try testing.expectEqual(@as(usize, 2), win_state.renamed);
+    try testing.expect(std.mem.endsWith(u8, win_state.last_to[0..win_state.last_to_len], ".1.old"));
+}
+
+test "install retry after removeDropped failure recovers to new manifest" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(a, &.{ root, "prefix" });
+    const old_unit = try std.fs.path.join(a, &.{ root, "old-unit" });
+    const new_unit = try std.fs.path.join(a, &.{ root, "new-unit" });
+    const cwd = std.Io.Dir.cwd();
+
+    const writeUnit = struct {
+        fn call(alloc: std.mem.Allocator, dir: []const u8, ver: []const u8, entries: []const struct { rel: []const u8, data: []const u8 }) !void {
+            const c = std.Io.Dir.cwd();
+            var files: std.ArrayList(FileEntry) = .empty;
+            for (entries) |e| {
+                const full = try std.fs.path.join(alloc, &.{ dir, e.rel });
+                try c.createDirPath(testing.io, std.fs.path.dirname(full).?);
+                try c.writeFile(testing.io, .{ .sub_path = full, .data = e.data });
+                var d: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(e.data, &d, .{});
+                try files.append(alloc, .{ .path = e.rel, .sha256 = try alloc.dupe(u8, &std.fmt.bytesToHex(d, .lower)) });
+            }
+            const m = try std.json.Stringify.valueAlloc(alloc, .{
+                .schema_version = 2,
+                .name = "metacodes-cli",
+                .release = .{ .version = ver, .channel = "stable" },
+                .source = .{ .commit = "0123456789ab", .dirty = false },
+                .target = .{ .id = "x86_64-linux-gnu" },
+                .files = files.items,
+            }, .{ .whitespace = .indent_2 });
+            try c.writeFile(testing.io, .{ .sub_path = try std.fs.path.join(alloc, &.{ dir, "manifest.json" }), .data = m });
+        }
+    }.call;
+
+    try writeUnit(a, old_unit, "0.18.2", &.{
+        .{ .rel = "bin/metacodes", .data = "old-bin" },
+        .{ .rel = "libexec/metacodes/metacodes-formal-kernel", .data = "old-formal" },
+    });
+    try writeUnit(a, new_unit, "0.19.0", &.{
+        .{ .rel = "bin/metacodes", .data = "new-bin" },
+        .{ .rel = "libexec/metacodes/metacodes-lean-kernel", .data = "new-kernel" },
+    });
+    var log_buf: [1024]u8 = undefined;
+    var discarding: std.Io.Writer.Discarding = .init(&log_buf);
+    _ = try run(a, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &discarding.writer);
+
+    const old_formal = try std.fs.path.join(a, &.{ prefix, "libexec", "metacodes", "metacodes-formal-kernel" });
+    try cwd.deleteFile(testing.io, old_formal);
+    try cwd.createDirPath(testing.io, try std.fs.path.join(a, &.{ old_formal, "blocker" }));
+    try testing.expectError(error.IsDir, run(a, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &discarding.writer));
+    const mid_manifest = try readUnitManifest(a, testing.io, prefix);
+    try testing.expectEqualStrings("0.18.2", mid_manifest.release.version);
+
+    try cwd.deleteTree(testing.io, old_formal);
+    try cwd.writeFile(testing.io, .{ .sub_path = old_formal, .data = "old-formal" });
+    _ = try run(a, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &discarding.writer);
+    const final_manifest = try readUnitManifest(a, testing.io, prefix);
+    try testing.expectEqualStrings("0.19.0", final_manifest.release.version);
+    try testing.expectError(error.FileNotFound, cwd.access(testing.io, old_formal, .{}));
+    const new_kernel = try std.fs.path.join(a, &.{ prefix, "libexec", "metacodes", "metacodes-lean-kernel" });
+    const kernel_bytes = try cwd.readFileAlloc(testing.io, new_kernel, a, .limited(1024));
+    try testing.expectEqualStrings("new-kernel", kernel_bytes);
 }
 
 /// The manifest of an unpacked AgentCore SDK bundle.
@@ -1330,22 +1521,33 @@ fn writeLauncher(arena: std.mem.Allocator, io: std.Io, plan: Launcher, log: *std
 
 /// The installed executable vouches for itself: every runtime asset resolves
 /// adjacent and matches, and the state root comes from this install's record.
+const lean_kernel_warning =
+    "warning: the Lean formal-verification kernel is unavailable or invalid; formal verification is disabled for this install (run 'metacodes doctor' for details, or rerun 'metacodes update' / reinstall to repair)\n";
+
 fn selfCheck(arena: std.mem.Allocator, io: std.Io, outcome: Outcome, log: *std.Io.Writer) !void {
     const process = @import("platform").process;
     const exe_z = try arena.dupeZ(u8, outcome.executable);
     const argv = [_]?[*:0]const u8{ exe_z.ptr, "doctor", "--strict", null };
-    // An empty environment on POSIX: no HOME, no METACODES_HOME, no override
-    // pair can stand in for what the install itself provides.
     const captured = process.capture(&argv, arena, .{ .timeout_ms = 120_000, .inherit_env = false }) catch |err| {
         try log.print("the installed metacodes could not run its self-check (doctor --strict): {s}\n", .{@errorName(err)});
         return error.SelfCheckFailed;
     };
-    const verdict = judgeDoctor(captured, outcome.state_root);
+    const verdict = blk: {
+        const initial = judgeDoctor(captured, outcome.state_root);
+        if (initial != .failed or captured.exit_code != 1) break :blk initial;
+        const json_argv = [_]?[*:0]const u8{ exe_z.ptr, "doctor", "--json", "--strict", null };
+        const json_captured = process.capture(&json_argv, arena, .{ .timeout_ms = 120_000, .inherit_env = false }) catch break :blk initial;
+        break :blk judgeKernelOnlyDoctorJson(arena, json_captured.exit_code, json_captured.stdout, outcome.state_root) orelse initial;
+    };
     switch (verdict) {
         .ok, .env_override => switch (outcome.detail) {
             .brief => {},
             .full => try log.writeAll("doctor: ok\n"),
             .verbose => try log.writeAll(captured.stdout),
+        },
+        .kernel_warning, .env_override_kernel_warning => {
+            if (outcome.detail == .verbose) try log.writeAll(captured.stdout);
+            try log.writeAll(lean_kernel_warning);
         },
         .failed, .wrong_root => if (outcome.detail == .brief) {
             const report = try doctorReportPath(arena);
@@ -1361,8 +1563,9 @@ fn selfCheck(arena: std.mem.Allocator, io: std.Io, outcome: Outcome, log: *std.I
         } else try writeDoctorOutput(log, captured),
     }
     switch (verdict) {
-        .ok => {},
+        .ok, .kernel_warning => {},
         .env_override => |path| try log.print("note: METACODES_HOME ({s}) overrides this install's state root while it is set\n", .{path}),
+        .env_override_kernel_warning => |path| try log.print("note: METACODES_HOME ({s}) overrides this install's state root while it is set\n", .{path}),
         .failed => return error.SelfCheckFailed,
         .wrong_root => |reported| {
             try writeWrongRoot(log, reported, outcome.state_root);
@@ -1383,9 +1586,91 @@ fn doctorReportPath(arena: std.mem.Allocator) ![]const u8 {
 const DoctorVerdict = union(enum) {
     ok,
     env_override: []const u8,
+    kernel_warning,
+    env_override_kernel_warning: []const u8,
     failed,
     wrong_root: StateRootLine,
 };
+
+const DoctorJsonCheck = struct {
+    name: []const u8,
+    resolved_path: ?[]const u8 = null,
+    sha256: ?[]const u8 = null,
+    expected_sha256: ?[]const u8 = null,
+    match: ?bool = null,
+    source: ?[]const u8 = null,
+    provenance: ?bool = null,
+};
+
+const DoctorJsonStateRoot = struct {
+    path: ?[]const u8 = null,
+    source: ?[]const u8 = null,
+    @"error": ?[]const u8 = null,
+};
+
+const DoctorJsonReport = struct {
+    checks: []const DoctorJsonCheck,
+    state_root: ?DoctorJsonStateRoot = null,
+};
+
+fn isKernelDoctorCheck(name: []const u8) bool {
+    return std.mem.eql(u8, name, "formal_kernel") or std.mem.eql(u8, name, "project_kernel");
+}
+
+fn doctorJsonCheckFailed(check: DoctorJsonCheck) bool {
+    if (check.resolved_path == null) {
+        if (check.source != null) return true;
+        const optional = isKernelDoctorCheck(check.name) or std.mem.eql(u8, check.name, "tinykgd");
+        return !optional or check.expected_sha256 != null;
+    }
+    if (check.expected_sha256 != null and check.match != true) return true;
+    if (check.match) |matched| if (!matched) return true;
+    if (check.provenance) |valid| if (!valid) return true;
+    if (isKernelDoctorCheck(check.name) and check.provenance != true) return true;
+    return false;
+}
+
+fn judgeKernelOnlyDoctorJson(arena: std.mem.Allocator, exit_code: i32, stdout: []const u8, state_root_path: []const u8) ?DoctorVerdict {
+    if (exit_code != 1) return null;
+    const parsed = std.json.parseFromSlice(DoctorJsonReport, arena, stdout, .{ .ignore_unknown_fields = true }) catch return null;
+    const state = parsed.value.state_root orelse return null;
+    if (state.@"error" != null) return null;
+    const root_path = state.path orelse return null;
+    const root_source = state.source orelse return null;
+    const env_override_path: ?[]const u8 = if (std.mem.eql(u8, root_source, "install") and std.mem.eql(u8, root_path, state_root_path))
+        null
+    else if (is_windows and std.mem.eql(u8, root_source, "env"))
+        root_path
+    else
+        return null;
+    if (parsed.value.checks.len != 5) return null;
+    var seen = [_]bool{false} ** 5;
+    var kernel_failed = false;
+    for (parsed.value.checks) |check| {
+        const slot: usize = if (std.mem.eql(u8, check.name, "ripgrep"))
+            0
+        else if (std.mem.eql(u8, check.name, "tinykg"))
+            1
+        else if (std.mem.eql(u8, check.name, "formal_kernel"))
+            2
+        else if (std.mem.eql(u8, check.name, "project_kernel"))
+            3
+        else if (std.mem.eql(u8, check.name, "tinykgd"))
+            4
+        else
+            return null;
+        if (seen[slot]) return null;
+        seen[slot] = true;
+        if (doctorJsonCheckFailed(check)) {
+            if (!isKernelDoctorCheck(check.name)) return null;
+            kernel_failed = true;
+        }
+    }
+    for (seen) |present| if (!present) return null;
+    if (!kernel_failed) return null;
+    if (env_override_path) |path| return .{ .env_override_kernel_warning = path };
+    return .kernel_warning;
+}
 
 fn judgeDoctor(captured: @import("platform").process.Captured, state_root_path: []const u8) DoctorVerdict {
     if (captured.exit_code != 0) return .failed;
@@ -1506,7 +1791,7 @@ const Fixture = struct {
 
 const unit_files = [_][2][]const u8{
     .{ "bin/metacodes", "exe" },
-    .{ "libexec/metacodes/metacodes-formal-kernel", "kernel" },
+    .{ "libexec/metacodes/metacodes-lean-kernel", "kernel" },
     .{ "vendor/tinykg/tinykgd", "daemon" },
 };
 
@@ -1560,7 +1845,7 @@ test "install copies and verifies the unit, records its own state root" {
 
     const outcome = try run(arena, testing.io, source, .{ .prefix = prefix, .self_check = false }, &log.writer);
     try testing.expectEqual(@as(usize, unit_files.len), outcome.files);
-    try testing.expectEqualStrings("kernel", try read(arena, try std.fs.path.join(arena, &.{ prefix, "libexec/metacodes/metacodes-formal-kernel" })));
+    try testing.expectEqualStrings("kernel", try read(arena, try std.fs.path.join(arena, &.{ prefix, "libexec/metacodes/metacodes-lean-kernel" })));
     try testing.expect((try read(arena, try std.fs.path.join(arena, &.{ prefix, "manifest.json" }))).len > 0);
 
     // The record util/state_root.zig reads: a prefix-relative root.
@@ -3321,6 +3606,147 @@ test "a reinstall replaces a linked install record instead of writing through it
     try testing.expectEqualStrings(record, try read(arena, record_path));
 }
 
+fn kernelDoctorUnit(fixture: *Fixture, arena: std.mem.Allocator, version: []const u8, reported_root: []const u8, json_doc: []const u8, exit_code: u8) ![]const u8 {
+    const script = try std.fmt.allocPrint(arena,
+        \\#!/bin/sh
+        \\for arg in "$@"; do
+        \\  if [ "$arg" = "--json" ]; then
+        \\    printf '%s\n' '{s}'
+        \\    exit {d}
+        \\  fi
+        \\done
+        \\echo 'ripgrep /opt/mc/bin/rg sha256=0123'
+        \\echo 'state_root {s} source=install error=-'
+        \\echo 'formal_kernel missing'
+        \\exit {d}
+        \\
+    , .{ json_doc, exit_code, reported_root, exit_code });
+    const files = [_][2][]const u8{ .{ "bin/metacodes", script }, unit_files[1], unit_files[2] };
+    try fixture.tmp.dir.deleteTree(testing.io, "unit");
+    const dir = try fixture.unit(arena, version, &files);
+    try fixture.tmp.dir.deleteFile(testing.io, "unit/bin/metacodes");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "unit/bin/metacodes", .data = script, .flags = .{ .permissions = .executable_file } });
+    return dir;
+}
+
+fn doctorJsonFixture(arena: std.mem.Allocator, state_root_path: []const u8, rg_ok: bool, formal_json: []const u8, project_json: []const u8) ![]const u8 {
+    const rg_json = if (rg_ok)
+        "{\"name\":\"ripgrep\",\"resolved_path\":\"/opt/mc/bin/rg\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"expected_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"match\":true,\"source\":\"adjacent\",\"provenance\":null}"
+    else
+        "{\"name\":\"ripgrep\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"match\":false,\"source\":null,\"provenance\":null}";
+    return std.fmt.allocPrint(arena, "{{\"checks\":[{s},{{\"name\":\"tinykg\",\"resolved_path\":\"/opt/mc/vendor/tinykg/tinykg\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"expected_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}},{s},{s},{{\"name\":\"tinykgd\",\"resolved_path\":\"/opt/mc/vendor/tinykg/tinykgd\",\"sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"expected_sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}}],\"state_root\":{{\"path\":\"{s}\",\"source\":\"install\",\"error\":null}}}}", .{ rg_json, formal_json, project_json, state_root_path });
+}
+
+test "install selfCheck warns and succeeds when pinned kernel is missing" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const prefix = try fixture.path(arena, "opt/mc");
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const old_unit = try fixture.unit(arena, "0.3.0", &unit_files);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    const missing_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const missing_project = "{\"name\":\"project_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const json_doc = try doctorJsonFixture(arena, state, true, missing_formal, missing_project);
+    const new_unit = try kernelDoctorUnit(&fixture, arena, "0.4.0", state, json_doc, 1);
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true }, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), lean_kernel_warning) != null);
+}
+
+test "install selfCheck warns and succeeds when pinned kernel bytes are corrupt" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const prefix = try fixture.path(arena, "opt/mc");
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const old_unit = try fixture.unit(arena, "0.3.0", &unit_files);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    const corrupt_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"expected_sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"match\":true,\"source\":\"adjacent\",\"provenance\":false}";
+    const corrupt_project = "{\"name\":\"project_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"expected_sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"match\":true,\"source\":\"adjacent\",\"provenance\":false}";
+    const json_doc = try doctorJsonFixture(arena, state, true, corrupt_formal, corrupt_project);
+    const new_unit = try kernelDoctorUnit(&fixture, arena, "0.4.0", state, json_doc, 1);
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true }, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), lean_kernel_warning) != null);
+}
+
+test "install selfCheck warns and succeeds when pinned kernel sha256 mismatches" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const prefix = try fixture.path(arena, "opt/mc");
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const old_unit = try fixture.unit(arena, "0.3.0", &unit_files);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    const mismatch_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":\"adjacent\",\"provenance\":true}";
+    const mismatch_project = "{\"name\":\"project_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":\"adjacent\",\"provenance\":true}";
+    const json_doc = try doctorJsonFixture(arena, state, true, mismatch_formal, mismatch_project);
+    const new_unit = try kernelDoctorUnit(&fixture, arena, "0.4.0", state, json_doc, 1);
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true }, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), lean_kernel_warning) != null);
+}
+
+test "install selfCheck fails when pinned ripgrep is missing or state_root mismatches" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const prefix = try fixture.path(arena, "opt/mc");
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const old_unit = try fixture.unit(arena, "0.3.0", &unit_files);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    const missing_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const missing_project = "{\"name\":\"project_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const bad_rg_doc = try doctorJsonFixture(arena, state, false, missing_formal, missing_project);
+    const bad_rg_unit = try kernelDoctorUnit(&fixture, arena, "0.4.0", state, bad_rg_doc, 1);
+    log.clearRetainingCapacity();
+    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, bad_rg_unit, .{ .prefix = prefix, .upgrade = true }, &log.writer));
+    const wrong_root_doc = try doctorJsonFixture(arena, "/other/state", true, missing_formal, missing_project);
+    const wrong_root_unit = try kernelDoctorUnit(&fixture, arena, "0.4.1", state, wrong_root_doc, 1);
+    log.clearRetainingCapacity();
+    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, wrong_root_unit, .{ .prefix = prefix, .upgrade = true }, &log.writer));
+}
+
+test "install judgeKernelOnlyDoctorJson accepts only kernel failures with healthy state_root" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const missing_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const missing_project = "{\"name\":\"project_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const ok_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, missing_formal, missing_project);
+    try testing.expectEqual(DoctorVerdict.kernel_warning, judgeKernelOnlyDoctorJson(arena, 1, ok_doc, "/opt/mc/state").?);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 0, ok_doc, "/opt/mc/state") == null);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, "not json", "/opt/mc/state") == null);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, ok_doc, "/wrong/state") == null);
+    const bad_rg_doc = try doctorJsonFixture(arena, "/opt/mc/state", false, missing_formal, missing_project);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, bad_rg_doc, "/opt/mc/state") == null);
+    const ok_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}";
+    const ok_project = "{\"name\":\"project_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}";
+    const none_failed_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, ok_formal, ok_project);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, none_failed_doc, "/opt/mc/state") == null);
+}
+
 test "removeDropped renames a locked Windows executable aside and refuses non-executable or POSIX lock failures" {
     const State = struct {
         delete_err: ?anyerror = null,
@@ -3329,16 +3755,16 @@ test "removeDropped renames a locked Windows executable aside and refuses non-ex
         renamed_to: ?[]const u8 = null,
         arena: std.mem.Allocator,
 
-        fn delete(ctx: ?*anyopaque, _: std.Io, _: []const u8) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        fn delete(ctx: *anyopaque, _: std.Io, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
             if (self.delete_err) |err| return err;
         }
 
-        fn rename(ctx: ?*anyopaque, from: []const u8, to: []const u8) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            self.renamed_from = self.arena.dupe(u8, from) catch return false;
-            self.renamed_to = self.arena.dupe(u8, to) catch return false;
-            return self.rename_ok;
+        fn rename(ctx: *anyopaque, _: std.Io, from: []const u8, to: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.renamed_from = self.arena.dupe(u8, from) catch return error.Unexpected;
+            self.renamed_to = self.arena.dupe(u8, to) catch return error.Unexpected;
+            if (!self.rename_ok) return error.Unexpected;
         }
     };
 
@@ -3366,12 +3792,12 @@ test "removeDropped renames a locked Windows executable aside and refuses non-ex
     for ([_]anyerror{ error.AccessDenied, error.PermissionDenied, error.InUse, error.FileBusy }) |lock_err| {
         var state: State = .{ .delete_err = lock_err, .arena = arena };
         var log: std.Io.Writer.Allocating = .init(arena);
-        try removeDroppedWith(arena, testing.io, prefix, old_exe, new_empty, &log.writer, .{
-            .windows = true,
+        try removeDroppedWithOps(arena, testing.io, prefix, old_exe, new_empty, &log.writer, .{
+            .allow_rename_aside = true,
             .pid = 4242,
             .ctx = @ptrCast(&state),
-            .delete = State.delete,
-            .rename = State.rename,
+            .delete_file = State.delete,
+            .rename_aside = State.rename,
         });
         try testing.expectEqualStrings(expected_from, state.renamed_from.?);
         try testing.expectEqualStrings(expected_to, state.renamed_to.?);
@@ -3380,22 +3806,22 @@ test "removeDropped renames a locked Windows executable aside and refuses non-ex
 
     var failed_rename: State = .{ .delete_err = error.AccessDenied, .rename_ok = false, .arena = arena };
     var failed_log: std.Io.Writer.Allocating = .init(arena);
-    try testing.expectError(error.ReplaceRefused, removeDroppedWith(arena, testing.io, prefix, old_exe, new_empty, &failed_log.writer, .{
-        .windows = true,
+    try testing.expectError(error.ReplaceRefused, removeDroppedWithOps(arena, testing.io, prefix, old_exe, new_empty, &failed_log.writer, .{
+        .allow_rename_aside = true,
         .pid = 4242,
         .ctx = @ptrCast(&failed_rename),
-        .delete = State.delete,
-        .rename = State.rename,
+        .delete_file = State.delete,
+        .rename_aside = State.rename,
     }));
 
     var posix_state: State = .{ .delete_err = error.AccessDenied, .arena = arena };
     var posix_log: std.Io.Writer.Allocating = .init(arena);
-    try testing.expectError(error.ReplaceRefused, removeDroppedWith(arena, testing.io, prefix, old_exe, new_empty, &posix_log.writer, .{
-        .windows = false,
+    try testing.expectError(error.ReplaceRefused, removeDroppedWithOps(arena, testing.io, prefix, old_exe, new_empty, &posix_log.writer, .{
+        .allow_rename_aside = false,
         .pid = 4242,
         .ctx = @ptrCast(&posix_state),
-        .delete = State.delete,
-        .rename = State.rename,
+        .delete_file = State.delete,
+        .rename_aside = State.rename,
     }));
     try testing.expect(posix_state.renamed_from == null);
 
@@ -3407,23 +3833,23 @@ test "removeDropped renames a locked Windows executable aside and refuses non-ex
     };
     var asset_state: State = .{ .delete_err = error.AccessDenied, .arena = arena };
     var asset_log: std.Io.Writer.Allocating = .init(arena);
-    try testing.expectError(error.ReplaceRefused, removeDroppedWith(arena, testing.io, prefix, old_asset, new_empty, &asset_log.writer, .{
-        .windows = true,
+    try testing.expectError(error.ReplaceRefused, removeDroppedWithOps(arena, testing.io, prefix, old_asset, new_empty, &asset_log.writer, .{
+        .allow_rename_aside = true,
         .pid = 4242,
         .ctx = @ptrCast(&asset_state),
-        .delete = State.delete,
-        .rename = State.rename,
+        .delete_file = State.delete,
+        .rename_aside = State.rename,
     }));
     try testing.expect(asset_state.renamed_from == null);
 
     var missing_state: State = .{ .delete_err = error.FileNotFound, .arena = arena };
     var missing_log: std.Io.Writer.Allocating = .init(arena);
-    try removeDroppedWith(arena, testing.io, prefix, old_exe, new_empty, &missing_log.writer, .{
-        .windows = true,
+    try removeDroppedWithOps(arena, testing.io, prefix, old_exe, new_empty, &missing_log.writer, .{
+        .allow_rename_aside = true,
         .pid = 4242,
         .ctx = @ptrCast(&missing_state),
-        .delete = State.delete,
-        .rename = State.rename,
+        .delete_file = State.delete,
+        .rename_aside = State.rename,
     });
     try testing.expect(missing_state.renamed_from == null);
     try testing.expectEqual(@as(usize, 0), missing_log.written().len);

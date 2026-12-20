@@ -600,7 +600,7 @@ class MetacodesAgent(BaseInstalledAgent):
                 "test -f share/metacodes/SHA256SUMS; "
                 "sha256sum -c share/metacodes/SHA256SUMS; "
                 "test -x bin/metacodes; test -x bin/tinykg; test -x bin/rg; "
-                "test -x libexec/metacodes-formal-kernel"
+                "test -x libexec/metacodes-lean-kernel"
                 f"{project_check}; "
                 "ln -sf \"$PWD/bin/metacodes\" /usr/local/bin/metacodes; "
                 "ln -sf \"$PWD/bin/tinykg\" /usr/local/bin/tinykg"
@@ -904,10 +904,10 @@ class MetacodesAgent(BaseInstalledAgent):
                     'test ! -e "$project_state/project-rules" || exit 80; '
                     'cp -R -- "$project_source" "$project_state/project-rules" || exit 81; '
                     'chmod -R u=rwX,go= "$project_state/project-rules" || exit 82; '
-                    'export METACODES_PROJECT_KERNEL_PATH="$project_kernel"; '
-                    'project_kernel_sha="$(sha256sum "$METACODES_PROJECT_KERNEL_PATH" | cut -d" " -f1)"; '
+                    'export METACODES_LEAN_KERNEL_PATH="$project_kernel"; '
+                    'project_kernel_sha="$(sha256sum "$METACODES_LEAN_KERNEL_PATH" | cut -d" " -f1)"; '
                     'test "${#project_kernel_sha}" -eq 64 || exit 83; '
-                    'export METACODES_PROJECT_KERNEL_SHA256="$project_kernel_sha"; '
+                    'export METACODES_LEAN_KERNEL_SHA256="$project_kernel_sha"; '
                 )
             else:
                 disabled_bundle_check = (
@@ -1119,7 +1119,7 @@ class MetacodesAgent(BaseInstalledAgent):
             'test -f "$instruction_file" && test -r "$instruction_file" || exit 90; '
             'test "$(sha256sum "$instruction_file" | cut -d" " -f1)" = '
             f"{instruction_sha} || exit 90; "
-            "unset METACODES_PROJECT_KERNEL_PATH METACODES_PROJECT_KERNEL_SHA256; "
+            "unset METACODES_LEAN_KERNEL_PATH METACODES_LEAN_KERNEL_SHA256; "
             f"{project_setup}"
             "export METACODES_KG_TRANSPORT=cli-exclusive; "
             # warn 级诊断上 Harbor stderr(r1/r2 教训:自演化静默降级三层,
@@ -1135,10 +1135,10 @@ class MetacodesAgent(BaseInstalledAgent):
             + outcomes_env
             + f'export METACODES_KG_BIN={shlex.quote(mount + "/bin/tinykg")}; '
             'export METACODES_KG_STORE="$HOME/.local/share/tinykg/store"; '
-            f'export METACODES_FORMAL_KERNEL_PATH={shlex.quote(mount + "/libexec/metacodes-formal-kernel")}; '
-            'kernel_sha="$(sha256sum "$METACODES_FORMAL_KERNEL_PATH" | cut -d" " -f1)"; '
+            f'export METACODES_LEAN_KERNEL_PATH={shlex.quote(mount + "/libexec/metacodes-lean-kernel")}; '
+            'kernel_sha="$(sha256sum "$METACODES_LEAN_KERNEL_PATH" | cut -d" " -f1)"; '
             'test "${#kernel_sha}" -eq 64 || exit 71; '
-            'export METACODES_FORMAL_KERNEL_SHA256="$kernel_sha"; '
+            'export METACODES_LEAN_KERNEL_SHA256="$kernel_sha"; '
             "unset TINYKG_REMOTE_URL TINYKG_API_KEY TINYKG_REMOTE_EXPECTED_BUILD_ID "
             "TINYKG_REMOTE_CONFIG METACODES_KG_CONFIG METACODES_KG_URL "
             "METACODES_KG_API_KEY METACODES_KG_EXPECTED_BUILD_ID "

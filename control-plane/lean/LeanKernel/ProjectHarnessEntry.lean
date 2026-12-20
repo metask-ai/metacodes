@@ -2,6 +2,8 @@ import MetaCodesControl.ProjectHarness
 import MetaCodesControl.RuleImpactGovernance
 import MetaCodesControl.RuleImpactAggregateGovernance
 
+namespace ProjectHarnessEntry
+
 open MetaCodesControl.ProjectHarness
 
 def maxSingleInputBytes : Nat := 128 * 1024
@@ -20,7 +22,7 @@ partial def readBounded (stream : IO.FS.Stream) (acc : ByteArray := .empty) : IO
   else
     readBounded stream bytes
 
-def main (args : List String) : IO UInt32 := do
+def run (args : List String) : IO UInt32 := do
   if !args.isEmpty then
     IO.eprintln "metacodes-project-kernel reads one canonical JSON request from stdin"
     return 64
@@ -51,3 +53,5 @@ def main (args : List String) : IO UInt32 := do
                 | .error aggregateMessage =>
                     IO.eprintln s!"invalid project harness request: {message}; batch: {batchMessage}; impact: {impactMessage}; aggregate: {aggregateMessage}"
                     pure 64
+
+end ProjectHarnessEntry

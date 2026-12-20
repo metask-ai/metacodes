@@ -101,7 +101,7 @@ class ProjectHarnessEvolutionTest(unittest.TestCase):
 
     def test_native_lifecycle_and_tamper_gate_when_explicitly_configured(self) -> None:
         driver_raw = os.environ.get("METACODES_TEST_PROJECT_HARNESS_LIFECYCLE_DRIVER")
-        kernel_raw = os.environ.get("METACODES_TEST_PROJECT_KERNEL_PATH")
+        kernel_raw = os.environ.get("METACODES_TEST_LEAN_KERNEL_PATH")
         lake_raw = os.environ.get("METACODES_TEST_PROJECT_LAKE_PATH")
         if not driver_raw or not kernel_raw or not lake_raw:
             self.skipTest("native project-Harness lifecycle driver/kernel/lake not configured")
@@ -157,7 +157,7 @@ class ProjectHarnessEvolutionTest(unittest.TestCase):
 
     def test_static_lifecycle_accepts_frozen_external_project_and_rejects_forgery(self) -> None:
         driver_raw = os.environ.get("METACODES_TEST_PROJECT_HARNESS_LIFECYCLE_DRIVER")
-        kernel_raw = os.environ.get("METACODES_TEST_PROJECT_KERNEL_PATH")
+        kernel_raw = os.environ.get("METACODES_TEST_LEAN_KERNEL_PATH")
         lake_raw = os.environ.get("METACODES_TEST_PROJECT_LAKE_PATH")
         if not driver_raw or not kernel_raw or not lake_raw:
             self.skipTest("native project-Harness lifecycle driver/kernel/lake not configured")

@@ -152,7 +152,7 @@ const Provenance = struct {
 /// The fields of a Lean kernel sidecar the manifest repeats.
 const KernelProvenance = struct {
     binary_sha256: []const u8,
-    checker_version: []const u8,
+    schema_version: []const u8,
 };
 
 const kernel_license = "MIT AND Apache-2.0 AND (LGPL-3.0-or-later OR GPL-2.0-or-later)";
@@ -322,22 +322,11 @@ pub fn main(init: std.process.Init) !void {
             .name = contract.kernels[0].name,
             .path = kernel_rels[0],
             .sha256 = digestOf(files, kernel_rels[0]) orelse unreachable,
-            .version = kernel_provenances[0].checker_version,
+            .version = kernel_provenances[0].schema_version,
             .license = kernel_license,
             .license_path = "share/licenses/THIRD_PARTY_NOTICES.md",
             .provenance_path = kernel_provenance_rels[0],
-            .purpose = "Lean task-audit / memory-migration / artifact-verification checker",
-        },
-        .{
-            .role = "runtime_asset",
-            .name = contract.kernels[1].name,
-            .path = kernel_rels[1],
-            .sha256 = digestOf(files, kernel_rels[1]) orelse unreachable,
-            .version = kernel_provenances[1].checker_version,
-            .license = kernel_license,
-            .license_path = "share/licenses/THIRD_PARTY_NOTICES.md",
-            .provenance_path = kernel_provenance_rels[1],
-            .purpose = "Lean project-rule gate",
+            .purpose = "Lean formal and project-harness governance kernel",
         },
     };
     const components: []const Component = if (contract.shipsBusybox(os)) blk: {
@@ -389,8 +378,7 @@ pub fn main(init: std.process.Init) !void {
             .degraded_without = &.{
                 .{ .component = "tinykg", .effect = "KG memory/task degrade; agent loop unaffected" },
                 .{ .component = "tinykgd", .effect = "no shared KG service; sessions use the exclusive TinyKG CLI store" },
-                .{ .component = "formal_kernel", .effect = "formal task audit and governed memory migration fail closed" },
-                .{ .component = "project_kernel", .effect = "promoted project rules fail closed before dispatch" },
+                .{ .component = "lean_kernel", .effect = "formal task audit, governed memory migration, and promoted project rules fail closed" },
             },
         },
         .files = files,

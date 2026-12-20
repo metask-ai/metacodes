@@ -133,8 +133,8 @@ _METACODES_RUNTIME_BUILDER = '''def _build_metacodes_runtime_config(
         "METACODES_KG_TRANSPORT": "cli-exclusive",
         "METACODES_KG_BIN": "/opt/metacodes/bin/tinykg",
         "METACODES_KG_STORE": "<fresh-home>/.local/share/tinykg/store",
-        "METACODES_FORMAL_KERNEL_PATH": "/opt/metacodes/libexec/metacodes-formal-kernel",
-        "METACODES_FORMAL_KERNEL_SHA256": "<verified-mount-sha256>",
+        "METACODES_LEAN_KERNEL_PATH": "/opt/metacodes/libexec/metacodes-lean-kernel",
+        "METACODES_LEAN_KERNEL_SHA256": "<verified-mount-sha256>",
     })
     project_rules = harness_params.get("METACODES_PROJECT_RULES_RELATIVE")
     project_kernel = harness_params.get("METACODES_PROJECT_KERNEL_RELATIVE")
@@ -158,10 +158,10 @@ _METACODES_RUNTIME_BUILDER = '''def _build_metacodes_runtime_config(
             "METACODES_PROJECT_RULES_SOURCE": (
                 f"/opt/metacodes/{project_rules}" if project_rules else "<missing>"
             ),
-            "METACODES_PROJECT_KERNEL_PATH": (
+            "METACODES_LEAN_KERNEL_PATH": (
                 f"/opt/metacodes/{project_kernel}" if project_kernel else "<missing>"
             ),
-            "METACODES_PROJECT_KERNEL_SHA256": "<verified-mount-sha256>",
+            "METACODES_LEAN_KERNEL_SHA256": "<verified-mount-sha256>",
         })
     return {
         "harness": "metacodes",

@@ -58,8 +58,8 @@ RUNTIME_ENV_ALLOWLIST = frozenset(
         "METACODES_MAX_TURNS",
         "METACODES_KG_BIN",
         "METACODES_KG_TRANSPORT",
-        "METACODES_FORMAL_KERNEL_PATH",
-        "METACODES_FORMAL_KERNEL_SHA256",
+        "METACODES_LEAN_KERNEL_PATH",
+        "METACODES_LEAN_KERNEL_SHA256",
         "METACODES_PLUGIN_RUNTIME_BINARY",
     }
 )
@@ -1453,7 +1453,6 @@ def run_multi_arm(
     stage_prior_tokens = budget_used_tokens
     aggregate_prior_cost_usd = budget_used_cost_usd + receipt_cost_usd
     aggregate_prior_tokens = budget_used_tokens + receipt_tokens
-    expected_tasks = {task["id"]: task for task in suite["tasks"]}
     config_ids = arm_config_ids(
         experiment,
         suite,
@@ -1461,7 +1460,6 @@ def run_multi_arm(
         tinykg_identity["sha256"],
         formal_identity["artifact_fingerprint"],
     )
-    budget = experiment["budget"]
     if budget_journal_path is None:
         raise ValidationError("multi-arm execution requires explicit --budget-journal")
     if auth_file is None:

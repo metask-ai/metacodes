@@ -479,7 +479,7 @@ def _artifact_contract(path: Path) -> Dict[str, object]:
     expected = {
         "metacodes": stage / "bin/metacodes",
         "tinykg": stage / "bin/tinykg",
-        "metacodes-formal-kernel": stage / "libexec/metacodes-formal-kernel",
+        "metacodes-lean-kernel": stage / "libexec/metacodes-lean-kernel",
     }
     # ripgrep ships beside metacodes as of the Grep/Glob restoration; the
     # roster stays two-era so pre-restoration manifests remain readable.
@@ -2613,7 +2613,7 @@ def _runtime_contract(manifest: Mapping[str, Any]) -> Dict[str, object]:
             if expected_project["staged"]
             else None
         )
-        or translated_env.get("METACODES_PROJECT_KERNEL_PATH")
+        or translated_env.get("METACODES_LEAN_KERNEL_PATH")
         != (
             "/opt/metacodes/" + str(expected_project["kernel_relative_path"])
             if expected_project["staged"]

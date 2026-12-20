@@ -308,8 +308,39 @@ fn removeOldExecutables(io: std.Io, bin: []const u8) void {
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
         if (entry.kind == .file and product_executable.isOldExecutableName(entry.name))
-            dir.deleteFile(io, entry.name) catch {}; // still running: next time
+            dir.deleteFile(io, entry.name) catch {};
     }
+}
+
+fn allDigits(slice: []const u8) bool {
+    if (slice.len == 0) return false;
+    for (slice) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
+fn isKernelOldLeftover(name: []const u8) bool {
+    if (!std.mem.endsWith(u8, name, ".old")) return false;
+    const without_old = name[0 .. name.len - ".old".len];
+    const last_dot = std.mem.lastIndexOfScalar(u8, without_old, '.') orelse return false;
+    const last_seg = without_old[last_dot + 1 ..];
+    if (!allDigits(last_seg)) return false;
+    const before_last = without_old[0..last_dot];
+    return std.mem.startsWith(u8, before_last, "metacodes-");
+}
+
+fn removeLibexecOldLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8) void {
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" })) |libexec| {
+        if (cwd.openDir(io, libexec, .{ .iterate = true })) |opened| {
+            var dir = opened;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (entry.kind == .file and isKernelOldLeftover(entry.name))
+                    dir.deleteFile(io, entry.name) catch {};
+            }
+        } else |_| {}
+    } else |_| {}
 }
 
 fn removeLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, update_dir: []const u8) void {
@@ -323,8 +354,8 @@ fn removeLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, upd
         }
     } else |_| {}
     if (!is_windows) return;
-    const bin = std.fs.path.join(arena, &.{ prefix, "bin" }) catch return;
-    removeOldExecutables(io, bin);
+    if (std.fs.path.join(arena, &.{ prefix, "bin" })) |bin| removeOldExecutables(io, bin) else |_| {}
+    removeLibexecOldLeftovers(arena, io, prefix);
 }
 
 fn stagingDir(arena: std.mem.Allocator, io: std.Io, update_dir: []const u8) ![]const u8 {
@@ -715,8 +746,22 @@ fn runInstaller(arena: std.mem.Allocator, argv: []const ?[*:0]const u8, log: Log
     if (captured.exit_code != 0) {
         log.w.writeAll(captured.stdout) catch {};
         log.w.writeAll(captured.stderr) catch {};
+    } else {
+        writeInstallerWarnings(log.w, captured.stdout);
+        writeInstallerWarnings(log.w, captured.stderr);
     }
     return captured.exit_code;
+}
+
+fn writeInstallerWarnings(w: *std.Io.Writer, text: []const u8) void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (!std.mem.startsWith(u8, line, "warning: ")) continue;
+        w.writeAll(line) catch return;
+        w.writeByte('\n') catch return;
+    }
+    w.flush() catch {};
 }
 
 fn renameZ(arena: std.mem.Allocator, from: []const u8, to: []const u8) !void {
@@ -864,7 +909,7 @@ test "update classify: the service is tinykgd, the process that hosts it and on 
     const prefix = if (is_windows) "C:\\mc" else "/opt/mc";
     const cli = prefix ++ sep ++ "bin" ++ sep ++ "metacodes" ++ ext;
     const daemon = prefix ++ sep ++ "vendor" ++ sep ++ "tinykg" ++ sep ++ "tinykgd" ++ ext;
-    const kernel = prefix ++ sep ++ "libexec" ++ sep ++ "metacodes" ++ sep ++ "metacodes-formal-kernel" ++ ext;
+    const kernel = prefix ++ sep ++ "libexec" ++ sep ++ "metacodes" ++ sep ++ "metacodes-lean-kernel" ++ ext;
     const runner = prefix ++ sep ++ "bin" ++ sep ++ @import("build_info").runner_executable;
     const processes = [_]process_scan.Process{
         .{ .pid = 10, .ppid = 1, .exe = cli }, // kgd
@@ -913,6 +958,40 @@ test "update hostTargetId" {
 
 test "update: with no --release-base, every install reads CloudBase" {
     try testing.expectEqualStrings(release_source.cloudbase_release_base, (Hooks{}).release_base);
+}
+
+test "update removeLibexecOldLeftovers deletes only metacodes pid-suffixed .old files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const prefix = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try tmp.dir.createDirPath(testing.io, "libexec/metacodes");
+    const removed = [_][]const u8{
+        "libexec/metacodes/metacodes-formal-kernel.exe.1234.old",
+        "libexec/metacodes/metacodes-project-kernel.exe.1234.1.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe.99.old",
+    };
+    const kept = [_][]const u8{
+        "libexec/metacodes/custom.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe.abc.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe",
+    };
+    for (removed) |rel| try tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "old" });
+    for (kept) |rel| try tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "keep" });
+    removeLibexecOldLeftovers(a, testing.io, prefix);
+    for (removed) |rel| try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, rel, .{}));
+    for (kept) |rel| try tmp.dir.access(testing.io, rel, .{});
+}
+
+test "update writeInstallerWarnings forwards only warning lines" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    writeInstallerWarnings(&out.writer, "installed metacodes\nwarning: lean kernel unavailable\r\nordinary line\nwarning: second\n");
+    try testing.expectEqualStrings("warning: lean kernel unavailable\nwarning: second\n", out.written());
 }
 
 test "update removeOldExecutables removes renamed product executables only" {

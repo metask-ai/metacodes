@@ -68,8 +68,7 @@ INPUT_FILES = {
     "scripts/agentcore_binary.zig",
     "scripts/agentcore_manifest.zig",
     "scripts/agentcore_symbol_gate.zig",
-    "scripts/build-formal-kernel.sh",
-    "scripts/build-project-harness-kernel.sh",
+    "scripts/build-lean-kernel.sh",
     "scripts/check_kernel_self_contained.py",
     "scripts/kernel_pins.py",
     "scripts/manifest_common.zig",
@@ -96,11 +95,9 @@ LEAN_RUNTIME_LICENSES = (
 def lean_kernel_files(target_os: str) -> Tuple[str, ...]:
     suffix = ".exe" if target_os == "windows" else ""
     return (
-        f"libexec/metacodes/metacodes-formal-kernel{suffix}",
-        f"libexec/metacodes/metacodes-formal-kernel{suffix}.provenance.json",
-        f"libexec/metacodes/metacodes-formal-kernel{suffix}.build-receipt.json",
-        f"libexec/metacodes/metacodes-project-kernel{suffix}",
-        f"libexec/metacodes/metacodes-project-kernel{suffix}.provenance.json",
+        f"libexec/metacodes/metacodes-lean-kernel{suffix}",
+        f"libexec/metacodes/metacodes-lean-kernel{suffix}.provenance.json",
+        f"libexec/metacodes/metacodes-lean-kernel{suffix}.build-receipt.json",
         *LEAN_RUNTIME_LICENSES,
     )
 # What moves on every release without changing what AgentCore is: its own version
@@ -1159,7 +1156,7 @@ def _check_agentcore_archive(path: Path, entry: contract.Release, expected_commi
         if rel not in files_by_path:
             findings.append(f"{path.name}: missing Lean governance kernel asset {rel}")
     exe_suffix = ".exe" if target_os == "windows" else ""
-    for stem in ("metacodes-formal-kernel", "metacodes-project-kernel"):
+    for stem in ("metacodes-lean-kernel",):
         binary_rel = f"libexec/metacodes/{stem}{exe_suffix}"
         prov_rel = f"{binary_rel}.provenance.json"
         if binary_rel in files_by_path and prov_rel in files_by_path:

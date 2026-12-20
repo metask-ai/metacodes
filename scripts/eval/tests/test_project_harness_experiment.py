@@ -284,7 +284,7 @@ class ProjectHarnessExperimentTest(unittest.TestCase):
 
     def test_native_matrix_when_explicitly_configured(self) -> None:
         driver_raw = os.environ.get("METACODES_TEST_PROJECT_HARNESS_DRIVER")
-        kernel_raw = os.environ.get("METACODES_TEST_PROJECT_KERNEL_PATH")
+        kernel_raw = os.environ.get("METACODES_TEST_LEAN_KERNEL_PATH")
         if not driver_raw or not kernel_raw:
             self.skipTest("native project-Harness driver/kernel not configured")
         with tempfile.TemporaryDirectory(prefix="metacodes-project-harness-test-") as temporary:

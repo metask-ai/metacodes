@@ -2258,8 +2258,8 @@ test "L2 #445 SessionHost project rules: an enforced Session opens the daemon's 
     try writeFileUnder(rules_dir, cc.project_rule_bundle.ACTIVE_FILE, "{}");
     // A kernel configuration that cannot be used (a path without its
     // digest), whatever this build pins beside its executable.
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_PATH", "/nonexistent/metacodes-project-kernel");
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_PATH", "/nonexistent/metacodes-lean-kernel");
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
 
     const answered = try textSse(a, "answered");
     defer a.free(answered);
@@ -2360,8 +2360,8 @@ test "L2 #445 SessionHost project rules: a resumption the rules refuse fails tha
     defer a.free(active);
     // An active bundle, once written, with a kernel configuration that
     // cannot be used, whatever this build pins beside its executable.
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_PATH", "/nonexistent/metacodes-project-kernel");
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_PATH", "/nonexistent/metacodes-lean-kernel");
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
 
     const done = try textSse(a, "done");
     defer a.free(done);

@@ -233,25 +233,52 @@ def tinykg_binary_identity(binary: Path) -> Dict[str, str]:
 
 FORMAL_PROVENANCE_KEYS = {
     "schema_version",
-    "checker_version",
-    "request_schema",
+    "formal_checker_version",
+    "formal_request_schema",
     "memory_request_schema",
     "artifact_request_schema",
-    "verdict_schema",
+    "formal_verdict_schema",
+    "project_checker_version",
+    "project_request_schema",
+    "project_verdict_schema",
+    "batch_request_schema",
+    "batch_verdict_schema",
+    "impact_request_schema",
+    "impact_verdict_schema",
+    "impact_aggregate_request_schema",
+    "impact_aggregate_verdict_schema",
+    "max_batch_requests",
+    "max_impact_aggregate_members",
     "binary_sha256",
     "binary_bytes",
-    "kernel_source_sha256",
+    "formal_kernel_source_sha256",
     "memory_kernel_source_sha256",
     "artifact_kernel_source_sha256",
+    "formal_entry_source_sha256",
+    "formal_axiom_audit_source_sha256",
+    "project_kernel_source_sha256",
+    "rule_source_sha256",
+    "impact_source_sha256",
+    "impact_aggregate_source_sha256",
+    "project_entry_source_sha256",
+    "project_axiom_audit_source_sha256",
     "main_source_sha256",
-    "axiom_audit_source_sha256",
-    "axiom_policy",
-    "axiom_audit",
+    "formal_axiom_policy",
+    "formal_axiom_audit",
+    "project_axiom_policy",
+    "project_axiom_audit",
     "host_os",
     "host_arch",
     "linker",
+    "strip_mode",
     "lean_version",
     "native_smoke",
+    "native_subcommand_usage_smoke",
+    "native_rule_author_promotion_smoke",
+    "native_batch_smoke",
+    "native_recovery_smoke",
+    "native_impact_smoke",
+    "native_impact_aggregate_smoke",
 }
 
 FORMAL_BUILD_RECEIPT_KEYS = {
@@ -318,10 +345,10 @@ def _formal_probe(binary: Path) -> None:
     }
     try:
         completed = subprocess.run(
-            [str(binary)],
+            [str(binary), "formal"],
             # The checker deliberately accepts one canonical field order and
             # rejects generic key-sorted JSON. Keep this order aligned with
-            # the compiled protocol exercised by build-formal-kernel.sh.
+            # the compiled protocol exercised by build-lean-kernel.sh.
             input=json.dumps(request, ensure_ascii=False, separators=(",", ":")),
             env=_dependency_env(),
             stdout=subprocess.PIPE,
@@ -421,27 +448,39 @@ def formal_kernel_identity(binary: Path) -> Dict[str, Any]:
             f"formal kernel provenance fields mismatch: missing={missing} unknown={unknown}"
         )
     if (
-        provenance.get("schema_version") != "metacodes-formal-artifact-v4"
-        or provenance.get("checker_version") != "metacodes-formal-kernel-v2"
-        or provenance.get("request_schema") != "metacodes-formal-request-v1"
+        provenance.get("schema_version") != "metacodes-lean-kernel-artifact-v1"
+        or provenance.get("formal_checker_version") != "metacodes-formal-kernel-v2"
+        or provenance.get("formal_request_schema") != "metacodes-formal-request-v1"
         or provenance.get("memory_request_schema")
         != "metacodes-memory-migration-request-v1"
         or provenance.get("artifact_request_schema")
         != "metacodes-artifact-verification-request-v1"
-        or provenance.get("verdict_schema") != "metacodes-formal-verdict-v2"
-        or provenance.get("axiom_policy") != "propext,Quot.sound"
-        or provenance.get("axiom_audit") != "passed"
+        or provenance.get("formal_verdict_schema") != "metacodes-formal-verdict-v2"
+        or provenance.get("project_checker_version") != "metacodes-project-harness-kernel-v3"
+        or provenance.get("formal_axiom_policy") != "propext,Quot.sound"
+        or provenance.get("formal_axiom_audit") != "passed"
+        or provenance.get("project_axiom_policy") != "propext"
+        or provenance.get("project_axiom_audit") != "passed"
+        or provenance.get("strip_mode") not in ("default", "debug")
         or provenance.get("native_smoke") != "passed"
+        or provenance.get("native_subcommand_usage_smoke") != "passed"
         or provenance.get("binary_sha256") != binary_sha256
         or provenance.get("binary_bytes") != binary_info.st_size
     ):
-        raise ValidationError("formal kernel provenance does not bind a deployable v4 artifact")
+        raise ValidationError("formal kernel provenance does not bind a deployable lean kernel artifact")
     source_hash_fields = (
-        "kernel_source_sha256",
+        "formal_kernel_source_sha256",
         "memory_kernel_source_sha256",
         "artifact_kernel_source_sha256",
+        "formal_entry_source_sha256",
+        "formal_axiom_audit_source_sha256",
+        "project_kernel_source_sha256",
+        "rule_source_sha256",
+        "impact_source_sha256",
+        "impact_aggregate_source_sha256",
+        "project_entry_source_sha256",
+        "project_axiom_audit_source_sha256",
         "main_source_sha256",
-        "axiom_audit_source_sha256",
     )
     if any(
         not isinstance(provenance.get(field), str)
@@ -463,7 +502,7 @@ def formal_kernel_identity(binary: Path) -> Dict[str, Any]:
         )
     if (
         build_receipt.get("schema_version")
-        != "metacodes-formal-build-receipt-v1"
+        != "metacodes-lean-kernel-build-receipt-v1"
         or build_receipt.get("artifact_manifest_sha256") != provenance_sha256
         or build_receipt.get("binary_sha256") != binary_sha256
     ):
@@ -495,11 +534,11 @@ def formal_kernel_identity(binary: Path) -> Dict[str, Any]:
     fingerprint_payload = {
         "binary_sha256": binary_sha256,
         "provenance_sha256": provenance_sha256,
-        "checker_version": provenance["checker_version"],
-        "request_schema": provenance["request_schema"],
+        "checker_version": provenance["formal_checker_version"],
+        "request_schema": provenance["formal_request_schema"],
         "memory_request_schema": provenance["memory_request_schema"],
         "artifact_request_schema": provenance["artifact_request_schema"],
-        "verdict_schema": provenance["verdict_schema"],
+        "verdict_schema": provenance["formal_verdict_schema"],
     }
     return {
         "path": str(resolved),
@@ -509,7 +548,7 @@ def formal_kernel_identity(binary: Path) -> Dict[str, Any]:
         "provenance_sha256": provenance_sha256,
         "build_receipt_path": str(build_receipt_path),
         "build_receipt_sha256": build_receipt_sha256,
-        "checker_version": provenance["checker_version"],
+        "checker_version": provenance["formal_checker_version"],
         "artifact_fingerprint": hashlib.sha256(
             stable_json(fingerprint_payload).encode("utf-8")
         ).hexdigest(),
@@ -1047,8 +1086,8 @@ def arm_runtime_env(
     if arm_id == "tinykg":
         env["METACODES_KG_TRANSPORT"] = "cli-exclusive"
         env["METACODES_KG_BIN"] = str(tinykg_binary.resolve())
-        env["METACODES_FORMAL_KERNEL_PATH"] = str(formal_kernel["path"])
-        env["METACODES_FORMAL_KERNEL_SHA256"] = str(formal_kernel["sha256"])
+        env["METACODES_LEAN_KERNEL_PATH"] = str(formal_kernel["path"])
+        env["METACODES_LEAN_KERNEL_SHA256"] = str(formal_kernel["sha256"])
     return env
 
 

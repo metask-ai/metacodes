@@ -58,13 +58,10 @@ RELEASE_ENTRIES = frozenset((
 # Executables whose name gains `.exe` on Windows: (posix path, release only).
 SUFFIXED = (
     ("vendor/tinykg/tinykgd", True),
-    ("libexec/metacodes/metacodes-formal-kernel", True),
-    ("libexec/metacodes/metacodes-project-kernel", True),
+    ("libexec/metacodes/metacodes-lean-kernel", True),
 )
-# A kernel's sidecars are named after the executable file, `.exe` included.
 KERNEL_SIDECARS = {
-    "libexec/metacodes/metacodes-formal-kernel": (".provenance.json", ".build-receipt.json"),
-    "libexec/metacodes/metacodes-project-kernel": (".provenance.json",),
+    "libexec/metacodes/metacodes-lean-kernel": (".provenance.json", ".build-receipt.json"),
 }
 RELEASE_CHANGELOG_PREFIX = "share/doc/CHANGELOG-"
 CLI_EXECUTABLES = ("bin/metacodes",)
@@ -73,6 +70,9 @@ ELF_UNSTRIPPED_SECTIONS = (".symtab", ".debug_")
 MACHO_SYMTAB = 0x2
 MACHO_STAB = 0xE0
 MACHO_OPT = 0x3C
+MACHO_N_ABS = 0x02
+MACHO_N_INDR = 0x0A
+MACHO_N_PBUD = 0x0C
 MACHO_N_SECT = 0x0E
 KERNEL_CHECKS = ("formal_kernel", "project_kernel")
 # Everything doctor reads from the environment; stripped so the report describes
@@ -81,6 +81,9 @@ DOCTOR_ENV_OVERRIDES = (
     "METACODES_KG_BIN",
     "METACODES_KGD_BIN",
     "RG_BIN",
+    "METACODES_LEAN_KERNEL_PATH",
+    "METACODES_LEAN_KERNEL_SHA256",
+    "METACODES_LEAN_KERNEL_TIMEOUT_MS",
     "METACODES_FORMAL_KERNEL_PATH",
     "METACODES_FORMAL_KERNEL_SHA256",
     "METACODES_PROJECT_KERNEL_PATH",
@@ -152,7 +155,10 @@ def macho_has_local_symbols(image: bytes) -> bool:
     symbol_types = _macho_symbol_types(image)
     if symbol_types is None:
         return False
-    return any(kind == MACHO_N_SECT for kind in symbol_types)
+    return any(
+        kind in (MACHO_N_SECT, MACHO_N_ABS, MACHO_N_INDR, MACHO_N_PBUD)
+        for kind in symbol_types
+    )
 
 
 def binary_unstripped(path: Path) -> bool | None:

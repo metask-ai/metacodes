@@ -75,7 +75,7 @@ jobs:
       - name: Install pinned elan
         if: steps.version.outputs.build == 'true'
         run: bash scripts/ci/install-elan.sh
-      - name: Build the Lean kernels and their pins
+      - name: Build the Lean kernel and its pin
         if: steps.version.outputs.build == 'true'
         run: |
           set -euo pipefail

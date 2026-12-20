@@ -49,7 +49,7 @@ class ProjectHarnessE3TemplatesTest(unittest.TestCase):
 
     def test_native_templates_and_fail_closed_gates_when_explicitly_configured(self) -> None:
         driver_raw = os.environ.get("METACODES_TEST_PROJECT_HARNESS_LIFECYCLE_DRIVER")
-        kernel_raw = os.environ.get("METACODES_TEST_PROJECT_KERNEL_PATH")
+        kernel_raw = os.environ.get("METACODES_TEST_LEAN_KERNEL_PATH")
         lake_raw = os.environ.get("METACODES_TEST_PROJECT_LAKE_PATH")
         if not driver_raw or not kernel_raw or not lake_raw:
             self.skipTest("native E3 template driver/kernel/lake not configured")
@@ -175,8 +175,8 @@ class ProjectHarnessE3TemplatesTest(unittest.TestCase):
                     "PATH": os.defpath,
                     "LANG": "C",
                     "LC_ALL": "C",
-                    "METACODES_PROJECT_KERNEL_PATH": str(kernel),
-                    "METACODES_PROJECT_KERNEL_SHA256": result["artifacts"]["kernel"]["sha256"],
+                    "METACODES_LEAN_KERNEL_PATH": str(kernel),
+                    "METACODES_LEAN_KERNEL_SHA256": result["artifacts"]["kernel"]["sha256"],
                 },
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,

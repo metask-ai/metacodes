@@ -463,16 +463,12 @@ def _sdk_fixture(root: Path, target_os: str, target_id: str, version: str = "0.1
     }
     if include_lean_kernels:
         suffix = ".exe" if target_os == "windows" else ""
-        formal_bin = _program_fixture(target_os)
-        project_bin = _program_fixture(target_os) + b"\x00"
-        formal_hash = hashlib.sha256(formal_bin).hexdigest()
-        project_hash = hashlib.sha256(project_bin).hexdigest()
+        kernel_bin = _program_fixture(target_os)
+        kernel_hash = hashlib.sha256(kernel_bin).hexdigest()
         members.update({
-            f"libexec/metacodes/metacodes-formal-kernel{suffix}": formal_bin,
-            f"libexec/metacodes/metacodes-formal-kernel{suffix}.provenance.json": json.dumps({"binary_sha256": formal_hash}) + "\n",
-            f"libexec/metacodes/metacodes-formal-kernel{suffix}.build-receipt.json": '{"schema_version": 1}\n',
-            f"libexec/metacodes/metacodes-project-kernel{suffix}": project_bin,
-            f"libexec/metacodes/metacodes-project-kernel{suffix}.provenance.json": json.dumps({"binary_sha256": project_hash}) + "\n",
+            f"libexec/metacodes/metacodes-lean-kernel{suffix}": kernel_bin,
+            f"libexec/metacodes/metacodes-lean-kernel{suffix}.provenance.json": json.dumps({"binary_sha256": kernel_hash}) + "\n",
+            f"libexec/metacodes/metacodes-lean-kernel{suffix}.build-receipt.json": '{"schema_version": 1}\n',
             "licenses/lean4-LICENSE": "Apache-2.0\n",
             "licenses/gmp-COPYINGv2": "GPL-2.0\n",
             "licenses/gmp-COPYINGv3": "GPL-3.0\n",
@@ -646,8 +642,7 @@ class ArchiveTests(unittest.TestCase):
                     f"bin/metacodes-runner{suffix}",
                     f"vendor/tinykg/tinykg{suffix}",
                     f"vendor/tinykg/tinykgd{suffix}",
-                    f"libexec/metacodes/metacodes-formal-kernel{suffix}",
-                    f"libexec/metacodes/metacodes-project-kernel{suffix}",
+                    f"libexec/metacodes/metacodes-lean-kernel{suffix}",
                     f"lib/{library}",
                 ]
                 members = {name: _program_fixture(target_os, shared=name.startswith("lib/")) for name in binaries}
@@ -655,13 +650,10 @@ class ArchiveTests(unittest.TestCase):
                     "vendor/tinykg/tinykg.provenance.json": "client receipt\n",
                     "vendor/tinykg/tinykgd.provenance.json": "daemon receipt\n",
                     "licenses/tinykg-LICENSE": "license\n",
-                    f"libexec/metacodes/metacodes-formal-kernel{suffix}.provenance.json": json.dumps(
-                        {"binary_sha256": hashlib.sha256(members[f"libexec/metacodes/metacodes-formal-kernel{suffix}"]).hexdigest()}
+                    f"libexec/metacodes/metacodes-lean-kernel{suffix}.provenance.json": json.dumps(
+                        {"binary_sha256": hashlib.sha256(members[f"libexec/metacodes/metacodes-lean-kernel{suffix}"]).hexdigest()}
                     ) + "\n",
-                    f"libexec/metacodes/metacodes-formal-kernel{suffix}.build-receipt.json": '{"schema_version": 1}\n',
-                    f"libexec/metacodes/metacodes-project-kernel{suffix}.provenance.json": json.dumps(
-                        {"binary_sha256": hashlib.sha256(members[f"libexec/metacodes/metacodes-project-kernel{suffix}"]).hexdigest()}
-                    ) + "\n",
+                    f"libexec/metacodes/metacodes-lean-kernel{suffix}.build-receipt.json": '{"schema_version": 1}\n',
                     "licenses/lean4-LICENSE": "Apache-2.0\n",
                     "licenses/gmp-COPYINGv2": "GPL-2.0\n",
                     "licenses/gmp-COPYINGv3": "GPL-3.0\n",

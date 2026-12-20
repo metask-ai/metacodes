@@ -296,7 +296,7 @@ class ProjectHarnessE3RuntimeTest(unittest.TestCase):
 
     def test_real_signal_runner_crosses_authorization_provider_and_journal(self) -> None:
         binary_raw = os.environ.get("METACODES_TEST_PROJECT_HARNESS_PRODUCTION_BIN")
-        kernel_raw = os.environ.get("METACODES_TEST_PROJECT_KERNEL_PATH")
+        kernel_raw = os.environ.get("METACODES_TEST_LEAN_KERNEL_PATH")
         if platform.system() != "Darwin" or not binary_raw or not kernel_raw:
             self.skipTest("native macOS production binary/kernel not configured")
         repo = Path(__file__).resolve().parents[3]
@@ -402,7 +402,7 @@ class ProjectHarnessE3RuntimeTest(unittest.TestCase):
     def test_real_evolved_runner_lean_authorizes_host_source_cas_rewrite(self) -> None:
         binary_raw = os.environ.get("METACODES_TEST_PROJECT_HARNESS_PRODUCTION_BIN")
         driver_raw = os.environ.get("METACODES_TEST_PROJECT_HARNESS_LIFECYCLE_DRIVER")
-        kernel_raw = os.environ.get("METACODES_TEST_PROJECT_KERNEL_PATH")
+        kernel_raw = os.environ.get("METACODES_TEST_LEAN_KERNEL_PATH")
         lake_raw = os.environ.get("METACODES_TEST_PROJECT_LAKE_PATH")
         if platform.system() != "Darwin" or not all((binary_raw, driver_raw, kernel_raw, lake_raw)):
             self.skipTest("native macOS lifecycle artifacts are not configured")
@@ -541,7 +541,7 @@ class ProjectHarnessE3RuntimeTest(unittest.TestCase):
     def test_real_factorial_cells_share_one_native_executor(self) -> None:
         binary_raw = os.environ.get("METACODES_TEST_PROJECT_HARNESS_PRODUCTION_BIN")
         driver_raw = os.environ.get("METACODES_TEST_PROJECT_HARNESS_LIFECYCLE_DRIVER")
-        kernel_raw = os.environ.get("METACODES_TEST_PROJECT_KERNEL_PATH")
+        kernel_raw = os.environ.get("METACODES_TEST_LEAN_KERNEL_PATH")
         lake_raw = os.environ.get("METACODES_TEST_PROJECT_LAKE_PATH")
         tinykg_raw = os.environ.get("METACODES_TEST_TINYKG_BIN")
         if platform.system() != "Darwin" or not all(
@@ -747,7 +747,7 @@ class ProjectHarnessE3RuntimeTest(unittest.TestCase):
 
     def test_real_runner_timeout_persists_authorized_failure_without_retry(self) -> None:
         binary_raw = os.environ.get("METACODES_TEST_PROJECT_HARNESS_PRODUCTION_BIN")
-        kernel_raw = os.environ.get("METACODES_TEST_PROJECT_KERNEL_PATH")
+        kernel_raw = os.environ.get("METACODES_TEST_LEAN_KERNEL_PATH")
         if platform.system() != "Darwin" or not binary_raw or not kernel_raw:
             self.skipTest("native macOS production binary/kernel not configured")
         repo = Path(__file__).resolve().parents[3]

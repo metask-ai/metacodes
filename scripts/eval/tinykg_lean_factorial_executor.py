@@ -1393,7 +1393,7 @@ def freeze_verification_manifest(
     workspace.mkdir(mode=0o700)
     production = _artifact(production_binary)
     frozen_ripgrep = _artifact(ripgrep)
-    kernel_path = production_binary.parent.parent / "libexec/metacodes/metacodes-project-kernel"
+    kernel_path = production_binary.parent.parent / "libexec/metacodes/metacodes-lean-kernel"
     kernel = _artifact(kernel_path)
     kernel = {
         **kernel,

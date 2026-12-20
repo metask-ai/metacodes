@@ -329,6 +329,30 @@ pub fn gitBashEnv() ?[]const u8 {
     return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral(git_bash_env_name), &git_bash_utf8);
 }
 
+pub fn leanKernelPathEnv(out: []u8) ?[]const u8 {
+    if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("METACODES_LEAN_KERNEL_PATH"), out);
+    return envNonEmpty("METACODES_LEAN_KERNEL_PATH");
+}
+
+pub fn legacyKernelEnvSet() ?[]const u8 {
+    const names = [_][]const u8{
+        "METACODES_FORMAL_KERNEL_PATH",
+        "METACODES_FORMAL_KERNEL_SHA256",
+        "METACODES_FORMAL_KERNEL_TIMEOUT_MS",
+        "METACODES_PROJECT_KERNEL_PATH",
+        "METACODES_PROJECT_KERNEL_SHA256",
+        "METACODES_PROJECT_KERNEL_TIMEOUT_MS",
+    };
+    var buf: [256]u8 = undefined;
+    inline for (names) |name| {
+        switch (envRaw(name, &buf)) {
+            .unset, .empty => {},
+            .value, .too_long => return name,
+        }
+    }
+    return null;
+}
+
 pub fn formalKernelPathEnv(out: []u8) ?[]const u8 {
     if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("METACODES_FORMAL_KERNEL_PATH"), out);
     return envNonEmpty("METACODES_FORMAL_KERNEL_PATH");
@@ -896,6 +920,7 @@ test "kernel and rg path env helpers treat empty as unset" {
         name: []const u8,
         get: *const fn ([]u8) ?[]const u8,
     }{
+        .{ .name = "METACODES_LEAN_KERNEL_PATH", .get = leanKernelPathEnv },
         .{ .name = "METACODES_FORMAL_KERNEL_PATH", .get = formalKernelPathEnv },
         .{ .name = "METACODES_PROJECT_KERNEL_PATH", .get = projectKernelPathEnv },
     };

@@ -30,8 +30,8 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
     const kernel = (try core.formal_test_kernel.resolve(std.testing.io, .formal)) orelse return error.SkipZigTest;
     // This L2 intentionally exercises the production host-config seam. Avoid
     // clobbering a caller's deployment pin inside the aggregate test process.
-    if (std.c.getenv("METACODES_FORMAL_KERNEL_PATH") != null or
-        std.c.getenv("METACODES_FORMAL_KERNEL_SHA256") != null)
+    if (std.c.getenv("METACODES_LEAN_KERNEL_PATH") != null or
+        std.c.getenv("METACODES_LEAN_KERNEL_SHA256") != null)
         return error.SkipZigTest;
     const checker_path = kernel.path;
     const checker_hash: []const u8 = &kernel.expected_sha256;
@@ -41,12 +41,12 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
     defer allocator.free(checker_path_z);
     const checker_hash_z = try allocator.dupeZ(u8, checker_hash);
     defer allocator.free(checker_hash_z);
-    if (setenv("METACODES_FORMAL_KERNEL_PATH", checker_path_z.ptr, 1) != 0)
+    if (setenv("METACODES_LEAN_KERNEL_PATH", checker_path_z.ptr, 1) != 0)
         return error.SkipZigTest;
-    defer _ = unsetenv("METACODES_FORMAL_KERNEL_PATH");
-    if (setenv("METACODES_FORMAL_KERNEL_SHA256", checker_hash_z.ptr, 1) != 0)
+    defer _ = unsetenv("METACODES_LEAN_KERNEL_PATH");
+    if (setenv("METACODES_LEAN_KERNEL_SHA256", checker_hash_z.ptr, 1) != 0)
         return error.SkipZigTest;
-    defer _ = unsetenv("METACODES_FORMAL_KERNEL_SHA256");
+    defer _ = unsetenv("METACODES_LEAN_KERNEL_SHA256");
 
     const tinykg_bin = findTinyKg(allocator) orelse return error.SkipZigTest;
     defer allocator.free(tinykg_bin);
@@ -256,7 +256,7 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
     defer allocator.free(tampered_hash);
     tampered_hash[0] = if (tampered_hash[0] == '0') '1' else '0';
     try std.testing.expectEqual(@as(c_int, 0), setenv(
-        "METACODES_FORMAL_KERNEL_SHA256",
+        "METACODES_LEAN_KERNEL_SHA256",
         tampered_hash.ptr,
         1,
     ));

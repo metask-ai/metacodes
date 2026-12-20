@@ -1,23 +1,3 @@
-"""Run the built executable's `doctor` against real Lean kernel artifacts and
-require that each kernel's provenance sidecar is accepted by the loader that
-owns it.
-
-`zig build test` proves both loaders against hand-written manifests; this
-script closes the other half of the contract: the sidecar that
-`scripts/build-formal-kernel.sh` / `scripts/build-project-harness-kernel.sh`
-actually writes must be the document the product reads. The two halves drifted
-once — the project kernel's v6 sidecar was validated with the formal kernel's
-v4 loader, so `doctor --strict` failed on every pinned project kernel
-(2026-09-21) — and no CI step ran a real sidecar through doctor.
-
-The executable need not pin the kernels: each kernel is handed to doctor
-through its environment pair (`METACODES_<KIND>_KERNEL_PATH` plus `_SHA256`,
-the digest computed here), which resolves it with `source=env`, holds the file
-to the pair's digest (`expected_sha256` / `match`) and validates the sidecar
-exactly as an adjacent, pinned kernel would be. Python 3.9, stdlib only.
-
-usage: verify_kernel_provenance.py <metacodes-exe> [--formal <kernel>] [--project <kernel>]
-"""
 from __future__ import annotations
 
 import argparse
@@ -29,12 +9,20 @@ import sys
 import tempfile
 from pathlib import Path
 
-# kind -> (doctor check name, path variable, digest variable)
-KINDS = {
-    "formal": ("formal_kernel", "METACODES_FORMAL_KERNEL_PATH", "METACODES_FORMAL_KERNEL_SHA256"),
-    "project": ("project_kernel", "METACODES_PROJECT_KERNEL_PATH", "METACODES_PROJECT_KERNEL_SHA256"),
-}
-KERNEL_ENV = tuple(variable for _, path_var, sha_var in KINDS.values() for variable in (path_var, sha_var))
+PATH_VAR = "METACODES_LEAN_KERNEL_PATH"
+SHA_VAR = "METACODES_LEAN_KERNEL_SHA256"
+CHECK_NAMES = ("formal_kernel", "project_kernel")
+KERNEL_ENV = (
+    PATH_VAR,
+    SHA_VAR,
+    "METACODES_LEAN_KERNEL_TIMEOUT_MS",
+    "METACODES_FORMAL_KERNEL_PATH",
+    "METACODES_FORMAL_KERNEL_SHA256",
+    "METACODES_FORMAL_KERNEL_TIMEOUT_MS",
+    "METACODES_PROJECT_KERNEL_PATH",
+    "METACODES_PROJECT_KERNEL_SHA256",
+    "METACODES_PROJECT_KERNEL_TIMEOUT_MS",
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -45,25 +33,19 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def evaluate(report: object, kernels: dict[str, tuple[Path, str]]) -> list[str]:
-    """Findings for a `doctor --json` document run with `kernels` (kind ->
-    (absolute path, sha256)) in the environment: each named kernel must have
-    resolved from the environment at that path, be held to that digest and
-    match it, and its sidecar must have been accepted (`provenance: true`)."""
+def evaluate(report: object, kernel: tuple[Path, str]) -> list[str]:
     checks = report.get("checks") if isinstance(report, dict) else None
     if not isinstance(checks, list):
         return ["doctor: report has no checks array"]
     by_name = {check.get("name"): check for check in checks if isinstance(check, dict)}
+    path, digest = kernel
     findings: list[str] = []
-    for kind, (path, digest) in kernels.items():
-        name = KINDS[kind][0]
+    for name in CHECK_NAMES:
         check = by_name.get(name)
         if check is None:
             findings.append(f"{name}: doctor reports no such check")
             continue
         resolved = check.get("resolved_path")
-        # Lexical comparison: doctor echoes the path it was given, and a
-        # symlink must be judged as the symlink (the runtime opens NOFOLLOW).
         if not isinstance(resolved, str) or Path(resolved).absolute() != path.absolute():
             findings.append(f"{name}: resolved to {resolved!r}, expected {path}")
         if check.get("source") != "env":
@@ -80,14 +62,11 @@ def evaluate(report: object, kernels: dict[str, tuple[Path, str]]) -> list[str]:
     return findings
 
 
-def run(executable: Path, kernels: dict[str, tuple[Path, str]]) -> list[str]:
+def run(executable: Path, kernel: tuple[Path, str]) -> list[str]:
+    path, digest = kernel
     env = {key: value for key, value in os.environ.items() if key not in KERNEL_ENV}
-    for kind, (path, digest) in kernels.items():
-        _, path_var, sha_var = KINDS[kind]
-        # The path exactly as supplied (made absolute lexically, symlinks
-        # kept): doctor must admit or refuse *this* path, as the runtime would.
-        env[path_var] = str(path.absolute())
-        env[sha_var] = digest
+    env[PATH_VAR] = str(path.absolute())
+    env[SHA_VAR] = digest
     with tempfile.TemporaryDirectory() as neutral_cwd:
         completed = subprocess.run(
             [str(executable), "doctor", "--json"],
@@ -104,37 +83,27 @@ def run(executable: Path, kernels: dict[str, tuple[Path, str]]) -> list[str]:
         report = json.loads(completed.stdout)
     except json.JSONDecodeError:
         return [f"doctor stdout is not JSON: {completed.stdout[:200]!r}"]
-    return evaluate(report, kernels)
+    return evaluate(report, kernel)
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("executable", type=Path, help="the built bin/metacodes")
-    parser.add_argument("--formal", type=Path, help="the formal kernel binary (its .provenance.json and .build-receipt.json sit beside it)")
-    parser.add_argument("--project", type=Path, help="the project kernel binary (its .provenance.json sits beside it)")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("executable", type=Path)
+    parser.add_argument("--kernel", type=Path, required=True)
     args = parser.parse_args(argv[1:])
     if not args.executable.is_file():
         print(f"{args.executable} is not a file", file=sys.stderr)
         return 2
-    # doctor runs from a neutral directory, so the path must survive the chdir.
+    if not args.kernel.is_file():
+        print(f"lean_kernel: {args.kernel} is not a file", file=sys.stderr)
+        return 2
     executable = args.executable.resolve()
-    kernels: dict[str, tuple[Path, str]] = {}
-    for kind in KINDS:
-        path = getattr(args, kind)
-        if path is None:
-            continue
-        if not path.is_file():
-            print(f"{KINDS[kind][0]}: {path} is not a file", file=sys.stderr)
-            return 2
-        kernels[kind] = (path.absolute(), sha256_file(path))
-    if not kernels:
-        parser.error("name at least one kernel (--formal / --project)")
-    findings = run(executable, kernels)
+    kernel = (args.kernel.absolute(), sha256_file(args.kernel))
+    findings = run(executable, kernel)
     for finding in findings:
         print(finding)
     if not findings:
-        for kind, (path, digest) in kernels.items():
-            print(f"{KINDS[kind][0]} {path} sha256={digest} provenance=true")
+        print(f"lean_kernel {kernel[0]} sha256={kernel[1]} provenance=true")
     return 1 if findings else 0
 
 

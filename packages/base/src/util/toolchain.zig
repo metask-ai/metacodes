@@ -20,14 +20,10 @@ const sync = @import("platform").sync;
 
 const RG_NAME = if (is_windows) "rg.exe" else "rg";
 pub const KernelName = enum { formal, project };
-const FORMAL_KERNEL_NAME = if (is_windows) "metacodes-formal-kernel.exe" else "metacodes-formal-kernel";
-const PROJECT_KERNEL_NAME = if (is_windows) "metacodes-project-kernel.exe" else "metacodes-project-kernel";
+const LEAN_KERNEL_NAME = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
 
-fn kernelFileName(name: KernelName) []const u8 {
-    return switch (name) {
-        .formal => FORMAL_KERNEL_NAME,
-        .project => PROJECT_KERNEL_NAME,
-    };
+fn kernelFileName(_: KernelName) []const u8 {
+    return LEAN_KERNEL_NAME;
 }
 
 /// 仓库 vendored 二进制(manifest-pinned,见 vendor/ripgrep/manifest.json)。
@@ -82,14 +78,10 @@ var init_mutex: sync.Mutex = .{};
 pub const Layout = enum { development, release };
 var current_layout: Layout = .development;
 
-var formal_kernel_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-var project_kernel_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-var formal_kernel_buf: [std.fs.max_path_bytes]u8 = undefined;
-var project_kernel_buf: [std.fs.max_path_bytes]u8 = undefined;
-var formal_kernel_initialized = false;
-var project_kernel_initialized = false;
-var formal_kernel_cached: ?[:0]const u8 = null;
-var project_kernel_cached: ?[:0]const u8 = null;
+var lean_kernel_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+var lean_kernel_buf: [std.fs.max_path_bytes]u8 = undefined;
+var lean_kernel_initialized = false;
+var lean_kernel_cached: ?[:0]const u8 = null;
 
 /// Must be called before the first resolution. A later call is a programming error.
 pub fn setLayout(layout: Layout) void {
@@ -332,8 +324,10 @@ test "ripgrep beside a library is found in an SDK package and in a bundle's bin"
     );
 }
 
-/// Resolve the fixed install-prefix location without consulting process state.
-/// The caller owns `buf`; the result is null when the adjacent kernel is absent.
+pub fn leanKernelPathBeside(exe_path: []const u8, buf: []u8) ?[:0]const u8 {
+    return kernelPathBeside(exe_path, .formal, buf);
+}
+
 pub fn kernelPathBeside(exe_path: []const u8, name: KernelName, buf: []u8) ?[:0]const u8 {
     const exe_dir = std.fs.path.dirname(exe_path) orelse return null;
     const prefix = std.fs.path.dirname(exe_dir) orelse return null;
@@ -358,42 +352,22 @@ pub fn kernelPathBeside(exe_path: []const u8, name: KernelName, buf: []u8) ?[:0]
     return buf[0..index :0];
 }
 
-/// Uncached: `<prefix>/libexec/metacodes/<kernel>` beside the **physical** executable
-/// (`selfExeRealPath`), so a symlinked install resolves the prefix the symlink points into.
-/// `exe_buf` receives the executable path, `buf` the kernel path; both outlive the result.
 fn kernelBesideSelf(name: KernelName, exe_buf: []u8, buf: []u8) ?[:0]const u8 {
     const exe = @import("platform").paths.selfExeRealPath(exe_buf) orelse return null;
     return kernelPathBeside(exe, name, buf);
 }
 
-/// Cached adjacent kernel resolution. The init mutex also protects the static
-/// sentinel byte: a first concurrent probe must not return another kernel's path.
+pub fn leanKernelAdjacentPath() ?[:0]const u8 {
+    return kernelAdjacentPath(.formal);
+}
+
 pub fn kernelAdjacentPath(name: KernelName) ?[:0]const u8 {
     _ = init_mutex.lock();
     defer _ = init_mutex.unlock();
-    const initialized = switch (name) {
-        .formal => formal_kernel_initialized,
-        .project => project_kernel_initialized,
-    };
-    if (initialized) return switch (name) {
-        .formal => formal_kernel_cached,
-        .project => project_kernel_cached,
-    };
-    const resolved = switch (name) {
-        .formal => kernelBesideSelf(name, &formal_kernel_exe_buf, &formal_kernel_buf),
-        .project => kernelBesideSelf(name, &project_kernel_exe_buf, &project_kernel_buf),
-    };
-    switch (name) {
-        .formal => {
-            formal_kernel_cached = resolved;
-            formal_kernel_initialized = true;
-        },
-        .project => {
-            project_kernel_cached = resolved;
-            project_kernel_initialized = true;
-        },
-    }
-    return resolved;
+    if (lean_kernel_initialized) return lean_kernel_cached;
+    lean_kernel_cached = kernelBesideSelf(name, &lean_kernel_exe_buf, &lean_kernel_buf);
+    lean_kernel_initialized = true;
+    return lean_kernel_cached;
 }
 
 /// PATH 逐目录拼 <dir><sep>rg[.exe],存在即返回(写进 path_buf,静态)。
@@ -520,8 +494,7 @@ fn stageSymlinkedInstall(tmp: *std.testing.TmpDir, root_buf: []u8) ![]const u8 {
     try tmp.dir.createDirPath(std.testing.io, "elsewhere");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "prefix/bin/metacodes", .data = "#!/bin/sh\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "prefix/bin/" ++ RG_NAME, .data = "#!/bin/sh\n" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "prefix/libexec/metacodes/" ++ FORMAL_KERNEL_NAME, .data = "kernel" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "prefix/libexec/metacodes/" ++ PROJECT_KERNEL_NAME, .data = "kernel" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "prefix/libexec/metacodes/" ++ LEAN_KERNEL_NAME, .data = "kernel" });
     const root = root_buf[0..try tmp.dir.realPath(std.testing.io, root_buf)];
     var real_buf: [std.fs.max_path_bytes]u8 = undefined;
     const real = try std.fmt.bufPrint(&real_buf, "{s}/prefix/bin/metacodes", .{root});
@@ -550,9 +523,9 @@ test "adjacent rg and kernels resolve when the executable is invoked through a s
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     var out: [std.fs.max_path_bytes]u8 = undefined;
     const formal = kernelBesideSelf(.formal, &exe_buf, &out) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expect_buf, "{s}/prefix/libexec/metacodes/{s}", .{ root, FORMAL_KERNEL_NAME }), formal);
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expect_buf, "{s}/prefix/libexec/metacodes/{s}", .{ root, LEAN_KERNEL_NAME }), formal);
     const project = kernelBesideSelf(.project, &exe_buf, &out) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expect_buf, "{s}/prefix/libexec/metacodes/{s}", .{ root, PROJECT_KERNEL_NAME }), project);
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expect_buf, "{s}/prefix/libexec/metacodes/{s}", .{ root, LEAN_KERNEL_NAME }), project);
 }
 
 test "adjacent lookups from the symlink directory itself find nothing (the fix is realpath, not a second search root)" {
@@ -585,7 +558,7 @@ test "kernelPathBeside finds an adjacent Kernel without dot segments" {
     const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe = try std.fmt.bufPrint(&exe_buf, "{s}/bin/metacodes", .{root});
-    const file_name = if (is_windows) "metacodes-formal-kernel.exe" else "metacodes-formal-kernel";
+    const file_name = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
     var file_buf: [std.fs.max_path_bytes]u8 = undefined;
     const file = try std.fmt.bufPrint(&file_buf, "libexec/metacodes/{s}", .{file_name});
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file, .data = "kernel" });

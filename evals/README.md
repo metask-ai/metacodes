@@ -306,7 +306,7 @@ python3 scripts/eval/cli.py run-multi \
   --experiment evals/experiments/long-horizon-three-arm-calibration-v2.json \
   --binary zig-out/bin/metacodes \
   --tinykg-binary zig-out/vendor/tinykg/tinykg \
-  --formal-kernel zig-out/libexec/metacodes/metacodes-formal-kernel \
+  --formal-kernel zig-out/libexec/metacodes/metacodes-lean-kernel \
   --revision "$(git rev-parse HEAD)" \
   --output-dir /tmp/metacodes-lh3-calibration \
   --dry-run --plan-output /tmp/metacodes-lh3-calibration-plan.json
@@ -315,7 +315,7 @@ python3 scripts/eval/cli.py run-multi \
   --experiment evals/experiments/long-horizon-three-arm-confirmatory-v2.json \
   --binary zig-out/bin/metacodes \
   --tinykg-binary zig-out/vendor/tinykg/tinykg \
-  --formal-kernel zig-out/libexec/metacodes/metacodes-formal-kernel \
+  --formal-kernel zig-out/libexec/metacodes/metacodes-lean-kernel \
   --revision "$(git rev-parse HEAD)" \
   --output-dir /tmp/metacodes-lh3-confirmatory \
   --dry-run --plan-output /tmp/metacodes-lh3-confirmatory-plan.json

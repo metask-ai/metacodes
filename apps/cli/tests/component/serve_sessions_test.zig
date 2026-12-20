@@ -1795,3 +1795,230 @@ test "#447 serve --sessions: HTTP and UDS fill one session's 64-item queue; the 
     try expectSessionQueued(&fx, held, 64);
     try std.testing.expectEqual(requests_while_held + 2, fx.provider.requestCount());
 }
+
+test "serve completes a Run when legacy kernel env vars are set" {
+    const paths = @import("platform").paths;
+    const saved_formal = try paths.envOwnedZ(std.testing.allocator, "METACODES_FORMAL_KERNEL_PATH");
+    defer {
+        defer if (saved_formal) |v| std.testing.allocator.free(v);
+        paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", saved_formal) catch {};
+    }
+    const saved_project = try paths.envOwnedZ(std.testing.allocator, "METACODES_PROJECT_KERNEL_PATH");
+    defer {
+        defer if (saved_project) |v| std.testing.allocator.free(v);
+        paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", saved_project) catch {};
+    }
+    try paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", "/tmp/old-formal");
+    try paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", "/tmp/old-project");
+
+    var fx: Fixture = undefined;
+    try fx.setup(.{});
+    defer fx.deinit();
+    const id = try fx.create("");
+    const sse = try Stream.openSse(&fx, id);
+    defer sse.destroy();
+    try fx.message(id, "hello with legacy env");
+    try sse.waitFor("hello from the provider");
+    try sse.waitFor("\"run_done\"");
+}
+
+test "serve completes a Run with active project-rules bundle when legacy kernel env vars are set" {
+    const resolved_kernel = (try core.formal_test_kernel.resolve(std.testing.io, .project)) orelse return error.SkipZigTest;
+    const paths = @import("platform").paths;
+    const a = std.testing.allocator;
+    const kernel_config = core.project_harness_runtime.Config{
+        .checker_path = resolved_kernel.path,
+        .expected_sha256 = resolved_kernel.expected_sha256,
+    };
+
+    var fx: Fixture = undefined;
+    try fx.setup(.{});
+    defer fx.deinit();
+    const arena = fx.arena.allocator();
+
+    const evidence_dir = try std.fmt.allocPrint(arena, "{s}/evidence", .{fx.state_root});
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/project-rules", .{fx.state_root});
+    try core.util_fs.mkdirParents(evidence_dir);
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const project_root = @import("platform").fs.getCwd(&cwd_buf) orelse return error.FileNotFound;
+    const project = core.project_rule_bundle.projectIdentity(project_root);
+
+    const shaHex = struct {
+        fn call(bytes: []const u8) [64]u8 {
+            var d: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &d, .{});
+            return std.fmt.bytesToHex(d, .lower);
+        }
+    }.call;
+
+    const sid = core.session_id.SessionId.fromSlice("fedcba9876543210fedcba98").?;
+    var journal = try core.tool_observation_journal.Journal.init(evidence_dir, sid);
+    const sink = journal.sink();
+    try std.testing.expect(sink.emit(.{ .dispatch_started = .{
+        .id = "fixture-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .input_bytes = 2,
+        .input_sha256 = shaHex("{}"),
+    } }));
+    try std.testing.expect(sink.emit(.{ .dispatch_finished = .{
+        .id = "fixture-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .outcome = .succeeded,
+        .error_code = null,
+        .elapsed_ms = 1,
+        .result_present = true,
+        .result_bytes = 2,
+        .result_sha256 = shaHex("ok"),
+        .effect = null,
+        .effect_valid = true,
+    } }));
+    try journal.finishRun("end_turn");
+    const binding = try journal.runBinding();
+    journal.deinit();
+
+    const spec: core.project_rule_spec.Spec = .{
+        .target = .{ .tool = "Write" },
+        .deny_target = true,
+        .max_input_bytes = 8192,
+        .max_agent_depth = 4,
+        .authoritative_only = true,
+        .effect_requirement = .none,
+    };
+    const proposer = [_]u8{'b'} ** 64;
+    const candidate = try core.rule_candidate.persist(evidence_dir, .{
+        .project_sha256 = project,
+        .proposer_sha256 = proposer,
+        .invariant = "Successful target effects satisfy the project rule.",
+        .rule_spec = spec,
+        .lean_source = "def spec : RuleSpec := { targetTool := \"Write\", denyTarget := true, maxInputBytes := 8192, maxAgentDepth := 4, authoritativeOnly := true, effectRequirement := .none }; theorem spec_valid : valid spec = true := by rfl",
+        .source = .{ .agent_reflection = .{
+            .observation = binding,
+            .reflector_sha256 = proposer,
+            .falsifier = "A concrete dispatch violates the promoted rule.",
+        } },
+    });
+
+    const source_dir = try std.fmt.allocPrint(arena, "{s}/build-source-{s}", .{ evidence_dir, candidate.candidate_id[0..] });
+    try core.util_fs.mkdirParents(source_dir);
+    var loaded_candidate = try core.rule_candidate.load(arena, evidence_dir, candidate.candidate_id);
+    defer loaded_candidate.deinit();
+    const spec_bytes = try core.project_rule_spec.renderCanonical(arena, loaded_candidate.rule_spec);
+    const export_output = try std.fmt.allocPrint(arena, "{s}\n", .{spec_bytes});
+    const audit = "'CandidateRule.spec_valid' does not depend on any axioms\n";
+    const trusted_names = [_][]const u8{ "trusted-lake", "trusted-sdk.lean", "trusted-sdk.olean" };
+    const trusted_contents = [_][]const u8{ "lake-binary", "sdk-source", "sdk-olean" };
+    var owned_paths: [3][]const u8 = undefined;
+    for (trusted_names, trusted_contents, 0..) |name, bytes, idx| {
+        owned_paths[idx] = try std.fmt.allocPrint(arena, "{s}/{s}-{s}", .{ evidence_dir, name, candidate.candidate_id[0..] });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = owned_paths[idx], .data = bytes });
+    }
+    const authoritative_path = try std.fmt.allocPrint(arena, "{s}/{s}{s}.json", .{ evidence_dir, core.rule_candidate.FILE_PREFIX, candidate.candidate_id[0..] });
+    const authoritative = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, authoritative_path, arena, .limited(1024 * 1024));
+    const artifact_contents = [_][]const u8{ authoritative, spec_bytes, "olean-evidence", "", "", export_output, "", audit, "" };
+    var artifact_hashes: [core.rule_build_bundle.ARTIFACT_NAMES.len][64]u8 = undefined;
+    var records: [core.rule_build_bundle.ARTIFACT_NAMES.len]core.rule_build_bundle.FileRecord = undefined;
+    for (core.rule_build_bundle.ARTIFACT_NAMES, artifact_contents, 0..) |name, bytes, idx| {
+        const p = try std.fmt.allocPrint(arena, "{s}/{s}", .{ source_dir, name });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = p, .data = bytes });
+        artifact_hashes[idx] = shaHex(bytes);
+        records[idx] = .{ .name = name, .bytes = bytes.len, .sha256 = artifact_hashes[idx][0..] };
+    }
+    const manifest: core.rule_build_bundle.Manifest = .{
+        .schema_version = core.rule_build_bundle.MANIFEST_SCHEMA,
+        .candidate_id = candidate.candidate_id[0..],
+        .project_sha256 = project[0..],
+        .lean_source_sha256 = loaded_candidate.lean_source_sha256[0..],
+        .rule_spec_sha256 = shaHex(spec_bytes)[0..],
+        .compiled_artifact_sha256 = shaHex(artifact_contents[2])[0..],
+        .compiled_artifact_bytes = artifact_contents[2].len,
+        .toolchain_sha256 = shaHex(trusted_contents[0])[0..],
+        .toolchain_bytes = trusted_contents[0].len,
+        .sdk_sha256 = shaHex(trusted_contents[1])[0..],
+        .sdk_bytes = trusted_contents[1].len,
+        .sdk_olean_sha256 = shaHex(trusted_contents[2])[0..],
+        .sdk_olean_bytes = trusted_contents[2].len,
+        .axiom_policy = "empty",
+        .forbidden_declaration_count = 0,
+        .unexpected_axiom_count = 0,
+        .network_disabled = true,
+        .secrets_absent = true,
+        .source_bounded = true,
+        .output_bounded = true,
+        .isolation_backend = "macos-seatbelt-v1",
+        .compile_elapsed_ns = 1,
+        .export_elapsed_ns = 1,
+        .axiom_elapsed_ns = 1,
+        .files = &records,
+        .completion_marker = true,
+    };
+    const manifest_bytes = try std.json.Stringify.valueAlloc(arena, manifest, .{});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/manifest.json", .{source_dir}), .data = manifest_bytes });
+    const trusted: core.rule_build_bundle.TrustedFiles = .{
+        .toolchain_path = owned_paths[0],
+        .sdk_source_path = owned_paths[1],
+        .sdk_olean_path = owned_paths[2],
+    };
+    const build = try core.rule_build_bundle.verifyAndRecord(arena, evidence_dir, source_dir, candidate.candidate_id, project, trusted, .{
+        .builder_sha256 = .{'c'} ** 64,
+        .build_checker_sha256 = .{'1'} ** 64,
+        .auditor_sha256 = .{'d'} ** 64,
+        .axiom_checker_sha256 = .{'2'} ** 64,
+    });
+    const replay_cases = [_]core.rule_evaluation.ReplayCase{
+        .{ .case_id = "unrelated-read-admitted", .expected_admit = true, .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } },
+        .{ .case_id = "target-negative", .expected_admit = false, .signal = .{ .pre = .{ .tool = "Write", .input_bytes = 2, .agent_depth = 0, .authoritative = true, .file_target_state = .regular_existing } } },
+        .{ .case_id = "target-proven-missing", .expected_admit = false, .signal = .{ .pre = .{ .tool = "Write", .input_bytes = 2, .agent_depth = 0, .authoritative = true, .file_target_state = .missing } } },
+    };
+    const replay = try core.rule_evaluation.evaluateAndRecordReplay(arena, evidence_dir, evidence_dir, candidate.candidate_id, project, build.axiom_receipt_id, .{'e'} ** 64, kernel_config, &replay_cases);
+    const shadow_decisions = [_]core.rule_evaluation.ShadowDecision{.{ .decision_id = "fixture-read-pre", .dispatch_id = "fixture-read", .observed_admit = true, .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } }};
+    const shadow = try core.rule_evaluation.evaluateAndRecordShadow(arena, evidence_dir, evidence_dir, candidate.candidate_id, project, replay.receipt_id, .{'f'} ** 64, kernel_config, binding, &shadow_decisions);
+    _ = try core.project_rule_bundle.promote(arena, .{
+        .evidence_dir = evidence_dir,
+        .project_rules_dir = rules_dir,
+        .candidate_id = candidate.candidate_id,
+        .project_sha256 = project,
+        .shadow_receipt_id = shadow.receipt_id,
+        .promoter_sha256 = .{'7'} ** 64,
+        .trusted_build_files = trusted,
+        .config = kernel_config,
+    });
+    try std.testing.expect(core.project_rule_bundle.hasActive(rules_dir));
+
+    const saved_lean_path = try paths.envOwnedZ(a, "METACODES_LEAN_KERNEL_PATH");
+    defer {
+        defer if (saved_lean_path) |v| a.free(v);
+        paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", saved_lean_path) catch {};
+    }
+    const saved_lean_sha = try paths.envOwnedZ(a, "METACODES_LEAN_KERNEL_SHA256");
+    defer {
+        defer if (saved_lean_sha) |v| a.free(v);
+        paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", saved_lean_sha) catch {};
+    }
+    const saved_formal = try paths.envOwnedZ(a, "METACODES_FORMAL_KERNEL_PATH");
+    defer {
+        defer if (saved_formal) |v| a.free(v);
+        paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", saved_formal) catch {};
+    }
+    const saved_project = try paths.envOwnedZ(a, "METACODES_PROJECT_KERNEL_PATH");
+    defer {
+        defer if (saved_project) |v| a.free(v);
+        paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", saved_project) catch {};
+    }
+    try paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", try arena.dupeZ(u8, resolved_kernel.path));
+    try paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", try arena.dupeZ(u8, &resolved_kernel.expected_sha256));
+    try paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", "/tmp/old-formal");
+    try paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", "/tmp/old-project");
+
+    const id = try fx.create("");
+    const sse = try Stream.openSse(&fx, id);
+    defer sse.destroy();
+    try fx.message(id, "hello with active bundle and legacy env");
+    try sse.waitFor("hello from the provider");
+    try sse.waitFor("\"run_done\"");
+}
