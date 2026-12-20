@@ -1361,7 +1361,9 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
             Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
             Incoming::Advance(due) => {
                 advance_due(self.kernel, &due);
-                self.pending.dirty = true;
+                if self.kernel.debug_steps() != steps {
+                    self.pending.dirty = true;
+                }
                 (None, None)
             }
             Incoming::InputClosed | Incoming::Ending => (None, None),

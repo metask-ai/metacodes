@@ -14,14 +14,28 @@ fn reply(pace_ms: u64, rows: usize) -> String {
     script
 }
 
-fn last_row(s: &Session) -> Option<usize> {
-    s.lines()
+fn mark_number(mark: &str, key: &str) -> Option<usize> {
+    mark.split(';')
+        .find_map(|f| f.strip_prefix(key)?.parse().ok())
+}
+
+fn stop_frame_ready(mark: &str, lines: &[String]) -> bool {
+    let notice = metacodes_tui::app::INTERRUPTED.trim();
+    mark.contains("input") && lines.iter().any(|l| l.contains(notice))
+}
+
+fn last_row_in(lines: &[String]) -> Option<usize> {
+    lines
         .iter()
         .filter_map(|l| {
             let rest = l.trim().strip_prefix("row ")?;
             rest.strip_suffix(" of the reply")?.parse().ok()
         })
         .max()
+}
+
+fn last_row(s: &Session) -> Option<usize> {
+    last_row_in(&s.lines())
 }
 
 fn start(script: &str) -> Session {
@@ -90,13 +104,39 @@ fn a_long_reply_streamed_every_millisecond_keeps_painting_and_stops_on_esc() {
     let sent = Instant::now();
     s.send(b"\x1b");
     assert!(
-        s.try_wait_for(Duration::from_secs(2), |s| s.status().contains("input")),
+        s.try_wait_for(Duration::from_secs(2), |s| {
+            stop_frame_ready(&s.status(), &s.lines())
+        }),
         "Esc did not stop the reply within {:?}\n{}",
         sent.elapsed(),
         s.dump()
     );
+    let stopped_mark = s.status();
+    let stopped_steps = mark_number(&stopped_mark, "steps=");
+    let stopped_frame = mark_number(&stopped_mark, "frame=");
+    assert!(
+        stopped_steps.is_some() && stopped_frame.is_some(),
+        "{stopped_mark}"
+    );
+    #[cfg(not(windows))]
     let stopped = last_row(&s);
     s.settle(Duration::from_millis(300));
+    let after_mark = s.status();
+    assert!(after_mark.contains("input"), "{after_mark}\n{}", s.dump());
+    assert_eq!(
+        mark_number(&after_mark, "steps="),
+        stopped_steps,
+        "{after_mark}\n{}",
+        s.dump()
+    );
+    assert_eq!(
+        mark_number(&after_mark, "frame="),
+        stopped_frame,
+        "{after_mark}\n{}",
+        s.dump()
+    );
+    assert!(last_row(&s).is_some(), "\n{}", s.dump());
+    #[cfg(not(windows))]
     assert_eq!(last_row(&s), stopped, "\n{}", s.dump());
 }
 
@@ -238,4 +278,21 @@ fn a_flood_of_thinking_chunks_in_line_mode_finishes_promptly() {
     std::fs::write(&path, script).unwrap();
     let text = line_mode_output(&path, Duration::from_secs(10));
     assert!(text.contains("thinking is over"), "{text}");
+}
+
+#[test]
+fn stop_frame_waits_for_the_interrupted_notice_after_an_input_mark() {
+    let stale_screen = vec!["  row 03011 of the reply".to_string()];
+    let input_mark = "frame=11;steps=762;size=80x24;body=20;follow;input;";
+    assert!(!stop_frame_ready(input_mark, &stale_screen));
+    assert_eq!(last_row_in(&stale_screen), Some(3011));
+
+    let repainted_screen = vec![
+        "  row 03047 of the reply".to_string(),
+        metacodes_tui::app::INTERRUPTED.to_string(),
+    ];
+    assert!(stop_frame_ready(input_mark, &repainted_screen));
+    assert_eq!(last_row_in(&repainted_screen), Some(3047));
+    assert_eq!(mark_number(input_mark, "steps="), Some(762));
+    assert_eq!(mark_number(input_mark, "frame="), Some(11));
 }
