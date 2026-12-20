@@ -1349,6 +1349,35 @@ fn adoptRunInputs(
     }
 }
 
+fn invalidToolCallIdJson(id_len: usize, allocator: std.mem.Allocator) ![]u8 {
+    if (id_len == 0) {
+        return tool_error.errorToJson(
+            "InvalidToolCallId",
+            "InvalidToolCallId: the tool_call_id is empty; send the call again with a non-empty id of at most {d} bytes",
+            .{tools_common.MAX_TOOL_CALL_ID_BYTES},
+            allocator,
+        );
+    }
+    return tool_error.errorToJson(
+        "InvalidToolCallId",
+        "InvalidToolCallId: the tool_call_id is {d} bytes, exceeding the maximum of {d} bytes; send the call again with a shorter id",
+        .{ id_len, tools_common.MAX_TOOL_CALL_ID_BYTES },
+        allocator,
+    );
+}
+
+fn admitToolCallId(requested: msg.ToolUse, allocator: std.mem.Allocator) !?tool_exec_mod.Slot {
+    if (tools_common.validToolCallId(requested.id)) return null;
+    return .{
+        .decision = .denied,
+        .name = requested.name,
+        .id = requested.id,
+        .input = requested.input,
+        .content = try invalidToolCallIdJson(requested.id.len, allocator),
+        .is_error = true,
+    };
+}
+
 const ArgsAdmission = union(enum) {
     /// Canonical arguments, owned by the admitted slot.
     admitted: []u8,
@@ -1470,6 +1499,7 @@ const ToolAdmission = struct {
     verifier_leads: bool,
 
     fn admit(self: *const ToolAdmission, requested: msg.ToolUse, allocator: std.mem.Allocator) !tool_exec_mod.Slot {
+        if (try admitToolCallId(requested, allocator)) |rejected| return rejected;
         const tu = if (@import("../tools/call_tool.zig").resolve(requested)) |resolution| switch (resolution) {
             .call => |call| call,
             .invalid => |reason| return .{
@@ -3881,7 +3911,7 @@ const TurnDriver = struct {
                         // A call the confirm gate marks must wait for its prompt;
                         // started here it would run before the user answered.
                         const needs_confirm = if (permission_ctx.confirm_gate) |gate| gate.requires(tu.id, tu.name) else false;
-                        if (prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
+                        if (tools_common.validToolCallId(tu.id) and prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
                             prefetch_ctx.isPrefetchSafe(tu.name))
                         prefetch: {
                             // The same argument admission as the authoritative path
@@ -4840,6 +4870,12 @@ const TurnDriver = struct {
                 else => continue,
             };
             total_tool_calls += 1;
+            if (try admitToolCallId(tu, allocator)) |rejected| {
+                var denied = rejected;
+                errdefer denied.deinit(allocator);
+                try slots.append(allocator, denied);
+                continue;
+            }
             if (required_first_pending) {
                 const route = required_first_route.?;
                 const exact_required_call = dialect_mod.matchesRequiredFirst(

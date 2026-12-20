@@ -339,8 +339,20 @@ empty `### Migration`.
   `INTERNAL_ERROR` and leaving the Session unusable (#1548). If a permission
   request still cannot be tied to one call, only that call is denied, as its
   tool result, and the Run and Session keep working. A call whose
-  `tool_call_id` is empty or longer than 1024 bytes still ends the Run with
-  `INTERNAL_ERROR` and leaves the Session unusable; that is tracked in #1585.
+  `tool_call_id` is empty or longer than 1024 bytes is now rejected at
+  admission as `InvalidToolCallId` (#1585, see below).
+
+- A tool call whose `tool_call_id` is empty or longer than 1024 bytes is now
+  rejected at admission before any permission check, Permission callback,
+  `policy_decision` event, `permission_provenance` event, or speculative
+  prefetch (#1585). The model receives the recoverable tool error
+  `invalid_args` (`category` `user_error`, `recoverable` true, `detail` naming
+  `InvalidToolCallId`), and the Run and Session continue normally with no
+  `STATUS_INTERNAL_ERROR` or `STATUS_INVALID_STATE`. An `ExecuteCode` inner
+  call whose derived `<id>/js/<index>` exceeds 1024 bytes is rejected the same
+  way. Valid `tool_call_id` values of 1 to 1024 bytes keep the existing
+  permission checks and audit records. No C layout, status code, or ABI
+  revision change (stays in unreleased revision 36).
 
 - A `Task`, `Agent` or `TaskBatch` sub-agent's tool call, including one from a
   sub-agent started inside an active Skill, no longer leaves a permission

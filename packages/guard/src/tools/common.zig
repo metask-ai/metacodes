@@ -48,6 +48,12 @@ pub fn extractJsonArg(data: []const u8, field: []const u8) ?[]const u8 {
     return value;
 }
 
+pub const MAX_TOOL_CALL_ID_BYTES: usize = 1024;
+
+pub fn validToolCallId(id: []const u8) bool {
+    return id.len != 0 and id.len <= MAX_TOOL_CALL_ID_BYTES;
+}
+
 pub const ArgsError = error{
     /// The arguments name one key twice at the same level. Readers disagree
     /// on which one wins, so neither the permission check nor the tool may
@@ -914,4 +920,13 @@ test "spawnCaptureToSpoolTimed stops and reaps a child that closed its output an
     try std.testing.expect(pfs.lastErrnoIs(.SRCH));
     try std.testing.expectEqual(@as(c_int, -1), std.c.kill(-pid, @enumFromInt(0)));
     try std.testing.expect(pfs.lastErrnoIs(.SRCH));
+}
+
+test "validToolCallId accepts 1..1024 bytes and rejects empty or oversized ids" {
+    try std.testing.expect(!validToolCallId(""));
+    try std.testing.expect(validToolCallId("a"));
+    const max_id = "b" ** MAX_TOOL_CALL_ID_BYTES;
+    const too_long = "c" ** (MAX_TOOL_CALL_ID_BYTES + 1);
+    try std.testing.expect(validToolCallId(max_id));
+    try std.testing.expect(!validToolCallId(too_long));
 }

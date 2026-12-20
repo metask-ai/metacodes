@@ -3241,6 +3241,16 @@ decision and the tool all read the arguments in one canonical spelling;
 whitespace around a colon or a different escape does not change what any
 of them sees.
 
+A tool call whose `tool_call_id` is empty or exceeds 1024 bytes is rejected at
+admission before any permission check, Permission callback, `policy_decision`
+event, `permission_provenance` event, or speculative prefetch (#1585). Its
+result is the ordinary tool error `invalid_args` (`category` `user_error`,
+`recoverable` true, `detail` naming `InvalidToolCallId`), and the Run and
+Session keep working with no `STATUS_INTERNAL_ERROR`. An `ExecuteCode` inner
+call whose derived `<id>/js/<index>` exceeds 1024 bytes is rejected the same
+way. A valid `tool_call_id` of 1 to 1024 bytes, including the 1024-byte
+boundary, is admitted, checked, and audited as before.
+
 A Permission callback request names the call it asks about in `tool_call_id`.
 A foreground sub-agent that runs on the Run's thread asks through the same
 callback, and then `tool_call_id` is the sub-agent's own call: it appears in
@@ -5394,6 +5404,7 @@ allocations or unbounded work:
 | one `ReadArtifact` chunk | 32 KiB |
 | one encoded model-visible Host tool error payload | 1 MiB |
 | one Session ID | 64 bytes |
+| one `tool_call_id` | 1024 bytes (non-empty) |
 | one Runtime/Session metadata string | 1 MiB |
 | total Runtime metadata | 16 MiB |
 | total Session metadata | 4 MiB |
