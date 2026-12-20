@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = PROJECT_ROOT / "release" / "manifest.schema.json"
 sys.path.insert(0, str(PROJECT_ROOT))
 from scripts.stage_tinykg_binary import _parse_store_info  # noqa: E402
+from scripts.verify_install_prefix import check_build_strip as _check_build_strip_findings  # noqa: E402
 
 
 class BundleError(Exception):
@@ -344,6 +346,12 @@ def evaluate_doctor_report(report: object, prefix: Path, manifest: dict) -> None
             raise BundleError(f"doctor does not accept the {name} staging receipt (provenance={check.get('provenance')!r}); the bundle ships one that must describe this binary")
 
 
+def check_build_strip(prefix: Path, manifest: dict) -> None:
+    findings = _check_build_strip_findings(prefix, manifest)
+    if findings:
+        raise BundleError("; ".join(findings))
+
+
 def verify(prefix: Path, native: bool) -> list[str]:
     """Every finding, in check order; an empty list is a verified bundle."""
     findings: list[str] = []
@@ -351,7 +359,7 @@ def verify(prefix: Path, native: bool) -> list[str]:
         manifest = load_manifest(prefix)
     except BundleError as exc:
         return [f"check 1 (manifest): {exc}"]
-    for label, check in (("check 1 (files)", check_files), ("check 7 (licences)", check_licenses)):
+    for label, check in (("check 1 (files)", check_files), ("check 1 (build.strip)", check_build_strip), ("check 7 (licences)", check_licenses)):
         try:
             check(prefix, manifest)
         except BundleError as exc:
@@ -592,6 +600,62 @@ def self_test() -> int:
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "tinykgd", expected_sha256=None), root, manifest), "the executable pins tinykgd None")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "tinykgd", source="env"), root, manifest), "expected the adjacent bundle copy")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "tinykg", sha256="ab" * 32), root, manifest), "doctor sees tinykg digest")
+
+        def _elf(section_names: tuple[str, ...]) -> bytes:
+            names = [".shstrtab", *section_names]
+            table = b"\0"
+            offsets = []
+            for item in names:
+                offsets.append(len(table))
+                table += item.encode() + b"\0"
+            table += b"\0" * (-len(table) % 8)
+            section_offset = 64 + len(table)
+            header = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + struct.pack(
+                "<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, section_offset, 0, 64, 0, 0, 64, len(names) + 1, 1)
+            sections = b"\0" * 64 + struct.pack("<IIQQQQIIQQ", offsets[0], 3, 0, 0, 64, len(table), 0, 0, 1, 0)
+            for off in offsets[1:]:
+                sections += struct.pack("<IIQQQQIIQQ", off, 1, 0, 0, 0, 0, 0, 0, 1, 0)
+            return header + table + sections
+
+        def _macho(symbol_types: tuple[int, ...]) -> bytes:
+            symtab_offset = 32 + 24
+            symbols = b"".join(struct.pack("<IBBHQ", 1, kind, 1, 0, 0) for kind in symbol_types)
+            strings = b"\0_s\0"
+            header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+            command = struct.pack("<IIIIII", 2, 24, symtab_offset, len(symbol_types), symtab_offset + len(symbols), len(strings))
+            return header + command + symbols + strings
+
+        def _with_bin(rel: str, data: bytes, strip_flag: bool) -> dict:
+            digest = _write(root, rel, data)
+            updated = json.loads(json.dumps(manifest))
+            updated["build"]["strip"] = strip_flag
+            for entry in updated["files"]:
+                if entry["path"] == rel:
+                    entry["sha256"] = digest
+            for comp in updated["components"]:
+                if comp["path"] == rel:
+                    comp["sha256"] = digest
+            _write_manifest(root, updated)
+            return updated
+
+        _with_bin("bin/metacodes", _elf((".text", ".rodata")), True)
+        if verify(root, native=False):
+            raise SystemExit("self-test: stripped ELF with build.strip=true must verify")
+        _with_bin("bin/metacodes", _elf((".text", ".symtab")), True)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes: manifest says true, binary is unstripped")
+        _with_bin("bin/metacodes", _elf((".text", ".symtab")), False)
+        if verify(root, native=False):
+            raise SystemExit("self-test: unstripped ELF with build.strip=false must verify")
+        _with_bin("bin/metacodes", _elf((".text", ".rodata")), False)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes: manifest says false, binary is stripped")
+        _with_bin("bin/metacodes", _macho((0x0F, 0x01, 0x3C)), True)
+        if verify(root, native=False):
+            raise SystemExit("self-test: Mach-O with N_OPT (0x3c) and build.strip=true must verify")
+        _with_bin("bin/metacodes", _macho((0x0F, 0x24, 0x3C)), True)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes: manifest says true, binary is unstripped")
+        _with_bin("bin/metacodes", _macho((0x0F, 0x24, 0x3C)), False)
+        if verify(root, native=False):
+            raise SystemExit("self-test: Mach-O with STAB and build.strip=false must verify")
     print("verify_release_bundle: self-test ok")
     return 0
 

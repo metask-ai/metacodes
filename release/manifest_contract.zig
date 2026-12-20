@@ -863,6 +863,25 @@ test "identity rules each have their own error" {
     try testing.expectError(error.PreBuildMetadataMismatch, validateIdentity(m, pre_expected));
 }
 
+test "build strip matches both true and false expected states" {
+    const components = linuxComponents("0.1.0");
+    var m = validManifest(&components, &linux_files);
+    var expected = expectedStable();
+
+    m.build.strip = true;
+    expected.strip = true;
+    try validateIdentity(m, expected);
+
+    m.build.strip = false;
+    try testing.expectError(error.BuildMismatch, validateIdentity(m, expected));
+
+    expected.strip = false;
+    try validateIdentity(m, expected);
+
+    m.build.strip = true;
+    try testing.expectError(error.BuildMismatch, validateIdentity(m, expected));
+}
+
 test "file rules each have their own error" {
     var buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var storage: PathStorage = undefined;
