@@ -10504,6 +10504,8 @@ metacodes-core.tool_file_target.resolve: fn resolve( allocator: std.mem.Allocato
 metacodes-core.tool_args: file
 metacodes-core.tool_args.setErrorDetail: fn setErrorDetail( slot: ?*?[]const u8, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype, ) void
 metacodes-core.tool_args.extractJsonArg: fn extractJsonArg(data: []const u8, field: []const u8) ?[]const u8
+metacodes-core.tool_args.MAX_TOOL_CALL_ID_BYTES: const usize = 1024
+metacodes-core.tool_args.validToolCallId: fn validToolCallId(id: []const u8) bool
 metacodes-core.tool_args.ArgsError: const = error{ DuplicateArgumentKey, InvalidArgumentsJson, OutOfMemory, }
 metacodes-core.tool_args.sameArgs: fn sameArgs(scratch: std.mem.Allocator, a: []const u8, b: []const u8) error{OutOfMemory}!bool
 metacodes-core.tool_args.canonicalizeArgs: fn canonicalizeArgs(allocator: std.mem.Allocator, args: []const u8) ArgsError![]u8

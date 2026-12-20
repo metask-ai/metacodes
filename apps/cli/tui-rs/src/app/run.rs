@@ -1361,7 +1361,9 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
             Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
             Incoming::Advance(due) => {
                 advance_due(self.kernel, &due);
-                self.pending.dirty = true;
+                if self.kernel.debug_steps() != steps {
+                    self.pending.dirty = true;
+                }
                 (None, None)
             }
             Incoming::InputClosed | Incoming::Ending => (None, None),
@@ -1817,5 +1819,53 @@ mod ticker_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(ticker.is_finished());
+    }
+
+    #[test]
+    fn advance_marks_dirty_only_when_a_step_runs() {
+        let (tx, rx) = mpsc::channel::<Incoming>();
+        let sink: KernelSink = Arc::new(move |msg| {
+            let _ = tx.send(Incoming::Kernel(msg));
+        });
+        let script = Script::parse("think one\n").unwrap();
+        let mut kernel = FakeKernel::new(script, Pace::Manual, sink);
+        let mut state = super::UiState::new(kernel.session_info(), 80, 24);
+        let mut pending = super::Pending::default();
+        {
+            let mut pump = super::LoopPump {
+                rx: &rx,
+                state: &mut state,
+                kernel: &mut kernel,
+                pending: &mut pending,
+                last_frame: Instant::now(),
+                keys: None,
+            };
+            let due = Arc::new(AtomicUsize::new(1));
+            assert_eq!(
+                super::Pump::handle(&mut pump, Incoming::Advance(due)),
+                super::Handled::Stepped
+            );
+        }
+        assert!(pending.dirty);
+        assert_eq!(kernel.debug_steps(), 1);
+
+        pending.dirty = false;
+        {
+            let mut pump = super::LoopPump {
+                rx: &rx,
+                state: &mut state,
+                kernel: &mut kernel,
+                pending: &mut pending,
+                last_frame: Instant::now(),
+                keys: None,
+            };
+            let due = Arc::new(AtomicUsize::new(1));
+            assert_eq!(
+                super::Pump::handle(&mut pump, Incoming::Advance(due)),
+                super::Handled::Done
+            );
+        }
+        assert!(!pending.dirty);
+        assert_eq!(kernel.debug_steps(), 1);
     }
 }
