@@ -2082,18 +2082,19 @@ reached through such a link.
 
 The `acceptEdits` working-directory check and the `permissions.deny`,
 `permissions.ask` and `permissions.allow` path rules (`Read(...)`, `Edit(...)`,
-`Write(...)`) read the path the tool opens, but they do not yet follow links
-the way the protected-path check does. On Linux and macOS they also compare
-the resolved path of a file that already exists (an allow rule and the
-working-directory check need both paths, a deny or ask rule either); a new
-file below a linked directory, or a link whose target cannot be resolved, is
-judged by the path as written. On Windows they do not follow symbolic links or
-junctions at all. Following links there, and failing closed when a link cannot
-be resolved, is tracked in
-[#1567](https://github.com/metask-ai/metacodes/issues/1567). Deny and ask path
-rules match as the protected paths do on every platform; an allow path rule
-matches as the host opens files: case-insensitively with both separators on
-Windows, and case-sensitively with `/` only elsewhere, where a differently
+`Write(...)`) read the path the tool opens and its physical path (the physical
+path of its longest existing prefix with the remaining segments appended,
+following symbolic links and Windows junctions on every platform). An allow
+rule and the working-directory check need both the opened path and the physical
+path to match (comparing the physical path against both the literal and
+physicalized anchor or working directory so a workspace rooted under a link or
+junction still allows edits inside it); a deny or ask rule matches when either
+path matches. When no physical path can be worked out, including through a
+dangling link, both checks fail closed: an allow rule and the
+working-directory check do not match, and a deny or ask rule matches. Deny and
+ask path rules match as the protected paths do on every platform; an allow path
+rule matches as the host opens files: case-insensitively with both separators
+on Windows, and case-sensitively with `/` only elsewhere, where a differently
 spelled path asks instead.
 
 AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`

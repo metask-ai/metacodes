@@ -1477,3 +1477,38 @@ test "a credential-to-file write asks over an active skill's allow and over a se
         try std.testing.expectEqual(Decision.ask, check(&.{ .mode = mode, .session_rules = &memory }, "Bash", write));
     }
 }
+
+test "#1567 acceptEdits blocks dangling symlink to missing ~/.kube/config and allows edits in symlinked workspace root" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "real_work/src");
+    try tmp.dir.createDirPath(std.testing.io, "home");
+    try tmp.dir.createDirPath(std.testing.io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const real_work = try std.fs.path.join(a, &.{ root, "real_work" });
+    defer a.free(real_work);
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(home);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    const kube_target = try std.fs.path.join(a, &.{ home, ".kube", "config" });
+    defer a.free(kube_target);
+    try tmp.dir.symLink(std.testing.io, real_work, "work_link", .{ .is_directory = true });
+    try tmp.dir.symLink(std.testing.io, kube_target, "real_work/x", .{});
+    try tmp.dir.symLink(std.testing.io, outside, "real_work/esc_dir", .{ .is_directory = true });
+
+    const work_link = try std.fs.path.join(a, &.{ root, "work_link" });
+    defer a.free(work_link);
+    const ctx = Context{
+        .mode = .accept_edits,
+        .match_ctx = .{ .cwd = work_link, .project_root = work_link, .home = home, .alloc = a },
+        .path_check_allocator = a,
+    };
+
+    try expectDecision1558(.deny, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"x\",\"content\":\"pwned\"}" });
+    try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"esc_dir/new.txt\",\"content\":\"pwned\"}" });
+    try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/ok.txt\",\"content\":\"ok\"}" });
+}
