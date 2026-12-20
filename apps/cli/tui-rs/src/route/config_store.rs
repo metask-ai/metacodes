@@ -192,6 +192,7 @@ fn acquire(target: &Path) -> Result<Lock, String> {
         cfg!(windows),
         Duration::from_millis(5),
         create_record,
+        std::thread::sleep,
     )
 }
 
@@ -200,11 +201,12 @@ fn acquire_at(
     on_windows: bool,
     initial_backoff: Duration,
     mut create: impl FnMut(&Path) -> std::io::Result<()>,
+    mut sleep: impl FnMut(Duration),
 ) -> Result<Lock, String> {
     let mut backoff = initial_backoff;
     let max_backoff = Duration::from_millis(100);
     let mut last_transient = None;
-    for _ in 0..=100 {
+    for attempt in 0..=100 {
         match create(lock) {
             Ok(()) => return Ok(Lock(lock.to_path_buf())),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -215,16 +217,17 @@ fn acquire_at(
                 {
                     return Ok(Lock(lock.to_path_buf()));
                 }
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(max_backoff);
             }
             Err(e) if is_transient_lock_error(e.kind(), e.raw_os_error(), on_windows) => {
                 last_transient = Some(e.kind());
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(max_backoff);
             }
             Err(e) => return Err(format!("{:?}", e.kind())),
         }
+        if attempt == 100 {
+            break;
+        }
+        sleep(backoff);
+        backoff = (backoff * 2).min(max_backoff);
     }
     if on_windows
         && let Some(kind) = last_transient
@@ -303,16 +306,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("config.json.lock");
         let mut calls = 0usize;
-        let acquired = acquire_at(&lock, true, Duration::ZERO, |_| {
-            calls += 1;
-            if calls == 1 {
-                Err(std::io::Error::from(ErrorKind::PermissionDenied))
-            } else {
-                Ok(())
-            }
-        });
+        let mut sleeps = 0usize;
+        let acquired = acquire_at(
+            &lock,
+            true,
+            Duration::ZERO,
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::from(ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| sleeps += 1,
+        );
         assert_eq!(acquired.err(), None);
         assert_eq!(calls, 2);
+        assert_eq!(sleeps, 1);
     }
 
     #[test]
@@ -320,16 +331,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("config.json.lock");
         let mut calls = 0usize;
-        let acquired = acquire_at(&lock, true, Duration::ZERO, |_| {
-            calls += 1;
-            match calls {
-                1 => Err(std::io::Error::from_raw_os_error(32)),
-                2 => Err(std::io::Error::from_raw_os_error(33)),
-                _ => Ok(()),
-            }
-        });
+        let mut sleeps = 0usize;
+        let acquired = acquire_at(
+            &lock,
+            true,
+            Duration::ZERO,
+            |_| {
+                calls += 1;
+                match calls {
+                    1 => Err(std::io::Error::from_raw_os_error(32)),
+                    2 => Err(std::io::Error::from_raw_os_error(33)),
+                    _ => Ok(()),
+                }
+            },
+            |_| sleeps += 1,
+        );
         assert_eq!(acquired.err(), None);
         assert_eq!(calls, 3);
+        assert_eq!(sleeps, 2);
     }
 
     #[test]
@@ -337,12 +356,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("config.json.lock");
         let mut calls = 0usize;
-        let err = acquire_at(&lock, true, Duration::ZERO, |_| {
-            calls += 1;
-            Err(std::io::Error::from(ErrorKind::PermissionDenied))
-        });
+        let mut sleeps = 0usize;
+        let err = acquire_at(
+            &lock,
+            true,
+            Duration::ZERO,
+            |_| {
+                calls += 1;
+                Err(std::io::Error::from(ErrorKind::PermissionDenied))
+            },
+            |_| sleeps += 1,
+        );
         assert_eq!(err.err().as_deref(), Some("PermissionDenied"));
         assert_eq!(calls, 101);
+        assert_eq!(sleeps, 100);
     }
 
     #[test]
@@ -350,16 +377,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("config.json.lock");
         let mut calls = 0usize;
-        let err = acquire_at(&lock, true, Duration::ZERO, |_| {
-            calls += 1;
-            if calls == 1 {
-                Err(std::io::Error::from(ErrorKind::PermissionDenied))
-            } else {
-                Err(std::io::Error::from(ErrorKind::AlreadyExists))
-            }
-        });
+        let mut sleeps = 0usize;
+        let err = acquire_at(
+            &lock,
+            true,
+            Duration::ZERO,
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::from(ErrorKind::PermissionDenied))
+                } else {
+                    Err(std::io::Error::from(ErrorKind::AlreadyExists))
+                }
+            },
+            |_| sleeps += 1,
+        );
         assert_eq!(err.err().as_deref(), Some("LockBusy"));
         assert_eq!(calls, 101);
+        assert_eq!(sleeps, 100);
     }
 
     #[test]
@@ -367,11 +402,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("config.json.lock");
         let mut calls = 0usize;
-        let err = acquire_at(&lock, false, Duration::ZERO, |_| {
-            calls += 1;
-            Err(std::io::Error::from(ErrorKind::PermissionDenied))
-        });
+        let mut sleeps = 0usize;
+        let err = acquire_at(
+            &lock,
+            false,
+            Duration::ZERO,
+            |_| {
+                calls += 1;
+                Err(std::io::Error::from(ErrorKind::PermissionDenied))
+            },
+            |_| sleeps += 1,
+        );
         assert_eq!(err.err().as_deref(), Some("PermissionDenied"));
         assert_eq!(calls, 1);
+        assert_eq!(sleeps, 0);
     }
 }

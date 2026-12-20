@@ -118,8 +118,8 @@ fn a_long_reply_streamed_every_millisecond_keeps_painting_and_stops_on_esc() {
         stopped_steps.is_some() && stopped_frame.is_some(),
         "{stopped_mark}"
     );
-    #[cfg(not(windows))]
     let stopped = last_row(&s);
+    assert!(stopped.is_some(), "\n{}", s.dump());
     s.settle(Duration::from_millis(300));
     let after_mark = s.status();
     assert!(after_mark.contains("input"), "{after_mark}\n{}", s.dump());
@@ -135,8 +135,6 @@ fn a_long_reply_streamed_every_millisecond_keeps_painting_and_stops_on_esc() {
         "{after_mark}\n{}",
         s.dump()
     );
-    assert!(last_row(&s).is_some(), "\n{}", s.dump());
-    #[cfg(not(windows))]
     assert_eq!(last_row(&s), stopped, "\n{}", s.dump());
 }
 
