@@ -43,6 +43,12 @@ impl Drop for EnvGuard {
 
 #[test]
 fn a_graph_service_that_never_answers_does_not_hold_the_start() {
+    let _lock = LEAN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = EnvGuard::save(&[
+        "METACODES_KG_URL",
+        "METACODES_KG_API_KEY",
+        "METACODES_KG_EXPECTED_BUILD_ID",
+    ]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -103,12 +109,18 @@ fn run_one_tui_turn_without_active_bundle() {
 fn a_missing_lean_kernel_does_not_block_tui_session_startup() {
     let _lock = LEAN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = EnvGuard::save(&[
+        "METACODES_KG_URL",
+        "METACODES_KG_API_KEY",
+        "METACODES_KG_EXPECTED_BUILD_ID",
         "METACODES_LEAN_KERNEL_PATH",
         "METACODES_LEAN_KERNEL_SHA256",
         "METACODES_FORMAL_KERNEL_PATH",
         "METACODES_PROJECT_KERNEL_PATH",
     ]);
     unsafe {
+        std::env::remove_var("METACODES_KG_URL");
+        std::env::remove_var("METACODES_KG_API_KEY");
+        std::env::remove_var("METACODES_KG_EXPECTED_BUILD_ID");
         std::env::remove_var("METACODES_LEAN_KERNEL_PATH");
         std::env::remove_var("METACODES_LEAN_KERNEL_SHA256");
         std::env::remove_var("METACODES_FORMAL_KERNEL_PATH");
@@ -121,6 +133,9 @@ fn a_missing_lean_kernel_does_not_block_tui_session_startup() {
 fn a_corrupt_lean_kernel_does_not_block_tui_session_startup() {
     let _lock = LEAN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = EnvGuard::save(&[
+        "METACODES_KG_URL",
+        "METACODES_KG_API_KEY",
+        "METACODES_KG_EXPECTED_BUILD_ID",
         "METACODES_LEAN_KERNEL_PATH",
         "METACODES_LEAN_KERNEL_SHA256",
         "METACODES_FORMAL_KERNEL_PATH",
@@ -131,6 +146,9 @@ fn a_corrupt_lean_kernel_does_not_block_tui_session_startup() {
     let kernel_path = dir.join("metacodes-lean-kernel");
     std::fs::write(&kernel_path, b"corrupt-bytes").unwrap();
     unsafe {
+        std::env::remove_var("METACODES_KG_URL");
+        std::env::remove_var("METACODES_KG_API_KEY");
+        std::env::remove_var("METACODES_KG_EXPECTED_BUILD_ID");
         std::env::set_var("METACODES_LEAN_KERNEL_PATH", &kernel_path);
         std::env::set_var("METACODES_LEAN_KERNEL_SHA256", "0".repeat(64));
         std::env::remove_var("METACODES_FORMAL_KERNEL_PATH");
@@ -144,12 +162,18 @@ fn a_corrupt_lean_kernel_does_not_block_tui_session_startup() {
 fn legacy_kernel_env_vars_do_not_block_tui_session_startup() {
     let _lock = LEAN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = EnvGuard::save(&[
+        "METACODES_KG_URL",
+        "METACODES_KG_API_KEY",
+        "METACODES_KG_EXPECTED_BUILD_ID",
         "METACODES_LEAN_KERNEL_PATH",
         "METACODES_LEAN_KERNEL_SHA256",
         "METACODES_FORMAL_KERNEL_PATH",
         "METACODES_PROJECT_KERNEL_PATH",
     ]);
     unsafe {
+        std::env::remove_var("METACODES_KG_URL");
+        std::env::remove_var("METACODES_KG_API_KEY");
+        std::env::remove_var("METACODES_KG_EXPECTED_BUILD_ID");
         std::env::remove_var("METACODES_LEAN_KERNEL_PATH");
         std::env::remove_var("METACODES_LEAN_KERNEL_SHA256");
         std::env::set_var("METACODES_FORMAL_KERNEL_PATH", "/nonexistent/old-formal");

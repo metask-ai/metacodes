@@ -1961,8 +1961,10 @@ test "doctor reports unhealthy for pinned missing, corrupt, and mismatched kerne
     try stage.tmp.dir.deleteFile(std.testing.io, stage.kernel_rel);
     var missing = try stage.report(allocator, .project);
     defer missing.deinit(allocator);
+    try std.testing.expect(missing.checks[3].resolved_path == null);
     try std.testing.expect(missing.checks[3].sha256 == null);
     try std.testing.expectEqual(@as(?bool, false), missing.checks[3].match);
-    try std.testing.expectEqual(@as(?bool, false), missing.checks[3].provenance);
+    try std.testing.expectEqual(@as(?bool, null), missing.checks[3].provenance);
+    try std.testing.expectEqual(CheckStatus.fail, checkStatus(&missing.checks[3]));
     try std.testing.expect(!missing.healthy());
 }
