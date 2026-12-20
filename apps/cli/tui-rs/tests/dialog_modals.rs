@@ -89,6 +89,7 @@ fn has_clear(fx: &[Effect]) -> bool {
     fx.iter().any(|e| matches!(e, Effect::ClearAndRedraw))
 }
 
+#[cfg(unix)]
 fn has_suspend(fx: &[Effect]) -> bool {
     fx.iter().any(|e| matches!(e, Effect::Suspend))
 }
@@ -280,6 +281,7 @@ fn ctrl_l_clears_the_screen_while_help_is_open() {
     assert!(has_clear(&fx), "Ctrl+L was swallowed: {fx:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_z_suspends_while_a_question_dialog_or_the_viewer_is_open() {
     let dir = tempfile::tempdir().unwrap();
