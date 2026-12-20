@@ -20247,6 +20247,7 @@ const Issue1585Probe = struct {
     asked_id: [1200]u8 = undefined,
     asked_id_len: usize = 0,
     provenance_count: usize = 0,
+    policy_decision_count: usize = 0,
     provenance_id: [1200]u8 = undefined,
     provenance_id_len: usize = 0,
     provenance_decision: ?sdk.protocol.PermissionDecision = null,
@@ -20332,6 +20333,9 @@ const Issue1585Probe = struct {
                     self.provenance_source = prov.source;
                     self.provenance_count += 1;
                 },
+                .policy_decision => {
+                    self.policy_decision_count += 1;
+                },
                 else => {},
             },
             .unknown => {},
@@ -20393,6 +20397,7 @@ fn runIssue1585(
     var config = sessionCreateConfig(&host_config, "test-model");
     var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
     callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
     callbacks.ctx = probe;
     callbacks.on_event = Issue1585Probe.event;
     callbacks.on_ui_request = Issue1585Probe.ui;
@@ -20488,6 +20493,7 @@ test "L2 issue #1585: an empty tool_call_id is rejected as InvalidToolCallId wit
         try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
         try std.testing.expectEqual(@as(usize, 0), probe.ui_calls);
         try std.testing.expectEqual(@as(usize, 0), probe.provenance_count);
+        try std.testing.expectEqual(@as(usize, 0), probe.policy_decision_count);
         try std.testing.expect(!probe.saw_other_request);
         try std.testing.expectEqual(@as(usize, 2), outcome.requests_before_next);
         try expectIssue1585InvalidToolCallId(server, 1, "");
@@ -20516,6 +20522,7 @@ test "L2 issue #1585: a 1025-byte tool_call_id is rejected as InvalidToolCallId 
         try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
         try std.testing.expectEqual(@as(usize, 0), probe.ui_calls);
         try std.testing.expectEqual(@as(usize, 0), probe.provenance_count);
+        try std.testing.expectEqual(@as(usize, 0), probe.policy_decision_count);
         try std.testing.expect(!probe.saw_other_request);
         try std.testing.expectEqual(@as(usize, 2), outcome.requests_before_next);
         try expectIssue1585InvalidToolCallId(server, 1, long_id);
@@ -20545,6 +20552,7 @@ test "L2 issue #1585: a 1024-byte tool_call_id is admitted and audited normally,
         try std.testing.expectEqual(@as(usize, if (ask_read) 1 else 0), probe.ui_calls);
         if (ask_read) try std.testing.expectEqualStrings(boundary_id, probe.askedId());
         try std.testing.expectEqual(@as(usize, 1), probe.provenance_count);
+        try std.testing.expectEqual(@as(usize, 1), probe.policy_decision_count);
         try std.testing.expectEqualStrings(boundary_id, probe.provenanceId());
         try std.testing.expectEqualStrings("Read", probe.provenanceTool());
         try std.testing.expectEqual(@as(?sdk.protocol.PermissionDecision, .allow), probe.provenance_decision);
@@ -20578,11 +20586,22 @@ test "L2 issue #1585: an ExecuteCode inner call whose derived id exceeds 1024 by
     try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
     try std.testing.expectEqual(@as(usize, 0), probe.ui_calls);
     try std.testing.expectEqual(@as(usize, 1), probe.provenance_count);
+    try std.testing.expectEqual(@as(usize, 1), probe.policy_decision_count);
     try std.testing.expectEqualStrings(boundary_id, probe.provenanceId());
     try std.testing.expectEqualStrings("ExecuteCode", probe.provenanceTool());
     try std.testing.expect(!probe.saw_other_request);
     try std.testing.expectEqual(@as(usize, 2), outcome.requests_before_next);
-    try expectIssue1548ReadResult(server, 1, boundary_id, "InvalidToolCallId");
+    const body = try requestBody(server, 1);
+    const outer_text = try issue494ToolResult(a, body, boundary_id);
+    defer a.free(outer_text);
+    errdefer std.debug.print("ExecuteCode tool result: {s}\n", .{outer_text});
+    var outer_parsed = try std.json.parseFromSlice(std.json.Value, a, outer_text, .{});
+    defer outer_parsed.deinit();
+    const inner_err = outer_parsed.value.object.get("value").?.object.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_args", inner_err.get("code").?.string);
+    try std.testing.expectEqualStrings("user_error", inner_err.get("category").?.string);
+    try std.testing.expect(inner_err.get("recoverable").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, inner_err.get("detail").?.string, "InvalidToolCallId") != null);
     try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
     try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
     try std.testing.expectEqual(@as(usize, 3), outcome.requests);

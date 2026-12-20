@@ -929,4 +929,10 @@ test "validToolCallId accepts 1..1024 bytes and rejects empty or oversized ids" 
     const too_long = "c" ** (MAX_TOOL_CALL_ID_BYTES + 1);
     try std.testing.expect(validToolCallId(max_id));
     try std.testing.expect(!validToolCallId(too_long));
+    const utf8_max = ("中" ** 341) ++ "a";
+    const utf8_over = "中" ** 342;
+    try std.testing.expectEqual(@as(usize, MAX_TOOL_CALL_ID_BYTES), utf8_max.len);
+    try std.testing.expectEqual(@as(usize, MAX_TOOL_CALL_ID_BYTES + 2), utf8_over.len);
+    try std.testing.expect(validToolCallId(utf8_max));
+    try std.testing.expect(!validToolCallId(utf8_over));
 }

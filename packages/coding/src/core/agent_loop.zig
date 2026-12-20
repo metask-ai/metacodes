@@ -3910,8 +3910,9 @@ const TurnDriver = struct {
                         } else false;
                         // A call the confirm gate marks must wait for its prompt;
                         // started here it would run before the user answered.
-                        const needs_confirm = if (permission_ctx.confirm_gate) |gate| gate.requires(tu.id, tu.name) else false;
-                        if (tools_common.validToolCallId(tu.id) and prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
+                        const id_valid = tools_common.validToolCallId(tu.id);
+                        const needs_confirm = id_valid and if (permission_ctx.confirm_gate) |gate| gate.requires(tu.id, tu.name) else false;
+                        if (id_valid and prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
                             prefetch_ctx.isPrefetchSafe(tu.name))
                         prefetch: {
                             // The same argument admission as the authoritative path
