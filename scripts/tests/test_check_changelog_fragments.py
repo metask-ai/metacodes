@@ -119,6 +119,29 @@ class ChangelogFragmentsTest(unittest.TestCase):
                 ["- **Direct.**"],
             )
 
+    def test_new_entry_in_sdk_released_section_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            (root / "sdk" / "CHANGELOG.md").write_bytes(
+                SDK_BASE.replace(
+                    "- **Released SDK entry.**",
+                    "- **Sneaked SDK entry.**\n- **Released SDK entry.**",
+                ).encode("utf-8"),
+            )
+            _git(root, "commit", "-qam", "direct sdk released")
+            self.assertEqual(main(["--base", "HEAD^1", "--repo-root", str(root)]), 1)
+            self.assertEqual(
+                misplaced(
+                    SDK_BASE,
+                    SDK_BASE.replace(
+                        "- **Released SDK entry.**",
+                        "- **Sneaked SDK entry.**\n- **Released SDK entry.**",
+                    ),
+                ),
+                [("## 0.23.0 — 2026-12-17", "- **Sneaked SDK entry.**")],
+            )
+
     def test_rewording_a_released_entry_body_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
