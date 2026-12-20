@@ -59,10 +59,10 @@ class ChangelogFragmentsTest(unittest.TestCase):
         _git(root, "init", "-q", "-b", "main")
         (root / "changelog.d").mkdir()
         (root / "sdk" / "changelog.d").mkdir(parents=True)
-        (root / "changelog.d" / "README.md").write_text("# readme\n", encoding="utf-8")
-        (root / "sdk" / "changelog.d" / "README.md").write_text("# readme\n", encoding="utf-8")
-        (root / "CHANGELOG.md").write_text(MAIN_BASE, encoding="utf-8")
-        (root / "sdk" / "CHANGELOG.md").write_text(SDK_BASE, encoding="utf-8")
+        (root / "changelog.d" / "README.md").write_bytes(b"# readme\n")
+        (root / "sdk" / "changelog.d" / "README.md").write_bytes(b"# readme\n")
+        (root / "CHANGELOG.md").write_bytes(MAIN_BASE.encode("utf-8"))
+        (root / "sdk" / "CHANGELOG.md").write_bytes(SDK_BASE.encode("utf-8"))
         _git(root, "add", ".")
         _git(root, "commit", "-qm", "base")
 
@@ -70,9 +70,8 @@ class ChangelogFragmentsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._init_repo(root)
-            (root / "changelog.d" / "1630.fixed.md").write_text(
-                "- **Fix paste.**\n  Details.\n",
-                encoding="utf-8",
+            (root / "changelog.d" / "1630.fixed.md").write_bytes(
+                b"- **Fix paste.**\n  Details.\n",
             )
             _git(root, "add", ".")
             _git(root, "commit", "-qm", "frag")
@@ -155,7 +154,7 @@ class ChangelogFragmentsTest(unittest.TestCase):
             root = Path(tmp)
             self._init_repo(root)
             frag = root / "changelog.d" / "1630.fixed.md"
-            frag.write_text("- **Fix.**\n", encoding="utf-8")
+            frag.write_bytes(b"- **Fix.**\n")
             _git(root, "add", ".")
             _git(root, "commit", "-qm", "add frag")
             frag.unlink()
@@ -193,7 +192,7 @@ class ChangelogFragmentsTest(unittest.TestCase):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 self._init_repo(root)
-                (root / "changelog.d" / name).write_text(body, encoding="utf-8")
+                (root / "changelog.d" / name).write_bytes(body.encode("utf-8"))
                 _git(root, "add", ".")
                 _git(root, "commit", "-qm", "bad")
                 self.assertEqual(main(["--base", "HEAD^1", "--repo-root", str(root)]), 1)
@@ -203,7 +202,7 @@ class ChangelogFragmentsTest(unittest.TestCase):
             root = Path(tmp)
             self._init_repo(root)
             outside = root / "outside.md"
-            outside.write_text("- entry.\n", encoding="utf-8")
+            outside.write_bytes(b"- entry.\n")
             link = root / "changelog.d" / "1630.fixed.md"
             os.symlink(outside, link)
             _git(root, "add", ".")
@@ -214,12 +213,12 @@ class ChangelogFragmentsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._init_repo(root)
-            (root / "sdk" / "changelog.d" / "1630.migration.md").write_text("- rebuild.\n", encoding="utf-8")
+            (root / "sdk" / "changelog.d" / "1630.migration.md").write_bytes(b"- rebuild.\n")
             _git(root, "add", ".")
             _git(root, "commit", "-qm", "sdk migration")
             self.assertEqual(main(["--base", "HEAD^1", "--repo-root", str(root)]), 0)
 
-            (root / "changelog.d" / "1630.migration.md").write_text("- not allowed.\n", encoding="utf-8")
+            (root / "changelog.d" / "1630.migration.md").write_bytes(b"- not allowed.\n")
             _git(root, "add", ".")
             _git(root, "commit", "-qm", "main migration")
             self.assertEqual(main(["--base", "HEAD^1", "--repo-root", str(root)]), 1)

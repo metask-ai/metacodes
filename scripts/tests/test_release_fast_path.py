@@ -62,10 +62,10 @@ class Repo:
         (tmp / "evals" / "plugin-v1").mkdir(parents=True)
         (tmp / rc.ZON).write_text(f'.{{\n    .name = .metacodes,\n    .version = "{version}",\n}}\n', encoding="utf-8")
         (tmp / rc.VERSION_ZIG).write_text(f'pub const semver = "{version}";\n', encoding="utf-8")
-        (tmp / rc.CHANGELOG).write_text(changelog, encoding="utf-8")
+        (tmp / rc.CHANGELOG).write_bytes(changelog.encode("utf-8"))
         (tmp / rc.FRAGMENTS_DIR).mkdir(exist_ok=True)
-        (tmp / rc.FRAGMENTS_DIR / rc.FRAGMENTS_README).write_text("# readme\n", encoding="utf-8")
-        (tmp / MAIN_FRAGMENT).write_text(MAIN_FRAGMENT_BODY, encoding="utf-8")
+        (tmp / rc.FRAGMENTS_DIR / rc.FRAGMENTS_README).write_bytes(b"# readme\n")
+        (tmp / MAIN_FRAGMENT).write_bytes(MAIN_FRAGMENT_BODY.encode("utf-8"))
         (tmp / "src" / "main.zig").write_text("pub fn main() void {}\n", encoding="utf-8")
         fake_repin(tmp)
         self.commit("base")
@@ -141,7 +141,7 @@ class VerifyBumpTest(unittest.TestCase):
 
     def test_a_cut_with_leftover_fragment_takes_the_full_path(self) -> None:
         self.repo.cut()
-        (self.repo.root / MAIN_FRAGMENT).write_text(MAIN_FRAGMENT_BODY, encoding="utf-8")
+        (self.repo.root / MAIN_FRAGMENT).write_bytes(MAIN_FRAGMENT_BODY.encode("utf-8"))
         fake_repin(self.repo.root)
         candidate = self.repo.commit("release: 0.5.0 with leftover fragment")
         with self.assertRaisesRegex(fp.NotABump, "changelog.d/ differs"):
@@ -149,17 +149,17 @@ class VerifyBumpTest(unittest.TestCase):
 
     def test_a_cut_with_added_or_edited_fragment_takes_the_full_path(self) -> None:
         self.repo.cut()
-        (self.repo.root / rc.FRAGMENTS_DIR / "2.fixed.md").write_text("- extra.\n", encoding="utf-8")
+        (self.repo.root / rc.FRAGMENTS_DIR / "2.fixed.md").write_bytes(b"- extra.\n")
         fake_repin(self.repo.root)
         added = self.repo.commit("release: 0.5.0 with added fragment")
         with self.assertRaisesRegex(fp.NotABump, "2.fixed.md"):
             self.verify(added)
 
         git(self.repo.root, "reset", "--hard", self.repo.base)
-        (self.repo.root / rc.FRAGMENTS_DIR / "2.fixed.md").write_text("- extra.\n", encoding="utf-8")
+        (self.repo.root / rc.FRAGMENTS_DIR / "2.fixed.md").write_bytes(b"- extra.\n")
         self.repo.base = self.repo.commit("add second fragment")
         self.repo.cut()
-        (self.repo.root / rc.FRAGMENTS_DIR / "2.fixed.md").write_text("- edited.\n", encoding="utf-8")
+        (self.repo.root / rc.FRAGMENTS_DIR / "2.fixed.md").write_bytes(b"- edited.\n")
         fake_repin(self.repo.root)
         edited = self.repo.commit("release: 0.5.0 with edited fragment")
         with self.assertRaisesRegex(fp.NotABump, "2.fixed.md"):

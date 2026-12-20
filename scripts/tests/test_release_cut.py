@@ -117,7 +117,7 @@ class ChangelogTest(unittest.TestCase):
     def _write_fragments(self, root: Path, items: dict[str, str], frag_dir: str = rc.FRAGMENTS_DIR) -> None:
         directory = root / frag_dir
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / rc.FRAGMENTS_README).write_text("# readme\n", encoding="utf-8")
+        (directory / rc.FRAGMENTS_README).write_bytes(b"# readme\n")
         for name, body in items.items():
             with open(directory / name, "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(body)
@@ -219,7 +219,7 @@ class ChangelogTest(unittest.TestCase):
             root = Path(tmp)
             (root / rc.FRAGMENTS_DIR).mkdir()
             outside = root / "outside.md"
-            outside.write_text("- x.\n", encoding="utf-8")
+            outside.write_bytes(b"- x.\n")
             os.symlink(outside, root / rc.FRAGMENTS_DIR / "1.fixed.md")
             with self.assertRaisesRegex(rc.CutError, "symlinks"):
                 rc.collect_fragments(root, rc.FRAGMENTS_DIR, rc.SUBSECTIONS)
@@ -482,9 +482,9 @@ class Utf8OutputTest(unittest.TestCase):
         _git("init", "-q", "--bare", "-b", "main", str(self.origin), cwd=base)
         _git("init", "-q", "-b", "main", str(self.root), cwd=base)
         write_tree(self.root, main_version="0.2.0-dev")
-        (self.root / rc.CHANGELOG).write_text(CHANGELOG_FIXTURE, encoding="utf-8")
+        (self.root / rc.CHANGELOG).write_bytes(CHANGELOG_FIXTURE.encode("utf-8"))
         (self.root / rc.FRAGMENTS_DIR).mkdir(exist_ok=True)
-        (self.root / rc.FRAGMENTS_DIR / "1.fixed.md").write_text("- one fix: 1.9 µs ↔ ✓.\n", encoding="utf-8")
+        (self.root / rc.FRAGMENTS_DIR / "1.fixed.md").write_bytes("- one fix: 1.9 µs ↔ ✓.\n".encode("utf-8"))
         _git("add", "-A", cwd=self.root)
         _git("commit", "-q", "-m", "chore: init", cwd=self.root)
         _git("tag", "0.1.0", cwd=self.root)

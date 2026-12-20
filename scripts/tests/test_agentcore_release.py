@@ -147,7 +147,7 @@ class Tree(unittest.TestCase):
         (self.root / "src" / "lib.zig").write_text(text, encoding="utf-8")
         frag = self.root / contract.SDK_FRAGMENTS_DIR / "2.fixed.md"
         frag.parent.mkdir(parents=True, exist_ok=True)
-        frag.write_text("- a fix.\n", encoding="utf-8")
+        frag.write_bytes(b"- a fix.\n")
 
 
 class VersionMappingTest(unittest.TestCase):
@@ -231,12 +231,12 @@ class InputDigestTest(Tree):
         contract.set_sdk_version(self.root, "0.13.0")
         rc.apply_version(self.root, "0.10.0")
         (self.root / contract.SDK_CHANGELOG).write_text("# changed\n", encoding="utf-8")
-        (self.root / contract.SDK_FRAGMENTS_DIR / "extra.added.md").write_text("- extra.\n", encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "extra.added.md").write_bytes(b"- extra.\n")
         git(self.root, "add", f"{contract.SDK_FRAGMENTS_DIR}/extra.added.md")
         (self.root / contract.LEDGER).write_text(contract.dump_ledger(contract.Ledger()) + "\n", encoding="utf-8")
         (self.root / "doc" / "note.md").write_text("changed\n", encoding="utf-8")
         self.assertEqual(release.input_digest(self.root), before)
-        (self.root / contract.SDK_FRAGMENTS_DIR / "extra.added.md").write_text("- modified.\n", encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "extra.added.md").write_bytes(b"- modified.\n")
         self.assertEqual(release.input_digest(self.root), before)
         (self.root / contract.SDK_FRAGMENTS_DIR / "extra.added.md").unlink()
         git(self.root, "rm", "-q", f"{contract.SDK_FRAGMENTS_DIR}/extra.added.md")
@@ -396,11 +396,11 @@ class AbiBumpTest(Tree):
 
     def test_the_cut_records_the_new_mapping_and_needs_migration(self) -> None:
         self.bump()
-        (self.root / contract.SDK_FRAGMENTS_DIR / "9.added.md").write_text("- added note.\n", encoding="utf-8")
-        (self.root / contract.SDK_FRAGMENTS_DIR / "9.security.md").write_text("- security note.\n", encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "9.added.md").write_bytes(b"- added note.\n")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "9.security.md").write_bytes(b"- security note.\n")
         with self.assertRaisesRegex(common.CutError, r"\*\.migration\.md"):
             release.apply_cut(self.root, "0.14.0", "2026-11-02")
-        (self.root / contract.SDK_FRAGMENTS_DIR / "9.migration.md").write_text("- rebuild against 27.\n", encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "9.migration.md").write_bytes(b"- rebuild against 27.\n")
         with self.assertRaisesRegex(common.CutError, "needs at least a minor"):
             release.apply_cut(self.root, "0.13.1", "2026-11-02")
         release.apply_cut(self.root, "0.14.0", "2026-11-02")
@@ -450,7 +450,7 @@ class ApplyCutTest(Tree):
         with self.assertRaisesRegex(common.CutError, "must be empty"):
             release.apply_cut(self.root, "0.13.0", "2026-11-01")
         (self.root / contract.SDK_CHANGELOG).write_text(CHANGES, encoding="utf-8")
-        (self.root / contract.SDK_FRAGMENTS_DIR / "1.bogus.md").write_text("- bad.\n", encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "1.bogus.md").write_bytes(b"- bad.\n")
         with self.assertRaisesRegex(common.CutError, "invalid fragment name"):
             release.apply_cut(self.root, "0.13.0", "2026-11-01")
 
