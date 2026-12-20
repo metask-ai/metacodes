@@ -584,3 +584,70 @@ test "L2: any other 400 is not resent" {
     try std.testing.expectError(error.HttpError, client.sendMessageStream(empty, null, null));
     try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
 }
+
+test "L2 #1568 guard: agent_loop asks request_gate once across a connect retry" {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{
+        "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"try again\"}}",
+        OK_SSE,
+    };
+    const statuses = [_][]const u8{ "HTTP/1.1 503 Service Unavailable", "HTTP/1.1 200 OK" };
+    var srv = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    srv.extra_response_headers = "retry-after: 0\r\n";
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = mkClient(a, io_runtime.io(), url);
+    defer client.deinit();
+    var conversation = cc.conversation.Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "return ok");
+    const permission = cc.permission.createContext(.bypass_permissions, a);
+    const definitions: []const cc.json_mod.ToolDefinition = &.{};
+    var writer = cc.writer_backend.WriterBackend.initNull();
+    const backend = writer.backend();
+
+    const CountingGate = struct {
+        asked: usize = 0,
+        last_input_bound: u64 = 0,
+
+        fn gate(self: *@This()) cc.request_gate.Gate {
+            return .{ .ctx = @ptrCast(self), .allows_fn = allows, .allows_request_fn = allowsRequest };
+        }
+
+        fn allows(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.asked += 1;
+            return true;
+        }
+
+        fn allowsRequest(raw: *anyopaque, bound: cc.request_gate.RequestBound) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last_input_bound = bound.max_input_tokens;
+            return allows(raw);
+        }
+    };
+    var counting_gate = CountingGate{};
+
+    const result = try cc.agent_loop.run(
+        &conversation,
+        client.provider(),
+        definitions,
+        &permission,
+        .{
+            .max_turns = 1,
+            .emit_tool_cards = false,
+            .request_gate = counting_gate.gate(),
+        },
+        &backend,
+        a,
+    );
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 1), counting_gate.asked);
+    try std.testing.expect(counting_gate.last_input_bound > 0);
+}
