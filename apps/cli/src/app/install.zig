@@ -288,7 +288,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     if (!in_place) {
         try placeFile(arena, io, try std.fs.path.join(arena, &.{ source_root, "manifest.json" }), try std.fs.path.join(arena, &.{ prefix, "manifest.json" }));
     }
-    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, detail_log);
+    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, log);
     try detail_log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
     const kept_record = if (previous_root) |root| std.mem.eql(u8, root, recorded_root) else false;
     try detail_log.print("state root: {s}{s}\n", .{ resolved_root, if (kept_record) " (kept from the install record)" else "" });
@@ -845,9 +845,6 @@ pub fn fileDigest(io: std.Io, path: []const u8) ![64]u8 {
     return std.fmt.bytesToHex(hashing.hasher.finalResult(), .lower);
 }
 
-/// Files the replaced unit listed and this one does not: a renamed or dropped
-/// asset must not linger beside the new executable. Only manifest paths, each
-/// held inside the prefix, are ever removed.
 const RemoveDroppedOps = struct {
     windows: bool,
     pid: u64,
@@ -878,6 +875,9 @@ fn defaultRenameReplace(ctx: ?*anyopaque, from: []const u8, to: []const u8) bool
     return @import("platform").fs.renameReplace(from_z.ptr, to_z.ptr) == 0;
 }
 
+/// Files the replaced unit listed and this one does not: a renamed or dropped
+/// asset must not linger beside the new executable. Only manifest paths, each
+/// held inside the prefix, are ever removed.
 fn removeDropped(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, old: UnitManifest, new: UnitManifest, log: *std.Io.Writer) !void {
     var arena_ptr = arena;
     const ops: RemoveDroppedOps = .{

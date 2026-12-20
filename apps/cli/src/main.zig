@@ -2006,6 +2006,7 @@ const core_help =
     \\  import                    Import a saved session from another coding agent
     \\  teamwork                  Run or inspect an approved Teamwork SWE loop
     \\  feedback                  Send, export, or reproduce a feedback report
+    \\  runner                    Run one prompt or kernel subcommand without a terminal UI
     \\
     \\Options:
     \\  -h, --help                Show this help and exit

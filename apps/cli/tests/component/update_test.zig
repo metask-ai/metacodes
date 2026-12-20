@@ -2482,7 +2482,8 @@ test "install --upgrade from 0.18.x removes the dropped bin/metacodes-runner fil
 
     const new_unit = try env.stage(.{ .version = "0.19.0" });
     var upgrade_log: std.Io.Writer.Allocating = .init(a);
-    _ = try install.run(a, testing.io, new_unit.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false, .verbose = true }, &upgrade_log.writer);
+    const outcome = try install.run(a, testing.io, new_unit.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false }, &upgrade_log.writer);
+    try testing.expectEqual(install.Detail.brief, outcome.detail);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, installed_runner, .{}));
     try testing.expect(std.mem.indexOf(u8, upgrade_log.written(), "removed ") != null);
 }

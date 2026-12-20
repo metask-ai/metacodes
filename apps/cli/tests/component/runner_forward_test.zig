@@ -277,7 +277,7 @@ test "L2 version: metacodes, metacodes runner, and metacodes-runner print identi
     try testing.expectEqualStrings(cli.json, runner.json);
 }
 
-test "L2 release_layout: doctor --json resolves ripgrep identically for metacodes and metacodes-runner" {
+test "L2 release_layout: doctor --json follows toolchain layout order for adjacent vs PATH ripgrep" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -285,15 +285,52 @@ test "L2 release_layout: doctor --json resolves ripgrep identically for metacode
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmpRoot(a, &tmp);
-    const state = try std.fs.path.joinZ(a, &.{ root, "state" });
+    const exe_name = if (@import("builtin").os.tag == .windows) "metacodes.exe" else "metacodes";
+    const rg_name = if (@import("builtin").os.tag == .windows) "rg.exe" else "rg";
 
-    const cli_ver = try captureVersion(a, paths.cli, &.{ "--version", "--json" });
-    const runner_ver = try captureVersion(a, paths.runner, &.{ "--version", "--json" });
-    const cli_layout = (try std.json.parseFromSliceLeaky(std.json.Value, a, cli_ver.stdout, .{})).object.get("release_layout").?.bool;
-    const runner_layout = (try std.json.parseFromSliceLeaky(std.json.Value, a, runner_ver.stdout, .{})).object.get("release_layout").?.bool;
-    try testing.expectEqual(runner_layout, cli_layout);
+    try tmp.dir.createDirPath(testing.io, "adj");
+    try tmp.dir.createDirPath(testing.io, "pathbin");
+    const adj_exe_rel = try std.fs.path.join(a, &.{ "adj", exe_name });
+    const adj_rg_rel = try std.fs.path.join(a, &.{ "adj", rg_name });
+    const path_rg_rel = try std.fs.path.join(a, &.{ "pathbin", rg_name });
+    try std.Io.Dir.cwd().copyFile(paths.cli, tmp.dir, adj_exe_rel, testing.io, .{});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = adj_rg_rel, .data = "#!/bin/sh\nexit 0\n", .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = path_rg_rel, .data = "#!/bin/sh\nexit 0\n", .flags = .{ .permissions = .executable_file } });
 
-    const cli_doc = try doctorJson(a, paths.cli, state, false);
-    const runner_doc = try doctorJson(a, paths.runner, state, false);
-    try testing.expectEqualStrings(runner_doc.stdout, cli_doc.stdout);
+    const adj_exe = try std.fs.path.join(a, &.{ root, adj_exe_rel });
+    const adj_rg = try std.fs.path.join(a, &.{ root, adj_rg_rel });
+    const path_dir = try std.fs.path.join(a, &.{ root, "pathbin" });
+    const path_rg = try std.fs.path.join(a, &.{ root, path_rg_rel });
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+
+    var env_map = std.process.Environ.Map.init(a);
+    defer env_map.deinit();
+    try env_map.put("HOME", root);
+    try env_map.put("PATH", path_dir);
+    try env_map.put("TTY_SKIP_MODEL", "1");
+
+    const ver = try std.process.run(a, testing.io, .{ .argv = &.{ adj_exe, "--version", "--json" }, .environ_map = &env_map });
+    try testing.expect(ver.term == .exited and ver.term.exited == 0);
+    const cli_layout = (try std.json.parseFromSliceLeaky(std.json.Value, a, ver.stdout, .{})).object.get("release_layout").?.bool;
+    const expected_source = if (cli_layout) "adjacent" else "path";
+    const expected_rg = if (cli_layout) adj_rg else path_rg;
+
+    for ([_][]const []const u8{
+        &.{ adj_exe, "--state-dir", state, "doctor", "--json" },
+        &.{ adj_exe, "--state-dir", state, "runner", "doctor", "--json" },
+    }) |argv| {
+        const res = try std.process.run(a, testing.io, .{ .argv = argv, .environ_map = &env_map });
+        try testing.expect(res.term == .exited and res.term.exited == 0);
+        const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, res.stdout, .{});
+        var found: ?std.json.ObjectMap = null;
+        for (doc.object.get("checks").?.array.items) |item| {
+            if (std.mem.eql(u8, item.object.get("name").?.string, "ripgrep")) {
+                found = item.object;
+                break;
+            }
+        }
+        const rg = found orelse return error.MissingRipgrepCheck;
+        try testing.expectEqualStrings(expected_source, rg.get("source").?.string);
+        try testing.expectEqualStrings(expected_rg, rg.get("resolved_path").?.string);
+    }
 }
