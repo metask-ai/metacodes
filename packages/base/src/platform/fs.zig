@@ -888,7 +888,7 @@ pub fn realpath(file_name: [*:0]const u8, resolved_name: [*]u8) ?[*:0]u8 {
 /// metacodes.exe 会把相邻的 rg/kernel/tinykg 找到链接旁边而不是真二进制旁边)。打不开
 /// (不存在、无权限)→ null,与 POSIX realpath 对不存在路径失败一致——调用方决定退路
 /// (`selfExeRealPath` 退回被调用路径)。Windows 上给出的是磁盘上的规范形态(真实大小写、
-/// 长文件名、映射盘符展开成 `\\server\share`),所以只用于定位,不用于和用户输入比较。
+/// 长文件名、映射盘符展开成 `\\server\share`),与用户输入比对时须对两端做物理化与词法归一化。
 pub fn finalPath(file_name: [*:0]const u8, resolved_name: [*]u8) ?[*:0]u8 {
     if (is_windows) {
         return windowsFinalPath(std.mem.span(file_name), resolved_name);
