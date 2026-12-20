@@ -4591,8 +4591,12 @@ teammate children inherit the ceiling and request gate. ABI Sessions do not
 select the CLI's out-of-process teammate backend. Process obligations remain
 root-Run policy; model-tool children retain their existing defaults.
 
-`on_request(ctx, run_context, request_bound)` runs at the existing Gate's real
-provider boundary, including retries, compaction and context recovery.
+`on_request(ctx, run_context, request_bound)` runs once before each semantic
+provider request at the existing Gate's boundary (including compaction, context
+recovery and same-turn re-issues that restart the request, such as
+rejected-image, mid-stream, overload and stream-turn retries). A Run request's
+connection retries, its replay after a token refresh, and its resend after
+dropping `cache_control` do not ask the gate again.
 `RequestBoundV1` is 24 bytes: size, zero reserved word, then the two u64 token
 bounds (`max_input_tokens`, `max_output_tokens`). These are the serializer's
 reservation and model output ceiling, rather than actual usage. Inputs are
@@ -4604,20 +4608,22 @@ poisons the Session under the existing callback-failed contract. A background
 failure after its parent returns poisons later operations rather than silently
 allowing another request.
 
-The built-in `WebSearch` tool sends a provider request of its own, to the
-search backend `set_route` named when there is one, and the gate is asked
-before every attempt of it, each connection retry included, with that
-request's bounds: the serializer's reservation of the search request and the
-output ceiling of the model it is sent to. A denied attempt is not sent and
-does not stop the Run with `budget`: the tool call returns an error result
-that says the request gate refused the search, and the model's next request
-goes through the gate as usual. The Run's own requests are counted
-differently: the gate is asked once for each of them, and not again before
-its connection retries, so a `WebSearch` request that is retried is asked
-about once per attempt and a Run request once in all (#1568 brings the two
-together). A `WebSearch` request's bounds cover what the request sends and
-the answer it may write; they do not include the search results the server
-adds to the conversation it runs, nor what the provider charges per search.
+The built-in `WebSearch` tool is the exception: it sends a provider request of
+its own, to the search backend `set_route` named when there is one, and the
+gate is asked before every physical attempt of it, each connection retry
+included, with that request's bounds: the serializer's reservation of the search
+request and the output ceiling of the model it is sent to. Within a single
+attempt of that request, a replay after a token refresh and a resend after
+dropping `cache_control` still do not ask the gate again. A denied attempt is
+not sent and does not stop the Run with `budget`: the tool call returns an
+error result that says the request gate refused the search, and the model's
+next request goes through the gate as usual. By contrast, each semantic request
+of the Run itself (and each compaction summary request) asks the gate once,
+and not again before its connection retries, token-refresh replay or
+`cache_control` fallback resend (#1568). A `WebSearch` request's bounds cover
+what the request sends and the answer it may write; they do not include the
+search results the server adds to the conversation it runs, nor what the
+provider charges per search.
 
 The callback may run on any core worker, serialized per retained descriptor,
 without holding the Session lifecycle mutex. Blocking re-entry into that
