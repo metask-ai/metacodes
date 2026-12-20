@@ -33,7 +33,7 @@ pub fn stripRunnerSubcommand(arena: std.mem.Allocator, argv: []const [:0]const u
     return stripped;
 }
 
-pub fn argsFromSlice(arena: std.mem.Allocator, argv: []const [:0]const u8) error{OutOfMemory}!std.process.Args {
+pub fn argsFromSlice(arena: std.mem.Allocator, argv: []const [:0]const u8) error{ OutOfMemory, InvalidUtf8 }!std.process.Args {
     if (builtin.os.tag == .windows) {
         const opt_argv = try arena.alloc(?[*:0]const u8, argv.len);
         for (argv, opt_argv) |src, *dst| dst.* = src.ptr;
