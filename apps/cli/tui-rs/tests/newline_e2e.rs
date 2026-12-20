@@ -5,8 +5,35 @@ use std::time::Duration;
 use common::*;
 use metacodes_tui::term::newline::NEWLINE_ENV;
 
-const ALT_ENTER: &[u8] = b"\x1b\r";
-const SHIFT_ENTER: &[u8] = b"\x1b[13;2u";
+#[cfg(not(windows))]
+fn alt_enter() -> Vec<u8> {
+    b"\x1b\r".to_vec()
+}
+
+#[cfg(windows)]
+fn alt_enter() -> Vec<u8> {
+    key_records(&[
+        "18;56;0;1;2;1",
+        "13;28;13;1;2;1",
+        "13;28;13;0;2;1",
+        "18;56;0;0;0;1",
+    ])
+}
+
+#[cfg(not(windows))]
+fn shift_enter() -> Vec<u8> {
+    b"\x1b[13;2u".to_vec()
+}
+
+#[cfg(windows)]
+fn shift_enter() -> Vec<u8> {
+    key_records(&[
+        "16;42;0;1;16;1",
+        "13;28;13;1;16;1",
+        "13;28;13;0;16;1",
+        "16;42;0;0;0;1",
+    ])
+}
 const KITTY_PUSH: &[u8] = b"\x1b[>1u";
 const SETUP_AVAILABLE: &str = "ctrl + j for newline · /terminal-setup makes shift + ⏎ work here";
 
@@ -14,6 +41,7 @@ struct Launch<'a> {
     handed: Option<&'a str>,
     env: Vec<(&'a str, String)>,
     answers: Answers,
+    #[cfg(unix)]
     cli: Option<&'a str>,
 }
 
@@ -22,6 +50,7 @@ fn apple_terminal(handed: Option<&str>) -> Launch<'_> {
         handed,
         env: vec![("TERM_PROGRAM", "Apple_Terminal".into())],
         answers: Answers::default(),
+        #[cfg(unix)]
         cli: None,
     }
 }
@@ -36,6 +65,7 @@ fn launch(launch: Launch<'_>) -> Session {
     if let Some(handed) = launch.handed {
         spec.env.push((NEWLINE_ENV.into(), handed.into()));
     }
+    #[cfg(unix)]
     if let Some(body) = launch.cli {
         let path = dir.path().join("fake-metacodes");
         runnable::script(&path, body);
@@ -69,7 +99,7 @@ fn wait_for_draft(s: &mut Session, want: &[&str]) {
 fn two_line_draft(s: &mut Session) {
     s.send(b"a");
     wait_for_draft(s, &["a"]);
-    s.send(ALT_ENTER);
+    s.send(&alt_enter());
     wait_for_draft(s, &["a", ""]);
 }
 
@@ -176,6 +206,7 @@ fn a_shift_enter_that_arrives_without_the_keyboard_protocol_moves_the_footer() {
             kitty: false,
             da1: true,
         },
+        #[cfg(unix)]
         cli: None,
     });
     assert_eq!(s.count(KITTY_PUSH), 0, "the keyboard protocol stays off");
@@ -187,7 +218,7 @@ fn a_shift_enter_that_arrives_without_the_keyboard_protocol_moves_the_footer() {
         s.dump()
     );
     assert_eq!(newline_lines(&s).len(), 2, "{}", s.dump());
-    s.send(ALT_ENTER);
+    s.send(&alt_enter());
     wait_for_draft(&mut s, &["a", "", ""]);
     assert_eq!(
         s.footer().trim().split("  ").next().unwrap(),
@@ -195,7 +226,7 @@ fn a_shift_enter_that_arrives_without_the_keyboard_protocol_moves_the_footer() {
         "{}",
         s.dump()
     );
-    s.send(SHIFT_ENTER);
+    s.send(&shift_enter());
     wait_for_draft(&mut s, &["a", "", "", ""]);
     s.wait_for("footer", |s| {
         s.footer().trim().split("  ").next().unwrap() == "shift + ⏎ for newline"
@@ -217,6 +248,7 @@ fn a_shift_enter_that_arrives_without_the_keyboard_protocol_moves_the_footer() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn terminal_setup_moves_the_footer_as_soon_as_the_binding_works() {
     let mut s = launch(Launch {

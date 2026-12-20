@@ -1,18 +1,26 @@
 mod common;
 
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(unix)]
 use std::time::Instant;
 
 use common::*;
 
+#[cfg(unix)]
 const MOUSE_ON: &[u8] = b"\x1b[?1002h\x1b[?1006h";
+#[cfg(unix)]
 const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1002l";
 const ALT_ON: &[u8] = b"\x1b[?1049h";
+#[cfg(unix)]
 const ALT_OFF: &[u8] = b"\x1b[?1049l";
+#[cfg(unix)]
 const KITTY_PUSH: &[u8] = b"\x1b[>1u";
 const KITTY_ASK: &[u8] = b"\x1b[?u";
+#[cfg(unix)]
 const CTRL_Z: &[u8] = b"\x1a";
 const CTRL_G: &[u8] = b"\x07";
 const LEFT: &[u8] = b"\x1b[D";
@@ -23,6 +31,7 @@ struct Setup<'a> {
     env: Vec<(&'a str, String)>,
     answers: Answers,
     config: Option<&'a str>,
+    #[cfg(unix)]
     editor: Option<&'a str>,
     files: &'a [&'a str],
 }
@@ -34,6 +43,7 @@ impl Default for Setup<'_> {
             env: Vec::new(),
             answers: Answers::default(),
             config: None,
+            #[cfg(unix)]
             editor: None,
             files: &[],
         }
@@ -55,6 +65,7 @@ fn launch(setup: Setup<'_>) -> Session {
     for name in setup.files {
         std::fs::write(dir.path().join(name), "x").unwrap();
     }
+    #[cfg(unix)]
     if let Some(body) = setup.editor {
         let path = dir.path().join("editor.sh");
         runnable::script(&path, body);
@@ -96,6 +107,7 @@ fn quit(s: &mut Session) {
     s.wait_exit();
 }
 
+#[cfg(unix)]
 fn columns(line: &str, from: usize, to: usize) -> String {
     let mut out = String::new();
     let mut col = 0;
@@ -116,6 +128,7 @@ fn tail_after(raw: &[u8], needle: &[u8]) -> Vec<u8> {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_z_hands_the_terminal_back_and_redraws_after_resume() {
     let mut s = launch(Setup::default());
@@ -147,6 +160,7 @@ fn ctrl_z_hands_the_terminal_back_and_redraws_after_resume() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_g_edits_the_draft_in_the_editor_with_a_private_buffer_file() {
     let mut s = launch(Setup {
@@ -189,15 +203,18 @@ fn ctrl_g_without_an_editor_leaves_the_draft_alone() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 fn memory_file(dir: &Path) -> PathBuf {
     dir.join("CLAUDE.md")
 }
 
+#[cfg(unix)]
 fn shows_wrapped(s: &Session, text: &str) -> bool {
     let squeeze = |t: &str| t.split_whitespace().collect::<String>();
     squeeze(&s.lines().concat()).contains(&squeeze(text))
 }
 
+#[cfg(unix)]
 #[test]
 fn memory_edit_opens_the_editor_on_the_slot_file() {
     let mut s = launch(Setup {
@@ -216,6 +233,7 @@ fn memory_edit_opens_the_editor_on_the_slot_file() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn memory_edit_reports_an_editor_that_fails() {
     let mut s = launch(Setup {
@@ -233,6 +251,7 @@ fn memory_edit_reports_an_editor_that_fails() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn mouse_reporting_is_on_by_default_and_off_by_config_or_env() {
     let mut s = launch(Setup::default());
@@ -256,6 +275,7 @@ fn mouse_reporting_is_on_by_default_and_off_by_config_or_env() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn mouse_on_scrolls_with_the_wheel_and_copies_a_drag_through_osc52() {
     let script = format!("{}end\n", stream_script(60));
@@ -405,6 +425,7 @@ fn keys_typed_while_the_probe_waits_land_in_the_draft_without_submitting() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_late_probe_answer_is_swallowed_not_typed() {
     let mut s = launch(Setup {
@@ -429,6 +450,7 @@ fn a_late_probe_answer_is_swallowed_not_typed() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn answers_that_arrive_long_after_the_probe_never_reach_the_draft() {
     let mut s = launch(Setup {
@@ -460,6 +482,7 @@ fn answers_that_arrive_long_after_the_probe_never_reach_the_draft() {
     assert!(!opened, "the BEL that ends an answer is not Ctrl+G");
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_bracket_in_both_csi_u_encodings_acts_as_esc_in_pty() {
     let mut s = launch(Setup::default());
@@ -502,6 +525,7 @@ fn alt_backspace_during_a_reply_deletes_a_word_and_does_not_interrupt_in_pty() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_i_in_both_csi_u_encodings_completes_an_at_reference_like_tab_in_pty() {
     let mut s = launch(Setup {
@@ -562,6 +586,7 @@ fn a_tab_in_a_paste_without_markers_stays_in_the_draft_in_pty() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     let mut s = launch(Setup {
         env,
@@ -583,6 +608,7 @@ fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     (s.count(KITTY_ASK) > 0, pushed)
 }
 
+#[cfg(unix)]
 #[test]
 fn keyboard_protocol_is_asked_pushed_or_left_alone_by_terminal() {
     assert_eq!(keyboard_bytes(Vec::new()), (true, true));
@@ -642,6 +668,7 @@ fn a_stale_answer_queued_before_the_query_is_dropped_and_the_typing_kept() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_probe_that_times_out_waits_for_typing_as_long_as_it_waited_for_the_answer() {
     let mut s = launch(Setup {
@@ -688,6 +715,7 @@ fn refused_full_screen_falls_back_to_the_line_prompt() {
     assert_eq!(s.wait_exit(), 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stop_and_continue_from_outside_takes_the_terminal_back() {
     let mut s = launch(Setup::default());
@@ -714,11 +742,13 @@ fn a_stop_and_continue_from_outside_takes_the_terminal_back() {
     );
 }
 
+#[cfg(unix)]
 fn cooked(s: &Session) -> bool {
     let lflag = s.termios_lflag().expect("termios");
     lflag & libc::ICANON != 0 && lflag & libc::ECHO != 0
 }
 
+#[cfg(unix)]
 #[test]
 fn a_fatal_signal_gives_the_terminal_back_before_the_process_dies() {
     let mut s = launch(Setup::default());
@@ -741,6 +771,7 @@ fn a_fatal_signal_gives_the_terminal_back_before_the_process_dies() {
     assert!(cooked(&s), "terminal mode restored");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stop_signal_from_outside_gives_the_terminal_back_until_continued() {
     let mut s = launch(Setup::default());
@@ -817,11 +848,11 @@ fn a_drag_over_a_soft_wrap_copies_one_line() {
 }
 
 fn this_host() -> String {
-    let mut buf = [0u8; 256];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    assert_eq!(rc, 0);
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8(buf[..end].to_vec()).unwrap()
+    let out = std::process::Command::new("hostname")
+        .output()
+        .expect("run hostname");
+    assert!(out.status.success(), "hostname: {}", out.status);
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
 fn link_in_reply(env: Vec<(&str, String)>) -> Session {
@@ -858,6 +889,7 @@ fn without_ssh_a_file_link_has_no_host() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 fn ended_by_signal(signal: libc::c_int, name: &str) {
     let mut s = launch(Setup::default());
     ready(&mut s);
@@ -880,16 +912,19 @@ fn ended_by_signal(signal: libc::c_int, name: &str) {
     assert!(died_of.contains(name), "ends like the signal: {died_of:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_termination_signal_leaves_the_screen_the_normal_way() {
     ended_by_signal(libc::SIGTERM, "Terminated");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_hangup_leaves_the_screen_the_normal_way() {
     ended_by_signal(libc::SIGHUP, "Hangup");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_termination_signal_ignored_by_the_parent_stays_ignored() {
     let (mut spec, dir) = Spawn::demo("await-input\nassistant hello\nend\n", 80, 24);
@@ -916,6 +951,7 @@ fn a_termination_signal_ignored_by_the_parent_stays_ignored() {
     assert!(cooked(&s));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_fatal_signal_while_the_terminal_is_asked_restores_its_mode() {
     let mut s = launch(Setup {
@@ -936,6 +972,7 @@ fn a_fatal_signal_while_the_terminal_is_asked_restores_its_mode() {
     assert!(cooked(&s), "terminal mode restored");
 }
 
+#[cfg(unix)]
 fn open_help(s: &mut Session) {
     s.send(b"/help\r");
     s.wait_for("help", |s| {
@@ -954,6 +991,7 @@ fn open_transcript(s: &mut Session) {
     });
 }
 
+#[cfg(unix)]
 fn open_search(s: &mut Session) {
     s.send(b"\x12");
     s.wait_for("reverse search", |s| {
@@ -961,8 +999,10 @@ fn open_search(s: &mut Session) {
     });
 }
 
+#[cfg(unix)]
 const EXIT_LIMIT: Duration = Duration::from_secs(4);
 
+#[cfg(unix)]
 fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) -> Timing {
     let stalls = Stalls::watch();
     let mut s = launch(Setup::default());
@@ -1001,6 +1041,7 @@ fn signalled_with_open(open: fn(&mut Session), signal: libc::c_int, name: &str) 
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn sigterm_and_sighup_while_help_the_viewer_or_search_is_open_restore_the_terminal() {
     for open in [open_help, open_transcript, open_search] {
@@ -1027,6 +1068,7 @@ fn a_lone_esc_closes_the_transcript_viewer_without_another_key() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 fn clear_draft(s: &mut Session) {
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
@@ -1043,10 +1085,12 @@ fn draft_after(s: &mut Session, keys: &[&[u8]], want: &[&str]) {
     s.wait_for(&what, move |s| s.draft_lines() == want);
 }
 
+#[cfg(unix)]
 fn esc_hint(s: &Session) -> bool {
     s.lines().iter().any(|l| l.contains("Esc again to clear"))
 }
 
+#[cfg(unix)]
 #[test]
 fn csi_u_key_matrix_and_capslock_numlock_bits_work_in_pty() {
     let mut s = launch(Setup {
@@ -1219,9 +1263,11 @@ fn csi_u_key_matrix_and_capslock_numlock_bits_work_in_pty() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
 const CTRL_R: &[u8] = b"\x12";
 const ESC: &[u8] = b"\x1b";
 
+#[cfg(unix)]
 fn searching(s: &Session) -> bool {
     s.lines().iter().any(|l| l.contains("(reverse-search)"))
 }
@@ -1238,9 +1284,12 @@ fn open_viewer(s: &mut Session) {
     s.wait_for("transcript viewer", viewer_open);
 }
 
+#[cfg(unix)]
 const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
+#[cfg(unix)]
 const FRAME_MARK: &[u8] = b"\x1b]7717;";
 
+#[cfg(unix)]
 fn split_arrow(s: &mut Session, stalls: &Stalls, resize: bool, rest: &[u8]) -> Option<String> {
     let esc_sent = Instant::now();
     s.send(ESC);
@@ -1270,6 +1319,7 @@ fn split_arrow(s: &mut Session, stalls: &Stalls, resize: bool, rest: &[u8]) -> O
     })
 }
 
+#[cfg(unix)]
 fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) -> Timing {
     let stalls = Stalls::watch();
     let mut s = launch(Setup::default());
@@ -1306,16 +1356,19 @@ fn arrow_split_in_search_and_viewer(resize: bool, rest: &[u8]) -> Timing {
     Timing::Kept
 }
 
+#[cfg(unix)]
 #[test]
 fn an_arrow_key_split_by_a_resize_does_not_end_search_or_close_the_viewer() {
     retry_stalled(3, || arrow_split_in_search_and_viewer(true, b"[A"));
 }
 
+#[cfg(unix)]
 #[test]
 fn an_arrow_key_split_without_a_resize_does_not_end_search_or_close_the_viewer() {
     retry_stalled(3, || arrow_split_in_search_and_viewer(false, b"[A"));
 }
 
+#[cfg(unix)]
 #[test]
 fn an_ss3_arrow_key_split_after_its_esc_does_not_end_search_or_close_the_viewer() {
     retry_stalled(3, || arrow_split_in_search_and_viewer(false, b"OA"));
@@ -1424,10 +1477,14 @@ fn esc_then_enter_in_separate_writes_denies_the_permission_and_enter_reaches_the
     quit(&mut s);
 }
 
+#[cfg(unix)]
 const TITLE_SAVE: &[u8] = b"\x1b[22;0t";
+#[cfg(unix)]
 const TITLE_RESTORE: &[u8] = b"\x1b]0;\x07\x1b[23;0t";
+#[cfg(unix)]
 const TITLE_SET: &[u8] = b"\x1b]0;";
 
+#[cfg(unix)]
 fn title_set_after_last_save(s: &Session) -> bool {
     let Some(at) = s
         .raw
@@ -1441,6 +1498,7 @@ fn title_set_after_last_save(s: &Session) -> bool {
         .any(|w| w.starts_with(TITLE_SET) && w[TITLE_SET.len()] != 0x07)
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_z_gives_the_title_back_while_stopped_and_sets_it_again_on_resume() {
     let mut s = launch(Setup::default());
@@ -1470,6 +1528,7 @@ fn ctrl_z_gives_the_title_back_while_stopped_and_sets_it_again_on_resume() {
     assert_eq!(s.count(TITLE_RESTORE), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stop_signal_from_outside_gives_the_title_back_until_continued() {
     let mut s = launch(Setup::default());
@@ -1501,6 +1560,7 @@ fn a_stop_signal_from_outside_gives_the_title_back_until_continued() {
     assert_eq!(s.count(TITLE_RESTORE), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_z_writes_no_title_when_titles_are_off() {
     let mut s = launch(Setup {

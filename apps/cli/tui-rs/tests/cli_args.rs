@@ -9,6 +9,19 @@ use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
 
+fn abs(name: &str) -> String {
+    if cfg!(windows) {
+        format!(r"C:\{name}")
+    } else {
+        format!("/{name}")
+    }
+}
+
+fn with_trailing_separators(path: &str) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    format!("{path}{sep}{sep}")
+}
+
 fn run(args: &[&str]) -> (i32, String, String) {
     let home = tempfile::tempdir().expect("home");
     run_with_home(Some(home.path().as_os_str()), args)
@@ -275,21 +288,20 @@ fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_ho
             },
         )
     };
+    let (f, e, h) = (abs("f"), abs("e"), abs("h"));
     assert_eq!(
-        resolve(Some("/f//"), some("/e"), some("/h")).map(PathBuf::into_os_string),
-        Ok(std::ffi::OsString::from("/f"))
+        resolve(Some(&with_trailing_separators(&f)), some(&e), some(&h))
+            .map(PathBuf::into_os_string),
+        Ok(std::ffi::OsString::from(&f))
     );
+    assert_eq!(resolve(Some(""), some(&e), some(&h)), Ok(PathBuf::from(&e)));
     assert_eq!(
-        resolve(Some(""), some("/e"), some("/h")),
-        Ok(PathBuf::from("/e"))
-    );
-    assert_eq!(
-        resolve(None, some("relative"), some("/h")),
+        resolve(None, some("relative"), some(&h)),
         Err(StateRootError::NotAbsolute)
     );
     assert_eq!(
-        resolve(None, some(""), some("/h")),
-        Ok(PathBuf::from("/h/.metacodes"))
+        resolve(None, some(""), some(&h)),
+        Ok(Path::new(&h).join(".metacodes"))
     );
     assert_eq!(
         resolve(None, None, some("")),
@@ -304,23 +316,22 @@ fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_ho
     )
     .unwrap();
     assert_eq!(
-        resolve(None, None, some("/h")),
+        resolve(None, None, some(&h)),
         Ok(prefix.path().join("state"))
     );
     assert_eq!(
-        resolve(None, some("/e"), some("/h")),
-        Ok(PathBuf::from("/e")),
+        resolve(None, some(&e), some(&h)),
+        Ok(PathBuf::from(&e)),
         "the environment outranks the install"
     );
+    let shared = Path::new(&abs("shared")).join(".metacodes");
     std::fs::write(
         &manifest,
-        r#"{"schema_version":"metacodes-install-v1","state_root":"/shared/.metacodes"}"#,
+        serde_json::json!({"schema_version": "metacodes-install-v1", "state_root": shared})
+            .to_string(),
     )
     .unwrap();
-    assert_eq!(
-        resolve(None, None, some("/h")),
-        Ok(PathBuf::from("/shared/.metacodes"))
-    );
+    assert_eq!(resolve(None, None, some(&h)), Ok(shared));
     for broken in [
         "not json",
         r#"{"schema_version":"metacodes-install-v2","state_root":"state"}"#,
@@ -329,14 +340,14 @@ fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_ho
     ] {
         std::fs::write(&manifest, broken).unwrap();
         assert_eq!(
-            resolve(None, None, some("/h")),
+            resolve(None, None, some(&h)),
             Err(StateRootError::ManifestInvalid),
             "{broken}"
         );
     }
     std::fs::write(&manifest, vec![b' '; 16 * 1024]).unwrap();
     assert_eq!(
-        resolve(None, None, some("/h")),
+        resolve(None, None, some(&h)),
         Err(StateRootError::ManifestInvalid)
     );
     #[cfg(unix)]
@@ -349,7 +360,7 @@ fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_ho
         .unwrap();
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
         let unreadable = std::fs::File::open(&manifest).is_err();
-        let result = resolve(None, None, some("/h"));
+        let result = resolve(None, None, some(&h));
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
         if unreadable {
             assert_eq!(result, Err(StateRootError::ManifestUnreadable));
@@ -370,17 +381,18 @@ fn the_sessions_root_prefers_the_flag_then_the_environment_then_none() {
     let some = |s: &str| Some(std::ffi::OsString::from(s));
     let resolve = |flag: Option<&str>, env| resolve_sessions_root(flag.map(Path::new), env);
 
+    let (f, e) = (abs("f"), abs("e"));
     assert_eq!(
-        resolve(Some("/f//"), some("/e")),
-        Ok(Some(PathBuf::from("/f")))
+        resolve(Some(&with_trailing_separators(&f)), some(&e)),
+        Ok(Some(PathBuf::from(&f)))
     );
-    assert_eq!(resolve(Some(""), some("/e")), Ok(Some(PathBuf::from("/e"))));
+    assert_eq!(resolve(Some(""), some(&e)), Ok(Some(PathBuf::from(&e))));
     assert_eq!(
         resolve(None, some("relative")),
         Err(SessionsRootError::NotAbsolute)
     );
     assert_eq!(
-        resolve(Some("relative"), some("/e")),
+        resolve(Some("relative"), some(&e)),
         Err(SessionsRootError::NotAbsolute)
     );
     assert_eq!(resolve(None, some("")), Ok(None));

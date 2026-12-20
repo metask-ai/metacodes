@@ -37,7 +37,7 @@ windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win3
 insta = "1"
 portable-pty = "0.9"
 tempfile = "3"
-vt100 = "0.16"
+vt100 = "0.17"
 
 [patch.crates-io]
 crossterm = { path = "third_party/crossterm" }

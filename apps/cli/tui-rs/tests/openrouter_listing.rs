@@ -4,7 +4,6 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
 
 use listing::Failure;
 use listing::Fault;
@@ -292,6 +291,7 @@ fn the_key_reaches_curl_on_its_standard_input_not_its_arguments() {
 #[cfg(unix)]
 mod fake_curl {
     use super::*;
+    use std::time::Duration;
 
     pub fn script(dir: &Path, body: &str) -> String {
         let path = dir.join("curl");

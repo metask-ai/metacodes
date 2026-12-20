@@ -242,14 +242,14 @@ fn shell_mode_tab_completes_an_absolute_path() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("zzfile.txt"), "x").unwrap();
     let mut d = driver(dir.path());
-    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let base = metacodes_tui::kernel::real_path(dir.path()).unwrap();
     type_str(&mut d.state, "!");
-    let typed = format!("{}/zz", base.display());
+    let typed = base.join("zz").display().to_string();
     type_str(&mut d.state, &typed);
     tap(&mut d.state, KeyCode::Tab);
     assert_eq!(
         d.state.composer.text(),
-        format!("{}/zzfile.txt", base.display())
+        base.join("zzfile.txt").display().to_string()
     );
 }
 
@@ -413,6 +413,7 @@ fn an_i_typed_plain_or_with_alt_or_shift_is_never_taken_for_tab() {
     assert_eq!(d.state.composer.text(), "@ali");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_bracket_typed_plain_or_with_alt_or_shift_is_never_taken_for_esc() {
     use metacodes_tui::composer::normalize_key;
