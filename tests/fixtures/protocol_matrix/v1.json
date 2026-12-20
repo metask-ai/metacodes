@@ -99,8 +99,33 @@
           {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
         ],
         "stdout": "matrix chat reply"
-      },
-      "pending": {"cell": "K1", "reason": "#1629: with --provider the route suffix is appended to a --base-url that already ends with it"}
+      }
+    },
+    {
+      "id": "A6b",
+      "group": "base_url",
+      "cell": "--provider deepseek, --base-url the full Chat Completions endpoint without /v1",
+      "env": ["DEEPSEEK_API_KEY=sk-matrix-deepseek"],
+      "args": ["--provider", "deepseek", "--model", "deepseek-flash", "--base-url", "{origin}/chat/completions", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /chat/completions HTTP/1.1", "wire": "chat", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A6c",
+      "group": "base_url",
+      "cell": "--provider deepseek, --base-url the full Chat Completions endpoint with a trailing slash",
+      "env": ["DEEPSEEK_API_KEY=sk-matrix-deepseek"],
+      "args": ["--provider", "deepseek", "--model", "deepseek-flash", "--base-url", "{origin}/v1/chat/completions/", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
     },
     {
       "id": "A7",
@@ -139,8 +164,7 @@
           {"line": "POST /anthropic/v1/messages HTTP/1.1", "wire": "messages", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
         ],
         "stdout": "matrix messages reply"
-      },
-      "pending": {"cell": "K1", "reason": "#1629: with --provider the route suffix is appended to a --base-url that already ends with it"}
+      }
     },
     {
       "id": "A10",
@@ -166,8 +190,7 @@
           {"line": "POST /v1/responses HTTP/1.1", "wire": "responses", "model": "gpt-6-astra", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-openai"}]}
         ],
         "stdout": "matrix responses reply"
-      },
-      "pending": {"cell": "K1", "reason": "#1629: with --provider the route suffix is appended to a --base-url that already ends with it"}
+      }
     },
     {
       "id": "A12",
@@ -258,8 +281,7 @@
           {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-metask"}]}
         ],
         "stdout": "matrix chat reply"
-      },
-      "pending": {"cell": "K2", "reason": "#1629: applyMetaskWire matches the provider by the string metask, so the anthropic alias stays on /v1/messages"}
+      }
     },
     {
       "id": "A17",

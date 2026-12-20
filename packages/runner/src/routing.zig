@@ -680,6 +680,25 @@ test "baseUrlFollowsFlag: an endpoint built from --base-url follows it, another 
     try std.testing.expect(!baseUrlFollowsFlag("https://relay.example", null));
 }
 
+fn testCommandName(_: std.mem.Allocator) []const u8 {
+    return "metacodes";
+}
+
+test "applyMetaskWire switches Metask's alias anthropic to the chat/completions endpoint when requested" {
+    const a = std.testing.allocator;
+    var config = types.Config{
+        .provider_profile = "anthropic",
+        .provider_kind = .anthropic,
+        .openai_protocol = .chat_completions,
+        .openai_protocol_explicit = true,
+        .base_url = try a.dupe(u8, "http://127.0.0.1:9/v1/messages"),
+    };
+    defer if (config.base_url) |url| a.free(url);
+    try applyMetaskWire(&config, a, testCommandName);
+    try std.testing.expectEqual(types.ProviderKind.openai, config.provider_kind);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", config.base_url.?);
+}
+
 pub fn storedPin(arena: std.mem.Allocator, target: provider_selection.SelectionTarget) ![]const u8 {
     return switch (target) {
         .pinned_offer => |pin| std.fmt.allocPrint(arena, "offer {s}", .{&pin.offer_id.render()}),
@@ -930,7 +949,7 @@ pub fn metaskEndpointBase(endpoint: []const u8) []const u8 {
 
 pub fn applyMetaskWire(config: *types.Config, allocator: std.mem.Allocator, command_name: configuration.CommandName) !void {
     const name = config.provider_profile orelse return;
-    if (!std.ascii.eqlIgnoreCase(name, "metask") or !config.openai_protocol_explicit) return;
+    if (!config.openai_protocol_explicit or !providerIsMetask(allocator, name)) return;
     const current = config.base_url orelse {
         std.debug.print("error: Metask gateway route has no endpoint; run `{s} login --provider metask`\n", .{command_name(allocator)});
         platform_term.exitProcess(2);
