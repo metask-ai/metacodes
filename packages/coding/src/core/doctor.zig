@@ -1926,3 +1926,43 @@ test "doctor empty Kernel is refused by the admission read" {
     try std.testing.expectEqual(@as(?bool, false), report.checks[3].provenance);
     try std.testing.expect(!report.healthy());
 }
+
+test "doctor reports unhealthy for pinned missing, corrupt, and mismatched kernel" {
+    const allocator = std.testing.allocator;
+    var stage = try KernelStage.init(allocator, .project);
+    defer stage.deinit(allocator);
+    clearKernelEnv();
+    defer clearKernelEnv();
+
+    try stage.tmp.dir.writeFile(std.testing.io, .{ .sub_path = stage.kernel_rel, .data = "corrupt-bytes" });
+    var corrupt = try stage.report(allocator, .project);
+    defer corrupt.deinit(allocator);
+    try std.testing.expectEqual(@as(?bool, false), corrupt.checks[3].provenance);
+    try std.testing.expect(!corrupt.healthy());
+
+    try stage.writeProjectSidecar(allocator);
+    var mismatched_pin = stage.binary_sha256;
+    mismatched_pin[0] = if (mismatched_pin[0] == '0') '1' else '0';
+    var mismatched = try run(allocator, .{
+        .ripgrep_sha256 = null,
+        .tinykg_sha256 = null,
+        .formal_kernel_sha256 = &mismatched_pin,
+        .project_kernel_sha256 = &mismatched_pin,
+        .exe_path_override = stage.exe,
+    });
+    defer mismatched.deinit(allocator);
+    for (mismatched.checks[0..2]) |*check| {
+        if (check.resolved_path == null) check.resolved_path = try allocator.dupe(u8, "/test/legacy-tool");
+    }
+    try std.testing.expectEqual(@as(?bool, false), mismatched.checks[2].match);
+    try std.testing.expectEqual(@as(?bool, false), mismatched.checks[3].match);
+    try std.testing.expect(!mismatched.healthy());
+
+    try stage.tmp.dir.deleteFile(std.testing.io, stage.kernel_rel);
+    var missing = try stage.report(allocator, .project);
+    defer missing.deinit(allocator);
+    try std.testing.expect(missing.checks[3].sha256 == null);
+    try std.testing.expectEqual(@as(?bool, false), missing.checks[3].match);
+    try std.testing.expectEqual(@as(?bool, false), missing.checks[3].provenance);
+    try std.testing.expect(!missing.healthy());
+}

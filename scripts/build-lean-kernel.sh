@@ -213,7 +213,7 @@ from verify_install_prefix import macho_has_local_symbols
 
 data = Path(sys.argv[2]).read_bytes()
 if macho_has_local_symbols(data):
-    raise SystemExit("build-lean-kernel: stripped macOS binary still contains N_SECT local symbols")
+    raise SystemExit("build-lean-kernel: stripped macOS binary still contains local symbols (N_SECT/N_ABS/N_INDR/N_PBUD)")
 PY
 fi
 

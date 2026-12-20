@@ -768,7 +768,7 @@ test "formal expected hashes are lowercase and exact width" {
 test "formal runtime rejects missing and hash-mismatched checker before execution" {
     const bindings = testBindings();
     var missing = try invoke(std.testing.allocator, .{
-        .checker_path = "/definitely/missing/metacodes-formal-kernel",
+        .checker_path = "/definitely/missing/metacodes-lean-kernel",
         .expected_sha256 = bindings.request_id,
     }, "{}", bindings, null);
     defer missing.deinit(std.testing.allocator);

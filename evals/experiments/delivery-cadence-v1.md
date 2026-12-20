@@ -181,8 +181,7 @@ pair `candidate_dominated` on n = 2 with confidence intervals spanning zero.
   about its value under the production harness, where kernel-authorized
   rules shape the tool stream and therefore the exploration counts. A
   confirmatory run must build and pin both kernels
-  (`scripts/build-formal-kernel.sh`, `scripts/build-project-harness-kernel.sh`,
-  `-Dformal-kernel-sha256` / `-Dproject-kernel-sha256`), go through the
+  (`scripts/build-lean-kernel.sh`, `-Dlean-kernel-sha256`), go through the
   `multi` / `validate-experiment` path, and use a cohort whose workspaces
   carry an active project-rule bundle, in both arms.
 

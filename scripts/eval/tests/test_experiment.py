@@ -64,7 +64,7 @@ def auth_file_path(root: Path) -> Path:
 
 
 def fake_formal_artifact(root: Path) -> tuple[Path, dict]:
-    binary = root / "metacodes-formal-kernel"
+    binary = root / "metacodes-lean-kernel"
     binary.write_bytes(b"formal-kernel-test-artifact")
     binary.chmod(0o755)
     binary_sha = hashlib.sha256(binary.read_bytes()).hexdigest()

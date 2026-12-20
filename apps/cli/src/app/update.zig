@@ -744,8 +744,22 @@ fn runInstaller(arena: std.mem.Allocator, argv: []const ?[*:0]const u8, log: Log
     if (captured.exit_code != 0) {
         log.w.writeAll(captured.stdout) catch {};
         log.w.writeAll(captured.stderr) catch {};
+    } else {
+        writeInstallerWarnings(log.w, captured.stdout);
+        writeInstallerWarnings(log.w, captured.stderr);
     }
     return captured.exit_code;
+}
+
+fn writeInstallerWarnings(w: *std.Io.Writer, text: []const u8) void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (!std.mem.startsWith(u8, line, "warning: ")) continue;
+        w.writeAll(line) catch return;
+        w.writeByte('\n') catch return;
+    }
+    w.flush() catch {};
 }
 
 fn renameZ(arena: std.mem.Allocator, from: []const u8, to: []const u8) !void {
@@ -969,4 +983,11 @@ test "update removeLibexecOldLeftovers deletes only metacodes pid-suffixed .old 
     removeLibexecOldLeftovers(a, testing.io, prefix);
     for (removed) |rel| try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, rel, .{}));
     for (kept) |rel| try tmp.dir.access(testing.io, rel, .{});
+}
+
+test "update writeInstallerWarnings forwards only warning lines" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    writeInstallerWarnings(&out.writer, "installed metacodes\nwarning: lean kernel unavailable\r\nordinary line\nwarning: second\n");
+    try testing.expectEqualStrings("warning: lean kernel unavailable\nwarning: second\n", out.written());
 }

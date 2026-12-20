@@ -189,7 +189,7 @@ def check_licenses(prefix: Path, manifest: dict) -> None:
         if component["role"] != "runtime_asset":
             continue
         # A component is named either by its manifest name or by its file
-        # (`tinykgd`, `metacodes-formal-kernel`), as a person reads the notices.
+        # (`tinykgd`, `metacodes-lean-kernel`), as a person reads the notices.
         stem = Path(component["path"]).name.lower()
         if stem.endswith(".exe"):
             stem = stem[: -len(".exe")]
@@ -588,7 +588,7 @@ def self_test() -> int:
         without_kernels["checks"] = [check for check in without_kernels["checks"] if check["name"] not in KERNEL_CHECKS]
         _expect_bundle_error(lambda: evaluate_doctor_report(without_kernels, root, manifest), "no formal_kernel check")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "project_kernel", resolved_path=None), root, manifest), "did not resolve project_kernel")
-        _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "project_kernel", resolved_path="/elsewhere/metacodes-project-kernel"), root, manifest), "outside the bundle")
+        _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "project_kernel", resolved_path="/elsewhere/metacodes-lean-kernel"), root, manifest), "outside the bundle")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "project_kernel", provenance=False), root, manifest), "rejects the project_kernel provenance sidecar")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "tinykgd", provenance=False), root, manifest), "does not accept the tinykgd staging receipt")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "tinykg", provenance=None), root, manifest), "does not accept the tinykg staging receipt")

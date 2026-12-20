@@ -311,7 +311,7 @@ host-issued correction / completed-run reflection / blocked runtime verdict
 
 The authority boundary is intentionally asymmetric. Candidate Lean source is
 compiled and axiom-audited as proof evidence, but production authorization is
-computed only by the fixed `metacodes-project-kernel` over bounded `RuleSpec`
+computed only by the fixed `metacodes-lean-kernel project-harness` over bounded `RuleSpec`
 data. A candidate can therefore evolve the project Harness without replacing
 the trusted kernel or executing agent-generated code in the runtime.
 
@@ -855,7 +855,7 @@ sandbox, and does not claim resistance to a hostile concurrent replacement of
 an ancestor directory.
 
 The checker executable is not accepted by path and hash alone. E3 template
-setup requires the adjacent `metacodes-project-kernel-artifact-v6` provenance
+setup requires the adjacent `metacodes-lean-kernel-artifact-v1` provenance
 record, verifies its binary size/hash, native and axiom-audit gates, and binds
 the project, rule, impact, shared-kernel, entrypoint and axiom-audit Lean source
 hashes to the clean repository under study. The paid

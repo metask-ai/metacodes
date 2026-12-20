@@ -1512,22 +1512,33 @@ fn writeLauncher(arena: std.mem.Allocator, io: std.Io, plan: Launcher, log: *std
 
 /// The installed executable vouches for itself: every runtime asset resolves
 /// adjacent and matches, and the state root comes from this install's record.
+const lean_kernel_warning =
+    "warning: the Lean formal-verification kernel is unavailable or invalid; formal verification is disabled for this install (run 'metacodes doctor' for details, or rerun 'metacodes update' / reinstall to repair)\n";
+
 fn selfCheck(arena: std.mem.Allocator, io: std.Io, outcome: Outcome, log: *std.Io.Writer) !void {
     const process = @import("platform").process;
     const exe_z = try arena.dupeZ(u8, outcome.executable);
     const argv = [_]?[*:0]const u8{ exe_z.ptr, "doctor", "--strict", null };
-    // An empty environment on POSIX: no HOME, no METACODES_HOME, no override
-    // pair can stand in for what the install itself provides.
     const captured = process.capture(&argv, arena, .{ .timeout_ms = 120_000, .inherit_env = false }) catch |err| {
         try log.print("the installed metacodes could not run its self-check (doctor --strict): {s}\n", .{@errorName(err)});
         return error.SelfCheckFailed;
     };
-    const verdict = judgeDoctor(captured, outcome.state_root);
+    const verdict = blk: {
+        const initial = judgeDoctor(captured, outcome.state_root);
+        if (initial != .failed or captured.exit_code != 1) break :blk initial;
+        const json_argv = [_]?[*:0]const u8{ exe_z.ptr, "doctor", "--json", "--strict", null };
+        const json_captured = process.capture(&json_argv, arena, .{ .timeout_ms = 120_000, .inherit_env = false }) catch break :blk initial;
+        break :blk judgeKernelOnlyDoctorJson(arena, json_captured.exit_code, json_captured.stdout, outcome.state_root) orelse initial;
+    };
     switch (verdict) {
         .ok, .env_override => switch (outcome.detail) {
             .brief => {},
             .full => try log.writeAll("doctor: ok\n"),
             .verbose => try log.writeAll(captured.stdout),
+        },
+        .kernel_warning, .env_override_kernel_warning => {
+            if (outcome.detail == .verbose) try log.writeAll(captured.stdout);
+            try log.writeAll(lean_kernel_warning);
         },
         .failed, .wrong_root => if (outcome.detail == .brief) {
             const report = try doctorReportPath(arena);
@@ -1543,8 +1554,9 @@ fn selfCheck(arena: std.mem.Allocator, io: std.Io, outcome: Outcome, log: *std.I
         } else try writeDoctorOutput(log, captured),
     }
     switch (verdict) {
-        .ok => {},
+        .ok, .kernel_warning => {},
         .env_override => |path| try log.print("note: METACODES_HOME ({s}) overrides this install's state root while it is set\n", .{path}),
+        .env_override_kernel_warning => |path| try log.print("note: METACODES_HOME ({s}) overrides this install's state root while it is set\n", .{path}),
         .failed => return error.SelfCheckFailed,
         .wrong_root => |reported| {
             try writeWrongRoot(log, reported, outcome.state_root);
@@ -1565,9 +1577,91 @@ fn doctorReportPath(arena: std.mem.Allocator) ![]const u8 {
 const DoctorVerdict = union(enum) {
     ok,
     env_override: []const u8,
+    kernel_warning,
+    env_override_kernel_warning: []const u8,
     failed,
     wrong_root: StateRootLine,
 };
+
+const DoctorJsonCheck = struct {
+    name: []const u8,
+    resolved_path: ?[]const u8 = null,
+    sha256: ?[]const u8 = null,
+    expected_sha256: ?[]const u8 = null,
+    match: ?bool = null,
+    source: ?[]const u8 = null,
+    provenance: ?bool = null,
+};
+
+const DoctorJsonStateRoot = struct {
+    path: ?[]const u8 = null,
+    source: ?[]const u8 = null,
+    @"error": ?[]const u8 = null,
+};
+
+const DoctorJsonReport = struct {
+    checks: []const DoctorJsonCheck,
+    state_root: ?DoctorJsonStateRoot = null,
+};
+
+fn isKernelDoctorCheck(name: []const u8) bool {
+    return std.mem.eql(u8, name, "formal_kernel") or std.mem.eql(u8, name, "project_kernel");
+}
+
+fn doctorJsonCheckFailed(check: DoctorJsonCheck) bool {
+    if (check.resolved_path == null) {
+        if (check.source != null) return true;
+        const optional = isKernelDoctorCheck(check.name) or std.mem.eql(u8, check.name, "tinykgd");
+        return !optional or check.expected_sha256 != null;
+    }
+    if (check.expected_sha256 != null and check.match != true) return true;
+    if (check.match) |matched| if (!matched) return true;
+    if (check.provenance) |valid| if (!valid) return true;
+    if (isKernelDoctorCheck(check.name) and check.provenance != true) return true;
+    return false;
+}
+
+fn judgeKernelOnlyDoctorJson(arena: std.mem.Allocator, exit_code: i32, stdout: []const u8, state_root_path: []const u8) ?DoctorVerdict {
+    if (exit_code != 1) return null;
+    const parsed = std.json.parseFromSlice(DoctorJsonReport, arena, stdout, .{ .ignore_unknown_fields = true }) catch return null;
+    const state = parsed.value.state_root orelse return null;
+    if (state.@"error" != null) return null;
+    const root_path = state.path orelse return null;
+    const root_source = state.source orelse return null;
+    const env_override_path: ?[]const u8 = if (std.mem.eql(u8, root_source, "install") and std.mem.eql(u8, root_path, state_root_path))
+        null
+    else if (is_windows and std.mem.eql(u8, root_source, "env"))
+        root_path
+    else
+        return null;
+    if (parsed.value.checks.len != 5) return null;
+    var seen = [_]bool{false} ** 5;
+    var kernel_failed = false;
+    for (parsed.value.checks) |check| {
+        const slot: usize = if (std.mem.eql(u8, check.name, "ripgrep"))
+            0
+        else if (std.mem.eql(u8, check.name, "tinykg"))
+            1
+        else if (std.mem.eql(u8, check.name, "formal_kernel"))
+            2
+        else if (std.mem.eql(u8, check.name, "project_kernel"))
+            3
+        else if (std.mem.eql(u8, check.name, "tinykgd"))
+            4
+        else
+            return null;
+        if (seen[slot]) return null;
+        seen[slot] = true;
+        if (doctorJsonCheckFailed(check)) {
+            if (!isKernelDoctorCheck(check.name)) return null;
+            kernel_failed = true;
+        }
+    }
+    for (seen) |present| if (!present) return null;
+    if (!kernel_failed) return null;
+    if (env_override_path) |path| return .{ .env_override_kernel_warning = path };
+    return .kernel_warning;
+}
 
 fn judgeDoctor(captured: @import("platform").process.Captured, state_root_path: []const u8) DoctorVerdict {
     if (captured.exit_code != 0) return .failed;
@@ -3501,4 +3595,145 @@ test "a reinstall replaces a linked install record instead of writing through it
     const pfs = @import("platform").fs;
     try testing.expectEqual(pfs.PathStat.Kind.regular, (try pfs.statNoFollow(try arena.dupeZ(u8, record_path))).kind);
     try testing.expectEqualStrings(record, try read(arena, record_path));
+}
+
+fn kernelDoctorUnit(fixture: *Fixture, arena: std.mem.Allocator, version: []const u8, reported_root: []const u8, json_doc: []const u8, exit_code: u8) ![]const u8 {
+    const script = try std.fmt.allocPrint(arena,
+        \\#!/bin/sh
+        \\for arg in "$@"; do
+        \\  if [ "$arg" = "--json" ]; then
+        \\    printf '%s\n' '{s}'
+        \\    exit {d}
+        \\  fi
+        \\done
+        \\echo 'ripgrep /opt/mc/bin/rg sha256=0123'
+        \\echo 'state_root {s} source=install error=-'
+        \\echo 'formal_kernel missing'
+        \\exit {d}
+        \\
+    , .{ json_doc, exit_code, reported_root, exit_code });
+    const files = [_][2][]const u8{ .{ "bin/metacodes", script }, unit_files[1], unit_files[2] };
+    try fixture.tmp.dir.deleteTree(testing.io, "unit");
+    const dir = try fixture.unit(arena, version, &files);
+    try fixture.tmp.dir.deleteFile(testing.io, "unit/bin/metacodes");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "unit/bin/metacodes", .data = script, .flags = .{ .permissions = .executable_file } });
+    return dir;
+}
+
+fn doctorJsonFixture(arena: std.mem.Allocator, state_root_path: []const u8, rg_ok: bool, formal_json: []const u8, project_json: []const u8) ![]const u8 {
+    const rg_json = if (rg_ok)
+        "{\"name\":\"ripgrep\",\"resolved_path\":\"/opt/mc/bin/rg\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"expected_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"match\":true,\"source\":\"adjacent\",\"provenance\":null}"
+    else
+        "{\"name\":\"ripgrep\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"match\":false,\"source\":null,\"provenance\":null}";
+    return std.fmt.allocPrint(arena, "{{\"checks\":[{s},{{\"name\":\"tinykg\",\"resolved_path\":\"/opt/mc/vendor/tinykg/tinykg\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"expected_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}},{s},{s},{{\"name\":\"tinykgd\",\"resolved_path\":\"/opt/mc/vendor/tinykg/tinykgd\",\"sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"expected_sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}}],\"state_root\":{{\"path\":\"{s}\",\"source\":\"install\",\"error\":null}}}}", .{ rg_json, formal_json, project_json, state_root_path });
+}
+
+test "install selfCheck warns and succeeds when pinned kernel is missing" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const prefix = try fixture.path(arena, "opt/mc");
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const old_unit = try fixture.unit(arena, "0.3.0", &unit_files);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    const missing_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const missing_project = "{\"name\":\"project_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const json_doc = try doctorJsonFixture(arena, state, true, missing_formal, missing_project);
+    const new_unit = try kernelDoctorUnit(&fixture, arena, "0.4.0", state, json_doc, 1);
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true }, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), lean_kernel_warning) != null);
+}
+
+test "install selfCheck warns and succeeds when pinned kernel bytes are corrupt" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const prefix = try fixture.path(arena, "opt/mc");
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const old_unit = try fixture.unit(arena, "0.3.0", &unit_files);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    const corrupt_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"expected_sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"match\":true,\"source\":\"adjacent\",\"provenance\":false}";
+    const corrupt_project = "{\"name\":\"project_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"expected_sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"match\":true,\"source\":\"adjacent\",\"provenance\":false}";
+    const json_doc = try doctorJsonFixture(arena, state, true, corrupt_formal, corrupt_project);
+    const new_unit = try kernelDoctorUnit(&fixture, arena, "0.4.0", state, json_doc, 1);
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true }, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), lean_kernel_warning) != null);
+}
+
+test "install selfCheck warns and succeeds when pinned kernel sha256 mismatches" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const prefix = try fixture.path(arena, "opt/mc");
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const old_unit = try fixture.unit(arena, "0.3.0", &unit_files);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    const mismatch_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":\"adjacent\",\"provenance\":true}";
+    const mismatch_project = "{\"name\":\"project_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":\"adjacent\",\"provenance\":true}";
+    const json_doc = try doctorJsonFixture(arena, state, true, mismatch_formal, mismatch_project);
+    const new_unit = try kernelDoctorUnit(&fixture, arena, "0.4.0", state, json_doc, 1);
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true }, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), lean_kernel_warning) != null);
+}
+
+test "install selfCheck fails when pinned ripgrep is missing or state_root mismatches" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const prefix = try fixture.path(arena, "opt/mc");
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const old_unit = try fixture.unit(arena, "0.3.0", &unit_files);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    const missing_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const missing_project = "{\"name\":\"project_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const bad_rg_doc = try doctorJsonFixture(arena, state, false, missing_formal, missing_project);
+    const bad_rg_unit = try kernelDoctorUnit(&fixture, arena, "0.4.0", state, bad_rg_doc, 1);
+    log.clearRetainingCapacity();
+    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, bad_rg_unit, .{ .prefix = prefix, .upgrade = true }, &log.writer));
+    const wrong_root_doc = try doctorJsonFixture(arena, "/other/state", true, missing_formal, missing_project);
+    const wrong_root_unit = try kernelDoctorUnit(&fixture, arena, "0.4.1", state, wrong_root_doc, 1);
+    log.clearRetainingCapacity();
+    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, wrong_root_unit, .{ .prefix = prefix, .upgrade = true }, &log.writer));
+}
+
+test "install judgeKernelOnlyDoctorJson accepts only kernel failures with healthy state_root" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const missing_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const missing_project = "{\"name\":\"project_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const ok_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, missing_formal, missing_project);
+    try testing.expectEqual(DoctorVerdict.kernel_warning, judgeKernelOnlyDoctorJson(arena, 1, ok_doc, "/opt/mc/state").?);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 0, ok_doc, "/opt/mc/state") == null);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, "not json", "/opt/mc/state") == null);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, ok_doc, "/wrong/state") == null);
+    const bad_rg_doc = try doctorJsonFixture(arena, "/opt/mc/state", false, missing_formal, missing_project);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, bad_rg_doc, "/opt/mc/state") == null);
+    const ok_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}";
+    const ok_project = "{\"name\":\"project_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}";
+    const none_failed_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, ok_formal, ok_project);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, none_failed_doc, "/opt/mc/state") == null);
 }
