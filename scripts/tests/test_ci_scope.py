@@ -47,7 +47,7 @@ DOC_STEPS = {
     "Documentation fact check",
     "Documentation fact-check unit tests",
     "Changelog entries are unreleased",
-    "Changelog section check unit tests",
+    "Changelog fragment check unit tests",
     "Gate manifest unit tests",
     "Diff whitespace check",
     "Protocol document references",
@@ -131,6 +131,14 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(ci_scope.classify([path])[0], "docs")
                 self.assertEqual(ci_scope.classify(["doc/API.md", path])[0], "docs")
+
+    def test_changelog_fragments_use_the_docs_scope(self) -> None:
+        for path in ("changelog.d/1.fixed.md", "sdk/changelog.d/1.added.md", "changelog.d/README.md", "sdk/changelog.d/README.md"):
+            with self.subTest(path=path):
+                self.assertEqual(ci_scope.classify([path])[0], "docs")
+        for path in ("changelog.d/sub/1.fixed.md", "sdk/changelog.d/sub/1.added.md", "changelog.d/1.txt"):
+            with self.subTest(path=path):
+                self.assertEqual(ci_scope.classify([path])[0], "full")
 
     def test_the_release_manifest_is_shared_with_the_build(self) -> None:
         build = (ROOT / "build.zig").read_text(encoding="utf-8")

@@ -67,10 +67,13 @@ KERNEL_SIDECARS = {
     "libexec/metacodes/metacodes-project-kernel": (".provenance.json",),
 }
 RELEASE_CHANGELOG_PREFIX = "share/doc/CHANGELOG-"
+CLI_EXECUTABLES = ("bin/metacodes", "bin/metacodes-runner")
 SANDBOX_HELPER = "bin/metacodes-fs-helper"
 ELF_UNSTRIPPED_SECTIONS = (".symtab", ".debug_")
 MACHO_SYMTAB = 0x2
 MACHO_STAB = 0xE0
+MACHO_OPT = 0x3C
+MACHO_N_SECT = 0x0E
 KERNEL_CHECKS = ("formal_kernel", "project_kernel")
 # Everything doctor reads from the environment; stripped so the report describes
 # the prefix and nothing the developer's shell points at.
@@ -115,40 +118,80 @@ def elf_unstripped(image: bytes) -> bool:
     return False
 
 
-def macho_unstripped(image: bytes) -> bool:
+def _macho_symbol_types(image: bytes) -> list[int] | None:
     if len(image) < 32:
-        return False
+        return None
     (command_count,) = struct.unpack_from("<I", image, 16)
     offset = 32
     for _ in range(command_count):
         if offset + 8 > len(image):
-            return False
+            return None
         command, size = struct.unpack_from("<II", image, offset)
+        if size < 8 or offset + size > len(image):
+            return None
         if command == MACHO_SYMTAB:
+            if size < 24:
+                return None
             symbol_offset, symbol_count = struct.unpack_from("<II", image, offset + 8)
-            for index in range(symbol_count):
-                entry = symbol_offset + index * 16
-                if entry + 16 > len(image):
-                    return False
-                if image[entry + 4] & MACHO_STAB:
-                    return True
-            return False
-        if size == 0:
-            return False
+            end = symbol_offset + symbol_count * 16
+            if end > len(image):
+                return None
+            return [image[symbol_offset + index * 16 + 4] for index in range(symbol_count)]
         offset += size
-    return False
+    return None
 
 
-def unstripped(path: Path) -> bool:
+def macho_unstripped(image: bytes) -> bool:
+    symbol_types = _macho_symbol_types(image)
+    if symbol_types is None:
+        return False
+    return any((kind & MACHO_STAB) and kind != MACHO_OPT for kind in symbol_types)
+
+
+def macho_has_local_symbols(image: bytes) -> bool:
+    symbol_types = _macho_symbol_types(image)
+    if symbol_types is None:
+        return False
+    return any(kind == MACHO_N_SECT for kind in symbol_types)
+
+
+def binary_unstripped(path: Path) -> bool | None:
     try:
         image = path.read_bytes()
     except OSError:
-        return False
+        return None
     if image[:4] == b"\x7fELF":
         return elf_unstripped(image)
     if image[:4] == b"\xcf\xfa\xed\xfe":
         return macho_unstripped(image)
-    return False
+    return None
+
+
+def unstripped(path: Path) -> bool:
+    return binary_unstripped(path) is True
+
+
+def check_build_strip(prefix: Path, manifest: object) -> list[str]:
+    if not isinstance(manifest, dict):
+        return []
+    build = manifest.get("build")
+    if not isinstance(build, dict):
+        return []
+    expected_strip = build.get("strip")
+    if not isinstance(expected_strip, bool):
+        return []
+    findings: list[str] = []
+    for rel in CLI_EXECUTABLES:
+        candidate = prefix / rel
+        if not candidate.is_file():
+            continue
+        observed_unstripped = binary_unstripped(candidate)
+        if observed_unstripped is None:
+            continue
+        if observed_unstripped == expected_strip:
+            state = "unstripped" if observed_unstripped else "stripped"
+            findings.append(f"build.strip mismatch for {rel}: manifest says {str(expected_strip).lower()}, binary is {state}")
+    return findings
 
 
 def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str]:
@@ -199,6 +242,12 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str
     findings.extend("unexpected: " + entry for entry in sorted(actual - expected))
     if SANDBOX_HELPER in actual and unstripped(prefix / SANDBOX_HELPER):
         findings.append("unstripped: " + SANDBOX_HELPER)
+    if release and "manifest.json" in actual:
+        try:
+            manifest_doc = json.loads((prefix / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest_doc = None
+        findings.extend(check_build_strip(prefix, manifest_doc))
     return findings
 
 

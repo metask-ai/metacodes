@@ -183,7 +183,7 @@ fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow
 }
 
 const ReleaseInstall = struct { step: *std.Build.Step, debug_file: ?std.Build.LazyPath };
-const ReleaseExecutable = struct { module: *std.Build.Module, exe: *std.Build.Step.Compile, install: ReleaseInstall };
+const ReleaseExecutable = struct { module: *std.Build.Module, exe: *std.Build.Step.Compile, install: ReleaseInstall, stripped: bool };
 
 fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, target: std.Build.ResolvedTarget, build_info: *std.Build.Step.Options, release_symbols: bool, objcopy_tool: []const u8, cli: bool) ReleaseExecutable {
     const mod = b.createModule(.{
@@ -214,7 +214,11 @@ fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, tar
         const stripped = strip_cmd.addOutputFileArg(name);
         break :blk .{ .step = &b.addInstallBinFile(stripped, exe.out_filename).step, .debug_file = debug_file };
     } else .{ .step = &b.addInstallArtifact(exe, .{}).step, .debug_file = null };
-    return .{ .module = mod, .exe = exe, .install = install };
+    const stripped = if (release_symbols)
+        target.result.os.tag == .linux
+    else
+        mod.strip orelse (mod.optimize == .ReleaseSmall);
+    return .{ .module = mod, .exe = exe, .install = install, .stripped = stripped };
 }
 
 /// Every Zig test executable that can run on Windows shares the same legacy
@@ -2101,6 +2105,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .tfilter = tfilter,
         .release_mod = release_mod,
+        .release_stripped = cli_release.stripped,
         .cli_install_debug_file = cli_install.debug_file,
         .release_stage_step = release_stage_step,
         .agentcore_manifest_types_mod = agentcore_manifest_types_mod,

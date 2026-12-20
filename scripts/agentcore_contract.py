@@ -32,6 +32,7 @@ PY_PROJECT = "sdk/python/pyproject.toml"
 PY_INIT = "sdk/python/src/metacodes/__init__.py"
 NODE_PACKAGE = "sdk/node/package.json"
 SDK_CHANGELOG = "sdk/CHANGELOG.md"
+SDK_FRAGMENTS_DIR = "sdk/changelog.d"
 LEDGER = "sdk/agentcore-releases.json"
 # The files a cut or a reopen rewrites for AgentCore. release_fast_path.py
 # regenerates each of them and compares bytes, so a new one belongs here.
@@ -42,7 +43,7 @@ LEDGER_SCHEMA_V1 = "metacodes.agentcore-releases/v1"
 TAG_PREFIX = "agentcore-v"
 # `Migration` is what a Host must change. A release that moves the ABI revision
 # has to fill it (agentcore_release.apply_cut).
-SDK_SUBSECTIONS = ("Added", "Changed", "Deprecated", "Removed", "Fixed", "Security", "Migration")
+SDK_SUBSECTIONS = ("Security", "Added", "Changed", "Deprecated", "Removed", "Fixed", "Migration")
 
 # Every copy of the ABI revision a consumer can see. sdk/zig/types.zig is the
 # authority; the others are mirrors, and a release refuses them disagreeing.

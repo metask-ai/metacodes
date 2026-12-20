@@ -797,7 +797,7 @@ jobs:
             merge_group) base="$MERGE_GROUP_BASE_SHA" ;;
             *) echo "no base to compare on a $GITHUB_EVENT_NAME run"; exit 0 ;;
           esac
-          python3 scripts/check_changelog_sections.py --base "$base"
+          python3 scripts/check_changelog_fragments.py --base "$base"
       - name: Layer baseline only shrinks
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false'
         env:
@@ -815,9 +815,9 @@ jobs:
               ;;
           esac
           zig build layer:check -Dlayer-base="$base" -Dlayer-allow-cli-internal-growth="$CLI_INTERNAL_GROWTH" -Dlayer-allow-widening="$LAYER_WIDENING" -Dlayer-summary="$GITHUB_STEP_SUMMARY"
-      - name: Changelog section check unit tests
+      - name: Changelog fragment check unit tests
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true'
-        run: python3 -m unittest scripts.tests.test_check_changelog_sections -v
+        run: python3 -m unittest scripts.tests.test_check_changelog_fragments -v
       - name: Documentation fact-check unit tests
         if: matrix.checks && env.FAST_PATH != 'true'
         run: python3 -m unittest scripts.tests.test_check_doc_facts -v

@@ -11,9 +11,10 @@ Cut (`release_cut.py [--level auto|patch|minor|major] [--force-level]`):
   2. last tag = `git describe --tags --abbrev=0`; level = Conventional-Commit
      types of every non-merge commit since it (unknown types count nothing);
   3. version = max(bump(last tag), dev floor), strictly greater than the tag;
-  4. rewrite build.zig.zon, packages/base/src/version.zig and CHANGELOG.md (`## Unreleased`
-     -> `## <version> — <date>`, empty `## Unreleased` reinserted), repin the
-     implementation fingerprint last;
+  4. rewrite build.zig.zon and packages/base/src/version.zig, fold
+     `changelog.d/` fragments into `CHANGELOG.md` under `## <version> — <date>`
+     below an empty `## Unreleased` and delete the consumed fragments, then
+     repin the implementation fingerprint last;
   5. commit on `release/<version>`, push `--force-with-lease`, `gh pr create`
      with title `release: <version>` and the `release` label.
 
@@ -50,6 +51,8 @@ import agentcore_contract  # noqa: E402  (same directory, stdlib only)
 import agentcore_release  # noqa: E402
 from release_common import (  # noqa: E402,F401  (same directory, stdlib only; re-exported for the scripts and tests that use them from here)
     CHANGELOG,
+    FRAGMENTS_DIR,
+    FRAGMENTS_README,
     LEVELS,
     MINOR_TYPES,
     PATCH_TYPES,
@@ -68,15 +71,20 @@ from release_common import (  # noqa: E402,F401  (same directory, stdlib only; r
     CutError,
     bump,
     classify_subject,
+    collect_fragments,
     derive_level,
     ensure_unreleased,
     fmt,
+    fold_fragments,
+    is_fragment_name,
+    is_fragment_path,
     parse_version,
     read,
     release_section,
-    rewrite_changelog,
+    remove_fragments,
     run,
     set_version_text,
+    validate_fragment,
     write,
 )
 
@@ -280,7 +288,15 @@ def branch_was_merged(root: Path, branch: str) -> bool:
     return out.isdigit() and int(out) > 0
 
 
-def open_pr(root: Path, branch: str, title: str, body: str, label: Optional[str], dry_run: bool) -> None:
+def open_pr(
+    root: Path,
+    branch: str,
+    title: str,
+    body: str,
+    label: Optional[str],
+    dry_run: bool,
+    removed_fragments: Sequence[str] = (),
+) -> None:
     """Commit the generated files on `branch`, push, and create the PR — or
     update the body of the open PR that already has this head. Refuses when
     a different release PR is open (one cut in flight), when this branch
@@ -288,6 +304,7 @@ def open_pr(root: Path, branch: str, title: str, body: str, label: Optional[str]
     when the body is over GitHub's limit (before anything is pushed). Ends on
     `main` whether or not a step failed."""
     files = [ZON, VERSION_ZIG, CHANGELOG, PROTOCOL, *agentcore_contract.GENERATED]
+    staged = files + list(removed_fragments)
     if body_size(body) > PR_BODY_LIMIT:
         raise CutError(f"the PR body is {body_size(body):,} bytes, over GitHub's {PR_BODY_LIMIT:,}; nothing was pushed")
     existing = None
@@ -301,12 +318,12 @@ def open_pr(root: Path, branch: str, title: str, body: str, label: Optional[str]
         raise CutError(f"branch {branch} already went through a merged PR; a version is released once")
     if dry_run:
         action = f"update PR #{existing}" if existing else f"open PR {title!r}"
-        print(f"[dry-run] would commit {files} on {branch}, push --force-with-lease, and {action}")
+        print(f"[dry-run] would commit {staged} on {branch}, push --force-with-lease, and {action}")
         return
     run(["git", "checkout", "-B", branch], root)
     pushed = False
     try:
-        run(["git", "add", "--"] + files, root)
+        run(["git", "add", "--"] + staged, root)
         run(["git", "commit", "-m", title], root)
         # Lease against the remote tip as just fetched (empty = must not exist),
         # not against whatever stale origin/<branch> the clone happened to hold.
@@ -358,7 +375,8 @@ def cmd_cut(root: Path, level_arg: str, force: bool, dry_run: bool) -> int:
         if commit_level != "none":
             drivers.setdefault(commit_level, []).append(subject)
     date = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
-    new_changelog, section = rewrite_changelog(read(root, CHANGELOG), version, date)
+    fragments, consumed = collect_fragments(root, FRAGMENTS_DIR, SUBSECTIONS)
+    new_changelog, section = fold_fragments(read(root, CHANGELOG), version, date, fragments, CHANGELOG, SUBSECTIONS, FRAGMENTS_DIR)
     body = pr_body(version, level, section, drivers, unknown, squashed)
     print(f"last tag {tag}, derived level {derived}, cutting {version}")
     if squashed:
@@ -373,8 +391,9 @@ def cmd_cut(root: Path, level_arg: str, force: bool, dry_run: bool) -> int:
         return 0
     apply_version(root, version)
     write(root, CHANGELOG, new_changelog)
+    remove_fragments(root, consumed)
     repin_fingerprint(root)
-    open_pr(root, f"release/{version}", f"release: {version}", body, "release", dry_run=False)
+    open_pr(root, f"release/{version}", f"release: {version}", body, "release", dry_run=False, removed_fragments=consumed)
     print(f"after the PR merges and release-tag.yml has tagged {version}: python3 scripts/release_cut.py --reopen")
     return 0
 
@@ -387,13 +406,13 @@ def cmd_cut_agentcore(root: Path, level_arg: str, force: bool, dry_run: bool) ->
     if dry_run:
         print("[dry-run] no files written")
         return 0
-    agentcore_release.apply_cut(root, plan.version, date)
+    consumed = agentcore_release.apply_cut(root, plan.version, date)
     section = release_section(read(root, agentcore_contract.SDK_CHANGELOG), plan.version, agentcore_contract.SDK_CHANGELOG)
     body = agentcore_summary(plan) + section
     if body_size(body) > PR_BODY_LIMIT:
         body = agentcore_summary(plan) + section_pointer(plan.version, section).replace(CHANGELOG, agentcore_contract.SDK_CHANGELOG)
     repin_fingerprint(root)
-    open_pr(root, f"release/agentcore-{plan.version}", f"release(agentcore): {plan.version}", body, "release", dry_run=False)
+    open_pr(root, f"release/agentcore-{plan.version}", f"release(agentcore): {plan.version}", body, "release", dry_run=False, removed_fragments=consumed)
     print(f"after the PR merges and release-tag.yml has tagged {agentcore_contract.release_tag(plan.version)}: python3 scripts/release_cut.py --agentcore --reopen")
     return 0
 

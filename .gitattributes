@@ -27,6 +27,5 @@ vendor/quickjs/*.h linguist-generated
 
 sdk/rust/src/raw.rs text eol=lf
 
-CHANGELOG.md merge=union
 tests/contract/** -whitespace
 apps/cli/tui-rs/third_party/crossterm/** -whitespace linguist-vendored

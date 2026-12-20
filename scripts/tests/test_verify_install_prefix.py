@@ -1,11 +1,20 @@
 """The default install carries the CLI, filesystem helper and pinned tools;
 `verify_install_prefix.py` checks the complete prefix in CI."""
+import json
 import struct
 import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.verify_install_prefix import check, evaluate_daemon, evaluate_doctor, evaluate_kernels
+from scripts.verify_install_prefix import (
+    check,
+    check_build_strip,
+    evaluate_daemon,
+    evaluate_doctor,
+    evaluate_kernels,
+    macho_has_local_symbols,
+    macho_unstripped,
+)
 
 # The doctor always reports both kernels and the daemon; unpinned and absent is
 # the development-install shape.
@@ -316,3 +325,101 @@ class VerifyInstallPrefixTest(unittest.TestCase):
             self.assertIn("staging receipt must describe this binary", findings[0])
         findings = evaluate_daemon({"tinykgd": dict(shipped, resolved_path="/elsewhere/tinykgd", source="env", match=False)}, root)
         self.assertEqual(len(findings), 3)
+
+    def test_mach_o_n_opt_marker_is_not_flagged_unstripped(self):
+        self.assertFalse(macho_unstripped(macho_image((0x0F, 0x01, 0x3C))))
+        root = self._make(DEFAULT_FILES)
+        helper = root / "bin/metacodes-fs-helper"
+        helper.write_bytes(macho_image((0x0F, 0x01, 0x3C)))
+        self.assertEqual(check(root), [])
+
+    def test_mach_o_n_opt_with_real_stab_is_still_flagged_unstripped(self):
+        self.assertTrue(macho_unstripped(macho_image((0x3C, 0x24))))
+        self.assertTrue(macho_unstripped(macho_image((0x3C, 0x64, 0x0F))))
+        root = self._make(DEFAULT_FILES)
+        helper = root / "bin/metacodes-fs-helper"
+        helper.write_bytes(macho_image((0x3C, 0x64, 0x0F)))
+        self.assertEqual(check(root), ["unstripped: bin/metacodes-fs-helper"])
+
+    def test_mach_o_has_local_symbols_distinguishes_local_n_sect_from_stripped_and_n_opt(self):
+        self.assertFalse(macho_has_local_symbols(macho_image((0x0F, 0x01, 0x3C))))
+        self.assertFalse(macho_has_local_symbols(macho_image((0x0F, 0x01, 0x1E))))
+        self.assertTrue(macho_has_local_symbols(macho_image((0x0F, 0x01, 0x0E))))
+        self.assertTrue(macho_has_local_symbols(macho_image((0x0F, 0x0E, 0x3C))))
+
+    def test_mach_o_truncated_symtab_command_returns_false(self):
+        header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 12, 0, 0)
+        truncated = header + struct.pack("<III", 2, 12, 0)
+        self.assertFalse(macho_unstripped(truncated))
+        self.assertFalse(macho_has_local_symbols(truncated))
+
+    def test_mach_o_short_symtab_cmdsize_does_not_read_past_command_boundary(self):
+        symtab_offset = 32 + 24
+        symbols = struct.pack("<IBBHQ", 1, 0x24, 1, 0, 0) + struct.pack("<IBBHQ", 1, 0x0E, 1, 0, 0)
+        strings = b"\0_s\0"
+        header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+        short_command = struct.pack("<IIIIII", 2, 12, symtab_offset, 2, symtab_offset + len(symbols), len(strings))
+        image = header + short_command + symbols + strings
+        self.assertFalse(macho_unstripped(image))
+        self.assertFalse(macho_has_local_symbols(image))
+
+    def test_mach_o_malformed_load_command_size_returns_false(self):
+        header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+        too_small = header + struct.pack("<II", 0x1, 4) + b"\0" * 16
+        past_end = header + struct.pack("<II", 0x1, 64) + b"\0" * 16
+        self.assertFalse(macho_unstripped(too_small))
+        self.assertFalse(macho_has_local_symbols(too_small))
+        self.assertFalse(macho_unstripped(past_end))
+        self.assertFalse(macho_has_local_symbols(past_end))
+
+    def test_build_strip_matches_elf_and_mach_o_manifest_expectations(self):
+        root = self._make(RELEASE_FILES + ("bin/busybox", "share/licenses/busybox-LICENSE"))
+        cli = root / "bin/metacodes"
+        runner = root / "bin/metacodes-runner"
+        manifest_path = root / "manifest.json"
+
+        cli.write_bytes(elf_image((".text", ".rodata")))
+        runner.write_bytes(elf_image((".text", ".rodata")))
+        manifest_path.write_text(json.dumps({"build": {"strip": True}}), encoding="utf-8")
+        self.assertEqual(check(root, release=True), [])
+
+        cli.write_bytes(elf_image((".text", ".symtab")))
+        self.assertEqual(
+            check(root, release=True),
+            ["build.strip mismatch for bin/metacodes: manifest says true, binary is unstripped"],
+        )
+
+        manifest_path.write_text(json.dumps({"build": {"strip": False}}), encoding="utf-8")
+        self.assertEqual(
+            check(root, release=True),
+            ["build.strip mismatch for bin/metacodes-runner: manifest says false, binary is stripped"],
+        )
+
+        runner.write_bytes(elf_image((".text", ".debug_info")))
+        self.assertEqual(check(root, release=True), [])
+
+        (root / "bin/busybox").unlink()
+        (root / "share/licenses/busybox-LICENSE").unlink()
+        cli.write_bytes(macho_image((0x0F, 0x01, 0x3C)))
+        runner.write_bytes(macho_image((0x0F, 0x01, 0x3C)))
+        manifest_path.write_text(json.dumps({"build": {"strip": True}}), encoding="utf-8")
+        self.assertEqual(check(root, release=True), [])
+
+        runner.write_bytes(macho_image((0x0F, 0x24, 0x3C)))
+        self.assertEqual(
+            check(root, release=True),
+            ["build.strip mismatch for bin/metacodes-runner: manifest says true, binary is unstripped"],
+        )
+
+        cli.write_bytes(macho_image((0x0F, 0x64, 0x3C)))
+        manifest_path.write_text(json.dumps({"build": {"strip": False}}), encoding="utf-8")
+        self.assertEqual(check(root, release=True), [])
+
+    def test_build_strip_skips_pe_and_non_elf_mach_o_files(self):
+        root = self._make(("bin/metacodes.exe", "bin/metacodes-runner.exe", "bin/metacodes", "bin/metacodes-runner"))
+        (root / "bin/metacodes").write_bytes(b"MZstub")
+        (root / "bin/metacodes-runner").write_bytes(b"stub")
+        self.assertEqual(check_build_strip(root, {"build": {"strip": True}}), [])
+        self.assertEqual(check_build_strip(root, {"build": {"strip": False}}), [])
+        self.assertEqual(check_build_strip(root, {}), [])
+        self.assertEqual(check_build_strip(root, {"build": {"strip": "true"}}), [])
