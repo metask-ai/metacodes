@@ -127,16 +127,16 @@ def _macho_symbol_types(image: bytes) -> list[int] | None:
         if offset + 8 > len(image):
             return None
         command, size = struct.unpack_from("<II", image, offset)
+        if size < 8 or offset + size > len(image):
+            return None
         if command == MACHO_SYMTAB:
-            if offset + 16 > len(image):
+            if size < 24:
                 return None
             symbol_offset, symbol_count = struct.unpack_from("<II", image, offset + 8)
             end = symbol_offset + symbol_count * 16
             if end > len(image):
                 return None
             return [image[symbol_offset + index * 16 + 4] for index in range(symbol_count)]
-        if size == 0:
-            return None
         offset += size
     return None
 

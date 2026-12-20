@@ -354,6 +354,25 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertFalse(macho_unstripped(truncated))
         self.assertFalse(macho_has_local_symbols(truncated))
 
+    def test_mach_o_short_symtab_cmdsize_does_not_read_past_command_boundary(self):
+        symtab_offset = 32 + 24
+        symbols = struct.pack("<IBBHQ", 1, 0x24, 1, 0, 0) + struct.pack("<IBBHQ", 1, 0x0E, 1, 0, 0)
+        strings = b"\0_s\0"
+        header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+        short_command = struct.pack("<IIIIII", 2, 12, symtab_offset, 2, symtab_offset + len(symbols), len(strings))
+        image = header + short_command + symbols + strings
+        self.assertFalse(macho_unstripped(image))
+        self.assertFalse(macho_has_local_symbols(image))
+
+    def test_mach_o_malformed_load_command_size_returns_false(self):
+        header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+        too_small = header + struct.pack("<II", 0x1, 4) + b"\0" * 16
+        past_end = header + struct.pack("<II", 0x1, 64) + b"\0" * 16
+        self.assertFalse(macho_unstripped(too_small))
+        self.assertFalse(macho_has_local_symbols(too_small))
+        self.assertFalse(macho_unstripped(past_end))
+        self.assertFalse(macho_has_local_symbols(past_end))
+
     def test_build_strip_matches_elf_and_mach_o_manifest_expectations(self):
         root = self._make(RELEASE_FILES + ("bin/busybox", "share/licenses/busybox-LICENSE"))
         cli = root / "bin/metacodes"

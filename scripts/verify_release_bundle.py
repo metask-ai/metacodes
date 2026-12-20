@@ -5,8 +5,10 @@ Implements the fail-closed checks of the release review (#47 §5.4). The static
 checks run anywhere, for any target:
 
   1. manifest self-consistency — the document matches release/manifest.schema.json,
-     every listed file exists as a regular file with the listed SHA-256, and the
-     prefix holds nothing the manifest does not name (symlinks are refused);
+     every listed file exists as a regular file with the listed SHA-256, the
+     prefix holds nothing the manifest does not name (symlinks are refused),
+     and ELF/Mach-O `bin/metacodes` and `bin/metacodes-runner` match
+     `manifest.build.strip` (PE and non-ELF/Mach-O files are skipped);
   7. licences — every component's license_path exists and is non-empty, and the
      third-party notices name every runtime asset.
 
@@ -625,35 +627,51 @@ def self_test() -> int:
             command = struct.pack("<IIIIII", 2, 24, symtab_offset, len(symbol_types), symtab_offset + len(symbols), len(strings))
             return header + command + symbols + strings
 
-        def _with_bin(rel: str, data: bytes, strip_flag: bool) -> dict:
-            digest = _write(root, rel, data)
+        def _with_bins(entries: dict[str, bytes], strip_flag: bool) -> dict:
             updated = json.loads(json.dumps(manifest))
             updated["build"]["strip"] = strip_flag
-            for entry in updated["files"]:
-                if entry["path"] == rel:
-                    entry["sha256"] = digest
-            for comp in updated["components"]:
-                if comp["path"] == rel:
-                    comp["sha256"] = digest
+            for rel, data in entries.items():
+                digest = _write(root, rel, data)
+                for entry in updated["files"]:
+                    if entry["path"] == rel:
+                        entry["sha256"] = digest
+                for comp in updated["components"]:
+                    if comp["path"] == rel:
+                        comp["sha256"] = digest
             _write_manifest(root, updated)
             return updated
 
-        _with_bin("bin/metacodes", _elf((".text", ".rodata")), True)
+        elf_stripped = _elf((".text", ".rodata"))
+        elf_unstripped_img = _elf((".text", ".symtab"))
+        macho_stripped = _macho((0x0F, 0x01, 0x3C))
+        macho_unstripped_img = _macho((0x0F, 0x24, 0x3C))
+
+        _with_bins({"bin/metacodes": elf_stripped, "bin/metacodes-runner": elf_stripped}, True)
         if verify(root, native=False):
             raise SystemExit("self-test: stripped ELF with build.strip=true must verify")
-        _with_bin("bin/metacodes", _elf((".text", ".symtab")), True)
+        _with_bins({"bin/metacodes": elf_unstripped_img, "bin/metacodes-runner": elf_stripped}, True)
         _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes: manifest says true, binary is unstripped")
-        _with_bin("bin/metacodes", _elf((".text", ".symtab")), False)
+        _with_bins({"bin/metacodes": elf_stripped, "bin/metacodes-runner": elf_unstripped_img}, True)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes-runner: manifest says true, binary is unstripped")
+        _with_bins({"bin/metacodes": elf_unstripped_img, "bin/metacodes-runner": elf_unstripped_img}, False)
         if verify(root, native=False):
             raise SystemExit("self-test: unstripped ELF with build.strip=false must verify")
-        _with_bin("bin/metacodes", _elf((".text", ".rodata")), False)
+        _with_bins({"bin/metacodes": elf_stripped, "bin/metacodes-runner": elf_unstripped_img}, False)
         _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes: manifest says false, binary is stripped")
-        _with_bin("bin/metacodes", _macho((0x0F, 0x01, 0x3C)), True)
+        _with_bins({"bin/metacodes": elf_unstripped_img, "bin/metacodes-runner": elf_stripped}, False)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes-runner: manifest says false, binary is stripped")
+        _with_bins({"bin/metacodes": macho_stripped, "bin/metacodes-runner": macho_stripped}, True)
         if verify(root, native=False):
             raise SystemExit("self-test: Mach-O with N_OPT (0x3c) and build.strip=true must verify")
-        _with_bin("bin/metacodes", _macho((0x0F, 0x24, 0x3C)), True)
+        _with_bins({"bin/metacodes": macho_stripped, "bin/metacodes-runner": macho_unstripped_img}, False)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes: manifest says false, binary is stripped")
+        _with_bins({"bin/metacodes": macho_unstripped_img, "bin/metacodes-runner": macho_stripped}, False)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes-runner: manifest says false, binary is stripped")
+        _with_bins({"bin/metacodes": macho_unstripped_img, "bin/metacodes-runner": macho_stripped}, True)
         _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes: manifest says true, binary is unstripped")
-        _with_bin("bin/metacodes", _macho((0x0F, 0x24, 0x3C)), False)
+        _with_bins({"bin/metacodes": macho_stripped, "bin/metacodes-runner": macho_unstripped_img}, True)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes-runner: manifest says true, binary is unstripped")
+        _with_bins({"bin/metacodes": macho_unstripped_img, "bin/metacodes-runner": macho_unstripped_img}, False)
         if verify(root, native=False):
             raise SystemExit("self-test: Mach-O with STAB and build.strip=false must verify")
     print("verify_release_bundle: self-test ok")
