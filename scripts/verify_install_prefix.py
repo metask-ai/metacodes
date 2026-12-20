@@ -67,7 +67,7 @@ KERNEL_SIDECARS = {
     "libexec/metacodes/metacodes-project-kernel": (".provenance.json",),
 }
 RELEASE_CHANGELOG_PREFIX = "share/doc/CHANGELOG-"
-CLI_EXECUTABLES = ("bin/metacodes", "bin/metacodes-runner")
+CLI_EXECUTABLES = ("bin/metacodes",)
 SANDBOX_HELPER = "bin/metacodes-fs-helper"
 ELF_UNSTRIPPED_SECTIONS = (".symtab", ".debug_")
 MACHO_SYMTAB = 0x2

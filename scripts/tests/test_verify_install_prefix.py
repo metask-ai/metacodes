@@ -375,11 +375,9 @@ class VerifyInstallPrefixTest(unittest.TestCase):
     def test_build_strip_matches_elf_and_mach_o_manifest_expectations(self):
         root = self._make(RELEASE_FILES + ("bin/busybox", "share/licenses/busybox-LICENSE"))
         cli = root / "bin/metacodes"
-        runner = root / "bin/metacodes-runner"
         manifest_path = root / "manifest.json"
 
         cli.write_bytes(elf_image((".text", ".rodata")))
-        runner.write_bytes(elf_image((".text", ".rodata")))
         manifest_path.write_text(json.dumps({"build": {"strip": True}}), encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
 
@@ -390,25 +388,27 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         )
 
         manifest_path.write_text(json.dumps({"build": {"strip": False}}), encoding="utf-8")
+        self.assertEqual(check(root, release=True), [])
+
+        cli.write_bytes(elf_image((".text", ".rodata")))
         self.assertEqual(
             check(root, release=True),
-            ["build.strip mismatch for bin/metacodes-runner: manifest says false, binary is stripped"],
+            ["build.strip mismatch for bin/metacodes: manifest says false, binary is stripped"],
         )
 
-        runner.write_bytes(elf_image((".text", ".debug_info")))
+        cli.write_bytes(elf_image((".text", ".debug_info")))
         self.assertEqual(check(root, release=True), [])
 
         (root / "bin/busybox").unlink()
         (root / "share/licenses/busybox-LICENSE").unlink()
         cli.write_bytes(macho_image((0x0F, 0x01, 0x3C)))
-        runner.write_bytes(macho_image((0x0F, 0x01, 0x3C)))
         manifest_path.write_text(json.dumps({"build": {"strip": True}}), encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
 
-        runner.write_bytes(macho_image((0x0F, 0x24, 0x3C)))
+        cli.write_bytes(macho_image((0x0F, 0x24, 0x3C)))
         self.assertEqual(
             check(root, release=True),
-            ["build.strip mismatch for bin/metacodes-runner: manifest says true, binary is unstripped"],
+            ["build.strip mismatch for bin/metacodes: manifest says true, binary is unstripped"],
         )
 
         cli.write_bytes(macho_image((0x0F, 0x64, 0x3C)))
@@ -416,9 +416,8 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertEqual(check(root, release=True), [])
 
     def test_build_strip_skips_pe_and_non_elf_mach_o_files(self):
-        root = self._make(("bin/metacodes.exe", "bin/metacodes-runner.exe", "bin/metacodes", "bin/metacodes-runner"))
+        root = self._make(("bin/metacodes.exe", "bin/metacodes"))
         (root / "bin/metacodes").write_bytes(b"MZstub")
-        (root / "bin/metacodes-runner").write_bytes(b"stub")
         self.assertEqual(check_build_strip(root, {"build": {"strip": True}}), [])
         self.assertEqual(check_build_strip(root, {"build": {"strip": False}}), [])
         self.assertEqual(check_build_strip(root, {}), [])
