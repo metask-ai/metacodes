@@ -17,7 +17,7 @@ sys.path.insert(0, HERE)
 from pty_cli import IS_WINDOWS, SkipTest, release_case_dirs  # noqa: E402
 
 CASE_TIMEOUT_S = 300
-BESIDE = ("metacodes-runner", "tui_stub")
+BESIDE = ("tui_stub",)
 
 
 class CaseTimeout(Exception):

@@ -15,6 +15,7 @@ pub const app = struct {
 };
 pub const routing = @import("routing.zig");
 pub const configuration = @import("configuration.zig");
+pub const dispatch = @import("dispatch.zig");
 pub const feedback = @import("feedback.zig");
 pub const feedback_bundle = @import("feedback_bundle.zig");
 pub const feedback_reproduce = @import("feedback_reproduce.zig");
@@ -24,6 +25,7 @@ pub const import_cli = @import("import_cli.zig");
 pub const kernel_commands = @import("kernel_commands.zig");
 pub const next_step = @import("next_step.zig");
 pub const resume_hint = @import("resume_hint.zig");
+pub const runner_cli = @import("runner_cli.zig");
 pub const sealed_cli = @import("sealed_cli.zig");
 pub const arguments = @import("arguments.zig");
 pub const startup = @import("startup.zig");

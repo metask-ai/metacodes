@@ -11,7 +11,6 @@ pub const Inputs = struct {
     tfilter: ?[]const u8,
     release_mod: *std.Build.Module,
     cli_install_debug_file: ?std.Build.LazyPath,
-    runner_install_debug_file: ?std.Build.LazyPath,
     release_stage_step: *std.Build.Step,
     agentcore_manifest_types_mod: *std.Build.Module,
 };
@@ -162,8 +161,6 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
             "--debug-file",
         });
         symbols_archive_cmd.addFileArg(debug_file);
-        symbols_archive_cmd.addArg("--runner-debug-file");
-        symbols_archive_cmd.addFileArg(inputs.runner_install_debug_file orelse unreachable);
         symbols_archive_cmd.setCwd(b.path("."));
         symbols_archive_cmd.has_side_effects = true;
         symbols_archive_cmd.step.dependOn(&release_archive_test_cmd.step);

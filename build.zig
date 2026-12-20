@@ -271,6 +271,7 @@ fn addLauncher(b: *std.Build, mod: *std.Build.Module, info: *std.Build.Step.Opti
     mod.addImport("cc", modules.cc);
     mod.addImport("metacodes-runner", modules.runner);
     mod.addImport("agentcore-abi", modules.agentcore.abi);
+    mod.addImport("build_info", modules.cc.import_table.get("build_info").?);
 }
 
 fn addCliTestImports(b: *std.Build, mod: *std.Build.Module, modules: CliModules, core: *std.Build.Module) void {
@@ -1447,10 +1448,9 @@ pub fn build(b: *std.Build) void {
     const install_cli = cli_install.step;
     b.getInstallStep().dependOn(install_cli);
 
-    const runner_release = addReleaseExecutable(b, "metacodes-runner", "packages/runner/src/runner_main.zig", target, build_info, release_symbols, objcopy_tool, false);
+    const runner_release = addReleaseExecutable(b, "metacodes-runner", "packages/runner/src/runner_main.zig", target, build_info, false, objcopy_tool, false);
     const runner_exe = runner_release.exe;
     const install_runner = runner_release.install.step;
-    b.getInstallStep().dependOn(install_runner);
     const runner_step = b.step("runner", "Build and install the headless runner, bin/metacodes-runner");
     runner_step.dependOn(install_runner);
 
@@ -2102,7 +2102,6 @@ pub fn build(b: *std.Build) void {
         .tfilter = tfilter,
         .release_mod = release_mod,
         .cli_install_debug_file = cli_install.debug_file,
-        .runner_install_debug_file = runner_release.install.debug_file,
         .release_stage_step = release_stage_step,
         .agentcore_manifest_types_mod = agentcore_manifest_types_mod,
     });

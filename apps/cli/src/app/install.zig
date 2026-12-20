@@ -848,15 +848,73 @@ pub fn fileDigest(io: std.Io, path: []const u8) ![64]u8 {
 /// Files the replaced unit listed and this one does not: a renamed or dropped
 /// asset must not linger beside the new executable. Only manifest paths, each
 /// held inside the prefix, are ever removed.
+const RemoveDroppedOps = struct {
+    windows: bool,
+    pid: u64,
+    ctx: ?*anyopaque = null,
+    delete: *const fn (ctx: ?*anyopaque, io: std.Io, path: []const u8) anyerror!void,
+    rename: *const fn (ctx: ?*anyopaque, from: []const u8, to: []const u8) bool,
+};
+
+fn isLockedExecutableError(err: anyerror) bool {
+    return switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.InUse, error.FileBusy => true,
+        else => false,
+    };
+}
+
+fn isDroppedExecutable(path: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(path, ".exe");
+}
+
+fn defaultDeleteFile(_: ?*anyopaque, io: std.Io, path: []const u8) anyerror!void {
+    try std.Io.Dir.cwd().deleteFile(io, path);
+}
+
+fn defaultRenameReplace(ctx: ?*anyopaque, from: []const u8, to: []const u8) bool {
+    const arena: *std.mem.Allocator = @ptrCast(@alignCast(ctx.?));
+    const from_z = arena.dupeZ(u8, from) catch return false;
+    const to_z = arena.dupeZ(u8, to) catch return false;
+    return @import("platform").fs.renameReplace(from_z.ptr, to_z.ptr) == 0;
+}
+
 fn removeDropped(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, old: UnitManifest, new: UnitManifest, log: *std.Io.Writer) !void {
-    const cwd = std.Io.Dir.cwd();
+    var arena_ptr = arena;
+    const ops: RemoveDroppedOps = .{
+        .windows = is_windows,
+        .pid = @intCast(@import("platform").process.currentPid()),
+        .ctx = @ptrCast(&arena_ptr),
+        .delete = defaultDeleteFile,
+        .rename = defaultRenameReplace,
+    };
+    return removeDroppedWith(arena, io, prefix, old, new, log, ops);
+}
+
+fn removeDroppedWith(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    prefix: []const u8,
+    old: UnitManifest,
+    new: UnitManifest,
+    log: *std.Io.Writer,
+    ops: RemoveDroppedOps,
+) !void {
     outer: for (old.files) |file| {
         checkRelative(file.path) catch continue;
         for (new.files) |kept| if (std.mem.eql(u8, kept.path, file.path)) continue :outer;
         const path = try std.fs.path.join(arena, &.{ prefix, file.path });
-        cwd.deleteFile(io, path) catch |err| switch (err) {
+        ops.delete(ops.ctx, io, path) catch |err| switch (err) {
             error.FileNotFound => continue,
-            else => return replaceError(err),
+            else => {
+                if (ops.windows and isDroppedExecutable(file.path) and isLockedExecutableError(err)) {
+                    const aside = try std.fmt.allocPrint(arena, "{s}.{d}.old", .{ path, ops.pid });
+                    if (ops.rename(ops.ctx, path, aside)) {
+                        try log.print("moved {s} aside to {s}.{d}.old (in use; will be removed on the next update)\n", .{ file.path, file.path, ops.pid });
+                        continue;
+                    }
+                }
+                return replaceError(err);
+            },
         };
         try log.print("removed {s} (not part of this version)\n", .{file.path});
     }
@@ -3261,4 +3319,112 @@ test "a reinstall replaces a linked install record instead of writing through it
     const pfs = @import("platform").fs;
     try testing.expectEqual(pfs.PathStat.Kind.regular, (try pfs.statNoFollow(try arena.dupeZ(u8, record_path))).kind);
     try testing.expectEqualStrings(record, try read(arena, record_path));
+}
+
+test "removeDropped renames a locked Windows executable aside and refuses non-executable or POSIX lock failures" {
+    const State = struct {
+        delete_err: ?anyerror = null,
+        rename_ok: bool = true,
+        renamed_from: ?[]const u8 = null,
+        renamed_to: ?[]const u8 = null,
+        arena: std.mem.Allocator,
+
+        fn delete(ctx: ?*anyopaque, _: std.Io, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.delete_err) |err| return err;
+        }
+
+        fn rename(ctx: ?*anyopaque, from: []const u8, to: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.renamed_from = self.arena.dupe(u8, from) catch return false;
+            self.renamed_to = self.arena.dupe(u8, to) catch return false;
+            return self.rename_ok;
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dropped_rel = "bin/" ++ @import("metacodes-base").util.product_executable.names[1] ++ ".exe";
+    const old_exe: UnitManifest = .{
+        .schema_version = unit_schema,
+        .name = unit_name,
+        .release = .{ .version = "0.18.0", .channel = "stable" },
+        .files = &.{.{ .path = dropped_rel, .sha256 = "0" ** 64 }},
+    };
+    const new_empty: UnitManifest = .{
+        .schema_version = unit_schema,
+        .name = unit_name,
+        .release = .{ .version = "0.19.0", .channel = "stable" },
+        .files = &.{},
+    };
+    const prefix = if (is_windows) "C:\\prefix" else "/prefix";
+    const expected_from = try std.fs.path.join(arena, &.{ prefix, dropped_rel });
+    const expected_to = try std.fmt.allocPrint(arena, "{s}.4242.old", .{expected_from});
+    const expected_notice = try std.fmt.allocPrint(arena, "moved {s} aside to {s}.4242.old", .{ dropped_rel, dropped_rel });
+
+    for ([_]anyerror{ error.AccessDenied, error.PermissionDenied, error.InUse, error.FileBusy }) |lock_err| {
+        var state: State = .{ .delete_err = lock_err, .arena = arena };
+        var log: std.Io.Writer.Allocating = .init(arena);
+        try removeDroppedWith(arena, testing.io, prefix, old_exe, new_empty, &log.writer, .{
+            .windows = true,
+            .pid = 4242,
+            .ctx = @ptrCast(&state),
+            .delete = State.delete,
+            .rename = State.rename,
+        });
+        try testing.expectEqualStrings(expected_from, state.renamed_from.?);
+        try testing.expectEqualStrings(expected_to, state.renamed_to.?);
+        try testing.expect(std.mem.indexOf(u8, log.written(), expected_notice) != null);
+    }
+
+    var failed_rename: State = .{ .delete_err = error.AccessDenied, .rename_ok = false, .arena = arena };
+    var failed_log: std.Io.Writer.Allocating = .init(arena);
+    try testing.expectError(error.ReplaceRefused, removeDroppedWith(arena, testing.io, prefix, old_exe, new_empty, &failed_log.writer, .{
+        .windows = true,
+        .pid = 4242,
+        .ctx = @ptrCast(&failed_rename),
+        .delete = State.delete,
+        .rename = State.rename,
+    }));
+
+    var posix_state: State = .{ .delete_err = error.AccessDenied, .arena = arena };
+    var posix_log: std.Io.Writer.Allocating = .init(arena);
+    try testing.expectError(error.ReplaceRefused, removeDroppedWith(arena, testing.io, prefix, old_exe, new_empty, &posix_log.writer, .{
+        .windows = false,
+        .pid = 4242,
+        .ctx = @ptrCast(&posix_state),
+        .delete = State.delete,
+        .rename = State.rename,
+    }));
+    try testing.expect(posix_state.renamed_from == null);
+
+    const old_asset: UnitManifest = .{
+        .schema_version = unit_schema,
+        .name = unit_name,
+        .release = .{ .version = "0.18.0", .channel = "stable" },
+        .files = &.{.{ .path = "share/doc/old.md", .sha256 = "0" ** 64 }},
+    };
+    var asset_state: State = .{ .delete_err = error.AccessDenied, .arena = arena };
+    var asset_log: std.Io.Writer.Allocating = .init(arena);
+    try testing.expectError(error.ReplaceRefused, removeDroppedWith(arena, testing.io, prefix, old_asset, new_empty, &asset_log.writer, .{
+        .windows = true,
+        .pid = 4242,
+        .ctx = @ptrCast(&asset_state),
+        .delete = State.delete,
+        .rename = State.rename,
+    }));
+    try testing.expect(asset_state.renamed_from == null);
+
+    var missing_state: State = .{ .delete_err = error.FileNotFound, .arena = arena };
+    var missing_log: std.Io.Writer.Allocating = .init(arena);
+    try removeDroppedWith(arena, testing.io, prefix, old_exe, new_empty, &missing_log.writer, .{
+        .windows = true,
+        .pid = 4242,
+        .ctx = @ptrCast(&missing_state),
+        .delete = State.delete,
+        .rename = State.rename,
+    });
+    try testing.expect(missing_state.renamed_from == null);
+    try testing.expectEqual(@as(usize, 0), missing_log.written().len);
 }
