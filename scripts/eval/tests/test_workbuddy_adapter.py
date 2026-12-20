@@ -3883,7 +3883,7 @@ asyncio.run(main())
         self.assertIn("project_setup += disabled_bundle_check", source)
         self.assertIn("project_postcheck = disabled_bundle_check", source)
         self.assertIn(
-            "unset METACODES_PROJECT_KERNEL_PATH METACODES_PROJECT_KERNEL_SHA256",
+            "unset METACODES_LEAN_KERNEL_PATH METACODES_LEAN_KERNEL_SHA256",
             source,
         )
         self.assertIn('"artifacts_verified": True', source)

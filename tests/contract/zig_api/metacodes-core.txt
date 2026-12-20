@@ -7716,8 +7716,8 @@ metacodes-core.formal_test_kernel: file
 metacodes-core.formal_test_kernel.Kind: enum
 metacodes-core.formal_test_kernel.Kind.formal
 metacodes-core.formal_test_kernel.Kind.project
-metacodes-core.formal_test_kernel.Kind.pathVariable: fn pathVariable(kind: Kind) [:0]const u8
-metacodes-core.formal_test_kernel.Kind.digestVariable: fn digestVariable(kind: Kind) [:0]const u8
+metacodes-core.formal_test_kernel.Kind.pathVariable: fn pathVariable(_: Kind) [:0]const u8
+metacodes-core.formal_test_kernel.Kind.digestVariable: fn digestVariable(_: Kind) [:0]const u8
 metacodes-core.formal_test_kernel.Kernel: struct
 metacodes-core.formal_test_kernel.Kernel.path: []const u8
 metacodes-core.formal_test_kernel.Kernel.expected_sha256: [64]u8
@@ -7762,8 +7762,10 @@ metacodes-core.formal_artifact_store.persist: fn persist( allocator: std.mem.All
 metacodes-core.formal_artifact_store.verifyBundle: fn verifyBundle(allocator: std.mem.Allocator, event_dir: []const u8) !VerifiedBundle
 metacodes-core.formal_artifact_store.sha256Hex: fn sha256Hex(bytes: []const u8) [64]u8
 metacodes-core.formal_provenance: file
-metacodes-core.formal_provenance.MANIFEST_SCHEMA: const = "metacodes-formal-artifact-v4"
-metacodes-core.formal_provenance.BUILD_RECEIPT_SCHEMA: const = "metacodes-formal-build-receipt-v1"
+metacodes-core.formal_provenance.MANIFEST_SCHEMA: const = "metacodes-lean-kernel-artifact-v1"
+metacodes-core.formal_provenance.BUILD_RECEIPT_SCHEMA: const = "metacodes-lean-kernel-build-receipt-v1"
+metacodes-core.formal_provenance.FORMAL_AXIOM_POLICY: const = "propext,Quot.sound"
+metacodes-core.formal_provenance.PROJECT_AXIOM_POLICY: const = "propext"
 metacodes-core.formal_provenance.Loaded: struct
 metacodes-core.formal_provenance.Loaded.arena: std.heap.ArenaAllocator
 metacodes-core.formal_provenance.Loaded.raw: []const u8
@@ -7775,11 +7777,19 @@ metacodes-core.formal_provenance.Loaded.binary_bytes: u64
 metacodes-core.formal_provenance.Loaded.kernel_source_sha256: [64]u8
 metacodes-core.formal_provenance.Loaded.memory_kernel_source_sha256: [64]u8
 metacodes-core.formal_provenance.Loaded.artifact_kernel_source_sha256: [64]u8
-metacodes-core.formal_provenance.Loaded.main_source_sha256: [64]u8
+metacodes-core.formal_provenance.Loaded.formal_entry_source_sha256: [64]u8
 metacodes-core.formal_provenance.Loaded.axiom_audit_source_sha256: [64]u8
+metacodes-core.formal_provenance.Loaded.project_kernel_source_sha256: [64]u8
+metacodes-core.formal_provenance.Loaded.rule_source_sha256: [64]u8
+metacodes-core.formal_provenance.Loaded.impact_source_sha256: [64]u8
+metacodes-core.formal_provenance.Loaded.impact_aggregate_source_sha256: [64]u8
+metacodes-core.formal_provenance.Loaded.project_entry_source_sha256: [64]u8
+metacodes-core.formal_provenance.Loaded.project_axiom_audit_source_sha256: [64]u8
+metacodes-core.formal_provenance.Loaded.main_source_sha256: [64]u8
 metacodes-core.formal_provenance.Loaded.host_os: []const u8
 metacodes-core.formal_provenance.Loaded.host_arch: []const u8
 metacodes-core.formal_provenance.Loaded.linker: []const u8
+metacodes-core.formal_provenance.Loaded.strip_mode: []const u8
 metacodes-core.formal_provenance.Loaded.lean_version: []const u8
 metacodes-core.formal_provenance.Loaded.built_at_utc: []const u8
 metacodes-core.formal_provenance.Loaded.deinit: fn deinit(self: *Loaded) void
@@ -7791,7 +7801,7 @@ metacodes-core.formal_provenance.expectedHostOs: fn expectedHostOs() ?[]const u8
 metacodes-core.formal_provenance.expectedHostArch: fn expectedHostArch() ?[]const u8
 metacodes-core.formal_provenance.sha256Hex: fn sha256Hex(bytes: []const u8) [64]u8
 metacodes-core.formal_project_provenance: file
-metacodes-core.formal_project_provenance.MANIFEST_SCHEMA: const = "metacodes-project-kernel-artifact-v6"
+metacodes-core.formal_project_provenance.MANIFEST_SCHEMA: const = "metacodes-lean-kernel-artifact-v1"
 metacodes-core.formal_project_provenance.AXIOM_POLICY: const = "propext"
 metacodes-core.formal_project_provenance.Loaded: struct
 metacodes-core.formal_project_provenance.Loaded.arena: std.heap.ArenaAllocator
@@ -14020,7 +14030,9 @@ metacodes-core.util_toolchain.ripgrepAvailable: fn ripgrepAvailable() bool
 metacodes-core.util_toolchain.ripgrepPath: fn ripgrepPath() error{RipgrepNotFound}![:0]const u8
 metacodes-core.util_toolchain.ripgrepResolution: fn ripgrepResolution() error{RipgrepNotFound}!RipgrepResolution
 metacodes-core.util_toolchain.ripgrepBesideLibrary: fn ripgrepBesideLibrary(library_path: []const u8, buf: []u8) ?[:0]const u8
+metacodes-core.util_toolchain.leanKernelPathBeside: fn leanKernelPathBeside(exe_path: []const u8, buf: []u8) ?[:0]const u8
 metacodes-core.util_toolchain.kernelPathBeside: fn kernelPathBeside(exe_path: []const u8, name: KernelName, buf: []u8) ?[:0]const u8
+metacodes-core.util_toolchain.leanKernelAdjacentPath: fn leanKernelAdjacentPath() ?[:0]const u8
 metacodes-core.util_toolchain.kernelAdjacentPath: fn kernelAdjacentPath(name: KernelName) ?[:0]const u8
 metacodes-core.util_state_root: file
 metacodes-core.util_state_root.env_variable: const = "METACODES_HOME"

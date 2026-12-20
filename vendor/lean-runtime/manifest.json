@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "purpose": "License texts for the Lean runtime libraries statically linked into the shipped Lean governance kernels (libexec/metacodes). The kernels are built from this repository's control-plane/lean sources by scripts/build-formal-kernel.sh and scripts/build-project-harness-kernel.sh, so anyone can relink them against their own GMP.",
+  "purpose": "License texts for the Lean runtime libraries statically linked into the shipped Lean governance kernel (libexec/metacodes). The kernel is built from this repository's control-plane/lean sources by scripts/build-lean-kernel.sh, so anyone can relink it against their own GMP.",
   "lean_toolchain": "leanprover/lean4:v4.14.0",
   "components": [
     {

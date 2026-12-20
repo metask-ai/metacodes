@@ -101,20 +101,15 @@ pub fn main(init: std.process.Init) !void {
     const strip_text = args.next() orelse return usage();
     const library_file = args.next() orelse return usage();
     const shared_file = args.next() orelse return usage();
-    const formal_kernel_sha256 = args.next();
-    const project_kernel_sha256 = if (formal_kernel_sha256 != null)
-        args.next() orelse return usage()
-    else
-        null;
+    const lean_kernel_sha256 = args.next();
     if (args.next() != null) return usage();
 
     if (bundle_root.len == 0 or resolved_target.len == 0 or architecture.len == 0 or
         os.len == 0 or abi.len == 0 or optimize.len == 0 or library_file.len == 0 or
         shared_file.len == 0)
         return error.EmptyMetadata;
-    const has_lean_kernels = formal_kernel_sha256 != null;
-    if (formal_kernel_sha256) |pin| if (!isLowerSha256(pin)) return error.InvalidKernelPin;
-    if (project_kernel_sha256) |pin| if (!isLowerSha256(pin)) return error.InvalidKernelPin;
+    const has_lean_kernels = lean_kernel_sha256 != null;
+    if (lean_kernel_sha256) |pin| if (!isLowerSha256(pin)) return error.InvalidKernelPin;
     const strip = parseBool(strip_text) orelse return error.InvalidBoolean;
 
     const source = try common.sourceIdentity(allocator, init.io, "AgentCore manifest");
@@ -189,8 +184,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (has_lean_kernels) {
         const lean_files = contract.leanKernelFiles(os);
-        try verifyPinnedKernel(allocator, init.io, bundle_root, files, lean_files[0], lean_files[1], formal_kernel_sha256.?);
-        try verifyPinnedKernel(allocator, init.io, bundle_root, files, lean_files[3], lean_files[4], project_kernel_sha256.?);
+        try verifyPinnedKernel(allocator, init.io, bundle_root, files, lean_files[0], lean_files[1], lean_kernel_sha256.?);
     }
 
     const manifest = Manifest{
@@ -259,7 +253,7 @@ const GeneratedFile = enum {
 
 fn usage() error{InvalidArguments} {
     std.debug.print(
-        "usage: agentcore-manifest <bundle-root> <target> <arch> <os> <abi> <optimize> <strip> <library-file> <shared-library-file> [<formal-kernel-sha256> <project-kernel-sha256>]\n",
+        "usage: agentcore-manifest <bundle-root> <target> <arch> <os> <abi> <optimize> <strip> <library-file> <shared-library-file> [<lean-kernel-sha256>]\n",
         .{},
     );
     return error.InvalidArguments;
@@ -372,7 +366,7 @@ fn renderReadme(
     has_lean_kernels: bool,
 ) ![]const u8 {
     const lean_kernel_note = if (has_lean_kernels)
-        "The Lean governance checkers (`libexec/metacodes/metacodes-formal-kernel`\nand `libexec/metacodes/metacodes-project-kernel`, `.exe` on Windows) ship\nwith this bundle alongside their provenance sidecars and runtime licenses\nunder `licenses/`, pinned into `bin/metacodes-runner` and `files`."
+        "The Lean governance kernel (`libexec/metacodes/metacodes-lean-kernel`,\n`.exe` on Windows) ships with this bundle alongside its provenance sidecars\nand runtime licenses under `licenses/`, pinned into `bin/metacodes-runner`\nand `files`."
     else
         "The Lean governance checkers are separate optional executables, as for\nother AgentCore hosts; this SDK bundle does not include them.";
     return std.fmt.allocPrint(allocator,
@@ -544,13 +538,13 @@ test "the bundle README states the current ABI revision, root size and tables" {
     });
     defer allocator.free(revision_line);
     try std.testing.expect(std.mem.indexOf(u8, readme, revision_line) != null);
-    try std.testing.expect(std.mem.indexOf(u8, readme, "libexec/metacodes/metacodes-formal-kernel") != null);
+    try std.testing.expect(std.mem.indexOf(u8, readme, "libexec/metacodes/metacodes-lean-kernel") != null);
     for ([_][]const u8{ "`runtime`", "`session`", "`session_control`", "`skill`", "`mcp`", "`goal`", "`team`" }) |table|
         try std.testing.expect(std.mem.indexOf(u8, readme, table) != null);
 
     const readme_without_lean = try renderReadme(allocator, "1.2.3", "t", "zt", "rt", "c", "bin/rg", "15", "lib.so", false);
     defer allocator.free(readme_without_lean);
-    try std.testing.expect(std.mem.indexOf(u8, readme_without_lean, "libexec/metacodes/metacodes-formal-kernel") == null);
+    try std.testing.expect(std.mem.indexOf(u8, readme_without_lean, "libexec/metacodes/metacodes-lean-kernel") == null);
 }
 
 test "strict boolean parser" {

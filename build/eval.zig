@@ -224,7 +224,7 @@ pub fn add(b: *std.Build, inputs: Inputs) void {
             .linux => if (b.findProgram(&.{"bwrap"}, &.{})) |_| true else |_| false,
             else => true,
         };
-        if (rule_sandbox_available) if (staged_lean_kernels.project != null) for (eval_test_cmds) |eval_test_cmd| {
+        if (rule_sandbox_available) if (staged_lean_kernels.kernel != null) for (eval_test_cmds) |eval_test_cmd| {
             wireLeanKernelTestInputs(eval_test_cmd, staged_lean_kernels);
             // The installed layout, not the cached artifact: the runner
             // resolves rg and the kernels beside the executable.

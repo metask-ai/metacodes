@@ -212,22 +212,18 @@ pub const lean_runtime_license_files = [_][]const u8{
     "licenses/libuv-LICENSE-extra",
 };
 
-pub const lean_kernel_file_count = 5 + lean_runtime_license_files.len;
+pub const lean_kernel_file_count = 3 + lean_runtime_license_files.len;
 
 pub fn leanKernelFiles(os: []const u8) []const []const u8 {
     if (std.mem.eql(u8, os, "windows")) return &([_][]const u8{
-        "libexec/metacodes/metacodes-formal-kernel.exe",
-        "libexec/metacodes/metacodes-formal-kernel.exe.provenance.json",
-        "libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json",
-        "libexec/metacodes/metacodes-project-kernel.exe",
-        "libexec/metacodes/metacodes-project-kernel.exe.provenance.json",
+        "libexec/metacodes/metacodes-lean-kernel.exe",
+        "libexec/metacodes/metacodes-lean-kernel.exe.provenance.json",
+        "libexec/metacodes/metacodes-lean-kernel.exe.build-receipt.json",
     } ++ lean_runtime_license_files);
     return &([_][]const u8{
-        "libexec/metacodes/metacodes-formal-kernel",
-        "libexec/metacodes/metacodes-formal-kernel.provenance.json",
-        "libexec/metacodes/metacodes-formal-kernel.build-receipt.json",
-        "libexec/metacodes/metacodes-project-kernel",
-        "libexec/metacodes/metacodes-project-kernel.provenance.json",
+        "libexec/metacodes/metacodes-lean-kernel",
+        "libexec/metacodes/metacodes-lean-kernel.provenance.json",
+        "libexec/metacodes/metacodes-lean-kernel.build-receipt.json",
     } ++ lean_runtime_license_files);
 }
 

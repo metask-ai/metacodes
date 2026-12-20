@@ -369,7 +369,8 @@ jobs:
           # workspace so no test can pick up a kernel that the suite did not
           # stage itself. One line: test_gate_manifest.py shlex-splits every
           # line of this block on its own.
-          LAKE="$(command -v lake)" bash scripts/build-project-harness-kernel.sh "$RUNNER_TEMP/metacodes-project-kernel"
+          LAKE="$(command -v lake)" bash scripts/build-lean-kernel.sh "$RUNNER_TEMP/metacodes-lean-kernel"
+          python3 scripts/verify_lean_kernel_vectors.py "$RUNNER_TEMP/metacodes-lean-kernel"
       # One leg saves, once per state of the Lean sources (the key is their
       # hash): an exact hit means main already holds this state.
       - name: Save Lean toolchain and build products
@@ -674,9 +675,9 @@ jobs:
       # product's own loader: the pairing no unit test can cover (the project
       # kernel's v6 sidecar was validated with the formal v4 loader for as long
       # as nothing ran a real one through doctor, 2026-09-21).
-      - name: Built project kernel provenance is accepted by doctor
+      - name: Built lean kernel provenance is accepted by doctor
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
-        run: python3 scripts/verify_kernel_provenance.py "$RELEASE_WORK_DIR/install-prefix/bin/metacodes" --project "$RUNNER_TEMP/metacodes-project-kernel"
+        run: python3 scripts/verify_kernel_provenance.py "$RELEASE_WORK_DIR/install-prefix/bin/metacodes" --kernel "$RUNNER_TEMP/metacodes-lean-kernel"
       # Manifest v2 ships both Lean kernels and pins them, so the release
       # layout is two invocations (release/LAYOUT.md): stage the kernels, then
       # build the executable with their digests. KERNEL_PINS carries them to
@@ -1593,6 +1594,7 @@ jobs:
         shell: cmd
         run: |
           zig build kernels:stage -Dlean-kernels=on --prefix "%RELEASE_WORK_DIR%\release-prefix" || exit /b 1
+          python scripts\verify_lean_kernel_vectors.py "%RELEASE_WORK_DIR%\release-prefix\libexec\metacodes\metacodes-lean-kernel.exe" || exit /b 1
           for /f "delims=" %%P in ('python scripts\kernel_pins.py "%RELEASE_WORK_DIR%\release-prefix"') do echo KERNEL_PINS=%%P>> "%GITHUB_ENV%"
           findstr /B KERNEL_PINS= "%GITHUB_ENV%" || exit /b 1
       - name: Default install prefix

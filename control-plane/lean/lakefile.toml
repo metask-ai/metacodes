@@ -5,14 +5,13 @@ defaultTargets = ["MetaCodesControl"]
 [[lean_lib]]
 name = "MetaCodesControl"
 
+[[lean_lib]]
+name = "LeanKernel"
+
 [[lean_exe]]
 name = "rule-decision"
 root = "Main"
 
 [[lean_exe]]
-name = "metacodes-formal-kernel"
-root = "FormalMain"
-
-[[lean_exe]]
-name = "metacodes-project-kernel"
-root = "ProjectHarnessMain"
+name = "metacodes-lean-kernel"
+root = "LeanKernelMain"

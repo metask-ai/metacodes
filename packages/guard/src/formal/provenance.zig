@@ -1,40 +1,64 @@
-//! Strict loader for the build-time provenance shipped beside the Lean kernel.
-//!
-//! Runtime binary hashing proves which bytes were executed. This manifest
-//! additionally freezes the Lean/source/toolchain identity used to build those
-//! bytes. It is hash-linked research provenance, not a signature or protection
-//! against a malicious same-user replacing both binary and configuration.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const runtime = @import("runtime.zig");
+const project_runtime = @import("project_harness_runtime.zig");
+const impact_aggregate = @import("../core/rule_impact_aggregate_receipt.zig");
 
-pub const MANIFEST_SCHEMA = "metacodes-formal-artifact-v4";
-pub const BUILD_RECEIPT_SCHEMA = "metacodes-formal-build-receipt-v1";
+pub const MANIFEST_SCHEMA = "metacodes-lean-kernel-artifact-v1";
+pub const BUILD_RECEIPT_SCHEMA = "metacodes-lean-kernel-build-receipt-v1";
+pub const FORMAL_AXIOM_POLICY = "propext,Quot.sound";
+pub const PROJECT_AXIOM_POLICY = "propext";
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
 const Raw = struct {
     schema_version: []const u8,
-    checker_version: []const u8,
-    request_schema: []const u8,
+    formal_checker_version: []const u8,
+    formal_request_schema: []const u8,
     memory_request_schema: []const u8,
     artifact_request_schema: []const u8,
-    verdict_schema: []const u8,
+    formal_verdict_schema: []const u8,
+    project_checker_version: []const u8,
+    project_request_schema: []const u8,
+    project_verdict_schema: []const u8,
+    batch_request_schema: []const u8,
+    batch_verdict_schema: []const u8,
+    impact_request_schema: []const u8,
+    impact_verdict_schema: []const u8,
+    impact_aggregate_request_schema: []const u8,
+    impact_aggregate_verdict_schema: []const u8,
+    max_batch_requests: u64,
+    max_impact_aggregate_members: u64,
     binary_sha256: []const u8,
     binary_bytes: u64,
-    kernel_source_sha256: []const u8,
+    formal_kernel_source_sha256: []const u8,
     memory_kernel_source_sha256: []const u8,
     artifact_kernel_source_sha256: []const u8,
+    formal_entry_source_sha256: []const u8,
+    formal_axiom_audit_source_sha256: []const u8,
+    project_kernel_source_sha256: []const u8,
+    rule_source_sha256: []const u8,
+    impact_source_sha256: []const u8,
+    impact_aggregate_source_sha256: []const u8,
+    project_entry_source_sha256: []const u8,
+    project_axiom_audit_source_sha256: []const u8,
     main_source_sha256: []const u8,
-    axiom_audit_source_sha256: []const u8,
-    axiom_policy: []const u8,
-    axiom_audit: []const u8,
+    formal_axiom_policy: []const u8,
+    formal_axiom_audit: []const u8,
+    project_axiom_policy: []const u8,
+    project_axiom_audit: []const u8,
     host_os: []const u8,
     host_arch: []const u8,
     linker: []const u8,
+    strip_mode: []const u8,
     lean_version: []const u8,
     native_smoke: []const u8,
+    native_subcommand_usage_smoke: []const u8,
+    native_rule_author_promotion_smoke: []const u8,
+    native_batch_smoke: []const u8,
+    native_recovery_smoke: []const u8,
+    native_impact_smoke: []const u8,
+    native_impact_aggregate_smoke: []const u8,
 };
 
 const RawBuildReceipt = struct {
@@ -55,11 +79,19 @@ pub const Loaded = struct {
     kernel_source_sha256: [64]u8,
     memory_kernel_source_sha256: [64]u8,
     artifact_kernel_source_sha256: [64]u8,
-    main_source_sha256: [64]u8,
+    formal_entry_source_sha256: [64]u8,
     axiom_audit_source_sha256: [64]u8,
+    project_kernel_source_sha256: [64]u8,
+    rule_source_sha256: [64]u8,
+    impact_source_sha256: [64]u8,
+    impact_aggregate_source_sha256: [64]u8,
+    project_entry_source_sha256: [64]u8,
+    project_axiom_audit_source_sha256: [64]u8,
+    main_source_sha256: [64]u8,
     host_os: []const u8,
     host_arch: []const u8,
     linker: []const u8,
+    strip_mode: []const u8,
     lean_version: []const u8,
     built_at_utc: []const u8,
 
@@ -89,28 +121,62 @@ pub fn loadAdjacent(
         else => return error.InvalidProvenanceJson,
     };
     if (!std.mem.eql(u8, parsed.schema_version, MANIFEST_SCHEMA) or
-        !std.mem.eql(u8, parsed.checker_version, runtime.CHECKER_VERSION) or
-        !std.mem.eql(u8, parsed.request_schema, runtime.REQUEST_SCHEMA) or
+        !std.mem.eql(u8, parsed.formal_checker_version, runtime.CHECKER_VERSION) or
+        !std.mem.eql(u8, parsed.formal_request_schema, runtime.REQUEST_SCHEMA) or
         !std.mem.eql(u8, parsed.memory_request_schema, runtime.MEMORY_REQUEST_SCHEMA) or
         !std.mem.eql(u8, parsed.artifact_request_schema, runtime.ARTIFACT_REQUEST_SCHEMA) or
-        !std.mem.eql(u8, parsed.verdict_schema, runtime.VERDICT_SCHEMA) or
-        !std.mem.eql(u8, parsed.axiom_policy, "propext,Quot.sound") or
-        !std.mem.eql(u8, parsed.axiom_audit, "passed") or
-        !std.mem.eql(u8, parsed.native_smoke, "passed"))
+        !std.mem.eql(u8, parsed.formal_verdict_schema, runtime.VERDICT_SCHEMA) or
+        !std.mem.eql(u8, parsed.project_checker_version, project_runtime.CHECKER_VERSION) or
+        !std.mem.eql(u8, parsed.project_request_schema, project_runtime.REQUEST_SCHEMA) or
+        !std.mem.eql(u8, parsed.project_verdict_schema, project_runtime.VERDICT_SCHEMA) or
+        !std.mem.eql(u8, parsed.batch_request_schema, project_runtime.BATCH_REQUEST_SCHEMA) or
+        !std.mem.eql(u8, parsed.batch_verdict_schema, project_runtime.BATCH_VERDICT_SCHEMA) or
+        !std.mem.eql(u8, parsed.impact_request_schema, project_runtime.IMPACT_REQUEST_SCHEMA) or
+        !std.mem.eql(u8, parsed.impact_verdict_schema, project_runtime.IMPACT_VERDICT_SCHEMA) or
+        !std.mem.eql(u8, parsed.impact_aggregate_request_schema, project_runtime.IMPACT_AGGREGATE_REQUEST_SCHEMA) or
+        !std.mem.eql(u8, parsed.impact_aggregate_verdict_schema, project_runtime.IMPACT_AGGREGATE_VERDICT_SCHEMA) or
+        parsed.max_batch_requests != project_runtime.MAX_BATCH_REQUESTS or
+        parsed.max_impact_aggregate_members != impact_aggregate.MAX_MEMBERS or
+        !std.mem.eql(u8, parsed.formal_axiom_policy, FORMAL_AXIOM_POLICY) or
+        !std.mem.eql(u8, parsed.formal_axiom_audit, "passed") or
+        !std.mem.eql(u8, parsed.project_axiom_policy, PROJECT_AXIOM_POLICY) or
+        !std.mem.eql(u8, parsed.project_axiom_audit, "passed") or
+        (!std.mem.eql(u8, parsed.strip_mode, "default") and !std.mem.eql(u8, parsed.strip_mode, "debug")) or
+        !std.mem.eql(u8, parsed.native_smoke, "passed") or
+        !std.mem.eql(u8, parsed.native_subcommand_usage_smoke, "passed") or
+        !std.mem.eql(u8, parsed.native_rule_author_promotion_smoke, "passed") or
+        !std.mem.eql(u8, parsed.native_batch_smoke, "passed") or
+        !std.mem.eql(u8, parsed.native_recovery_smoke, "passed") or
+        !std.mem.eql(u8, parsed.native_impact_smoke, "passed") or
+        !std.mem.eql(u8, parsed.native_impact_aggregate_smoke, "passed"))
         return error.ProvenanceSchemaMismatch;
 
     const manifest_sha256 = sha256Hex(raw);
     const binary_sha256 = parseLowerHex64(parsed.binary_sha256) orelse
         return error.InvalidProvenanceHash;
-    const kernel_source_sha256 = parseLowerHex64(parsed.kernel_source_sha256) orelse
+    const kernel_source_sha256 = parseLowerHex64(parsed.formal_kernel_source_sha256) orelse
         return error.InvalidProvenanceHash;
     const memory_kernel_source_sha256 = parseLowerHex64(parsed.memory_kernel_source_sha256) orelse
         return error.InvalidProvenanceHash;
     const artifact_kernel_source_sha256 = parseLowerHex64(parsed.artifact_kernel_source_sha256) orelse
         return error.InvalidProvenanceHash;
-    const main_source_sha256 = parseLowerHex64(parsed.main_source_sha256) orelse
+    const formal_entry_source_sha256 = parseLowerHex64(parsed.formal_entry_source_sha256) orelse
         return error.InvalidProvenanceHash;
-    const axiom_audit_source_sha256 = parseLowerHex64(parsed.axiom_audit_source_sha256) orelse
+    const axiom_audit_source_sha256 = parseLowerHex64(parsed.formal_axiom_audit_source_sha256) orelse
+        return error.InvalidProvenanceHash;
+    const project_kernel_source_sha256 = parseLowerHex64(parsed.project_kernel_source_sha256) orelse
+        return error.InvalidProvenanceHash;
+    const rule_source_sha256 = parseLowerHex64(parsed.rule_source_sha256) orelse
+        return error.InvalidProvenanceHash;
+    const impact_source_sha256 = parseLowerHex64(parsed.impact_source_sha256) orelse
+        return error.InvalidProvenanceHash;
+    const impact_aggregate_source_sha256 = parseLowerHex64(parsed.impact_aggregate_source_sha256) orelse
+        return error.InvalidProvenanceHash;
+    const project_entry_source_sha256 = parseLowerHex64(parsed.project_entry_source_sha256) orelse
+        return error.InvalidProvenanceHash;
+    const project_axiom_audit_source_sha256 = parseLowerHex64(parsed.project_axiom_audit_source_sha256) orelse
+        return error.InvalidProvenanceHash;
+    const main_source_sha256 = parseLowerHex64(parsed.main_source_sha256) orelse
         return error.InvalidProvenanceHash;
     if (!std.mem.eql(u8, &binary_sha256, &expected_binary_sha256) or
         parsed.binary_bytes != expected_binary_bytes)
@@ -124,11 +190,6 @@ pub fn loadAdjacent(
         !std.mem.eql(u8, parsed.host_arch, host_arch))
         return error.ProvenanceHostMismatch;
 
-    // Per-build wall-clock facts deliberately live outside the stable
-    // artifact identity. Both files are mandatory and hash-bound: accepting
-    // the v3 manifest without its receipt would make the runtime report an
-    // ungrounded build timestamp, while accepting an unbound receipt would
-    // let provenance from another artifact be spliced in.
     const build_receipt_path = try std.fmt.allocPrint(a, "{s}.build-receipt.json", .{checker_path});
     const build_receipt_raw = try readBounded(a, build_receipt_path);
     const build_receipt = std.json.parseFromSliceLeaky(RawBuildReceipt, a, build_receipt_raw, .{
@@ -161,11 +222,19 @@ pub fn loadAdjacent(
         .kernel_source_sha256 = kernel_source_sha256,
         .memory_kernel_source_sha256 = memory_kernel_source_sha256,
         .artifact_kernel_source_sha256 = artifact_kernel_source_sha256,
-        .main_source_sha256 = main_source_sha256,
+        .formal_entry_source_sha256 = formal_entry_source_sha256,
         .axiom_audit_source_sha256 = axiom_audit_source_sha256,
+        .project_kernel_source_sha256 = project_kernel_source_sha256,
+        .rule_source_sha256 = rule_source_sha256,
+        .impact_source_sha256 = impact_source_sha256,
+        .impact_aggregate_source_sha256 = impact_aggregate_source_sha256,
+        .project_entry_source_sha256 = project_entry_source_sha256,
+        .project_axiom_audit_source_sha256 = project_axiom_audit_source_sha256,
+        .main_source_sha256 = main_source_sha256,
         .host_os = parsed.host_os,
         .host_arch = parsed.host_arch,
         .linker = parsed.linker,
+        .strip_mode = parsed.strip_mode,
         .lean_version = parsed.lean_version,
         .built_at_utc = build_receipt.built_at_utc,
     };
@@ -255,7 +324,9 @@ pub fn sha256Hex(bytes: []const u8) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-test "formal checker provenance is mandatory for a deployable admission" {
+const fixtures = @import("kernel_test_fixtures.zig");
+
+test "lean kernel provenance is mandatory for a deployable admission" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -277,46 +348,28 @@ test "formal checker provenance is mandatory for a deployable admission" {
     );
 }
 
-test "formal v4 provenance requires a hash-bound build receipt" {
+test "lean kernel provenance requires dual axiom policies and hash-bound build receipt" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
     const checker_path = try std.fmt.allocPrint(
         std.testing.allocator,
-        "{s}/checker",
+        "{s}/metacodes-lean-kernel",
         .{root_buffer[0..root_len]},
     );
     defer std.testing.allocator.free(checker_path);
-    const expected_binary_sha256 =
-        ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").*;
+    const expected_binary_sha256 = ("a" ** 64).*;
     const host_os = expectedHostOs() orelse return error.SkipZigTest;
-    const host_arch = expectedHostArch() orelse return error.SkipZigTest;
-    const manifest = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "{{\"schema_version\":\"metacodes-formal-artifact-v4\",\"checker_version\":\"metacodes-formal-kernel-v2\",\"request_schema\":\"metacodes-formal-request-v1\",\"memory_request_schema\":\"metacodes-memory-migration-request-v1\",\"artifact_request_schema\":\"metacodes-artifact-verification-request-v1\",\"verdict_schema\":\"metacodes-formal-verdict-v2\",\"binary_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"binary_bytes\":7,\"kernel_source_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"memory_kernel_source_sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"artifact_kernel_source_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"main_source_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"axiom_audit_source_sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"axiom_policy\":\"propext,Quot.sound\",\"axiom_audit\":\"passed\",\"host_os\":\"{s}\",\"host_arch\":\"{s}\",\"linker\":\"test\",\"lean_version\":\"Lean test\",\"native_smoke\":\"passed\"}}\n",
-        .{ host_os, host_arch },
-    );
+    const manifest = try fixtures.leanKernelManifest(std.testing.allocator, &expected_binary_sha256, 7);
     defer std.testing.allocator.free(manifest);
     const manifest_hash = sha256Hex(manifest);
-    const manifest_path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "{s}.provenance.json",
-        .{checker_path},
-    );
+    const manifest_path = try std.fmt.allocPrint(std.testing.allocator, "{s}.provenance.json", .{checker_path});
     defer std.testing.allocator.free(manifest_path);
-    const receipt_path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "{s}.build-receipt.json",
-        .{checker_path},
-    );
+    const receipt_path = try std.fmt.allocPrint(std.testing.allocator, "{s}.build-receipt.json", .{checker_path});
     defer std.testing.allocator.free(receipt_path);
     try writeFixture(manifest_path, manifest);
-    const receipt = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "{{\"schema_version\":\"{s}\",\"artifact_manifest_sha256\":\"{s}\",\"binary_sha256\":\"{s}\",\"built_at_utc\":\"2026-08-08T00:00:00Z\"}}\n",
-        .{ BUILD_RECEIPT_SCHEMA, manifest_hash[0..], expected_binary_sha256[0..] },
-    );
+    const receipt = try fixtures.leanKernelBuildReceipt(std.testing.allocator, manifest, &expected_binary_sha256);
     defer std.testing.allocator.free(receipt);
     try writeFixture(receipt_path, receipt);
 
@@ -325,16 +378,53 @@ test "formal v4 provenance requires a hash-bound build receipt" {
     try std.testing.expectEqualSlices(u8, &manifest_hash, &loaded.manifest_sha256);
     const receipt_hash = sha256Hex(receipt);
     try std.testing.expectEqualSlices(u8, &receipt_hash, &loaded.build_receipt_sha256);
-    try std.testing.expectEqualStrings("2026-08-08T00:00:00Z", loaded.built_at_utc);
+    try std.testing.expectEqualStrings("2026-01-01T00:00:00Z", loaded.built_at_utc);
     try std.testing.expectEqualStrings(receipt, loaded.build_receipt_raw);
+    try std.testing.expectEqualStrings("default", loaded.strip_mode);
 
-    const wrong_host_manifest = try std.mem.replaceOwned(
+    const wider_project_axioms = try std.mem.replaceOwned(
         u8,
         std.testing.allocator,
         manifest,
-        host_os,
-        "definitely-wrong-host",
+        "\"project_axiom_policy\":\"propext\"",
+        "\"project_axiom_policy\":\"propext,Quot.sound\"",
     );
+    defer std.testing.allocator.free(wider_project_axioms);
+    try writeFixture(manifest_path, wider_project_axioms);
+    try std.testing.expectError(
+        error.ProvenanceSchemaMismatch,
+        loadAdjacent(std.testing.allocator, checker_path, expected_binary_sha256, 7),
+    );
+
+    const bad_formal_axioms = try std.mem.replaceOwned(
+        u8,
+        std.testing.allocator,
+        manifest,
+        "\"formal_axiom_policy\":\"propext,Quot.sound\"",
+        "\"formal_axiom_policy\":\"propext,Classical.choice\"",
+    );
+    defer std.testing.allocator.free(bad_formal_axioms);
+    try writeFixture(manifest_path, bad_formal_axioms);
+    try std.testing.expectError(
+        error.ProvenanceSchemaMismatch,
+        loadAdjacent(std.testing.allocator, checker_path, expected_binary_sha256, 7),
+    );
+
+    const bad_usage_smoke = try std.mem.replaceOwned(
+        u8,
+        std.testing.allocator,
+        manifest,
+        "\"native_subcommand_usage_smoke\":\"passed\"",
+        "\"native_subcommand_usage_smoke\":\"skipped\"",
+    );
+    defer std.testing.allocator.free(bad_usage_smoke);
+    try writeFixture(manifest_path, bad_usage_smoke);
+    try std.testing.expectError(
+        error.ProvenanceSchemaMismatch,
+        loadAdjacent(std.testing.allocator, checker_path, expected_binary_sha256, 7),
+    );
+
+    const wrong_host_manifest = try std.mem.replaceOwned(u8, std.testing.allocator, manifest, host_os, "definitely-wrong-host");
     defer std.testing.allocator.free(wrong_host_manifest);
     try writeFixture(manifest_path, wrong_host_manifest);
     try std.testing.expectError(
@@ -343,8 +433,23 @@ test "formal v4 provenance requires a hash-bound build receipt" {
     );
     try writeFixture(manifest_path, manifest);
 
+    const extra_field = try std.mem.replaceOwned(
+        u8,
+        std.testing.allocator,
+        manifest,
+        "\"formal_axiom_audit\":\"passed\"",
+        "\"formal_axiom_audit\":\"passed\",\"unexpected\":true",
+    );
+    defer std.testing.allocator.free(extra_field);
+    try writeFixture(manifest_path, extra_field);
+    try std.testing.expectError(
+        error.InvalidProvenanceJson,
+        loadAdjacent(std.testing.allocator, checker_path, expected_binary_sha256, 7),
+    );
+    try writeFixture(manifest_path, manifest);
+
     const wrong_receipt =
-        "{\"schema_version\":\"metacodes-formal-build-receipt-v1\",\"artifact_manifest_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"binary_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"built_at_utc\":\"2026-08-08T00:00:00Z\"}\n";
+        "{\"schema_version\":\"metacodes-lean-kernel-build-receipt-v1\",\"artifact_manifest_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"binary_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"built_at_utc\":\"2026-08-08T00:00:00Z\"}\n";
     try writeFixture(receipt_path, wrong_receipt);
     try std.testing.expectError(
         error.BuildReceiptBindingMismatch,

@@ -26,8 +26,7 @@ document records them so the implementation and reviews have one source.
 <prefix>/
 ├── bin/metacodes[.exe], bin/rg[.exe]
 ├── libexec/metacodes/
-│   ├── metacodes-formal-kernel[.exe]   + .provenance.json + .build-receipt.json
-│   └── metacodes-project-kernel[.exe]  + .provenance.json
+│   └── metacodes-lean-kernel[.exe]     + .provenance.json + .build-receipt.json
 ├── vendor/tinykg/tinykg[.exe], tinykgd[.exe]  + .provenance.json each
 ├── sdk/agentcore/                      the AgentCore bundle as built by
 │                                       `agentcore:bundle` (include/metask/agentcore.h,
@@ -38,8 +37,8 @@ document records them so the implementation and reviews have one source.
 ```
 
 The release archive is this tree without `etc/` and `state/`. Kernel digests
-are pinned into `bin/metacodes` at build time (`-Dformal-kernel-sha256`,
-`-Dproject-kernel-sha256`), so `doctor --strict` proves every runtime asset
+is pinned into `bin/metacodes` at build time (`-Dlean-kernel-sha256`),
+so `doctor --strict` proves every runtime asset
 beside the executable is the one this build was made with.
 
 ## 3. State root

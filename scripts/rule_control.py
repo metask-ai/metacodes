@@ -1291,7 +1291,7 @@ def observe_build_test_throughput(repo: Path) -> Observation:
         "artifact_repro": "scripts/tests/test_artifact_reproducibility.py",
         "tinykg_bundle": "vendor/tinykg/manifest.json",
         "tinykg_stage": "scripts/stage_tinykg_binary.py",
-        "formal_build": "scripts/build-formal-kernel.sh",
+        "formal_build": "scripts/build-lean-kernel.sh",
         "experiment": "scripts/eval/experiment.py",
     }
     paths = {name: repo / relative for name, relative in relative_sources.items()}
@@ -1592,8 +1592,8 @@ def observe_build_test_throughput(repo: Path) -> Observation:
         "builder separates stable manifest from time-bearing receipt": all(
             marker in sources["formal_build"]
             for marker in (
-                "metacodes-formal-artifact-v4",
-                "metacodes-formal-build-receipt-v1",
+                "metacodes-lean-kernel-artifact-v1",
+                "metacodes-lean-kernel-build-receipt-v1",
                 "artifact_manifest_sha256",
                 "built_at_utc",
             )
@@ -1625,7 +1625,7 @@ def observe_build_test_throughput(repo: Path) -> Observation:
             for marker in (
                 "FormalKernelArtifactIdentityReproducibilityTest",
                 "test_two_isolated_complete_builds_share_identity_and_bind_time_receipts",
-                "scripts/build-formal-kernel.sh",
+                "scripts/build-lean-kernel.sh",
                 "for artifact in artifacts",
             )
         ),

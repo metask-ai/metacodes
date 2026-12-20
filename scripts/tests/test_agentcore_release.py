@@ -856,8 +856,7 @@ class DoorTest(Tree):
     def test_an_archive_without_lean_kernels_is_refused(self) -> None:
         self.replace_sdk(include_lean_kernels=False)
         found = self.findings()
-        self.assertIn("missing Lean governance kernel asset libexec/metacodes/metacodes-formal-kernel", found)
-        self.assertIn("missing Lean governance kernel asset libexec/metacodes/metacodes-project-kernel", found)
+        self.assertIn("missing Lean governance kernel asset libexec/metacodes/metacodes-lean-kernel", found)
         self.assertIn("missing Lean governance kernel asset licenses/lean4-LICENSE", found)
 
     def test_a_missing_base_archive_is_refused(self) -> None:
@@ -999,10 +998,10 @@ class DoorTest(Tree):
 
     def test_an_archive_with_mismatched_kernel_provenance_is_refused(self) -> None:
         self.replace_sdk(overrides={
-            "libexec/metacodes/metacodes-formal-kernel.provenance.json": json.dumps({"binary_sha256": "0" * 64}) + "\n",
+            "libexec/metacodes/metacodes-lean-kernel.provenance.json": json.dumps({"binary_sha256": "0" * 64}) + "\n",
         })
         found = self.findings()
-        self.assertIn("metacodes-formal-kernel.provenance.json records binary_sha256=", found)
+        self.assertIn("metacodes-lean-kernel.provenance.json records binary_sha256=", found)
 
     def test_no_agentcore_archive_is_refused(self) -> None:
         for path in self.dist.glob("metask-agentcore-*"):
@@ -1370,7 +1369,7 @@ class RehearseTest(Tree):
                 return subprocess.CompletedProcess(argv, 0)
             return real_run(argv, *args, **kwargs)
 
-        fake_pins = [f"-Dformal-kernel-sha256={'a' * 64}", f"-Dproject-kernel-sha256={'b' * 64}"]
+        fake_pins = [f"-Dlean-kernel-sha256={'a' * 64}"]
         with (
             mock.patch.object(release.subprocess, "run", side_effect=fake_run),
             mock.patch.object(release.kernel_pins, "pins", return_value=fake_pins),
@@ -1391,8 +1390,7 @@ class RehearseTest(Tree):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0][:4], ["zig", "build", "kernels:stage", "-Dlean-kernels=on"])
         self.assertEqual(calls[1][:3], ["zig", "build", "agentcore:archive"])
-        self.assertIn(f"-Dformal-kernel-sha256={'a' * 64}", calls[1])
-        self.assertIn(f"-Dproject-kernel-sha256={'b' * 64}", calls[1])
+        self.assertIn(f"-Dlean-kernel-sha256={'a' * 64}", calls[1])
 
     def test_rehearse_runs_strict_doctor_on_unpacked_bundle(self) -> None:
         self.release_built()
@@ -1408,7 +1406,7 @@ class RehearseTest(Tree):
                 return subprocess.CompletedProcess(argv, 0)
             return real_run(argv, *args, **kwargs)
 
-        fake_pins = [f"-Dformal-kernel-sha256={'a' * 64}", f"-Dproject-kernel-sha256={'b' * 64}"]
+        fake_pins = [f"-Dlean-kernel-sha256={'a' * 64}"]
         archive_stub = work / "dist" / f"metask-agentcore-0.13.1-{TARGET}.tar.gz"
         unpacked_stub = work / "unpacked" / f"metask-agentcore-0.13.1-{TARGET}"
         with (
@@ -1440,7 +1438,7 @@ class RehearseTest(Tree):
                 return subprocess.CompletedProcess(argv, 0)
             return real_run(argv, *args, **kwargs)
 
-        fake_pins = [f"-Dformal-kernel-sha256={'a' * 64}", f"-Dproject-kernel-sha256={'b' * 64}"]
+        fake_pins = [f"-Dlean-kernel-sha256={'a' * 64}"]
         base_stub = work / "dist" / "metacodes_base-0.13.1.tar.gz"
         with (
             mock.patch.object(release.subprocess, "run", side_effect=fake_run),
@@ -2019,7 +2017,7 @@ class DevelopmentWorkflowTest(unittest.TestCase):
             libexec = runner_temp / "kernels" / "libexec" / "metacodes"
             libexec.mkdir(parents=True)
             expected_pins = []
-            for option, stem in (("formal-kernel-sha256", "metacodes-formal-kernel"), ("project-kernel-sha256", "metacodes-project-kernel")):
+            for option, stem in (("lean-kernel-sha256", "metacodes-lean-kernel"),):
                 binary = libexec / stem
                 payload = f"payload-{stem}\n".encode("utf-8")
                 binary.write_bytes(payload)
@@ -2030,7 +2028,7 @@ class DevelopmentWorkflowTest(unittest.TestCase):
                 )
                 expected_pins.append(f"-D{option}={digest}")
 
-            bad_sidecar = libexec / "metacodes-project-kernel.provenance.json"
+            bad_sidecar = libexec / "metacodes-lean-kernel.provenance.json"
             good_sidecar_text = bad_sidecar.read_text(encoding="utf-8")
             bad_sidecar.write_text(json.dumps({"binary_sha256": "0" * 64}), encoding="utf-8")
             mismatched = subprocess.run(

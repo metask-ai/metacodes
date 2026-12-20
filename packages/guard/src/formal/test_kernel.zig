@@ -22,18 +22,12 @@ pub const Kind = enum {
     formal,
     project,
 
-    pub fn pathVariable(kind: Kind) [:0]const u8 {
-        return switch (kind) {
-            .formal => "METACODES_TEST_FORMAL_KERNEL_PATH",
-            .project => "METACODES_TEST_PROJECT_KERNEL_PATH",
-        };
+    pub fn pathVariable(_: Kind) [:0]const u8 {
+        return "METACODES_TEST_LEAN_KERNEL_PATH";
     }
 
-    pub fn digestVariable(kind: Kind) [:0]const u8 {
-        return switch (kind) {
-            .formal => "METACODES_TEST_FORMAL_KERNEL_SHA256",
-            .project => "METACODES_TEST_PROJECT_KERNEL_SHA256",
-        };
+    pub fn digestVariable(_: Kind) [:0]const u8 {
+        return "METACODES_TEST_LEAN_KERNEL_SHA256";
     }
 };
 
@@ -54,8 +48,18 @@ pub const Error = error{
 const sidecar_suffix = ".provenance.json";
 const max_sidecar_bytes = 16 * 1024;
 
-/// Resolve `kind` from the process environment. Null = not configured.
 pub fn resolve(io: std.Io, kind: Kind) Error!?Kernel {
+    const legacy_vars = [_][:0]const u8{
+        "METACODES_TEST_FORMAL_KERNEL_PATH",
+        "METACODES_TEST_FORMAL_KERNEL_SHA256",
+        "METACODES_TEST_PROJECT_KERNEL_PATH",
+        "METACODES_TEST_PROJECT_KERNEL_SHA256",
+    };
+    inline for (legacy_vars) |name| {
+        if (std.c.getenv(name.ptr)) |val| {
+            if (std.mem.span(val).len > 0) return error.InvalidTestKernelConfig;
+        }
+    }
     const raw_path = std.c.getenv(kind.pathVariable().ptr);
     const raw_digest = std.c.getenv(kind.digestVariable().ptr);
     return resolveFrom(

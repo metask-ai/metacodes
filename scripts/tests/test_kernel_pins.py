@@ -1,5 +1,3 @@
-"""scripts/kernel_pins.py prints pins only for kernels that agree with their
-sidecars. Python 3.9, stdlib only."""
 from __future__ import annotations
 
 import hashlib
@@ -23,28 +21,26 @@ def _stage(prefix: Path, stem: str, body: bytes, recorded: str | None = None, ex
 
 
 class KernelPinsTest(unittest.TestCase):
-    def test_prints_both_pins_in_build_option_form(self) -> None:
+    def test_prints_lean_kernel_pin_in_build_option_form(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             prefix = Path(directory)
-            formal = _stage(prefix, "metacodes-formal-kernel", b"formal")
-            project = _stage(prefix, "metacodes-project-kernel", b"project", exe=True)
-            self.assertEqual(
-                [f"-Dformal-kernel-sha256={formal}", f"-Dproject-kernel-sha256={project}"],
-                kernel_pins.pins(prefix),
-            )
+            digest = _stage(prefix, "metacodes-lean-kernel", b"lean-kernel")
+            self.assertEqual([f"-Dlean-kernel-sha256={digest}"], kernel_pins.pins(prefix))
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory)
+            digest = _stage(prefix, "metacodes-lean-kernel", b"lean-kernel-win", exe=True)
+            self.assertEqual([f"-Dlean-kernel-sha256={digest}"], kernel_pins.pins(prefix))
 
     def test_refuses_a_missing_kernel(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             prefix = Path(directory)
-            _stage(prefix, "metacodes-formal-kernel", b"formal")
             with self.assertRaisesRegex(ValueError, "kernels:stage"):
                 kernel_pins.pins(prefix)
 
     def test_refuses_a_kernel_its_sidecar_does_not_describe(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             prefix = Path(directory)
-            _stage(prefix, "metacodes-formal-kernel", b"formal", recorded="0" * 64)
-            _stage(prefix, "metacodes-project-kernel", b"project")
+            _stage(prefix, "metacodes-lean-kernel", b"lean-kernel", recorded="0" * 64)
             with self.assertRaisesRegex(ValueError, "differs from its sidecar"):
                 kernel_pins.pins(prefix)
             self.assertEqual(1, kernel_pins.main(["kernel_pins.py", str(prefix)]))

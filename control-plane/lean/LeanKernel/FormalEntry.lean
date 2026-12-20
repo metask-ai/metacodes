@@ -2,6 +2,8 @@ import MetaCodesControl.FormalKernel
 import MetaCodesControl.MemoryMigration
 import MetaCodesControl.ArtifactVerification
 
+namespace FormalEntry
+
 open Lean
 open MetaCodesControl.FormalKernel
 
@@ -11,8 +13,6 @@ def usage : String :=
 def maxInputBytes : Nat := 64 * 1024
 
 partial def readBounded (stream : IO.FS.Stream) (acc : ByteArray := .empty) : IO String := do
-  -- Read one byte beyond the protocol cap so an oversized request is rejected
-  -- instead of being silently truncated into a different proposal.
   let remaining := maxInputBytes + 1 - acc.size
   let chunk ← stream.read (USize.ofNat (min 4096 remaining))
   let bytes := acc ++ chunk
@@ -25,7 +25,7 @@ partial def readBounded (stream : IO.FS.Stream) (acc : ByteArray := .empty) : IO
   else
     readBounded stream bytes
 
-def main (args : List String) : IO UInt32 := do
+def run (args : List String) : IO UInt32 := do
   if !args.isEmpty then
     IO.eprintln usage
     return 64
@@ -57,3 +57,5 @@ def main (args : List String) : IO UInt32 := do
     | .ok request =>
         IO.println (verdictJson request)
         pure 0
+
+end FormalEntry

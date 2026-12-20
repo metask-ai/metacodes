@@ -37,9 +37,8 @@ RELEASE_FILES = (
     "share/licenses/gmp-COPYINGv2", "share/licenses/libuv-LICENSE", "share/licenses/libuv-LICENSE-extra",
     "share/doc/CHANGELOG-0.2.0-dev.md", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.provenance.json",
     "vendor/tinykg/tinykgd", "vendor/tinykg/tinykgd.provenance.json",
-    "libexec/metacodes/metacodes-formal-kernel", "libexec/metacodes/metacodes-formal-kernel.provenance.json",
-    "libexec/metacodes/metacodes-formal-kernel.build-receipt.json",
-    "libexec/metacodes/metacodes-project-kernel", "libexec/metacodes/metacodes-project-kernel.provenance.json",
+    "libexec/metacodes/metacodes-lean-kernel", "libexec/metacodes/metacodes-lean-kernel.provenance.json",
+    "libexec/metacodes/metacodes-lean-kernel.build-receipt.json",
 )
 
 
@@ -50,8 +49,8 @@ def release_report(root, **overrides):
         "ripgrep": "bin/rg",
         "tinykg": "vendor/tinykg/tinykg",
         "tinykgd": "vendor/tinykg/tinykgd",
-        "formal_kernel": "libexec/metacodes/metacodes-formal-kernel",
-        "project_kernel": "libexec/metacodes/metacodes-project-kernel",
+        "formal_kernel": "libexec/metacodes/metacodes-lean-kernel",
+        "project_kernel": "libexec/metacodes/metacodes-lean-kernel",
     }
     checks = []
     for name, path in shipped.items():
@@ -219,16 +218,16 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         root = self._make(RELEASE_FILES)
         self.assertEqual(check(root, release=True), [])
         self.assertIn("unexpected: share/licenses/metacodes-LICENSE", check(root))
-        self.assertIn("unexpected: libexec/metacodes/metacodes-project-kernel", check(root))
+        self.assertIn("unexpected: libexec/metacodes/metacodes-lean-kernel", check(root))
         (root / "manifest.json").write_text("{}", encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
         (root / "share/doc/CHANGELOG-0.2.0-dev.md").unlink()
         self.assertIn("missing: share/doc/CHANGELOG-<version>.md", check(root, release=True))
         (root / "vendor/tinykg/tinykgd").unlink()
-        (root / "libexec/metacodes/metacodes-formal-kernel.build-receipt.json").unlink()
+        (root / "libexec/metacodes/metacodes-lean-kernel.build-receipt.json").unlink()
         findings = check(root, release=True)
         self.assertIn("missing: vendor/tinykg/tinykgd", findings)
-        self.assertIn("missing: libexec/metacodes/metacodes-formal-kernel.build-receipt.json", findings)
+        self.assertIn("missing: libexec/metacodes/metacodes-lean-kernel.build-receipt.json", findings)
 
     def test_a_prefix_with_the_rust_interface_needs_its_notices(self):
         root = self._make(RELEASE_FILES)
@@ -250,7 +249,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
             if name == "bin/metacodes-fs-helper":
                 continue
             name = renames.get(name, name)
-            for stem in ("metacodes-formal-kernel", "metacodes-project-kernel"):
+            for stem in ("metacodes-lean-kernel",):
                 name = name.replace(f"libexec/metacodes/{stem}", f"libexec/metacodes/{stem}.exe")
             files.append(name)
         root = self._make(files + ["bin/busybox.exe", "share/licenses/busybox-LICENSE"])
@@ -281,8 +280,8 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertTrue(any("does not pin the tinykgd it ships" in finding for finding in findings))
 
     def test_a_shipped_kernel_needs_a_matching_digest_and_an_accepted_sidecar(self):
-        root = self._make(DEFAULT_FILES + ("libexec/metacodes/metacodes-project-kernel",))
-        shipped = dict(resolved_path=str(root / "libexec/metacodes/metacodes-project-kernel"), sha256="ab" * 32, expected_sha256="ab" * 32, match=True, source="adjacent", provenance=True)
+        root = self._make(DEFAULT_FILES + ("libexec/metacodes/metacodes-lean-kernel",))
+        shipped = dict(resolved_path=str(root / "libexec/metacodes/metacodes-lean-kernel"), sha256="ab" * 32, expected_sha256="ab" * 32, match=True, source="adjacent", provenance=True)
         self.assertEqual(evaluate_doctor(self._kernel_report(root, **shipped), root), [])
         # The 2026-09-21 failure shape: everything matches, the sidecar was
         # read with the wrong kernel's loader.
@@ -291,7 +290,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertIn("project_kernel provenance is False", findings[0])
         self.assertIn("project_kernel loader", findings[0])
         # Every deviation is named, not just the first.
-        findings = evaluate_doctor(self._kernel_report(root, **dict(shipped, resolved_path="/elsewhere/metacodes-project-kernel", source="env", match=False, provenance=None)), root)
+        findings = evaluate_doctor(self._kernel_report(root, **dict(shipped, resolved_path="/elsewhere/metacodes-lean-kernel", source="env", match=False, provenance=None)), root)
         self.assertEqual(len(findings), 4)
         self.assertTrue(any("expected 'adjacent'" in f for f in findings))
         self.assertTrue(any("not under" in f for f in findings))

@@ -2734,10 +2734,10 @@ test "L2 normal RunControl finish publishes a bound operational observer" {
     defer allocator.free(checker_path_z);
     const checker_hash_z = try allocator.dupeZ(u8, &config.expected_sha256);
     defer allocator.free(checker_hash_z);
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_PATH", checker_path_z.ptr);
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_SHA256", checker_hash_z.ptr);
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_PATH", checker_path_z.ptr);
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_SHA256", checker_hash_z.ptr);
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
 
     // Promotion and the normal Run share one durable session journal.  The
     // journal deliberately rejects mixed session identities.
@@ -5093,10 +5093,10 @@ test "L2 #445 SessionHost project rules: an enforced Session's Runs are gated by
     defer allocator.free(checker_path_z);
     const checker_hash_z = try allocator.dupeZ(u8, &config.expected_sha256);
     defer allocator.free(checker_hash_z);
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_PATH", checker_path_z.ptr);
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_SHA256", checker_hash_z.ptr);
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_PATH", checker_path_z.ptr);
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_SHA256", checker_hash_z.ptr);
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
 
     const denied_path = try std.fmt.allocPrint(allocator, "{s}/denied.txt", .{root});
     defer allocator.free(denied_path);

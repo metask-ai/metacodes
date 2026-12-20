@@ -311,14 +311,28 @@ fn removeLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, upd
         }
     } else |_| {}
     if (!is_windows) return;
-    const bin = std.fs.path.join(arena, &.{ prefix, "bin" }) catch return;
-    var dir = cwd.openDir(io, bin, .{ .iterate = true }) catch return;
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind == .file and std.mem.startsWith(u8, entry.name, "metacodes.exe.") and std.mem.endsWith(u8, entry.name, ".old"))
-            dir.deleteFile(io, entry.name) catch {}; // still running: next time
-    }
+    if (std.fs.path.join(arena, &.{ prefix, "bin" })) |bin| {
+        if (cwd.openDir(io, bin, .{ .iterate = true })) |opened| {
+            var dir = opened;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (entry.kind == .file and std.mem.startsWith(u8, entry.name, "metacodes.exe.") and std.mem.endsWith(u8, entry.name, ".old"))
+                    dir.deleteFile(io, entry.name) catch {};
+            }
+        } else |_| {}
+    } else |_| {}
+    if (std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" })) |libexec| {
+        if (cwd.openDir(io, libexec, .{ .iterate = true })) |opened| {
+            var dir = opened;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".old"))
+                    dir.deleteFile(io, entry.name) catch {};
+            }
+        } else |_| {}
+    } else |_| {}
 }
 
 fn stagingDir(arena: std.mem.Allocator, io: std.Io, update_dir: []const u8) ![]const u8 {
@@ -858,7 +872,7 @@ test "update classify: the service is tinykgd, the process that hosts it and on 
     const prefix = if (is_windows) "C:\\mc" else "/opt/mc";
     const cli = prefix ++ sep ++ "bin" ++ sep ++ "metacodes" ++ ext;
     const daemon = prefix ++ sep ++ "vendor" ++ sep ++ "tinykg" ++ sep ++ "tinykgd" ++ ext;
-    const kernel = prefix ++ sep ++ "libexec" ++ sep ++ "metacodes" ++ sep ++ "metacodes-formal-kernel" ++ ext;
+    const kernel = prefix ++ sep ++ "libexec" ++ sep ++ "metacodes" ++ sep ++ "metacodes-lean-kernel" ++ ext;
     const runner = prefix ++ sep ++ "bin" ++ sep ++ @import("build_info").runner_executable;
     const processes = [_]process_scan.Process{
         .{ .pid = 10, .ppid = 1, .exe = cli }, // kgd

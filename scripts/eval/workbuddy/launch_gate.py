@@ -2613,7 +2613,7 @@ def _runtime_contract(manifest: Mapping[str, Any]) -> Dict[str, object]:
             if expected_project["staged"]
             else None
         )
-        or translated_env.get("METACODES_PROJECT_KERNEL_PATH")
+        or translated_env.get("METACODES_LEAN_KERNEL_PATH")
         != (
             "/opt/metacodes/" + str(expected_project["kernel_relative_path"])
             if expected_project["staged"]

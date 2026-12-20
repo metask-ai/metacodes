@@ -20,8 +20,7 @@ const is_windows = builtin.os.tag == .windows;
 const EXE = if (is_windows) "metacodes.exe" else "metacodes";
 const PROBE = if (is_windows) "zig-out/bin/selfexe_probe.exe" else "zig-out/bin/selfexe_probe";
 const RG = if (is_windows) "rg.exe" else "rg";
-const FORMAL = if (is_windows) "metacodes-formal-kernel.exe" else "metacodes-formal-kernel";
-const PROJECT = if (is_windows) "metacodes-project-kernel.exe" else "metacodes-project-kernel";
+const LEAN_KERNEL = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
 
 fn field(output: []const u8, key: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, output, '\n');
@@ -59,12 +58,11 @@ const Layout = struct {
         // 探针复制成 <prefix>/bin/metacodes(copyFile 保留源 permissions → 仍可执行)。
         try std.Io.Dir.cwd().copyFile(PROBE, tmp.dir, "prefix/bin/" ++ EXE, io, .{});
         try tmp.dir.writeFile(io, .{ .sub_path = "prefix/bin/" ++ RG, .data = "#!/bin/sh\n" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "prefix/libexec/metacodes/" ++ FORMAL, .data = "kernel" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "prefix/libexec/metacodes/" ++ PROJECT, .data = "kernel" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "prefix/libexec/metacodes/" ++ LEAN_KERNEL, .data = "kernel" });
         const real_exe = harness.normalizeSlashes(try tmp.dir.realPathFileAlloc(io, "prefix/bin/" ++ EXE, a));
         const rg = harness.normalizeSlashes(try tmp.dir.realPathFileAlloc(io, "prefix/bin/" ++ RG, a));
-        const formal = harness.normalizeSlashes(try tmp.dir.realPathFileAlloc(io, "prefix/libexec/metacodes/" ++ FORMAL, a));
-        const project = harness.normalizeSlashes(try tmp.dir.realPathFileAlloc(io, "prefix/libexec/metacodes/" ++ PROJECT, a));
+        const formal = harness.normalizeSlashes(try tmp.dir.realPathFileAlloc(io, "prefix/libexec/metacodes/" ++ LEAN_KERNEL, a));
+        const project = harness.normalizeSlashes(try tmp.dir.realPathFileAlloc(io, "prefix/libexec/metacodes/" ++ LEAN_KERNEL, a));
         const link = switch (kind) {
             .symlink => blk: {
                 try tmp.dir.createDirPath(io, "elsewhere");

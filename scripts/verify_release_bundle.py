@@ -216,6 +216,9 @@ NEUTRALIZED_ENV = (
     "RG_BIN",
     "METACODES_KG_BIN",
     "METACODES_KGD_BIN",
+    "METACODES_LEAN_KERNEL_PATH",
+    "METACODES_LEAN_KERNEL_SHA256",
+    "METACODES_LEAN_KERNEL_TIMEOUT_MS",
     "METACODES_FORMAL_KERNEL_PATH",
     "METACODES_FORMAL_KERNEL_SHA256",
     "METACODES_FORMAL_KERNEL_TIMEOUT_MS",
@@ -258,7 +261,7 @@ def check_version_identity(prefix: Path, manifest: dict, cwd: Path) -> None:
             raise BundleError(f"--version --json contract.{key}={contract.get(key)!r}, manifest says {manifest['contract'][key]!r}")
     assets = {asset["name"]: asset for asset in identity.get("expected_runtime_assets") or []}
     for name in ("ripgrep", "tinykg"):
-        component = _component(manifest, name)
+        component = _component(manifest, "lean_kernel" if name in KERNEL_CHECKS else name)
         if assets.get(name, {}).get("sha256") != component["sha256"]:
             raise BundleError(f"--version --json expects {name} {assets.get(name, {}).get('sha256')!r}, manifest ships {component['sha256']}")
         if assets.get(name, {}).get("version") != component["version"]:
@@ -329,7 +332,7 @@ def evaluate_doctor_report(report: object, prefix: Path, manifest: dict) -> None
         check = checks.get(name)
         if check is None:
             raise BundleError(f"doctor reports no {name} check")
-        component = _component(manifest, name)
+        component = _component(manifest, "lean_kernel" if name in KERNEL_CHECKS else name)
         resolved = check.get("resolved_path")
         if not isinstance(resolved, str):
             raise BundleError(f"doctor did not resolve {name}; the bundle ships it at {component['path']}")
@@ -395,7 +398,7 @@ KERNEL_LICENSE = "MIT AND Apache-2.0 AND (LGPL-3.0-or-later OR GPL-2.0-or-later)
 LEAN_RUNTIME_LICENSES = (
     "gmp-COPYING.LESSERv3", "gmp-COPYINGv2", "gmp-COPYINGv3", "lean4-LICENSE", "libuv-LICENSE", "libuv-LICENSE-extra",
 )
-NOTICES = b"ripgrep, BusyBox, TinyKG (tinykg CLI and tinykgd daemon), metacodes-formal-kernel and metacodes-project-kernel"
+NOTICES = b"ripgrep, BusyBox, TinyKG (tinykg CLI and tinykgd daemon), metacodes-lean-kernel"
 
 
 def _fixture(root: Path) -> dict:
@@ -406,11 +409,9 @@ def _fixture(root: Path) -> dict:
         "bin/metacodes-runner": b"metacodes-runner",
         "bin/rg": b"rg",
         "bin/busybox": b"busybox",
-        "libexec/metacodes/metacodes-formal-kernel": b"formal",
-        "libexec/metacodes/metacodes-formal-kernel.provenance.json": b"{}",
-        "libexec/metacodes/metacodes-formal-kernel.build-receipt.json": b"{}",
-        "libexec/metacodes/metacodes-project-kernel": b"project",
-        "libexec/metacodes/metacodes-project-kernel.provenance.json": b"{}",
+        "libexec/metacodes/metacodes-lean-kernel": b"lean-kernel",
+        "libexec/metacodes/metacodes-lean-kernel.provenance.json": b"{}",
+        "libexec/metacodes/metacodes-lean-kernel.build-receipt.json": b"{}",
         "vendor/tinykg/tinykg": b"tinykg",
         "vendor/tinykg/tinykg.provenance.json": b"{}",
         "vendor/tinykg/tinykgd": b"tinykgd",
@@ -453,17 +454,11 @@ def _fixture(root: Path) -> dict:
             dict(tinykg_common, role="runtime_asset", name="tinykgd", path="vendor/tinykg/tinykgd", sha256=digests["vendor/tinykg/tinykgd"],
                  provenance_path="vendor/tinykg/tinykgd.provenance.json", purpose="shared TinyKG store service"),
             {
-                "role": "runtime_asset", "name": "formal_kernel", "path": "libexec/metacodes/metacodes-formal-kernel",
-                "sha256": digests["libexec/metacodes/metacodes-formal-kernel"], "version": "metacodes-formal-kernel-v2",
+                "role": "runtime_asset", "name": "lean_kernel", "path": "libexec/metacodes/metacodes-lean-kernel",
+                "sha256": digests["libexec/metacodes/metacodes-lean-kernel"], "version": "metacodes-lean-kernel-artifact-v1",
                 "license": KERNEL_LICENSE, "license_path": "share/licenses/THIRD_PARTY_NOTICES.md",
-                "provenance_path": "libexec/metacodes/metacodes-formal-kernel.provenance.json",
-                "purpose": "Lean task-audit / memory-migration / artifact-verification checker",
-            },
-            {
-                "role": "runtime_asset", "name": "project_kernel", "path": "libexec/metacodes/metacodes-project-kernel",
-                "sha256": digests["libexec/metacodes/metacodes-project-kernel"], "version": "metacodes-project-harness-kernel-v3",
-                "license": KERNEL_LICENSE, "license_path": "share/licenses/THIRD_PARTY_NOTICES.md",
-                "provenance_path": "libexec/metacodes/metacodes-project-kernel.provenance.json", "purpose": "Lean project-rule gate",
+                "provenance_path": "libexec/metacodes/metacodes-lean-kernel.provenance.json",
+                "purpose": "Lean formal and project-harness governance kernel",
             },
             {
                 "role": "runtime_asset", "name": "busybox", "path": "bin/busybox", "sha256": digests["bin/busybox"], "version": "1.37.0",
@@ -477,8 +472,7 @@ def _fixture(root: Path) -> dict:
             "degraded_without": [
                 {"component": "tinykg", "effect": "KG memory/task degrade; agent loop unaffected"},
                 {"component": "tinykgd", "effect": "no shared KG service; sessions use the exclusive TinyKG CLI store"},
-                {"component": "formal_kernel", "effect": "formal task audit and governed memory migration fail closed"},
-                {"component": "project_kernel", "effect": "promoted project rules fail closed before dispatch"},
+                {"component": "lean_kernel", "effect": "formal task audit, governed memory migration, and promoted project rules fail closed"},
             ],
         },
         "files": [{"path": path, "sha256": digest} for path, digest in sorted(digests.items())],
@@ -509,7 +503,7 @@ def _doctor_report(root: Path, manifest: dict) -> dict:
     """The `doctor --json` document a healthy v2 bundle produces."""
     checks = []
     for name in RUNTIME_ASSET_CHECKS:
-        component = _component(manifest, name)
+        component = _component(manifest, "lean_kernel" if name in KERNEL_CHECKS else name)
         checks.append({
             "name": name, "resolved_path": str(root / component["path"]), "sha256": component["sha256"],
             "expected_sha256": component["sha256"], "match": True, "source": "adjacent",
@@ -581,8 +575,8 @@ def self_test() -> int:
         _write_manifest(root, manifest)
         _write(root, "share/licenses/THIRD_PARTY_NOTICES.md", b"ripgrep and TinyKG")
         _expect(verify(root, native=False), "third-party notices do not mention tinykgd")
-        _write(root, "share/licenses/THIRD_PARTY_NOTICES.md", b"ripgrep, TinyKG, tinykgd and metacodes-formal-kernel")
-        _expect(verify(root, native=False), "third-party notices do not mention project_kernel")
+        _write(root, "share/licenses/THIRD_PARTY_NOTICES.md", b"ripgrep, TinyKG and tinykgd")
+        _expect(verify(root, native=False), "third-party notices do not mention lean_kernel")
         _write(root, "share/licenses/THIRD_PARTY_NOTICES.md", NOTICES)
 
         # Check 4's judgement over the report shape doctor prints: every

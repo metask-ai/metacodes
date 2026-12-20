@@ -285,10 +285,10 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         }
         try expectDigest(arena, io, destination, file.sha256);
     }
+    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, detail_log);
     if (!in_place) {
         try placeFile(arena, io, try std.fs.path.join(arena, &.{ source_root, "manifest.json" }), try std.fs.path.join(arena, &.{ prefix, "manifest.json" }));
     }
-    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, detail_log);
     try detail_log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
     const kept_record = if (previous_root) |root| std.mem.eql(u8, root, recorded_root) else false;
     try detail_log.print("state root: {s}{s}\n", .{ resolved_root, if (kept_record) " (kept from the install record)" else "" });
@@ -845,21 +845,121 @@ pub fn fileDigest(io: std.Io, path: []const u8) ![64]u8 {
     return std.fmt.bytesToHex(hashing.hasher.finalResult(), .lower);
 }
 
-/// Files the replaced unit listed and this one does not: a renamed or dropped
-/// asset must not linger beside the new executable. Only manifest paths, each
-/// held inside the prefix, are ever removed.
-fn removeDropped(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, old: UnitManifest, new: UnitManifest, log: *std.Io.Writer) !void {
+const RemoveOps = struct {
+    ctx: *anyopaque,
+    delete_file: *const fn (*anyopaque, std.Io, []const u8) anyerror!void,
+    rename_aside: *const fn (*anyopaque, std.Io, []const u8, []const u8) anyerror!void,
+};
+
+fn defaultDeleteFile(_: *anyopaque, io: std.Io, path: []const u8) anyerror!void {
+    try std.Io.Dir.cwd().deleteFile(io, path);
+}
+
+fn defaultRenameAside(_: *anyopaque, io: std.Io, from: []const u8, to: []const u8) anyerror!void {
     const cwd = std.Io.Dir.cwd();
+    try cwd.rename(from, cwd, to, io);
+}
+
+fn isLockError(err: anyerror) bool {
+    return switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.InUse, error.FileBusy => true,
+        else => false,
+    };
+}
+
+fn removeDroppedWithOps(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    prefix: []const u8,
+    old: UnitManifest,
+    new: UnitManifest,
+    log: *std.Io.Writer,
+    ops: RemoveOps,
+) !void {
+    const pid = @import("platform").process.currentPid();
     outer: for (old.files) |file| {
         checkRelative(file.path) catch continue;
         for (new.files) |kept| if (std.mem.eql(u8, kept.path, file.path)) continue :outer;
         const path = try std.fs.path.join(arena, &.{ prefix, file.path });
-        cwd.deleteFile(io, path) catch |err| switch (err) {
+        ops.delete_file(ops.ctx, io, path) catch |err| switch (err) {
             error.FileNotFound => continue,
-            else => return replaceError(err),
+            else => {
+                if (isLockError(err)) {
+                    const aside = try std.fmt.allocPrint(arena, "{s}.{d}.old", .{ path, pid });
+                    ops.rename_aside(ops.ctx, io, path, aside) catch return replaceError(err);
+                    try log.print("renamed locked {s} aside for next cleanup\n", .{file.path});
+                    continue;
+                }
+                return replaceError(err);
+            },
         };
         try log.print("removed {s} (not part of this version)\n", .{file.path});
     }
+}
+
+fn removeDropped(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, old: UnitManifest, new: UnitManifest, log: *std.Io.Writer) !void {
+    var dummy: u8 = 0;
+    try removeDroppedWithOps(arena, io, prefix, old, new, log, .{
+        .ctx = @ptrCast(&dummy),
+        .delete_file = defaultDeleteFile,
+        .rename_aside = defaultRenameAside,
+    });
+}
+
+test "install removeDropped renames locked dropped files to .old" {
+    const State = struct {
+        deleted: usize = 0,
+        renamed: usize = 0,
+        last_to: [std.fs.max_path_bytes]u8 = undefined,
+        last_to_len: usize = 0,
+    };
+    const delete_fn = struct {
+        fn call(raw: *anyopaque, _: std.Io, _: []const u8) anyerror!void {
+            const state: *State = @ptrCast(@alignCast(raw));
+            state.deleted += 1;
+            return error.AccessDenied;
+        }
+    }.call;
+    const rename_fn = struct {
+        fn call(raw: *anyopaque, _: std.Io, _: []const u8, to: []const u8) anyerror!void {
+            const state: *State = @ptrCast(@alignCast(raw));
+            state.renamed += 1;
+            @memcpy(state.last_to[0..to.len], to);
+            state.last_to_len = to.len;
+        }
+    }.call;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var state: State = .{};
+    var log_buf: [256]u8 = undefined;
+    var log_writer: std.Io.Writer.Discarding = .init(&log_buf);
+    const old: UnitManifest = .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "0.18.0" },
+        .files = &.{
+            .{ .path = "libexec/metacodes/metacodes-formal-kernel.exe", .sha256 = "0" ** 64 },
+            .{ .path = "bin/metacodes.exe", .sha256 = "0" ** 64 },
+        },
+    };
+    const new: UnitManifest = .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "0.19.0" },
+        .files = &.{
+            .{ .path = "libexec/metacodes/metacodes-lean-kernel.exe", .sha256 = "0" ** 64 },
+            .{ .path = "bin/metacodes.exe", .sha256 = "0" ** 64 },
+        },
+    };
+    try removeDroppedWithOps(arena_state.allocator(), testing.io, "/prefix", old, new, &log_writer.writer, .{
+        .ctx = @ptrCast(&state),
+        .delete_file = delete_fn,
+        .rename_aside = rename_fn,
+    });
+    try testing.expectEqual(@as(usize, 1), state.deleted);
+    try testing.expectEqual(@as(usize, 1), state.renamed);
+    try testing.expect(std.mem.endsWith(u8, state.last_to[0..state.last_to_len], ".old"));
+    try testing.expect(std.mem.indexOf(u8, state.last_to[0..state.last_to_len], "metacodes-formal-kernel.exe.") != null);
 }
 
 /// The manifest of an unpacked AgentCore SDK bundle.
@@ -1448,7 +1548,7 @@ const Fixture = struct {
 
 const unit_files = [_][2][]const u8{
     .{ "bin/metacodes", "exe" },
-    .{ "libexec/metacodes/metacodes-formal-kernel", "kernel" },
+    .{ "libexec/metacodes/metacodes-lean-kernel", "kernel" },
     .{ "vendor/tinykg/tinykgd", "daemon" },
 };
 
@@ -1502,7 +1602,7 @@ test "install copies and verifies the unit, records its own state root" {
 
     const outcome = try run(arena, testing.io, source, .{ .prefix = prefix, .self_check = false }, &log.writer);
     try testing.expectEqual(@as(usize, unit_files.len), outcome.files);
-    try testing.expectEqualStrings("kernel", try read(arena, try std.fs.path.join(arena, &.{ prefix, "libexec/metacodes/metacodes-formal-kernel" })));
+    try testing.expectEqualStrings("kernel", try read(arena, try std.fs.path.join(arena, &.{ prefix, "libexec/metacodes/metacodes-lean-kernel" })));
     try testing.expect((try read(arena, try std.fs.path.join(arena, &.{ prefix, "manifest.json" }))).len > 0);
 
     // The record util/state_root.zig reads: a prefix-relative root.

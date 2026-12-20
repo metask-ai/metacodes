@@ -58,13 +58,10 @@ RELEASE_ENTRIES = frozenset((
 # Executables whose name gains `.exe` on Windows: (posix path, release only).
 SUFFIXED = (
     ("vendor/tinykg/tinykgd", True),
-    ("libexec/metacodes/metacodes-formal-kernel", True),
-    ("libexec/metacodes/metacodes-project-kernel", True),
+    ("libexec/metacodes/metacodes-lean-kernel", True),
 )
-# A kernel's sidecars are named after the executable file, `.exe` included.
 KERNEL_SIDECARS = {
-    "libexec/metacodes/metacodes-formal-kernel": (".provenance.json", ".build-receipt.json"),
-    "libexec/metacodes/metacodes-project-kernel": (".provenance.json",),
+    "libexec/metacodes/metacodes-lean-kernel": (".provenance.json", ".build-receipt.json"),
 }
 RELEASE_CHANGELOG_PREFIX = "share/doc/CHANGELOG-"
 CLI_EXECUTABLES = ("bin/metacodes", "bin/metacodes-runner")
@@ -81,6 +78,9 @@ DOCTOR_ENV_OVERRIDES = (
     "METACODES_KG_BIN",
     "METACODES_KGD_BIN",
     "RG_BIN",
+    "METACODES_LEAN_KERNEL_PATH",
+    "METACODES_LEAN_KERNEL_SHA256",
+    "METACODES_LEAN_KERNEL_TIMEOUT_MS",
     "METACODES_FORMAL_KERNEL_PATH",
     "METACODES_FORMAL_KERNEL_SHA256",
     "METACODES_PROJECT_KERNEL_PATH",

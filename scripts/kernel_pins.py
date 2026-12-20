@@ -1,18 +1,3 @@
-"""Print the `zig build` options that pin the Lean kernels staged in a prefix.
-
-A release executable pins the digest of every kernel it ships
-(doc/INSTALL_DESIGN.md §2), but the digest only exists once the kernel is
-built, so a release build is two invocations:
-
-    zig build kernels:stage --prefix <dir>
-    zig build release:verify -Drelease-layout=true --prefix <dir> $(python3 scripts/kernel_pins.py <dir>)
-
-This hashes `<dir>/libexec/metacodes/metacodes-{formal,project}-kernel[.exe]`
-and refuses to print anything when a kernel is missing or disagrees with the
-`binary_sha256` of the provenance sidecar its build script wrote beside it.
-
-Python 3.9, stdlib only.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -20,10 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-KERNELS = (
-    ("formal-kernel-sha256", "metacodes-formal-kernel"),
-    ("project-kernel-sha256", "metacodes-project-kernel"),
-)
+KERNELS = (("lean-kernel-sha256", "metacodes-lean-kernel"),)
 
 
 def _sha256(path: Path) -> str:
@@ -41,7 +23,6 @@ def kernel_path(prefix: Path, stem: str) -> Path:
 
 
 def pins(prefix: Path) -> list[str]:
-    """`-D<option>=<sha256>` for each kernel; raises ValueError on any doubt."""
     options = []
     for option, stem in KERNELS:
         binary = kernel_path(prefix, stem)

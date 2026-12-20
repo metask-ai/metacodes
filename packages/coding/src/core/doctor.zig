@@ -142,6 +142,7 @@ const Resolved = struct {
 const KernelResolution = union(enum) {
     absent,
     invalid_env,
+    legacy_env,
     found: Resolved,
 
     fn resolved(self: KernelResolution) ?Resolved {
@@ -336,6 +337,10 @@ pub fn run(allocator: std.mem.Allocator, expected: Expectations) !Report {
     checks[2] = try Check.init(allocator, "formal_kernel", formal.resolved(), try pinDigest(expected.formal_kernel_sha256));
     errdefer checks[2].deinit(allocator);
     if (formal == .invalid_env) checks[2].source = .env;
+    if (formal == .legacy_env) {
+        checks[2].source = .env;
+        checks[2].setNote("use METACODES_LEAN_KERNEL_* instead of legacy env", .{});
+    }
     checks[2].provenance = try kernelProvenance(allocator, .formal, &checks[2]);
 
     var project_override_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -343,6 +348,10 @@ pub fn run(allocator: std.mem.Allocator, expected: Expectations) !Report {
     checks[3] = try Check.init(allocator, "project_kernel", project.resolved(), try pinDigest(expected.project_kernel_sha256));
     errdefer checks[3].deinit(allocator);
     if (project == .invalid_env) checks[3].source = .env;
+    if (project == .legacy_env) {
+        checks[3].source = .env;
+        checks[3].setNote("use METACODES_LEAN_KERNEL_* instead of legacy env", .{});
+    }
     checks[3].provenance = try kernelProvenance(allocator, .project, &checks[3]);
     var tinykgd = try kg_client.KgClient.resolveTinykgdBinary(allocator, .{ .state_root = "", .domain = "" });
     defer if (tinykgd) |*found| found.deinit(allocator);
@@ -372,10 +381,8 @@ fn pinDigest(pin: ?[]const u8) error{InvalidPin}!?[64]u8 {
 }
 
 fn resolveKernel(name: toolchain.KernelName, expected: ?[]const u8, exe_override: ?[]const u8, override_buf: []u8) KernelResolution {
-    const env_present = switch (name) {
-        .formal => platform_paths.envIsSet("METACODES_FORMAL_KERNEL_PATH") or platform_paths.envIsPresent("METACODES_FORMAL_KERNEL_SHA256"),
-        .project => platform_paths.envIsSet("METACODES_PROJECT_KERNEL_PATH") or platform_paths.envIsPresent("METACODES_PROJECT_KERNEL_SHA256"),
-    };
+    if (platform_paths.legacyKernelEnvSet() != null) return .legacy_env;
+    const env_present = platform_paths.envIsSet("METACODES_LEAN_KERNEL_PATH") or platform_paths.envIsPresent("METACODES_LEAN_KERNEL_SHA256");
     if (env_present) {
         // The runtime's own parser decides what the pair means; doctor only
         // reports its decision (and, for a usable pair, holds the file to the
@@ -1050,8 +1057,8 @@ fn testInstalledReport(allocator: std.mem.Allocator) !Report {
     const paths = [_][]const u8{
         "/opt/mc/bin/rg",
         "/opt/mc/vendor/tinykg/tinykg",
-        "/opt/mc/libexec/metacodes/metacodes-formal-kernel",
-        "/opt/mc/libexec/metacodes/metacodes-project-kernel",
+        "/opt/mc/libexec/metacodes/metacodes-lean-kernel",
+        "/opt/mc/libexec/metacodes/metacodes-lean-kernel",
         "/opt/mc/vendor/tinykg/tinykgd",
     };
     var report: Report = .{ .checks = undefined };
@@ -1093,11 +1100,11 @@ test "doctor human report: a healthy install reads as one line per component" {
             "  state root  ~/.metacodes  (from the install record)\n" ++
             "\n" ++
             "Runtime components\n" ++
-            "  \u{2713} ripgrep        bin/rg                                      digest ok\n" ++
-            "  \u{2713} tinykg         vendor/tinykg/tinykg                        digest ok \u{00b7} receipt ok (tinykg 0.3.0 @0b04014)\n" ++
-            "  \u{2713} tinykgd        vendor/tinykg/tinykgd                       digest ok \u{00b7} receipt ok (tinykgd 0.3.0 @0b04014)\n" ++
-            "  \u{2713} formal kernel  libexec/metacodes/metacodes-formal-kernel   digest ok \u{00b7} provenance verified\n" ++
-            "  \u{2713} project kernel libexec/metacodes/metacodes-project-kernel  digest ok \u{00b7} provenance verified\n" ++
+            "  \u{2713} ripgrep        bin/rg                                   digest ok\n" ++
+            "  \u{2713} tinykg         vendor/tinykg/tinykg                     digest ok \u{00b7} receipt ok (tinykg 0.3.0 @0b04014)\n" ++
+            "  \u{2713} tinykgd        vendor/tinykg/tinykgd                    digest ok \u{00b7} receipt ok (tinykgd 0.3.0 @0b04014)\n" ++
+            "  \u{2713} formal kernel  libexec/metacodes/metacodes-lean-kernel  digest ok \u{00b7} provenance verified\n" ++
+            "  \u{2713} project kernel libexec/metacodes/metacodes-lean-kernel  digest ok \u{00b7} provenance verified\n" ++
             "\n" ++
             "TinyKG service\n" ++
             "  \u{2713} ready  (daemon, config ~/.metacodes/kg/daemon.json)\n" ++
@@ -1464,7 +1471,7 @@ test "doctor Kernel adjacent resolution reports mismatch and missing provenance"
     const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe = try std.fmt.bufPrint(&exe_buf, "{s}/bin/metacodes", .{root});
-    const kernel_name = if (@import("builtin").os.tag == .windows) "metacodes-formal-kernel.exe" else "metacodes-formal-kernel";
+    const kernel_name = if (@import("builtin").os.tag == .windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
     var kernel_rel_buf: [std.fs.max_path_bytes]u8 = undefined;
     const kernel_rel = try std.fmt.bufPrint(&kernel_rel_buf, "libexec/metacodes/{s}", .{kernel_name});
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = kernel_rel, .data = "kernel" });
@@ -1510,7 +1517,7 @@ const KernelStage = struct {
     kernel_rel: []u8,
     binary_sha256: [64]u8,
 
-    fn init(allocator: std.mem.Allocator, kernel: toolchain.KernelName) !KernelStage {
+    fn init(allocator: std.mem.Allocator, _: toolchain.KernelName) !KernelStage {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
         try tmp.dir.createDirPath(std.testing.io, "bin");
@@ -1519,10 +1526,7 @@ const KernelStage = struct {
         const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
         const exe = try std.fmt.allocPrint(allocator, "{s}/bin/metacodes", .{root});
         errdefer allocator.free(exe);
-        const base = switch (kernel) {
-            .formal => "metacodes-formal-kernel",
-            .project => "metacodes-project-kernel",
-        };
+        const base = "metacodes-lean-kernel";
         const suffix = if (@import("builtin").os.tag == .windows) ".exe" else "";
         const kernel_rel = try std.fmt.allocPrint(allocator, "libexec/metacodes/{s}{s}", .{ base, suffix });
         errdefer allocator.free(kernel_rel);
@@ -1557,11 +1561,13 @@ const KernelStage = struct {
         try self.writeSidecar(allocator, ".build-receipt.json", receipt);
     }
 
-    /// The project kernel's sidecar: the v6 manifest alone (no receipt).
     fn writeProjectSidecar(self: *KernelStage, allocator: std.mem.Allocator) !void {
-        const manifest = try kernel_fixtures.projectManifest(allocator, &self.binary_sha256, "kernel".len);
+        const manifest = try kernel_fixtures.leanKernelManifest(allocator, &self.binary_sha256, "kernel".len);
         defer allocator.free(manifest);
+        const receipt = try kernel_fixtures.leanKernelBuildReceipt(allocator, manifest, &self.binary_sha256);
+        defer allocator.free(receipt);
         try self.writeSidecar(allocator, ".provenance.json", manifest);
+        try self.writeSidecar(allocator, ".build-receipt.json", receipt);
     }
 
     fn report(self: *KernelStage, allocator: std.mem.Allocator, kernel: toolchain.KernelName) !Report {
@@ -1646,9 +1652,7 @@ test "doctor project Kernel rejects a formal-schema sidecar" {
     const allocator = std.testing.allocator;
     var stage = try KernelStage.init(allocator, .project);
     defer stage.deinit(allocator);
-    // A complete, internally consistent formal v4 manifest and receipt, bound
-    // to this very binary: valid for the formal kernel, wrong document here.
-    try stage.writeFormalSidecars(allocator);
+    try stage.writeSidecar(allocator, ".provenance.json", "{\"schema_version\":\"metacodes-formal-artifact-v4\"}\n");
     var report = try stage.report(allocator, .project);
     defer report.deinit(allocator);
     try std.testing.expectEqual(@as(?bool, true), report.checks[3].match);
@@ -1660,18 +1664,18 @@ test "doctor formal Kernel rejects a project-schema sidecar" {
     const allocator = std.testing.allocator;
     var stage = try KernelStage.init(allocator, .formal);
     defer stage.deinit(allocator);
-    try stage.writeProjectSidecar(allocator);
+    const manifest = try kernel_fixtures.leanKernelManifest(allocator, &stage.binary_sha256, "kernel".len);
+    defer allocator.free(manifest);
+    try stage.writeSidecar(allocator, ".provenance.json", manifest);
     var report = try stage.report(allocator, .formal);
     defer report.deinit(allocator);
     try std.testing.expectEqual(@as(?bool, true), report.checks[2].match);
     try std.testing.expectEqual(@as(?bool, false), report.checks[2].provenance);
     try std.testing.expect(!report.healthy());
 
-    // Adding the receipt the formal loader wants does not rescue a manifest
-    // of the wrong schema.
-    const manifest = try kernel_fixtures.projectManifest(allocator, &stage.binary_sha256, "kernel".len);
-    defer allocator.free(manifest);
-    const receipt = try kernel_fixtures.formalBuildReceipt(allocator, manifest, &stage.binary_sha256);
+    const legacy_manifest = "{\"schema_version\":\"metacodes-project-kernel-artifact-v6\"}\n";
+    try stage.writeSidecar(allocator, ".provenance.json", legacy_manifest);
+    const receipt = try kernel_fixtures.leanKernelBuildReceipt(allocator, legacy_manifest, &stage.binary_sha256);
     defer allocator.free(receipt);
     try stage.writeSidecar(allocator, ".build-receipt.json", receipt);
     var still = try stage.report(allocator, .formal);
@@ -1682,6 +1686,12 @@ test "doctor formal Kernel rejects a project-schema sidecar" {
 const env_paths = @import("platform").paths;
 
 fn clearKernelEnv() void {
+    env_paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    env_paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    env_paths.unsetEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS");
+    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
+    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
+    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
     env_paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
     env_paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
     env_paths.unsetEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS");
@@ -1696,16 +1706,11 @@ test "doctor env pair holds the kernel to the pair's digest, not the pin" {
     defer clearKernelEnv();
     const path_z = try allocator.dupeZ(u8, stage.kernel_path);
     defer allocator.free(path_z);
-    env_paths.setEnv("METACODES_PROJECT_KERNEL_PATH", path_z);
+    env_paths.setEnv("METACODES_LEAN_KERNEL_PATH", path_z);
 
-    // A compiled pin that would match the file, so that a doctor consulting
-    // the pin instead of the pair is caught below.
     const pin: []const u8 = &stage.binary_sha256;
 
-    // The pair names a digest the file does not have: the runtime would
-    // refuse to execute it, so doctor must not call it a match — even though
-    // the compiled pin does match.
-    env_paths.setEnv("METACODES_PROJECT_KERNEL_SHA256", "b" ** 64);
+    env_paths.setEnv("METACODES_LEAN_KERNEL_SHA256", "b" ** 64);
     var wrong = try run(allocator, .{ .ripgrep_sha256 = null, .tinykg_sha256 = null, .project_kernel_sha256 = pin, .exe_path_override = stage.exe });
     for (wrong.checks[0..2]) |*check| {
         if (check.resolved_path == null) check.resolved_path = try allocator.dupe(u8, "/test/legacy-tool");
@@ -1718,11 +1723,9 @@ test "doctor env pair holds the kernel to the pair's digest, not the pin" {
     try std.testing.expect(!wrong.healthy());
     wrong.deinit(allocator);
 
-    // The pair's digest is the file's: healthy, and a compiled pin that does
-    // NOT match plays no part.
     const digest_z = try allocator.dupeZ(u8, &stage.binary_sha256);
     defer allocator.free(digest_z);
-    env_paths.setEnv("METACODES_PROJECT_KERNEL_SHA256", digest_z);
+    env_paths.setEnv("METACODES_LEAN_KERNEL_SHA256", digest_z);
     var right = try run(allocator, .{ .ripgrep_sha256 = null, .tinykg_sha256 = null, .project_kernel_sha256 = "c" ** 64, .exe_path_override = stage.exe });
     defer right.deinit(allocator);
     for (right.checks[0..2]) |*check| {
@@ -1743,8 +1746,7 @@ test "doctor env pair the runtime rejects is reported as env with nothing resolv
     defer clearKernelEnv();
     const path_z = try allocator.dupeZ(u8, stage.kernel_path);
     defer allocator.free(path_z);
-    // Half a pair: the runtime's loadConfigFromEnv says `.invalid`.
-    env_paths.setEnv("METACODES_PROJECT_KERNEL_PATH", path_z);
+    env_paths.setEnv("METACODES_LEAN_KERNEL_PATH", path_z);
     var report = try run(allocator, .{ .ripgrep_sha256 = null, .tinykg_sha256 = null, .exe_path_override = stage.exe });
     defer report.deinit(allocator);
     for (report.checks[0..2]) |*check| {
@@ -1764,20 +1766,12 @@ test "doctor treats empty kernel path variables as unset" {
     const allocator = std.testing.allocator;
     var stage = try KernelStage.init(allocator, .project);
     defer stage.deinit(allocator);
-    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
-    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
-    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
     clearKernelEnv();
     defer {
-        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
-        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
-        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
-        env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", null) catch {};
-        env_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", null) catch {};
+        env_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
         clearKernelEnv();
     }
-    try env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", "");
-    try env_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", "");
+    try env_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", "");
     var report = try run(allocator, .{ .ripgrep_sha256 = null, .tinykg_sha256 = null, .exe_path_override = stage.exe });
     defer report.deinit(allocator);
     try std.testing.expect(report.checks[2].source == null);
@@ -1789,20 +1783,12 @@ test "doctor treats empty kernel SHA256 set via setEnvUtf8 as invalid env" {
     var stage = try KernelStage.init(allocator, .project);
     defer stage.deinit(allocator);
     try stage.writeProjectSidecar(allocator);
-    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
-    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
-    env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
     clearKernelEnv();
     defer {
-        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
-        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
-        env_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
-        env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", null) catch {};
-        env_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", null) catch {};
+        env_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
         clearKernelEnv();
     }
-    try env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_SHA256", "");
-    try env_paths.setEnvUtf8("METACODES_PROJECT_KERNEL_SHA256", "");
+    try env_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", "");
     var report = try run(allocator, .{
         .ripgrep_sha256 = null,
         .tinykg_sha256 = null,
@@ -1814,6 +1800,30 @@ test "doctor treats empty kernel SHA256 set via setEnvUtf8 as invalid env" {
     try std.testing.expect(report.checks[2].resolved_path == null);
     try std.testing.expectEqual(Source.env, report.checks[3].source.?);
     try std.testing.expect(report.checks[3].resolved_path == null);
+}
+
+test "doctor rejects legacy kernel environment variables with migration note" {
+    const allocator = std.testing.allocator;
+    var stage = try KernelStage.init(allocator, .project);
+    defer stage.deinit(allocator);
+    try stage.writeProjectSidecar(allocator);
+    clearKernelEnv();
+    defer clearKernelEnv();
+    try env_paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", "/tmp/old-formal");
+    var report = try run(allocator, .{
+        .ripgrep_sha256 = null,
+        .tinykg_sha256 = null,
+        .formal_kernel_sha256 = &stage.binary_sha256,
+        .project_kernel_sha256 = &stage.binary_sha256,
+        .exe_path_override = stage.exe,
+    });
+    defer report.deinit(allocator);
+    try std.testing.expectEqual(Source.env, report.checks[2].source.?);
+    try std.testing.expect(report.checks[2].resolved_path == null);
+    try std.testing.expect(std.mem.indexOf(u8, report.checks[2].note(), "METACODES_LEAN_KERNEL_") != null);
+    try std.testing.expectEqual(Source.env, report.checks[3].source.?);
+    try std.testing.expect(report.checks[3].resolved_path == null);
+    try std.testing.expect(!report.healthy());
 }
 
 test "doctor Kernel reached through a symlink is not trusted" {
@@ -1847,7 +1857,7 @@ test "doctor timeout override the runtime rejects makes a pinned adjacent kernel
 
     // Only the timeout is set, out of range: `loadConfig` answers `.invalid`
     // for the pinned adjacent kernel, so nothing will execute it.
-    env_paths.setEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS", "50");
+    env_paths.setEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS", "50");
     var rejected = try stage.report(allocator, .project);
     try std.testing.expect(rejected.checks[3].resolved_path == null);
     try std.testing.expectEqual(Source.env, rejected.checks[3].source.?);
@@ -1855,7 +1865,7 @@ test "doctor timeout override the runtime rejects makes a pinned adjacent kernel
     rejected.deinit(allocator);
 
     // In range: the adjacent kernel is used as pinned.
-    env_paths.setEnv("METACODES_PROJECT_KERNEL_TIMEOUT_MS", "250");
+    env_paths.setEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS", "250");
     var accepted = try stage.report(allocator, .project);
     defer accepted.deinit(allocator);
     try std.testing.expectEqual(Source.adjacent, accepted.checks[3].source.?);

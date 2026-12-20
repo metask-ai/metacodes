@@ -28,10 +28,8 @@ metacodes-<version>-<target-id>/
 │   ├── metacodes-tui[.exe]             terminal interface in Rust (release workflow units, install.sh --dev with cargo)
 │   └── rg[.exe]                        role=runtime_asset (ripgrep, Glob/Grep)
 ├── libexec/metacodes/
-│   ├── metacodes-formal-kernel[.exe]   role=runtime_asset (formal_kernel)
-│   │   + .provenance.json, .build-receipt.json
-│   └── metacodes-project-kernel[.exe]  role=runtime_asset (project_kernel)
-│       + .provenance.json
+│   └── metacodes-lean-kernel[.exe]     role=runtime_asset (lean_kernel)
+│       + .provenance.json, .build-receipt.json
 ├── vendor/tinykg/
 │   ├── tinykg[.exe]                    role=runtime_asset (memory / task control plane)
 │   ├── tinykg.provenance.json          staging receipt (scripts/stage_tinykg_binary.py)

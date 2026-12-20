@@ -825,8 +825,8 @@ def run_evolution(
         "LANG": "C",
         "LC_ALL": "C",
         "TZ": "UTC",
-        "METACODES_PROJECT_KERNEL_PATH": kernel_path,
-        "METACODES_PROJECT_KERNEL_SHA256": kernel_sha,
+        "METACODES_LEAN_KERNEL_PATH": kernel_path,
+        "METACODES_LEAN_KERNEL_SHA256": kernel_sha,
     }
     driver_path = str(frozen["driver"]["path"])
     runtime_args = [

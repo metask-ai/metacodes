@@ -73,8 +73,8 @@ int main(int argc, char **argv) {
     const char *fd_raw = getenv("METACODES_API_KEY_FD");
     const char *store = getenv("METACODES_KG_STORE");
     const char *kg_bin = getenv("METACODES_KG_BIN");
-    const char *kernel = getenv("METACODES_FORMAL_KERNEL_PATH");
-    const char *kernel_sha = getenv("METACODES_FORMAL_KERNEL_SHA256");
+    const char *kernel = getenv("METACODES_LEAN_KERNEL_PATH");
+    const char *kernel_sha = getenv("METACODES_LEAN_KERNEL_SHA256");
     if (!home || !fd_raw || !store || !kg_bin || !kernel || !kernel_sha ||
         !expected_route)
         return fail("missing runtime binding");

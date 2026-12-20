@@ -461,8 +461,8 @@ def _run_flavor(
         "LANG": "C",
         "LC_ALL": "C",
         "TZ": "UTC",
-        "METACODES_PROJECT_KERNEL_PATH": str(kernel),
-        "METACODES_PROJECT_KERNEL_SHA256": kernel_sha256,
+        "METACODES_LEAN_KERNEL_PATH": str(kernel),
+        "METACODES_LEAN_KERNEL_SHA256": kernel_sha256,
     }
     common_identity = [
         "--root",

@@ -357,8 +357,8 @@ def _run_arm(
             "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
             "METACODES_KG_TRANSPORT": "cli-exclusive",
             "METACODES_KG_BIN": "/nonexistent/metacodes-boundary-tinykg",
-            "METACODES_PROJECT_KERNEL_PATH": str(kernel),
-            "METACODES_PROJECT_KERNEL_SHA256": kernel_sha256,
+            "METACODES_LEAN_KERNEL_PATH": str(kernel),
+            "METACODES_LEAN_KERNEL_SHA256": kernel_sha256,
             # A hostile-looking variable must not turn production into shadow;
             # no source path reads it.  Both arms receive it so it cannot alter
             # the provider-visible prefix comparison.

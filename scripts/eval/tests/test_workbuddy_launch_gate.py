@@ -2372,7 +2372,7 @@ with urllib.request.urlopen(
                         "METACODES_PROJECT_RULES_SOURCE": (
                             "/opt/metacodes/" + rules_relative
                         ),
-                        "METACODES_PROJECT_KERNEL_PATH": (
+                        "METACODES_LEAN_KERNEL_PATH": (
                             "/opt/metacodes/" + kernel_relative
                         ),
                     },

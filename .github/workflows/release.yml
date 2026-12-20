@@ -286,11 +286,12 @@ jobs:
       - &install-release-elan
         name: Install pinned elan
         run: bash scripts/ci/install-elan.sh
-      - name: Build the Lean kernels and their pins
+      - name: Build the Lean kernel and its pin
         shell: bash
         run: |
           set -euo pipefail
           zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release"
+          python3 scripts/verify_lean_kernel_vectors.py "$RUNNER_TEMP/release/libexec/metacodes/metacodes-lean-kernel"
           pins=$(python3 scripts/kernel_pins.py "$RUNNER_TEMP/release")
           echo "KERNEL_PINS=$pins" >> "$GITHUB_ENV"
       # Same test watchdog as ci.yml: the build runner's one-minute default
@@ -526,10 +527,11 @@ jobs:
       - name: Install pinned elan
         shell: bash
         run: bash scripts/ci/install-elan.sh
-      - name: Build the Lean kernels and their pins
+      - name: Build the Lean kernel and its pin
         shell: cmd
         run: |
           zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" || exit /b 1
+          python scripts\verify_lean_kernel_vectors.py "%RUNNER_TEMP%\release\libexec\metacodes\metacodes-lean-kernel.exe" || exit /b 1
           for /f "delims=" %%P in ('python scripts\kernel_pins.py "%RUNNER_TEMP%\release"') do echo KERNEL_PINS=%%P>> "%GITHUB_ENV%"
           findstr /B KERNEL_PINS= "%GITHUB_ENV%" || exit /b 1
       - name: Fetch the Rust terminal interface
