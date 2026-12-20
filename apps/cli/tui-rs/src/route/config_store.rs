@@ -179,26 +179,58 @@ pub fn steal_observed(lock: &Path, observed: &Record) -> bool {
     create_record(lock).is_ok()
 }
 
+fn is_transient_lock_error(kind: ErrorKind, raw_os_error: Option<i32>, on_windows: bool) -> bool {
+    on_windows && (kind == ErrorKind::PermissionDenied || matches!(raw_os_error, Some(5 | 32 | 33)))
+}
+
 fn acquire(target: &Path) -> Result<Lock, String> {
     let mut lock = target.as_os_str().to_owned();
     lock.push(".lock");
     let lock = PathBuf::from(lock);
-    let mut backoff = 5u64;
+    acquire_at(
+        &lock,
+        cfg!(windows),
+        Duration::from_millis(5),
+        create_record,
+    )
+}
+
+fn acquire_at(
+    lock: &Path,
+    on_windows: bool,
+    initial_backoff: Duration,
+    mut create: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<Lock, String> {
+    let mut backoff = initial_backoff;
+    let max_backoff = Duration::from_millis(100);
+    let mut last_transient = None;
     for _ in 0..=100 {
-        match create_record(&lock) {
-            Ok(()) => return Ok(Lock(lock)),
+        match create(lock) {
+            Ok(()) => return Ok(Lock(lock.to_path_buf())),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                if let Some(seen) = observe(&lock)
+                last_transient = None;
+                if let Some(seen) = observe(lock)
                     && now_ms().saturating_sub(seen.held_ms) > STALE_MS
-                    && steal_observed(&lock, &seen.record)
+                    && steal_observed(lock, &seen.record)
                 {
-                    return Ok(Lock(lock));
+                    return Ok(Lock(lock.to_path_buf()));
                 }
-                std::thread::sleep(Duration::from_millis(backoff));
-                backoff = (backoff * 2).min(100);
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(max_backoff);
+            }
+            Err(e) if is_transient_lock_error(e.kind(), e.raw_os_error(), on_windows) => {
+                last_transient = Some(e.kind());
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(max_backoff);
             }
             Err(e) => return Err(format!("{:?}", e.kind())),
         }
+    }
+    if on_windows
+        && let Some(kind) = last_transient
+        && observe(lock).is_none()
+    {
+        return Err(format!("{kind:?}"));
     }
     Err("LockBusy".into())
 }
@@ -260,4 +292,86 @@ pub fn commit(
     let text = serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())?;
     write_private(&target, &format!("{text}\n")).map_err(|e| format!("{:?}", e.kind()))?;
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_retries_transient_permission_denied_when_acquiring_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("config.json.lock");
+        let mut calls = 0usize;
+        let acquired = acquire_at(&lock, true, Duration::ZERO, |_| {
+            calls += 1;
+            if calls == 1 {
+                Err(std::io::Error::from(ErrorKind::PermissionDenied))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(acquired.err(), None);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn windows_retries_sharing_and_lock_violations_when_acquiring_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("config.json.lock");
+        let mut calls = 0usize;
+        let acquired = acquire_at(&lock, true, Duration::ZERO, |_| {
+            calls += 1;
+            match calls {
+                1 => Err(std::io::Error::from_raw_os_error(32)),
+                2 => Err(std::io::Error::from_raw_os_error(33)),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(acquired.err(), None);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn windows_reports_permission_denied_when_every_attempt_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("config.json.lock");
+        let mut calls = 0usize;
+        let err = acquire_at(&lock, true, Duration::ZERO, |_| {
+            calls += 1;
+            Err(std::io::Error::from(ErrorKind::PermissionDenied))
+        });
+        assert_eq!(err.err().as_deref(), Some("PermissionDenied"));
+        assert_eq!(calls, 101);
+    }
+
+    #[test]
+    fn windows_reports_lock_busy_when_last_error_was_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("config.json.lock");
+        let mut calls = 0usize;
+        let err = acquire_at(&lock, true, Duration::ZERO, |_| {
+            calls += 1;
+            if calls == 1 {
+                Err(std::io::Error::from(ErrorKind::PermissionDenied))
+            } else {
+                Err(std::io::Error::from(ErrorKind::AlreadyExists))
+            }
+        });
+        assert_eq!(err.err().as_deref(), Some("LockBusy"));
+        assert_eq!(calls, 101);
+    }
+
+    #[test]
+    fn posix_returns_permission_denied_without_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("config.json.lock");
+        let mut calls = 0usize;
+        let err = acquire_at(&lock, false, Duration::ZERO, |_| {
+            calls += 1;
+            Err(std::io::Error::from(ErrorKind::PermissionDenied))
+        });
+        assert_eq!(err.err().as_deref(), Some("PermissionDenied"));
+        assert_eq!(calls, 1);
+    }
 }
