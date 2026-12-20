@@ -51,12 +51,11 @@ fn check1_reading_position_survives_streaming_and_resize() {
 
     s.send(CTRL_END);
     s.wait_for("follow again", |s| s.status().contains("follow"));
-    let rows = transcript_rows(&s);
-    assert!(
-        rows.iter().any(|l| l.trim_start().starts_with("L076")),
-        "bottom should show the newest line\n{}",
-        s.dump()
-    );
+    let newest =
+        "  L076 第76行：中文 mixed English 内容，测试阅读位置 reading anchor 76".to_string();
+    s.wait_to_show("the newest line at the bottom", true, |s| {
+        transcript_rows(s).contains(&newest)
+    });
 }
 
 fn assert_box_at_bottom(s: &Session, draft_rows: usize) {
@@ -146,6 +145,15 @@ fn cursor_char(s: &Session) -> String {
         .cell(row, col)
         .map(|c| c.contents().to_string())
         .unwrap_or_default()
+}
+
+#[test]
+fn the_screen_parser_takes_a_write_over_a_wide_character_cut_off_by_a_narrower_screen() {
+    let mut parser = vt100::Parser::new(2, 61, 0);
+    parser.process("\x1b[1;60H你".as_bytes());
+    parser.screen_mut().set_size(2, 60);
+    parser.process(b"\x1b[1;60H ");
+    assert_eq!(parser.screen().contents(), " ".repeat(60));
 }
 
 #[test]
@@ -278,10 +286,24 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
     s.wait_for("scrolled", |s| s.status().contains("scrolled"));
     s.send(PGDN);
     s.wait_for("follow", |s| s.status().contains("follow"));
+    let expected = expected_rows(RICH, 70, 22, steps, s.dir.path());
+    let cjk_rows = |rows: Vec<(usize, String, String)>| {
+        rows.into_iter()
+            .filter(|(_, a, b)| {
+                let emoji = |t: &str| t.chars().any(|c| (c as u32) >= 0x1F000 || c == '\u{200d}');
+                !emoji(a) && !emoji(b)
+            })
+            .collect::<Vec<_>>()
+    };
+    let cjk_only = |rows: &[(usize, String, String)]| cjk_rows(rows.to_vec()).len();
+    s.wait_to_show(
+        "every row without emoji as the model draws it",
+        Vec::new(),
+        |s| cjk_rows(diff_rows(&s.lines(), &expected)),
+    );
     let incremental = s.lines();
     let redrawn = full_redraw(&mut s);
     let ghosts = diff_rows(&incremental, &redrawn);
-    let expected = expected_rows(RICH, 70, 22, steps, s.dir.path());
     let model_diff = diff_rows(&redrawn, &expected);
     s.save_raw("check4-emoji.bytes");
     let report = format!(
@@ -289,14 +311,6 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
         s.dump()
     );
     println!("{report}");
-    let cjk_only = |rows: &[(usize, String, String)]| {
-        rows.iter()
-            .filter(|(_, a, b)| {
-                let emoji = |t: &str| t.chars().any(|c| (c as u32) >= 0x1F000 || c == '\u{200d}');
-                !emoji(a) && !emoji(b)
-            })
-            .count()
-    };
     assert!(ghosts.is_empty(), "{report}");
     assert_eq!(cjk_only(&model_diff), 0, "{report}");
     assert_eq!(moves_after_joined_emoji(&s.raw), Vec::<String>::new());
@@ -305,6 +319,7 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
     }
 }
 
+#[cfg(unix)]
 fn typed_around(s: &mut Session, bytes: &[u8]) -> &'static str {
     s.send(b"a");
     s.wait_for("draft a", |s| {
@@ -328,6 +343,7 @@ fn typed_around(s: &mut Session, bytes: &[u8]) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
     let outcome = typed_around(s, bytes);
     s.send(CTRL_C);
@@ -336,14 +352,17 @@ fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
     outcome
 }
 
+#[cfg(unix)]
 const ESC_CR_ATTEMPTS: usize = 5;
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq)]
 enum Arrival {
     OneRead,
     Split,
 }
 
+#[cfg(unix)]
 fn esc_cr_attempt() -> (Arrival, &'static str, Vec<String>) {
     let mut s = start("user hi\n", 80, 24);
     let from = s.raw.len();
@@ -365,6 +384,7 @@ fn esc_cr_attempt() -> (Arrival, &'static str, Vec<String>) {
     (arrival, outcome, keys)
 }
 
+#[cfg(unix)]
 fn esc_cr_in_one_read() -> (&'static str, Vec<Vec<String>>) {
     let mut splits = Vec::new();
     for _ in 0..ESC_CR_ATTEMPTS {
@@ -377,6 +397,7 @@ fn esc_cr_in_one_read() -> (&'static str, Vec<Vec<String>>) {
     panic!("the pty split ESC CR across two reads in all {ESC_CR_ATTEMPTS} attempts: {splits:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_shift_enter_bytes_written_straight_to_the_pty() {
     let mut s = start("user hi\n", 80, 24);
@@ -392,6 +413,7 @@ fn check5_shift_enter_bytes_written_straight_to_the_pty() {
     assert_eq!(xterm, "newline");
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_modify_other_keys_ctrl_letters_reach_the_tui() {
     let mut s = start("user hi\n", 80, 24);
@@ -409,11 +431,13 @@ fn check5_modify_other_keys_ctrl_letters_reach_the_tui() {
     s.wait_for("Ctrl+C cleared the draft", |s| s.draft_lines() == [""]);
 }
 
+#[cfg(unix)]
 struct Tmux {
     socket: String,
     tmpdir: std::path::PathBuf,
 }
 
+#[cfg(unix)]
 impl Drop for Tmux {
     fn drop(&mut self) {
         let _ = std::process::Command::new("tmux")
@@ -424,6 +448,7 @@ impl Drop for Tmux {
     }
 }
 
+#[cfg(unix)]
 fn tmux_outcomes(
     conf: &str,
     label: &str,
@@ -475,6 +500,7 @@ fn tmux_outcomes(
     Some(results)
 }
 
+#[cfg(unix)]
 fn tmux_draft(s: &Session) -> Vec<String> {
     let lines = s.lines();
     let is_rule = |l: &String| !l.is_empty() && l.chars().all(|c| c == '─');
@@ -492,6 +518,7 @@ fn tmux_draft(s: &Session) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn tmux_shift_enter(s: &mut Session, bytes: &[u8]) -> &'static str {
     s.send(b"a");
     s.wait_for("draft a", |s| {
@@ -524,6 +551,7 @@ fn tmux_shift_enter(s: &mut Session, bytes: &[u8]) -> &'static str {
     outcome
 }
 
+#[cfg(unix)]
 fn tmux_case(i: usize, name: &str, conf: &str, prefix: &str) {
     let Some(outcomes) = tmux_outcomes(conf, &format!("c{i}"), prefix) else {
         println!("tmux not found; skipped");
@@ -537,19 +565,24 @@ fn tmux_case(i: usize, name: &str, conf: &str, prefix: &str) {
     assert!(outcomes.contains(&("ESC CR", "newline")), "{line}");
 }
 
+#[cfg(unix)]
 const REQUEST_MOK: &str = "printf '\\033[>4;1m'; ";
+#[cfg(unix)]
 const EK_ON_CSIU: &str = "set -g extended-keys on\nset -g extended-keys-format csi-u\n";
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_default() {
     tmux_case(0, "default", "", "");
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_extended_keys_on_csi_u() {
     tmux_case(1, "on + csi-u", EK_ON_CSIU, "");
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_extended_keys_always_csi_u() {
     tmux_case(
@@ -560,6 +593,7 @@ fn check5_tmux_extended_keys_always_csi_u() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_csi_u_with_modify_other_keys_request() {
     tmux_case(
@@ -570,6 +604,7 @@ fn check5_tmux_csi_u_with_modify_other_keys_request() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_xterm_format_when_the_tui_asks_for_modified_keys() {
     let Some(outcomes) = tmux_outcomes("set -g extended-keys on\n", "c5", "") else {
@@ -587,6 +622,7 @@ fn check5_tmux_xterm_format_when_the_tui_asks_for_modified_keys() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_xterm_format_with_modify_other_keys_request() {
     tmux_case(
@@ -597,12 +633,26 @@ fn check5_tmux_xterm_format_with_modify_other_keys_request() {
     );
 }
 
+fn sent_from(s: &Session, first: &str, rows: usize) -> Vec<String> {
+    let lines = transcript_rows(s);
+    lines
+        .iter()
+        .position(|l| l == first)
+        .map(|at| lines[at..].iter().take(rows).cloned().collect())
+        .unwrap_or_default()
+}
+
 #[test]
 fn check7_multiline_paste_arrives_in_one_piece() {
     let mut s = start("user hi\n", 80, 24);
-    s.send(b"\x1b[200~line one\nline two\nline three\x1b[201~");
-    s.wait_for("bracketed paste", |s| s.draft_lines().len() == 3);
-    assert_eq!(s.draft_lines(), ["line one", "line two", "line three"]);
+    s.send(&bracketed_paste("line one\nline two\nline three"));
+    s.wait_to_show(
+        "the whole paste in the draft",
+        ["line one", "line two", "line three"]
+            .map(String::from)
+            .to_vec(),
+        |s| s.draft_lines(),
+    );
     assert!(
         !transcript_rows(&s).iter().any(|l| l == "❯ line one"),
         "{}",
@@ -612,8 +662,14 @@ fn check7_multiline_paste_arrives_in_one_piece() {
     s.wait_for("cleared", |s| s.draft_lines() == [""]);
     s.settle(Duration::from_millis(50));
 
-    s.send(b"burst alpha\rburst beta\rburst gamma");
-    s.wait_for("unbracketed burst", |s| s.draft_lines().len() == 3);
+    s.send(&burst("burst alpha\rburst beta\rburst gamma"));
+    s.wait_to_show(
+        "the whole burst in the draft",
+        ["burst alpha", "burst beta", "burst gamma"]
+            .map(String::from)
+            .to_vec(),
+        |s| s.draft_lines(),
+    );
     s.settle(Duration::from_millis(100));
     assert_eq!(
         s.draft_lines(),
@@ -626,21 +682,27 @@ fn check7_multiline_paste_arrives_in_one_piece() {
     );
 
     s.send(ENTER);
-    s.wait_for("submitted as one message", |s| {
-        transcript_rows(s).iter().any(|l| l == "❯ burst alpha")
-    });
-    let lines = transcript_rows(&s);
-    let at = lines.iter().position(|l| l == "❯ burst alpha").unwrap();
-    assert_eq!(lines[at + 1], "  burst beta");
-    assert_eq!(lines[at + 2], "  burst gamma");
+    s.wait_to_show(
+        "submitted as one message",
+        ["❯ burst alpha", "  burst beta", "  burst gamma"]
+            .map(String::from)
+            .to_vec(),
+        |s| sent_from(s, "❯ burst alpha", 3),
+    );
     assert_eq!(s.draft_lines(), [""]);
 }
 
 #[test]
 fn check7_line_feeds_pasted_without_markers_stay_one_draft() {
     let mut s = start("user hi\n", 80, 24);
-    s.send(b"lf alpha\nlf beta\nlf gamma\n");
-    s.wait_for("unbracketed line feeds", |s| s.draft_lines().len() == 4);
+    s.send(&burst("lf alpha\nlf beta\nlf gamma\n"));
+    s.wait_to_show(
+        "the whole paste in the draft",
+        ["lf alpha", "lf beta", "lf gamma", ""]
+            .map(String::from)
+            .to_vec(),
+        |s| s.draft_lines(),
+    );
     s.settle(Duration::from_millis(150));
     assert_eq!(s.draft_lines(), ["lf alpha", "lf beta", "lf gamma", ""]);
     assert!(
@@ -650,13 +712,13 @@ fn check7_line_feeds_pasted_without_markers_stay_one_draft() {
     );
 
     s.send(ENTER);
-    s.wait_for("submitted as one message", |s| {
-        transcript_rows(s).iter().any(|l| l == "❯ lf alpha")
-    });
-    let lines = transcript_rows(&s);
-    let at = lines.iter().position(|l| l == "❯ lf alpha").unwrap();
-    assert_eq!(lines[at + 1], "  lf beta");
-    assert_eq!(lines[at + 2], "  lf gamma");
+    s.wait_to_show(
+        "submitted as one message",
+        ["❯ lf alpha", "  lf beta", "  lf gamma"]
+            .map(String::from)
+            .to_vec(),
+        |s| sent_from(s, "❯ lf alpha", 3),
+    );
     assert_eq!(s.draft_lines(), [""]);
 }
 
@@ -697,6 +759,7 @@ fn strip_escapes(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(unix)]
 fn python_replay(
     raw: &[u8],
     rows: u16,
@@ -738,6 +801,7 @@ fn python_replay(
     Some((lines, it.collect::<Vec<_>>().join("\n")))
 }
 
+#[cfg(unix)]
 const NO_EMOJI: &str = r"user 同步输出测试
 assistant 终端界面分成三块：
 stream 上面是对话区，下面是多行输入框，最下面一行是状态行。
@@ -746,6 +810,7 @@ table ┌────────┬──────────┐\n│ 名�
 assistant Mixed 中英混排 line that is long enough to wrap 宽字符 at the right edge of an eighty column screen 再多写一点
 ";
 
+#[cfg(unix)]
 #[test]
 fn check8_every_frame_is_synchronized_and_hides_cursor_first() {
     let steps = NO_EMOJI.lines().count();
@@ -821,6 +886,7 @@ fn exit_restores_terminal_and_prints_transcript() {
     s.wait_step(0);
     s.advance(3, 3);
     assert!(s.screen().alternate_screen());
+    #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {
         assert_eq!(
             lflag & libc::ICANON as libc::tcflag_t,
@@ -841,10 +907,12 @@ fn exit_restores_terminal_and_prints_transcript() {
     );
     assert!(!s.screen().hide_cursor(), "cursor left hidden");
     assert!(!s.screen().bracketed_paste(), "bracketed paste left on");
+    #[cfg(unix)]
     assert!(s.count(b"\x1b[<1u") >= 1, "kitty flags not popped");
     let text = s.screen().contents();
     assert!(text.contains("❯ 退出前的最后一句"), "{text}");
     assert!(text.contains("再见 goodbye"), "{text}");
+    #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {
         let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
         assert_eq!(lflag & mask, mask, "raw mode not undone");
@@ -883,12 +951,14 @@ fn panic_restores_terminal() {
         echoed < message,
         "the conversation comes before the panic message"
     );
+    #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {
         let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
         assert_eq!(lflag & mask, mask, "raw mode not undone after panic");
     }
 }
 
+#[cfg(unix)]
 fn banner_rows(s: &Session) -> (String, String) {
     let lines = s.lines();
     let bottom = lines
@@ -899,6 +969,7 @@ fn banner_rows(s: &Session) -> (String, String) {
     (lines[0].clone(), bottom)
 }
 
+#[cfg(unix)]
 fn assert_banner_whole(s: &Session) {
     let (top, bottom) = banner_rows(s);
     let width = s.cols as usize - 1;
@@ -918,6 +989,7 @@ fn assert_banner_whole(s: &Session) {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_resize_that_brings_no_event_still_lays_the_screen_out_again() {
     let Some(perl) = which("perl") else {
@@ -1268,10 +1340,7 @@ fn pasted_with(separator: &str, filler: usize) -> (Vec<String>, String) {
     let lines: Vec<String> = (0..80)
         .map(|i| format!("pasted line {i:02}{}", "x".repeat(filler)))
         .collect();
-    let mut bytes = b"\x1b[200~".to_vec();
-    bytes.extend_from_slice(lines.join(separator).as_bytes());
-    bytes.extend_from_slice(b"\x1b[201~");
-    s.send(&bytes);
+    s.send(&bracketed_paste(&lines.join(separator)));
     s.wait_for("the placeholder", |s| {
         s.draft_lines()
             .iter()
@@ -1298,6 +1367,7 @@ fn a_large_paste_with_carriage_returns_counts_its_lines_and_stores_line_feeds() 
     }
 }
 
+#[cfg(unix)]
 fn screen_at_first_mark(s: &Session, step: usize) -> Vec<String> {
     let needle = format!("steps={step};");
     let at = s
@@ -1313,6 +1383,7 @@ fn screen_at_first_mark(s: &Session, step: usize) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn the_frame_marked_with_a_step_shows_what_the_step_streamed() {
     let mut s = start(FENCED_STREAM, 40, 12);

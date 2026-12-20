@@ -285,6 +285,16 @@ impl Session {
         }
     }
 
+    pub fn wait_to_show<T: PartialEq + std::fmt::Debug>(
+        &mut self,
+        what: &str,
+        expected: T,
+        shown: impl Fn(&Session) -> T,
+    ) {
+        self.try_wait_for(STEP_TIMEOUT, |s| shown(s) == expected);
+        assert_eq!(shown(self), expected, "{what}\n{}", self.dump());
+    }
+
     pub fn try_wait_for<F: Fn(&Session) -> bool>(&mut self, timeout: Duration, f: F) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -558,9 +568,61 @@ pub fn repo_root() -> PathBuf {
 
 pub fn which(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let names = if cfg!(windows) {
+        vec![format!("{program}.exe"), program.to_string()]
+    } else {
+        vec![program.to_string()]
+    };
     std::env::split_paths(&path)
-        .map(|p| p.join(program))
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|p| p.is_file())
+}
+
+pub fn key_records(records: &[&str]) -> Vec<u8> {
+    records
+        .iter()
+        .flat_map(|record| format!("\x1b[{record}_").into_bytes())
+        .collect()
+}
+
+pub fn typed_records(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let (vk, scan, unit) = match c {
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                (13, 28, 13)
+            }
+            _ => (0, 0, c as u32),
+        };
+        for down in [1, 0] {
+            out.extend(format!("\x1b[{vk};{scan};{unit};{down};0;1_").into_bytes());
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+pub fn burst(text: &str) -> Vec<u8> {
+    typed_records(text)
+}
+
+#[cfg(not(windows))]
+pub fn burst(text: &str) -> Vec<u8> {
+    text.as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+pub fn bracketed_paste(text: &str) -> Vec<u8> {
+    typed_records(text)
+}
+
+#[cfg(not(windows))]
+pub fn bracketed_paste(text: &str) -> Vec<u8> {
+    [b"\x1b[200~", text.as_bytes(), b"\x1b[201~"].concat()
 }
 
 pub fn stream_script(lines: usize) -> String {

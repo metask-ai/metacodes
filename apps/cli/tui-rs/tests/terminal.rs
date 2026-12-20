@@ -3,6 +3,7 @@ mod common;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use common::Driver;
@@ -329,6 +330,18 @@ fn startup_typing_becomes_text_and_the_settle_wait_follows_the_round_trip() {
     );
 }
 
+#[cfg(unix)]
+fn exit_status_programs() -> (PathBuf, PathBuf) {
+    ("/usr/bin/true".into(), "/usr/bin/false".into())
+}
+
+#[cfg(windows)]
+fn exit_status_programs() -> (PathBuf, PathBuf) {
+    let system =
+        PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32");
+    (system.join("whoami.exe"), system.join("findstr.exe"))
+}
+
 #[test]
 fn copy_sends_osc52_and_the_notice_says_where_it_went() {
     assert_eq!(clipboard::base64(b""), "");
@@ -374,8 +387,9 @@ fn copy_sends_osc52_and_the_notice_says_where_it_went() {
         CopyNotice::TmuxDropped.text(),
         "! tmux did not pass it on: set-clipboard on"
     );
-    assert!(clipboard::pipe_to(Path::new("/usr/bin/true"), "x"));
-    assert!(!clipboard::pipe_to(Path::new("/usr/bin/false"), "x"));
+    let (succeeds, fails) = exit_status_programs();
+    assert!(clipboard::pipe_to(&succeeds, "x"));
+    assert!(!clipboard::pipe_to(&fails, "x"));
     assert!(!clipboard::pipe_to(Path::new("/no/such/pbcopy"), "x"));
     let mut out = Vec::new();
     let notice = clipboard::copy("hi", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
@@ -693,6 +707,7 @@ fn selection_and_soft_wrap_joints_follow_the_moved_box() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_z_suspends_in_both_phases() {
     let dir = tempfile::tempdir().unwrap();

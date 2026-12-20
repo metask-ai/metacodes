@@ -23,8 +23,16 @@ fn full_conversation_from_start_to_exit() {
     let (spec, dir) = Spawn::demo(SCRIPT, 80, 24);
     let mut s = Session::start(spec, dir);
     s.wait_for("first frame", |s| s.status().contains("input"));
-    assert!(screen_has(&s, "metacodes v"), "{}", s.dump());
-    assert!(screen_has(&s, PLACEHOLDER), "{}", s.dump());
+    let placeholder_row = format!("❯ {PLACEHOLDER}");
+    s.wait_to_show("the banner and the empty input box", (true, true), |s| {
+        let lines = s.lines();
+        (
+            lines
+                .iter()
+                .any(|l| l.starts_with("╭─ metacodes v") && l.ends_with('╮')),
+            lines.contains(&placeholder_row),
+        )
+    });
     let dir_name = s
         .dir
         .path()
@@ -42,7 +50,13 @@ fn full_conversation_from_start_to_exit() {
     s.send(ENTER);
     s.wait_for("user echo", |s| screen_has(s, "❯ ls 看看"));
     s.wait_for("generating", |s| s.status().contains("generating"));
-    assert!(s.footer().contains("esc to interrupt"), "{}", s.dump());
+    s.wait_to_show("the footer while generating", (true, true), |s| {
+        let footer = s.footer();
+        (
+            footer.trim_start().starts_with("esc to interrupt"),
+            footer.ends_with("fake-model · 0"),
+        )
+    });
     s.wait_for("working title", |s| {
         s.count(&title(&format!("✳ {dir_name} — working"))) == 1
     });
@@ -60,8 +74,12 @@ fn full_conversation_from_start_to_exit() {
     });
     s.send(F12);
     s.wait_for("permission box", |s| s.status().contains("dialog"));
-    assert!(screen_has(&s, "Permission required"), "{}", s.dump());
-    assert!(screen_has(&s, "[y] Yes, once"), "{}", s.dump());
+    s.wait_to_show("the permission box", (true, true), |s| {
+        (
+            screen_has(s, "Permission required"),
+            screen_has(s, "[y] Yes, once"),
+        )
+    });
     assert_eq!(s.count(&title(&format!("● {dir_name} — needs input"))), 1);
     assert!(screen_has(&s, "{\"command\":\"ls\"}"), "{}", s.dump());
 
@@ -72,7 +90,9 @@ fn full_conversation_from_start_to_exit() {
     std::thread::sleep(std::time::Duration::from_millis(450));
     s.send(b"y");
     s.wait_for("dialog closed", |s| !s.status().contains("dialog"));
-    assert!(!screen_has(&s, "Permission required"), "{}", s.dump());
+    s.wait_to_show("the permission box gone", false, |s| {
+        screen_has(s, "Permission required")
+    });
     s.send(F12);
     s.wait_for("committed tool card", |s| {
         screen_has(s, "⏺ Ran 1 shell command")
@@ -103,7 +123,9 @@ fn full_conversation_from_start_to_exit() {
     );
     assert!(!s.screen().hide_cursor(), "cursor left hidden");
     assert!(!s.screen().bracketed_paste(), "bracketed paste left on");
+    #[cfg(unix)]
     assert!(s.count(b"\x1b[<1u") >= 1, "kitty flags not popped");
+    #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {
         let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
         assert_eq!(lflag & mask, mask, "raw mode not undone");
@@ -191,8 +213,26 @@ fn terminal_title_can_be_turned_off() {
     });
     s.send(CTRL_C);
     assert_eq!(s.wait_exit(), 0);
-    assert_eq!(s.count(b"\x1b]0;"), 0);
+    let console_title = cfg!(windows).then(|| BIN.to_string());
+    let mut titles = window_titles(&s.raw);
+    if let Some(at) = console_title.and_then(|console| titles.iter().position(|t| *t == console)) {
+        titles.remove(at);
+    }
+    assert_eq!(titles, Vec::<String>::new());
     assert_eq!(s.count(b"\x1b[22;0t"), 0);
+}
+
+fn window_titles(raw: &[u8]) -> Vec<String> {
+    let start = b"\x1b]0;";
+    let mut titles = Vec::new();
+    let mut rest = raw;
+    while let Some(at) = find(rest, start) {
+        rest = &rest[at + start.len()..];
+        let end = rest.iter().position(|&b| b == 0x07).unwrap_or(rest.len());
+        titles.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = &rest[end..];
+    }
+    titles
 }
 
 #[test]

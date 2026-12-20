@@ -25,9 +25,13 @@ fn shown(s: &Session) -> usize {
 
 #[test]
 fn a_top_level_permission_mode_in_config_json_is_named_once_and_sets_no_mode() {
-    let s = start_with_config(Some(r#"{"model":"m","permission_mode":"dontAsk"}"#));
-    assert_eq!(shown(&s), 1, "{}", s.dump());
+    let mut s = start_with_config(Some(r#"{"model":"m","permission_mode":"dontAsk"}"#));
     let config = s.dir.path().join("state").join("config.json");
+    let notice = format!("{}: {IGNORED}", config.display());
+    s.wait_to_show("the whole notice", 1, |s| {
+        s.lines().iter().filter(|l| l.ends_with(&notice)).count()
+    });
+    assert_eq!(shown(&s), 1, "{}", s.dump());
     assert!(
         s.lines()
             .iter()
@@ -72,6 +76,10 @@ fn start(config: Option<&str>, args: &[&str], env: &[(&str, &str)]) -> Session {
     s
 }
 
+fn ending_with(s: &Session, text: &str) -> usize {
+    s.lines().iter().filter(|l| l.ends_with(text)).count()
+}
+
 fn count(s: &Session, text: &str) -> usize {
     s.lines().iter().filter(|l| l.contains(text)).count()
 }
@@ -91,12 +99,14 @@ fn writes_colors(s: &Session) -> bool {
 #[test]
 fn a_saved_theme_is_named_once_and_the_colors_follow_the_terminal() {
     for value in ["light", "dark", "auto", "sepia"] {
-        let s = start(
+        let mut s = start(
             Some(&format!(r#"{{"model":"m","theme":"{value}"}}"#)),
             &[],
             &[],
         );
         let config = s.dir.path().join("state").join("config.json");
+        let notice = format!("{}: {THEME_IGNORED}", config.display());
+        s.wait_to_show("the whole notice", 1, |s| ending_with(s, &notice));
         assert_eq!(count(&s, THEME_IGNORED), 1, "{value}\n{}", s.dump());
         assert_eq!(
             count(&s, &format!("{}: {THEME_IGNORED}", config.display())),
@@ -113,11 +123,12 @@ fn a_saved_theme_is_named_once_and_the_colors_follow_the_terminal() {
 #[test]
 fn a_saved_mono_theme_is_named_once_with_the_ways_to_turn_colors_off() {
     for value in ["mono", "monochrome"] {
-        let s = start(
+        let mut s = start(
             Some(&format!(r#"{{"model":"m","theme":"{value}"}}"#)),
             &[],
             &[],
         );
+        s.wait_to_show("the whole notice", 1, |s| ending_with(s, MONO_IGNORED));
         assert_eq!(count(&s, MONO_IGNORED), 1, "{value}\n{}", s.dump());
         assert_eq!(count(&s, THEME_IGNORED), 0, "{value}\n{}", s.dump());
         assert!(draws_unicode_rules(&s), "{value}\n{}", s.dump());
@@ -127,11 +138,14 @@ fn a_saved_mono_theme_is_named_once_with_the_ways_to_turn_colors_off() {
 
 #[test]
 fn a_saved_theme_and_permission_mode_are_each_named_once() {
-    let s = start(
+    let mut s = start(
         Some(r#"{"model":"m","theme":"light","permission_mode":"dontAsk"}"#),
         &[],
         &[],
     );
+    s.wait_to_show("both whole notices", (1, 1), |s| {
+        (ending_with(s, THEME_IGNORED), ending_with(s, IGNORED))
+    });
     assert_eq!(count(&s, THEME_IGNORED), 1, "{}", s.dump());
     assert_eq!(count(&s, IGNORED), 1, "{}", s.dump());
 }
@@ -152,21 +166,21 @@ fn a_nested_theme_or_none_at_all_is_not_named() {
 
 #[test]
 fn no_theme_and_no_color_still_turn_the_colors_off_with_a_saved_theme() {
-    let s = start(
+    let mut s = start(
         Some(r#"{"model":"m","theme":"light"}"#),
         &["--no-theme"],
         &[],
     );
-    assert!(draws_ascii_rules(&s), "{}", s.dump());
+    s.wait_to_show("ASCII rules", true, draws_ascii_rules);
     assert!(!writes_colors(&s), "{}", s.dump());
-    let s = start(
+    let mut s = start(
         Some(r#"{"model":"m","theme":"light"}"#),
         &[],
         &[("NO_COLOR", "1")],
     );
-    assert!(draws_unicode_rules(&s), "{}", s.dump());
+    s.wait_to_show("box-drawing rules", true, draws_unicode_rules);
     assert!(!writes_colors(&s), "{}", s.dump());
-    let s = start(None, &[], &[]);
-    assert!(draws_unicode_rules(&s), "{}", s.dump());
+    let mut s = start(None, &[], &[]);
+    s.wait_to_show("box-drawing rules", true, draws_unicode_rules);
     assert!(writes_colors(&s), "{}", s.dump());
 }

@@ -2590,7 +2590,6 @@ class TuiRsTest(unittest.TestCase):
         for command in ("cargo fmt --check", "cargo clippy --locked --all-targets -- -D warnings",
                         "cargo clippy --locked --all-targets --features kernel -- -D warnings",
                         "cargo test --locked --no-fail-fast", "cargo test --locked --no-fail-fast --features kernel",
-                        "cargo clippy --locked --lib --bins -- -D warnings", "--test windows_conhost",
                         "--manifest-path third_party/crossterm/Cargo.toml", "scripts/first-frame.sh",
                         "--manifest-path third_party/crossterm/Cargo.toml --lib event::",
                         "--manifest-path third_party/crossterm/Cargo.toml --lib alt_code",
@@ -2598,6 +2597,12 @@ class TuiRsTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn(command, script)
         self.assertNotIn("zig build", script)
+        windows = script.split("*-windows-*)", 1)[1].split(";;", 1)[0]
+        for command in ('run "Clippy" cargo clippy --locked --all-targets -- -D warnings\n',
+                        'run "Tests" cargo test --locked --no-fail-fast\n'):
+            with self.subTest(windows=command):
+                self.assertIn(command, windows)
+        self.assertNotIn("--test ", windows)
 
     def test_the_first_frame_script_runs_the_test_it_names_against_the_binary_it_is_given(self) -> None:
         script = FIRST_FRAME_SCRIPT.read_text(encoding="utf-8")
