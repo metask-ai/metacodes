@@ -36863,3 +36863,33 @@ test "L2 #1551 sub-agents: once set_route drops the backend, the next Task's sub
     try std.testing.expect(!offersToolNamed(try requestBody(main, 4), "WebSearch"));
     try std.testing.expectEqual(@as(usize, 0), backend.requestCount());
 }
+
+test "L2 #1570 set_run_policy returns INVALID_STATE after stop_all closes the sub-agent registry and leaves the previous policy in force" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Task")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const control = fixture.api.sessionControl();
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, control.setRunPolicy(), host.session, "{\"cost_budget_usd\":2,\"request_overrides\":{\"max_tokens\":500}}"));
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(host.session, &diagnostic));
+
+    const refused = try sessionJson(&fixture, control.setRunPolicy(), host.session, "{\"cost_budget_usd\":9,\"request_overrides\":{\"max_tokens\":999}}");
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, refused.code);
+
+    _ = try host.run("keep old max_tokens");
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "\"max_tokens\":500,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "\"max_tokens\":999,") == null);
+}

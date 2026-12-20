@@ -4295,7 +4295,10 @@ teamwork work. It reuses the core's existing shutdown operations. It does not
 destroy the Session, unregister its id or free its conversation, task ledger,
 job records or output files. On a usable Session these remain readable until `session->destroy`.
 Other Sessions are unaffected. Repeating the call is allowed; background agent
-admission stays closed after stopping, as in the CLI shutdown operation.
+admission stays closed after stopping, as in the CLI shutdown operation. Once
+`jobs->stop_all` closes the Session's sub-agent registry, a subsequent
+`set_run_policy` that changes `request_overrides` (including `max_tokens`)
+returns `STATUS_INVALID_STATE` and leaves the Session's policy unchanged.
 
 Call it after the Session's synchronous work and abort calls have returned.
 A Run, compact, checkpoint or other mutation in progress returns `BUSY`,
@@ -4763,7 +4766,14 @@ an empty set sends nothing and is remembered, so a policy cleared and set
 again, or a route moved away and back, reports it again. It is not behind a
 callback flag. A Host that does not know the tag ignores it. A change
 rebuilds the Session's provider while idle; a later `set_model` or `set_route`
-and the Session's sub-agents keep them.
+and the Session's sub-agents keep them. Propagating changed `request_overrides`
+(including `max_tokens`) to the Session's sub-agent registry is atomic with
+committing the policy: once `jobs->stop_all` has closed that registry, a
+`set_run_policy` that changes `request_overrides` returns
+`STATUS_INVALID_STATE` and leaves the Session's policy unchanged, and an
+out-of-memory failure during registry propagation returns
+`STATUS_OUT_OF_MEMORY` with both the Session's policy and the sub-agent
+registry unchanged.
 
 `harnessmm`, `rsi` and `rsi_policy` are the CLI's `--harnessmm`, `--rsi` and
 `--rsi-policy`: `rsi_policy` is the absolute path of a frozen procedural-skill
