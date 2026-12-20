@@ -2,7 +2,9 @@
 """Fail-closed relative-link check for repository Markdown.
 
 Iterates every git-tracked ``*.md`` file, resolves each relative markdown
-link ``[text](target)`` against the file's directory, and exits nonzero when a
+link ``[text](target)`` against the file's directory (except fragment files
+under ``changelog.d/`` and ``sdk/changelog.d/``, which resolve against the
+directory of their target ``CHANGELOG.md``), and exits nonzero when a
 target does not exist. External URLs, ``mailto:``, and pure anchors are out of
 scope. Links inside fenced code blocks are documentation examples, not
 navigation, and are skipped. ``vendor/`` mirrors third-party trees whose
@@ -83,13 +85,24 @@ def strip_fences(text: str) -> str:
     return re.sub(r"`[^`\n]*`", "``", "\n".join(out))
 
 
+def link_base(root: str, path: str) -> str:
+    rel = os.path.relpath(path, root).replace(os.sep, "/")
+    for frag_dir, changelog_dir in (("changelog.d", ""), ("sdk/changelog.d", "sdk")):
+        prefix = frag_dir + "/"
+        if rel.startswith(prefix):
+            name = rel[len(prefix):]
+            if "/" not in name and name != "README.md":
+                return os.path.join(root, changelog_dir) if changelog_dir else root
+    return os.path.dirname(path)
+
+
 def main() -> int:
     root = os.getcwd()
     broken: list[str] = []
     for path in iter_markdown(root):
         with open(path, encoding="utf-8", errors="replace") as handle:
             text = strip_fences(handle.read())
-        base = os.path.dirname(path)
+        base = link_base(root, path)
         for match in LINK_RE.finditer(text):
             target = match.group("angle")
             if target is None:
