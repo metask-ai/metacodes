@@ -485,6 +485,13 @@ fn parseBool(value: []const u8) ?bool {
     return null;
 }
 
+test "parseBool accepts only true and false" {
+    try std.testing.expectEqual(@as(?bool, true), parseBool("true"));
+    try std.testing.expectEqual(@as(?bool, false), parseBool("false"));
+    try std.testing.expectEqual(@as(?bool, null), parseBool("yes"));
+    try std.testing.expectEqual(@as(?bool, null), parseBool(""));
+}
+
 test "a stable release refuses a unit without metacodes-tui, and a pre-release takes one" {
     try std.testing.expectError(error.StableReleaseRequiresTui, checkTui(.stable, false, "bin/metacodes-tui"));
     try checkTui(.stable, true, "bin/metacodes-tui");
