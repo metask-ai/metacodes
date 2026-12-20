@@ -2,7 +2,9 @@
 """Fail-closed relative-link check for repository Markdown.
 
 Iterates every git-tracked ``*.md`` file, resolves each relative markdown
-link ``[text](target)`` against the file's directory, and exits nonzero when a
+link ``[text](target)`` against the file's directory (except fragment files
+under ``changelog.d/`` and ``sdk/changelog.d/``, which resolve against the
+directory of their target ``CHANGELOG.md``), and exits nonzero when a
 target does not exist. External URLs, ``mailto:``, and pure anchors are out of
 scope. Links inside fenced code blocks are documentation examples, not
 navigation, and are skipped. ``vendor/`` mirrors third-party trees whose

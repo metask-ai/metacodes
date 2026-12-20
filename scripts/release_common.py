@@ -108,7 +108,7 @@ def set_version_text(text: str, pattern: re.Pattern, version: str, label: str) -
 
 def fragment_pattern(subsections: Sequence[str] = SUBSECTIONS) -> re.Pattern:
     cats = "|".join(re.escape(name.lower()) for name in subsections)
-    return re.compile(rf"^[a-z0-9][a-z0-9._-]*\.({cats})\.md$")
+    return re.compile(rf"^[a-z0-9][a-z0-9._-]*\.({cats})\.md\Z")
 
 
 def is_fragment_name(name: str, subsections: Sequence[str] = SUBSECTIONS) -> bool:

@@ -11,9 +11,10 @@ Cut (`release_cut.py [--level auto|patch|minor|major] [--force-level]`):
   2. last tag = `git describe --tags --abbrev=0`; level = Conventional-Commit
      types of every non-merge commit since it (unknown types count nothing);
   3. version = max(bump(last tag), dev floor), strictly greater than the tag;
-  4. rewrite build.zig.zon, packages/base/src/version.zig and CHANGELOG.md (`## Unreleased`
-     -> `## <version> — <date>`, empty `## Unreleased` reinserted), repin the
-     implementation fingerprint last;
+  4. rewrite build.zig.zon and packages/base/src/version.zig, fold
+     `changelog.d/` fragments into `CHANGELOG.md` under `## <version> — <date>`
+     below an empty `## Unreleased` and delete the consumed fragments, then
+     repin the implementation fingerprint last;
   5. commit on `release/<version>`, push `--force-with-lease`, `gh pr create`
      with title `release: <version>` and the `release` label.
 

@@ -199,6 +199,7 @@ class ChangelogTest(unittest.TestCase):
         for name, body, pattern in (
             ("1.misc.md", b"- x.\n", "invalid fragment name"),
             ("Bad.fixed.md", b"- x.\n", "invalid fragment name"),
+            ("1.fixed.md\n", b"- x.\n", "invalid fragment name"),
             ("1.fixed.md", b"  \n", "empty"),
             ("1.fixed.md", b"### Fixed\n\n- x.\n", "heading"),
             ("1.fixed.md", b"plain line.\n", "start with '- '"),

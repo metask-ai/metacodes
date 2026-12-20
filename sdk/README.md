@@ -94,7 +94,7 @@ Host. Enable that wait through `set_run_policy`/`setRunPolicy` with
   release to its ABI revision and to the tag that built it
   ([doc/RELEASE_AUTOMATION_DESIGN.md](../doc/RELEASE_AUTOMATION_DESIGN.md) §2a);
 - `CHANGELOG.md` — AgentCore's changes and migration steps. A change a Host can
-  see gets an entry here.
+  see adds a fragment file under `sdk/changelog.d/`.
 
 Do not copy individual files into a release. Consume the complete generated bundle
 including `bin/metacodes-runner[.exe]`, the headless runner built from the
