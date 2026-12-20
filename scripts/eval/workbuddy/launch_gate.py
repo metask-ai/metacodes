@@ -479,7 +479,7 @@ def _artifact_contract(path: Path) -> Dict[str, object]:
     expected = {
         "metacodes": stage / "bin/metacodes",
         "tinykg": stage / "bin/tinykg",
-        "metacodes-formal-kernel": stage / "libexec/metacodes-formal-kernel",
+        "metacodes-lean-kernel": stage / "libexec/metacodes-lean-kernel",
     }
     # ripgrep ships beside metacodes as of the Grep/Glob restoration; the
     # roster stays two-era so pre-restoration manifests remain readable.

@@ -26,7 +26,7 @@ SCHEMA_VERSION = "metacodes-workbuddy-split-mount-v1"
 TARGET_PLATFORM = "linux/amd64"
 ELF_MACHINE_X86_64 = 62
 PROJECT_RULES_TARGET = Path("share/metacodes/workbuddy-w05/project-rules")
-PROJECT_KERNEL_TARGET = Path("libexec/metacodes-project-kernel")
+PROJECT_KERNEL_TARGET = Path("libexec/metacodes-lean-kernel")
 PROJECT_ROOT = "/workspace"
 MAX_PROJECT_RULE_FILES = 256
 MAX_PROJECT_RULE_BYTES = 64 * 1024 * 1024
@@ -270,7 +270,7 @@ def stage(
     binaries = {
         "metacodes": metacodes.resolve(),
         "tinykg": tinykg.resolve(),
-        "metacodes-formal-kernel": formal_kernel.resolve(),
+        "metacodes-lean-kernel": formal_kernel.resolve(),
     }
     if ripgrep is not None:
         # Grep/Glob are schema-declared tools backed by rg; shipping it beside
@@ -313,7 +313,7 @@ def stage(
     executable_targets = {
         "metacodes": output / "bin/metacodes",
         "tinykg": output / "bin/tinykg",
-        "metacodes-formal-kernel": output / "libexec/metacodes-formal-kernel",
+        "metacodes-lean-kernel": output / "libexec/metacodes-lean-kernel",
     }
     if "ripgrep" in binaries:
         executable_targets["ripgrep"] = output / "bin/rg"
@@ -347,9 +347,18 @@ def stage(
                     "production project kernel does not match linux/amd64"
                 )
         project_kernel_target = output / PROJECT_KERNEL_TARGET
-        kernel_meta = _copy_regular(project_kernel_source, project_kernel_target, 0o755)
-        if not allow_synthetic_fixtures:
-            kernel_meta["elf_machine"] = ELF_MACHINE_X86_64
+        if project_kernel_target in executable_targets.values():
+            existing_meta = executable_meta["metacodes-lean-kernel"]
+            source_digest = _sha256(project_kernel_source)
+            if source_digest != existing_meta["sha256"]:
+                raise StageError(
+                    "project kernel bytes differ from the staged metacodes-lean-kernel"
+                )
+            kernel_meta = dict(existing_meta)
+        else:
+            kernel_meta = _copy_regular(project_kernel_source, project_kernel_target, 0o755)
+            if not allow_synthetic_fixtures:
+                kernel_meta["elf_machine"] = ELF_MACHINE_X86_64
         rules_meta, project_rule_targets = _copy_project_rules(project_rules, output)
         if rules_meta["active_kernel_sha256"] != kernel_meta["sha256"]:
             raise StageError("project-rules active pointer does not bind the staged kernel")
@@ -406,7 +415,12 @@ def stage(
 
     hashed_paths = [
         *executable_targets.values(),
-        *([project_kernel_target] if project_kernel_target is not None else []),
+        *(
+            [project_kernel_target]
+            if project_kernel_target is not None
+            and project_kernel_target not in executable_targets.values()
+            else []
+        ),
         *project_rule_targets,
         manifest_path,
         *(output / str(row["path"]) for row in license_meta.values()),

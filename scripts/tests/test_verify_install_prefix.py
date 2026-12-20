@@ -344,8 +344,12 @@ class VerifyInstallPrefixTest(unittest.TestCase):
     def test_mach_o_has_local_symbols_distinguishes_local_n_sect_from_stripped_and_n_opt(self):
         self.assertFalse(macho_has_local_symbols(macho_image((0x0F, 0x01, 0x3C))))
         self.assertFalse(macho_has_local_symbols(macho_image((0x0F, 0x01, 0x1E))))
+        self.assertFalse(macho_has_local_symbols(macho_image((0x00, 0x03, 0x0B, 0x0D))))
         self.assertTrue(macho_has_local_symbols(macho_image((0x0F, 0x01, 0x0E))))
         self.assertTrue(macho_has_local_symbols(macho_image((0x0F, 0x0E, 0x3C))))
+        self.assertTrue(macho_has_local_symbols(macho_image((0x02,))))
+        self.assertTrue(macho_has_local_symbols(macho_image((0x0A,))))
+        self.assertTrue(macho_has_local_symbols(macho_image((0x0C,))))
 
     def test_mach_o_truncated_symtab_command_returns_false(self):
         header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 12, 0, 0)

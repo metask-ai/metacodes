@@ -70,6 +70,9 @@ ELF_UNSTRIPPED_SECTIONS = (".symtab", ".debug_")
 MACHO_SYMTAB = 0x2
 MACHO_STAB = 0xE0
 MACHO_OPT = 0x3C
+MACHO_N_ABS = 0x02
+MACHO_N_INDR = 0x0A
+MACHO_N_PBUD = 0x0C
 MACHO_N_SECT = 0x0E
 KERNEL_CHECKS = ("formal_kernel", "project_kernel")
 # Everything doctor reads from the environment; stripped so the report describes
@@ -152,7 +155,10 @@ def macho_has_local_symbols(image: bytes) -> bool:
     symbol_types = _macho_symbol_types(image)
     if symbol_types is None:
         return False
-    return any(kind == MACHO_N_SECT for kind in symbol_types)
+    return any(
+        kind in (MACHO_N_SECT, MACHO_N_ABS, MACHO_N_INDR, MACHO_N_PBUD)
+        for kind in symbol_types
+    )
 
 
 def binary_unstripped(path: Path) -> bool | None:

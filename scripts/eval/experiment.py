@@ -348,7 +348,7 @@ def _formal_probe(binary: Path) -> None:
             [str(binary), "formal"],
             # The checker deliberately accepts one canonical field order and
             # rejects generic key-sorted JSON. Keep this order aligned with
-            # the compiled protocol exercised by build-formal-kernel.sh.
+            # the compiled protocol exercised by build-lean-kernel.sh.
             input=json.dumps(request, ensure_ascii=False, separators=(",", ":")),
             env=_dependency_env(),
             stdout=subprocess.PIPE,

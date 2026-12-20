@@ -600,7 +600,7 @@ class MetacodesAgent(BaseInstalledAgent):
                 "test -f share/metacodes/SHA256SUMS; "
                 "sha256sum -c share/metacodes/SHA256SUMS; "
                 "test -x bin/metacodes; test -x bin/tinykg; test -x bin/rg; "
-                "test -x libexec/metacodes-formal-kernel"
+                "test -x libexec/metacodes-lean-kernel"
                 f"{project_check}; "
                 "ln -sf \"$PWD/bin/metacodes\" /usr/local/bin/metacodes; "
                 "ln -sf \"$PWD/bin/tinykg\" /usr/local/bin/tinykg"

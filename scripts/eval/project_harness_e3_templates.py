@@ -55,13 +55,18 @@ else:
 SCHEMA = "metacodes-project-harness-e3-templates-v1"
 FLAVORS = ("static", "evolved")
 MAX_TEMPLATE_BYTES = 64 * 1024 * 1024
-KERNEL_PROVENANCE_SCHEMA = "metacodes-project-kernel-artifact-v6"
+KERNEL_PROVENANCE_SCHEMA = "metacodes-lean-kernel-artifact-v1"
 KERNEL_PROVENANCE_FIELDS = frozenset(
     {
         "schema_version",
-        "checker_version",
-        "request_schema",
-        "verdict_schema",
+        "formal_checker_version",
+        "formal_request_schema",
+        "memory_request_schema",
+        "artifact_request_schema",
+        "formal_verdict_schema",
+        "project_checker_version",
+        "project_request_schema",
+        "project_verdict_schema",
         "batch_request_schema",
         "batch_verdict_schema",
         "impact_request_schema",
@@ -72,20 +77,29 @@ KERNEL_PROVENANCE_FIELDS = frozenset(
         "max_impact_aggregate_members",
         "binary_sha256",
         "binary_bytes",
-        "kernel_source_sha256",
+        "formal_kernel_source_sha256",
+        "memory_kernel_source_sha256",
+        "artifact_kernel_source_sha256",
+        "formal_entry_source_sha256",
+        "formal_axiom_audit_source_sha256",
+        "project_kernel_source_sha256",
         "rule_source_sha256",
         "impact_source_sha256",
         "impact_aggregate_source_sha256",
-        "formal_kernel_source_sha256",
+        "project_entry_source_sha256",
+        "project_axiom_audit_source_sha256",
         "main_source_sha256",
-        "axiom_audit_source_sha256",
-        "axiom_policy",
-        "axiom_audit",
+        "formal_axiom_policy",
+        "formal_axiom_audit",
+        "project_axiom_policy",
+        "project_axiom_audit",
         "host_os",
         "host_arch",
         "linker",
+        "strip_mode",
         "lean_version",
         "native_smoke",
+        "native_subcommand_usage_smoke",
         "native_rule_author_promotion_smoke",
         "native_batch_smoke",
         "native_recovery_smoke",
@@ -132,7 +146,17 @@ def _verified_kernel_artifact(repo: Path, kernel: Path) -> Dict[str, Any]:
     provenance = _read_json(provenance_path)
     binary_raw = _read_regular(kernel, MAX_TEMPLATE_BYTES)
     expected_sources = {
-        "kernel_source_sha256": repo
+        "formal_kernel_source_sha256": repo
+        / "control-plane/lean/MetaCodesControl/FormalKernel.lean",
+        "memory_kernel_source_sha256": repo
+        / "control-plane/lean/MetaCodesControl/MemoryMigration.lean",
+        "artifact_kernel_source_sha256": repo
+        / "control-plane/lean/MetaCodesControl/ArtifactVerification.lean",
+        "formal_entry_source_sha256": repo
+        / "control-plane/lean/LeanKernel/FormalEntry.lean",
+        "formal_axiom_audit_source_sha256": repo
+        / "control-plane/lean/FormalAxiomAudit.lean",
+        "project_kernel_source_sha256": repo
         / "control-plane/lean/MetaCodesControl/ProjectHarness.lean",
         "rule_source_sha256": repo
         / "control-plane/lean/MetaCodesControl/ProjectRule.lean",
@@ -140,18 +164,28 @@ def _verified_kernel_artifact(repo: Path, kernel: Path) -> Dict[str, Any]:
         / "control-plane/lean/MetaCodesControl/RuleImpactGovernance.lean",
         "impact_aggregate_source_sha256": repo
         / "control-plane/lean/MetaCodesControl/RuleImpactAggregateGovernance.lean",
-        "formal_kernel_source_sha256": repo
-        / "control-plane/lean/MetaCodesControl/FormalKernel.lean",
-        "main_source_sha256": repo / "control-plane/lean/ProjectHarnessMain.lean",
-        "axiom_audit_source_sha256": repo
+        "project_entry_source_sha256": repo
+        / "control-plane/lean/LeanKernel/ProjectHarnessEntry.lean",
+        "project_axiom_audit_source_sha256": repo
         / "control-plane/lean/ProjectHarnessAxiomAudit.lean",
+        "main_source_sha256": repo / "control-plane/lean/LeanKernelMain.lean",
     }
     if (
         set(provenance) != KERNEL_PROVENANCE_FIELDS
         or provenance.get("schema_version") != KERNEL_PROVENANCE_SCHEMA
-        or provenance.get("checker_version") != "metacodes-project-harness-kernel-v3"
-        or provenance.get("request_schema") != "metacodes-project-harness-request-v3"
-        or provenance.get("verdict_schema") != "metacodes-project-harness-verdict-v3"
+        or provenance.get("formal_checker_version") != "metacodes-formal-kernel-v2"
+        or provenance.get("formal_request_schema") != "metacodes-formal-request-v1"
+        or provenance.get("memory_request_schema")
+        != "metacodes-memory-migration-request-v1"
+        or provenance.get("artifact_request_schema")
+        != "metacodes-artifact-verification-request-v1"
+        or provenance.get("formal_verdict_schema") != "metacodes-formal-verdict-v2"
+        or provenance.get("project_checker_version")
+        != "metacodes-project-harness-kernel-v3"
+        or provenance.get("project_request_schema")
+        != "metacodes-project-harness-request-v3"
+        or provenance.get("project_verdict_schema")
+        != "metacodes-project-harness-verdict-v3"
         or provenance.get("batch_request_schema")
         != "metacodes-project-harness-batch-request-v3"
         or provenance.get("batch_verdict_schema")
@@ -168,9 +202,13 @@ def _verified_kernel_artifact(repo: Path, kernel: Path) -> Dict[str, Any]:
         or provenance.get("max_impact_aggregate_members") != 64
         or provenance.get("binary_sha256") != _sha256_bytes(binary_raw)
         or provenance.get("binary_bytes") != len(binary_raw)
-        or provenance.get("axiom_policy") != "propext"
-        or provenance.get("axiom_audit") != "passed"
+        or provenance.get("formal_axiom_policy") != "propext,Quot.sound"
+        or provenance.get("formal_axiom_audit") != "passed"
+        or provenance.get("project_axiom_policy") != "propext"
+        or provenance.get("project_axiom_audit") != "passed"
+        or provenance.get("strip_mode") not in ("default", "debug")
         or provenance.get("native_smoke") != "passed"
+        or provenance.get("native_subcommand_usage_smoke") != "passed"
         or provenance.get("native_rule_author_promotion_smoke") != "passed"
         or provenance.get("native_batch_smoke") != "passed"
         or provenance.get("native_recovery_smoke") != "passed"

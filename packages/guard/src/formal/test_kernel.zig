@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const paths = @import("platform").paths;
+const sync = @import("platform").sync;
 
 pub const Kind = enum {
     formal,
@@ -73,12 +74,19 @@ fn warnLegacyTestEnvOnce() void {
 }
 
 const PathCache = struct {
-    buf: [std.fs.max_path_bytes]u8 = undefined,
-    len: usize = 0,
-    fn store(self: *PathCache, value: []const u8) []const u8 {
-        @memcpy(self.buf[0..value.len], value);
-        self.len = value.len;
-        return self.buf[0..self.len];
+    mutex: sync.Mutex = .{},
+    items: std.ArrayList([]const u8) = .empty,
+
+    fn intern(self: *PathCache, allocator: std.mem.Allocator, value: []const u8) error{OutOfMemory}![]const u8 {
+        _ = self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.items.items) |cached| {
+            if (std.mem.eql(u8, cached, value)) return cached;
+        }
+        const owned = try allocator.dupe(u8, value);
+        errdefer allocator.free(owned);
+        try self.items.append(allocator, owned);
+        return owned;
     }
 };
 
@@ -92,7 +100,7 @@ pub fn resolve(io: std.Io, kind: Kind) Error!?Kernel {
         .unset => null,
         .empty => "",
         .too_long => return error.InvalidTestKernelConfig,
-        .value => |v| path_cache.store(v),
+        .value => |v| path_cache.intern(std.heap.page_allocator, v) catch return error.InvalidTestKernelConfig,
     };
     const raw_digest = switch (paths.envRaw(kind.digestVariable(), &digest_buf)) {
         .unset => null,
@@ -233,4 +241,43 @@ test "resolve warns and ignores legacy test kernel environment variables" {
     const resolved = (try resolve(std.testing.io, .project)).?;
     try std.testing.expectEqualStrings("/nonexistent/merged-kernel", resolved.path);
     try std.testing.expectEqualStrings(digest_a, &resolved.expected_sha256);
+}
+
+test "resolve preserves previously returned path slice across env changes and threads" {
+    const saved_path = try paths.envOwnedZ(std.testing.allocator, "METACODES_TEST_LEAN_KERNEL_PATH");
+    defer {
+        defer if (saved_path) |v| std.testing.allocator.free(v);
+        paths.setEnvUtf8("METACODES_TEST_LEAN_KERNEL_PATH", saved_path) catch {};
+    }
+    const saved_sha = try paths.envOwnedZ(std.testing.allocator, "METACODES_TEST_LEAN_KERNEL_SHA256");
+    defer {
+        defer if (saved_sha) |v| std.testing.allocator.free(v);
+        paths.setEnvUtf8("METACODES_TEST_LEAN_KERNEL_SHA256", saved_sha) catch {};
+    }
+    try paths.setEnvUtf8("METACODES_TEST_LEAN_KERNEL_SHA256", digest_a);
+    try paths.setEnvUtf8("METACODES_TEST_LEAN_KERNEL_PATH", "/nonexistent/first-long-kernel-path");
+    const first = (try resolve(std.testing.io, .formal)).?;
+    try paths.setEnvUtf8("METACODES_TEST_LEAN_KERNEL_PATH", "/nonexistent/second");
+    const second = (try resolve(std.testing.io, .formal)).?;
+    try std.testing.expectEqualStrings("/nonexistent/first-long-kernel-path", first.path);
+    try std.testing.expectEqualStrings("/nonexistent/second", second.path);
+    try std.testing.expect(first.path.ptr != second.path.ptr);
+
+    const Worker = struct {
+        fn run() void {
+            var i: usize = 0;
+            while (i < 64) : (i += 1) {
+                const k = resolve(std.testing.io, .formal) catch return;
+                if (k) |val| {
+                    if (val.path.len == 0) unreachable;
+                }
+            }
+        }
+    };
+    const t1 = try std.Thread.spawn(.{}, Worker.run, .{});
+    const t2 = try std.Thread.spawn(.{}, Worker.run, .{});
+    t1.join();
+    t2.join();
+    try std.testing.expectEqualStrings("/nonexistent/first-long-kernel-path", first.path);
+    try std.testing.expectEqualStrings("/nonexistent/second", second.path);
 }

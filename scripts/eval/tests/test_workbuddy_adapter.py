@@ -1763,7 +1763,7 @@ class WorkBuddyArtifactStageTest(unittest.TestCase):
             self.assertTrue(manifest["synthetic_fixture"])
             self.assertEqual(
                 set(manifest["executables"]),
-                {"metacodes", "tinykg", "metacodes-formal-kernel"},
+                {"metacodes", "tinykg", "metacodes-lean-kernel"},
             )
             sums = (output / "share/metacodes/SHA256SUMS").read_text(encoding="ascii")
             self.assertIn("bin/metacodes", sums)
@@ -1840,7 +1840,7 @@ class WorkBuddyArtifactStageTest(unittest.TestCase):
             sums = (output / "share/metacodes/SHA256SUMS").read_text(
                 encoding="ascii"
             )
-            self.assertIn("libexec/metacodes-project-kernel", sums)
+            self.assertIn("libexec/metacodes-lean-kernel", sums)
             self.assertIn("workbuddy-w05/project-rules/active.json", sums)
 
             with self.assertRaisesRegex(StageError, "together"):
@@ -3804,7 +3804,7 @@ asyncio.run(main())
                     "share/metacodes/workbuddy-w05/project-rules"
                 ),
                 "METACODES_PROJECT_KERNEL_RELATIVE": (
-                    "libexec/metacodes-project-kernel"
+                    "libexec/metacodes-lean-kernel"
                 ),
             },
         )
@@ -3937,7 +3937,7 @@ asyncio.run(main())
                     "share/metacodes/workbuddy-w05/project-rules"
                 ),
                 "METACODES_PROJECT_KERNEL_RELATIVE": (
-                    "libexec/metacodes-project-kernel"
+                    "libexec/metacodes-lean-kernel"
                 ),
             },
         )
@@ -4379,7 +4379,7 @@ with tempfile.TemporaryDirectory() as directory:
         METACODES_OUTCOME_FEEDBACK=True,
         METACODES_PROJECT_CONTROL_MODE="enforced",
         METACODES_PROJECT_RULES_RELATIVE="share/metacodes/workbuddy-w05/project-rules",
-        METACODES_PROJECT_KERNEL_RELATIVE="libexec/metacodes-project-kernel",
+        METACODES_PROJECT_KERNEL_RELATIVE="libexec/metacodes-lean-kernel",
     )
     agent.exec_as_agent = fake_exec
     agent.exec_as_root = no_root_exec

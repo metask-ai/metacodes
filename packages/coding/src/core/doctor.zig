@@ -1843,12 +1843,12 @@ test "doctor warns and ignores legacy kernel environment variables without faili
     });
     defer report.deinit(allocator);
     try std.testing.expectEqual(Source.adjacent, report.checks[2].source.?);
-    try std.testing.expectEqualStrings(stage.kernel_path, report.checks[2].resolved_path.?);
+    try expectSamePath(stage.kernel_path, report.checks[2].resolved_path.?);
     try std.testing.expectEqual(@as(?bool, true), report.checks[2].match);
     try std.testing.expectEqual(@as(?bool, true), report.checks[2].provenance);
     try std.testing.expect(std.mem.indexOf(u8, report.checks[2].note(), "METACODES_LEAN_KERNEL_") != null);
     try std.testing.expectEqual(Source.adjacent, report.checks[3].source.?);
-    try std.testing.expectEqualStrings(stage.kernel_path, report.checks[3].resolved_path.?);
+    try expectSamePath(stage.kernel_path, report.checks[3].resolved_path.?);
     try std.testing.expect(std.mem.indexOf(u8, report.checks[3].note(), "METACODES_LEAN_KERNEL_") != null);
     try std.testing.expectEqual(CheckStatus.ok, checkStatus(&report.checks[2]));
     try std.testing.expectEqual(CheckStatus.ok, checkStatus(&report.checks[3]));
@@ -1874,7 +1874,7 @@ test "doctor Kernel reached through a symlink is not trusted" {
     try stage.tmp.dir.symLink(std.testing.io, "real-kernel", stage.kernel_rel, .{});
     var report = try stage.report(allocator, .project);
     defer report.deinit(allocator);
-    try std.testing.expectEqualStrings(stage.kernel_path, report.checks[3].resolved_path.?);
+    try expectSamePath(stage.kernel_path, report.checks[3].resolved_path.?);
     // The runtime opens the path NOFOLLOW and would refuse it; doctor hashes
     // the same way, so the link has no digest, no match and no provenance.
     try std.testing.expect(report.checks[3].sha256 == null);

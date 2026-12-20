@@ -40,7 +40,7 @@ python3 -m scripts.eval.workbuddy.stage_artifacts \
   --output /path/to/workbuddy-bench/configs/harnesses/metacodes/docker/artifacts \
   --metacodes /path/to/linux/metacodes \
   --tinykg /path/to/linux/tinykg \
-  --formal-kernel /path/to/linux/metacodes-formal-kernel \
+  --formal-kernel /path/to/linux/metacodes-lean-kernel \
   --metacodes-commit <40-hex> --tinykg-commit <40-hex> \
   --metacodes-license /path/to/LICENSE --metacodes-license-spdx NOASSERTION \
   --tinykg-license /path/to/tinykg/LICENSE \
@@ -75,8 +75,8 @@ python3 -m scripts.eval.workbuddy.run_w05 /path/to/fresh-workbuddy-bench \
   --metacodes /path/to/linux-amd64/metacodes \
   --tinykg /path/to/linux-amd64/tinykg \
   --ripgrep /path/to/linux-amd64/rg \
-  --formal-kernel /path/to/linux-amd64/metacodes-formal-kernel \
-  --project-kernel /path/to/linux-amd64/metacodes-project-kernel \
+  --formal-kernel /path/to/linux-amd64/metacodes-lean-kernel \
+  --project-kernel /path/to/linux-amd64/metacodes-lean-kernel \
   --project-rules /path/to/promoted/project-rules \
   --metacodes-commit <40-hex> --tinykg-commit <40-hex> \
   --metacodes-license /path/to/METACODES-NOASSERTION.txt \
@@ -350,7 +350,7 @@ python3 -m scripts.eval.workbuddy.run_lb_preflight /path/to/fresh-workbuddy-benc
   --metacodes /path/to/linux-amd64/metacodes \
   --tinykg /path/to/linux-amd64/tinykg \
   --ripgrep /path/to/linux-amd64/rg \
-  --formal-kernel /path/to/linux-amd64/metacodes-formal-kernel \
+  --formal-kernel /path/to/linux-amd64/metacodes-lean-kernel \
   --metacodes-commit <40-hex> --tinykg-commit <40-hex> \
   --metacodes-license /path/to/metacodes/LICENSE \
   --tinykg-license /path/to/tinykg/LICENSE \

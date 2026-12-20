@@ -48,3 +48,25 @@ fn a_graph_service_that_never_answers_does_not_hold_the_start() {
         );
     });
 }
+
+#[test]
+fn a_missing_lean_kernel_does_not_block_tui_session_startup() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("tui-ok".into())]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.cli_session();
+        let missing = sandbox.state.join("project-rules/active.json");
+        assert!(!missing.exists());
+        assert!(std::env::var_os("METACODES_LEAN_KERNEL_PATH").is_none());
+        let mut kernel = RealKernel::start(cfg, sink).expect("start without lean kernel");
+        kernel.run_input("hi").expect("run");
+        let metacodes_tui::kernel::KernelMsg::RunEnded(end) =
+            inbox.wait_for(|m| matches!(m, metacodes_tui::kernel::KernelMsg::RunEnded(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(end.outcome, metacodes_tui::kernel::RunOutcome::Completed);
+    });
+}
