@@ -14,6 +14,10 @@ const default_user_agent = "metacodes";
 
 pub const Error = error{
     CurlUnavailable,
+    SpawnFailed,
+    PipeFailed,
+    ReadError,
+    RenameFailed,
     InvalidUrl,
     InsecureUrl,
     UrlHasCredentials,
@@ -78,6 +82,24 @@ pub fn curlExitToError(code: i32) Error {
     };
 }
 
+pub fn mapCaptureError(err: platform.process.CaptureError) Error {
+    return switch (err) {
+        error.Aborted => error.Aborted,
+        error.Timeout => error.Timeout,
+        error.OutOfMemory => error.OutOfMemory,
+        error.SpawnFailed, error.ChildExecFailed, error.ChildChdirFailed => error.SpawnFailed,
+        error.PipeFailed => error.PipeFailed,
+        error.ReadError => error.ReadError,
+    };
+}
+
+pub fn curlProtocols(url: []const u8, is_loopback: bool) []const u8 {
+    if (!is_loopback) return "=https";
+    const uri = std.Uri.parse(url) catch return "=https";
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) return "=http,https";
+    return "=https";
+}
+
 pub fn validateInitialUrl(url: []const u8) Error!bool {
     _ = release_source.checkRequestUrl(url, false) catch |err| return mapBaseError(err);
     return release_source.isLoopbackUrl(url) catch error.InvalidUrl;
@@ -86,6 +108,7 @@ pub fn validateInitialUrl(url: []const u8) Error!bool {
 pub fn validateRedirectTarget(initial_is_loopback: bool, allowed_prefix: []const u8, target: []const u8) Error!bool {
     if (target.len == 0 or allowed_prefix.len == 0) return error.RedirectDisallowed;
     _ = release_source.checkRequestUrl(target, true) catch |err| return mapBaseError(err);
+    if (hasParentTraversal(target)) return error.RedirectDisallowed;
     const target_is_loopback = release_source.isLoopbackUrl(target) catch return error.InvalidUrl;
     if (!initial_is_loopback and target_is_loopback) return error.RedirectDisallowed;
     if (!std.mem.startsWith(u8, target, allowed_prefix)) return error.RedirectDisallowed;
@@ -93,93 +116,35 @@ pub fn validateRedirectTarget(initial_is_loopback: bool, allowed_prefix: []const
     return target_is_loopback;
 }
 
-pub fn downloadToFile(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    url: []const u8,
-    dest: []const u8,
-    opts: Options,
-    report: *Report,
-) !Result {
-    report.* = .{ .url = url };
-    if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
-
-    const initial_loopback = try validateInitialUrl(url);
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const found = opts.curl orelse (platform.exe_lookup.lookup(if (is_windows) "curl.exe" else "curl", &path_buf) orelse return error.CurlUnavailable);
-    const curl_path = try arena.dupe(u8, found);
-
-    const deadline_ms = opts.deadline_ms orelse (time.nowMs() + @as(i64, @intCast(@min(opts.timeout_ms, @as(u64, std.math.maxInt(i64))))));
-
-    var current_url = url;
-    var current_loopback = initial_loopback;
-    var hop: u8 = 0;
-
-    errdefer std.Io.Dir.cwd().deleteFile(io, dest) catch {};
-
-    while (true) {
-        hop += 1;
-        report.url = current_url;
-        report.hops = hop;
-
-        if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
-        const rem_ms = deadline_ms - time.nowMs();
-        if (rem_ms <= 0) return error.Timeout;
-
-        const out = try runHop(arena, io, curl_path, current_url, current_loopback, dest, rem_ms, opts, report);
-        report.http_status = out.http_status;
-
-        if (out.http_status >= 300 and out.http_status < 400) {
-            std.Io.Dir.cwd().deleteFile(io, dest) catch {};
-            report.redirect_url = out.redirect_url;
-            if (hop >= 2) return error.RedirectDisallowed;
-            const prefix = opts.allowed_redirect_prefix orelse return error.RedirectDisallowed;
-            const next_loopback = try validateRedirectTarget(initial_loopback, prefix, out.redirect_url);
-            current_url = out.redirect_url;
-            current_loopback = next_loopback;
-            continue;
-        }
-        if (out.http_status < 200 or out.http_status >= 300) return error.HttpStatus;
-        break;
+fn hasParentTraversal(url: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return true;
+    const raw_path = switch (uri.path) {
+        .raw => |p| p,
+        .percent_encoded => |p| p,
+    };
+    var it = std.mem.splitScalar(u8, raw_path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return true;
+        if (std.ascii.eqlIgnoreCase(seg, "%2e%2e") or
+            std.ascii.eqlIgnoreCase(seg, ".%2e") or
+            std.ascii.eqlIgnoreCase(seg, "%2e.")) return true;
     }
-
-    const size = (try std.Io.Dir.cwd().statFile(io, dest, .{})).size;
-    if (size > opts.max_bytes) return error.TooLarge;
-
-    if (opts.expected_sha256) |expected_hex| {
-        const actual = try file_digest.fileSha256(io, dest);
-        if (!std.mem.eql(u8, &actual, expected_hex)) {
-            var head_buf: [512]u8 = undefined;
-            const head = std.Io.Dir.cwd().readFile(io, dest, &head_buf) catch return error.DigestMismatch;
-            return if (looksLikePage(head)) error.MissingOnMirror else error.DigestMismatch;
-        }
-    }
-
-    if (opts.progress_cb) |cb| cb(opts.progress_ctx, size, opts.max_bytes);
-    return .{ .bytes = size, .hops = hop };
+    return false;
 }
 
-const WriteOut = struct {
-    http_status: u16,
-    redirect_url: []const u8,
-};
-
-fn runHop(
+pub fn buildCurlArgv(
     arena: std.mem.Allocator,
-    io: std.Io,
     curl_path: []const u8,
     url: []const u8,
     is_loopback: bool,
     dest: []const u8,
     rem_ms: i64,
     opts: Options,
-    report: *Report,
-) Error!WriteOut {
-    const cap_ms: u64 = @intCast(rem_ms);
+) error{OutOfMemory}![]const []const u8 {
     const ceil_s: u32 = @intCast(@min(@as(i64, std.math.maxInt(u32)), @divTrunc(rem_ms + 999, 1000)));
     const max_time_s: u32 = @max(@as(u32, 1), @min(opts.max_time_s, ceil_s));
     const connect_timeout_s: u32 = @max(@as(u32, 1), @min(opts.connect_timeout_s, max_time_s));
-    const protocols = if (is_loopback) "=http,https" else "=https";
+    const protocols = curlProtocols(url, is_loopback);
 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{
@@ -214,38 +179,139 @@ fn runHop(
     });
     if (is_loopback) try argv.appendSlice(arena, &.{ "--noproxy", "*" });
     try argv.appendSlice(arena, &.{
+        "-g",
         "-o",
         dest,
         "-w",
         "%{http_code}\n%{redirect_url}",
+        "--",
         url,
     });
+    return argv.toOwnedSlice(arena);
+}
 
-    const zargv = try zArgv(arena, argv.items);
-    var progress_bridge: ProgressBridge = .{
-        .io = io,
-        .dest = dest,
-        .max_bytes = opts.max_bytes,
-        .user_ctx = opts.progress_ctx,
-        .cb = opts.progress_cb,
-    };
-
-    const captured = platform.process.capture(zargv, arena, .{
+pub fn buildCaptureOpts(
+    cap_ms: u64,
+    opts: Options,
+    progress_bridge: *const ProgressBridge,
+) platform.process.CaptureOpts {
+    return .{
+        .tree_stop = .required,
         .timeout_ms = cap_ms,
         .max_bytes = default_control_bytes,
         .want_stderr = true,
         .inherit_env = true,
         .abort_ctx = if (opts.abort) |sig| @ptrCast(sig) else null,
         .abort_poll = if (opts.abort != null) AbortBridge.poll else null,
-        .tick_ctx = if (opts.progress_cb != null) @ptrCast(&progress_bridge) else null,
+        .tick_ctx = if (opts.progress_cb != null) @ptrCast(progress_bridge) else null,
         .tick_cb = if (opts.progress_cb != null) ProgressBridge.tick else null,
         .tick_interval_ms = opts.progress_interval_ms,
-    }) catch |err| return switch (err) {
-        error.Aborted => error.Aborted,
-        error.Timeout => error.Timeout,
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.CurlUnavailable,
     };
+}
+
+pub fn downloadToFile(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    dest: []const u8,
+    opts: Options,
+    report: *Report,
+) !Result {
+    report.* = .{ .url = url };
+    if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
+
+    const initial_loopback = try validateInitialUrl(url);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const found = opts.curl orelse (platform.exe_lookup.lookup(if (is_windows) "curl.exe" else "curl", &path_buf) orelse return error.CurlUnavailable);
+    const curl_path = try arena.dupe(u8, found);
+
+    const deadline_ms = opts.deadline_ms orelse (time.nowMs() + @as(i64, @intCast(@min(opts.timeout_ms, @as(u64, std.math.maxInt(i64))))));
+    const partial_path = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
+
+    var current_url = url;
+    var current_loopback = initial_loopback;
+    var hop: u8 = 0;
+
+    errdefer std.Io.Dir.cwd().deleteFile(io, partial_path) catch {};
+
+    while (true) {
+        hop += 1;
+        report.url = current_url;
+        report.hops = hop;
+
+        if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
+        const rem_ms = deadline_ms - time.nowMs();
+        if (rem_ms <= 0) return error.Timeout;
+
+        const out = try runHop(arena, io, curl_path, current_url, current_loopback, partial_path, rem_ms, opts, report);
+        report.http_status = out.http_status;
+
+        if (out.http_status >= 300 and out.http_status < 400) {
+            std.Io.Dir.cwd().deleteFile(io, partial_path) catch {};
+            report.redirect_url = out.redirect_url;
+            if (hop >= 2) return error.RedirectDisallowed;
+            const prefix = opts.allowed_redirect_prefix orelse return error.RedirectDisallowed;
+            const next_loopback = try validateRedirectTarget(initial_loopback, prefix, out.redirect_url);
+            current_url = out.redirect_url;
+            current_loopback = next_loopback;
+            continue;
+        }
+        if (out.http_status < 200 or out.http_status >= 300) return error.HttpStatus;
+        break;
+    }
+
+    const size = (try std.Io.Dir.cwd().statFile(io, partial_path, .{})).size;
+    if (size > opts.max_bytes) return error.TooLarge;
+
+    if (opts.expected_sha256) |expected_hex| {
+        const actual = try file_digest.fileSha256(io, partial_path);
+        if (!std.mem.eql(u8, &actual, expected_hex)) {
+            var head_buf: [512]u8 = undefined;
+            const head = std.Io.Dir.cwd().readFile(io, partial_path, &head_buf) catch return error.DigestMismatch;
+            return if (looksLikePage(head)) error.MissingOnMirror else error.DigestMismatch;
+        }
+    }
+
+    const partial_z = try arena.dupeZ(u8, partial_path);
+    const dest_z = try arena.dupeZ(u8, dest);
+    if (platform.fs.renameReplace(partial_z.ptr, dest_z.ptr) != 0) return error.RenameFailed;
+
+    if (opts.progress_cb) |cb| cb(opts.progress_ctx, size, opts.max_bytes);
+    return .{ .bytes = size, .hops = hop };
+}
+
+const WriteOut = struct {
+    http_status: u16,
+    redirect_url: []const u8,
+};
+
+fn runHop(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    curl_path: []const u8,
+    url: []const u8,
+    is_loopback: bool,
+    partial_path: []const u8,
+    rem_ms: i64,
+    opts: Options,
+    report: *Report,
+) Error!WriteOut {
+    const cap_ms: u64 = @intCast(rem_ms);
+    const argv = try buildCurlArgv(arena, curl_path, url, is_loopback, partial_path, rem_ms, opts);
+    const zargv = try zArgv(arena, argv);
+    var progress_bridge: ProgressBridge = .{
+        .io = io,
+        .dest = partial_path,
+        .max_bytes = opts.max_bytes,
+        .user_ctx = opts.progress_ctx,
+        .cb = opts.progress_cb,
+    };
+
+    const captured = platform.process.capture(
+        zargv,
+        arena,
+        buildCaptureOpts(cap_ms, opts, &progress_bridge),
+    ) catch |err| return mapCaptureError(err);
 
     if (captured.exit_code != 0) {
         report.curl_exit = captured.exit_code;
@@ -288,7 +354,7 @@ const AbortBridge = struct {
     }
 };
 
-const ProgressBridge = struct {
+pub const ProgressBridge = struct {
     io: std.Io,
     dest: []const u8,
     max_bytes: u64,
@@ -306,9 +372,10 @@ const ProgressBridge = struct {
 const testing = std.testing;
 const net = platform.net;
 
-test "validateInitialUrl and validateRedirectTarget enforce https and origin rules" {
+test "validateInitialUrl and validateRedirectTarget enforce https, origin, and traversal rules" {
     try testing.expect(!(try validateInitialUrl("https://downloads.metask-ai.com/metacodes/v1/a.tar.xz")));
     try testing.expect(try validateInitialUrl("http://127.0.0.1:8080/a.tar.xz"));
+    try testing.expectError(error.InvalidUrl, validateInitialUrl("-http://example.com/a"));
     try testing.expectError(error.InsecureUrl, validateInitialUrl("http://downloads.metask-ai.com/a.tar.xz"));
     try testing.expectError(error.UrlHasCredentials, validateInitialUrl("https://u:p@downloads.metask-ai.com/a"));
     try testing.expectError(error.UrlHasCredentials, validateInitialUrl("https://downloads.metask-ai.com/a?x=1"));
@@ -336,7 +403,71 @@ test "validateInitialUrl and validateRedirectTarget enforce https and origin rul
         error.RedirectDisallowed,
         validateRedirectTarget(true, "http://127.0.0.1:123", "http://127.0.0.1:1234/asset"),
     );
+    try testing.expectError(
+        error.RedirectDisallowed,
+        validateRedirectTarget(false, "https://release-assets.githubusercontent.com/sub/", "https://release-assets.githubusercontent.com/sub/../other"),
+    );
+    try testing.expectError(
+        error.RedirectDisallowed,
+        validateRedirectTarget(false, "https://release-assets.githubusercontent.com/sub/", "https://release-assets.githubusercontent.com/sub/%2e%2e/other"),
+    );
+    try testing.expectError(
+        error.RedirectDisallowed,
+        validateRedirectTarget(false, "https://release-assets.githubusercontent.com/sub/", "https://release-assets.githubusercontent.com/sub/.%2e/other"),
+    );
     try testing.expect(try validateRedirectTarget(true, "http://127.0.0.1:1234/", "http://127.0.0.1:1234/asset?tok=1"));
+}
+
+test "curlProtocols keeps https loopback restricted to https" {
+    try testing.expectEqualStrings("=https", curlProtocols("https://downloads.metask-ai.com/a", false));
+    try testing.expectEqualStrings("=https", curlProtocols("https://127.0.0.1:8080/a", true));
+    try testing.expectEqualStrings("=https", curlProtocols("https://localhost:8080/a", true));
+    try testing.expectEqualStrings("=http,https", curlProtocols("http://127.0.0.1:8080/a", true));
+    try testing.expectEqualStrings("=https", curlProtocols("http://example.com/a", false));
+}
+
+test "buildCurlArgv passes -g and -- before url and enforces required tree_stop" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const target_url = "https://127.0.0.1:8443/path/[1]/{2}";
+    const argv = try buildCurlArgv(arena, "curl", target_url, true, "out.partial", 5000, .{
+        .max_bytes = 1024,
+    });
+    try testing.expect(argv.len >= 4);
+    try testing.expectEqualStrings("--", argv[argv.len - 2]);
+    try testing.expectEqualStrings(target_url, argv[argv.len - 1]);
+
+    var has_globoff = false;
+    var proto_value: ?[]const u8 = null;
+    for (argv, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "-g")) has_globoff = true;
+        if (std.mem.eql(u8, arg, "--proto") and i + 1 < argv.len) proto_value = argv[i + 1];
+    }
+    try testing.expect(has_globoff);
+    try testing.expectEqualStrings("=https", proto_value.?);
+
+    const bridge: ProgressBridge = .{
+        .io = testing.io,
+        .dest = "out.partial",
+        .max_bytes = 1024,
+        .user_ctx = null,
+        .cb = null,
+    };
+    const cap_opts = buildCaptureOpts(5000, .{ .max_bytes = 1024 }, &bridge);
+    try testing.expectEqual(platform.process.TreeStop.required, cap_opts.tree_stop);
+}
+
+test "mapCaptureError distinguishes every capture error from CurlUnavailable" {
+    try testing.expectEqual(Error.Aborted, mapCaptureError(error.Aborted));
+    try testing.expectEqual(Error.Timeout, mapCaptureError(error.Timeout));
+    try testing.expectEqual(Error.OutOfMemory, mapCaptureError(error.OutOfMemory));
+    try testing.expectEqual(Error.SpawnFailed, mapCaptureError(error.SpawnFailed));
+    try testing.expectEqual(Error.SpawnFailed, mapCaptureError(error.ChildExecFailed));
+    try testing.expectEqual(Error.SpawnFailed, mapCaptureError(error.ChildChdirFailed));
+    try testing.expectEqual(Error.PipeFailed, mapCaptureError(error.PipeFailed));
+    try testing.expectEqual(Error.ReadError, mapCaptureError(error.ReadError));
 }
 
 test "parseWriteOut parses status and optional redirect url" {
@@ -358,6 +489,9 @@ test "looksLikePage detects HTML fallback documents" {
     try testing.expect(!looksLikePage(""));
 }
 
+const progress_first_chunk = "p" ** (64 * 1024);
+const progress_tail_chunk = "0123456789abcdef";
+
 const TestServer = struct {
     listener: net.Listener,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -365,14 +499,31 @@ const TestServer = struct {
     requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     redirect_location: []const u8 = "",
     payload: []const u8 = "hello-curl-download",
+    progress_mu: platform.sync.Mutex = .{},
+    progress_cond: platform.sync.Condition = .{},
+    progress_seen: bool = false,
 
     fn start(self: *TestServer) !void {
         self.listener = try net.listenLoopback(0, 16);
         self.thread = try platform.thread.spawn(.waiter, serve, .{self});
     }
 
+    fn markProgressSeen(self: *TestServer) void {
+        self.progress_mu.lock();
+        self.progress_seen = true;
+        self.progress_cond.broadcast();
+        self.progress_mu.unlock();
+    }
+
+    fn resetProgressGate(self: *TestServer) void {
+        self.progress_mu.lock();
+        self.progress_seen = false;
+        self.progress_mu.unlock();
+    }
+
     fn deinit(self: *TestServer) void {
         self.stop.store(true, .release);
+        self.markProgressSeen();
         if (net.connectLoopback(self.listener.port)) |s| {
             net.closeSocket(s);
         } else |_| {}
@@ -402,15 +553,23 @@ const TestServer = struct {
                 const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.payload.len}) catch return;
                 sendAll(conn, hdr);
                 sendAll(conn, self.payload);
+            } else if (std.mem.eql(u8, path, "/chunked-progress")) {
+                const total = progress_first_chunk.len + progress_tail_chunk.len;
+                const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{total}) catch return;
+                sendAll(conn, hdr);
+                sendAll(conn, progress_first_chunk);
+                self.progress_mu.lock();
+                if (!self.progress_seen and !self.stop.load(.acquire)) {
+                    _ = self.progress_cond.timedWait(&self.progress_mu, 5 * std.time.ns_per_s);
+                }
+                self.progress_mu.unlock();
+                sendAll(conn, progress_tail_chunk);
             } else if (std.mem.eql(u8, path, "/html")) {
                 const body = "<!DOCTYPE html><html><body>not found</body></html>";
                 const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch return;
                 sendAll(conn, hdr);
                 sendAll(conn, body);
             } else if (std.mem.eql(u8, path, "/redir-ok")) {
-                const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/ok?sig=test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{self.listener.port}) catch return;
-                sendAll(conn, hdr);
-            } else if (std.mem.eql(u8, path, "/redir-bad")) {
                 const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/ok?sig=test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{self.listener.port}) catch return;
                 sendAll(conn, hdr);
             } else if (std.mem.eql(u8, path, "/redir-loop")) {
@@ -452,9 +611,13 @@ fn sha256Hex(bytes: []const u8) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-test "downloadToFile handles digest, html fallback, redirects, limits, abort, and budget" {
+fn requireCurl() !void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (platform.exe_lookup.lookup(if (is_windows) "curl.exe" else "curl", &path_buf) == null) return error.SkipZigTest;
+}
+
+test "downloadToFile handles digest, html fallback, redirects, limits, brackets, spawn error, and abort" {
+    try requireCurl();
 
     var srv: TestServer = .{ .listener = undefined };
     try srv.start();
@@ -473,91 +636,129 @@ test "downloadToFile handles digest, html fallback, redirects, limits, abort, an
     const expected_hex = sha256Hex(srv.payload);
     const origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/", .{srv.listener.port});
 
-    const ProgressCounter = struct {
-        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-        last_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        fn onProgress(ctx: ?*const anyopaque, received: u64, _: u64) void {
-            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
-            _ = self.calls.fetchAdd(1, .monotonic);
-            self.last_bytes.store(received, .monotonic);
-        }
-    };
-
     {
-        var pc: ProgressCounter = .{};
         var report: Report = .{};
         const dest = try std.fs.path.join(arena, &.{ root, "ok.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
         const url = try std.fmt.allocPrint(arena, "{s}ok", .{origin});
         const res = try downloadToFile(arena, testing.io, url, dest, .{
             .max_bytes = 1024,
             .expected_sha256 = &expected_hex,
-            .progress_ctx = @ptrCast(&pc),
-            .progress_cb = ProgressCounter.onProgress,
         }, &report);
         try testing.expectEqual(@as(u64, srv.payload.len), res.bytes);
         try testing.expectEqual(@as(u8, 1), res.hops);
         try testing.expectEqual(@as(u16, 200), report.http_status);
-        try testing.expect(pc.calls.load(.monotonic) >= 1);
-        try testing.expectEqual(@as(u64, srv.payload.len), pc.last_bytes.load(.monotonic));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
+        try testing.expectEqualStrings(srv.payload, try std.Io.Dir.cwd().readFileAlloc(testing.io, dest, arena, .limited(1024)));
+    }
+
+    {
+        var report: Report = .{};
+        const dest = try std.fs.path.join(arena, &.{ root, "brackets.bin" });
+        const url = try std.fmt.allocPrint(arena, "{s}ok/[1]", .{origin});
+        const res = try downloadToFile(arena, testing.io, url, dest, .{
+            .max_bytes = 1024,
+            .expected_sha256 = &expected_hex,
+        }, &report);
+        try testing.expectEqual(@as(u64, srv.payload.len), res.bytes);
+    }
+
+    {
+        var report: Report = .{};
+        const dest = try std.fs.path.join(arena, &.{ root, "missing-curl.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
+        const url = try std.fmt.allocPrint(arena, "{s}ok", .{origin});
+        const missing_curl = try std.fs.path.join(arena, &.{ root, "no-such-curl" });
+        try testing.expectError(error.SpawnFailed, downloadToFile(arena, testing.io, url, dest, .{
+            .curl = missing_curl,
+            .max_bytes = 1024,
+        }, &report));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
     }
 
     {
         var report: Report = .{};
         const dest = try std.fs.path.join(arena, &.{ root, "bad-sum.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
         const url = try std.fmt.allocPrint(arena, "{s}ok", .{origin});
         try testing.expectError(error.DigestMismatch, downloadToFile(arena, testing.io, url, dest, .{
             .max_bytes = 1024,
             .expected_sha256 = "0" ** 64,
         }, &report));
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
+    }
+
+    {
+        var report: Report = .{};
+        const dest = try std.fs.path.join(arena, &.{ root, "existing.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = dest, .data = "previous-good" });
+        const url = try std.fmt.allocPrint(arena, "{s}ok", .{origin});
+        try testing.expectError(error.DigestMismatch, downloadToFile(arena, testing.io, url, dest, .{
+            .max_bytes = 1024,
+            .expected_sha256 = "0" ** 64,
+        }, &report));
+        try testing.expectEqualStrings("previous-good", try std.Io.Dir.cwd().readFileAlloc(testing.io, dest, arena, .limited(64)));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
     }
 
     {
         var report: Report = .{};
         const dest = try std.fs.path.join(arena, &.{ root, "html.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
         const url = try std.fmt.allocPrint(arena, "{s}html", .{origin});
         try testing.expectError(error.MissingOnMirror, downloadToFile(arena, testing.io, url, dest, .{
             .max_bytes = 1024,
             .expected_sha256 = &expected_hex,
         }, &report));
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
     }
 
     {
         var report: Report = .{};
         const dest = try std.fs.path.join(arena, &.{ root, "too-large.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
         const url = try std.fmt.allocPrint(arena, "{s}ok", .{origin});
         try testing.expectError(error.TooLarge, downloadToFile(arena, testing.io, url, dest, .{
             .max_bytes = 4,
         }, &report));
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
     }
 
     {
         var report: Report = .{};
         const dest = try std.fs.path.join(arena, &.{ root, "missing.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
         const url = try std.fmt.allocPrint(arena, "{s}missing", .{origin});
         try testing.expectError(error.HttpStatus, downloadToFile(arena, testing.io, url, dest, .{
             .max_bytes = 1024,
         }, &report));
         try testing.expectEqual(@as(u16, 404), report.http_status);
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
     }
 
     {
         var report: Report = .{};
         const dest = try std.fs.path.join(arena, &.{ root, "redir-denied.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
         const url = try std.fmt.allocPrint(arena, "{s}redir-ok", .{origin});
         try testing.expectError(error.RedirectDisallowed, downloadToFile(arena, testing.io, url, dest, .{
             .max_bytes = 1024,
         }, &report));
         try testing.expectEqual(@as(u16, 302), report.http_status);
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
     }
 
     {
         var report: Report = .{};
         const dest = try std.fs.path.join(arena, &.{ root, "redir-ok.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
         const url = try std.fmt.allocPrint(arena, "{s}redir-ok", .{origin});
         const res = try downloadToFile(arena, testing.io, url, dest, .{
             .max_bytes = 1024,
@@ -566,11 +767,13 @@ test "downloadToFile handles digest, html fallback, redirects, limits, abort, an
         }, &report);
         try testing.expectEqual(@as(u64, srv.payload.len), res.bytes);
         try testing.expectEqual(@as(u8, 2), res.hops);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
     }
 
     {
         var report: Report = .{};
         const dest = try std.fs.path.join(arena, &.{ root, "redir-loop.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
         const url = try std.fmt.allocPrint(arena, "{s}redir-loop", .{origin});
         try testing.expectError(error.RedirectDisallowed, downloadToFile(arena, testing.io, url, dest, .{
             .max_bytes = 1024,
@@ -578,18 +781,21 @@ test "downloadToFile handles digest, html fallback, redirects, limits, abort, an
         }, &report));
         try testing.expectEqual(@as(u8, 2), report.hops);
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
     }
 
     {
         srv.redirect_location = "https://other.example/file";
         var report: Report = .{};
         const dest = try std.fs.path.join(arena, &.{ root, "redir-other.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
         const url = try std.fmt.allocPrint(arena, "{s}redir-custom", .{origin});
         try testing.expectError(error.RedirectDisallowed, downloadToFile(arena, testing.io, url, dest, .{
             .max_bytes = 1024,
             .allowed_redirect_prefix = origin,
         }, &report));
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
     }
 
     {
@@ -607,6 +813,7 @@ test "downloadToFile handles digest, html fallback, redirects, limits, abort, an
 
         var report: Report = .{};
         const dest = try std.fs.path.join(arena, &.{ root, "aborted.bin" });
+        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
         const url = try std.fmt.allocPrint(arena, "{s}slow", .{origin});
         const started = time.nowMs();
         try testing.expectError(error.Aborted, downloadToFile(arena, testing.io, url, dest, .{
@@ -616,22 +823,94 @@ test "downloadToFile handles digest, html fallback, redirects, limits, abort, an
         }, &report));
         try testing.expect(time.nowMs() - started < 3_000);
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
     }
+}
 
-    {
-        var pc: ProgressCounter = .{};
-        var report: Report = .{};
-        const dest = try std.fs.path.join(arena, &.{ root, "timeout.bin" });
-        const url = try std.fmt.allocPrint(arena, "{s}slow", .{origin});
-        const started = time.nowMs();
-        try testing.expectError(error.Timeout, downloadToFile(arena, testing.io, url, dest, .{
-            .max_bytes = 2048,
-            .timeout_ms = 600,
-            .progress_ctx = @ptrCast(&pc),
-            .progress_cb = ProgressCounter.onProgress,
-        }, &report));
-        try testing.expect(time.nowMs() - started < 4_000);
-        try testing.expect(pc.calls.load(.monotonic) >= 1);
-        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
-    }
+test "downloadToFile reports progress deterministically from partial file ticks" {
+    try requireCurl();
+
+    var srv: TestServer = .{ .listener = undefined };
+    try srv.start();
+    defer srv.deinit();
+    srv.resetProgressGate();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const full_payload = progress_first_chunk ++ progress_tail_chunk;
+    const expected_hex = sha256Hex(full_payload);
+    const origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/", .{srv.listener.port});
+
+    const ProgressState = struct {
+        srv: *TestServer,
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        mid_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        fn onProgress(ctx: ?*const anyopaque, received: u64, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            if (received >= progress_first_chunk.len) {
+                self.mid_bytes.store(received, .monotonic);
+                self.srv.markProgressSeen();
+            }
+        }
+    };
+
+    var ps: ProgressState = .{ .srv = &srv };
+    var report: Report = .{};
+    const dest = try std.fs.path.join(arena, &.{ root, "chunked.bin" });
+    const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
+    const url = try std.fmt.allocPrint(arena, "{s}chunked-progress", .{origin});
+
+    const res = try downloadToFile(arena, testing.io, url, dest, .{
+        .max_bytes = full_payload.len,
+        .expected_sha256 = &expected_hex,
+        .timeout_ms = 5_000,
+        .progress_ctx = @ptrCast(&ps),
+        .progress_cb = ProgressState.onProgress,
+    }, &report);
+
+    try testing.expectEqual(@as(u64, full_payload.len), res.bytes);
+    try testing.expect(ps.calls.load(.monotonic) >= 1);
+    try testing.expect(ps.mid_bytes.load(.monotonic) >= progress_first_chunk.len);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
+}
+
+test "downloadToFile enforces wall-clock timeout and removes partial" {
+    try requireCurl();
+
+    var srv: TestServer = .{ .listener = undefined };
+    try srv.start();
+    defer srv.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/", .{srv.listener.port});
+    var report: Report = .{};
+    const dest = try std.fs.path.join(arena, &.{ root, "timeout.bin" });
+    const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{dest});
+    const url = try std.fmt.allocPrint(arena, "{s}slow", .{origin});
+    const started = time.nowMs();
+    try testing.expectError(error.Timeout, downloadToFile(arena, testing.io, url, dest, .{
+        .max_bytes = 2048,
+        .timeout_ms = 600,
+    }, &report));
+    try testing.expect(time.nowMs() - started < 4_000);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
 }
