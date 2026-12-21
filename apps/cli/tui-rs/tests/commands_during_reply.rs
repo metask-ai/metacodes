@@ -519,6 +519,11 @@ fn an_unregistered_command_typed_during_a_reply_is_handed_to_the_run_like_text()
     send(&mut d, "/clera");
     assert!(texts(&d, CellKind::WarnMark).is_empty());
     assert_eq!(queued(&d), vec!["/clera"]);
+    assert!(d.kernel.submitted.is_empty());
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::CONTROL,
+    )));
     assert_eq!(d.kernel.submitted, vec![(1, "/clera".to_string())]);
     send(&mut d, "/status now");
     assert_eq!(
@@ -534,6 +539,10 @@ fn a_slash_command_is_never_sent_to_the_model() {
     let mut d = replying(REPLY);
     d.kernel.compact_report = Some(CompactReport::default());
     send(&mut d, "look at the tests");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::CONTROL,
+    )));
     send(&mut d, "/compact");
     send(&mut d, "then tidy up");
     send(&mut d, "/permissions");

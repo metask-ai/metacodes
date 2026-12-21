@@ -417,7 +417,10 @@ fn isDisallowedCodepoint(cp: u21) bool {
         0x034F,
         0x061C,
         0x180E,
-        0x200B...0x200F,
+        0x200B,
+        0x200C,
+        0x200E,
+        0x200F,
         0x202A...0x202E,
         0x2060...0x206F,
         0xFE00...0xFE0F,
@@ -425,6 +428,7 @@ fn isDisallowedCodepoint(cp: u21) bool {
         0xFFF9...0xFFFB,
         0xFFFD,
         0x1BCA0...0x1BCA3,
+        0xE0000...0xE007F,
         0xE0100...0xE01EF,
         => true,
         else => false,
@@ -482,16 +486,12 @@ fn stripEscapeSequences(allocator: std.mem.Allocator, repaired: []const u8) erro
             }
             const b = repaired[next_i];
             switch (b) {
-                ']' => {
+                ']', 'P', 'X', '^', '_' => {
                     i = consumeStString(repaired, next_i + 1, true);
                     continue;
                 },
                 '[' => {
                     i = consumeCsi(repaired, next_i + 1);
-                    continue;
-                },
-                'P', 'X', '^', '_' => {
-                    i = consumeStString(repaired, next_i + 1, false);
                     continue;
                 },
                 else => {
@@ -515,16 +515,12 @@ fn stripEscapeSequences(allocator: std.mem.Allocator, repaired: []const u8) erro
             }
         }
         switch (step.cp) {
-            0x009D => {
+            0x0090, 0x0098, 0x009D, 0x009E, 0x009F => {
                 i = consumeStString(repaired, i + step.len, true);
                 continue;
             },
             0x009B => {
                 i = consumeCsi(repaired, i + step.len);
-                continue;
-            },
-            0x0090, 0x0098, 0x009E, 0x009F => {
-                i = consumeStString(repaired, i + step.len, false);
                 continue;
             },
             else => {
@@ -916,8 +912,8 @@ test "T2: stripTerminalUnsafe matches shared terminal_title_sanitize_vectors.jso
 
     var parsed = try std.json.parseFromSlice(std.json.Value, a, raw.items, .{});
     defer parsed.deinit();
-    const cases = parsed.value.object.get("cases").?.array.items;
-    try testing.expect(cases.len >= 20);
+    const cases = parsed.value.array.items;
+    try testing.expect(cases.len >= 24);
 
     for (cases) |item| {
         const obj = item.object;
@@ -927,6 +923,10 @@ test "T2: stripTerminalUnsafe matches shared terminal_title_sanitize_vectors.jso
         defer a.free(actual);
         try testing.expectEqualStrings(expected, actual);
     }
+
+    const fffd = try stripTerminalUnsafe(a, "ok\u{FFFD}title\u{FFFD}");
+    defer a.free(fffd);
+    try testing.expectEqualStrings("oktitle", fffd);
 
     const malformed = [_]u8{ 'o', 'k', 0xff, 0xfe, 't', 'e', 's', 't' };
     const cleaned_malformed = try stripTerminalUnsafe(a, &malformed);

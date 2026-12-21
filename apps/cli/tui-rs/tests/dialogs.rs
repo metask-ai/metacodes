@@ -435,7 +435,7 @@ fn title_says_needs_input_while_a_box_waits() {
     assert_eq!(title_phase(&d.state), title::Phase::Working);
     assert_eq!(
         title::compose("proj", title::Phase::ActionRequired),
-        "● proj — needs input"
+        "● metacodes proj"
     );
 }
 

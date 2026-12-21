@@ -371,6 +371,17 @@ fn up_and_down_walk_wrapped_double_width_rows_before_the_history() {
     assert_eq!(d.state.composer.cursor_row(10), (1, 2));
     d.event(key(KeyCode::Up));
     assert_eq!(d.state.composer.text(), wide);
+    assert!(d.state.history_browsing);
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), "two");
+
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), wide);
+    assert_eq!(d.state.composer.cursor_row(10), (1, 2));
+    d.event(key(KeyCode::Left));
+    assert!(!d.state.history_browsing);
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), wide);
     assert_eq!(d.state.composer.cursor_row(10), (0, 2));
     assert_eq!(d.state.composer.cursor(), "你好世界".len());
     d.event(key(KeyCode::Down));
@@ -378,6 +389,81 @@ fn up_and_down_walk_wrapped_double_width_rows_before_the_history() {
     assert_eq!(d.state.composer.cursor_row(10), (1, 2));
     d.event(key(KeyCode::Down));
     assert_eq!(d.state.composer.text(), "two");
+    assert!(d.state.history_browsing);
+}
+
+#[test]
+fn failed_question_then_model_switch_recalls_model_then_question_without_menu_hijack() {
+    let mut d = Driver::new("", 40, 24, Path::new("/work/project"));
+    let question = "请输出1000字的美国现代文学的讲解";
+    type_and_submit(&mut d, question);
+    d.event(Event::Kernel(KernelMsg::Event(
+        metacodes_tui::kernel::CoreEvent::ModelError(metacodes_tui::kernel::event::ModelError {
+            category: "invalid_request".into(),
+            code: Some("model_deprecated".into()),
+            message: "当前模型（DeepSeek-V4.1-Flash-1017）已下线".into(),
+            retry_after_ms: None,
+            retry: None,
+            http_status: Some(400),
+            request_id: None,
+            attempts: None,
+        }),
+    )));
+    let mut end = RunEnd::new(RunOutcome::Failed, Some("model offline".into()));
+    end.stop = Some(metacodes_tui::kernel::StopReason::ApiError);
+    d.event(Event::Kernel(KernelMsg::RunEnded(end)));
+    assert!(!d.state.is_generating());
+
+    type_and_submit(&mut d, "/model");
+    assert!(d.state.picker.is_some());
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.picker.is_none());
+
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), "/model");
+    assert!(d.state.slash_menu().is_empty());
+
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), question);
+
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), "/model");
+    assert!(d.state.slash_menu().is_empty());
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), "");
+
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), "/model");
+    assert!(d.state.slash_menu().is_empty());
+    d.event(key(KeyCode::Backspace));
+    assert_eq!(d.state.composer.text(), "/mode");
+    assert!(!d.state.slash_menu().is_empty());
+}
+
+#[test]
+fn up_up_up_down_across_wrapped_chinese_and_slash_commands_lands_on_second_question() {
+    let mut d = Driver::new("", 20, 24, Path::new("/work/project"));
+    let q1 = "第一个比较长的中文问题会在窄终端里折成好几行";
+    let q2 = "第二个比较长的中文问题也会在窄终端里折成好几行";
+    let q3 = "/model";
+    d.state.history = vec![q1.to_string(), q2.to_string(), q3.to_string()];
+
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), q3);
+    assert!(d.state.slash_menu().is_empty());
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), q2);
+    assert!(d.state.composer.cursor_row(18).1 >= 2);
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), q1);
+    assert!(d.state.composer.cursor_row(18).1 >= 2);
+
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), q2);
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), q3);
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), "");
 }
 
 #[test]
@@ -385,23 +471,17 @@ fn messages_typed_during_a_reply_queue_and_run_after_it() {
     let mut d = driver("user q\nassistant a\n");
     d.advance(2);
     let fx = type_and_submit(&mut d, "next one");
-    assert_eq!(
-        fx,
-        vec![
-            Effect::SubmitInput {
-                local: 1,
-                text: "next one".into()
-            },
-            Effect::Redraw
-        ]
-    );
+    assert_eq!(fx, vec![Effect::Redraw]);
     let queued: Vec<&str> = d.state.queued.iter().map(|q| q.text.as_str()).collect();
     assert_eq!(queued, vec!["next one"]);
+    assert!(!d.state.queued[0].sent);
+    assert_eq!(d.state.history.last().map(String::as_str), Some("next one"));
     let lines: Vec<String> = view::activity_lines(&d.state, 80)
         .iter()
         .map(|l| l.to_string())
         .collect();
-    assert_eq!(lines[1], " ⏳ next one");
+    assert_eq!(lines[1], " ❯ next one");
+    assert_eq!(lines[2], "   └ Queued · ctrl+enter to send now");
     d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::new(
         RunOutcome::Completed,
         None,
@@ -409,6 +489,173 @@ fn messages_typed_during_a_reply_queue_and_run_after_it() {
     assert!(d.state.queued.is_empty());
     assert_eq!(last(&d), (CellKind::User, "next one".into()));
     assert_eq!(d.kernel.inputs.last().map(String::as_str), Some("next one"));
+}
+
+#[test]
+fn ctrl_enter_and_tab_fallback_steer_queued_messages_and_respect_barriers() {
+    let ctrl_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    let mut d = driver("user q\nassistant a\nadopt\nassistant b\nend\n");
+    d.advance(2);
+
+    d.event(ctrl_enter.clone());
+    assert_eq!(d.state.composer.text(), "");
+
+    d.event(Event::Paste("draft".into()));
+    d.event(ctrl_enter.clone());
+    assert_eq!(d.state.composer.text(), "draft\n");
+    assert!(d.state.queued.is_empty());
+    d.state.set_draft("");
+
+    type_and_submit(&mut d, "first follow up");
+    type_and_submit(&mut d, "second follow up");
+    assert_eq!(d.state.queued.len(), 2);
+    assert!(d.state.queued.iter().all(|q| !q.sent));
+    assert!(d.kernel.submitted.is_empty());
+    let lines: Vec<String> = view::activity_lines(&d.state, 80)
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    assert_eq!(lines[1], " ❯ first follow up");
+    assert_eq!(lines[2], "   └ Queued · ctrl+enter to send now");
+    assert_eq!(lines[3], " ❯ second follow up");
+    assert_eq!(lines[4], "   └ Queued");
+
+    d.event(ctrl_enter.clone());
+    assert!(d.state.queued[0].sent);
+    assert!(!d.state.queued[1].sent);
+    assert_eq!(d.kernel.submitted, vec![(1, "first follow up".to_string())]);
+    let lines: Vec<String> = view::activity_lines(&d.state, 80)
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    assert_eq!(lines[1], " ❯ first follow up");
+    assert_eq!(lines[2], "   └ Sending next turn…");
+    assert_eq!(lines[3], " ❯ second follow up");
+    assert_eq!(lines[4], "   └ Queued · ctrl+enter to send now");
+
+    let narrow: Vec<String> = view::activity_lines(&d.state, 20)
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    assert!(
+        narrow
+            .iter()
+            .all(|l| unicode_width::UnicodeWidthStr::width(l.as_str()) <= 20)
+    );
+
+    d.event(ctrl_enter.clone());
+    assert!(d.state.queued.iter().all(|q| q.sent));
+    assert_eq!(
+        d.kernel.submitted,
+        vec![
+            (1, "first follow up".to_string()),
+            (2, "second follow up".to_string()),
+        ]
+    );
+
+    d.advance(1);
+    assert!(d.state.queued.is_empty());
+    assert_eq!(last(&d), (CellKind::User, "second follow up".into()));
+    assert_eq!(
+        d.state.history,
+        vec![
+            "q".to_string(),
+            "first follow up".to_string(),
+            "second follow up".to_string(),
+        ]
+    );
+
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.advance(2);
+    d.state.ctrl_enter_works = false;
+    type_and_submit(&mut d, "via tab");
+    type_and_submit(&mut d, "via ctrl enter anyway");
+    let lines: Vec<String> = view::activity_lines(&d.state, 80)
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    assert_eq!(lines[1], " ❯ via tab");
+    assert_eq!(lines[2], "   └ Queued · tab to send now");
+    assert_eq!(lines[3], " ❯ via ctrl enter anyway");
+    assert_eq!(lines[4], "   └ Queued");
+    d.event(key(KeyCode::Tab));
+    assert!(d.state.queued[0].sent);
+    assert!(!d.state.queued[1].sent);
+    assert_eq!(d.kernel.submitted, vec![(1, "via tab".to_string())]);
+    d.event(ctrl_enter.clone());
+    assert!(d.state.queued[1].sent);
+    assert_eq!(
+        d.kernel.submitted,
+        vec![
+            (1, "via tab".to_string()),
+            (2, "via ctrl enter anyway".to_string()),
+        ]
+    );
+
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.advance(2);
+    type_and_submit(&mut d, "a");
+    type_and_submit(&mut d, "b");
+    d.advance(1);
+    assert!(d.state.queued.is_empty());
+    assert_eq!(d.kernel.inputs.last().map(String::as_str), Some("a\n\nb"));
+    assert_eq!(
+        d.state.history,
+        vec!["q".to_string(), "a".to_string(), "b".to_string()]
+    );
+
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.advance(2);
+    type_and_submit(&mut d, "/compact");
+    type_and_submit(&mut d, "after compact");
+    let lines: Vec<String> = view::activity_lines(&d.state, 80)
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    assert!(lines.contains(&" ⏳ /compact".to_string()), "{lines:#?}");
+    assert!(
+        lines.contains(&" ❯ after compact".to_string()),
+        "{lines:#?}"
+    );
+    assert!(lines.contains(&"   └ Queued".to_string()), "{lines:#?}");
+    assert!(
+        !lines.iter().any(|l| l.contains("to send now")),
+        "{lines:#?}"
+    );
+    d.event(ctrl_enter);
+    assert_eq!(d.state.composer.text(), "");
+    assert!(d.kernel.submitted.is_empty());
+}
+
+#[test]
+fn replay_seeds_history_only_when_empty() {
+    use metacodes_tui::kernel::event::SavedBlock;
+    use metacodes_tui::kernel::event::SavedMessage;
+
+    let msg = |index: usize, role: &str, text: &str| SavedMessage {
+        index,
+        role: role.into(),
+        origin: "participant".into(),
+        blocks: vec![SavedBlock {
+            kind: "text".into(),
+            text: text.into(),
+            ..SavedBlock::default()
+        }],
+    };
+    let saved = vec![
+        msg(0, "user", "resumed first"),
+        msg(1, "assistant", "ok"),
+        msg(2, "user", "resumed second"),
+    ];
+
+    let mut fresh = driver("");
+    metacodes_tui::app::replay(&mut fresh.state, &saved);
+    assert_eq!(fresh.state.history, vec!["resumed first", "resumed second"]);
+
+    let mut existing = driver("");
+    existing.state.history = vec!["existing entry".into()];
+    metacodes_tui::app::replay(&mut existing.state, &saved);
+    assert_eq!(existing.state.history, vec!["existing entry"]);
 }
 
 fn footer_left(d: &Driver) -> String {

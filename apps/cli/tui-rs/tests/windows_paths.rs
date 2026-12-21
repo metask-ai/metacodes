@@ -850,15 +850,61 @@ fn the_last_component_is_split_on_each_platforms_separators() {
 #[test]
 fn the_title_names_the_directory_on_either_platform() {
     use metacodes_tui::term::title::dir_label_in;
+    use metacodes_tui::term::title::dir_label_with_home_in;
     let windows = PathStyle::new(true);
     assert_eq!(dir_label_in(r"C:\Users\me\proj", windows), "proj");
     assert_eq!(dir_label_in(r"C:\Users\me\proj\", windows), "proj");
     assert_eq!(dir_label_in(r"C:\", windows), r"C:\");
     assert_eq!(dir_label_in("", windows), "metacodes");
+    assert_eq!(
+        dir_label_with_home_in(r"C:\Profiles\me", Some(r"C:\Profiles\me"), windows),
+        "~"
+    );
+    assert_eq!(
+        dir_label_with_home_in(r"c:\profiles\me\", Some(r"C:\Profiles\ME"), windows),
+        "~"
+    );
+    assert_eq!(
+        dir_label_with_home_in(r"C:/Profiles/me/", Some(r"c:\profiles\me\"), windows),
+        "~"
+    );
+    assert_eq!(
+        dir_label_with_home_in(r"C:\Profiles\me\proj", Some(r"C:\Profiles\me"), windows),
+        "proj"
+    );
+    assert_eq!(
+        dir_label_with_home_in(r"C:\Profiles\me2", Some(r"C:\Profiles\me"), windows),
+        "me2"
+    );
+    assert_eq!(
+        dir_label_with_home_in(r"C:\", Some(r"C:\Profiles\me"), windows),
+        r"C:\"
+    );
     let posix = PathStyle::new(false);
     assert_eq!(dir_label_in("/home/u/proj/", posix), "proj");
     assert_eq!(dir_label_in("/", posix), "/");
     assert_eq!(dir_label_in(r"/home/u/odd\dir", posix), r"odd\dir");
+    assert_eq!(
+        dir_label_with_home_in("/home/u", Some("/home/u"), posix),
+        "~"
+    );
+    assert_eq!(
+        dir_label_with_home_in("/home/u/", Some("/home/u"), posix),
+        "~"
+    );
+    assert_eq!(
+        dir_label_with_home_in("/home/u", Some("/home/u/"), posix),
+        "~"
+    );
+    assert_eq!(
+        dir_label_with_home_in("/home/U", Some("/home/u"), posix),
+        "U"
+    );
+    assert_eq!(
+        dir_label_with_home_in("/home/u/proj", Some("/home/u"), posix),
+        "proj"
+    );
+    assert_eq!(dir_label_with_home_in("/", Some("/home/u"), posix), "/");
 }
 
 #[test]

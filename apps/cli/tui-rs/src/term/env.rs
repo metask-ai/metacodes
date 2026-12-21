@@ -130,6 +130,13 @@ impl TerminalEnv {
         (kitty && !self.inside_tmux()) || self.hosted_by_windows_terminal()
     }
 
+    pub fn ctrl_enter_distinct(&self, kitty: bool) -> bool {
+        (kitty && !self.inside_tmux())
+            || (self.windows
+                && !self.ssh
+                && self.term_program.as_deref() != Some(VSCODE_TERM_PROGRAM))
+    }
+
     pub fn hosted_by_windows_terminal(&self) -> bool {
         self.windows
             && self.windows_terminal
@@ -277,5 +284,38 @@ mod tests {
             };
             assert_eq!(local.link_host(), None, "windows={windows}");
         }
+    }
+
+    #[test]
+    fn ctrl_enter_distinct_follows_kitty_tmux_and_windows_console() {
+        let plain = TerminalEnv::default();
+        assert!(plain.ctrl_enter_distinct(true));
+        assert!(!plain.ctrl_enter_distinct(false));
+
+        let in_tmux = TerminalEnv {
+            tmux: true,
+            ..TerminalEnv::default()
+        };
+        assert!(!in_tmux.ctrl_enter_distinct(true));
+
+        let win = TerminalEnv {
+            windows: true,
+            ..TerminalEnv::default()
+        };
+        assert!(win.ctrl_enter_distinct(false));
+
+        let win_ssh = TerminalEnv {
+            windows: true,
+            ssh: true,
+            ..TerminalEnv::default()
+        };
+        assert!(!win_ssh.ctrl_enter_distinct(false));
+
+        let win_vscode = TerminalEnv {
+            windows: true,
+            term_program: Some("vscode".into()),
+            ..TerminalEnv::default()
+        };
+        assert!(!win_vscode.ctrl_enter_distinct(false));
     }
 }

@@ -193,6 +193,107 @@ fn esc_closes_the_picker_without_resuming() {
 }
 
 #[test]
+fn terminal_title_shares_the_picker_title_and_refreshes_only_when_needed() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::calls;
+    use metacodes_tui::app::sessions;
+    use metacodes_tui::term::title;
+
+    let entry = sessions::SessionEntry {
+        session_id: FIRST.into(),
+        title: "  美国现代海军装备更新计划\n\x1b]0;pwn\x07\u{202E}第二行  ".into(),
+        model: "m1".into(),
+        message_count: 4,
+        last_modified_ns: 0,
+    };
+    let picker_title = sessions::title(&entry);
+    let tab_title = sessions::session_title(&entry).unwrap();
+    assert_eq!(picker_title, tab_title);
+    assert_eq!(tab_title, "美国现代海军装备更新计划 第二行");
+    assert_eq!(
+        title::compose_for_sanitized("~", Some(&tab_title), title::Phase::ActionRequired),
+        "● 美国现代海军装备更新计划 第二行 · metacodes"
+    );
+
+    let empty = sessions::SessionEntry {
+        title: "   \x1b]0;only\x07   ".into(),
+        ..entry.clone()
+    };
+    assert_eq!(sessions::session_title(&empty), None);
+    assert_eq!(sessions::title(&empty), sessions::NO_TITLE);
+
+    let list_calls = |d: &Driver| {
+        d.kernel
+            .calls
+            .iter()
+            .filter(|c| matches!(c, Call::ListSessions))
+            .count()
+    };
+
+    let mut d =
+        with_two_sessions("await-input\nassistant ok\nend\nawait-input\nassistant ok2\nend\n");
+    assert_eq!(d.state.session_title, None);
+    send(&mut d, "/resume");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.state.session_title.as_deref(), Some("fix the build"));
+    let after_resume = list_calls(&d);
+
+    let finished = calls::finish_run(&mut d.kernel).unwrap();
+    d.event(finished);
+    assert_eq!(list_calls(&d), after_resume);
+
+    send(&mut d, "turn with cached title");
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    assert_eq!(list_calls(&d), after_resume);
+    assert_eq!(d.state.session_title.as_deref(), Some("fix the build"));
+
+    d.kernel.resume_id = Some(FIRST.into());
+    d.kernel.sessions_json = Some(listing("renamed title"));
+    let refresh = calls::perform(
+        &mut d.kernel,
+        calls::Ask::SessionTitle {
+            epoch: d.state.session_epoch,
+            id: None,
+        },
+    );
+    d.event(refresh);
+    assert_eq!(d.state.session_title.as_deref(), Some("renamed title"));
+    let after_rename = list_calls(&d);
+
+    send(&mut d, "/clear");
+    assert_eq!(d.state.session_title, None);
+    assert_eq!(list_calls(&d), after_rename);
+
+    d.kernel.sessions_json = Some(listing("first prompt title"));
+    let fx = metacodes_tui::app::dispatch(
+        &mut d.state,
+        Event::Kernel(metacodes_tui::kernel::KernelMsg::RunEnded(
+            metacodes_tui::kernel::RunEnd {
+                outcome: metacodes_tui::kernel::RunOutcome::Completed,
+                error: None,
+                stop: None,
+                turns: 1,
+                tool_calls: 0,
+            },
+        )),
+        std::time::Instant::now(),
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::Kernel(calls::Ask::SessionTitle { id: None, .. })))
+    );
+    for effect in fx {
+        if let Effect::Kernel(ask) = effect {
+            let ev = calls::perform(&mut d.kernel, ask);
+            d.event(ev);
+        }
+    }
+    assert_eq!(d.state.session_title.as_deref(), Some("first prompt title"));
+    assert_eq!(list_calls(&d), after_rename + 1);
+}
+
+#[test]
 fn an_empty_list_says_there_is_nothing_to_resume_and_enter_does_nothing() {
     let mut d = driver("");
     d.kernel.sessions_json = Some(r#"{"project_dir":"/p","sessions":[]}"#.into());
@@ -214,10 +315,9 @@ fn control_characters_in_a_title_are_replaced_before_they_reach_the_screen() {
     send(&mut d, "/resume");
     let rows = d.rows();
     let row = row_with(&rows, "build");
-    assert!(
-        row.contains("fix\u{FFFD}[2J the\u{FFFD} build now"),
-        "{row:?}"
-    );
+    assert!(row.contains("fix the build now"), "{row:?}");
+    assert!(!row.contains("[2J"), "{row:?}");
+    assert!(!row.contains('\u{FFFD}'), "{row:?}");
     let shown = metacodes_tui::view::overlay_lines(&d.state, 80).expect("picker");
     for line in shown {
         for span in line.spans {

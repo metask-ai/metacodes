@@ -29,6 +29,7 @@ ELF_STB_GLOBAL = 1
 ELF_STB_WEAK = 2
 ELF_STV_DEFAULT = 0
 ELF_STV_HIDDEN = 2
+ELF_STV_PROTECTED = 3
 
 
 def _read_c_string(buf: bytes, start: int) -> str:
@@ -112,7 +113,7 @@ def _hide_elf_object(buf: bytearray, base: int, size: int, hidden_names: set[str
             bind = st_info >> 4
             if bind not in (ELF_STB_GLOBAL, ELF_STB_WEAK):
                 continue
-            if (st_other & 0x3) == ELF_STV_DEFAULT:
+            if (st_other & 0x3) in (ELF_STV_DEFAULT, ELF_STV_PROTECTED):
                 buf[entry + 5] = (st_other & ~0x3) | ELF_STV_HIDDEN
                 count += 1
             hidden_names.add(_read_c_string(strtab, st_name))
@@ -137,13 +138,15 @@ def hide_archive_symbols(path: Path, required_symbols: tuple[str, ...] = ("metac
         if not size_field:
             raise ValueError(f"{path}: empty archive member size at {pos}")
         member_size = int(size_field)
+        if member_size < 0:
+            raise ValueError(f"{path}: negative archive member size {member_size} at {pos}")
         data_start = pos + 60
-        member_end = data_start + member_size
-        if member_end > len(data):
+        if member_size > len(data) - data_start:
             raise ValueError(f"{path}: truncated archive member at {pos}")
+        member_end = data_start + member_size
         if raw_name.startswith(b"#1/"):
             ext_len = int(raw_name[3:].strip())
-            if ext_len > member_size:
+            if ext_len < 0 or ext_len > member_size:
                 raise ValueError(f"{path}: invalid BSD extended name length at {pos}")
             member_name = bytes(data[data_start:data_start + ext_len]).rstrip(b"\0")
             obj_start = data_start + ext_len

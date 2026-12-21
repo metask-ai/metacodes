@@ -954,6 +954,8 @@ fn a_second_session_paste_claims_next_number_and_history_recall_stays_safe() {
     tap(&mut a.state, KeyCode::Up);
     assert_eq!(a.state.composer.text(), "[Pasted text #1 +4 lines]");
     let effects = tap(&mut a.state, KeyCode::Enter);
+    assert_eq!(handed(&effects), None);
+    let effects = press(&mut a.state, KeyCode::Enter, KeyModifiers::CONTROL);
     assert_eq!(handed(&effects).as_deref(), Some(first.as_str()));
 
     let mut c = session(root.path());
@@ -972,6 +974,8 @@ fn a_second_session_paste_claims_next_number_and_history_recall_stays_safe() {
     paste(&mut c.state, &first);
     assert_eq!(c.state.composer.text(), "[Pasted text #3 +4 lines]");
     let effects = tap(&mut c.state, KeyCode::Enter);
+    assert_eq!(handed(&effects), None);
+    let effects = press(&mut c.state, KeyCode::Enter, KeyModifiers::CONTROL);
     assert_eq!(handed(&effects).as_deref(), Some(first.as_str()));
     assert_eq!(
         std::fs::read_to_string(pastes.join("1.txt")).unwrap(),
@@ -981,4 +985,37 @@ fn a_second_session_paste_claims_next_number_and_history_recall_stays_safe() {
         std::fs::read_to_string(pastes.join("2.txt")).unwrap(),
         second
     );
+}
+
+#[test]
+fn history_recall_suppresses_at_menu_and_restores_stashed_menu_dismissal() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "hi").unwrap();
+    let mut d = driver(dir.path());
+    d.state.history = vec!["first question".into(), "check @al".into()];
+
+    type_str(&mut d.state, "/cl");
+    assert!(!d.state.slash_menu().is_empty());
+    tap(&mut d.state, KeyCode::Esc);
+    assert!(d.state.slash_menu().is_empty());
+
+    tap(&mut d.state, KeyCode::Up);
+    assert_eq!(d.state.composer.text(), "check @al");
+    assert!(d.state.at_menu().is_empty());
+
+    tap(&mut d.state, KeyCode::Up);
+    assert_eq!(d.state.composer.text(), "first question");
+
+    tap(&mut d.state, KeyCode::Down);
+    assert_eq!(d.state.composer.text(), "check @al");
+    assert!(d.state.at_menu().is_empty());
+    tap(&mut d.state, KeyCode::Down);
+    assert_eq!(d.state.composer.text(), "/cl");
+    assert!(d.state.slash_menu().is_empty());
+
+    tap(&mut d.state, KeyCode::Up);
+    assert!(d.state.at_menu().is_empty());
+    tap(&mut d.state, KeyCode::Backspace);
+    assert_eq!(d.state.composer.text(), "check @a");
+    assert_eq!(d.state.at_menu(), vec!["alpha.txt".to_string()]);
 }

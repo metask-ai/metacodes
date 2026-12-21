@@ -33,16 +33,10 @@ fn full_conversation_from_start_to_exit() {
             lines.contains(&placeholder_row),
         )
     });
-    let dir_name = s
-        .dir
-        .path()
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
     let title = |t: &str| format!("\x1b]0;{t}\x07").into_bytes();
     assert_eq!(s.count(b"\x1b[22;0t"), 1);
-    assert_eq!(s.count(&title(&format!("{dir_name} — metacodes"))), 1);
+    s.wait_for("initial title", |s| s.count(&title("metacodes ~")) == 1);
+    assert_eq!(s.count(&title("metacodes ~")), 1);
 
     let keys: Vec<&[u8]> = vec![b"l", b"s", b" ", "看看".as_bytes()];
     s.send_slowly(&keys);
@@ -57,9 +51,7 @@ fn full_conversation_from_start_to_exit() {
             footer.ends_with("fake-model · 0"),
         )
     });
-    s.wait_for("working title", |s| {
-        s.count(&title(&format!("✳ {dir_name} — working"))) == 1
-    });
+    s.wait_for("working title", |s| s.count(&title("✳ metacodes ~")) == 1);
 
     s.send(F12);
     s.wait_for("first chunk", |s| screen_has(s, "⏺ 好的，我来看一下"));
@@ -80,7 +72,7 @@ fn full_conversation_from_start_to_exit() {
             screen_has(s, "[y] Yes, once"),
         )
     });
-    assert_eq!(s.count(&title(&format!("● {dir_name} — needs input"))), 1);
+    assert_eq!(s.count(&title("● metacodes ~")), 1);
     assert!(screen_has(&s, "{\"command\":\"ls\"}"), "{}", s.dump());
 
     s.send(b"y");
@@ -115,7 +107,7 @@ fn full_conversation_from_start_to_exit() {
     s.send(CTRL_C);
     assert_eq!(s.wait_exit(), 0);
     assert_eq!(s.count(b"\x1b]0;\x07\x1b[23;0t"), 1);
-    assert_eq!(s.count(&title(&format!("{dir_name} — metacodes"))), 2);
+    assert_eq!(s.count(&title("metacodes ~")), 2);
 
     assert!(
         !s.screen().alternate_screen(),
@@ -191,6 +183,77 @@ fn a_refused_clear_keeps_the_conversation_on_the_terminal() {
             .unwrap_or_else(|| panic!("`{needle}` missing or out of order in\n{text}"));
         from += at + needle.len();
     }
+
+    s.send(CTRL_C);
+    s.wait_for("exit hint", |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
+    s.send(CTRL_C);
+    assert_eq!(s.wait_exit(), 0);
+}
+
+#[test]
+fn session_title_updates_the_pty_window_title_after_first_turn() {
+    const TITLE_SCRIPT: &str = "await-input
+session-title 美国现代海军装备更新计划
+assistant 第一轮回复
+end
+await-input
+assistant 第二轮回复
+permission Bash {\"command\":\"ls\"}
+end
+";
+    let (spec, dir) = Spawn::demo(TITLE_SCRIPT, 80, 24);
+    let mut s = Session::start(spec, dir);
+    let title = |t: &str| format!("\x1b]0;{t}\x07").into_bytes();
+
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    let placeholder_row = format!("❯ {PLACEHOLDER}");
+    s.wait_to_show("the banner and the empty input box", (true, true), |s| {
+        let lines = s.lines();
+        (
+            lines
+                .iter()
+                .any(|l| l.starts_with("╭─ metacodes v") && l.ends_with('╮')),
+            lines.contains(&placeholder_row),
+        )
+    });
+    s.wait_for("initial title", |s| s.count(&title("metacodes ~")) == 1);
+    assert_eq!(s.count(&title("metacodes ~")), 1);
+
+    type_line(&mut s, "介绍美国现代海军装备更新计划");
+    s.wait_for("working before title", |s| {
+        s.count(&title("✳ metacodes ~")) == 1
+    });
+    s.send(F12);
+    s.send(F12);
+    s.wait_for("first turn reply", |s| screen_has(s, "⏺ 第一轮回复"));
+    s.send(F12);
+    s.wait_for("first turn ended", |s| s.status().contains("input"));
+    s.wait_for("first turn session title", |s| {
+        s.count(&title("美国现代海军装备更新计划 · metacodes")) == 1
+    });
+
+    type_line(&mut s, "继续");
+    s.wait_for("working with session title", |s| {
+        s.count(&title("✳ 美国现代海军装备更新计划 · metacodes")) == 1
+    });
+    s.send(F12);
+    s.wait_for("second turn reply", |s| screen_has(s, "⏺ 第二轮回复"));
+    s.send(F12);
+    s.wait_for("permission dialog", |s| s.status().contains("dialog"));
+    s.wait_for("needs input with session title", |s| {
+        s.count(&title("● 美国现代海军装备更新计划 · metacodes")) == 1
+    });
+
+    std::thread::sleep(Duration::from_millis(500));
+    s.send(b"n");
+    s.wait_for("dialog closed", |s| !s.status().contains("dialog"));
+    s.send(F12);
+    s.wait_for("second turn ended", |s| s.status().contains("input"));
+    s.wait_for("idle with session title again", |s| {
+        s.count(&title("美国现代海军装备更新计划 · metacodes")) == 2
+    });
 
     s.send(CTRL_C);
     s.wait_for("exit hint", |s| {
