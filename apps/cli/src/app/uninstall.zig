@@ -1034,6 +1034,10 @@ test "uninstall shared metask overlap handles Windows case, verbatim prefixes, a
 
     if (is_windows) {
         try std.testing.expect(try overlapsSharedMetask(arena, "\\\\?\\C:\\Users\\Dev\\.METASK", &.{"c:/users/dev/.metask"}));
+        try std.testing.expectError(
+            error.ContainsSharedSessions,
+            overlapsSharedMetask(arena, "\\\\?\\UNC\\srv\\share\\METASK\\sub", &.{"\\\\srv\\share\\metask"}),
+        );
         try std.testing.expect(!try overlapsSharedMetask(arena, "C:\\Users\\Dev\\.metask-other", &.{"C:\\Users\\Dev\\.metask"}));
     } else {
         const sibling = try std.fs.path.join(arena, &.{ root, "real-metask-other" });
