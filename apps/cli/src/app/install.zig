@@ -1043,6 +1043,86 @@ test "install removeDropped suffixes .old when target exists and refuses rename 
     try testing.expect(std.mem.endsWith(u8, win_state.last_to[0..win_state.last_to_len], ".1.old"));
 }
 
+test "install removeDropped exhausts 65 rename_aside attempts and returns replaceError" {
+    const State = struct {
+        attempts: usize = 0,
+        rename_err: anyerror,
+        expected_from: []const u8,
+        first_to: [std.fs.max_path_bytes]u8 = undefined,
+        first_to_len: usize = 0,
+        last_to: [std.fs.max_path_bytes]u8 = undefined,
+        last_to_len: usize = 0,
+        unexpected_path: bool = false,
+    };
+    const delete_fn = struct {
+        fn call(_: *anyopaque, _: std.Io, _: []const u8) anyerror!void {
+            return error.AccessDenied;
+        }
+    }.call;
+    const rename_fn = struct {
+        fn call(raw: *anyopaque, _: std.Io, _: []const u8, to: []const u8) anyerror!void {
+            const state: *State = @ptrCast(@alignCast(raw));
+            var expected_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const expected = if (state.attempts == 0)
+                try std.fmt.bufPrint(&expected_buf, "{s}.4242.old", .{state.expected_from})
+            else
+                try std.fmt.bufPrint(&expected_buf, "{s}.4242.{d}.old", .{ state.expected_from, state.attempts });
+            if (!std.mem.eql(u8, expected, to)) state.unexpected_path = true;
+            if (state.attempts == 0) {
+                @memcpy(state.first_to[0..to.len], to);
+                state.first_to_len = to.len;
+            }
+            @memcpy(state.last_to[0..to.len], to);
+            state.last_to_len = to.len;
+            state.attempts += 1;
+            return state.rename_err;
+        }
+    }.call;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dropped_rel = "libexec/metacodes/metacodes-formal-kernel.exe";
+    const prefix = if (is_windows) "C:\\prefix" else "/prefix";
+    const expected_from = try std.fs.path.join(arena, &.{ prefix, dropped_rel });
+    const expected_first = try std.fmt.allocPrint(arena, "{s}.4242.old", .{expected_from});
+    const expected_last = try std.fmt.allocPrint(arena, "{s}.4242.64.old", .{expected_from});
+    const old: UnitManifest = .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "0.18.0" },
+        .files = &.{.{ .path = dropped_rel, .sha256 = "0" ** 64 }},
+    };
+    const new: UnitManifest = .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "0.19.0" },
+        .files = &.{.{ .path = "libexec/metacodes/metacodes-lean-kernel.exe", .sha256 = "0" ** 64 }},
+    };
+    const cases = [_]struct {
+        rename_err: anyerror,
+        expected_err: anyerror,
+    }{
+        .{ .rename_err = error.PathAlreadyExists, .expected_err = error.PathAlreadyExists },
+        .{ .rename_err = error.AccessDenied, .expected_err = error.ReplaceRefused },
+    };
+    for (cases) |case| {
+        var state: State = .{ .rename_err = case.rename_err, .expected_from = expected_from };
+        var log_buf: [256]u8 = undefined;
+        var log_writer: std.Io.Writer.Discarding = .init(&log_buf);
+        try testing.expectError(case.expected_err, removeDroppedWithOps(arena, testing.io, prefix, old, new, &log_writer.writer, .{
+            .ctx = @ptrCast(&state),
+            .allow_rename_aside = true,
+            .pid = 4242,
+            .delete_file = delete_fn,
+            .rename_aside = rename_fn,
+        }));
+        try testing.expectEqual(@as(usize, 65), state.attempts);
+        try testing.expect(!state.unexpected_path);
+        try testing.expectEqualStrings(expected_first, state.first_to[0..state.first_to_len]);
+        try testing.expectEqualStrings(expected_last, state.last_to[0..state.last_to_len]);
+    }
+}
+
 test "install retry after removeDropped failure recovers to new manifest" {
     if (is_windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
@@ -3745,6 +3825,32 @@ test "install judgeKernelOnlyDoctorJson accepts only kernel failures with health
     const ok_project = "{\"name\":\"project_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}";
     const none_failed_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, ok_formal, ok_project);
     try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, none_failed_doc, "/opt/mc/state") == null);
+    const unknown_check = "{\"name\":\"unknown_check\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null}";
+    const unknown_check_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, missing_formal, unknown_check);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, unknown_check_doc, "/opt/mc/state") == null);
+    const duplicate_check_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, missing_formal, missing_formal);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, duplicate_check_doc, "/opt/mc/state") == null);
+    const rg_ok_json = "{\"name\":\"ripgrep\",\"resolved_path\":\"/opt/mc/bin/rg\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"expected_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"match\":true,\"source\":\"adjacent\",\"provenance\":null}";
+    const tinykg_ok_json = "{\"name\":\"tinykg\",\"resolved_path\":\"/opt/mc/vendor/tinykg/tinykg\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"expected_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}";
+    const tinykgd_ok_json = "{\"name\":\"tinykgd\",\"resolved_path\":\"/opt/mc/vendor/tinykg/tinykgd\",\"sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"expected_sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"match\":true,\"source\":\"adjacent\",\"provenance\":true}";
+    const four_checks_doc = try std.fmt.allocPrint(
+        arena,
+        "{{\"checks\":[{s},{s},{s},{s}],\"state_root\":{{\"path\":\"/opt/mc/state\",\"source\":\"install\",\"error\":null}}}}",
+        .{ rg_ok_json, tinykg_ok_json, missing_formal, tinykgd_ok_json },
+    );
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, four_checks_doc, "/opt/mc/state") == null);
+    const six_checks_doc = try std.fmt.allocPrint(
+        arena,
+        "{{\"checks\":[{s},{s},{s},{s},{s},{s}],\"state_root\":{{\"path\":\"/opt/mc/state\",\"source\":\"install\",\"error\":null}}}}",
+        .{ rg_ok_json, tinykg_ok_json, missing_formal, missing_project, tinykgd_ok_json, ok_formal },
+    );
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, six_checks_doc, "/opt/mc/state") == null);
+    const missing_state_root_doc = try std.fmt.allocPrint(
+        arena,
+        "{{\"checks\":[{s},{s},{s},{s},{s}]}}",
+        .{ rg_ok_json, tinykg_ok_json, missing_formal, missing_project, tinykgd_ok_json },
+    );
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, missing_state_root_doc, "/opt/mc/state") == null);
 }
 
 test "removeDropped renames a locked Windows executable aside and refuses non-executable or POSIX lock failures" {

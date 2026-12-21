@@ -41,6 +41,16 @@ impl Drop for EnvGuard {
     }
 }
 
+struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 #[test]
 fn a_graph_service_that_never_answers_does_not_hold_the_start() {
     let _lock = LEAN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -141,9 +151,11 @@ fn a_corrupt_lean_kernel_does_not_block_tui_session_startup() {
         "METACODES_FORMAL_KERNEL_PATH",
         "METACODES_PROJECT_KERNEL_PATH",
     ]);
-    let dir = std::env::temp_dir().join(format!("metacodes-corrupt-kernel-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let kernel_path = dir.join("metacodes-lean-kernel");
+    let dir = TempDirGuard {
+        path: std::env::temp_dir().join(format!("metacodes-corrupt-kernel-{}", std::process::id())),
+    };
+    std::fs::create_dir_all(&dir.path).unwrap();
+    let kernel_path = dir.path.join("metacodes-lean-kernel");
     std::fs::write(&kernel_path, b"corrupt-bytes").unwrap();
     unsafe {
         std::env::remove_var("METACODES_KG_URL");
@@ -155,7 +167,6 @@ fn a_corrupt_lean_kernel_does_not_block_tui_session_startup() {
         std::env::remove_var("METACODES_PROJECT_KERNEL_PATH");
     }
     run_one_tui_turn_without_active_bundle();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
