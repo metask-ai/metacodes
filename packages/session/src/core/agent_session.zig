@@ -2442,15 +2442,30 @@ pub const AgentSession = struct {
         return self.side_channel_cost;
     }
 
-    pub fn claimPendingSideChannelCostDebit(self: *AgentSession) f64 {
+    const PendingSideChannelDebit = struct {
+        pending: f64 = 0,
+        snapshot_total: f64 = 0,
+    };
+
+    fn peekPendingSideChannelCostDebit(self: *AgentSession) PendingSideChannelDebit {
         self.side_channel_cost_mutex.lock();
         defer self.side_channel_cost_mutex.unlock();
-        const pending = @max(@as(f64, 0), self.side_channel_cost.total_usd - self.side_channel_cost.charged_usd);
-        self.side_channel_cost.charged_usd = self.side_channel_cost.total_usd;
-        return pending;
+        return .{
+            .pending = @max(@as(f64, 0), self.side_channel_cost.total_usd - self.side_channel_cost.charged_usd),
+            .snapshot_total = self.side_channel_cost.total_usd,
+        };
     }
 
-    pub fn cumulativeCostUsd(self: *AgentSession) f64 {
+    fn commitSideChannelCostDebit(self: *AgentSession, charged_up_to: f64) void {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        const capped = @min(charged_up_to, self.side_channel_cost.total_usd);
+        if (capped > self.side_channel_cost.charged_usd) {
+            self.side_channel_cost.charged_usd = capped;
+        }
+    }
+
+    fn cumulativeCostUsd(self: *AgentSession) f64 {
         self.side_channel_cost_mutex.lock();
         defer self.side_channel_cost_mutex.unlock();
         return self.main_runs_cost_usd + self.side_channel_cost.total_usd;
@@ -2470,16 +2485,33 @@ pub const AgentSession = struct {
         return (budget - spent) >= estimated;
     }
 
-    pub fn selectAutoTitleProfile(self: *const AgentSession) ?session_autotitle.Selection {
+    pub const OwnedAutoTitleSelection = struct {
+        model: []u8,
+        reasoning_effort: types.ReasoningEffort,
+        max_tokens_override: ?u32,
+
+        pub fn deinit(self: OwnedAutoTitleSelection, allocator: std.mem.Allocator) void {
+            allocator.free(self.model);
+        }
+    };
+
+    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         const pid = session_autotitle.inferProviderId(self.provider_id, self.provider.kind(), self.dialect, self.base_url);
-        return session_autotitle.selectProfile(.{
+        const sel = session_autotitle.selectProfile(.{
             .provider_id = pid,
             .wire = session_autotitle.Wire.fromProvider(self.provider.kind(), self.openai_protocol),
             .current_model = self.model,
             .base_url = self.base_url,
             .custom_base_url = self.custom_base_url,
             .catalog = if (self.model_catalog) |*catalog| catalog else null,
-        });
+        }) orelse return null;
+        return .{
+            .model = try allocator.dupe(u8, sel.model),
+            .reasoning_effort = sel.reasoning_effort,
+            .max_tokens_override = sel.max_tokens_override,
+        };
     }
 
     pub fn isTeammateSession(self: *const AgentSession) bool {
@@ -2493,32 +2525,36 @@ pub const AgentSession = struct {
         selection: session_autotitle.Selection,
         stream_idle_timeout_ms: u64,
     ) !provider_factory.OwnedProvider {
-        var spec = self.currentProviderSpec();
-        spec.model = selection.model;
-        spec.dialect = self.dialect.rebind(self.model, selection.model);
-        var owned = try provider_factory.makeProviderOwningRouteFor(
-            allocator,
-            spec.kind,
-            .{ .replaceable = spec.credential },
-            spec.model,
-            spec.base_url,
-            spec.openai_protocol,
-            spec.dialect_resolver,
-            .{
-                .auth_scheme = spec.auth_scheme,
-                .dialect = spec.dialect,
-                .limits = .{
-                    .catalog = spec.model_catalog,
-                    .model_context = spec.model_context,
-                    .max_tokens_override = selection.max_tokens_override,
+        var owned = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var spec = self.currentProviderSpec();
+            spec.model = selection.model;
+            spec.dialect = self.dialect.rebind(self.model, selection.model);
+            break :blk try provider_factory.makeProviderOwningRouteFor(
+                allocator,
+                spec.kind,
+                .{ .replaceable = spec.credential },
+                spec.model,
+                spec.base_url,
+                spec.openai_protocol,
+                spec.dialect_resolver,
+                .{
+                    .auth_scheme = spec.auth_scheme,
+                    .dialect = spec.dialect,
+                    .limits = .{
+                        .catalog = spec.model_catalog,
+                        .model_context = spec.model_context,
+                        .max_tokens_override = selection.max_tokens_override,
+                    },
+                    .stream_idle_timeout_ms = stream_idle_timeout_ms,
+                    .stream_body_idle_timeout_ms = stream_idle_timeout_ms,
+                    .capability_declarations = spec.capability_declarations,
+                    .token_renewal = spec.token_renewal,
+                    .web_search = null,
                 },
-                .stream_idle_timeout_ms = stream_idle_timeout_ms,
-                .stream_body_idle_timeout_ms = stream_idle_timeout_ms,
-                .capability_declarations = spec.capability_declarations,
-                .token_renewal = spec.token_renewal,
-                .web_search = null,
-            },
-        );
+            );
+        };
         errdefer owned.deinit();
         owned.provider().setReasoningEffort(selection.reasoning_effort) catch {};
         return owned;
@@ -5090,10 +5126,14 @@ pub const AgentSession = struct {
         };
         defer if (kg_recall) |text| self.allocator.free(text);
         const kg_context = self.firstUserContext();
-        const effective_cost_budget_usd: ?f64 = if (policy.cost_budget_usd) |budget| blk: {
-            const pending_side_channel = self.claimPendingSideChannelCostDebit();
-            break :blk @max(@as(f64, 0), budget - pending_side_channel);
-        } else null;
+        const side_channel_debit = if (policy.cost_budget_usd != null)
+            self.peekPendingSideChannelCostDebit()
+        else
+            PendingSideChannelDebit{};
+        const effective_cost_budget_usd: ?f64 = if (policy.cost_budget_usd) |budget|
+            @max(@as(f64, 0), budget - side_channel_debit.pending)
+        else
+            null;
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(self), .hasPendingFn = runInputPending },
@@ -5208,6 +5248,12 @@ pub const AgentSession = struct {
             return error.RunJournalFailed;
         };
 
+        const budget_exhausted_by_debit = native_result.stop_reason == .budget and
+            effective_cost_budget_usd != null and effective_cost_budget_usd.? == 0;
+        const run_consumed_budget = native_result.turns > 0 or native_result.cost_usd > 0 or budget_exhausted_by_debit;
+        if (policy.cost_budget_usd != null and side_channel_debit.pending > 0 and run_consumed_budget) {
+            self.commitSideChannelCostDebit(side_channel_debit.snapshot_total);
+        }
         if (native_result.cost_usd > 0) {
             self.side_channel_cost_mutex.lock();
             self.main_runs_cost_usd += native_result.cost_usd;

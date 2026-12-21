@@ -81,8 +81,6 @@ pub const agent_job_registry = @import("metacodes-coding").core.agent_job_regist
 pub const cron_registry = @import("metacodes-coding").core.cron_registry;
 pub const cache_break = @import("metacodes-coding").core.cache_break;
 pub const transcript = @import("metacodes-coding").core.transcript;
-pub const session_autotitle = @import("metacodes-coding").core.session_autotitle;
-pub const session_autotitle_runner = @import("metacodes-session").core.session_autotitle_runner;
 pub const session_lock = @import("metacodes-coding").core.session_lock;
 pub const session_query = @import("metacodes-coding").core.session_query;
 pub const event_journal = @import("metacodes-base").util.event_journal; // bounded seq+epoch event log for SSE-style replay
@@ -297,4 +295,6 @@ test {
     _ = &@import("metacodes-teamwork").progress;
     // Reached through the Bash tool, not re-exported: name it so its own tests run.
     _ = &@import("metacodes-coding").core.command_file_changes;
+    _ = &@import("metacodes-coding").core.session_autotitle;
+    _ = &@import("metacodes-session").core.session_autotitle_runner;
 }

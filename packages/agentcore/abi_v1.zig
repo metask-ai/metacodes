@@ -10786,13 +10786,20 @@ fn sessionRunInputImpl(
     };
     defer if (result.suspend_info) |suspend_info| suspend_info.deinit();
     autotitle_stop_reason = result.stop_reason;
-    if (constraints) |owned| {
-        if (owned.native().request_gate) |gate| {
-            if (!gate.allowsRequest(.{
-                .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
-                .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
-            })) {
-                autotitle_gate_allowed = false;
+    if (self.auto_title_enabled and
+        result.stop_reason == .end_turn and
+        !self.facade_poisoned.load(.acquire) and
+        self.transcript_writer != null and
+        !self.auto_title.isAttempted())
+    {
+        if (constraints) |owned| {
+            if (owned.native().request_gate) |gate| {
+                if (!gate.allowsRequest(.{
+                    .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
+                    .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
+                })) {
+                    autotitle_gate_allowed = false;
+                }
             }
         }
     }

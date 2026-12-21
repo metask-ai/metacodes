@@ -384,6 +384,13 @@ normative model; the entry points are:
 
 ### Session auto-title
 
+> Rollout status: PR-2b ships the underlying engine and `meta.json` `auto_title`
+> persistence only; AgentCore ABI rev 36 is unchanged and
+> `AbiSession.auto_title_enabled` defaults to `false`, so interactive TUI and
+> ABI hosts do not automatically generate titles until PR-4 (ABI rev 37) wires
+> `SessionCreateConfigV1.auto_title_code`, `session_control->rename_session`,
+> and `session_title_updated`.
+
 Persisted interactive sessions generate a one-shot background title after the
 first completed assistant turn (`end_turn`), persisting it to `meta.json` as
 `auto_title` without modifying `Conversation`, `transcript.jsonl`, or the
@@ -392,7 +399,10 @@ main-conversation prompt cache prefix. Requests use an isolated system prompt,
 `/<name> <args>` and skipping host/context injections), an optional 400-byte
 assistant text excerpt, a 256-byte visible `text_delta` cap, a 6-second wall-clock
 watchdog, pre-flight `cost_budget_usd`/`request_gate` gating, and once-only
-side-channel cost accounting.
+side-channel cost accounting. Lock edges are strictly acyclic:
+`AutoTitleRunner.mutex` -> `RequestAbortRegistry.mutex`, independent
+`Writer.flush_mutex`, and independent `AutoTitleRunner.sink_mutex` ->
+`AutoTitleRunner.pending_title_mutex`.
 
 Configuration precedence: `TTY_SKIP_MODEL=1` (force off) >
 `METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as

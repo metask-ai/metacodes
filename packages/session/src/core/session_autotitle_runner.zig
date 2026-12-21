@@ -63,6 +63,10 @@ pub const StartOptions = struct {
     explicit_auto_title_override: ?bool = null,
     request_gate: ?request_gate_mod.Gate = null,
     update_sink: ?UpdateSink = null,
+};
+
+pub const TestStartOptions = struct {
+    base: StartOptions = .{},
     before_connect_hook: ?TestHook = null,
     before_provider_deinit_hook: ?TestHook = null,
     pre_aborted_for_test: bool = false,
@@ -89,16 +93,16 @@ const WorkerJob = struct {
     session: *agent_session.AgentSession,
     writer: *transcript.Writer,
     session_id: SessionId,
-    selection: session_autotitle.Selection,
+    owned_provider: ?provider_factory.OwnedProvider,
     model_owned: []u8,
     user_prompt: []u8,
     timeout_ms: u64,
-    stream_idle_timeout_ms: u64,
     update_sink: ?UpdateSink,
     before_connect_hook: ?TestHook,
     before_provider_deinit_hook: ?TestHook,
 
     fn deinit(self: *WorkerJob, allocator: std.mem.Allocator) void {
+        if (self.owned_provider) |*p| p.deinit();
         allocator.free(self.model_owned);
         allocator.free(self.user_prompt);
         allocator.destroy(self);
@@ -121,6 +125,7 @@ pub const AutoTitleRunner = struct {
     active_provider: ?provider_mod.Provider = null,
     worker_thread: ?std.Thread = null,
 
+    sink_mutex: sync.Mutex = .{},
     pending_title_mutex: sync.Mutex = .{},
     title_revision: u64 = 0,
     published_title_revision: u64 = 0,
@@ -184,6 +189,34 @@ pub const AutoTitleRunner = struct {
         return out;
     }
 
+    fn computeSessionDisplayLabel(
+        allocator: std.mem.Allocator,
+        session_dir: []const u8,
+        session_id: SessionId,
+        fallback_text: []const u8,
+    ) error{OutOfMemory}![]u8 {
+        if (std.fs.path.dirname(session_dir)) |project_dir| {
+            const entries = try transcript.listSessionsInProjectDir(project_dir, allocator);
+            defer transcript.freeSessionList(entries, allocator);
+            const sid_slice = session_id.asSlice();
+            var active_archived = false;
+            for (entries) |entry| {
+                if (std.mem.eql(u8, entry.id, sid_slice)) {
+                    active_archived = entry.archived;
+                    break;
+                }
+            }
+            const labels = try session_query.computeDisplayLabels(allocator, entries, active_archived, null);
+            defer session_query.freeDisplayLabels(allocator, labels);
+            for (labels) |label| {
+                if (std.mem.eql(u8, entries[label.entry_index].id, sid_slice)) {
+                    return allocator.dupe(u8, label.display_label);
+                }
+            }
+        }
+        return allocator.dupe(u8, fallback_text);
+    }
+
     pub fn renameActive(
         self: *AutoTitleRunner,
         writer: *transcript.Writer,
@@ -192,11 +225,12 @@ pub const AutoTitleRunner = struct {
     ) (transcript.MetaMutationError || error{OutOfMemory})!RenameOutcome {
         try transcript.validateCustomTitle(custom_title);
         self.cancel();
-        try writer.rename(custom_title);
 
-        const titles = (try writer.readPersistedTitles(self.allocator)) orelse return error.InvalidMeta;
+        const titles = try writer.renameAndReadTitles(self.allocator, custom_title);
         defer titles.deinit(self.allocator);
         const eff = session_query.effectiveTitle(titles.custom_title, titles.auto_title, titles.title_guess);
+        const computed_label = try computeSessionDisplayLabel(self.allocator, writer.dir, session_id, eff.text);
+        defer self.allocator.free(computed_label);
 
         const out_title = try self.allocator.dupe(u8, eff.text);
         errdefer self.allocator.free(out_title);
@@ -204,31 +238,42 @@ pub const AutoTitleRunner = struct {
         errdefer self.allocator.free(out_custom);
         const out_auto = try self.allocator.dupe(u8, titles.auto_title);
         errdefer self.allocator.free(out_auto);
-        const out_label = try self.allocator.dupe(u8, eff.text);
+        const out_label = try self.allocator.dupe(u8, computed_label);
         errdefer self.allocator.free(out_label);
 
         const ev_title = try self.allocator.dupe(u8, eff.text);
         errdefer self.allocator.free(ev_title);
-        const ev_label = try self.allocator.dupe(u8, eff.text);
+        const ev_label = try self.allocator.dupe(u8, computed_label);
         errdefer self.allocator.free(ev_label);
 
-        self.pending_title_mutex.lock();
-        self.title_revision += 1;
-        const rev = self.title_revision;
         var replaced: ?TitleUpdate = null;
-        if (rev > self.published_title_revision) {
-            self.published_title_revision = rev;
-            replaced = self.pending_update;
-            self.pending_update = .{
-                .session_id = session_id,
-                .title = ev_title,
-                .display_label = ev_label,
-                .title_source = eff.source,
-                .revision = rev,
-                .usage = null,
-            };
+        var published = false;
+        var rev: u64 = 0;
+        {
+            self.sink_mutex.lock();
+            defer self.sink_mutex.unlock();
+            self.pending_title_mutex.lock();
+            self.title_revision += 1;
+            rev = self.title_revision;
+            if (rev > self.published_title_revision) {
+                self.published_title_revision = rev;
+                replaced = self.pending_update;
+                self.pending_update = .{
+                    .session_id = session_id,
+                    .title = ev_title,
+                    .display_label = ev_label,
+                    .title_source = eff.source,
+                    .revision = rev,
+                    .usage = null,
+                };
+                published = true;
+            }
+            self.pending_title_mutex.unlock();
         }
-        self.pending_title_mutex.unlock();
+        if (!published) {
+            self.allocator.free(ev_title);
+            self.allocator.free(ev_label);
+        }
 
         if (replaced) |old| old.deinit(self.allocator);
         return .{
@@ -248,6 +293,30 @@ pub const AutoTitleRunner = struct {
         stop_reason: agent_loop.StopReason,
         opts: StartOptions,
     ) bool {
+        return self.maybeStartAfterRunForTest(session, writer, stop_reason, .{ .base = opts });
+    }
+
+    pub fn maybeStartAfterRunForTest(
+        self: *AutoTitleRunner,
+        session: *agent_session.AgentSession,
+        writer: ?*transcript.Writer,
+        stop_reason: agent_loop.StopReason,
+        opts: TestStartOptions,
+    ) bool {
+        return self.startAfterRunImpl(session, writer, stop_reason, opts) catch |err| {
+            log.debug("autotitle", "start skipped/failed: {s}", .{@errorName(err)});
+            return false;
+        };
+    }
+
+    fn startAfterRunImpl(
+        self: *AutoTitleRunner,
+        session: *agent_session.AgentSession,
+        writer: ?*transcript.Writer,
+        stop_reason: agent_loop.StopReason,
+        test_opts: TestStartOptions,
+    ) !bool {
+        const opts = test_opts.base;
         if (stop_reason != .end_turn) return false;
         const active_writer = writer orelse return false;
 
@@ -284,50 +353,61 @@ pub const AutoTitleRunner = struct {
             return false;
         }
 
-        const selection = session.selectAutoTitleProfile() orelse {
+        const selection = (try session.selectAutoTitleProfileOwned(self.allocator)) orelse {
             self.markAttempted();
             return false;
         };
+        errdefer selection.deinit(self.allocator);
 
         if (!session.canAffordAutoTitle(selection.model, opts.request_gate)) {
+            selection.deinit(self.allocator);
             log.debug("autotitle", "skipped: cost budget exhausted or tight", .{});
             self.markAttempted();
             return false;
         }
 
-        var lease = session.snapshotCommittedForRunMeasurement() catch return false;
+        var lease = try session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
         const messages = lease.conversation.messages.items;
 
-        const user_excerpt = (transcript.firstUserPromptExcerpt(self.allocator, messages, session_autotitle.MAX_USER_EXCERPT_BYTES) catch return false) orelse return false;
+        const user_excerpt = (try transcript.firstUserPromptExcerpt(self.allocator, messages, session_autotitle.MAX_USER_EXCERPT_BYTES)) orelse {
+            selection.deinit(self.allocator);
+            return false;
+        };
         defer self.allocator.free(user_excerpt);
-        const assistant_excerpt = (transcript.firstAssistantTextExcerpt(self.allocator, messages, session_autotitle.MAX_ASSISTANT_EXCERPT_BYTES) catch return false) orelse return false;
+        const assistant_excerpt = (try transcript.firstAssistantTextExcerpt(self.allocator, messages, session_autotitle.MAX_ASSISTANT_EXCERPT_BYTES)) orelse {
+            selection.deinit(self.allocator);
+            return false;
+        };
         defer self.allocator.free(assistant_excerpt);
 
-        const user_prompt = session_autotitle.buildUserPrompt(self.allocator, user_excerpt, assistant_excerpt) catch return false;
+        const user_prompt = try session_autotitle.buildUserPrompt(self.allocator, user_excerpt, assistant_excerpt);
         errdefer self.allocator.free(user_prompt);
-        const model_owned = self.allocator.dupe(u8, selection.model) catch return false;
-        errdefer self.allocator.free(model_owned);
 
-        const job = self.allocator.create(WorkerJob) catch return false;
-        errdefer self.allocator.destroy(job);
+        var owned_provider = try session.makeAutoTitleProvider(
+            self.allocator,
+            .{
+                .model = selection.model,
+                .reasoning_effort = selection.reasoning_effort,
+                .max_tokens_override = selection.max_tokens_override,
+            },
+            opts.stream_idle_timeout_ms,
+        );
+        errdefer owned_provider.deinit();
+
+        const job = try self.allocator.create(WorkerJob);
         job.* = .{
             .runner = self,
             .session = session,
             .writer = active_writer,
             .session_id = session.session_id,
-            .selection = .{
-                .model = model_owned,
-                .reasoning_effort = selection.reasoning_effort,
-                .max_tokens_override = selection.max_tokens_override,
-            },
-            .model_owned = model_owned,
+            .owned_provider = owned_provider,
+            .model_owned = selection.model,
             .user_prompt = user_prompt,
             .timeout_ms = opts.timeout_ms,
-            .stream_idle_timeout_ms = opts.stream_idle_timeout_ms,
             .update_sink = opts.update_sink,
-            .before_connect_hook = opts.before_connect_hook,
-            .before_provider_deinit_hook = opts.before_provider_deinit_hook,
+            .before_connect_hook = test_opts.before_connect_hook,
+            .before_provider_deinit_hook = test_opts.before_provider_deinit_hook,
         };
 
         self.mutex.lock();
@@ -340,7 +420,7 @@ pub const AutoTitleRunner = struct {
         self.worker_done = false;
         self.abort.reset();
         self.external_abort.reset();
-        if (opts.pre_aborted_for_test) {
+        if (test_opts.pre_aborted_for_test) {
             self.external_abort.abort(.user_interrupt);
             self.abort.abort(.user_interrupt);
         }
@@ -384,22 +464,8 @@ pub const AutoTitleRunner = struct {
         const self = job.runner;
         defer job.deinit(self.allocator);
 
-        if (self.abort.isAborted()) {
-            self.mutex.lock();
-            self.worker_done = true;
-            self.watchdog_cond.broadcast();
-            self.mutex.unlock();
-            return;
-        }
-
-        var owned = job.session.makeAutoTitleProvider(self.allocator, job.selection, job.stream_idle_timeout_ms) catch |err| {
-            log.debug("autotitle", "provider init failed: {s}", .{@errorName(err)});
-            self.mutex.lock();
-            self.worker_done = true;
-            self.watchdog_cond.broadcast();
-            self.mutex.unlock();
-            return;
-        };
+        var owned = job.owned_provider.?;
+        job.owned_provider = null;
 
         var watchdog: ?std.Thread = null;
         defer {
@@ -441,7 +507,7 @@ pub const AutoTitleRunner = struct {
             session_autotitle.SYSTEM_PROMPT,
             null,
             &self.abort,
-            job.selection.model,
+            job.model_owned,
             null,
             "",
         ) catch |err| {
@@ -508,7 +574,7 @@ pub const AutoTitleRunner = struct {
             output_tokens = est.output_tokens;
         }
         const cost_usd = session_autotitle.computeActualCostUsd(
-            job.selection.model,
+            job.model_owned,
             input_tokens,
             output_tokens,
             cache_read_tokens,
@@ -516,7 +582,7 @@ pub const AutoTitleRunner = struct {
         );
         job.session.recordSideChannelCost(cost_usd, input_tokens, output_tokens);
         log.info("autotitle", "channel=auto_title model={s} in={d} out={d} cost_usd={d:.6}", .{
-            job.selection.model,
+            job.model_owned,
             input_tokens,
             output_tokens,
             cost_usd,
@@ -531,8 +597,11 @@ pub const AutoTitleRunner = struct {
         };
         if (!written) return;
 
+        const computed_label = computeSessionDisplayLabel(self.allocator, job.writer.dir, job.session_id, sanitized) catch return;
+        defer self.allocator.free(computed_label);
+
         const ev_title = self.allocator.dupe(u8, sanitized) catch return;
-        const ev_label = self.allocator.dupe(u8, sanitized) catch {
+        const ev_label = self.allocator.dupe(u8, computed_label) catch {
             self.allocator.free(ev_title);
             return;
         };
@@ -545,7 +614,7 @@ pub const AutoTitleRunner = struct {
         var sink_copy: ?TitleUpdate = null;
         if (job.update_sink != null) {
             const t2 = self.allocator.dupe(u8, sanitized) catch null;
-            const l2 = self.allocator.dupe(u8, sanitized) catch null;
+            const l2 = self.allocator.dupe(u8, computed_label) catch null;
             if (t2 != null and l2 != null) {
                 sink_copy = .{
                     .session_id = job.session_id,
@@ -564,26 +633,37 @@ pub const AutoTitleRunner = struct {
 
         var published = false;
         var replaced: ?TitleUpdate = null;
-        self.pending_title_mutex.lock();
-        if (!self.external_abort.isAborted()) {
-            self.title_revision += 1;
-            const rev = self.title_revision;
-            if (rev > self.published_title_revision) {
-                self.published_title_revision = rev;
-                replaced = self.pending_update;
-                self.pending_update = .{
-                    .session_id = job.session_id,
-                    .title = ev_title,
-                    .display_label = ev_label,
-                    .title_source = .auto,
-                    .revision = rev,
-                    .usage = usage,
-                };
-                if (sink_copy) |*u| u.revision = rev;
-                published = true;
+        {
+            self.sink_mutex.lock();
+            defer self.sink_mutex.unlock();
+
+            self.pending_title_mutex.lock();
+            if (!self.external_abort.isAborted()) {
+                self.title_revision += 1;
+                const rev = self.title_revision;
+                if (rev > self.published_title_revision) {
+                    self.published_title_revision = rev;
+                    replaced = self.pending_update;
+                    self.pending_update = .{
+                        .session_id = job.session_id,
+                        .title = ev_title,
+                        .display_label = ev_label,
+                        .title_source = .auto,
+                        .revision = rev,
+                        .usage = usage,
+                    };
+                    if (sink_copy) |*u| u.revision = rev;
+                    published = true;
+                }
+            }
+            self.pending_title_mutex.unlock();
+
+            if (published) {
+                if (job.update_sink) |sink| {
+                    if (sink_copy) |*u| sink.notifyFn(sink.ctx, u);
+                }
             }
         }
-        self.pending_title_mutex.unlock();
 
         if (!published) {
             self.allocator.free(ev_title);
@@ -591,9 +671,6 @@ pub const AutoTitleRunner = struct {
             return;
         }
         if (replaced) |old| old.deinit(self.allocator);
-        if (job.update_sink) |sink| {
-            if (sink_copy) |*u| sink.notifyFn(sink.ctx, u);
-        }
     }
 };
 

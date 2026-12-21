@@ -684,6 +684,14 @@ pub const Writer = struct {
         _ = try self.mutateMetaLocked(.{ .rename = custom_title });
     }
 
+    pub fn renameAndReadTitles(self: *Writer, allocator: std.mem.Allocator, custom_title: []const u8) (MetaMutationError || error{OutOfMemory})!PersistedTitles {
+        try validateCustomTitle(custom_title);
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
+        _ = try self.mutateMetaLocked(.{ .rename = custom_title });
+        return (try self.readPersistedTitlesLocked(allocator)) orelse error.InvalidMeta;
+    }
+
     pub fn setArchived(self: *Writer, archived: bool) MetaMutationError!void {
         self.flush_mutex.lock();
         defer self.flush_mutex.unlock();
@@ -728,6 +736,10 @@ pub const Writer = struct {
     pub fn readPersistedTitles(self: *Writer, allocator: std.mem.Allocator) error{OutOfMemory}!?PersistedTitles {
         self.flush_mutex.lock();
         defer self.flush_mutex.unlock();
+        return self.readPersistedTitlesLocked(allocator);
+    }
+
+    fn readPersistedTitlesLocked(self: *Writer, allocator: std.mem.Allocator) error{OutOfMemory}!?PersistedTitles {
         const bytes = readMetaBytes(self.dir, allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
@@ -976,10 +988,12 @@ fn expandSkillInvocationExcerpt(allocator: std.mem.Allocator, record: []const u8
     defer scanner.deinit();
     if ((scanner.next() catch return null) != .object_begin) return null;
 
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(allocator);
+    var inv_name: ?[]u8 = null;
+    defer if (inv_name) |n| allocator.free(n);
+    var args_buf = std.ArrayList(u8).empty;
+    defer args_buf.deinit(allocator);
     const scratch_cap = max_bytes + 64;
-    var named = false;
+    var seen_args = false;
 
     while (true) {
         const key_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return null;
@@ -988,15 +1002,16 @@ fn expandSkillInvocationExcerpt(allocator: std.mem.Allocator, record: []const u8
         const key = tokenAsString(key_tok) orelse return null;
 
         if (std.mem.eql(u8, key, "invocation_name")) {
-            if (named) return null;
+            if (inv_name != null) return null;
             const name = (try readJsonStringAlloc(allocator, &scanner, scratch_cap)) orelse return null;
-            defer allocator.free(name);
-            if (name.len == 0) return null;
-            try out.append(allocator, '/');
-            try out.appendSlice(allocator, name);
-            named = true;
+            if (name.len == 0) {
+                allocator.free(name);
+                return null;
+            }
+            inv_name = name;
         } else if (std.mem.eql(u8, key, "arguments")) {
-            if (!named or (scanner.next() catch return null) != .object_begin) return null;
+            if (seen_args or (scanner.next() catch return null) != .object_begin) return null;
+            seen_args = true;
             while (true) {
                 const arg_key_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return null;
                 defer freeJsonToken(allocator, arg_key_tok);
@@ -1010,16 +1025,16 @@ fn expandSkillInvocationExcerpt(allocator: std.mem.Allocator, record: []const u8
                 while ((scanner.peekNextTokenType() catch return null) != .array_end) {
                     const val = (try readJsonStringAlloc(allocator, &scanner, scratch_cap)) orelse return null;
                     defer allocator.free(val);
-                    if (out.items.len < scratch_cap) {
-                        try out.append(allocator, ' ');
+                    if (args_buf.items.len < scratch_cap) {
+                        try args_buf.append(allocator, ' ');
                         const needs_quote = val.len == 0 or std.mem.indexOfAny(u8, val, " \t\n\"'\\") != null;
                         if (!needs_quote) {
-                            try out.appendSlice(allocator, val);
+                            try args_buf.appendSlice(allocator, val);
                         } else {
                             var aw: std.Io.Writer.Allocating = .init(allocator);
                             defer aw.deinit();
                             std.json.Stringify.encodeJsonString(val, .{}, &aw.writer) catch return error.OutOfMemory;
-                            try out.appendSlice(allocator, aw.written());
+                            try args_buf.appendSlice(allocator, aw.written());
                         }
                     }
                 }
@@ -1029,7 +1044,14 @@ fn expandSkillInvocationExcerpt(allocator: std.mem.Allocator, record: []const u8
             scanner.skipValue() catch return null;
         }
     }
-    if (!named or (scanner.next() catch return null) != .end_of_document) return null;
+    const name_slice = inv_name orelse return null;
+    if ((scanner.next() catch return null) != .end_of_document) return null;
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    try out.append(allocator, '/');
+    try out.appendSlice(allocator, name_slice);
+    try out.appendSlice(allocator, args_buf.items);
     const prefix = utf8.pagePrefix(out.items, max_bytes);
     if (prefix.len == 0) return null;
     return try allocator.dupe(u8, prefix);
@@ -2319,6 +2341,10 @@ pub const SessionListEntry = struct {
 pub fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.Allocator) ![]SessionListEntry {
     const project_dir = try projectDir(allocator, state_root, cwd);
     defer allocator.free(project_dir);
+    return listSessionsInProjectDir(project_dir, allocator);
+}
+
+pub fn listSessionsInProjectDir(project_dir: []const u8, allocator: std.mem.Allocator) ![]SessionListEntry {
     const root_path = try allocator.dupeZ(u8, project_dir);
     defer allocator.free(root_path);
 
@@ -2339,7 +2365,7 @@ pub fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.A
         const parsed_id = SessionId.fromSlice(name) orelse continue;
         if (std.mem.eql(u8, &parsed_id.bytes, &SessionId.single.bytes)) continue;
 
-        const full_path = try sessionDir(allocator, state_root, cwd, parsed_id);
+        const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ project_dir, parsed_id.bytes[0..] });
         errdefer allocator.free(full_path);
 
         const meta = readSessionMeta(full_path, allocator) catch {
@@ -5147,4 +5173,34 @@ test "firstUserPromptExcerpt and firstAssistantTextExcerpt handle long UTF-8, ho
     const asst_ex = (try firstAssistantTextExcerpt(a, conv_long.messages.items, 400)).?;
     defer a.free(asst_ex);
     try std.testing.expectEqualStrings("Visible assistant answer", asst_ex);
+}
+
+test "S7: expandSkillInvocationExcerpt handles arbitrary JSON key order and rejects duplicates" {
+    const a = std.testing.allocator;
+
+    var conv_reordered = Conversation.init(a);
+    defer conv_reordered.deinit();
+    try conv_reordered.appendText(
+        .user,
+        "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"extra\":true,\"values\":[\"pr\",\"1733\",\"needs quote\"]},\"invocation_name\":\"review\"}",
+    );
+    const expanded = (try firstUserPromptExcerpt(a, conv_reordered.messages.items, 1_000)).?;
+    defer a.free(expanded);
+    try std.testing.expectEqualStrings("/review pr 1733 \"needs quote\"", expanded);
+
+    var conv_dup = Conversation.init(a);
+    defer conv_dup.deinit();
+    try conv_dup.appendText(
+        .user,
+        "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"values\":[\"a\"]},\"arguments\":{\"values\":[\"b\"]},\"invocation_name\":\"review\"}",
+    );
+    try std.testing.expect((try firstUserPromptExcerpt(a, conv_dup.messages.items, 1_000)) == null);
+
+    var conv_no_name = Conversation.init(a);
+    defer conv_no_name.deinit();
+    try conv_no_name.appendText(
+        .user,
+        "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"values\":[\"a\"]}}",
+    );
+    try std.testing.expect((try firstUserPromptExcerpt(a, conv_no_name.messages.items, 1_000)) == null);
 }
