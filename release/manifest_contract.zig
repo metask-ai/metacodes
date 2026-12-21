@@ -73,6 +73,7 @@ pub const Manifest = struct {
     build: struct {
         optimize: []const u8,
         strip: bool,
+        tui: []const u8,
     },
     contract: struct {
         cli_surface_version: u32,
@@ -117,6 +118,7 @@ pub const Expected = struct {
     zig_target: []const u8,
     optimize: []const u8,
     strip: bool,
+    tui: TuiLayout,
     cli_surface_version: u32,
     binary_abi_version: u32,
     binary_abi_revision: u32,
@@ -210,7 +212,10 @@ pub fn validateIdentity(manifest: Manifest, expected: Expected) Error!void {
         !std.mem.eql(u8, manifest.target.os, expected.os) or
         !std.mem.eql(u8, manifest.target.abi, expected.abi) or
         !std.mem.eql(u8, manifest.target.zig_target, expected.zig_target)) return error.TargetMismatch;
-    if (!std.mem.eql(u8, manifest.build.optimize, expected.optimize) or manifest.build.strip != expected.strip) return error.BuildMismatch;
+    const tui_layout = std.meta.stringToEnum(TuiLayout, manifest.build.tui) orelse return error.BuildMismatch;
+    if (!std.mem.eql(u8, manifest.build.optimize, expected.optimize) or
+        manifest.build.strip != expected.strip or
+        tui_layout != expected.tui) return error.BuildMismatch;
     if (manifest.contract.cli_surface_version != expected.cli_surface_version or
         !std.mem.eql(u8, manifest.contract.binary_abi_status, "experimental") or
         manifest.contract.binary_abi_version != expected.binary_abi_version or
@@ -403,24 +408,14 @@ pub const lean_runtime_licenses = [_][]const u8{
     "share/licenses/libuv-LICENSE-extra",
 };
 
-pub const MAX_EXPECTED_FILES: usize = 26;
+pub const MAX_EXPECTED_FILES: usize = 25;
 
 pub const tui_notices_path = "share/licenses/metacodes-tui-NOTICES.md";
 
 pub const TuiLayout = enum {
-    none,
     embedded,
-    separate,
+    off,
 };
-
-pub const tui_files = [_][2][]const u8{
-    .{ "bin/metacodes-tui", "bin/metacodes-tui.exe" },
-    .{ tui_notices_path, tui_notices_path },
-};
-
-pub fn tuiBinaryPath(os: []const u8) []const u8 {
-    return if (std.mem.eql(u8, os, "windows")) tui_files[0][1] else tui_files[0][0];
-}
 
 pub fn shipsBusybox(os: []const u8) bool {
     return std.mem.eql(u8, os, "linux") or std.mem.eql(u8, os, "windows");
@@ -484,13 +479,9 @@ pub fn expectedFiles(
         count += 2;
     }
     switch (tui_layout) {
-        .none => {},
+        .off => {},
         .embedded => {
             buffer[count] = tui_notices_path;
-            count += 1;
-        },
-        .separate => for (tui_files) |names| {
-            buffer[count] = if (is_windows) names[1] else names[0];
             count += 1;
         },
     }
@@ -631,7 +622,7 @@ fn validManifest(components: []const Component, files: []const FileEntry) Manife
         .source = .{ .commit = test_commit, .dirty = false },
         .toolchain = .{ .zig_version = "0.16.0" },
         .target = .{ .id = "x86_64-linux-gnu", .architecture = "x86_64", .os = "linux", .abi = "gnu", .zig_target = "x86_64-linux-gnu" },
-        .build = .{ .optimize = "ReleaseSafe", .strip = true },
+        .build = .{ .optimize = "ReleaseSafe", .strip = true, .tui = "off" },
         .contract = .{ .cli_surface_version = 1, .binary_abi_status = "experimental", .binary_abi_version = 1, .binary_abi_revision = 28, .config_schema_version = 1 },
         .components = components,
         .compatibility = .{ .requires = &requires, .fails_without = &fails_without, .degraded_without = &degraded_without },
@@ -653,6 +644,7 @@ fn expectedStable() Expected {
         .zig_target = "x86_64-linux-gnu",
         .optimize = "ReleaseSafe",
         .strip = true,
+        .tui = .off,
         .cli_surface_version = 1,
         .binary_abi_version = 1,
         .binary_abi_revision = 28,
@@ -663,7 +655,7 @@ fn expectedStable() Expected {
 const PathStorage = [5][MAX_COMPONENT_PATH]u8;
 
 fn linuxExpectedPaths(buffer: *[MAX_EXPECTED_FILES][]const u8, storage: *PathStorage) []const []const u8 {
-    return expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .none, buffer, storage);
+    return expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .off, buffer, storage);
 }
 
 test "a valid stable manifest passes every validator" {
@@ -716,7 +708,7 @@ test "a valid Windows manifest names the .exe files and their sidecars and no sa
     expected.zig_target = "x86_64-windows-gnu";
     var buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var storage: PathStorage = undefined;
-    try validateManifest(manifest, expected, expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .none, &buffer, &storage));
+    try validateManifest(manifest, expected, expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .off, &buffer, &storage));
     var with_helper: [linux_files.len]FileEntry = undefined;
     @memcpy(with_helper[0..files.len], &files);
     with_helper[files.len] = .{ .path = "bin/metacodes-fs-helper.exe", .sha256 = digest_a };
@@ -726,7 +718,7 @@ test "a valid Windows manifest names the .exe files and their sidecars and no sa
         }
     }.less);
     manifest.files = &with_helper;
-    try testing.expectError(error.UnexpectedFile, validateManifest(manifest, expected, expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .none, &buffer, &storage)));
+    try testing.expectError(error.UnexpectedFile, validateManifest(manifest, expected, expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .off, &buffer, &storage)));
 }
 
 test "a valid pre manifest carries the commit as build metadata and no tag" {
@@ -757,7 +749,7 @@ test "the schema example parses into Manifest" {
         \\ "source":{"commit":"0123456789abcdef0123456789abcdef01234567","dirty":false},
         \\ "toolchain":{"zig_version":"0.16.0"},
         \\ "target":{"id":"x86_64-linux-gnu","architecture":"x86_64","os":"linux","abi":"gnu","zig_target":"x86_64-linux-gnu"},
-        \\ "build":{"optimize":"ReleaseSafe","strip":true},
+        \\ "build":{"optimize":"ReleaseSafe","strip":true,"tui":"off"},
         \\ "contract":{"cli_surface_version":1,"binary_abi_status":"experimental","binary_abi_version":1,"binary_abi_revision":28,"config_schema_version":1},
         \\ "components":[{"role":"primary_executable","name":"metacodes","path":"bin/metacodes","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"0.1.0"}],
         \\ "compatibility":{"requires":[],"fails_without":[],"degraded_without":[]},
@@ -825,6 +817,15 @@ test "identity rules each have their own error" {
     try testing.expectError(error.TargetMismatch, validateIdentity(m, expected));
     m = base;
     m.build.strip = false;
+    try testing.expectError(error.BuildMismatch, validateIdentity(m, expected));
+    m = base;
+    m.build.tui = "embedded";
+    try testing.expectError(error.BuildMismatch, validateIdentity(m, expected));
+    m = base;
+    m.build.tui = "separate";
+    try testing.expectError(error.BuildMismatch, validateIdentity(m, expected));
+    m = base;
+    m.build.tui = "none";
     try testing.expectError(error.BuildMismatch, validateIdentity(m, expected));
     m = base;
     m.contract.binary_abi_revision = 14;
@@ -906,8 +907,8 @@ test "file rules each have their own error" {
     // The pre channel may ship without the licence; stable never does.
     var pre_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var pre_storage: PathStorage = undefined;
-    const pre_paths = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", false, .none, &pre_buffer, &pre_storage);
-    try testing.expectEqual(@as(usize, MAX_EXPECTED_FILES - tui_files.len - 1), pre_paths.len);
+    const pre_paths = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", false, .off, &pre_buffer, &pre_storage);
+    try testing.expectEqual(@as(usize, MAX_EXPECTED_FILES - 2), pre_paths.len);
     var without_license: [linux_files.len - 1]FileEntry = undefined;
     var count: usize = 0;
     for (linux_files) |file| {
@@ -1033,16 +1034,16 @@ test "compatibility rules each have their own error" {
 test "the expected file list is sorted and target-specific" {
     var buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var storage: PathStorage = undefined;
-    const linux = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .none, &buffer, &storage);
-    try testing.expectEqual(MAX_EXPECTED_FILES - tui_files.len, linux.len);
+    const linux = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .off, &buffer, &storage);
+    try testing.expectEqual(MAX_EXPECTED_FILES - 1, linux.len);
     for (linux[1..], 0..) |path, index| try testing.expect(std.mem.order(u8, linux[index], path) == .lt);
     try testing.expectEqualStrings("bin/busybox", linux[0]);
     try testing.expectEqualStrings("bin/metacodes", linux[1]);
     for (linux, linux_files) |path, file| try testing.expectEqualStrings(file.path, path);
     var windows_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var windows_storage: PathStorage = undefined;
-    const windows = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .none, &windows_buffer, &windows_storage);
-    try testing.expectEqual(MAX_EXPECTED_FILES - tui_files.len - 1, windows.len);
+    const windows = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .off, &windows_buffer, &windows_storage);
+    try testing.expectEqual(MAX_EXPECTED_FILES - 2, windows.len);
     try testing.expectEqualStrings("bin/busybox.exe", windows[0]);
     try testing.expectEqualStrings("bin/metacodes.exe", windows[1]);
     try testing.expectEqualStrings("libexec/metacodes/metacodes-lean-kernel.exe", windows[3]);
@@ -1051,51 +1052,99 @@ test "the expected file list is sorted and target-specific" {
     try testing.expectEqualStrings("vendor/tinykg/tinykgd.exe", windows[windows.len - 2]);
     var macos_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var macos_storage: PathStorage = undefined;
-    const macos = expectedFiles("macos", "share/doc/CHANGELOG-0.1.0.md", true, .none, &macos_buffer, &macos_storage);
-    try testing.expectEqual(MAX_EXPECTED_FILES - tui_files.len - 2, macos.len);
+    const macos = expectedFiles("macos", "share/doc/CHANGELOG-0.1.0.md", true, .off, &macos_buffer, &macos_storage);
+    try testing.expectEqual(MAX_EXPECTED_FILES - 3, macos.len);
     for (macos) |path| try testing.expect(std.mem.indexOf(u8, path, "busybox") == null);
 }
 
-test "a unit that carries the Rust interface lists it and its notices" {
-    var buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
+test "embedded and off tui layouts validate notices and forbid a separate binary" {
     var storage: PathStorage = undefined;
-    const linux = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .separate, &buffer, &storage);
-    try testing.expectEqual(MAX_EXPECTED_FILES, linux.len);
-    for (linux[1..], 0..) |path, index| try testing.expect(std.mem.order(u8, linux[index], path) == .lt);
-    try testing.expect(indexOfPath(linux, "bin/metacodes-tui") != null);
-    try testing.expect(indexOfPath(linux, "share/licenses/metacodes-tui-NOTICES.md") != null);
-    var windows_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
-    var windows_storage: PathStorage = undefined;
-    const windows = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .separate, &windows_buffer, &windows_storage);
-    try testing.expect(indexOfPath(windows, "bin/metacodes-tui.exe") != null);
-    try testing.expectEqualStrings("bin/metacodes-tui.exe", tuiBinaryPath("windows"));
-    try testing.expectEqualStrings("bin/metacodes-tui", tuiBinaryPath("macos"));
-    var files: [linux_files.len + tui_files.len]FileEntry = undefined;
-    for (linux_files, 0..) |file, index| files[index] = file;
-    for (tui_files, 0..) |names, index| files[linux_files.len + index] = .{ .path = names[0], .sha256 = linux_files[0].sha256 };
-    std.mem.sort(FileEntry, &files, {}, struct {
-        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
-            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
-        }
-    }.less);
-    try validateFiles(&files, linux);
-    try testing.expectError(error.MissingFile, validateFiles(&linux_files, linux));
-    var without_tui: [MAX_EXPECTED_FILES][]const u8 = undefined;
-    try testing.expectError(error.UnexpectedFile, validateFiles(&files, expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .none, &without_tui, &storage)));
+    var off_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
+    const off = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .off, &off_buffer, &storage);
+    try testing.expectEqual(MAX_EXPECTED_FILES - 1, off.len);
+    try testing.expect(indexOfPath(off, "bin/metacodes-tui") == null);
+    try testing.expect(indexOfPath(off, tui_notices_path) == null);
+
     var embedded_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     const embedded = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .embedded, &embedded_buffer, &storage);
-    try testing.expectEqual(MAX_EXPECTED_FILES - 1, embedded.len);
+    try testing.expectEqual(MAX_EXPECTED_FILES, embedded.len);
+    for (embedded[1..], 0..) |path, index| try testing.expect(std.mem.order(u8, embedded[index], path) == .lt);
     try testing.expect(indexOfPath(embedded, "bin/metacodes-tui") == null);
     try testing.expect(indexOfPath(embedded, tui_notices_path) != null);
-    try testing.expectError(error.UnexpectedFile, validateFiles(&files, embedded));
-    try testing.expectError(error.MissingFile, validateFiles(&linux_files, embedded));
+
     var embedded_files: [linux_files.len + 1]FileEntry = undefined;
     for (linux_files, 0..) |file, index| embedded_files[index] = file;
-    embedded_files[linux_files.len] = .{ .path = tui_notices_path, .sha256 = linux_files[0].sha256 };
+    embedded_files[linux_files.len] = .{ .path = tui_notices_path, .sha256 = digest_a };
     std.mem.sort(FileEntry, &embedded_files, {}, struct {
         fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
             return std.mem.order(u8, lhs.path, rhs.path) == .lt;
         }
     }.less);
+
+    var with_separate_files: [linux_files.len + 2]FileEntry = undefined;
+    for (embedded_files, 0..) |file, index| with_separate_files[index] = file;
+    with_separate_files[embedded_files.len] = .{ .path = "bin/metacodes-tui", .sha256 = digest_a };
+    std.mem.sort(FileEntry, &with_separate_files, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+
     try validateFiles(&embedded_files, embedded);
+    try testing.expectError(error.MissingFile, validateFiles(&linux_files, embedded));
+    try testing.expectError(error.UnexpectedFile, validateFiles(&with_separate_files, embedded));
+    try validateFiles(&linux_files, off);
+    try testing.expectError(error.UnexpectedFile, validateFiles(&embedded_files, off));
+    try testing.expectError(error.UnexpectedFile, validateFiles(&with_separate_files, off));
+
+    var windows_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
+    const windows_embedded = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .embedded, &windows_buffer, &storage);
+    try testing.expect(indexOfPath(windows_embedded, "bin/metacodes-tui.exe") == null);
+    try testing.expect(indexOfPath(windows_embedded, tui_notices_path) != null);
+
+    var win_base_files: [linux_files.len - 1]FileEntry = undefined;
+    var win_count: usize = 0;
+    for (linux_files) |file| {
+        if (std.mem.eql(u8, file.path, "bin/metacodes-fs-helper")) continue;
+        var entry = file;
+        const renames = [_][2][]const u8{
+            .{ "bin/metacodes", "bin/metacodes.exe" },
+            .{ "bin/rg", "bin/rg.exe" },
+            .{ "bin/busybox", "bin/busybox.exe" },
+            .{ "libexec/metacodes/metacodes-lean-kernel", "libexec/metacodes/metacodes-lean-kernel.exe" },
+            .{ "libexec/metacodes/metacodes-lean-kernel.build-receipt.json", "libexec/metacodes/metacodes-lean-kernel.exe.build-receipt.json" },
+            .{ "libexec/metacodes/metacodes-lean-kernel.provenance.json", "libexec/metacodes/metacodes-lean-kernel.exe.provenance.json" },
+            .{ "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe" },
+            .{ "vendor/tinykg/tinykgd", "vendor/tinykg/tinykgd.exe" },
+        };
+        for (renames) |rename| if (std.mem.eql(u8, file.path, rename[0])) {
+            entry.path = rename[1];
+        };
+        win_base_files[win_count] = entry;
+        win_count += 1;
+    }
+    var win_embedded_files: [win_base_files.len + 1]FileEntry = undefined;
+    @memcpy(win_embedded_files[0..win_base_files.len], &win_base_files);
+    win_embedded_files[win_base_files.len] = .{ .path = tui_notices_path, .sha256 = digest_a };
+    std.mem.sort(FileEntry, &win_base_files, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+    std.mem.sort(FileEntry, &win_embedded_files, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+    var win_with_tui_exe: [win_embedded_files.len + 1]FileEntry = undefined;
+    @memcpy(win_with_tui_exe[0..win_embedded_files.len], &win_embedded_files);
+    win_with_tui_exe[win_embedded_files.len] = .{ .path = "bin/metacodes-tui.exe", .sha256 = digest_a };
+    std.mem.sort(FileEntry, &win_with_tui_exe, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+    try validateFiles(&win_embedded_files, windows_embedded);
+    try testing.expectError(error.MissingFile, validateFiles(&win_base_files, windows_embedded));
+    try testing.expectError(error.UnexpectedFile, validateFiles(&win_with_tui_exe, windows_embedded));
 }

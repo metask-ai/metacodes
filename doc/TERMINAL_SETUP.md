@@ -355,11 +355,11 @@ is stopped, the answer is `ctrl-j`, and the first-start question is not asked.
 | `ctrl-j` | any other terminal; Apple Terminal with the mapping but no record of setup, with a record that cannot be read, outside Terminal's process tree, or when its settings could not be read within two seconds |
 | `backslash` | `METACODES_NO_PROBE` is set or there is no state directory: nothing is looked up |
 
-`metacodes` works this out before it hands the terminal to `metacodes-tui` and
-passes it on in `METACODES_TUI_NEWLINE`, in the same spelling; whatever the
-variable held before is replaced. `metacodes-tui` reads the variable and takes
-it out of its environment, and after `/terminal-setup` changes something it
-asks `metacodes terminal-setup --newline-state` again.
+`metacodes` works this out before starting the terminal interface (passing it
+directly in-process for single-engine builds, or in `METACODES_TUI_NEWLINE` for
+external handoff builds, replacing any previous value). The interface reads it
+and, after `/terminal-setup` changes something, asks
+`metacodes terminal-setup --newline-state` again.
 
 ## Selecting text with the mouse
 

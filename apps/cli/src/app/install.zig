@@ -151,6 +151,11 @@ pub const UnitManifest = struct {
     release: struct { version: []const u8, channel: []const u8 = "" },
     source: struct { commit: []const u8 = "", dirty: bool = false } = .{},
     target: struct { id: []const u8 = "" } = .{},
+    build: struct {
+        optimize: []const u8 = "",
+        strip: ?bool = null,
+        tui: ?[]const u8 = null,
+    } = .{},
     files: []const FileEntry,
 };
 
@@ -200,7 +205,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .force = options.force,
     }, log);
     // What the install being replaced shipped, to remove what this one drops.
-    const previous: ?UnitManifest = if (in_place) null else readUnitManifest(arena, io, options.prefix) catch null;
+    const previous: ?UnitManifest = if (in_place) null else readInstalledUnitManifest(arena, io, options.prefix) catch null;
     // Refuse a bad SDK before anything is written.
     const sdk_manifest: ?SdkManifest = switch (options.sdk) {
         .install => |sdk| try readSdkManifest(arena, io, sdk),
@@ -286,6 +291,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         try expectDigest(arena, io, destination, file.sha256);
     }
     if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, log);
+    if (!in_place) removeLegacyTui(arena, io, prefix, manifest, log);
     if (!in_place) {
         try placeFile(arena, io, try std.fs.path.join(arena, &.{ source_root, "manifest.json" }), try std.fs.path.join(arena, &.{ prefix, "manifest.json" }));
     }
@@ -605,13 +611,26 @@ fn chooseStateRoot(arena: std.mem.Allocator, options: Options, previous_root: ?[
 }
 
 /// The release manifest of the unit (or install) at `root`.
-pub fn readUnitManifest(arena: std.mem.Allocator, io: std.Io, root: []const u8) !UnitManifest {
+fn readUnitManifestMode(arena: std.mem.Allocator, io: std.Io, root: []const u8, require_tui: bool) !UnitManifest {
     const path = try std.fs.path.join(arena, &.{ root, "manifest.json" });
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4 << 20));
     const manifest = std.json.parseFromSliceLeaky(UnitManifest, arena, bytes, .{ .ignore_unknown_fields = true }) catch
         return error.UnsupportedManifest;
     if (!std.mem.eql(u8, manifest.name, unit_name) or manifest.schema_version != unit_schema) return error.UnsupportedManifest;
+    if (manifest.build.tui) |tui| {
+        if (!std.mem.eql(u8, tui, "embedded") and !std.mem.eql(u8, tui, "off")) return error.UnsupportedManifest;
+    } else if (require_tui) {
+        return error.UnsupportedManifest;
+    }
     return manifest;
+}
+
+pub fn readUnitManifest(arena: std.mem.Allocator, io: std.Io, root: []const u8) !UnitManifest {
+    return readUnitManifestMode(arena, io, root, true);
+}
+
+pub fn readInstalledUnitManifest(arena: std.mem.Allocator, io: std.Io, root: []const u8) !UnitManifest {
+    return readUnitManifestMode(arena, io, root, false);
 }
 
 const Replace = struct { replace_version: bool, allow_downgrade: bool, force: bool };
@@ -783,7 +802,7 @@ pub const Measurement = struct {
 pub fn measure(arena: std.mem.Allocator, io: std.Io, prefix: []const u8) !Measurement {
     const record = try readRecord(arena, io, prefix);
     var result: Measurement = .{ .record = record, .manifest = null, .sdk = null, .problem = null };
-    result.manifest = readUnitManifest(arena, io, prefix) catch |err| switch (err) {
+    result.manifest = readInstalledUnitManifest(arena, io, prefix) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => null,
     };
@@ -873,6 +892,58 @@ fn isLockError(err: anyerror) bool {
     };
 }
 
+const legacy_tui_rel = if (is_windows) "bin/metacodes-tui.exe" else "bin/metacodes-tui";
+
+fn manifestHasPath(manifest: UnitManifest, path: []const u8) bool {
+    for (manifest.files) |file| {
+        if (std.mem.eql(u8, file.path, path)) return true;
+    }
+    return false;
+}
+
+fn removeFileWithOps(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    prefix: []const u8,
+    rel: []const u8,
+    log: *std.Io.Writer,
+    ops: RemoveOps,
+    pid: u64,
+) !void {
+    const path = try std.fs.path.join(arena, &.{ prefix, rel });
+    ops.delete_file(ops.ctx, io, path) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => {
+            if (ops.allow_rename_aside and isDroppedExecutable(rel) and isLockError(err)) {
+                var renamed = false;
+                var last_err: anyerror = err;
+                for (0..65) |attempt| {
+                    const aside = if (attempt == 0)
+                        try std.fmt.allocPrint(arena, "{s}.{d}.old", .{ path, pid })
+                    else
+                        try std.fmt.allocPrint(arena, "{s}.{d}.{d}.old", .{ path, pid, attempt });
+                    ops.rename_aside(ops.ctx, io, path, aside) catch |rename_err| {
+                        last_err = rename_err;
+                        if (rename_err == error.PathAlreadyExists or isLockError(rename_err)) continue;
+                        return replaceError(err);
+                    };
+                    if (attempt == 0) {
+                        try log.print("moved {s} aside to {s}.{d}.old (in use; will be removed on the next update)\n", .{ rel, rel, pid });
+                    } else {
+                        try log.print("moved {s} aside to {s}.{d}.{d}.old (in use; will be removed on the next update)\n", .{ rel, rel, pid, attempt });
+                    }
+                    renamed = true;
+                    break;
+                }
+                if (!renamed) return replaceError(last_err);
+                return;
+            }
+            return replaceError(err);
+        },
+    };
+    try log.print("removed {s} (not part of this version)\n", .{rel});
+}
+
 fn removeDroppedWithOps(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -883,42 +954,39 @@ fn removeDroppedWithOps(
     ops: RemoveOps,
 ) !void {
     const pid = ops.pid orelse @as(u64, @intCast(@import("platform").process.currentPid()));
-    outer: for (old.files) |file| {
+    for (old.files) |file| {
         checkRelative(file.path) catch continue;
-        for (new.files) |kept| if (std.mem.eql(u8, kept.path, file.path)) continue :outer;
-        const path = try std.fs.path.join(arena, &.{ prefix, file.path });
-        ops.delete_file(ops.ctx, io, path) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => {
-                if (ops.allow_rename_aside and isDroppedExecutable(file.path) and isLockError(err)) {
-                    var renamed = false;
-                    var last_err: anyerror = err;
-                    for (0..65) |attempt| {
-                        const aside = if (attempt == 0)
-                            try std.fmt.allocPrint(arena, "{s}.{d}.old", .{ path, pid })
-                        else
-                            try std.fmt.allocPrint(arena, "{s}.{d}.{d}.old", .{ path, pid, attempt });
-                        ops.rename_aside(ops.ctx, io, path, aside) catch |rename_err| {
-                            last_err = rename_err;
-                            if (rename_err == error.PathAlreadyExists or isLockError(rename_err)) continue;
-                            return replaceError(err);
-                        };
-                        if (attempt == 0) {
-                            try log.print("moved {s} aside to {s}.{d}.old (in use; will be removed on the next update)\n", .{ file.path, file.path, pid });
-                        } else {
-                            try log.print("moved {s} aside to {s}.{d}.{d}.old (in use; will be removed on the next update)\n", .{ file.path, file.path, pid, attempt });
-                        }
-                        renamed = true;
-                        break;
-                    }
-                    if (!renamed) return replaceError(last_err);
-                    continue;
-                }
-                return replaceError(err);
-            },
-        };
-        try log.print("removed {s} (not part of this version)\n", .{file.path});
+        if (manifestHasPath(new, file.path)) continue;
+        try removeFileWithOps(arena, io, prefix, file.path, log, ops, pid);
     }
+}
+
+fn removeLegacyTuiWithOps(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    prefix: []const u8,
+    rel: []const u8,
+    new: UnitManifest,
+    log: *std.Io.Writer,
+    ops: RemoveOps,
+    pid: u64,
+) void {
+    if (manifestHasPath(new, rel)) return;
+    removeFileWithOps(arena, io, prefix, rel, log, ops, pid) catch |err| {
+        const path = std.fs.path.join(arena, &.{ prefix, rel }) catch rel;
+        log.print("warning: could not remove legacy {s} ({s}); leaving it in place\n", .{ path, @errorName(err) }) catch {};
+        log.flush() catch {};
+    };
+}
+
+pub fn removeLegacyTui(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, new: UnitManifest, log: *std.Io.Writer) void {
+    var dummy: u8 = 0;
+    const pid = @as(u64, @intCast(@import("platform").process.currentPid()));
+    removeLegacyTuiWithOps(arena, io, prefix, legacy_tui_rel, new, log, .{
+        .ctx = @ptrCast(&dummy),
+        .delete_file = defaultDeleteFile,
+        .rename_aside = defaultRenameAside,
+    }, pid);
 }
 
 fn removeDropped(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, old: UnitManifest, new: UnitManifest, log: *std.Io.Writer) !void {
@@ -1155,6 +1223,7 @@ test "install retry after removeDropped failure recovers to new manifest" {
                 .release = .{ .version = ver, .channel = "stable" },
                 .source = .{ .commit = "0123456789ab", .dirty = false },
                 .target = .{ .id = "x86_64-linux-gnu" },
+                .build = .{ .tui = "embedded" },
                 .files = files.items,
             }, .{ .whitespace = .indent_2 });
             try c.writeFile(testing.io, .{ .sub_path = try std.fs.path.join(alloc, &.{ dir, "manifest.json" }), .data = m });
@@ -1862,6 +1931,7 @@ const Fixture = struct {
             .schema_version = unit_schema,
             .name = unit_name,
             .release = .{ .version = version, .channel = channel },
+            .build = .{ .tui = "embedded" },
             .files = entries.items,
         }, .{ .emit_null_optional_fields = false });
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "unit/manifest.json", .data = manifest });
@@ -3959,4 +4029,180 @@ test "removeDropped renames a locked Windows executable aside and refuses non-ex
     });
     try testing.expect(missing_state.renamed_from == null);
     try testing.expectEqual(@as(usize, 0), missing_log.written().len);
+}
+
+test "removeLegacyTui removes exact legacy binary and preserves neighbors" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const prefix = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    try tmp.dir.createDirPath(testing.io, "bin");
+    const live_cli = if (is_windows) "bin/metacodes.exe" else "bin/metacodes";
+    const live_rg = if (is_windows) "bin/rg.exe" else "bin/rg";
+    const keep_files = [_][]const u8{
+        live_cli,
+        live_rg,
+        "bin/metacodes-tui.bak",
+        "bin/metacodes-tui-helper",
+        "bin/other",
+    };
+    for (keep_files) |rel| try tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "keep" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = legacy_tui_rel, .data = "legacy" });
+
+    const new_manifest: UnitManifest = .{
+        .schema_version = 2,
+        .name = unit_name,
+        .release = .{ .version = "0.19.0", .channel = "stable" },
+        .build = .{ .tui = "embedded" },
+        .files = &.{.{ .path = live_cli, .sha256 = "a" ** 64 }},
+    };
+    var log: std.Io.Writer.Allocating = .init(a);
+    removeLegacyTui(a, testing.io, prefix, new_manifest, &log.writer);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, legacy_tui_rel, .{}));
+    for (keep_files) |rel| try tmp.dir.access(testing.io, rel, .{});
+
+    var second_log: std.Io.Writer.Allocating = .init(a);
+    removeLegacyTui(a, testing.io, prefix, new_manifest, &second_log.writer);
+    try testing.expectEqualStrings("", second_log.written());
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = legacy_tui_rel, .data = "downgrade-tui" });
+    const old_manifest: UnitManifest = .{
+        .schema_version = 2,
+        .name = unit_name,
+        .release = .{ .version = "0.18.2", .channel = "stable" },
+        .files = &.{.{ .path = legacy_tui_rel, .sha256 = "b" ** 64 }},
+    };
+    var downgrade_log: std.Io.Writer.Allocating = .init(a);
+    removeLegacyTui(a, testing.io, prefix, old_manifest, &downgrade_log.writer);
+    try tmp.dir.access(testing.io, legacy_tui_rel, .{});
+}
+
+test "removeLegacyTuiWithOps warns and preserves file on Windows exhausted rename attempts and POSIX permission errors" {
+    const State = struct {
+        delete_err: anyerror,
+        rename_err: anyerror = error.PathAlreadyExists,
+        rename_calls: usize = 0,
+        fn delete(ctx: *anyopaque, _: std.Io, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.delete_err;
+        }
+        fn rename(ctx: *anyopaque, _: std.Io, _: []const u8, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.rename_calls += 1;
+            return self.rename_err;
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const new_manifest: UnitManifest = .{
+        .schema_version = 2,
+        .name = unit_name,
+        .release = .{ .version = "0.19.0", .channel = "stable" },
+        .build = .{ .tui = "embedded" },
+        .files = &.{.{ .path = "bin/metacodes", .sha256 = "a" ** 64 }},
+    };
+
+    var win_state: State = .{ .delete_err = error.AccessDenied, .rename_err = error.PathAlreadyExists };
+    var win_log: std.Io.Writer.Allocating = .init(a);
+    removeLegacyTuiWithOps(a, testing.io, "/prefix", "bin/metacodes-tui.exe", new_manifest, &win_log.writer, .{
+        .allow_rename_aside = true,
+        .pid = 777,
+        .ctx = @ptrCast(&win_state),
+        .delete_file = State.delete,
+        .rename_aside = State.rename,
+    }, 777);
+    try testing.expectEqual(@as(usize, 65), win_state.rename_calls);
+    try testing.expect(std.mem.indexOf(u8, win_log.written(), "warning:") != null);
+    try testing.expect(std.mem.indexOf(u8, win_log.written(), "bin/metacodes-tui.exe") != null);
+
+    var posix_state: State = .{ .delete_err = error.PermissionDenied };
+    var posix_log: std.Io.Writer.Allocating = .init(a);
+    removeLegacyTuiWithOps(a, testing.io, "/prefix", "bin/metacodes-tui", new_manifest, &posix_log.writer, .{
+        .allow_rename_aside = false,
+        .pid = 777,
+        .ctx = @ptrCast(&posix_state),
+        .delete_file = State.delete,
+        .rename_aside = State.rename,
+    }, 777);
+    try testing.expectEqual(@as(usize, 0), posix_state.rename_calls);
+    try testing.expect(std.mem.indexOf(u8, posix_log.written(), "warning:") != null);
+    try testing.expect(std.mem.indexOf(u8, posix_log.written(), "bin/metacodes-tui") != null);
+}
+
+test "removeFileWithOps renames locked bin/metacodes-tui.exe aside on Windows" {
+    const State = struct {
+        renamed_from: ?[]const u8 = null,
+        renamed_to: ?[]const u8 = null,
+        arena: std.mem.Allocator,
+        fn delete(_: *anyopaque, _: std.Io, _: []const u8) anyerror!void {
+            return error.AccessDenied;
+        }
+        fn rename(ctx: *anyopaque, _: std.Io, from: []const u8, to: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.renamed_from = try self.arena.dupe(u8, from);
+            self.renamed_to = try self.arena.dupe(u8, to);
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var state: State = .{ .arena = a };
+    var log: std.Io.Writer.Allocating = .init(a);
+    try testing.expect(isDroppedExecutable("bin/metacodes-tui.exe"));
+    try removeFileWithOps(a, testing.io, "/prefix", "bin/metacodes-tui.exe", &log.writer, .{
+        .allow_rename_aside = true,
+        .pid = 777,
+        .ctx = @ptrCast(&state),
+        .delete_file = State.delete,
+        .rename_aside = State.rename,
+    }, 777);
+    const expected_from = try std.fs.path.join(a, &.{ "/prefix", "bin/metacodes-tui.exe" });
+    const expected_to = try std.fmt.allocPrint(a, "{s}.777.old", .{expected_from});
+    try testing.expectEqualStrings(expected_from, state.renamed_from.?);
+    try testing.expectEqualStrings(expected_to, state.renamed_to.?);
+}
+
+test "readUnitManifest requires build.tui while readInstalledUnitManifest accepts 0.18.x without it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "manifest.json",
+        .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.18.2\",\"channel\":\"stable\"},\"files\":[]}",
+    });
+    const old = try readInstalledUnitManifest(a, testing.io, root);
+    try testing.expect(old.build.tui == null);
+    try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
+    var install_log: std.Io.Writer.Allocating = .init(a);
+    try testing.expectError(error.UnsupportedManifest, run(a, testing.io, root, .{ .prefix = try std.fs.path.join(a, &.{ root, "dst" }), .self_check = false }, &install_log.writer));
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "manifest.json",
+        .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"build\":{\"tui\":null},\"files\":[]}",
+    });
+    try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
+    try testing.expect((try readInstalledUnitManifest(a, testing.io, root)).build.tui == null);
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "manifest.json",
+        .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"build\":{\"tui\":\"embedded\"},\"files\":[]}",
+    });
+    const embedded = try readUnitManifest(a, testing.io, root);
+    try testing.expectEqualStrings("embedded", embedded.build.tui.?);
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "manifest.json",
+        .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"build\":{\"tui\":\"separate\"},\"files\":[]}",
+    });
+    try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
+    try testing.expectError(error.UnsupportedManifest, readInstalledUnitManifest(a, testing.io, root));
 }
