@@ -10,6 +10,7 @@
 const std = @import("std");
 const rng = @import("platform").rng;
 const sync = @import("platform").sync;
+const name_lookup = @import("platform").name_lookup;
 const time = @import("metacodes-base").util.time;
 const ResponseStatus = @import("metacodes-ai").api.http_status.ResponseStatus;
 const no_redirects = @import("metacodes-ai").api.http_status.no_redirects;
@@ -204,7 +205,7 @@ pub const WebTransport = struct {
         errdefer write_fence.release();
         return .{
             .allocator = allocator,
-            .http_client = .{ .allocator = allocator, .io = options.io },
+            .http_client = .{ .allocator = allocator, .io = name_lookup.cancelable(options.io) },
             .run_url = run_url,
             .markdown_url = markdown_url,
             .api_key = api_key,

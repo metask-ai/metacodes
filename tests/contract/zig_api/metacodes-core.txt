@@ -1064,6 +1064,9 @@ metacodes-core.agent_session.AgentSession.runUserParts: fn runUserParts( self: *
 metacodes-core.agent_session.AgentSession.setResponseObserver: fn setResponseObserver( self: *AgentSession, observer: ?@import("response_candidate.zig").Observer, ) void
 metacodes-core.agent_session.AgentSession.setConfiguredMcp: fn setConfiguredMcp(self: *AgentSession, servers: ?*const @import("configured.zig").Servers) void
 metacodes-core.agent_session.AgentSession.workingRoot: fn workingRoot(self: *const AgentSession) []const u8
+metacodes-core.agent_session.AgentSession.permissionMatchContext: fn permissionMatchContext(self: *const AgentSession) permission.MatchContext
+metacodes-core.agent_session.AgentSession.pushWorkingRoot: fn pushWorkingRoot(self: *AgentSession, path: []const u8, original: []const u8) anyerror!void
+metacodes-core.agent_session.AgentSession.popWorkingRoot: fn popWorkingRoot(self: *AgentSession, allocator: std.mem.Allocator) anyerror!?@import("worktree.zig").WorktreeEntry
 metacodes-core.agent_session.AgentSession.setCompactionControl: fn setCompactionControl( self: *AgentSession, control: ?@import("compaction_control.zig").Control, ) void
 metacodes-core.agent_session.AgentSession.setRunInputAdmission: fn setRunInputAdmission(self: *AgentSession, admission: ?run_input.Admission) void
 metacodes-core.agent_session.AgentSession.finishRunInputAdmission: fn finishRunInputAdmission(self: *AgentSession) void
@@ -10691,6 +10694,25 @@ metacodes-core.permission.PermissionDecisionOverride.decideFn: *const fn ( ctx: 
 metacodes-core.permission.PermissionDecisionOverride.decideCallFn: ?*const fn ( ctx: *anyopaque, tool_call_id: []const u8, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision = null
 metacodes-core.permission.PermissionDecisionOverride.decide: fn decide( self: DecisionOverride, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision
 metacodes-core.permission.PermissionDecisionOverride.decideCall: fn decideCall( self: DecisionOverride, tool_call_id: ?[]const u8, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision
+metacodes-core.permission.DecisionContext: struct
+metacodes-core.permission.DecisionContext.mode: Mode
+metacodes-core.permission.DecisionContext.rules: ?*const rule_matcher.RuleSet = null
+metacodes-core.permission.DecisionContext.active_skill: ?*const @import("active.zig").ActiveSkillState = null
+metacodes-core.permission.DecisionContext.settings: ?*const settings_mod.MergedSettings = null
+metacodes-core.permission.DecisionContext.session_rules: ?*SessionRules = null
+metacodes-core.permission.DecisionContext.decision_override: ?DecisionOverride = null
+metacodes-core.permission.DecisionContext.tool_call_id: ?[]const u8 = null
+metacodes-core.permission.DecisionContext.match_ctx: rule_spec.MatchContext = .{}
+metacodes-core.permission.DecisionContext.sandbox: ?*const sandbox_config.SandboxSettings = null
+metacodes-core.permission.DecisionContext.hooks: ?*const hooks_mod.HookSet = null
+metacodes-core.permission.DecisionContext.hook_allocator: ?std.mem.Allocator = null
+metacodes-core.permission.DecisionContext.memdir_abs: []const u8 = ""
+metacodes-core.permission.DecisionContext.memdir_allocator: ?std.mem.Allocator = null
+metacodes-core.permission.DecisionContext.path_check_allocator: ?std.mem.Allocator = null
+metacodes-core.permission.DecisionContext.sessions_root_abs: []const u8 = ""
+metacodes-core.permission.effectiveMode: fn effectiveMode(mode: Mode, settings: ?*const settings_mod.MergedSettings) Mode
+metacodes-core.permission.currentPublishesPolicyDecision: fn currentPublishesPolicyDecision() ?bool
+metacodes-core.permission.currentDecisionContext: fn currentDecisionContext() ?*const DecisionContext
 metacodes-core.permission.ToolCategory = metacodes-core.tool_context.ToolCategory
 metacodes-core.permission.RiskLevel: enum
 metacodes-core.permission.RiskLevel.low
@@ -10746,9 +10768,11 @@ metacodes-core.permission.PermissionContext.memdir_abs: []const u8 = ""
 metacodes-core.permission.PermissionContext.sessions_root_abs: []const u8 = ""
 metacodes-core.permission.PermissionContext.session_rules: ?*@import("session_rules.zig").SessionRules = null
 metacodes-core.permission.PermissionContext.inherited: ?*LentPermissions = null
+metacodes-core.permission.PermissionContext.isolate_additional_dirs: bool = false
 metacodes-core.permission.PermissionContext.always_allow: AlwaysAllowScope = .session
 metacodes-core.permission.PermissionContext.decision_override: ?PermissionDecisionOverride = null
 metacodes-core.permission.PermissionContext.tool_call_id: ?[]const u8 = null
+metacodes-core.permission.PermissionContext.publishes_policy_decision: bool = false
 metacodes-core.permission.PermissionContext.ui_requester: ?@import("ui_request.zig").UiRequester = null
 metacodes-core.permission.PermissionContext.no_interactive_prompt: bool = false
 metacodes-core.permission.PermissionContext.confirm_gate: ?@import("confirm_gate.zig").ConfirmGate = null
@@ -10781,22 +10805,7 @@ metacodes-core.permission_decision.Decision = metacodes-core.permission.Permissi
 metacodes-core.permission_decision.ImportedSource = metacodes-core.permission.ImportedPermissionSource
 metacodes-core.permission_decision.ImportedDecision = metacodes-core.permission.ImportedPermissionDecision
 metacodes-core.permission_decision.DecisionOverride = metacodes-core.permission.PermissionDecisionOverride
-metacodes-core.permission_decision.Context: struct
-metacodes-core.permission_decision.Context.mode: Mode
-metacodes-core.permission_decision.Context.rules: ?*const rule_matcher.RuleSet = null
-metacodes-core.permission_decision.Context.active_skill: ?*const @import("active.zig").ActiveSkillState = null
-metacodes-core.permission_decision.Context.settings: ?*const settings_mod.MergedSettings = null
-metacodes-core.permission_decision.Context.session_rules: ?*SessionRules = null
-metacodes-core.permission_decision.Context.decision_override: ?DecisionOverride = null
-metacodes-core.permission_decision.Context.tool_call_id: ?[]const u8 = null
-metacodes-core.permission_decision.Context.match_ctx: rule_spec.MatchContext = .{}
-metacodes-core.permission_decision.Context.sandbox: ?*const sandbox_config.SandboxSettings = null
-metacodes-core.permission_decision.Context.hooks: ?*const hooks_mod.HookSet = null
-metacodes-core.permission_decision.Context.hook_allocator: ?std.mem.Allocator = null
-metacodes-core.permission_decision.Context.memdir_abs: []const u8 = ""
-metacodes-core.permission_decision.Context.memdir_allocator: ?std.mem.Allocator = null
-metacodes-core.permission_decision.Context.path_check_allocator: ?std.mem.Allocator = null
-metacodes-core.permission_decision.Context.sessions_root_abs: []const u8 = ""
+metacodes-core.permission_decision.Context = metacodes-core.permission.DecisionContext
 metacodes-core.permission_decision.effectiveMode: fn effectiveMode(mode: Mode, settings: ?*const settings_mod.MergedSettings) Mode
 metacodes-core.permission_decision.check: fn check(ctx: *const Context, tool_name: []const u8, args: []const u8) Decision
 metacodes-core.permission_decision.checkClassified: fn checkClassified( ctx: *const Context, tool_name: []const u8, args: []const u8, category_override: ?category.ToolCategory, ) Decision

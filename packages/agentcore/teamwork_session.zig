@@ -9,6 +9,7 @@ const interview = @import("metacodes-teamwork").interview;
 const types = @import("metacodes-teamwork").types;
 const AgentSession = @import("metacodes-session").core.agent_session.AgentSession;
 const PermissionContext = @FieldType(AgentSession, "permission_ctx");
+const PermissionDecisionOverride = @import("metacodes-guard").permission_root.PermissionDecisionOverride;
 
 const allocator = std.heap.c_allocator;
 const Failure = auth.Failure;
@@ -220,23 +221,30 @@ pub const State = struct {
     }
 };
 
-const Host = struct {
+pub const Host = struct {
     session: *AgentSession,
     state: *State,
     permission: PermissionContext,
 
-    fn create(session: *AgentSession, state: *State) error{OutOfMemory}!*Host {
+    pub fn create(session: *AgentSession, state: *State, permission_override: ?PermissionDecisionOverride) error{OutOfMemory}!*Host {
         const self = try allocator.create(Host);
-        self.* = .{ .session = session, .state = state, .permission = session.permission_ctx.scopedDerive(null) };
-        self.permission.match_ctx.additional_dirs = &.{};
+        var permission = session.permission_ctx.scopedDerive(null);
+        permission.match_ctx = session.permissionMatchContext();
+        permission.match_ctx.additional_dirs = &.{};
+        permission.isolate_additional_dirs = true;
+        permission.ui_requester = null;
+        permission.no_interactive_prompt = true;
+        permission.session_rules = null;
+        if (permission_override) |override| permission.decision_override = override;
+        self.* = .{ .session = session, .state = state, .permission = permission };
         return self;
     }
 
-    fn destroy(self: *Host) void {
+    pub fn destroy(self: *Host) void {
         allocator.destroy(self);
     }
 
-    fn appHost(self: *Host) command.AppHost {
+    pub fn appHost(self: *Host) command.AppHost {
         return .{ .ctx = self, .vtable = &vtable };
     }
 
@@ -308,7 +316,7 @@ const StartRequest = struct {
     text: ?[]const u8 = null,
 };
 
-pub fn prepare(session: *AgentSession, state: *State, request_json: []const u8, failure: *Failure) Error![]u8 {
+pub fn prepare(session: *AgentSession, state: *State, request_json: []const u8, permission_override: ?PermissionDecisionOverride, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const request = try provider.parse(PrepareRequest, arena_state.allocator(), request_json, failure);
@@ -316,7 +324,7 @@ pub fn prepare(session: *AgentSession, state: *State, request_json: []const u8, 
     state.state_root = try auth.resolvedRoot(failure);
     state.discardProposal();
     try state.checkObservation(failure);
-    const host = Host.create(session, state) catch return auth.outOfMemory(failure);
+    const host = Host.create(session, state, permission_override) catch return auth.outOfMemory(failure);
     const observer = if (state.observers) |*observers| observers.interview.changes() else null;
     const proposal = command.Proposal.create(host.appHost(), session.workspace.root, request.request, observer) catch |err| {
         host.destroy();
@@ -499,7 +507,7 @@ test "a teamwork seat decides with the Session's own permission override, not th
 
     var state: State = .{};
     defer state.deinit();
-    const host = try Host.create(session, &state);
+    const host = try Host.create(session, &state, null);
     defer host.destroy();
     const app = host.appHost();
 
@@ -545,7 +553,7 @@ test "a teamwork Host keeps no Session directory set that set_additional_directo
 
     var state: State = .{};
     defer state.deinit();
-    const host = try Host.create(session, &state);
+    const host = try Host.create(session, &state, null);
     defer host.destroy();
     try session.setAdditionalDirectories(&.{second});
 
@@ -557,4 +565,67 @@ test "a teamwork Host keeps no Session directory set that set_additional_directo
     try std.testing.expectEqual(@as(usize, 1), seat.match_ctx.additional_dirs.len);
     try std.testing.expectEqualStrings(root, seat.match_ctx.additional_dirs[0]);
     _ = permission.checkPermission(&seat, "Read", "{\"file_path\":\"a.txt\"}");
+}
+
+test "issue #1622: teamwork Host strips interactive UI authority and installs the seat permission override" {
+    const agent_session = @import("metacodes-session").core.agent_session;
+    const permission = @import("metacodes-guard").permission_root;
+    const Probe = struct {
+        calls: usize = 0,
+        last_cwd_len: usize = 0,
+
+        fn decide(raw: *anyopaque, _: []const u8, _: []const u8, _: permission.ImportedPermissionDecision) ?permission.PermissionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (permission.currentDecisionContext()) |dctx| self.last_cwd_len = dctx.match_ctx.cwd.len;
+            return .allow;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const runtime = try agent_session.AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{"Read"} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = root, .shell = .unrestricted },
+        .allowed_tools = &.{"Read"},
+    });
+    defer session.destroy() catch unreachable;
+    var marker: u8 = 0;
+    session.permission_ctx.ui_requester = .{
+        .ctx = &marker,
+        .requestFn = struct {
+            fn request(
+                _: *anyopaque,
+                _: @import("metacodes-kernel").session_id.SessionId,
+                _: std.mem.Allocator,
+                _: *const @import("metacodes-guard").core.protocol.ui_request.UiRequest,
+                _: *@import("metacodes-guard").core.protocol.ui_request.UiResponse,
+            ) anyerror!@import("metacodes-guard").core.protocol.ui_request.RequestOutcome {
+                return .answered;
+            }
+        }.request,
+    };
+    session.permission_ctx.no_interactive_prompt = false;
+
+    var seat_probe: Probe = .{};
+    var state: State = .{};
+    defer state.deinit();
+    const host = try Host.create(session, &state, .{ .ctx = &seat_probe, .decideFn = Probe.decide });
+    defer host.destroy();
+    const view = host.appHost().view();
+    try std.testing.expect(view.seat.permission_ctx.ui_requester == null);
+    try std.testing.expect(view.seat.permission_ctx.no_interactive_prompt);
+    try std.testing.expectEqual(@as(usize, 0), view.seat.permission_ctx.match_ctx.additional_dirs.len);
+
+    var auditor = view.seat.permission_ctx.scopedDerive(null);
+    auditor.match_ctx.cwd = "/auditor/snapshot";
+    auditor.match_ctx.project_root = "/auditor/snapshot";
+    try std.testing.expectEqual(permission.PermissionResult.allow, permission.checkPermission(&auditor, "Read", "{\"file_path\":\"a.txt\"}"));
+    try std.testing.expectEqual(@as(usize, 1), seat_probe.calls);
+    try std.testing.expectEqual(@as(usize, "/auditor/snapshot".len), seat_probe.last_cwd_len);
 }

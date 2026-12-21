@@ -4617,13 +4617,28 @@ pub const AgentSession = struct {
         return if (self.working_root.load(.acquire)) |root| root.path else self.workspace.root;
     }
 
+    /// Return a tear-free path-matching context for this Session with
+    /// `additional_dirs` cleared so callers outside an idle-exclusive Run
+    /// cannot retain a slice that `setAdditionalDirectories` may free.
+    /// Reads the atomic `workingRoot()` without acquiring `mutex`, avoiding
+    /// any lock-order inversion with `LentPermissions.mutex`.
+    pub fn permissionMatchContext(self: *const AgentSession) permission.MatchContext {
+        const root = self.workingRoot();
+        return .{
+            .cwd = root,
+            .project_root = root,
+            .home = self.workspace.home,
+            .additional_dirs = &.{},
+            .alloc = self.permission_ctx.allocator,
+        };
+    }
+
     fn workingRootCallback(raw: *anyopaque) []const u8 {
         const self: *AgentSession = @ptrCast(@alignCast(raw));
         return self.workingRoot();
     }
 
-    fn worktreePush(raw: *anyopaque, path: []const u8, original: []const u8) anyerror!void {
-        const self: *AgentSession = @ptrCast(@alignCast(raw));
+    pub fn pushWorkingRoot(self: *AgentSession, path: []const u8, original: []const u8) anyerror!void {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (!std.mem.eql(u8, self.workingRoot(), original)) return error.WorktreeRootChanged;
@@ -4638,8 +4653,7 @@ pub const AgentSession = struct {
         self.permission_ctx.match_ctx.project_root = root.path;
     }
 
-    fn worktreePop(raw: *anyopaque, allocator: std.mem.Allocator) anyerror!?@import("metacodes-coding").tools.worktree.WorktreeEntry {
-        const self: *AgentSession = @ptrCast(@alignCast(raw));
+    pub fn popWorkingRoot(self: *AgentSession, allocator: std.mem.Allocator) anyerror!?@import("metacodes-coding").tools.worktree.WorktreeEntry {
         self.mutex.lock();
         defer self.mutex.unlock();
         const frame = if (self.worktree_stack.items.len == 0) return null else self.worktree_stack.items[self.worktree_stack.items.len - 1];
@@ -4652,6 +4666,16 @@ pub const AgentSession = struct {
         self.permission_ctx.match_ctx.cwd = previous;
         self.permission_ctx.match_ctx.project_root = previous;
         return .{ .worktree_path = path_copy, .original_cwd = original_copy };
+    }
+
+    fn worktreePush(raw: *anyopaque, path: []const u8, original: []const u8) anyerror!void {
+        const self: *AgentSession = @ptrCast(@alignCast(raw));
+        return self.pushWorkingRoot(path, original);
+    }
+
+    fn worktreePop(raw: *anyopaque, allocator: std.mem.Allocator) anyerror!?@import("metacodes-coding").tools.worktree.WorktreeEntry {
+        const self: *AgentSession = @ptrCast(@alignCast(raw));
+        return self.popWorkingRoot(allocator);
     }
 
     pub fn setCompactionControl(

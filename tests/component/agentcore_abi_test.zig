@@ -28066,6 +28066,172 @@ test "L2 teamwork prepare: the proposal and the interviewer keep the request aft
     try std.testing.expectEqualStrings("rejected", rejected.get("outcome").?.string);
 }
 
+test "L2 issue #1622: a teamwork metacodes seat evaluates relative path rules against its own worktree without prompting Host UI or poisoning the Session" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const UiProbe = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn onUiRequest(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            if (out) |resp| resp.* = .{ .ptr = null, .len = 0 };
+            return wire.UI_FATAL;
+        }
+
+        fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+    };
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = home_buf[0..try home_tmp.dir.realPath(std.testing.io, &home_buf)];
+    const repo = try std.fs.path.join(arena, &.{ home, "repo" });
+    const extra_dir = try std.fs.path.join(arena, &.{ home, "extra" });
+    const state = fixture.settings.root;
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, repo);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, extra_dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ repo, "README" }), .data = "readme-visible\n" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ repo, "secret.txt" }), .data = "secret-hidden\n" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ repo, "ask-me.txt" }), .data = "ask-hidden\n" });
+    const init_repo = try std.fmt.allocPrintSentinel(arena, "cd '{s}' && git init -q && git add README secret.txt ask-me.txt && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgSign=false commit -qm init", .{repo}, 0);
+    const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", init_repo };
+    const out = try @import("platform").process.capture(&argv, arena, .{ .timeout_ms = 60_000, .max_bytes = 1 << 16 });
+    try std.testing.expectEqual(@as(i32, 0), out.exit_code);
+
+    const stop_reviewer = try std.fs.path.join(arena, &.{ home, "stop-reviewer" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = stop_reviewer, .data = "#!/bin/sh\nexit 1\n" });
+    try std.testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(try arena.dupeZ(u8, stop_reviewer), 0o755));
+    const cfg = try std.json.Stringify.valueAlloc(arena, .{ .teamwork = .{
+        .budget_usd = 2,
+        .max_rounds = 1,
+        .check_command = "test -f feature.txt",
+        .seats = .{
+            .implementer = .{ .harness = "metacodes" },
+            .reviewer = .{ .harness = "claude_code", .command = stop_reviewer },
+        },
+    } }, .{});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "config.json" }), .data = cfg });
+
+    const handoff_body = "## Observation\\\\no\\\\n## Reasoning\\\\nr\\\\n## Caveats\\\\nc\\\\n## Conclusion\\\\nAdded feature.txt.\\\\n## Verification\\\\ntest -f feature.txt\\\\n";
+    const bodies = [_][]const u8{
+        teamToolSse("seat_read_secret", "Read", "{\\\"file_path\\\":\\\"secret.txt\\\"}"),
+        teamToolSse("seat_read_ask", "Read", "{\\\"file_path\\\":\\\"ask-me.txt\\\"}"),
+        teamToolSse("seat_read_ok", "Read", "{\\\"file_path\\\":\\\"README\\\"}"),
+        teamToolSse("seat_write_feature", "Write", "{\\\"file_path\\\":\\\"feature.txt\\\",\\\"content\\\":\\\"feature\\\\n\\\"}"),
+        teamToolSse("seat_handoff", "Write", "{\\\"file_path\\\":\\\"$SEAT/handoff.md\\\",\\\"content\\\":\\\"" ++ handoff_body ++ "\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(state);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.settings = &settings;
+    runtime_config.preview = wire.PREVIEW_TEAMWORK;
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("Write"), sdk.bytesView("Edit"), sdk.bytesView("Bash") };
+    runtime_config.builtin_tools = &tools;
+    runtime_config.builtin_tool_count = tools.len;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |handle| {
+        _ = fixture.api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var ui_probe: UiProbe = .{};
+    var callbacks = eventCallbacks(&ui_probe, acceptEvent);
+    callbacks.on_ui_request = UiProbe.onUiRequest;
+    callbacks.release_response = UiProbe.release;
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(try server.urlOwned(arena));
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.workspace_root = sdk.bytesView(repo);
+    host_config.workspace_home = sdk.bytesView(home);
+    var config_view = sessionCreateConfig(&host_config, "test-model");
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(runtime, &config_view, &callbacks, &session, &diagnostic));
+    defer if (session) |handle| {
+        _ = fixture.api.session().destroy()(handle, &diagnostic);
+    };
+
+    // Deny Read of parent <repo>/README by absolute path (//<abs>) while keeping
+    // the seat's worktree copy of README readable: before #1622, relative
+    // Read("README") in the implementer worktree resolved against parent <repo>
+    // and was falsely denied by this rule.
+    const repo_readme_rule = try std.fmt.allocPrint(arena, "Read(/{s}/README)", .{repo});
+    const deny_rules = [_]wire.BytesViewV1{
+        sdk.bytesView("Read(secret.txt)"),
+        sdk.bytesView(repo_readme_rule),
+    };
+    const ask_rules = [_]wire.BytesViewV1{sdk.bytesView("Read(ask-me.txt)")};
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.deny = &deny_rules;
+    rules.deny_count = deny_rules.len;
+    rules.ask = &ask_rules;
+    rules.ask_count = ask_rules.len;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionRules()(session, &rules, &diagnostic));
+
+    const teamwork = fixture.api.teamwork();
+    const first = try sessionJson(&fixture, teamwork.prepare(), session, "{\"request\":\"[skip-interview] Add feature.txt\"}");
+    if (first.code != wire.STATUS_OK and std.mem.indexOf(u8, first.json, "teamwork_unavailable") != null) return error.SkipZigTest;
+    const prepared = try expectProviderOk(&fixture, first);
+    const run_id = try arena.dupe(u8, prepared.get("run_id").?.string);
+
+    // Mutate additional_dirs after prepare to verify the seat never reads the
+    // parent Session's freed additional_dirs slice.
+    const set_dirs_req = try std.json.Stringify.valueAlloc(arena, .{ .directories = .{extra_dir} }, .{});
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setAdditionalDirectories(), session, set_dirs_req));
+
+    const interview_req = try std.json.Stringify.valueAlloc(arena, .{ .run_id = run_id }, .{});
+    const drafted = try expectProviderOk(&fixture, try sessionJson(&fixture, teamwork.interview(), session, interview_req));
+    try std.testing.expectEqualStrings("drafted", drafted.get("outcome").?.string);
+
+    const start_req = try std.json.Stringify.valueAlloc(arena, .{ .run_id = run_id, .decision = "approve" }, .{});
+    const started = try expectProviderOk(&fixture, try sessionJson(&fixture, teamwork.start(), session, start_req));
+    try std.testing.expectEqualStrings("started", started.get("outcome").?.string);
+
+    const list = fixture.api.jobs().list();
+    const deadline = core.util_time.nowMs() + 30_000;
+    while (true) {
+        const current = (try expectProviderOk(&fixture, try sessionJson(&fixture, list, session, "{}"))).get("teamwork").?.object;
+        if (!current.get("runs").?.array.items[0].object.get("running").?.bool) break;
+        if (core.util_time.nowMs() >= deadline) return error.WorkerStillRunning;
+        sync.sleepMs(20);
+    }
+
+    const handoff_path = try std.fs.path.join(arena, &.{ state, "teamwork", run_id, "seats/implementer-1/handoff.md" });
+    try std.testing.expect(pathExists(handoff_path));
+    try std.testing.expectEqual(@as(usize, 0), ui_probe.calls.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+    // Implementer runs in <state>/teamwork/<run_id>/worktree != <repo>.
+    // Relative rules Read(secret.txt) and Read(ask-me.txt) must resolve against
+    // the seat's worktree cwd, denying both directly by rule without reaching
+    // promptUser ("was denied without asking").
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "secret-hidden") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "denied by permission rule") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "ask-hidden") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "denied by permission rule") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "was denied without asking") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 3), "readme-visible") != null);
+
+    const followup = try runTranscriptTextResult(&fixture, session, 1, "still usable");
+    try std.testing.expectEqual(wire.STOP_END_TURN, followup.stop_reason_code);
+}
+
 const USER_SKILL_CALL_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_user_skill\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_user_skill\",\"name\":\"Skill\",\"input\":{}}}\n\n" ++
@@ -31128,6 +31294,332 @@ test "L2 issue #1557: a TaskBatch whose sub-agent calls Read leaves nothing stag
     try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
     try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
     try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+}
+
+test "L2 issue #1598: foreground Task reusing the parent's tool_call_id leaves nothing staged and keeps the Session usable" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("toolu_shared", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\"}"),
+        teamToolSse("toolu_shared", "Read", "{\\\"file_path\\\":\\\"b.txt\\\"}"),
+        FINAL_SSE,
+        teamToolSse("toolu_unknown", "NoSuchTool", "{}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const outcome = try runIssue1557(&fixture, server);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "not offered in this session") != null);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+}
+
+test "L2 issue #1598: fork Skill -> foreground Task -> grandchild Read does not poison the parent Run's next unknown tool" {
+    const ForkProvenanceProbe = struct {
+        saw_fork_read: bool = false,
+        saw_grandchild_read: bool = false,
+
+        fn onEvent(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+            const encoded = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+            const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, encoded) catch return wire.EVENT_FATAL;
+            defer parsed.deinit();
+            switch (parsed.value) {
+                .known => |known| switch (known) {
+                    .permission_provenance => |prov| {
+                        if (std.mem.eql(u8, prov.tool_call_id, "toolu_fork_read")) self.saw_fork_read = true;
+                        if (std.mem.eql(u8, prov.tool_call_id, "toolu_grandchild_read")) self.saw_grandchild_read = true;
+                    },
+                    else => {},
+                },
+                .unknown => {},
+            }
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = fixture.settings.root;
+    const b_path = try std.fs.path.join(a, &.{ root, "b.txt" });
+    defer a.free(b_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = b_path, .data = "grandchild-beta" });
+    try writeSkillFixture(
+        a,
+        root,
+        "forked",
+        "---\n" ++
+            "name: Forked\n" ++
+            "description: Spawns a foreground Task child\n" ++
+            "context: fork\n" ++
+            "---\n" ++
+            "Read b.txt, then run Task to inspect b.txt.",
+    );
+
+    const bodies = [_][]const u8{
+        teamToolSse("toolu_skill", "Skill", "{\\\"name\\\":\\\"forked\\\"}"),
+        teamToolSse("toolu_fork_read", "Read", "{\\\"file_path\\\":\\\"b.txt\\\"}"),
+        teamToolSse("toolu_fork_task", "Task", "{\\\"description\\\":\\\"grandchild\\\",\\\"prompt\\\":\\\"READ b.txt\\\"}"),
+        teamToolSse("toolu_grandchild_read", "Read", "{\\\"file_path\\\":\\\"b.txt\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+        teamToolSse("toolu_parent_unknown", "NoSuchTool", "{}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("Read") };
+    runtime_config.builtin_tools = &tools;
+    runtime_config.builtin_tool_count = tools.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |handle| {
+        _ = fixture.api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(root),
+        .workspace_home = sdk.bytesView(root),
+        .workspace_epoch = sdk.bytesView("issue-1598-fork-epoch"),
+        .additional_sources = null,
+        .additional_source_count = 0,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    defer if (catalog) |handle| {
+        _ = fixture.api.skill().releaseCatalog()(handle, &diagnostic);
+    };
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&descriptor);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().resolveCatalog()(runtime, &query, &catalog, &descriptor, &diagnostic));
+    const descriptor_bytes = try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len });
+    var decoded_policy = try DecodedSkillPolicy.init(a, descriptor_bytes);
+    defer decoded_policy.deinit();
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.skill_catalog = catalog;
+    host_config.skill_policy = &decoded_policy.policy;
+    var session_config = sessionCreateConfig(&host_config, "test-model");
+    var probe: ForkProvenanceProbe = .{};
+    const callbacks = eventCallbacks(&probe, ForkProvenanceProbe.onEvent);
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(runtime, &session_config, &callbacks, &session, &diagnostic));
+    defer if (session) |handle| {
+        _ = fixture.api.session().destroy()(handle, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 6;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, 1, sdk.bytesView("PARENT"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "grandchild-beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 7), "not offered in this session") != null);
+    try std.testing.expect(probe.saw_fork_read);
+    try std.testing.expect(!probe.saw_grandchild_read);
+
+    result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, 2, sdk.bytesView("again"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 9), server.requestCount());
+}
+
+test "L2 issue #1598: one assistant message calling an unoffered tool before Read does not poison the Session and emits provenance for Read" {
+    const ProvenanceProbe = struct {
+        count: usize = 0,
+        last_tool_call_id: [64]u8 = undefined,
+        last_tool_call_id_len: usize = 0,
+        last_tool_name: [64]u8 = undefined,
+        last_tool_name_len: usize = 0,
+        last_decision_allow: bool = false,
+
+        fn onEvent(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+            const encoded = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+            const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, encoded) catch return wire.EVENT_FATAL;
+            defer parsed.deinit();
+            switch (parsed.value) {
+                .known => |known| switch (known) {
+                    .permission_provenance => |prov| {
+                        self.count += 1;
+                        if (prov.tool_call_id.len <= self.last_tool_call_id.len) {
+                            @memcpy(self.last_tool_call_id[0..prov.tool_call_id.len], prov.tool_call_id);
+                            self.last_tool_call_id_len = prov.tool_call_id.len;
+                        }
+                        if (prov.tool.name.len <= self.last_tool_name.len) {
+                            @memcpy(self.last_tool_name[0..prov.tool.name.len], prov.tool.name);
+                            self.last_tool_name_len = prov.tool.name.len;
+                        }
+                        self.last_decision_allow = prov.decision == .allow;
+                    },
+                    else => {},
+                },
+                .unknown => {},
+            }
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const b_path = try std.fs.path.join(a, &.{ fixture.settings.root, "b.txt" });
+    defer a.free(b_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = b_path, .data = "same-message-beta" });
+    const unknown_then_read_sse =
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_pair\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_unknown_1\",\"name\":\"NoSuchTool\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_read_2\",\"name\":\"Read\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"b.txt\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    const bodies = [_][]const u8{
+        unknown_then_read_sse,
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var probe: ProvenanceProbe = .{};
+    const callbacks = eventCallbacks(&probe, ProvenanceProbe.onEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(host.session, 1, sdk.bytesView("PAIR"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "not offered in this session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "same-message-beta") != null);
+    try std.testing.expectEqual(@as(usize, 1), probe.count);
+    try std.testing.expectEqualStrings("toolu_read_2", probe.last_tool_call_id[0..probe.last_tool_call_id_len]);
+    try std.testing.expectEqualStrings("Read", probe.last_tool_name[0..probe.last_tool_name_len]);
+    try std.testing.expect(probe.last_decision_allow);
+
+    result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(host.session, 2, sdk.bytesView("after"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+}
+
+test "L2 issue #1598: mid-stream cut after a speculative prefetch check before admission leaves nothing staged for the retry's unknown tool" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const b_path = try std.fs.path.join(a, &.{ fixture.settings.root, "b.txt" });
+    defer a.free(b_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = b_path, .data = "prefetch-abort-beta" });
+    const cut_after_read_block =
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cut\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_prefetched\",\"name\":\"Read\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"b.txt\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ ("p" ** 600) ++ "\"}}\n\n";
+    // MockServer.startCassetteMidStreamCut writes only body[0 .. body.len / 2]
+    // before closing the socket; verify the complete Read tool_use block lands
+    // in the flushed half so speculative pc_prefetch definitely runs before EOF.
+    comptime {
+        if (std.mem.indexOf(u8, cut_after_read_block[0 .. cut_after_read_block.len / 2], "\"type\":\"content_block_stop\",\"index\":0}\n\n") == null)
+            @compileError("startCassetteMidStreamCut must flush Read content_block_stop before cutting");
+    }
+    // Part 1: Root Run 1 cuts mid-stream right after the Read tool_use block
+    // finishes (triggering speculative pc_prefetch's permission check); because
+    // a tool call already started, Run 1 stops with STOP_API_ERROR before
+    // admission, and Run 2 handles an unoffered tool cleanly.
+    const bodies = [_][]const u8{
+        cut_after_read_block,
+        teamToolSse("toolu_unknown_after_cut", "NoSuchTool", "{}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassetteMidStreamCut(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(host.session, 1, sdk.bytesView("CUT"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
+
+    result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(host.session, 2, sdk.bytesView("NEXT"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "not offered in this session") != null);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+
+    // Part 2: Same-Run foreground Task cuts mid-stream right after pc_prefetch
+    // runs on the Run thread, and the same Parent Run immediately receives an
+    // unoffered tool (without any inter-Run clearStagedPermission).
+    const same_run_bodies = [_][]const u8{
+        teamToolSse("toolu_task_cut", "Task", "{\\\"description\\\":\\\"cut\\\",\\\"prompt\\\":\\\"read b.txt\\\",\\\"subagent_type\\\":\\\"Explore\\\"}"),
+        cut_after_read_block,
+        teamToolSse("toolu_unknown_same_run", "NoSuchTool", "{}"),
+        FINAL_SSE,
+    };
+    var same_run_server = try harness.MockServer.startCassetteMidStreamCut(&same_run_bodies, 1);
+    defer same_run_server.stop();
+    const same_run_url = try same_run_server.urlOwned(a);
+    defer a.free(same_run_url);
+
+    const task_tools = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("Task") };
+    var same_run_host: SessionHost = undefined;
+    try same_run_host.init(&fixture, same_run_url, fixture.settings.root, &task_tools, null, &callbacks, null);
+    defer same_run_host.deinit();
+    result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(same_run_host.session, 1, sdk.bytesView("CUT_CHILD"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(same_run_server, 3), "not offered in this session") != null);
+    try std.testing.expectEqual(@as(usize, 4), same_run_server.requestCount());
 }
 
 const BackgroundAskProbe = struct {
