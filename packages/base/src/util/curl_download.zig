@@ -490,6 +490,7 @@ test "looksLikePage detects HTML fallback documents" {
 }
 
 const progress_first_chunk = "p" ** (64 * 1024);
+const progress_flush_chunk = "f" ** (64 * 1024);
 const progress_tail_chunk = "0123456789abcdef";
 
 const TestServer = struct {
@@ -554,10 +555,11 @@ const TestServer = struct {
                 sendAll(conn, hdr);
                 sendAll(conn, self.payload);
             } else if (std.mem.eql(u8, path, "/chunked-progress")) {
-                const total = progress_first_chunk.len + progress_tail_chunk.len;
+                const total = progress_first_chunk.len + progress_flush_chunk.len + progress_tail_chunk.len;
                 const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{total}) catch return;
                 sendAll(conn, hdr);
                 sendAll(conn, progress_first_chunk);
+                sendAll(conn, progress_flush_chunk);
                 self.progress_mu.lock();
                 while (!self.progress_seen and !self.stop.load(.acquire)) {
                     if (!self.progress_cond.timedWait(&self.progress_mu, 30 * std.time.ns_per_s)) break;
@@ -845,7 +847,7 @@ test "downloadToFile reports progress deterministically from partial file ticks"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const full_payload = progress_first_chunk ++ progress_tail_chunk;
+    const full_payload = progress_first_chunk ++ progress_flush_chunk ++ progress_tail_chunk;
     const expected_hex = sha256Hex(full_payload);
     const origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/", .{srv.listener.port});
 
