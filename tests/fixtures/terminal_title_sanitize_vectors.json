@@ -1,0 +1,170 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "plain_ascii",
+      "input": "Fix Windows test timeout",
+      "expected": "Fix Windows test timeout"
+    },
+    {
+      "name": "plain_cjk",
+      "input": "排查 Windows Zig 测试超时",
+      "expected": "排查 Windows Zig 测试超时"
+    },
+    {
+      "name": "osc0_bel",
+      "input": "\u001b]0;pwn\u0007hello",
+      "expected": "hello"
+    },
+    {
+      "name": "osc0_st",
+      "input": "\u001b]0;pwn\u001b\\hello",
+      "expected": "hello"
+    },
+    {
+      "name": "osc52_clipboard_st",
+      "input": "\u001b]52;c;YWJj\u001b\\ok",
+      "expected": "ok"
+    },
+    {
+      "name": "osc_unclosed_fail_closed",
+      "input": "safe\u001b]0;unclosed-payload",
+      "expected": "safe"
+    },
+    {
+      "name": "osc_c1_8bit",
+      "input": "\u009d0;pwn\u009chi",
+      "expected": "hi"
+    },
+    {
+      "name": "osc_c1_unclosed_fail_closed",
+      "input": "head\u009d0;unclosed",
+      "expected": "head"
+    },
+    {
+      "name": "csi_sgr_color",
+      "input": "\u001b[31mhi\u001b[0m",
+      "expected": "hi"
+    },
+    {
+      "name": "csi_clear_and_private",
+      "input": "\u001b[2J\u001b[?25ltitle",
+      "expected": "title"
+    },
+    {
+      "name": "csi_unclosed_fail_closed",
+      "input": "ok\u001b[31;1",
+      "expected": "ok"
+    },
+    {
+      "name": "csi_c1_8bit",
+      "input": "\u009b31mhi\u009b0m",
+      "expected": "hi"
+    },
+    {
+      "name": "dcs_st",
+      "input": "\u001bP+q544e\u001b\\clean",
+      "expected": "clean"
+    },
+    {
+      "name": "dcs_c1",
+      "input": "\u0090payload\u009cok",
+      "expected": "ok"
+    },
+    {
+      "name": "dcs_unclosed_fail_closed",
+      "input": "keep\u001bPno-terminator",
+      "expected": "keep"
+    },
+    {
+      "name": "sos_st",
+      "input": "\u001bXsecret\u001b\\ok",
+      "expected": "ok"
+    },
+    {
+      "name": "sos_c1",
+      "input": "\u0098secret\u009cok",
+      "expected": "ok"
+    },
+    {
+      "name": "pm_st",
+      "input": "\u001b^private\u001b\\ok",
+      "expected": "ok"
+    },
+    {
+      "name": "pm_c1",
+      "input": "\u009eprivate\u009cok",
+      "expected": "ok"
+    },
+    {
+      "name": "pm_unclosed_fail_closed",
+      "input": "keep\u001b^no-terminator",
+      "expected": "keep"
+    },
+    {
+      "name": "apc_st",
+      "input": "\u001b_app\u001b\\ok",
+      "expected": "ok"
+    },
+    {
+      "name": "apc_c1",
+      "input": "\u009fapp\u009cok",
+      "expected": "ok"
+    },
+    {
+      "name": "apc_unclosed_fail_closed",
+      "input": "keep\u001b_no-terminator",
+      "expected": "keep"
+    },
+    {
+      "name": "esc_two_byte_and_isolated",
+      "input": "\u001b(Bhello\u001b7\u001b8\u001b",
+      "expected": "hello"
+    },
+    {
+      "name": "c0_bel_del",
+      "input": "a\u0000\u0007\u0008\u001fb\u007fc",
+      "expected": "abc"
+    },
+    {
+      "name": "c1_controls",
+      "input": "a\u0080\u0084\u0091b",
+      "expected": "ab"
+    },
+    {
+      "name": "bidi_overrides_and_isolates",
+      "input": "a\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069b",
+      "expected": "ab"
+    },
+    {
+      "name": "zero_width_and_invisible_format",
+      "input": "a\u00ad\u034f\u061c\u180e\u200b\u200c\u200d\u200e\u200f\u2060\ufeff\ufff9\ufffa\ufffbb",
+      "expected": "ab"
+    },
+    {
+      "name": "variation_selectors_and_shorthand_format",
+      "input": "a\ufe00\ufe0f\ud82f\udca0\ud82f\udca3\udb40\udd00\udb40\uddefb",
+      "expected": "ab"
+    },
+    {
+      "name": "replacement_char_fffd",
+      "input": "ok\ufffdtitle\ufffd",
+      "expected": "oktitle"
+    },
+    {
+      "name": "unicode_whitespace_collapse",
+      "input": "  \t\u00a0\u1680\u2000\u200a\u202f\u205f\u3000hello\u3000\u00a0world \u0085 ",
+      "expected": "hello world"
+    },
+    {
+      "name": "newlines_collapse_in_strip_primitive",
+      "input": "line1\r\nline2\u2028line3\u2029line4",
+      "expected": "line1 line2 line3 line4"
+    },
+    {
+      "name": "purely_disallowed_becomes_empty",
+      "input": "\u001b]0;only\u0007\u200b\ufffd  \t",
+      "expected": ""
+    }
+  ]
+}

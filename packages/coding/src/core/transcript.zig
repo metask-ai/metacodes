@@ -38,6 +38,7 @@ const context_blocks = @import("context_blocks.zig");
 const host_injection_meter = @import("host_injection_meter.zig");
 const run_journal = @import("metacodes-guard").core.tool_observation_journal;
 const log = @import("metacodes-base").util.log;
+const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const version = @import("metacodes-base").version;
 const sync = @import("platform").sync;
 
@@ -675,11 +676,70 @@ pub const Writer = struct {
     }
 
     pub fn writeAutoTitle(self: *Writer, auto_title: []const u8) MetaMutationError!bool {
+        return self.writeAutoTitleIfUnaborted(auto_title, null);
+    }
+
+    pub fn writeAutoTitleIfUnaborted(self: *Writer, auto_title: []const u8, abort: ?*const AbortSignal) MetaMutationError!bool {
         if (auto_title.len == 0) return error.InvalidCustomTitle;
         try validateCustomTitle(auto_title);
         self.flush_mutex.lock();
         defer self.flush_mutex.unlock();
+        if (abort) |sig| if (sig.isAborted()) return false;
         return self.mutateMetaLocked(.{ .set_auto_title_if_not_custom = auto_title });
+    }
+
+    pub fn hasExistingTitle(self: *Writer) bool {
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
+        const bytes = readMetaBytes(self.dir, self.allocator) catch return false;
+        defer self.allocator.free(bytes);
+        const persisted = extractPersistedMetaFields(bytes, self.allocator) catch return false;
+        defer persisted.deinit(self.allocator);
+        return persisted.custom_title.len > 0 or persisted.auto_title.len > 0;
+    }
+
+    pub const PersistedTitles = struct {
+        custom_title: []u8,
+        auto_title: []u8,
+        title_guess: []u8,
+
+        pub fn deinit(self: PersistedTitles, allocator: std.mem.Allocator) void {
+            allocator.free(self.custom_title);
+            allocator.free(self.auto_title);
+            allocator.free(self.title_guess);
+        }
+    };
+
+    pub fn readPersistedTitles(self: *Writer, allocator: std.mem.Allocator) error{OutOfMemory}!?PersistedTitles {
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
+        const bytes = readMetaBytes(self.dir, allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer allocator.free(bytes);
+        const repaired = if (std.unicode.utf8ValidateSlice(bytes)) null else try utf8.repairInvalidUtf8(allocator, bytes);
+        defer if (repaired) |owned| allocator.free(owned);
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, repaired orelse bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+        const obj = parsed.value.object;
+        const custom_src = if (obj.get("custom_title")) |v| (if (v == .string) v.string else "") else "";
+        const auto_src = if (obj.get("auto_title")) |v| (if (v == .string) v.string else "") else "";
+        const guess_src = if (obj.get("title_guess")) |v| (if (v == .string) v.string else "") else "";
+        const custom = try allocator.dupe(u8, custom_src);
+        errdefer allocator.free(custom);
+        const auto_t = try allocator.dupe(u8, auto_src);
+        errdefer allocator.free(auto_t);
+        const guess = try allocator.dupe(u8, guess_src);
+        return .{
+            .custom_title = custom,
+            .auto_title = auto_t,
+            .title_guess = guess,
+        };
     }
 
     fn mutateMetaLocked(self: *Writer, patch: MetaPatch) MetaMutationError!bool {
@@ -870,6 +930,140 @@ fn skillInvocationTitle(record: []const u8, buf: *TitleBuffer) ?[]const u8 {
     }
     if (!named or (scanner.next() catch return null) != .end_of_document) return null;
     return utf8.pagePrefix(printableTitle(line.slice(), buf), TITLE_MAX_BYTES);
+}
+
+fn readJsonStringAlloc(allocator: std.mem.Allocator, scanner: *std.json.Scanner, limit: usize) error{OutOfMemory}!?[]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    while (true) {
+        const tok = scanner.next() catch return null;
+        const piece: []const u8 = switch (tok) {
+            .partial_string => |s| s,
+            .partial_string_escaped_1 => |*s| s[0..1],
+            .partial_string_escaped_2 => |*s| s[0..2],
+            .partial_string_escaped_3 => |*s| s[0..3],
+            .partial_string_escaped_4 => |*s| s[0..4],
+            .string => |s| {
+                const remain = limit -| out.items.len;
+                const take = @min(s.len, remain);
+                if (take > 0) try out.appendSlice(allocator, s[0..take]);
+                return try out.toOwnedSlice(allocator);
+            },
+            else => return null,
+        };
+        const remain = limit -| out.items.len;
+        const take = @min(piece.len, remain);
+        if (take > 0) try out.appendSlice(allocator, piece[0..take]);
+    }
+}
+
+fn expandSkillInvocationExcerpt(allocator: std.mem.Allocator, record: []const u8, max_bytes: usize) error{OutOfMemory}!?[]u8 {
+    var scanner = std.json.Scanner.initCompleteInput(allocator, record);
+    defer scanner.deinit();
+    if ((scanner.next() catch return null) != .object_begin) return null;
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    const scratch_cap = max_bytes + 64;
+    var named = false;
+
+    while (true) {
+        const key_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return null;
+        defer freeJsonToken(allocator, key_tok);
+        if (key_tok == .object_end) break;
+        const key = tokenAsString(key_tok) orelse return null;
+
+        if (std.mem.eql(u8, key, "invocation_name")) {
+            if (named) return null;
+            const name = (try readJsonStringAlloc(allocator, &scanner, scratch_cap)) orelse return null;
+            defer allocator.free(name);
+            if (name.len == 0) return null;
+            try out.append(allocator, '/');
+            try out.appendSlice(allocator, name);
+            named = true;
+        } else if (std.mem.eql(u8, key, "arguments")) {
+            if (!named or (scanner.next() catch return null) != .object_begin) return null;
+            while (true) {
+                const arg_key_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return null;
+                defer freeJsonToken(allocator, arg_key_tok);
+                if (arg_key_tok == .object_end) break;
+                const arg_key = tokenAsString(arg_key_tok) orelse return null;
+                if (!std.mem.eql(u8, arg_key, "values")) {
+                    scanner.skipValue() catch return null;
+                    continue;
+                }
+                if ((scanner.next() catch return null) != .array_begin) return null;
+                while ((scanner.peekNextTokenType() catch return null) != .array_end) {
+                    const val = (try readJsonStringAlloc(allocator, &scanner, scratch_cap)) orelse return null;
+                    defer allocator.free(val);
+                    if (out.items.len < scratch_cap) {
+                        try out.append(allocator, ' ');
+                        const needs_quote = val.len == 0 or std.mem.indexOfAny(u8, val, " \t\n\"'\\") != null;
+                        if (!needs_quote) {
+                            try out.appendSlice(allocator, val);
+                        } else {
+                            var aw: std.Io.Writer.Allocating = .init(allocator);
+                            defer aw.deinit();
+                            std.json.Stringify.encodeJsonString(val, .{}, &aw.writer) catch return error.OutOfMemory;
+                            try out.appendSlice(allocator, aw.written());
+                        }
+                    }
+                }
+                _ = scanner.next() catch return null;
+            }
+        } else {
+            scanner.skipValue() catch return null;
+        }
+    }
+    if (!named or (scanner.next() catch return null) != .end_of_document) return null;
+    const prefix = utf8.pagePrefix(out.items, max_bytes);
+    if (prefix.len == 0) return null;
+    return try allocator.dupe(u8, prefix);
+}
+
+pub fn firstUserPromptExcerpt(
+    allocator: std.mem.Allocator,
+    messages: []const msg_mod.Message,
+    max_bytes: usize,
+) error{OutOfMemory}!?[]u8 {
+    if (max_bytes == 0) return null;
+    for (messages) |m| {
+        if (m.role != .user or m.origin == .host) continue;
+        for (m.blocks) |b| {
+            if (b != .text) continue;
+            if (host_injection_meter.isHostInjectedText(b.text) or context_blocks.isRendered(b.text)) continue;
+            if (std.mem.startsWith(u8, b.text, SKILL_INVOCATION_LEAD)) {
+                if (try expandSkillInvocationExcerpt(allocator, b.text, max_bytes)) |expanded| {
+                    return expanded;
+                }
+                continue;
+            }
+            const trimmed = std.mem.trim(u8, b.text, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            const prefix = utf8.pagePrefix(trimmed, max_bytes);
+            if (prefix.len > 0) return try allocator.dupe(u8, prefix);
+        }
+    }
+    return null;
+}
+
+pub fn firstAssistantTextExcerpt(
+    allocator: std.mem.Allocator,
+    messages: []const msg_mod.Message,
+    max_bytes: usize,
+) error{OutOfMemory}!?[]u8 {
+    if (max_bytes == 0) return null;
+    for (messages) |m| {
+        if (m.role != .assistant) continue;
+        for (m.blocks) |b| {
+            if (b != .text) continue;
+            const trimmed = std.mem.trim(u8, b.text, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            const prefix = utf8.pagePrefix(trimmed, max_bytes);
+            if (prefix.len > 0) return try allocator.dupe(u8, prefix);
+        }
+    }
+    return null;
 }
 
 fn printableTitle(text: []const u8, buf: *TitleBuffer) []const u8 {
@@ -4809,4 +5003,45 @@ test "renameSession and setArchived validate inputs, honor legacy fallbacks, and
     try std.testing.expect(!pfs.exists(lock_path.ptr));
 
     try std.testing.expectError(error.NotFound, renameSession(a, root, "/legacy/cwd", genSessionId(), "missing"));
+}
+
+test "firstUserPromptExcerpt and firstAssistantTextExcerpt handle long UTF-8, host/context filtering, and Skill JSON expansion" {
+    const a = std.testing.allocator;
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+
+    try conv.appendHostText("host injected line");
+    const reminder = try context_blocks.render(a, &.{.{ .label = "User context", .text = "ctx" }});
+    defer a.free(reminder.?);
+    try conv.appendUserParts(&.{
+        .{ .text = reminder.? },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+        .{ .text = "{\"type\":\"metask.skill-invocation/v1\",\"broken\":" },
+        .{ .text = "{\"type\":\"metask.skill-invocation/v1\",\"invocation_name\":\"review\",\"arguments\":{\"values\":[\"pr\",\"1728\",\"with space\"]}}" },
+    });
+    const skill_ex = (try firstUserPromptExcerpt(a, conv.messages.items, 1_000)).?;
+    defer a.free(skill_ex);
+    try std.testing.expectEqualStrings("/review pr 1728 \"with space\"", skill_ex);
+    try std.testing.expect(std.mem.indexOf(u8, skill_ex, "metask.skill-invocation") == null);
+
+    var conv_long = Conversation.init(a);
+    defer conv_long.deinit();
+    var long_zh = std.ArrayList(u8).empty;
+    defer long_zh.deinit(a);
+    for (0..500) |_| try long_zh.appendSlice(a, "测");
+    try conv_long.appendText(.user, long_zh.items);
+    const zh_ex = (try firstUserPromptExcerpt(a, conv_long.messages.items, 1_000)).?;
+    defer a.free(zh_ex);
+    try std.testing.expect(zh_ex.len > TITLE_MAX_BYTES);
+    try std.testing.expect(zh_ex.len <= 1_000);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(zh_ex));
+
+    var blocks = try a.alloc(msg_mod.Block, 3);
+    blocks[0] = .{ .thinking = try a.dupe(u8, "hidden chain of thought") };
+    blocks[1] = .{ .reasoning_item = .{ .model = try a.dupe(u8, "m"), .json = try a.dupe(u8, "{}") } };
+    blocks[2] = .{ .text = try a.dupe(u8, "Visible assistant answer") };
+    try conv_long.messages.append(a, .{ .role = .assistant, .blocks = blocks });
+    const asst_ex = (try firstAssistantTextExcerpt(a, conv_long.messages.items, 400)).?;
+    defer a.free(asst_ex);
+    try std.testing.expectEqualStrings("Visible assistant answer", asst_ex);
 }

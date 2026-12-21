@@ -3118,6 +3118,26 @@ pub fn build(b: *std.Build) void {
 
     // test:new —— 只跑本次 e2e 框架新增的 L2 component 测试(隔离运行,绕开主套件已知
     // 的 integration 挂起)。每个文件独立 artifact,带 cc + harness imports。
+    const session_autotitle_step = b.step("test:session-autotitle", "Run session_autotitle_test L2 component suite");
+    {
+        const m = b.createModule(.{
+            .root_source_file = b.path("tests/component/session_autotitle_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        m.addImport("harness", test_harness_mod);
+        m.addImport("test_core", test_core_mod);
+        m.addImport("test_runner", test_runner_mod);
+        addPlatform(b, m);
+        const t = addRecordedTest(b, .{
+            .name = "session-autotitle-l2",
+            .root_module = m,
+            .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
+        });
+        session_autotitle_step.dependOn(&addTestRunArtifact(b, t).step);
+    }
+
     const new_step = b.step("test:new", "Run only the new e2e-framework L2 component tests");
     const new_files = [_][]const u8{
         "tests/component/user_context_inject_test.zig",
@@ -3144,6 +3164,7 @@ pub fn build(b: *std.Build) void {
         "tests/component/agent_background_test.zig",
         "tests/component/skill_fileref_test.zig",
         "tests/component/transcript_roundtrip_test.zig",
+        "tests/component/session_autotitle_test.zig",
         "tests/component/headless_json_test.zig",
         "tests/component/compound_perm_test.zig",
         "tests/component/protected_skill_inject_test.zig",

@@ -14,6 +14,9 @@
 const std = @import("std");
 const tt = @import("metacodes-base").tools.test_tmp; // 测试 fixture 唯一路径(并发隔离)
 const pfs = @import("platform").fs;
+const ppaths = @import("platform").paths;
+const log = @import("metacodes-base").util.log;
+const session_autotitle = @import("session_autotitle.zig");
 const util_json = @import("metacodes-base").util.json;
 const json_merge = @import("metacodes-base").util.json_merge;
 const Features = @import("metacodes-ai").preview.Features;
@@ -24,6 +27,7 @@ pub const FileConfig = struct {
     max_turns: ?u32 = null,
     verbose: ?bool = null,
     no_theme: ?bool = null,
+    auto_title: ?bool = null,
     preview: ?Features = null,
 
     pub fn deinit(self: FileConfig, allocator: std.mem.Allocator) void {
@@ -125,6 +129,9 @@ pub fn saveToFile(config: FileConfig, allocator: std.mem.Allocator, path: []cons
     if (config.no_theme) |v| {
         try fields.append(arena, .{ .key = "no_theme", .json = if (v) "true" else "false" });
     }
+    if (config.auto_title) |v| {
+        try fields.append(arena, .{ .key = "auto_title", .json = if (v) "true" else "false" });
+    }
     if (config.preview) |v| {
         try fields.append(arena, .{ .key = "preview", .json = try previewJson(arena, v) });
     }
@@ -185,8 +192,50 @@ fn parseJson(allocator: std.mem.Allocator, data: []const u8) !FileConfig {
     defer parsed.deinit();
     if (parsed.value == .object) {
         if (parsed.value.object.get("preview")) |value| cfg.preview = parsePreview(value);
+        if (parsed.value.object.get("auto_title")) |value| {
+            if (value == .bool) cfg.auto_title = value.bool;
+        }
     }
     return cfg;
+}
+
+pub fn autoTitleEnvOverride() ?bool {
+    var buf: [64]u8 = undefined;
+    return switch (ppaths.envRaw("METACODES_AUTO_TITLE", &buf)) {
+        .unset, .empty => null,
+        .too_long => {
+            log.warn("config", "ignoring invalid METACODES_AUTO_TITLE", .{});
+            return null;
+        },
+        .value => |raw| session_autotitle.parseEnvBool(raw) orelse {
+            log.warn("config", "ignoring invalid METACODES_AUTO_TITLE", .{});
+            return null;
+        },
+    };
+}
+
+pub fn isTtySkipModelEnv() bool {
+    var buf: [64]u8 = undefined;
+    return switch (ppaths.envRaw("TTY_SKIP_MODEL", &buf)) {
+        .value => |raw| std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "1"),
+        else => false,
+    };
+}
+
+pub fn resolveAutoTitle(
+    allocator: std.mem.Allocator,
+    state_root: []const u8,
+    explicit_override: ?bool,
+) bool {
+    if (isTtySkipModelEnv()) return false;
+    if (explicit_override) |v| return v;
+    if (autoTitleEnvOverride()) |v| return v;
+    if (state_root.len > 0) {
+        const saved = loadFromHome(allocator, state_root) catch FileConfig{};
+        defer saved.deinit(allocator);
+        if (saved.auto_title) |v| return v;
+    }
+    return true;
 }
 
 fn parsePreview(value: std.json.Value) ?Features {
@@ -428,4 +477,32 @@ test "an unreadable existing document is never treated as empty" {
 
     try std.testing.expectError(error.ConfigUnreadable, readWhole(a, dir_z));
     try std.testing.expectError(error.ConfigUnreadable, saveToFile(.{ .model = "x" }, a, dir_path));
+}
+
+test "FileConfig: auto_title reads only root boolean field and ignores nested keys" {
+    const a = std.testing.allocator;
+
+    const root_false = try parseJson(a, "{\"auto_title\":false,\"model\":\"m\"}");
+    defer root_false.deinit(a);
+    try testing.expectEqual(@as(?bool, false), root_false.auto_title);
+
+    const root_true = try parseJson(a, "{\"auto_title\":true}");
+    defer root_true.deinit(a);
+    try testing.expectEqual(@as(?bool, true), root_true.auto_title);
+
+    const nested_only = try parseJson(a, "{\"other\":{\"auto_title\":false},\"model\":\"m\"}");
+    defer nested_only.deinit(a);
+    try testing.expectEqual(@as(?bool, null), nested_only.auto_title);
+
+    const wrong_type = try parseJson(a, "{\"auto_title\":\"false\"}");
+    defer wrong_type.deinit(a);
+    try testing.expectEqual(@as(?bool, null), wrong_type.auto_title);
+
+    var path_buf: [512]u8 = undefined;
+    const path = tt.path(&path_buf, "config-autotitle-roundtrip.json");
+    defer pfs.unlinkPath(path.ptr) catch {};
+    try saveToFile(.{ .auto_title = false }, a, path);
+    const loaded = try loadFromFile(a, path);
+    defer loaded.deinit(a);
+    try testing.expectEqual(@as(?bool, false), loaded.auto_title);
 }

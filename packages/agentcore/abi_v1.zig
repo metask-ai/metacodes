@@ -1113,6 +1113,8 @@ const AbiSession = struct {
     call_mutex: sync.Mutex = .{},
     call_state: CallState = .idle,
     transcript_writer: ?core.transcript.Writer = null,
+    auto_title: core.session_autotitle_runner.AutoTitleRunner = core.session_autotitle_runner.AutoTitleRunner.init(allocator),
+    auto_title_enabled: bool = false,
     transcript_model: []u8 = &.{},
     last_transcript_outcome: session_authority.TranscriptPersistOutcome = .none,
     teamwork: teamwork_session.State = .{},
@@ -8634,6 +8636,7 @@ fn buildAbiSession(
     const initial_usage = try self.measureDurableUsage();
     try self.budget_state.updateUsage(initial_usage.total_bytes);
     errdefer {
+        self.auto_title.deinit();
         if (self.transcript_writer) |*writer| writer.deinit();
         self.transcript_writer = null;
         allocator.free(self.transcript_model);
@@ -9920,6 +9923,7 @@ fn sessionDestroy(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) 
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
     if (!self.tryBeginDestroy()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    self.auto_title.stopAndJoin();
     self.teamwork.deinit();
     self.core_session.destroy() catch |err| {
         self.cancelDestroy();
@@ -9988,6 +9992,7 @@ fn sessionStopBackground(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBy
     if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
     defer self.finishMutation();
     const callback_status_before = self.callback_status.load(.acquire);
+    self.auto_title.cancel();
     self.core_session.stopBackgroundWork() catch |err|
         return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
     self.teamwork.stopBackground();
@@ -10016,6 +10021,7 @@ fn deinitAbiSession(self: *AbiSession, runtime: *AbiRuntime) void {
     if (self.permission_audit) |*audit| audit.deinit();
     if (self.authority_issues) |*issues| issues.deinit();
     self.permission_state.deinit();
+    self.auto_title.deinit();
     if (self.transcript_writer) |*writer| writer.deinit();
     allocator.free(self.transcript_model);
     allocator.free(self.prompt_checkpoint_section);
@@ -10484,6 +10490,8 @@ fn sessionRunInputImpl(
     // which must not report that earlier Run's counts. The gate is held, so no
     // other call can admit a Run in between.
     const admitted_before = self.core_session.lastAdmittedRunId();
+    var autotitle_stop_reason: ?core.agent_loop.StopReason = null;
+    var autotitle_gate_allowed = true;
     defer {
         const admitted_here = admitted_before != run_id and self.core_session.lastAdmittedRunId() == run_id;
         if (admitted_here) {
@@ -10491,6 +10499,18 @@ fn sessionRunInputImpl(
             if (out_result) |out| {
                 out.transcript_outcome_code = transcriptOutcomeCode(persist_outcome);
                 out.transcript_error_code = transcriptErrorCode(persist_outcome);
+            }
+            if (self.auto_title_enabled) {
+                if (autotitle_stop_reason) |sr| {
+                    if (sr == .end_turn and autotitle_gate_allowed and !self.facade_poisoned.load(.acquire)) {
+                        _ = self.auto_title.maybeStartAfterRun(
+                            self.core_session,
+                            if (self.transcript_writer) |*w| w else null,
+                            sr,
+                            .{},
+                        );
+                    }
+                }
             }
         }
         if (out_result) |out| writeInputReconciliation(self, run_id, admitted_here, out);
@@ -10765,6 +10785,17 @@ fn sessionRunInputImpl(
         .completed => |completed| completed,
     };
     defer if (result.suspend_info) |suspend_info| suspend_info.deinit();
+    autotitle_stop_reason = result.stop_reason;
+    if (constraints) |owned| {
+        if (owned.native().request_gate) |gate| {
+            if (!gate.allowsRequest(.{
+                .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
+                .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
+            })) {
+                autotitle_gate_allowed = false;
+            }
+        }
+    }
     invokeTestEpilogueHook(run_id);
     if (stopsOnModelFailure(self, result.stop_reason) and
         !self.emitModelError(self.core_session.session_id, run_id))
