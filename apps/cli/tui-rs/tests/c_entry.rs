@@ -3,11 +3,14 @@ use std::mem::align_of;
 use std::mem::offset_of;
 use std::mem::size_of;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use metacodes_tui::app::startup::RECOVERED_ENV;
 use metacodes_tui::c_entry::MetacodesTuiLaunchOptions;
 use metacodes_tui::c_entry::MetacodesTuiSlice;
 use metacodes_tui::c_entry::catch_boundary;
+use metacodes_tui::c_entry::catch_boundary_with;
 use metacodes_tui::c_entry::decode_launch_options;
 use metacodes_tui::c_entry::metacodes_tui_main;
 use metacodes_tui::kernel::INVOKED_COMMAND_ENV;
@@ -87,6 +90,41 @@ fn c_entry_catches_panics_without_unwinding_across_ffi_boundary() {
     let one_fn: extern "C" fn() -> c_int = return_exit_code_one;
     assert_eq!(ok_fn(), 0);
     assert_eq!(one_fn(), 1);
+}
+
+static RESTORE_RAN: AtomicBool = AtomicBool::new(false);
+static REPORT_RAN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn panic_with_panicking_drop_and_panicking_cleanup() -> c_int {
+    catch_boundary_with(
+        || std::panic::panic_any(PanicOnDrop),
+        || {
+            RESTORE_RAN.store(true, Ordering::SeqCst);
+            panic!("restore boom");
+        },
+        |_| {
+            REPORT_RAN.store(true, Ordering::SeqCst);
+            panic!("report boom");
+        },
+    )
+}
+
+#[test]
+fn c_entry_isolates_panicking_restore_report_and_payload_drop() {
+    RESTORE_RAN.store(false, Ordering::SeqCst);
+    REPORT_RAN.store(false, Ordering::SeqCst);
+    let entry: extern "C" fn() -> c_int = panic_with_panicking_drop_and_panicking_cleanup;
+    assert_eq!(entry(), 2);
+    assert!(RESTORE_RAN.load(Ordering::SeqCst));
+    assert!(REPORT_RAN.load(Ordering::SeqCst));
+}
+
+#[test]
+fn c_entry_rejects_short_buffer_without_out_of_bounds_reference() {
+    let entry: unsafe extern "C" fn(*const MetacodesTuiLaunchOptions) -> c_int = metacodes_tui_main;
+    let short: [usize; 1] = [size_of::<usize>()];
+    let ptr = short.as_ptr().cast::<MetacodesTuiLaunchOptions>();
+    assert_eq!(unsafe { entry(ptr) }, 2);
 }
 
 #[test]

@@ -63,24 +63,37 @@ impl MetacodesTuiLaunchOptions {
     }
 }
 
-pub fn catch_boundary<F>(body: F) -> c_int
+fn run_cleanup_step<F>(step: F)
+where
+    F: FnOnce(),
+{
+    if let Err(nested) = catch_unwind(AssertUnwindSafe(step)) {
+        std::mem::forget(nested);
+    }
+}
+
+pub fn catch_boundary_with<F, R, E>(body: F, restore: R, report: E) -> c_int
 where
     F: FnOnce() -> c_int,
+    R: FnOnce(),
+    E: FnOnce(&str),
 {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(code) => code,
         Err(payload) => {
-            let cleanup = catch_unwind(AssertUnwindSafe(|| {
-                crate::term::restore();
-                write_stderr("error: metacodes-tui panicked\n");
-                drop(payload);
-            }));
-            if let Err(nested) = cleanup {
-                std::mem::forget(nested);
-            }
+            run_cleanup_step(restore);
+            run_cleanup_step(|| report("error: metacodes-tui panicked\n"));
+            run_cleanup_step(move || drop(payload));
             EXIT_USAGE
         }
     }
+}
+
+pub fn catch_boundary<F>(body: F) -> c_int
+where
+    F: FnOnce() -> c_int,
+{
+    catch_boundary_with(body, crate::term::restore, write_stderr)
 }
 
 unsafe fn decode_utf8(slice: MetacodesTuiSlice, field: &str) -> Result<String, String> {
@@ -116,13 +129,11 @@ unsafe fn decode_options(
     if !options.is_aligned() {
         return Err("unaligned launch options pointer".to_string());
     }
-    let opts = unsafe { &*options };
-    if opts.struct_size != size_of::<MetacodesTuiLaunchOptions>() {
-        return Err(format!(
-            "unexpected launch options size {}",
-            opts.struct_size
-        ));
+    let raw_size = unsafe { std::ptr::addr_of!((*options).struct_size).read_unaligned() };
+    if raw_size != size_of::<MetacodesTuiLaunchOptions>() {
+        return Err(format!("unexpected launch options size {raw_size}"));
     }
+    let opts = unsafe { &*options };
     if opts._reserved != [0; 5] {
         return Err("non-zero reserved bytes in launch options".to_string());
     }

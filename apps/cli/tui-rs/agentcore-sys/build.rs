@@ -3,14 +3,14 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
-const BUNDLE_ENV: &str = "METASK_AGENTCORE_BUNDLE_DIR";
-const LINK_ENV: &str = "METASK_AGENTCORE_LINK";
+#[path = "src/link_mode.rs"]
+mod link_mode;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinkMode {
-    Static,
-    External,
-}
+use link_mode::parse_link_mode;
+use link_mode::LinkMode;
+use link_mode::LINK_ENV;
+
+const BUNDLE_ENV: &str = "METASK_AGENTCORE_BUNDLE_DIR";
 
 fn main() {
     if let Err(error) = configure() {
@@ -36,17 +36,7 @@ fn configure() -> Result<(), String> {
 }
 
 fn link_mode() -> Result<LinkMode, String> {
-    match env::var(LINK_ENV) {
-        Err(env::VarError::NotPresent) => Ok(LinkMode::Static),
-        Ok(value) if value.is_empty() || value == "static" => Ok(LinkMode::Static),
-        Ok(value) if value == "external" => Ok(LinkMode::External),
-        Ok(value) => Err(format!(
-            "invalid {LINK_ENV} value '{value}'; expected 'static' or 'external'"
-        )),
-        Err(env::VarError::NotUnicode(_)) => Err(format!(
-            "invalid non-UTF-8 {LINK_ENV} value; expected 'static' or 'external'"
-        )),
-    }
+    parse_link_mode(env::var(LINK_ENV))
 }
 
 fn emit_abi_cfgs(bundle: &Path) -> Result<(), String> {
