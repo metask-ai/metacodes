@@ -331,6 +331,34 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertIn("unexpected: bin/metacodes-tui", check(root, release=True))
         legacy.unlink()
 
+        legacy_exe = root / "bin/metacodes-tui.exe"
+        legacy_exe.write_bytes(b"tui")
+        self.assertIn("unexpected: bin/metacodes-tui.exe", check(root, release=True))
+        legacy_exe.unlink()
+
+        manifest.write_text(
+            json.dumps({
+                "build": {"strip": True, "tui": "embedded"},
+                "files": [
+                    {"path": "share/licenses/metacodes-tui-NOTICES.md"},
+                    {"path": "bin/metacodes-tui.exe"},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        self.assertIn("unexpected: bin/metacodes-tui.exe in manifest.json", check(root, release=True))
+
+        notices.write_text("", encoding="utf-8")
+        manifest.write_text(
+            json.dumps({
+                "build": {"strip": True, "tui": "embedded"},
+                "files": [{"path": "share/licenses/metacodes-tui-NOTICES.md"}],
+            }),
+            encoding="utf-8",
+        )
+        self.assertIn("empty: share/licenses/metacodes-tui-NOTICES.md", check(root, release=True))
+        notices.write_text("notices", encoding="utf-8")
+
         manifest.write_text(
             json.dumps({
                 "build": {"strip": True, "tui": "off"},
@@ -343,7 +371,18 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertIn("unexpected: share/licenses/metacodes-tui-NOTICES.md in manifest.json", findings)
 
         notices.unlink()
+        manifest.write_text(
+            json.dumps({
+                "build": {"strip": True, "tui": "off"},
+                "files": [{"path": "bin/metacodes-tui.exe"}],
+            }),
+            encoding="utf-8",
+        )
+        self.assertIn("unexpected: bin/metacodes-tui.exe in manifest.json", check(root, release=True))
         manifest.write_text(json.dumps({"build": {"strip": True, "tui": "off"}, "files": []}), encoding="utf-8")
+        legacy_exe.write_bytes(b"tui")
+        self.assertIn("unexpected: bin/metacodes-tui.exe", check(root, release=True))
+        legacy_exe.unlink()
         self.assertEqual(check(root, release=True), [])
 
         manifest.write_text(json.dumps({"build": {"strip": True, "tui": "separate"}}), encoding="utf-8")
@@ -354,20 +393,28 @@ class VerifyInstallPrefixTest(unittest.TestCase):
 
         manifest.unlink()
         self.assertIn("missing: share/licenses/metacodes-tui-NOTICES.md", check(root, release=False, tui="embedded"))
+        notices.write_text("", encoding="utf-8")
+        self.assertIn("empty: share/licenses/metacodes-tui-NOTICES.md", check(root, release=False, tui="embedded"))
         notices.write_text("notices", encoding="utf-8")
         self.assertIn("unexpected: share/licenses/metacodes-tui-NOTICES.md", check(root, release=False, tui="off"))
         self.assertIn("unexpected: share/licenses/metacodes-tui-NOTICES.md", check(root, release=False))
         legacy.write_bytes(b"tui")
         self.assertIn("unexpected: bin/metacodes-tui", check(root, release=False, tui="embedded"))
         self.assertIn("unexpected: bin/metacodes-tui", check(root, release=False, tui="off"))
-        self.assertEqual(check(root, tui="bogus"), ["invalid tui mode: 'bogus', expected 'embedded' or 'off'"])
         legacy.unlink()
+        legacy_exe.write_bytes(b"tui")
+        self.assertIn("unexpected: bin/metacodes-tui.exe", check(root, release=False, tui="embedded"))
+        self.assertIn("unexpected: bin/metacodes-tui.exe", check(root, release=False, tui="off"))
+        self.assertEqual(check(root, tui="bogus"), ["invalid tui mode: 'bogus', expected 'embedded' or 'off'"])
+        legacy_exe.unlink()
         notices.unlink()
         self.assertEqual(check(root, release=True, tui="off"), [])
         self.assertIn("missing: share/licenses/metacodes-tui-NOTICES.md", check(root, release=True, tui="embedded"))
 
     def test_off_prefix_with_notices_and_no_manifest_is_rejected(self):
         root = self._make(DEFAULT_FILES + ("share/licenses/metacodes-tui-NOTICES.md",))
+        self.assertEqual(check(root, tui="embedded"), ["empty: share/licenses/metacodes-tui-NOTICES.md"])
+        (root / "share/licenses/metacodes-tui-NOTICES.md").write_text("notices", encoding="utf-8")
         self.assertEqual(check(root, tui="off"), ["unexpected: share/licenses/metacodes-tui-NOTICES.md"])
         self.assertEqual(check(root, tui="embedded"), [])
         (root / "share/licenses/metacodes-tui-NOTICES.md").unlink()

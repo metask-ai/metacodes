@@ -480,7 +480,7 @@ fn runRelease(
     outcome.running_sessions = running;
 
     try delegate(arena, io, prefix, argv.items, log);
-    try install.removeLegacyTui(arena, io, prefix, unit_manifest, log.w);
+    install.removeLegacyTui(arena, io, prefix, unit_manifest, log.w);
     outcome.sdk = sdk_root != null;
     try repinTinyKg(arena, io, options, measurement.manifest, unit_manifest, log, &outcome);
     if (log.full) {

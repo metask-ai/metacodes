@@ -181,7 +181,7 @@ pub fn main(init: std.process.Init) !void {
         abi.len == 0 or optimize.len == 0 or tui_text.len == 0 or declared_version.len == 0)
         return error.EmptyMetadata;
     const strip = parseBool(strip_text) orelse return error.InvalidBoolean;
-    const tui_layout = std.meta.stringToEnum(contract.TuiLayout, tui_text) orelse return error.InvalidTuiLayout;
+    const tui_layout = try parseTuiLayout(tui_text);
 
     const source = try common.sourceIdentity(allocator, init.io, TOOL_NAME);
     const release = try releaseCoordinate(allocator, init.io, declared_version, source);
@@ -497,10 +497,22 @@ fn validateTui(channel: Channel, layout: contract.TuiLayout, has_tui_bin: bool, 
     }
 }
 
+fn parseTuiLayout(value: []const u8) error{InvalidTuiLayout}!contract.TuiLayout {
+    return std.meta.stringToEnum(contract.TuiLayout, value) orelse error.InvalidTuiLayout;
+}
+
 fn parseBool(value: []const u8) ?bool {
     if (std.mem.eql(u8, value, "true")) return true;
     if (std.mem.eql(u8, value, "false")) return false;
     return null;
+}
+
+test "parseTuiLayout accepts only embedded and off" {
+    try std.testing.expectEqual(contract.TuiLayout.embedded, try parseTuiLayout("embedded"));
+    try std.testing.expectEqual(contract.TuiLayout.off, try parseTuiLayout("off"));
+    try std.testing.expectError(error.InvalidTuiLayout, parseTuiLayout("separate"));
+    try std.testing.expectError(error.InvalidTuiLayout, parseTuiLayout("none"));
+    try std.testing.expectError(error.InvalidTuiLayout, parseTuiLayout(""));
 }
 
 test "parseBool accepts only true and false" {
@@ -516,11 +528,13 @@ test "validateTui enforces explicit layout and bidirectional notices rules" {
     try std.testing.expectError(error.TuiNoticesMissing, validateTui(.stable, .embedded, false, false, "bin/metacodes-tui"));
     try std.testing.expectError(error.TuiNoticesMissing, validateTui(.pre, .embedded, false, false, "bin/metacodes-tui"));
     try std.testing.expectError(error.UnexpectedTuiBinary, validateTui(.stable, .embedded, true, true, "bin/metacodes-tui"));
+    try std.testing.expectError(error.UnexpectedTuiBinary, validateTui(.pre, .embedded, true, true, "bin/metacodes-tui"));
     try validateTui(.pre, .off, false, false, "bin/metacodes-tui");
     try std.testing.expectError(error.StableReleaseRequiresTui, validateTui(.stable, .off, false, false, "bin/metacodes-tui"));
     try std.testing.expectError(error.UnexpectedTuiNotices, validateTui(.pre, .off, false, true, "bin/metacodes-tui"));
     try std.testing.expectError(error.UnexpectedTuiNotices, validateTui(.stable, .off, false, true, "bin/metacodes-tui"));
     try std.testing.expectError(error.UnexpectedTuiBinary, validateTui(.pre, .off, true, false, "bin/metacodes-tui"));
+    try std.testing.expectError(error.UnexpectedTuiBinary, validateTui(.stable, .off, true, false, "bin/metacodes-tui"));
 }
 
 test "the TinyKG requirement names the minor series" {

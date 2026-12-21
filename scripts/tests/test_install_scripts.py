@@ -1086,7 +1086,7 @@ class InstallShTest(unittest.TestCase):
                 self.assertEqual(recorded, {})
                 self.assertIsNone(argv)
 
-    def test_a_dev_build_clears_the_bundle_an_earlier_build_staged(self):
+    def test_a_dev_build_uses_staticlib_without_staging_an_agentcore_bundle(self):
         fixture = self.checkout(tui=True, cargo=True)
         stage = fixture[0] / "zig-out" / "dev-unit-tui"
         stale = stage / "sdk" / "agentcore" / "zz-earlier-bundle"
@@ -1097,7 +1097,7 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual(recorded["release-build"][0], "--staticlib")
         self.assertEqual(recorded["release-build"][3], str(stage))
 
-    def test_a_bundle_directory_that_is_a_symlink_is_replaced_and_not_followed(self):
+    def test_a_symlinked_sdk_directory_under_tui_stage_is_left_alone_by_staticlib(self):
         fixture = self.checkout(tui=True, cargo=True)
         stage = fixture[0] / "zig-out" / "dev-unit-tui"
         outside = Path(tempfile.mkdtemp(dir=self.tmp, prefix="outside-"))

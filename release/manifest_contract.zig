@@ -1101,4 +1101,50 @@ test "embedded and off tui layouts validate notices and forbid a separate binary
     const windows_embedded = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .embedded, &windows_buffer, &storage);
     try testing.expect(indexOfPath(windows_embedded, "bin/metacodes-tui.exe") == null);
     try testing.expect(indexOfPath(windows_embedded, tui_notices_path) != null);
+
+    var win_base_files: [linux_files.len - 1]FileEntry = undefined;
+    var win_count: usize = 0;
+    for (linux_files) |file| {
+        if (std.mem.eql(u8, file.path, "bin/metacodes-fs-helper")) continue;
+        var entry = file;
+        const renames = [_][2][]const u8{
+            .{ "bin/metacodes", "bin/metacodes.exe" },
+            .{ "bin/rg", "bin/rg.exe" },
+            .{ "bin/busybox", "bin/busybox.exe" },
+            .{ "libexec/metacodes/metacodes-lean-kernel", "libexec/metacodes/metacodes-lean-kernel.exe" },
+            .{ "libexec/metacodes/metacodes-lean-kernel.build-receipt.json", "libexec/metacodes/metacodes-lean-kernel.exe.build-receipt.json" },
+            .{ "libexec/metacodes/metacodes-lean-kernel.provenance.json", "libexec/metacodes/metacodes-lean-kernel.exe.provenance.json" },
+            .{ "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe" },
+            .{ "vendor/tinykg/tinykgd", "vendor/tinykg/tinykgd.exe" },
+        };
+        for (renames) |rename| if (std.mem.eql(u8, file.path, rename[0])) {
+            entry.path = rename[1];
+        };
+        win_base_files[win_count] = entry;
+        win_count += 1;
+    }
+    var win_embedded_files: [win_base_files.len + 1]FileEntry = undefined;
+    @memcpy(win_embedded_files[0..win_base_files.len], &win_base_files);
+    win_embedded_files[win_base_files.len] = .{ .path = tui_notices_path, .sha256 = digest_a };
+    std.mem.sort(FileEntry, &win_base_files, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+    std.mem.sort(FileEntry, &win_embedded_files, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+    var win_with_tui_exe: [win_embedded_files.len + 1]FileEntry = undefined;
+    @memcpy(win_with_tui_exe[0..win_embedded_files.len], &win_embedded_files);
+    win_with_tui_exe[win_embedded_files.len] = .{ .path = "bin/metacodes-tui.exe", .sha256 = digest_a };
+    std.mem.sort(FileEntry, &win_with_tui_exe, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+    try validateFiles(&win_embedded_files, windows_embedded);
+    try testing.expectError(error.MissingFile, validateFiles(&win_base_files, windows_embedded));
+    try testing.expectError(error.UnexpectedFile, validateFiles(&win_with_tui_exe, windows_embedded));
 }

@@ -534,11 +534,15 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False, tui: str | 
     findings.extend("unexpected: " + entry for entry in sorted(actual - expected))
     if SANDBOX_HELPER in actual and unstripped(prefix / SANDBOX_HELPER):
         findings.append("unstripped: " + SANDBOX_HELPER)
+    notices_rel = "share/licenses/metacodes-tui-NOTICES.md"
+    if effective_tui == "embedded" and notices_rel in actual:
+        notices_path = prefix / notices_rel
+        if notices_path.is_file() and notices_path.stat().st_size == 0:
+            findings.append("empty: " + notices_rel)
     if release and manifest_doc is not None and isinstance(manifest_doc, dict):
         files = manifest_doc.get("files")
         if isinstance(files, list):
             listed_paths = {entry.get("path") for entry in files if isinstance(entry, dict)}
-            notices_rel = "share/licenses/metacodes-tui-NOTICES.md"
             if effective_tui == "off" and notices_rel in listed_paths:
                 findings.append(f"unexpected: {notices_rel} in manifest.json")
             elif effective_tui == "embedded" and notices_rel not in listed_paths:
