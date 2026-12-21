@@ -127,6 +127,22 @@ fn isTitleRequestBody(body: []const u8) bool {
     return std.mem.indexOf(u8, body, "Generate a concise session title summarizing the user's task.") != null;
 }
 
+fn waitForRequestCount(server: *harness.MockServer, target: usize, timeout_ms: i64) !void {
+    const start = cc.util_time.nowMs();
+    while (server.requestCount() < target) {
+        if (cc.util_time.nowMs() - start > timeout_ms) return error.TestTimedOut;
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn waitForFlag(flag: *const std.atomic.Value(bool), timeout_ms: i64) !void {
+    const start = cc.util_time.nowMs();
+    while (!flag.load(.acquire)) {
+        if (cc.util_time.nowMs() - start > timeout_ms) return error.TestTimedOut;
+        std.atomic.spinLoopHint();
+    }
+}
+
 const CapturedSink = struct {
     mutex: sync.Mutex = .{},
     count: usize = 0,
@@ -323,7 +339,8 @@ test "T4: end-to-end English and Chinese auto-title with isolated prompt, max_to
     try testing.expectEqual(@as(usize, 2), server_en.requestCount());
     const req_title = (server_en.requestAt(1) orelse return error.NoRequestCaptured).body();
     try testing.expect(isTitleRequestBody(req_title));
-    try testing.expect(std.mem.indexOf(u8, req_title, cc.session_autotitle.METASK_HAIKU_MODEL_ID) != null);
+    try testing.expect(std.mem.indexOf(u8, req_title, "\"model\":\"claude-sonnet-4-6\"") != null);
+    try testing.expect(std.mem.indexOf(u8, req_title, cc.session_autotitle.METASK_HAIKU_MODEL_ID) == null);
     try testing.expect(std.mem.indexOf(u8, req_title, "\"max_tokens\":64") != null);
     try testing.expect(std.mem.indexOf(u8, req_title, "\"tools\":") == null);
 
@@ -559,7 +576,7 @@ test "T6: timeout abort, rapid destroy stopAndJoin under 500ms, and pre-aborted 
             .timeout_ms = 6_000,
             .stream_idle_timeout_ms = 6_000,
         }));
-        while (server.requestCount() < 2) std.atomic.spinLoopHint();
+        try waitForRequestCount(server, 2, 5_000);
 
         const t0 = cc.util_time.nowMs();
         runner.stopAndJoin();
@@ -601,8 +618,8 @@ test "T6: timeout abort, rapid destroy stopAndJoin under 500ms, and pre-aborted 
 
         var runner = AutoTitleRunner.init(a);
         defer runner.deinit();
-        try testing.expect(runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
-            .tty_skip_model_override = false,
+        try testing.expect(runner.maybeStartAfterRunForTest(session, &writer, r1.stop_reason, .{
+            .base = .{ .tty_skip_model_override = false },
             .pre_aborted_for_test = true,
         }));
         runner.waitIdle();
@@ -708,13 +725,13 @@ test "T7 + S1-v2: pre-existing custom_title skips request; concurrent rename win
         var runner = AutoTitleRunner.init(a);
         defer runner.deinit();
 
-        try testing.expect(runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
-            .tty_skip_model_override = false,
+        try testing.expect(runner.maybeStartAfterRunForTest(session, &writer, r1.stop_reason, .{
+            .base = .{ .tty_skip_model_override = false },
             .before_connect_hook = .{ .ctx = @ptrCast(&connect_barrier), .runFn = Barrier.hook },
             .before_provider_deinit_hook = .{ .ctx = @ptrCast(&deinit_barrier), .runFn = Barrier.hook },
         }));
 
-        while (!connect_barrier.entered.load(.acquire)) std.atomic.spinLoopHint();
+        try waitForFlag(&connect_barrier.entered, 5_000);
 
         const renamed = try runner.renameActive(&writer, session.session_id, "My Custom Title");
         defer renamed.deinit(a);
@@ -722,7 +739,7 @@ test "T7 + S1-v2: pre-existing custom_title skips request; concurrent rename win
         try testing.expectEqual(cc.session_query.TitleSource.user, renamed.title_source);
 
         connect_barrier.release.store(true, .release);
-        while (!deinit_barrier.entered.load(.acquire)) std.atomic.spinLoopHint();
+        try waitForFlag(&deinit_barrier.entered, 5_000);
 
         const CancelArgs = struct { runner: *AutoTitleRunner, release: *std.atomic.Value(bool) };
         const cancel_thread = try platform_thread.spawn(.waiter, struct {
@@ -1179,4 +1196,490 @@ test "T10 + S3-v2: budget gate skips when tight, side-channel cost debits ONCE a
         try testing.expectApproxEqAbs(expected_title_cost, snap_after_r3.charged_usd, 1e-9);
         try testing.expectEqual(@as(u64, 1), snap_after_r3.request_count);
     }
+}
+
+test "B1: concurrent setRoute, setModel, and setModelCatalog immediately after maybeStartAfterRun have zero UAF and zero leaks" {
+    const a = testing.allocator;
+    const saved_auto = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var ws: WorkspaceFixture = undefined;
+    try ws.init();
+    defer ws.deinit();
+
+    const turn1 = try anthropicSse(a, "Completed initial analysis.", 40, 15);
+    defer a.free(turn1);
+    const title_resp = try anthropicSse(a, "Concurrent Route Switch Title", 30, 8);
+    defer a.free(title_resp);
+    const bodies = [_][]const u8{ turn1, title_resp };
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+
+    for (0..12) |iter| {
+        var server = try harness.MockServer.startCassette(&bodies, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+
+        var other_server = try harness.MockServer.startCassette(&bodies, 0);
+        defer other_server.stop();
+        const other_url = try other_server.urlOwned(a);
+        defer a.free(other_url);
+
+        const session = try runtime.createSession(.{
+            .provider_kind = .anthropic,
+            .provider_id = "metask",
+            .api_key = "initial-key",
+            .model = "claude-sonnet-4-6",
+            .base_url = url,
+            .workspace = ws.config(),
+            .allowed_tools = &.{},
+        });
+        defer session.destroy() catch unreachable;
+
+        var cat0 = cc.api_catalog.Catalog.init(a);
+        try cat0.entries.append(a, .{
+            .model_id = try a.dupe(u8, "claude-sonnet-4-6"),
+            .max_tokens = 8192,
+            .max_input_tokens = 200_000,
+            .messages = true,
+        });
+        try session.setModelCatalog(cat0);
+
+        var sink_state: u8 = 0;
+        const r1 = try session.runText(1, "Stress concurrent route mutations while auto-title runs", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+        try testing.expectEqual(cc.agent_loop.StopReason.end_turn, r1.stop_reason);
+
+        var writer = try cc.transcript.Writer.init(a, session.workspace.root, session.workspace.stateRoot(), session.model, session.session_id);
+        defer writer.deinit();
+        {
+            var lease = try session.snapshotCommitted();
+            defer lease.deinit();
+            writer.flush(lease.conversation);
+        }
+
+        var runner = AutoTitleRunner.init(a);
+        defer runner.deinit();
+
+        try testing.expect(runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
+            .tty_skip_model_override = false,
+        }));
+
+        for (0..4) |round| {
+            const next_model = if ((iter + round) % 2 == 0) "claude-opus-4-6" else "claude-sonnet-4-5-20250929";
+            try session.setModel(next_model);
+
+            var cat_next = cc.api_catalog.Catalog.init(a);
+            try cat_next.entries.append(a, .{
+                .model_id = try a.dupe(u8, next_model),
+                .max_tokens = 8192,
+                .max_input_tokens = 200_000,
+                .messages = true,
+            });
+            try session.setModelCatalog(cat_next);
+
+            try session.setRoute(.{
+                .provider_kind = .anthropic,
+                .provider_id = "metask",
+                .api_key = if (round % 2 == 0) "rotated-key-a" else "rotated-key-b",
+                .model = next_model,
+                .base_url = if (round % 2 == 0) other_url else url,
+                .auth_scheme = .{ .custom_header = .{ .name = "x-alt-auth", .value_prefix = "Token " } },
+            });
+            try session.setModelCatalog(null);
+        }
+
+        runner.waitIdle();
+
+        const meta = try cc.transcript.readSessionMeta(writer.dir, a);
+        defer meta.deinit(a);
+        try testing.expectEqualStrings("Concurrent Route Switch Title", meta.auto_title);
+    }
+}
+
+test "S2: OOM during maybeStartAfterRun cleans up all partial allocations without leaking" {
+    const a = testing.allocator;
+    const saved_auto = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var ws: WorkspaceFixture = undefined;
+    try ws.init();
+    defer ws.deinit();
+
+    const turn1 = try anthropicSse(a, "Assistant text", 20, 10);
+    defer a.free(turn1);
+    const title_resp = try anthropicSse(a, "Recovered Title", 20, 6);
+    defer a.free(title_resp);
+    const bodies = [_][]const u8{ turn1, title_resp };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .provider_id = "metask",
+        .api_key = "test-key",
+        .model = "claude-sonnet-4-6",
+        .base_url = url,
+        .workspace = ws.config(),
+        .allowed_tools = &.{},
+    });
+    defer session.destroy() catch unreachable;
+
+    var sink_state: u8 = 0;
+    const r1 = try session.runText(1, "Check OOM cleanup on partial start", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+    var writer = try cc.transcript.Writer.init(a, session.workspace.root, session.workspace.stateRoot(), session.model, session.session_id);
+    defer writer.deinit();
+    {
+        var lease = try session.snapshotCommitted();
+        defer lease.deinit();
+        writer.flush(lease.conversation);
+    }
+
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        var runner = AutoTitleRunner.init(failing.allocator());
+        defer runner.deinit();
+        const started = runner.maybeStartAfterRunForTest(session, &writer, r1.stop_reason, .{
+            .base = .{ .tty_skip_model_override = false },
+            .pre_aborted_for_test = true,
+        });
+        runner.waitIdle();
+        if (started) break;
+    }
+}
+
+test "S3: update_sink notification and concurrent renameActive never arrive out of revision order" {
+    const a = testing.allocator;
+    const saved_auto = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var ws: WorkspaceFixture = undefined;
+    try ws.init();
+    defer ws.deinit();
+
+    const turn1 = try anthropicSse(a, "Done", 20, 10);
+    defer a.free(turn1);
+    const title_resp = try anthropicSse(a, "Ordered Auto Title", 20, 8);
+    defer a.free(title_resp);
+    const bodies = [_][]const u8{ turn1, title_resp };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .provider_id = "metask",
+        .api_key = "test-key",
+        .model = "claude-sonnet-4-6",
+        .base_url = url,
+        .workspace = ws.config(),
+        .allowed_tools = &.{},
+    });
+    defer session.destroy() catch unreachable;
+
+    var sink_state: u8 = 0;
+    const r1 = try session.runText(1, "Verify sink ordering against renameActive", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+    var writer = try cc.transcript.Writer.init(a, session.workspace.root, session.workspace.stateRoot(), session.model, session.session_id);
+    defer writer.deinit();
+    {
+        var lease = try session.snapshotCommitted();
+        defer lease.deinit();
+        writer.flush(lease.conversation);
+    }
+
+    const OrderedSink = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        log_mutex: sync.Mutex = .{},
+        revs: [4]u64 = .{ 0, 0, 0, 0 },
+        len: usize = 0,
+
+        fn record(self: *@This(), rev: u64) void {
+            self.log_mutex.lock();
+            defer self.log_mutex.unlock();
+            if (self.len < self.revs.len) {
+                self.revs[self.len] = rev;
+                self.len += 1;
+            }
+        }
+
+        fn notify(raw: *anyopaque, update: *const TitleUpdate) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.entered.store(true, .release);
+            const start = cc.util_time.nowMs();
+            while (!self.release.load(.acquire)) {
+                if (cc.util_time.nowMs() - start > 5_000) break;
+                std.atomic.spinLoopHint();
+            }
+            self.record(update.revision);
+        }
+    };
+
+    var ordered = OrderedSink{};
+    var runner = AutoTitleRunner.init(a);
+    defer runner.deinit();
+
+    try testing.expect(runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
+        .tty_skip_model_override = false,
+        .update_sink = .{ .ctx = @ptrCast(&ordered), .notifyFn = OrderedSink.notify },
+    }));
+    try waitForFlag(&ordered.entered, 5_000);
+
+    const RenameArgs = struct {
+        runner: *AutoTitleRunner,
+        writer: *cc.transcript.Writer,
+        sid: cc.session_id.SessionId,
+        ordered: *OrderedSink,
+        started: std.atomic.Value(bool) = .init(false),
+        done_rev: u64 = 0,
+        err: ?anyerror = null,
+    };
+    var rename_args = RenameArgs{
+        .runner = &runner,
+        .writer = &writer,
+        .sid = session.session_id,
+        .ordered = &ordered,
+    };
+    const rename_thread = try platform_thread.spawn(.waiter, struct {
+        fn run(args: *RenameArgs) void {
+            args.started.store(true, .release);
+            const outcome = args.runner.renameActive(args.writer, args.sid, "Manual Winner") catch |e| {
+                args.err = e;
+                return;
+            };
+            defer outcome.deinit(testing.allocator);
+            args.done_rev = outcome.revision;
+            args.ordered.record(outcome.revision);
+        }
+    }.run, .{&rename_args});
+
+    try waitForFlag(&rename_args.started, 5_000);
+    ordered.release.store(true, .release);
+    rename_thread.join();
+    runner.waitIdle();
+
+    try testing.expect(rename_args.err == null);
+    try testing.expectEqual(@as(usize, 2), ordered.len);
+    try testing.expectEqual(@as(u64, 1), ordered.revs[0]);
+    try testing.expectEqual(@as(u64, 2), ordered.revs[1]);
+}
+
+test "S4 L2: custom Anthropic endpoint without explicit provider_id skips auto-title" {
+    const a = testing.allocator;
+    const saved_auto = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var ws: WorkspaceFixture = undefined;
+    try ws.init();
+    defer ws.deinit();
+
+    const turn1 = try anthropicSse(a, "Done", 20, 10);
+    defer a.free(turn1);
+    const bodies = [_][]const u8{ turn1, turn1 };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .provider_id = null,
+        .api_key = "test-key",
+        .model = "claude-sonnet-4-6",
+        .base_url = url,
+        .workspace = ws.config(),
+        .allowed_tools = &.{},
+    });
+    defer session.destroy() catch unreachable;
+
+    var sink_state: u8 = 0;
+    const r1 = try session.runText(1, "Custom Anthropic endpoint should skip auto-title", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+    var writer = try cc.transcript.Writer.init(a, session.workspace.root, session.workspace.stateRoot(), session.model, session.session_id);
+    defer writer.deinit();
+    {
+        var lease = try session.snapshotCommitted();
+        defer lease.deinit();
+        writer.flush(lease.conversation);
+    }
+
+    var runner = AutoTitleRunner.init(a);
+    defer runner.deinit();
+    try testing.expect(!runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
+        .tty_skip_model_override = false,
+    }));
+    try testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "S6: side-channel cost debit is preserved when a subsequent Run is denied before network or fails with HTTP 400 before completing a turn, then debited once" {
+    const a = testing.allocator;
+    const saved_auto = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var ws: WorkspaceFixture = undefined;
+    try ws.init();
+    defer ws.deinit();
+
+    const turn1 = try anthropicSse(a, "Initial reply", 100, 20);
+    defer a.free(turn1);
+    const title_resp = try anthropicSse(a, "Preserve Debit On Early Fail", 1_000, 200);
+    defer a.free(title_resp);
+    const run4_tool = try anthropicToolUseSse(a, 1_500, 100);
+    defer a.free(run4_tool);
+    const run5_tool = try anthropicToolUseSse(a, 1_500, 100);
+    defer a.free(run5_tool);
+    const run5_final = try anthropicSse(a, "Run 5 finished", 200, 50);
+    defer a.free(run5_final);
+
+    const bodies = [_][]const u8{ turn1, title_resp, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad request\"}}", run4_tool, run5_tool, run5_final };
+    const statuses = [_][]const u8{
+        "HTTP/1.1 200 OK",
+        "HTTP/1.1 200 OK",
+        "HTTP/1.1 400 Bad Request",
+        "HTTP/1.1 200 OK",
+        "HTTP/1.1 200 OK",
+        "HTTP/1.1 200 OK",
+    };
+    var server = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{"Read"} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .provider_id = "metask",
+        .api_key = "test-key",
+        .model = "claude-sonnet-4-6",
+        .base_url = url,
+        .workspace = ws.config(),
+        .allowed_tools = &.{"Read"},
+        .permission_mode = .bypass_permissions,
+    });
+    defer session.destroy() catch unreachable;
+    try session.setRunPolicy(.{ .cost_budget_usd = 0.02 });
+
+    var sink_state: u8 = 0;
+    const r1 = try session.runText(1, "Start session for early failure debit test", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+    try testing.expectEqual(cc.agent_loop.StopReason.end_turn, r1.stop_reason);
+
+    var writer = try cc.transcript.Writer.init(a, session.workspace.root, session.workspace.stateRoot(), session.model, session.session_id);
+    defer writer.deinit();
+    {
+        var lease = try session.snapshotCommitted();
+        defer lease.deinit();
+        writer.flush(lease.conversation);
+    }
+
+    var runner = AutoTitleRunner.init(a);
+    defer runner.deinit();
+    try testing.expect(runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
+        .tty_skip_model_override = false,
+    }));
+    runner.waitIdle();
+
+    const expected_title_cost = cc.session_autotitle.computeActualCostUsd("claude-sonnet-4-6", 1_000, 200, 0, 0);
+    try session.setRunPolicy(.{ .cost_budget_usd = 0.01 });
+
+    const DenyGate = struct {
+        fn allows(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var dummy: u8 = 0;
+    const deny_gate = cc.request_gate.Gate{ .ctx = @ptrCast(&dummy), .allows_fn = DenyGate.allows };
+    var admitted_r2 = try session.admitRun(2, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+    admitted_r2.constraints.request_gate = deny_gate;
+    const r2 = try admitted_r2.runText("Denied before network", 4);
+    try testing.expectEqual(cc.agent_loop.StopReason.budget, r2.stop_reason);
+    try testing.expectEqual(@as(u32, 0), r2.turns);
+    try testing.expectApproxEqAbs(expected_title_cost, session.sideChannelCostSnapshot().pendingUsd(), 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0), session.sideChannelCostSnapshot().charged_usd, 1e-9);
+
+    const r3 = try session.runText(3, "HTTP 400 fails before any turn completes", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+    try testing.expectEqual(cc.agent_loop.StopReason.api_error, r3.stop_reason);
+    try testing.expectEqual(@as(u32, 0), r3.turns);
+    try testing.expectApproxEqAbs(expected_title_cost, session.sideChannelCostSnapshot().pendingUsd(), 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0), session.sideChannelCostSnapshot().charged_usd, 1e-9);
+
+    const r4 = try session.runText(4, "Run four hits deducted budget", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+    try testing.expectEqual(cc.agent_loop.StopReason.budget, r4.stop_reason);
+    try testing.expectApproxEqAbs(expected_title_cost, session.sideChannelCostSnapshot().charged_usd, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0), session.sideChannelCostSnapshot().pendingUsd(), 1e-9);
+
+    const r5 = try session.runText(5, "Run five finishes without double debit", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+    try testing.expectEqual(cc.agent_loop.StopReason.end_turn, r5.stop_reason);
+    try testing.expectApproxEqAbs(expected_title_cost, session.sideChannelCostSnapshot().charged_usd, 1e-9);
+}
+
+test "S11: renameActive atomically mutates and computes disambiguated display_label via session_query.computeDisplayLabels" {
+    const a = testing.allocator;
+
+    var ws: WorkspaceFixture = undefined;
+    try ws.init();
+    defer ws.deinit();
+
+    var conv_a = cc.conversation.Conversation.init(a);
+    defer conv_a.deinit();
+    try conv_a.appendText(.user, "Sibling prompt");
+    try conv_a.appendText(.assistant, "Sibling reply");
+
+    const sid_a = cc.transcript.genSessionId();
+    var writer_a = try cc.transcript.Writer.init(a, ws.root, .{ .path = ws.state }, "claude-sonnet-4-6", sid_a);
+    defer writer_a.deinit();
+    writer_a.flush(&conv_a);
+    try writer_a.rename("Shared Session Title");
+
+    var conv_b = cc.conversation.Conversation.init(a);
+    defer conv_b.deinit();
+    try conv_b.appendText(.user, "Active prompt");
+    try conv_b.appendText(.assistant, "Active reply");
+
+    const sid_b = cc.transcript.genSessionId();
+    var writer_b = try cc.transcript.Writer.init(a, ws.root, .{ .path = ws.state }, "claude-sonnet-4-6", sid_b);
+    defer writer_b.deinit();
+    writer_b.flush(&conv_b);
+    try testing.expect(try writer_b.writeAutoTitle("Auto Fallback Title"));
+
+    var runner = AutoTitleRunner.init(a);
+    defer runner.deinit();
+
+    const dup_outcome = try runner.renameActive(&writer_b, sid_b, "Shared Session Title");
+    defer dup_outcome.deinit(a);
+    try testing.expectEqualStrings("Shared Session Title", dup_outcome.title);
+    try testing.expectEqualStrings("Shared Session Title", dup_outcome.custom_title);
+    try testing.expectEqualStrings("Auto Fallback Title", dup_outcome.auto_title);
+    try testing.expectEqual(cc.session_query.TitleSource.user, dup_outcome.title_source);
+    try testing.expect(std.mem.startsWith(u8, dup_outcome.display_label, "Shared Session Title" ++ cc.session_query.DISPLAY_SEPARATOR));
+    try testing.expect(dup_outcome.display_label.len > dup_outcome.title.len);
+
+    const pending_dup = runner.takePendingUpdate().?;
+    defer pending_dup.deinit(a);
+    try testing.expectEqualStrings(dup_outcome.display_label, pending_dup.display_label);
+
+    const uniq_outcome = try runner.renameActive(&writer_b, sid_b, "Unique Session Title");
+    defer uniq_outcome.deinit(a);
+    try testing.expectEqualStrings("Unique Session Title", uniq_outcome.display_label);
+
+    const clear_outcome = try runner.renameActive(&writer_b, sid_b, "");
+    defer clear_outcome.deinit(a);
+    try testing.expectEqualStrings("Auto Fallback Title", clear_outcome.title);
+    try testing.expectEqualStrings("Auto Fallback Title", clear_outcome.display_label);
+    try testing.expectEqual(cc.session_query.TitleSource.auto, clear_outcome.title_source);
 }

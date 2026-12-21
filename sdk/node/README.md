@@ -180,7 +180,12 @@ const session = runtime.session('…', {
 
 ## Where the native pieces come from
 
-`prebuilds/<platform>-<arch>/` holds the addon and, in a packaged build, the
+With `npm install @metask-labs/agentcore`, the platform package holds the
+addon under `prebuilds/<platform>-<arch>/` and the matching native SDK under
+`bundle/`. Its [npm entry point](https://github.com/metask-ai/metacodes/blob/main/sdk/npm/agentcore/README.md) exposes the same
+Node API and a `resolve()` helper for native builds.
+
+In the standalone Node archive, `prebuilds/<platform>-<arch>/` holds the addon,
 AgentCore library and ripgrep, which the `Grep` and `Glob` tools use even when
 another is on `PATH`, unless `RG_BIN` names a different one. The library is otherwise looked up through the
 `library` option, `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`,

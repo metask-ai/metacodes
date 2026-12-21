@@ -12,6 +12,10 @@ impl PathStyle {
         PathStyle { windows }
     }
 
+    pub fn is_windows(self) -> bool {
+        self.windows
+    }
+
     pub fn is_separator(self, c: char) -> bool {
         c == '/' || (self.windows && c == '\\')
     }

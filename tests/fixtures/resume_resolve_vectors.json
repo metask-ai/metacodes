@@ -750,5 +750,25 @@
         { "query": "first raw", "expect_kind": "not_found" }
       ]
     }
+  ],
+  "supplemental_resolve_vectors": [
+    {
+      "id": "SV1",
+      "tz_offset_minutes": 480,
+      "query": "\u0007",
+      "expect_kind": "empty_query"
+    },
+    {
+      "id": "SV2",
+      "tz_offset_minutes": 480,
+      "query": "  \u0001\u001b\u007f  ",
+      "expect_kind": "empty_query"
+    },
+    {
+      "id": "SV3",
+      "tz_offset_minutes": 480,
+      "query": "\u0085\u009b",
+      "expect_kind": "empty_query"
+    }
   ]
 }

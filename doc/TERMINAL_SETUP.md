@@ -1,7 +1,10 @@
 # Terminal setup
 
 In the metacodes prompt, Enter submits and Shift+Enter starts a new line;
-Ctrl+Enter starts one too where the terminal reports it apart from Enter. A
+Ctrl+Enter starts a new line in a draft where the terminal reports it apart
+from Enter, and at an empty prompt during a reply sends the next queued
+message into the running turn (Tab does so where the terminal does not tell
+Ctrl+Enter apart from Enter). A
 terminal can only report Shift+Enter when it tells it apart from Enter, and
 not every terminal does. Ctrl+J starts a new line with no setup: a terminal
 sends it as the line feed byte (`0a`), which is not the byte Enter sends
@@ -352,11 +355,11 @@ is stopped, the answer is `ctrl-j`, and the first-start question is not asked.
 | `ctrl-j` | any other terminal; Apple Terminal with the mapping but no record of setup, with a record that cannot be read, outside Terminal's process tree, or when its settings could not be read within two seconds |
 | `backslash` | `METACODES_NO_PROBE` is set or there is no state directory: nothing is looked up |
 
-`metacodes` works this out before it hands the terminal to `metacodes-tui` and
-passes it on in `METACODES_TUI_NEWLINE`, in the same spelling; whatever the
-variable held before is replaced. `metacodes-tui` reads the variable and takes
-it out of its environment, and after `/terminal-setup` changes something it
-asks `metacodes terminal-setup --newline-state` again.
+`metacodes` works this out before starting the terminal interface (passing it
+directly in-process for single-engine builds, or in `METACODES_TUI_NEWLINE` for
+external handoff builds, replacing any previous value). The interface reads it
+and, after `/terminal-setup` changes something, asks
+`metacodes terminal-setup --newline-state` again.
 
 ## Selecting text with the mouse
 
@@ -507,10 +510,13 @@ With `TERM=dumb`, as in Emacs's `M-x shell`, metacodes draws no interface: it
 reads a line at a time behind a `> ` prompt, as when its input is a pipe, and
 sends no cursor movements, window titles or terminal modes.
 
-The window title shows the directory and whether metacodes is working. At
-start metacodes saves the title the terminal had (`CSI 22;0 t`) and puts it
-back on exit (`CSI 23;0 t`); a terminal without a title stack is left with
-an empty title instead.
+Before a session has a title the window title is `metacodes <dir>` (with `~`
+for the home directory); once the session has a title it is
+`<title> · metacodes`, matching the `/resume` picker and keeping the
+` · metacodes` suffix when truncated. While working the title is prefixed with
+`✳ `, and while waiting for input with `● `. At start metacodes saves the
+title the terminal had (`CSI 22;0 t`) and puts it back on exit (`CSI 23;0 t`);
+a terminal without a title stack is left with an empty title instead.
 
 ## How this was established
 

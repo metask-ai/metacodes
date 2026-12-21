@@ -33,6 +33,7 @@ fn started(state: &mut UiState) -> Vec<Effect> {
     state.tool_cells.clear();
     state.segment_cell = None;
     state.goal_status = None;
+    state.session_title = None;
     state.loop_remaining = None;
     state.session_epoch = state.session_epoch.wrapping_add(1);
     state.context_tokens = 0;

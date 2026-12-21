@@ -19,6 +19,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agentcore_contract as contract  # noqa: E402  (same directory, stdlib only)
+import release_archive  # noqa: E402
 from release_common import CutError  # noqa: E402  (same directory, stdlib only)
 
 SCOPE = "@metask-labs"
@@ -42,18 +43,6 @@ NPM_PLATFORMS: Dict[str, Tuple[str, str]] = {
 }
 POSIX_TARGETS = ("aarch64-macos", "x86_64-macos", "x86_64-linux-gnu", "aarch64-linux-gnu")
 PLAN_FILE = "packages.json"
-
-AGENTCORE_LOADER = """'use strict';
-
-const name = `@metask-labs/agentcore-${process.platform}-${process.arch}`;
-let platformPackage;
-try {
-  platformPackage = require.resolve(name);
-} catch {
-  throw new Error(`@metask-labs/agentcore: no build for ${process.platform}-${process.arch} (${name} is not installed; it is an optional dependency, so check that optional dependencies were not omitted)`);
-}
-module.exports = require(platformPackage);
-"""
 
 METACODES_LAUNCHER = """#!/usr/bin/env node
 'use strict';
@@ -108,7 +97,7 @@ class Product:
     targets: Tuple[str, ...]
 
 
-AGENTCORE = Product("agentcore", "Embed the metacodes agent runtime (AgentCore C ABI) in Node.js", POSIX_TARGETS + ("x86_64-windows-msvc",))
+AGENTCORE = Product("agentcore", "AgentCore for Node.js, C, Zig and Rust", POSIX_TARGETS + ("x86_64-windows-msvc",))
 METACODES = Product("metacodes", "metacodes, the coding agent CLI", POSIX_TARGETS + ("x86_64-windows-gnu",))
 PRODUCTS = (AGENTCORE, METACODES)
 
@@ -221,18 +210,53 @@ def find_assets(dist: Path, prefix: str, suffixes: Sequence[str], product: Produ
     return found
 
 
-def stage_agentcore(dist: Path, out: Path) -> List[Package]:
-    found = find_assets(dist, "metacodes-node-", [".tgz"], AGENTCORE)
-    version = npm_package_version(one_version(found, "AgentCore"))
+def stage_sdk(archive: Path, node: Path, directory: Path, coordinate: str, target: str) -> None:
+    bundle = directory / "bundle"
+    if archive.name.endswith(".zip"):
+        extract_zip(archive, archive.name.removesuffix(".zip"), bundle)
+    else:
+        extract_tar(archive, archive.name.removesuffix(".tar.gz"), bundle)
+    try:
+        sdk = release_archive.load_bundle(bundle, "agentcore")
+    except ValueError as error:
+        raise NpmError(f"{archive.name}: {error}") from error
+    if sdk.coordinate != f"metask-agentcore-{coordinate}-{target}":
+        raise NpmError(f"{archive.name} holds the bundle of {sdk.coordinate}")
+    prebuild = directory / "prebuilds" / platform_suffix(target)
+    if not (prebuild / "metacodes.node").is_file():
+        raise NpmError(f"{node.name} has no addon for {target}")
+    library = sdk.manifest.get("shared_library", {}).get("path")
+    hashes = {entry["path"]: entry["sha256"] for entry in sdk.manifest["files"]}
+    if library not in hashes:
+        raise NpmError(f"{archive.name} does not pin its shared library")
+    node_library = prebuild / PurePosixPath(library).name
+    if not node_library.is_file() or release_archive.sha256_file(node_library) != hashes[library]:
+        raise NpmError(f"{node.name} and {archive.name} have different shared libraries")
+
+
+def stage_agentcore(dist: Path, out: Path, root: Path) -> List[Package]:
+    nodes = find_assets(dist, "metacodes-node-", [".tgz"], AGENTCORE)
+    archives = find_assets(dist, "metask-agentcore-", [".tar.gz", ".zip"], AGENTCORE)
+    coordinate = one_version(nodes, "AgentCore")
+    if one_version(archives, "AgentCore SDK") != coordinate:
+        raise NpmError(f"AgentCore SDK archives must match Node release {coordinate}")
+    version = npm_package_version(coordinate)
+    source = root / "sdk" / "npm" / "agentcore"
     packages = []
     for target in AGENTCORE.targets:
         os_name, cpu = NPM_PLATFORMS[target]
         name = package_name(AGENTCORE, target)
         directory = out / name.split("/")[1]
-        extract_tar(found[target][1], "package", directory)
+        node = nodes[target][1]
+        extract_tar(node, "package", directory)
         original = json.loads((directory / "package.json").read_text(encoding="utf-8"))
         if original.get("version") != version:
-            raise NpmError(f"{found[target][1].name} declares version {original.get('version')}, not {version}")
+            raise NpmError(f"{node.name} declares version {original.get('version')}, not {version}")
+        if not (directory / "location.js").is_file():
+            raise NpmError(f"{node.name} lacks location.js for the unified layout. Use the publisher from the matching release tag.")
+        stage_sdk(archives[target][1], node, directory, coordinate, target)
+        prebuild = f"prebuilds/{platform_suffix(target)}"
+        shutil.copyfile(source / "location.js", directory / "location.js")
         manifest = common_fields(name, version, f"{AGENTCORE.description} ({os_name}-{cpu} build)")
         manifest.update({
             "main": original["main"],
@@ -240,24 +264,30 @@ def stage_agentcore(dist: Path, out: Path) -> List[Package]:
             "engines": original["engines"],
             "os": [os_name],
             "cpu": [cpu],
-            "files": original["files"],
+            "files": [
+                "index.js", "index.d.ts", "location.js", "bundle/",
+                f"{prebuild}/metacodes.node", f"{prebuild}/metacodes-LICENSE",
+            ],
             "keywords": original.get("keywords", []),
         })
+        if os_name == "linux":
+            manifest["libc"] = ["glibc"]
         write_json(directory / "package.json", manifest)
         packages.append(Package(name, version, directory))
     main = out / AGENTCORE.name
     main.mkdir(parents=True)
     first = packages[0].directory
-    shutil.copyfile(first / "index.d.ts", main / "index.d.ts")
-    shutil.copyfile(first / "README.md", main / "README.md")
-    (main / "index.js").write_text(AGENTCORE_LOADER, encoding="utf-8")
+    for file in ("index.js", "index.d.ts", "location.js", "README.md"):
+        shutil.copyfile(source / file, main / file)
+    shutil.copyfile(first / "index.js", main / "binding.js")
+    shutil.copyfile(first / "index.d.ts", main / "binding.d.ts")
     manifest = common_fields(package_name(AGENTCORE), version, AGENTCORE.description)
     manifest.update({
         "main": "index.js",
         "types": "index.d.ts",
         "engines": json.loads((first / "package.json").read_text(encoding="utf-8"))["engines"],
         "os": sorted({NPM_PLATFORMS[target][0] for target in AGENTCORE.targets}),
-        "files": ["index.js", "index.d.ts", "README.md"],
+        "files": ["index.js", "index.d.ts", "location.js", "binding.js", "binding.d.ts", "README.md"],
         "optionalDependencies": {package.name: version for package in packages},
     })
     write_json(main / "package.json", manifest)
@@ -312,7 +342,7 @@ def stage(dist: Path, out: Path, root: Path, products: Sequence[str] = ("agentco
     out.mkdir(parents=True, exist_ok=True)
     packages = []
     if "agentcore" in products:
-        packages += stage_agentcore(dist, out)
+        packages += stage_agentcore(dist, out, root)
     if "metacodes" in products:
         packages += stage_metacodes(dist, out, root)
     return packages
@@ -407,6 +437,7 @@ def release_patterns(tag: str) -> List[str]:
     if tag.startswith("agentcore-v"):
         names = [f"metacodes-node-*-{target}.tgz" for target in AGENTCORE.targets]
         names.append("metacodes-node-*-x86_64-windows-gnu.tgz")
+        names += [f"metask-agentcore-[0-9]*-{target}{'.zip' if '-windows-' in target else '.tar.gz'}" for target in AGENTCORE.targets]
     else:
         names = [f"metacodes-[0-9]*-{target}{'.zip' if target.endswith('windows-gnu') else '.tar.gz'}" for target in METACODES.targets]
     return [pattern for name in names for pattern in (name, name + ".sha256")]

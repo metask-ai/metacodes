@@ -1,4 +1,5 @@
 const std = @import("std");
+const base_release_source = @import("metacodes-base").util.release_source;
 
 pub const github_release_base = "https://github.com/metask-ai/metacodes/releases";
 
@@ -26,16 +27,7 @@ pub const UpdateSource = union(enum) {
     }
 };
 
-pub const BaseError = error{
-    /// Not an absolute http(s) URL with a host.
-    InvalidReleaseBase,
-    /// `http://` to a host that is not loopback: nothing would check what
-    /// it serves (the sums come from the same place as the archives).
-    InsecureReleaseBase,
-    /// User-info, a query or a fragment: a credential in a recorded URL would
-    /// travel with every request, and across a redirect to another host.
-    ReleaseBaseHasCredentials,
-};
+pub const BaseError = base_release_source.BaseError;
 
 /// `url` as a release source: the default base becomes `.default_release`,
 /// anything else a `.mirror` with trailing `/` dropped. `arena` owns the
@@ -46,31 +38,8 @@ pub fn parseBase(arena: std.mem.Allocator, url: []const u8) (BaseError || error{
     return .{ .mirror = try arena.dupe(u8, trimmed) };
 }
 
-pub fn checkBase(url: []const u8) BaseError![]const u8 {
-    const trimmed = std.mem.trimEnd(u8, url, "/");
-    const uri = std.Uri.parse(trimmed) catch return error.InvalidReleaseBase;
-    const host = uri.host orelse return error.InvalidReleaseBase;
-    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host_name = host.toRaw(&host_buf) catch return error.InvalidReleaseBase;
-    if (host_name.len == 0) return error.InvalidReleaseBase;
-    if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null)
-        return error.ReleaseBaseHasCredentials;
-    if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
-        if (!isLoopbackHost(host_name)) return error.InsecureReleaseBase;
-    } else if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) {
-        return error.InvalidReleaseBase;
-    }
-    return trimmed;
-}
-
-/// The hosts a plain-http base may name: this machine only.
-pub fn isLoopbackHost(host: []const u8) bool {
-    const bare = if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host[1 .. host.len - 1] else host;
-    if (std.ascii.eqlIgnoreCase(bare, "localhost") or std.mem.eql(u8, bare, "::1")) return true;
-    // 127.0.0.0/8
-    const ip = std.Io.net.Ip4Address.parse(bare, 0) catch return false;
-    return ip.bytes[0] == 127;
-}
+pub const checkBase = base_release_source.checkBase;
+pub const isLoopbackHost = base_release_source.isLoopbackHost;
 
 /// The checkout of a development install: an absolute path, stored as given.
 pub fn parseCheckout(arena: std.mem.Allocator, path: []const u8) error{ CheckoutNotAbsolute, OutOfMemory }!UpdateSource {

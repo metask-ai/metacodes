@@ -384,6 +384,12 @@ normative model; the entry points are:
 
 ### Session auto-title
 
+> Rollout status: PR-2b ships the underlying engine and `meta.json` `auto_title`
+> persistence only; AgentCore ABI rev 36 is unchanged and
+> `AbiSession.auto_title_enabled` defaults to `false`, so interactive TUI and
+> ABI hosts do not automatically generate titles until PR-4 (ABI rev 37) wires
+> `SessionCreateConfigV1.auto_title_code`, `session_control->rename_session`,
+> and `session_title_updated`.
 Persisted interactive sessions generate a one-shot background title after the
 first completed assistant turn (`end_turn`), persisting it to `meta.json` as
 `auto_title` without modifying `Conversation`, `transcript.jsonl`, or the
@@ -392,7 +398,10 @@ main-conversation prompt cache prefix. Requests use an isolated system prompt,
 `/<name> <args>` and skipping host/context injections), an optional 400-byte
 assistant text excerpt, a 256-byte visible `text_delta` cap, a 6-second wall-clock
 watchdog, pre-flight `cost_budget_usd`/`request_gate` gating, and once-only
-side-channel cost accounting.
+side-channel cost accounting. Lock edges are strictly acyclic:
+`AutoTitleRunner.mutex` -> `RequestAbortRegistry.mutex`, independent
+`Writer.flush_mutex`, and independent `AutoTitleRunner.sink_mutex` ->
+`AutoTitleRunner.pending_title_mutex`.
 
 Configuration precedence: `TTY_SKIP_MODEL=1` (force off) >
 `METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as
@@ -1049,18 +1058,19 @@ removable by running uninstall again), and 2 means a usage error.
   when `TERM` is `dumb`, in an SSH session, or with `METACODES_NO_PROBE` or
   `METACODES_NO_TERMINAL_SETUP_OFFER` set (any value)
   ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-first-start-question)).
-- **Terminal interface:** an interactive start hands the terminal to
-  `metacodes-tui` when that executable sits beside `metacodes`, with the
-  same arguments, the command name in `METACODES_INVOKED_COMMAND` and the
-  newline key in `METACODES_TUI_NEWLINE` (what `metacodes terminal-setup
-  --newline-state` prints; a value the variable already held is replaced).
-  On Windows `metacodes` gives the console its code page back before the
-  hand-over. An interactive start exits 2 instead when `metacodes-tui` is
-  missing beside `metacodes` (`error: an interactive session runs in <path>,
-  which is missing`, with a `Fix:` line that names reinstalling and
-  `scripts/install.sh --dev`) or cannot start (`error: cannot start <path>:
-  <reason>`); `-p`, `-`, `--resume-response`, `serve` and the subcommands do
-  not need it. The built-in interface was removed: `--zig-tui` (any
+- **Terminal interface:** in single-engine release builds (`-Dtui-lib`,
+  `build.tui = "embedded"`), the Rust terminal interface is statically linked
+  into `bin/metacodes[.exe]` and runs in-process with the invoked command name
+  and newline key (`metacodes terminal-setup --newline-state`). No separate
+  `bin/metacodes-tui[.exe]` is shipped, and upgrading from `0.18.x` removes the
+  legacy file automatically. Builds created with `-Dtui=off`
+  (`build.tui = "off"`) exit 2 on an interactive start with a message naming
+  `-p/--print`; `-p`, `-`, `--resume-response`, `serve` and the subcommands
+  still run. External handoff builds (without `-Dtui-lib` or `-Dtui=off`, used
+  for development tests) hand over to an adjacent `metacodes-tui` with
+  `METACODES_INVOKED_COMMAND` and `METACODES_TUI_NEWLINE` (on Windows giving
+  the console its code page back first), and exit 2 if it is missing or cannot
+  start. The built-in interface was removed: `--zig-tui` (any
   position, any mode) and, for an interactive start, `METACODES_TUI=zig`
   exit 2 with an `error:` line and a `Fix:` line that names what to drop. An
   interactive start also exits 2 before the hand-over, with `error: <flag>
@@ -1135,10 +1145,14 @@ removable by running uninstall again), and 2 means a usage error.
 - **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, `/providers`, `/theme`, `/kg`, `/cost`, `/edit`, or `/memory edit auto`. A `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills. Its colors follow the terminal background; `--no-theme` and `NO_COLOR` turn them off, and a `theme` key in `config.json` is ignored with one startup notice that names the file (with `mono` there, the notice names `--no-theme` and `NO_COLOR=1`). A cost budget stop names the input and output tokens of the session.
 - **Input during a reply (`metacodes-tui`):** while a reply is being
   generated the slash menu and `Tab` completion work as they do at the idle
-  prompt, and what a typed line does depends on what it is. Plain text goes
-  to the running turn (`session_submit_input`); it is echoed when the model
-  takes it and becomes the next turn when the reply ends first. A `!cmd`
-  shell line waits for the reply to end. A line is a slash command by the
+  prompt, and what a typed line does depends on what it is. Plain text
+  submitted with `Enter` is queued to run as the next turn when the reply
+  ends; pressing `Ctrl+Enter` at an empty prompt (or `Tab` when the terminal
+  does not report `Ctrl+Enter` apart from `Enter`) sends the next queued
+  plain-text message into the running turn (`session_submit_input`), echoed
+  when the model takes it at the next turn boundary (or becoming the next
+  turn if the reply ends first). A `!cmd` shell line waits for the reply to
+  end. A line is a slash command by the
   idle prompt's rule: without the blanks around it, it is `/`, a name
   (letters, digits and `_`, with `:` or `-` after the first character, or
   characters outside ASCII), and then a space, tab, line break or the end of
@@ -2843,6 +2857,10 @@ See [LIB_API.md](LIB_API.md) for the dependency/build wiring and
 `example/main.zig` for a complete consumer fixture.
 
 ## AgentCore binary embedding
+
+The npm package `@metask-labs/agentcore` exports the Node API and
+`resolve({ platform, arch })`. With no arguments, `resolve()` locates the
+host's [native SDK bundle](AGENTCORE_BINARY_ABI.md) without loading native code.
 
 Hosts explicitly connect configuration MCP with `mcp->connect_configured` and
 enable the Session's `configured_mcp` policy. Repeated calls retry connections,

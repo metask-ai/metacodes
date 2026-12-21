@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const names = [_][]const u8{ "metacodes", "metacodes-runner" };
+pub const old_names = [_][]const u8{ "metacodes", "metacodes-runner", "metacodes-tui" };
 
 pub fn isProductExecutable(path: []const u8) bool {
     const windows = builtin.os.tag == .windows;
@@ -34,7 +35,7 @@ fn isOldNumericSuffix(slice: []const u8) bool {
 pub fn isOldExecutableName(name: []const u8) bool {
     if (!std.mem.endsWith(u8, name, ".old")) return false;
     const without_old = name[0 .. name.len - ".old".len];
-    for (names) |stem| {
+    for (old_names) |stem| {
         if (!std.mem.startsWith(u8, without_old, stem)) continue;
         const after_stem = without_old[stem.len..];
         if (!std.mem.startsWith(u8, after_stem, ".exe.")) continue;
@@ -49,6 +50,7 @@ test "only metacodes and metacodes-runner are this product's executables" {
     try std.testing.expect(!isProductExecutable("/work/.zig-cache/o/0123/cc-test"));
     try std.testing.expect(!isProductExecutable("/opt/metacodes/bin/metacodes-runner.old"));
     try std.testing.expect(!isProductExecutable("/opt/metacodes/bin/metacodes-debug"));
+    try std.testing.expect(!isProductExecutable("/opt/metacodes/bin/metacodes-tui"));
     if (builtin.os.tag == .windows) {
         try std.testing.expect(isProductExecutable("C:\\Programs\\metacodes\\bin\\METACODES-RUNNER.EXE"));
         try std.testing.expect(!isProductExecutable("C:\\work\\cc-test.exe"));
@@ -61,8 +63,12 @@ test "isOldExecutableName accepts only pid and pid.attempt numeric suffixes" {
     try std.testing.expect(isOldExecutableName("metacodes.exe.1234.0.old"));
     try std.testing.expect(isOldExecutableName("metacodes-runner.exe.1234.1.old"));
     try std.testing.expect(isOldExecutableName("metacodes-runner.exe.4242.64.old"));
+    try std.testing.expect(isOldExecutableName("metacodes-tui.exe.1234.old"));
+    try std.testing.expect(isOldExecutableName("metacodes-tui.exe.1234.1.old"));
     try std.testing.expect(!isOldExecutableName("metacodes.exe.old"));
     try std.testing.expect(!isOldExecutableName("metacodes-runner.exe.old"));
+    try std.testing.expect(!isOldExecutableName("metacodes-tui.exe.old"));
+    try std.testing.expect(!isOldExecutableName("metacodes-tui.exe.abc.old"));
     try std.testing.expect(!isOldExecutableName("metacodes.exe..old"));
     try std.testing.expect(!isOldExecutableName("metacodes.exe.123..old"));
     try std.testing.expect(!isOldExecutableName("metacodes.exe..123.old"));

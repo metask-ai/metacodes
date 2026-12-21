@@ -227,7 +227,7 @@ const Owned = struct {
 };
 
 fn ownedPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, inside_state_root: ?[]const u8, log: update.Log) !Owned {
-    const manifest = install.readUnitManifest(arena, io, prefix) catch |err| {
+    const manifest = install.readInstalledUnitManifest(arena, io, prefix) catch |err| {
         log.note("cannot read {s}{c}manifest.json ({s}), so which files the installer put in {s} is unknown", .{ prefix, std.fs.path.sep, @errorName(err), prefix });
         return error.InstallFilesUnknown;
     };
@@ -849,6 +849,27 @@ test "a recorded state root is inside the prefix only when it resolves strictly 
     try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "mc-other", (try classifyStateRoot(arena, prefix, prefix ++ "-other")).outside);
     try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "keep", (try classifyStateRoot(arena, prefix, prefix ++ sep ++ ".." ++ sep ++ "keep")).outside);
     try std.testing.expectEqualStrings(prefix ++ sep ++ "s", (try classifyStateRoot(arena, prefix, prefix ++ sep ++ "s")).inside);
+}
+
+test "ownedPaths accepts an installed 0.18.x manifest without build.tui" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const prefix = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "manifest.json",
+        .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.18.2\",\"channel\":\"stable\"},\"files\":[{\"path\":\"bin/metacodes\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]}",
+    });
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const owned = try ownedPaths(arena, std.testing.io, prefix, null, .{ .w = &out.writer, .label = "uninstall" });
+    try std.testing.expectEqual(@as(usize, 3), owned.files.len);
+    const expected_bin = try std.fs.path.join(arena, &.{ prefix, "bin", "metacodes" });
+    try std.testing.expectEqualStrings(expected_bin, owned.files[0]);
 }
 
 fn writeTestInstallForSharedGuard(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, state_root_field: []const u8) ![]const u8 {
