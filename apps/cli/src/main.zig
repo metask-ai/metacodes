@@ -56,7 +56,7 @@ pub const app_install = @import("app/install.zig");
 pub const app_update = @import("app/update.zig");
 pub const app_uninstall = @import("app/uninstall.zig");
 pub const app_release_source = @import("app/release_source.zig");
-pub const app_archive_fixture = @import("app/archive_fixture.zig");
+pub const app_archive_fixture = @import("metacodes-base").util.archive_fixture;
 pub const app_run_policy = @import("app/run_policy.zig");
 pub const mcp_status = @import("mcp_status.zig");
 pub const web_backend = @import("web/backend.zig");
@@ -2203,7 +2203,6 @@ test "Metask login dispatch uses JSON device flow except token import" {
 test {
     _ = &@import("app/install.zig");
     _ = &@import("app/release_source.zig");
-    _ = &@import("app/unit_archive.zig");
     _ = &@import("app/release_fetch.zig");
     _ = &@import("app/update.zig");
     _ = &@import("app/uninstall.zig");

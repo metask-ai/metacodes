@@ -28,6 +28,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const is_windows = builtin.os.tag == .windows;
 const platform = @import("platform");
+const curl_download = @import("metacodes-base").util.curl_download;
+const file_digest = @import("metacodes-base").util.file_digest;
+const base_release_source = @import("metacodes-base").util.release_source;
 const release_source = @import("release_source.zig");
 
 pub const max_sums_bytes: u64 = 64 << 10;
@@ -156,7 +159,7 @@ pub const Fetcher = struct {
         if (code != 0) return curlError(code, report);
         const size = (try std.Io.Dir.cwd().statFile(io, dest, .{})).size;
         if (size > limit) return error.TooLarge;
-        const actual = try @import("install.zig").fileDigest(io, dest);
+        const actual = try file_digest.fileSha256(io, dest);
         if (!std.mem.eql(u8, &actual, expected_hex)) {
             var head_buf: [512]u8 = undefined;
             const head = std.Io.Dir.cwd().readFile(io, dest, &head_buf) catch return error.DigestMismatch;
@@ -219,12 +222,7 @@ fn zArgv(arena: std.mem.Allocator, argv: []const []const u8) ![]const ?[*:0]cons
     return out;
 }
 
-fn isLoopbackUrl(url: []const u8) error{InvalidUrl}!bool {
-    const uri = std.Uri.parse(url) catch return error.InvalidUrl;
-    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = (uri.host orelse return error.InvalidUrl).toRaw(&host_buf) catch return error.InvalidUrl;
-    return release_source.isLoopbackHost(host);
-}
+const isLoopbackUrl = base_release_source.isLoopbackUrl;
 
 // ── release documents ────────────────────────────────────────────────────────
 
@@ -308,10 +306,7 @@ pub fn parseLatestManifest(arena: std.mem.Allocator, bytes: []const u8) !LatestM
     return .{ .version = tag, .root = checked };
 }
 
-pub fn looksLikePage(bytes: []const u8) bool {
-    const start = std.mem.trimStart(u8, bytes, " \t\r\n\xef\xbb\xbf");
-    return start.len > 0 and start[0] == '<';
-}
+pub const looksLikePage = curl_download.looksLikePage;
 
 fn isSha256Hex(text: []const u8) bool {
     if (text.len != 64) return false;

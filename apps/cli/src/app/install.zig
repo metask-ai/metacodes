@@ -829,21 +829,7 @@ pub fn firstMismatch(arena: std.mem.Allocator, io: std.Io, root: []const u8, fil
     return null;
 }
 
-/// The lowercase hex SHA-256 of a file, streamed rather than read whole.
-pub fn fileDigest(io: std.Io, path: []const u8) ![64]u8 {
-    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var read_buffer: [64 * 1024]u8 = undefined;
-    var reader = file.reader(io, &read_buffer);
-    var hash_buffer: [64]u8 = undefined;
-    var hashing: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&hash_buffer);
-    _ = reader.interface.streamRemaining(&hashing.writer) catch |err| switch (err) {
-        error.ReadFailed => return reader.err.?,
-        error.WriteFailed => unreachable, // hashing never fails to write
-    };
-    try hashing.writer.flush();
-    return std.fmt.bytesToHex(hashing.hasher.finalResult(), .lower);
-}
+pub const fileDigest = @import("metacodes-base").util.file_digest.fileSha256;
 
 const RemoveOps = struct {
     ctx: *anyopaque,

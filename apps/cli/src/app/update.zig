@@ -25,7 +25,7 @@ const pprocess = platform.process;
 const install = @import("install.zig");
 const release_source = @import("release_source.zig");
 const release_fetch = @import("release_fetch.zig");
-const unit_archive = @import("unit_archive.zig");
+const unit_archive = @import("metacodes-base").util.unit_archive;
 const state_root = @import("metacodes-base").util.state_root;
 const time = @import("metacodes-base").util.time;
 
