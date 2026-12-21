@@ -26,6 +26,10 @@ pub enum Ask {
     GoalRefresh {
         epoch: u64,
     },
+    SessionTitle {
+        epoch: u64,
+        id: Option<String>,
+    },
     Skill {
         name: String,
         run: crate::kernel::SkillRun,
@@ -55,7 +59,7 @@ impl Ask {
             Ask::Viewer => Call::Conversation,
             Ask::Retry => Call::Retry,
             Ask::Compact => Call::Compact,
-            Ask::Sessions(_) => Call::ListSessions,
+            Ask::Sessions(_) | Ask::SessionTitle { .. } => Call::ListSessions,
             Ask::Resume { id, .. } => Call::Resume(id.clone()),
             Ask::Goal(goal) => Call::Goal(goal.clone()),
             Ask::GoalRun(_) => Call::Goal(GoalCall::Get),
@@ -83,6 +87,10 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
             ask,
             result: Err(super::goal::WAKEUP_HOLDS_LOOP.to_string()),
         };
+    }
+    if let Ask::SessionTitle { epoch, id } = ask {
+        let title = super::sessions::current_title(kernel, id.as_deref());
+        return Event::SessionTitle { epoch, title };
     }
     if let Ask::Mode(Some(mode)) = &ask {
         let result = kernel
@@ -282,10 +290,12 @@ pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {
     let reverted = kernel.run_finished().then(|| bound_route(&*kernel));
     let notices = kernel.take_notices();
     let context = describe_context(kernel);
+    let session_title = super::sessions::current_title(kernel, None);
     Some(Event::RunReverted {
         reverted,
         notices,
         context,
+        session_title,
     })
 }
 
@@ -423,8 +433,15 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 &format!("listSessions failed: {err}"),
             ),
         },
-        Ask::Resume { line, .. } => match outcome {
-            Ok(Reply::Messages(messages)) => super::sessions::resumed(state, &line, &messages),
+        Ask::Resume { id, line } => match outcome {
+            Ok(Reply::Messages(messages)) => {
+                let mut fx = super::sessions::resumed(state, &line, &messages);
+                fx.push(Effect::Kernel(Ask::SessionTitle {
+                    epoch: state.session_epoch,
+                    id: Some(id),
+                }));
+                fx
+            }
             Ok(_) => Vec::new(),
             Err(err) => result(
                 state,
@@ -500,6 +517,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             }
             Vec::new()
         }
+        Ask::SessionTitle { .. } => Vec::new(),
     }
 }
 

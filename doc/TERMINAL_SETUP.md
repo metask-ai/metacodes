@@ -507,10 +507,13 @@ With `TERM=dumb`, as in Emacs's `M-x shell`, metacodes draws no interface: it
 reads a line at a time behind a `> ` prompt, as when its input is a pipe, and
 sends no cursor movements, window titles or terminal modes.
 
-The window title shows the directory and whether metacodes is working. At
-start metacodes saves the title the terminal had (`CSI 22;0 t`) and puts it
-back on exit (`CSI 23;0 t`); a terminal without a title stack is left with
-an empty title instead.
+Before a session has a title the window title is `metacodes <dir>` (with `~`
+for the home directory); once the session has a title it is
+`<title> · metacodes`, matching the `/resume` picker and keeping the
+` · metacodes` suffix when truncated. While working the title is prefixed with
+`✳ `, and while waiting for input with `● `. At start metacodes saves the
+title the terminal had (`CSI 22;0 t`) and puts it back on exit (`CSI 23;0 t`);
+a terminal without a title stack is left with an empty title instead.
 
 ## How this was established
 

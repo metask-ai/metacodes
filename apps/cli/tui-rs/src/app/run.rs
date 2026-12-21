@@ -241,9 +241,11 @@ where
         drop(tx);
     }
 
+    let home = crate::kernel::home_dir();
     let mut titles = Titles {
         enabled: titles_enabled,
-        dir: title::dir_label(&state.info.cwd).to_string(),
+        dir: title::dir_label_for(&state.info.cwd, home.as_deref().and_then(|p| p.to_str()))
+            .to_string(),
         last: None,
     };
     titles.write(&mut terminal, title::SAVE)?;
@@ -510,6 +512,9 @@ pub fn prepare_state<K: Kernel>(
             kernel.call(&crate::kernel::Call::Goal(crate::kernel::GoalCall::Get))
         {
             state.goal_status = super::goal::decode(&json).map(|g| g.status);
+        }
+        if let Some(Some(title)) = super::sessions::current_title(kernel, None) {
+            state.session_title = Some(title);
         }
     }
     if let Some(out) = suggestion.take(super::startup::SUGGESTION_WAIT)
@@ -826,7 +831,7 @@ fn shell_word(word: &str) -> String {
 struct Titles {
     enabled: bool,
     dir: String,
-    last: Option<title::Phase>,
+    last: Option<String>,
 }
 
 impl Titles {
@@ -843,16 +848,17 @@ impl Titles {
         self.last = None;
     }
 
-    fn due(&mut self, phase: title::Phase) -> Option<String> {
-        if self.last == Some(phase) {
+    fn due(&mut self, session_title: Option<&str>, phase: title::Phase) -> Option<String> {
+        let seq = title::sequence(&title::compose_for(&self.dir, session_title, phase))?;
+        if self.last.as_deref() == Some(seq.as_str()) {
             return None;
         }
-        self.last = Some(phase);
-        title::sequence(&title::compose(&self.dir, phase))
+        self.last = Some(seq.clone());
+        Some(seq)
     }
 
     fn update(&mut self, terminal: &mut Terminal<Backend>, state: &UiState) -> io::Result<()> {
-        match self.due(title_phase(state)) {
+        match self.due(state.session_title.as_deref(), title_phase(state)) {
             Some(seq) => self.write(terminal, &seq),
             None => Ok(()),
         }
@@ -875,10 +881,33 @@ mod titles_tests {
     #[test]
     fn the_title_is_written_again_after_a_resume() {
         let mut t = titles();
-        assert!(t.due(Phase::ActionRequired).is_some());
-        assert!(t.due(Phase::ActionRequired).is_none());
+        assert!(t.due(None, Phase::ActionRequired).is_some());
+        assert!(t.due(None, Phase::ActionRequired).is_none());
         t.forget();
-        assert!(t.due(Phase::ActionRequired).is_some());
+        assert!(t.due(None, Phase::ActionRequired).is_some());
+    }
+
+    #[test]
+    fn the_title_is_written_again_when_the_session_title_changes() {
+        let mut t = titles();
+        assert_eq!(
+            t.due(None, Phase::Idle).as_deref(),
+            Some("\x1b]0;metacodes metacodes\x07")
+        );
+        assert!(t.due(None, Phase::Idle).is_none());
+        assert_eq!(
+            t.due(Some("first prompt"), Phase::Idle).as_deref(),
+            Some("\x1b]0;first prompt · metacodes\x07")
+        );
+        assert!(t.due(Some("first prompt"), Phase::Idle).is_none());
+        assert_eq!(
+            t.due(Some("renamed"), Phase::Idle).as_deref(),
+            Some("\x1b]0;renamed · metacodes\x07")
+        );
+        assert_eq!(
+            t.due(None, Phase::Idle).as_deref(),
+            Some("\x1b]0;metacodes metacodes\x07")
+        );
     }
 }
 

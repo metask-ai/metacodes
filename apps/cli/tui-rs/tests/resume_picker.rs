@@ -193,6 +193,56 @@ fn esc_closes_the_picker_without_resuming() {
 }
 
 #[test]
+fn terminal_title_shares_the_picker_title_and_refreshes_on_resume_clear_and_finish() {
+    use metacodes_tui::app::calls;
+    use metacodes_tui::app::sessions;
+    use metacodes_tui::term::title;
+
+    let entry = sessions::SessionEntry {
+        session_id: FIRST.into(),
+        title: "  美国现代海军装备更新计划\n第二行  ".into(),
+        model: "m1".into(),
+        message_count: 4,
+        last_modified_ns: 0,
+    };
+    let picker_title = sessions::title(&entry);
+    let tab_title = sessions::terminal_title(&entry).unwrap();
+    assert_eq!(picker_title, tab_title);
+    assert_eq!(
+        title::compose_for("~", Some(&tab_title), title::Phase::ActionRequired),
+        "● 美国现代海军装备更新计划 第二行 · metacodes"
+    );
+
+    let empty = sessions::SessionEntry {
+        title: "   ".into(),
+        ..entry.clone()
+    };
+    assert_eq!(sessions::raw_title(&empty), None);
+    assert_eq!(sessions::title(&empty), sessions::NO_TITLE);
+    assert_eq!(sessions::terminal_title(&empty), None);
+
+    let mut d = with_two_sessions("");
+    assert_eq!(d.state.session_title, None);
+    send(&mut d, "/resume");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.state.session_title.as_deref(), Some("fix the build"));
+
+    d.kernel.resume_id = Some(FIRST.into());
+    d.kernel.sessions_json = Some(listing("renamed title"));
+    let event = calls::finish_run(&mut d.kernel).unwrap();
+    d.event(event);
+    assert_eq!(d.state.session_title.as_deref(), Some("renamed title"));
+
+    send(&mut d, "/clear");
+    assert_eq!(d.state.session_title, None);
+
+    d.kernel.sessions_json = Some(listing("first prompt title"));
+    let event = calls::finish_run(&mut d.kernel).unwrap();
+    d.event(event);
+    assert_eq!(d.state.session_title.as_deref(), Some("first prompt title"));
+}
+
+#[test]
 fn an_empty_list_says_there_is_nothing_to_resume_and_enter_does_nothing() {
     let mut d = driver("");
     d.kernel.sessions_json = Some(r#"{"project_dir":"/p","sessions":[]}"#.into());

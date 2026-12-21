@@ -639,19 +639,80 @@ fn terminal_title_is_composed_and_sanitized_like_zig() {
     use metacodes_tui::term::title;
     assert_eq!(
         title::compose("cc-zig", title::Phase::Idle),
-        "cc-zig — metacodes"
+        "metacodes cc-zig"
     );
     assert_eq!(
         title::compose("cc-zig", title::Phase::Working),
-        "✳ cc-zig — working"
+        "✳ metacodes cc-zig"
     );
     assert_eq!(
         title::compose("cc-zig", title::Phase::ActionRequired),
-        "● cc-zig — needs input"
+        "● metacodes cc-zig"
     );
     assert_eq!(title::dir_label("/a/b/proj/"), "proj");
     assert_eq!(title::dir_label("/"), "/");
     assert_eq!(title::dir_label(""), "metacodes");
+    assert_eq!(
+        title::compose_for("proj", Some("美国现代海军装备更新计划"), title::Phase::Idle),
+        "美国现代海军装备更新计划 · metacodes"
+    );
+    assert_eq!(
+        title::compose_for(
+            "proj",
+            Some("美国现代海军装备更新计划"),
+            title::Phase::Working
+        ),
+        "✳ 美国现代海军装备更新计划 · metacodes"
+    );
+    assert_eq!(
+        title::compose_for(
+            "proj",
+            Some("美国现代海军装备更新计划"),
+            title::Phase::ActionRequired
+        ),
+        "● 美国现代海军装备更新计划 · metacodes"
+    );
+    assert_eq!(
+        title::compose_for("~", Some("   "), title::Phase::Working),
+        "✳ metacodes ~"
+    );
+    assert_eq!(
+        title::compose_for("~", Some("\x1b\x07\u{202E}"), title::Phase::Idle),
+        "metacodes ~"
+    );
+    assert_eq!(
+        title::compose_for(
+            "proj",
+            Some(
+                "  Pro\u{202E}j\t|\nWork\x1b\x07\u{009D}\u{009C}\u{2066}\u{200F}\u{061C}\u{200B}\u{FEFF}\u{2060}ing  "
+            ),
+            title::Phase::Idle
+        ),
+        "Proj | Working · metacodes"
+    );
+    let long_ascii = "a".repeat(300);
+    let composed_ascii = title::compose_for("proj", Some(&long_ascii), title::Phase::Idle);
+    assert!(composed_ascii.ends_with(" · metacodes"), "{composed_ascii}");
+    assert_eq!(composed_ascii.chars().count(), title::MAX_TITLE_CHARS);
+    assert_eq!(title::sanitize(&composed_ascii), composed_ascii);
+    let long_cjk = "海".repeat(300);
+    let composed_cjk = title::compose_for("proj", Some(&long_cjk), title::Phase::ActionRequired);
+    assert!(composed_cjk.starts_with("● "), "{composed_cjk}");
+    assert!(composed_cjk.ends_with(" · metacodes"), "{composed_cjk}");
+    assert_eq!(composed_cjk.chars().count(), title::MAX_TITLE_CHARS);
+    assert_eq!(title::sanitize(&composed_cjk), composed_cjk);
+    let spaced = format!("{} rest", "x".repeat(225));
+    let composed_spaced = title::compose_for("proj", Some(&spaced), title::Phase::Working);
+    assert!(composed_spaced.starts_with("✳ "), "{composed_spaced}");
+    assert!(
+        composed_spaced.ends_with(" · metacodes"),
+        "{composed_spaced}"
+    );
+    assert!(
+        !composed_spaced.ends_with("  · metacodes"),
+        "{composed_spaced}"
+    );
+    assert!(composed_spaced.chars().count() <= title::MAX_TITLE_CHARS);
     assert_eq!(
         title::sanitize("  Project\t|\nWorking\x1b\x07\u{009D}\u{009C} |  Thread  "),
         "Project | Working | Thread"

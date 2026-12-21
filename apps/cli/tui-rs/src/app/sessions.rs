@@ -133,13 +133,44 @@ pub fn shown(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub fn raw_title(entry: &SessionEntry) -> Option<&str> {
+    let trimmed = entry.title.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 pub fn title(entry: &SessionEntry) -> String {
-    let title = shown(&entry.title);
-    if title.is_empty() {
-        NO_TITLE.to_string()
-    } else {
-        title
-    }
+    raw_title(entry)
+        .map(shown)
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| NO_TITLE.to_string())
+}
+
+pub fn terminal_title(entry: &SessionEntry) -> Option<String> {
+    raw_title(entry)
+        .map(crate::term::title::sanitize)
+        .filter(|title| !title.is_empty())
+}
+
+pub fn session_title_in(list: &[SessionEntry], session_id: &str) -> Option<String> {
+    list.iter()
+        .find(|entry| entry.session_id == session_id)
+        .and_then(terminal_title)
+}
+
+pub fn current_title<K: crate::kernel::Kernel + ?Sized>(
+    kernel: &mut K,
+    session_id: Option<&str>,
+) -> Option<Option<String>> {
+    let owned = match session_id {
+        Some(id) => id.to_string(),
+        None => kernel.resume_id()?,
+    };
+    let crate::kernel::Reply::Json(json) = kernel.call(&crate::kernel::Call::ListSessions).ok()?
+    else {
+        return None;
+    };
+    let list = parse(&json).ok()?;
+    Some(session_title_in(&list, &owned))
 }
 
 pub fn report(picker: &Picker) -> String {
@@ -247,6 +278,7 @@ pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Ve
     state.tool_cells.clear();
     state.segment_cell = None;
     state.goal_status = None;
+    state.session_title = None;
     state.loop_remaining = None;
     state.session_epoch = state.session_epoch.wrapping_add(1);
     state.context_tokens = 0;

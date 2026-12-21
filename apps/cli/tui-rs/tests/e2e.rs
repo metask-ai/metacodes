@@ -42,7 +42,7 @@ fn full_conversation_from_start_to_exit() {
         .into_owned();
     let title = |t: &str| format!("\x1b]0;{t}\x07").into_bytes();
     assert_eq!(s.count(b"\x1b[22;0t"), 1);
-    assert_eq!(s.count(&title(&format!("{dir_name} — metacodes"))), 1);
+    assert_eq!(s.count(&title(&format!("metacodes {dir_name}"))), 1);
 
     let keys: Vec<&[u8]> = vec![b"l", b"s", b" ", "看看".as_bytes()];
     s.send_slowly(&keys);
@@ -58,7 +58,7 @@ fn full_conversation_from_start_to_exit() {
         )
     });
     s.wait_for("working title", |s| {
-        s.count(&title(&format!("✳ {dir_name} — working"))) == 1
+        s.count(&title(&format!("✳ metacodes {dir_name}"))) == 1
     });
 
     s.send(F12);
@@ -80,7 +80,7 @@ fn full_conversation_from_start_to_exit() {
             screen_has(s, "[y] Yes, once"),
         )
     });
-    assert_eq!(s.count(&title(&format!("● {dir_name} — needs input"))), 1);
+    assert_eq!(s.count(&title(&format!("● metacodes {dir_name}"))), 1);
     assert!(screen_has(&s, "{\"command\":\"ls\"}"), "{}", s.dump());
 
     s.send(b"y");
@@ -115,7 +115,7 @@ fn full_conversation_from_start_to_exit() {
     s.send(CTRL_C);
     assert_eq!(s.wait_exit(), 0);
     assert_eq!(s.count(b"\x1b]0;\x07\x1b[23;0t"), 1);
-    assert_eq!(s.count(&title(&format!("{dir_name} — metacodes"))), 2);
+    assert_eq!(s.count(&title(&format!("metacodes {dir_name}"))), 2);
 
     assert!(
         !s.screen().alternate_screen(),

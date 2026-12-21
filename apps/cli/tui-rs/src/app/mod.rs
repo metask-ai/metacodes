@@ -333,6 +333,11 @@ pub enum Event {
         reverted: Option<String>,
         notices: Vec<String>,
         context: Option<calls::ContextReading>,
+        session_title: Option<Option<String>>,
+    },
+    SessionTitle {
+        epoch: u64,
+        title: Option<Option<String>>,
     },
     KernelReply {
         ask: calls::Ask,
@@ -498,6 +503,7 @@ pub struct UiState {
     pub ctrl_x: bool,
     pub loop_remaining: Option<u32>,
     pub goal_status: Option<String>,
+    pub session_title: Option<String>,
     pub session_epoch: u64,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
@@ -612,6 +618,7 @@ impl UiState {
             ctrl_x: false,
             loop_remaining: None,
             goal_status: None,
+            session_title: None,
             session_epoch: 0,
             effort: None,
             effort_levels: None,
@@ -1440,13 +1447,35 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             reverted,
             notices,
             context,
+            session_title,
         } => {
             for notice in &notices {
                 state
                     .transcript
                     .push(CellKind::Warning, &lines::inert(notice));
             }
-            run_reverted(state, reverted, context)
+            let title_changed = match session_title {
+                Some(title) if state.session_title != title => {
+                    state.session_title = title;
+                    true
+                }
+                _ => false,
+            };
+            let mut fx = run_reverted(state, reverted, context);
+            if title_changed {
+                fx.push(Effect::Redraw);
+            }
+            fx
+        }
+        Event::SessionTitle { epoch, title } => {
+            if epoch == state.session_epoch
+                && let Some(title) = title
+                && state.session_title != title
+            {
+                state.session_title = title;
+                return vec![Effect::Redraw];
+            }
+            Vec::new()
         }
         Event::AgentStopped { desc, result } => {
             let (kind, text) = match result {
