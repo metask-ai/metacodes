@@ -21,6 +21,7 @@
   ],
   "files": [
     "index.js",
+    "location.js",
     "index.d.ts",
     "src/",
     "scripts/",

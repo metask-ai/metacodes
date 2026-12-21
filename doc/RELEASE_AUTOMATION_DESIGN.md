@@ -515,19 +515,20 @@ would fail).
 
 AgentCore and the CLI also go to npm, each under its own version and under the
 `@metask-labs` scope. `scripts/npm_publish.py` turns the release archives into
-eighteen packages, platform packages first:
+twelve packages, platform packages first:
 
 | Package | Contents | Version |
 |---|---|---|
-| `@metask-labs/agentcore-<os>-<cpu>` (darwin-arm64, darwin-x64, linux-x64, linux-arm64, win32-x64) | that platform's `metacodes-node-<version>-<target>.tgz`, renamed, with `os` and `cpu` set | AgentCore (`sdk/VERSION`) |
-| `@metask-labs/agentcore` | a loader that requires the platform package; the platform packages are its `optionalDependencies` | AgentCore |
-| `@metask-labs/agentcore-sdk-<os>-<cpu>` (the five above) | that platform's `metask-agentcore-<version>-<target>` SDK bundle under `bundle/`, unchanged, with `os` and `cpu` set | AgentCore |
-| `@metask-labs/agentcore-sdk` | `sdk/npm/agentcore-sdk`, whose `resolve()` names the installed bundle for C, Zig and Rust hosts; the platform packages are its `optionalDependencies` | AgentCore |
+| `@metask-labs/agentcore-<os>-<cpu>` (darwin-arm64, darwin-x64, linux-x64, linux-arm64, win32-x64) | the prebuilt Node addon and the matching AgentCore SDK archive under `bundle/`, with one shared library for both | AgentCore (`sdk/VERSION`) |
+| `@metask-labs/agentcore` | the Node API and `resolve()` for native hosts, with exact-version platform packages in `optionalDependencies` | AgentCore |
 | `@metask-labs/metacodes-<os>-<cpu>` (the five above) | the whole release unit under `unit/`, so the executable finds its layout as an installed archive would | main project (`build.zig.zon`) |
 | `@metask-labs/metacodes` | `bin/metacodes.js`, which runs the platform package's `unit/bin/metacodes` and passes its exit status through | main project |
 
-npm installs only the platform package whose `os` and `cpu` match, so a user
-downloads one platform. The Windows release job builds the Node package with
+The AgentCore packages use the existing names and publish in the same order.
+Staging matches the Node and SDK archives by release and target, verifies the
+SDK payload hashes and compares the shared libraries before packing. npm
+selects the platform by `os` and `cpu`, plus `libc` for glibc Linux.
+The Windows release job builds the Node package with
 the Node-API headers of the pinned `node-api-headers` package, because Node on
 Windows ships none.
 
@@ -543,7 +544,7 @@ skips each package the registry already has at that version, so a rerun
 finishes what a failed run left. `npm_publish.py stage --product` stages only
 the product the tag releases: the `@metask-labs/agentcore*` packages on an
 `agentcore-vX.Y.Z` tag, the `@metask-labs/metacodes*` packages on a bare tag,
-and all eighteen on a dry run.
+and all twelve on a dry run.
 
 Trusted publishing is configured per package and only for a package that
 exists. `python3 scripts/npm_publish.py bootstrap`, run once by a maintainer
@@ -555,6 +556,8 @@ Each package's Trusted Publisher is then GitHub Actions with organization
 
 A maintainer can publish a release's packages from their own machine when the
 workflow cannot, for example a release cut before its npm step worked.
+For older Node archives with a fixed library path, run the publisher from
+the matching release tag to preserve that layout.
 `npm_publish.py fetch` downloads the release's archives with `gh` and checks
 each against its `.sha256`; `stage` and `publish --manual` then pack them and
 publish with the maintainer's `npm login` (npm asks for its two-factor
