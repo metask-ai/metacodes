@@ -81,8 +81,8 @@ X86_RULES = (
 COMMENT_RE = re.compile(r"<[^>]*>")
 X86_VEX_OPERAND = re.compile(r"%[xyz]mm\d")
 X86_RUNTIME_FMA_LEAVES = frozenset((
-    ("vfmadd213sd", "%xmm2, %xmm1, %xmm0"),
-    ("vfmaddsd", "%xmm2, %xmm1, %xmm0, %xmm0"),
+    ("vfmadd213sd", "%xmm2,%xmm1,%xmm0"),
+    ("vfmaddsd", "%xmm2,%xmm1,%xmm0,%xmm0"),
 ))
 X86_PADDING_MNEMONICS = frozenset(("int3", "nop", "nopl", "nopw", "data16"))
 X86_RET_MNEMONICS = frozenset(("ret", "retq"))
@@ -331,7 +331,8 @@ def is_llvm(objdump: str) -> bool:
 
 def _is_x86_runtime_fma_leaf(parsed: list[tuple[str, str, str, str]], index: int) -> bool:
     _, mnemonic, operands, _ = parsed[index]
-    if (mnemonic, operands.strip()) not in X86_RUNTIME_FMA_LEAVES:
+    normalized = "".join(operands.split())
+    if (mnemonic, normalized) not in X86_RUNTIME_FMA_LEAVES:
         return False
     if index == 0 or index + 1 >= len(parsed):
         return False
