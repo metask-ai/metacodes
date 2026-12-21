@@ -6,8 +6,7 @@
 //   node sdk/node/scripts/build.js --bundle zig-out/agentcore/<resolved-target>
 //
 // Output: sdk/node/prebuilds/<platform>-<arch>/{metacodes.node, metacodes-LICENSE,
-// the AgentCore shared library, rg, ripgrep-LICENSE-MIT, agentcore/}, where agentcore/
-// holds the bundle's manifest.json, static library, include/ and bindings/.
+// the AgentCore shared library, rg, ripgrep-LICENSE-MIT}.
 // The addon is compiled with `zig cc` against this Node's own Node-API headers
 // (<node prefix>/include/node, or NODE_INCLUDE_DIR) and the repository's
 // sdk/metask/agentcore.h. Windows has no import library for the Node-API
@@ -97,13 +96,6 @@ if (bundle) {
   const manifest = JSON.parse(fs.readFileSync(path.join(bundle, 'manifest.json'), 'utf8'));
   const library = path.join(bundle, manifest.shared_library.path);
   fs.copyFileSync(library, path.join(out, path.basename(library)));
-  const archive = `lib/${manifest.target.os === 'windows' ? 'metask_agentcore.lib' : 'libmetask_agentcore.a'}`;
-  const native = manifest.files.map((file) => file.path).filter((rel) => /^(include|bindings)\//.test(rel));
-  for (const rel of ['manifest.json', archive, ...native]) {
-    const target = path.join(out, 'agentcore', rel);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.copyFileSync(path.join(bundle, rel), target);
-  }
   const bin = path.join(bundle, 'bin');
   if (fs.existsSync(bin)) {
     for (const name of fs.readdirSync(bin)) {
