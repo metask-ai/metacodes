@@ -3329,17 +3329,6 @@ pub fn setArchived(
     try mutateInactiveSessionDir(allocator, dir, .{ .set_archived = archived });
 }
 
-/// The session `/resume <id>` and `--resume <id>` name: the first entry of
-/// `list` (newest first, as `listSessions` returns it) whose id is `query` or
-/// starts with it. null when none does or `query` is empty.
-pub fn findSession(list: []const SessionListEntry, query: []const u8) ?*const SessionListEntry {
-    if (query.len == 0) return null;
-    for (list) |*entry| {
-        if (std.mem.startsWith(u8, entry.id, query)) return entry;
-    }
-    return null;
-}
-
 pub fn freeSessionList(list: []SessionListEntry, allocator: std.mem.Allocator) void {
     for (list) |e| freeSessionEntryFields(e, allocator);
     allocator.free(list);
@@ -4079,24 +4068,6 @@ test "transcript.jsonl 读失败(EISDIR)→ 明确 ReadFailed,不当 EOF 静默�
     defer conv.deinit();
     try std.testing.expectError(error.ReadFailed, loadTranscript(&conv, session_dir, a));
     try std.testing.expectEqual(@as(usize, 0), conv.len());
-}
-
-test "findSession: an exact id or a prefix, newest match first; nothing for an empty or unknown query" {
-    const entry = struct {
-        fn of(id: []const u8) SessionListEntry {
-            return .{ .id = id, .path = id, .title = "", .last_modified_ns = 0, .message_count = 0, .model = "" };
-        }
-    }.of;
-    // Newest first, as listSessions returns them.
-    const list = [_]SessionListEntry{ entry("019a2b3c4d5e6f7a8b9c0d1e"), entry("019a2b3c4d5e000000000000"), entry("0188ffffffffffffffffffff") };
-    try std.testing.expectEqualStrings("0188ffffffffffffffffffff", findSession(&list, "0188ffffffffffffffffffff").?.id);
-    // A prefix two sessions share names the newer one.
-    try std.testing.expectEqualStrings("019a2b3c4d5e6f7a8b9c0d1e", findSession(&list, "019a2b3c4d5e").?.id);
-    try std.testing.expectEqualStrings("019a2b3c4d5e000000000000", findSession(&list, "019a2b3c4d5e0").?.id);
-    try std.testing.expect(findSession(&list, "") == null);
-    try std.testing.expect(findSession(&list, "zzz") == null);
-    // A query longer than every id matches nothing, not a truncated id.
-    try std.testing.expect(findSession(&list, "0188ffffffffffffffffffff0") == null);
 }
 
 test "oversized meta.json fails closed across writable paths with zero disk mutations and read-only skips lock" {

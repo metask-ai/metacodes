@@ -324,7 +324,8 @@ const cli_cases = [_]CliCase{
     .{ .name = "error-unknown-flag", .args = &.{"--no-such-flag"} },
     .{ .name = "error-missing-value", .args = &.{"--model"} },
     .{ .name = "error-bad-permission", .args = &.{ "--permission", "sometimes", "-p", "x" } },
-    .{ .name = "error-resume-with-print", .args = &.{ "--resume", "abc", "-p", "x" } },
+    .{ .name = "error-resume-empty", .args = &.{ "--resume=", "-p", "x" } },
+    .{ .name = "error-resume-with-session", .args = &.{ "--resume", "abc", "--session", "0123456789abcdef01234567" } },
     .{ .name = "error-no-credentials", .args = &.{ "-p", "x" } },
     .{ .name = "check-providers-empty", .args = &.{"--check-providers"} },
 };

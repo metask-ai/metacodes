@@ -192,10 +192,28 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     var listing = try session.savedSessions(a, root);
     defer listing.deinit();
     try std.testing.expectEqual(@as(usize, 1), listing.value.sessions.len);
-    try std.testing.expectEqualStrings(session.session_id, listing.value.resolve("1").?);
-    try std.testing.expectEqualStrings(session.session_id, listing.value.resolve(session.session_id[0..12]).?);
-    try std.testing.expect(listing.value.resolve("missing") == null);
+    try std.testing.expectEqualStrings("hello", listing.value.sessions[0].display_label);
     try std.testing.expectEqualStrings("test-model", listing.value.sessions[0].model);
+
+    var resolved_latest = try session.resolveSavedSession(a, root, .{ .latest = true });
+    defer resolved_latest.deinit();
+    try std.testing.expectEqualStrings(session.session_id, resolved_latest.value.session_id);
+    try std.testing.expectEqualStrings("hello", resolved_latest.value.display_label);
+
+    var resolved_title = try session.resolveSavedSession(a, root, .{ .query = "hello" });
+    defer resolved_title.deinit();
+    try std.testing.expectEqualStrings(session.session_id, resolved_title.value.session_id);
+
+    var resolved_full_id = try session.resolveSavedSession(a, root, .{ .query = session.session_id });
+    defer resolved_full_id.deinit();
+    try std.testing.expectEqualStrings(session.session_id, resolved_full_id.value.session_id);
+
+    try std.testing.expectError(error.Refused, session.resolveSavedSession(a, root, .{ .query = "1" }));
+    try std.testing.expect(std.mem.indexOf(u8, session.lastRefusal(), session.session_id) == null);
+    try std.testing.expectError(error.Refused, session.resolveSavedSession(a, root, .{ .query = session.session_id[0..12] }));
+    try std.testing.expect(std.mem.indexOf(u8, session.lastRefusal(), session.session_id) == null);
+    try std.testing.expectError(error.Refused, session.resolveSavedSession(a, root, .{ .query = "missing" }));
+    try std.testing.expect(std.mem.indexOf(u8, session.lastRefusal(), session.session_id) == null);
     var snapshot = try cc.transcript.Snapshot.read(a, api, runtime.?, root, session.session_id, 1);
     defer snapshot.deinit();
     try std.testing.expectEqualStrings(session.session_id, snapshot.session_id);
@@ -367,4 +385,159 @@ test "L2 abi_session: failed initialization retains callbacks on destroy refusal
     try std.testing.expect(cc.kernel_runtime.started() == null);
     try std.testing.expectEqual(@as(usize, 1), releases);
     try std.testing.expect(!cc.abi_session.hasDeferredSessionId(kernel.runtime, wanted));
+}
+
+fn seedAbiVectorSession(
+    allocator: std.mem.Allocator,
+    state_dir: []const u8,
+    cwd: []const u8,
+    id: []const u8,
+    title_guess: []const u8,
+    custom_title: []const u8,
+    created_at_ms: i64,
+    last_modified_ns: i64,
+    creator_product: []const u8,
+    writer_product: []const u8,
+    archived: bool,
+) !void {
+    const core = @import("test_core");
+    const sid = core.session_id.SessionId.fromSlice(id) orelse return error.InvalidSessionId;
+    const canon_cwd = try core.transcript.canonicalSessionCwd(allocator, cwd);
+    defer allocator.free(canon_cwd);
+    const dir = try core.transcript.sessionDir(allocator, .{ .path = state_dir }, canon_cwd, sid);
+    defer allocator.free(dir);
+    try core.util_fs.mkdirParents(dir);
+
+    const meta = try std.json.Stringify.valueAlloc(allocator, .{
+        .format_version = @as(u32, 1),
+        .writer_product = writer_product,
+        .creator_product = creator_product,
+        .kernel_version = "0.23.0",
+        .model = "test-model",
+        .created_at_ms = created_at_ms,
+        .last_modified_ns = last_modified_ns,
+        .message_count = @as(usize, 2),
+        .title_guess = title_guess,
+        .custom_title = custom_title,
+        .archived = archived,
+        .compact_boundary = @as(usize, 0),
+        .compact_summary = @as(?[]const u8, null),
+    }, .{});
+    defer allocator.free(meta);
+
+    const meta_path = try std.fs.path.join(allocator, &.{ dir, "meta.json" });
+    defer allocator.free(meta_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = meta_path, .data = meta });
+
+    const transcript_path = try std.fs.path.join(allocator, &.{ dir, "transcript.jsonl" });
+    defer allocator.free(transcript_path);
+    const body = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"ok\"}]}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = transcript_path, .data = body });
+}
+
+test "L2 abi_session: thin consumer forwards list and resolve to rev 37 ABI matching resume_resolve_vectors.json" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    state_root.resetForTest();
+    defer state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+
+    const a = std.testing.allocator;
+    const fixture_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/fixtures/resume_resolve_vectors.json", a, .limited(2 * 1024 * 1024));
+    defer a.free(fixture_bytes);
+    var fixture = try std.json.parseFromSlice(std.json.Value, a, fixture_bytes, .{});
+    defer fixture.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    defer a.free(state);
+    const work = try std.fs.path.join(a, &.{ root, "work" });
+    defer a.free(work);
+    try tmp.dir.createDirPath(std.testing.io, "state");
+    try tmp.dir.createDirPath(std.testing.io, "work");
+
+    for (fixture.value.object.get("dataset").?.array.items) |item_v| {
+        const obj = item_v.object;
+        try seedAbiVectorSession(
+            a,
+            state,
+            work,
+            obj.get("session_id").?.string,
+            obj.get("title_guess").?.string,
+            obj.get("custom_title").?.string,
+            @intCast(obj.get("created_at_ms").?.integer),
+            @intCast(obj.get("updated_ns").?.integer),
+            obj.get("creator_product").?.string,
+            obj.get("writer_product").?.string,
+            obj.get("archived").?.bool,
+        );
+    }
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+    settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+    settings.state_dir = sdk.bytesView(state);
+    settings.sessions_dir = sdk.bytesView(state);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.settings = &settings;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer _ = api.runtime().destroy()(runtime, &diagnostic);
+
+    const recorder = try a.create(Recorder);
+    recorder.* = .{ .gpa = a };
+    const session = try cc.abi_session.Session.open(a, api, runtime.?, .{
+        .provider_kind_code = wire.PROVIDER_ANTHROPIC,
+        .permission_mode_code = wire.PERMISSION_FULL_ACCESS,
+        .api_key = "test-key",
+        .workspace_root = work,
+        .workspace_home = work,
+        .model = "test-model",
+        .reload_hooks = false,
+    }, .{ .callbacks = .{ .ctx = recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest }, .release = Recorder.release });
+    defer session.close() catch |err| std.debug.panic("Session destroy refused: {s}", .{@errorName(err)});
+
+    var listed_all = try session.savedSessions(a, work);
+    defer listed_all.deinit();
+    try std.testing.expectEqual(@as(usize, 19), listed_all.value.sessions.len);
+
+    var listed_metawork = try session.savedSessionsFiltered(a, work, .{ .source = "metawork", .query = "build" });
+    defer listed_metawork.deinit();
+    try std.testing.expectEqual(@as(usize, 1), listed_metawork.value.sessions.len);
+    try std.testing.expectEqualStrings("000001a25100000000000006", listed_metawork.value.sessions[0].session_id);
+
+    var latest = try session.resolveSavedSession(a, work, .{ .latest = true });
+    defer latest.deinit();
+    try std.testing.expectEqualStrings("000001a287d8000000000001", latest.value.session_id);
+
+    var exact_id = try session.resolveSavedSession(a, work, .{ .query = "000001a25100000000000005" });
+    defer exact_id.deinit();
+    try std.testing.expectEqualStrings("000001a25100000000000005", exact_id.value.session_id);
+
+    var scoped_metawork = try session.resolveSavedSession(a, work, .{ .query = "fix the build [metawork]" });
+    defer scoped_metawork.deinit();
+    try std.testing.expectEqualStrings("000001a25100000000000006", scoped_metawork.value.session_id);
+
+    var custom_hit = try session.resolveSavedSession(a, work, .{ .query = "new custom" });
+    defer custom_hit.deinit();
+    try std.testing.expectEqualStrings("000001a25100000000000009", custom_hit.value.session_id);
+
+    try std.testing.expectError(error.Refused, session.resolveSavedSession(a, work, .{ .query = "fix the build" }));
+    try std.testing.expect(std.mem.indexOf(u8, session.lastRefusal(), "fix the build [metacodes]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, session.lastRefusal(), "fix the build [metawork]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, session.lastRefusal(), "000001a25100000000000005") == null);
+
+    for ([_][]const u8{ "1", "01", "0", "000001", "000001a287d8", "fix", "old guess", "42", "aaaa0000000000000000000a", "fix the build [unknown-app]" }) |rejected| {
+        try std.testing.expectError(error.Refused, session.resolveSavedSession(a, work, .{ .query = rejected }));
+    }
+
+    var archived_hit = try session.resolveSavedSession(a, work, .{ .query = "42", .include_archived = true });
+    defer archived_hit.deinit();
+    try std.testing.expectEqualStrings("aaaa0000000000000000000a", archived_hit.value.session_id);
 }
