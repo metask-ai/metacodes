@@ -593,13 +593,15 @@ pub fn without_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
     let Some(text) = path.to_str() else {
         return path;
     };
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return std::path::PathBuf::from(rest);
+        }
     }
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::path::PathBuf::from(rest),
-        _ => path,
-    }
+    path
 }
 
 pub fn real_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
@@ -614,6 +616,10 @@ pub fn install_dir_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
 pub const STATE_ENV: &str = "METACODES_HOME";
 
 pub const SESSIONS_ENV: &str = "METACODES_SESSIONS_DIR";
+
+pub const METASK_HOME_ENV: &str = "METASK_HOME";
+
+pub const SHARED_SESSIONS_SUBDIR: &str = "sessions";
 
 pub const INSTALL_MANIFEST: &str = "etc/metacodes/install.json";
 
@@ -693,38 +699,130 @@ pub fn resolve_state_root(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionsRootError {
     NotAbsolute,
+    VerbatimUnsupported,
 }
 
 impl SessionsRootError {
     pub fn message(self) -> String {
         match self {
             SessionsRootError::NotAbsolute => format!(
-                "error: the sessions root must be an absolute path (--sessions-dir / {SESSIONS_ENV})"
+                "error: the sessions root must be an absolute path (--sessions-dir / {SESSIONS_ENV} / {METASK_HOME_ENV})"
+            ),
+            SessionsRootError::VerbatimUnsupported => format!(
+                "error: the sessions root (--sessions-dir / {SESSIONS_ENV} / {METASK_HOME_ENV}) is a Windows verbatim path (\\\\?\\) with no plain drive-letter or UNC spelling of the same file within MAX_PATH"
             ),
         }
     }
 }
 
+const WIN32_MAX_PLAIN_PATH_UNITS: usize = 259;
+
+fn is_win32_reserved_name(component: &str) -> bool {
+    let stem_end = component.find(['.', ':']).unwrap_or(component.len());
+    let stem = component[..stem_end].trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    for prefix in ["COM", "LPT"] {
+        if stem.len() > prefix.len() && stem[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let suffix = &stem[prefix.len()..];
+            if [
+                "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u{00B9}", "\u{00B2}",
+                "\u{00B3}",
+            ]
+            .contains(&suffix)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_plain_win32_component(component: &str) -> bool {
+    if component.is_empty() || component.ends_with('.') || component.ends_with(' ') {
+        return false;
+    }
+    if component.contains('/') {
+        return false;
+    }
+    !is_win32_reserved_name(component)
+}
+
+fn plain_win32_components(tail: &str, min_count: usize) -> bool {
+    if tail.is_empty() {
+        return min_count == 0;
+    }
+    let mut count = 0usize;
+    let mut iter = tail.split('\\').peekable();
+    while let Some(component) = iter.next() {
+        if component.is_empty() && iter.peek().is_none() && count > 0 {
+            break;
+        }
+        if !is_plain_win32_component(component) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= min_count
+}
+
+fn is_unsupported_verbatim(path: &std::path::Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return !plain_win32_components(&rest[3..], 0)
+            || rest.encode_utf16().count() > WIN32_MAX_PLAIN_PATH_UNITS;
+    }
+    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        let tail = &rest[4..];
+        if tail == "?" || tail.starts_with(r"?\") {
+            return true;
+        }
+        let plain_len = 2 + tail.encode_utf16().count();
+        return !plain_win32_components(tail, 2) || plain_len > WIN32_MAX_PLAIN_PATH_UNITS;
+    }
+    true
+}
+
+fn validate_sessions_path(
+    raw: std::path::PathBuf,
+) -> Result<std::path::PathBuf, SessionsRootError> {
+    if is_unsupported_verbatim(&raw) {
+        return Err(SessionsRootError::VerbatimUnsupported);
+    }
+    let plain = without_verbatim(raw);
+    if !plain.is_absolute() {
+        return Err(SessionsRootError::NotAbsolute);
+    }
+    Ok(trim_trailing_separators(plain))
+}
+
 pub fn resolve_sessions_root(
     flag: Option<&std::path::Path>,
     env: Option<std::ffi::OsString>,
+    metask_home: Option<std::ffi::OsString>,
 ) -> Result<Option<std::path::PathBuf>, SessionsRootError> {
     let given = |v: Option<std::ffi::OsString>| v.filter(|d| !d.is_empty());
-    let root = if let Some(dir) = flag.filter(|d| !d.as_os_str().is_empty()) {
-        if !dir.is_absolute() {
-            return Err(SessionsRootError::NotAbsolute);
-        }
-        dir.to_path_buf()
-    } else if let Some(dir) = given(env) {
-        let dir = std::path::PathBuf::from(dir);
-        if !dir.is_absolute() {
-            return Err(SessionsRootError::NotAbsolute);
-        }
-        dir
-    } else {
-        return Ok(None);
-    };
-    Ok(Some(trim_trailing_separators(without_verbatim(root))))
+    if let Some(dir) = flag.filter(|d| !d.as_os_str().is_empty()) {
+        return validate_sessions_path(dir.to_path_buf()).map(Some);
+    }
+    if let Some(dir) = given(env) {
+        return validate_sessions_path(std::path::PathBuf::from(dir)).map(Some);
+    }
+    if let Some(dir) = given(metask_home) {
+        return validate_sessions_path(std::path::PathBuf::from(dir))
+            .map(|p| Some(p.join(SHARED_SESSIONS_SUBDIR)));
+    }
+    Ok(None)
 }
 
 fn manifest_root(prefix: &std::path::Path) -> Result<Option<std::path::PathBuf>, StateRootError> {

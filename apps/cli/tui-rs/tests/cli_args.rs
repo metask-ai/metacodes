@@ -379,27 +379,90 @@ fn the_sessions_root_prefers_the_flag_then_the_environment_then_none() {
     use std::path::Path;
     use std::path::PathBuf;
     let some = |s: &str| Some(std::ffi::OsString::from(s));
-    let resolve = |flag: Option<&str>, env| resolve_sessions_root(flag.map(Path::new), env);
+    let resolve =
+        |flag: Option<&str>, env, metask| resolve_sessions_root(flag.map(Path::new), env, metask);
 
-    let (f, e) = (abs("f"), abs("e"));
+    let (f, e, m) = (abs("f"), abs("e"), abs("m"));
+    let m_sessions = PathBuf::from(&m).join("sessions");
     assert_eq!(
-        resolve(Some(&with_trailing_separators(&f)), some(&e)),
+        resolve(Some(&with_trailing_separators(&f)), some(&e), some(&m)),
         Ok(Some(PathBuf::from(&f)))
     );
-    assert_eq!(resolve(Some(""), some(&e)), Ok(Some(PathBuf::from(&e))));
     assert_eq!(
-        resolve(None, some("relative")),
+        resolve(Some(""), some(&e), some(&m)),
+        Ok(Some(PathBuf::from(&e)))
+    );
+    assert_eq!(
+        resolve(None, some(""), some(&with_trailing_separators(&m))),
+        Ok(Some(m_sessions.clone()))
+    );
+    assert_eq!(resolve(None, None, some(&m)), Ok(Some(m_sessions)));
+    assert_eq!(
+        resolve(None, some("relative"), some(&m)),
         Err(SessionsRootError::NotAbsolute)
     );
     assert_eq!(
-        resolve(Some("relative"), some(&e)),
+        resolve(Some("relative"), some(&e), some(&m)),
         Err(SessionsRootError::NotAbsolute)
     );
-    assert_eq!(resolve(None, some("")), Ok(None));
-    assert_eq!(resolve(None, None), Ok(None));
+    assert_eq!(
+        resolve(None, None, some("relative")),
+        Err(SessionsRootError::NotAbsolute)
+    );
+    assert_eq!(
+        resolve(
+            None,
+            None,
+            some(r"\\?\Volume{0b3d8a4e-0000-0000-0000-100000000000}\metask")
+        ),
+        Err(SessionsRootError::VerbatimUnsupported)
+    );
+    assert_eq!(
+        resolve(None, None, some(r"\\?\C:\CON\metask")),
+        Err(SessionsRootError::VerbatimUnsupported)
+    );
+    assert_eq!(
+        resolve(
+            None,
+            some(r"\\?\Volume{0b3d8a4e-0000-0000-0000-100000000000}\sessions"),
+            None
+        ),
+        Err(SessionsRootError::VerbatimUnsupported)
+    );
+    assert_eq!(
+        resolve(
+            Some(r"\\?\Volume{0b3d8a4e-0000-0000-0000-100000000000}\sessions"),
+            None,
+            None
+        ),
+        Err(SessionsRootError::VerbatimUnsupported)
+    );
+    if cfg!(windows) {
+        assert_eq!(
+            resolve(None, None, some(r"\\?\C:\Users\me\.metask\")),
+            Ok(Some(PathBuf::from(r"C:\Users\me\.metask\sessions")))
+        );
+        assert_eq!(
+            resolve(None, None, some(r"\\?\unc\srv\share\metask\")),
+            Ok(Some(PathBuf::from(r"\\srv\share\metask\sessions")))
+        );
+    } else {
+        assert_eq!(
+            resolve(None, None, some(r"\\?\C:\metask")),
+            Err(SessionsRootError::NotAbsolute)
+        );
+    }
+    assert_eq!(resolve(None, some(""), None), Ok(None));
+    assert_eq!(resolve(None, some(""), some("")), Ok(None));
+    assert_eq!(resolve(None, None, None), Ok(None));
     assert_eq!(
         SessionsRootError::NotAbsolute.message(),
-        "error: the sessions root must be an absolute path (--sessions-dir / METACODES_SESSIONS_DIR)"
+        "error: the sessions root must be an absolute path (--sessions-dir / METACODES_SESSIONS_DIR / METASK_HOME)"
+    );
+    assert!(
+        SessionsRootError::VerbatimUnsupported
+            .message()
+            .contains("METASK_HOME")
     );
 }
 

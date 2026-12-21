@@ -38,6 +38,7 @@ var homepath_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefin
 var temp_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var state_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var sessions_dir_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var metask_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var codex_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var launcher_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var invoked_command_utf8: if (is_windows) [256]u8 else void = undefined;
@@ -170,6 +171,11 @@ pub fn metacodesHomeEnv() ?[]const u8 {
 pub fn metacodesSessionsDirEnv() ?[]const u8 {
     if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("METACODES_SESSIONS_DIR"), &sessions_dir_utf8);
     return envNonEmpty("METACODES_SESSIONS_DIR");
+}
+
+pub fn metaskHomeEnv() ?[]const u8 {
+    if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("METASK_HOME"), &metask_home_utf8);
+    return envNonEmpty("METASK_HOME");
 }
 
 /// `CODEX_HOME`(Codex CLI 的配置根,缺省 `~/.codex`),UTF-8;空值=未设。只用于读取
@@ -958,4 +964,20 @@ test "kernel and rg path env helpers treat empty as unset" {
     try std.testing.expectEqualStrings("C:\\Users\\张三\\rg.exe", std.mem.span(rgBinEnv().?.ptr));
     try setEnvUtf8("RG_BIN", null);
     try std.testing.expect(rgBinEnv() == null);
+}
+
+test "metaskHomeEnv returns UTF-8 for a CJK value and treats empty as unset" {
+    const a = std.testing.allocator;
+    const saved = try envOwnedZ(a, "METASK_HOME");
+    defer {
+        defer if (saved) |v| a.free(v);
+        setEnvUtf8("METASK_HOME", saved) catch {};
+    }
+    try setEnvUtf8("METASK_HOME", "");
+    try std.testing.expect(metaskHomeEnv() == null);
+    const sample = if (is_windows) "C:\\Users\\张三\\.metask" else "/home/张三/.metask";
+    try setEnvUtf8("METASK_HOME", sample);
+    try std.testing.expectEqualStrings(sample, metaskHomeEnv().?);
+    try setEnvUtf8("METASK_HOME", null);
+    try std.testing.expect(metaskHomeEnv() == null);
 }

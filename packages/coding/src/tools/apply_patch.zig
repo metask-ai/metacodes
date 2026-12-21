@@ -512,6 +512,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         for (plans.items) |pl| {
             for ([_]?[]const u8{ pl.move_from, pl.path }) |touched| {
                 const path = touched orelse continue;
+                if (decision_mod.isProtectedSessionTarget(arena, pctx.sessions_root_abs, path)) {
+                    setDetail(ctx, allocator, "apply_patch denied: '{s}' is protected session metadata.", .{path});
+                    return error.PermissionDenied;
+                }
                 switch (decision_mod.pathProtection(arena, path)) {
                     .unprotected => {},
                     .protected => {
@@ -1205,4 +1209,64 @@ test "接线: ApplyPatch / NotebookEdit 权限类别是 write(不绕过写权限
     try testing.expect(category.getToolCategory("ApplyPatch") == .write);
     // NotebookEdit 此前落默认 .read(写工具被当只读,plan 模式静默放行)——本轮修进 .write,加断言锁定。
     try testing.expect(category.getToolCategory("NotebookEdit") == .write);
+}
+
+test "execute: ApplyPatch denies edits and moves touching session meta.json or session.lock but allows normal project files" {
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const json_text = @import("metacodes-base").util.json;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sessions/projects/abcd/0001");
+    try tmp.dir.createDirPath(testing.io, "work");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sessions/projects/abcd/0001/meta.json", .data = "{\"title_guess\":\"keep\"}\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sessions/projects/abcd/0001/session.lock", .data = "lock\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "work/meta.json", .data = "BEFORE\n" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const sessions = try std.fs.path.join(a, &.{ root, "sessions" });
+    defer a.free(sessions);
+    const meta = try std.fs.path.join(a, &.{ sessions, "projects", "abcd", "0001", "meta.json" });
+    defer a.free(meta);
+    const lock = try std.fs.path.join(a, &.{ sessions, "projects", "abcd", "0001", "session.lock" });
+    defer a.free(lock);
+    const work_meta = try std.fs.path.joinZ(a, &.{ root, "work", "meta.json" });
+    defer a.free(work_meta);
+
+    var pctx = permission.createContext(.bypass_permissions, a);
+    pctx.sessions_root_abs = sessions;
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.permission_ctx = &pctx;
+
+    const denied_patches = [_][]u8{
+        try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n@@\n-{{\"title_guess\":\"keep\"}}\n+{{\"title_guess\":\"tampered\"}}\n*** End Patch\n", .{meta}),
+        try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n@@\n-lock\n+tampered\n*** End Patch\n", .{lock}),
+        try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n*** Move to: {s}\n@@\n-BEFORE\n+AFTER\n*** End Patch\n", .{ work_meta, meta }),
+    };
+    defer for (denied_patches) |p| a.free(p);
+
+    for (denied_patches) |patch_text| {
+        var json_buf: std.Io.Writer.Allocating = .init(a);
+        defer json_buf.deinit();
+        try json_buf.writer.writeAll("{\"patch\":");
+        try json_text.writeJsonString(&json_buf.writer, patch_text);
+        try json_buf.writer.writeByte('}');
+        try testing.expectError(error.PermissionDenied, execute(&ctx, json_buf.written()));
+    }
+
+    const ok_patch = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n@@\n-BEFORE\n+AFTER\n*** End Patch\n", .{work_meta});
+    defer a.free(ok_patch);
+    var ok_json: std.Io.Writer.Allocating = .init(a);
+    defer ok_json.deinit();
+    try ok_json.writer.writeAll("{\"patch\":");
+    try json_text.writeJsonString(&ok_json.writer, ok_patch);
+    try ok_json.writer.writeByte('}');
+    const result = try execute(&ctx, ok_json.written());
+    defer a.free(result);
+    const updated = try readWhole(a, work_meta);
+    defer a.free(updated);
+    try testing.expectEqualStrings("AFTER\n", updated);
 }
