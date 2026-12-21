@@ -48,10 +48,13 @@ and installs it beside the released one: the main checkout as `metacodes-dev`
 `metacodes-dev-<worktree directory>`, each with a state root of its own. An
 install is a copy, so rebuilding or removing the checkout leaves it running;
 `--dev --uninstall` removes it again. The build needs `cargo` on `PATH`
-for the terminal interface (`bin/metacodes-tui`), which interactive sessions
-run in as they do in a release: without `cargo` the script stops before it
-builds anything, and a Rust build that fails stops it like any other failed
-step, so nothing is installed. The build prints one line a step and
+for the Rust terminal interface, which is statically linked into
+`bin/metacodes` (with its third-party notices at
+`share/licenses/metacodes-tui-NOTICES.md`): without `cargo` the script stops
+before it builds anything, and a Rust build that fails stops it like any other
+failed step, so nothing is installed. Upgrading from `0.18.x` automatically
+removes the legacy `bin/metacodes-tui[.exe]` file. The build prints one line
+a step and
 writes its output to `zig-out/dev-unit.log` in the checkout; a failed step
 prints the last 40 lines of that log, and `--verbose` shows the whole build.
 
@@ -477,8 +480,9 @@ unit from source is `zig build kernels:stage --prefix <u>` followed by
 `zig build release:verify -Drelease-layout=true --prefix <u> $(python3
 scripts/kernel_pins.py <u>)`; `<u>/bin/metacodes install --prefix <dir>` then
 installs it. `scripts/install.sh --dev` does all three, plus the AgentCore SDK
-and, with `cargo` on `PATH` and a Rust build that works, the Rust terminal
-interface (`-Dtui-bin` and `-Dtui-notices` on `release:verify`).
+and, with `cargo` on `PATH` and a Rust build that works, the statically
+linked Rust terminal interface (`release-build.sh --staticlib`, passed as
+`-Dtui-lib` and `-Dtui-notices` on `release:verify`).
 
 The AgentCore bundle and its native consumption gates (`agentcore:test`,
 `agentcore:bundle`, `agentcore:gate`) are documented once, in

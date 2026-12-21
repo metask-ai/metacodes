@@ -88,6 +88,7 @@ const Manifest = struct {
     build: struct {
         optimize: []const u8,
         strip: bool,
+        tui: []const u8,
     },
     contract: struct {
         cli_surface_version: u32 = release_contract.CLI_SURFACE_VERSION,
@@ -173,12 +174,14 @@ pub fn main(init: std.process.Init) !void {
     const abi = args.next() orelse return usage();
     const optimize = args.next() orelse return usage();
     const strip_text = args.next() orelse return usage();
+    const tui_text = args.next() orelse return usage();
     const declared_version = args.next() orelse return usage();
     if (args.next() != null) return usage();
     if (prefix.len == 0 or zig_target.len == 0 or architecture.len == 0 or os.len == 0 or
-        abi.len == 0 or optimize.len == 0 or declared_version.len == 0)
+        abi.len == 0 or optimize.len == 0 or tui_text.len == 0 or declared_version.len == 0)
         return error.EmptyMetadata;
     const strip = parseBool(strip_text) orelse return error.InvalidBoolean;
+    const tui_layout = try parseTuiLayout(tui_text);
 
     const source = try common.sourceIdentity(allocator, init.io, TOOL_NAME);
     const release = try releaseCoordinate(allocator, init.io, declared_version, source);
@@ -227,9 +230,10 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}: warning: {s} is missing (pre channel)\n", .{ TOOL_NAME, license_rel });
     }
 
-    const has_tui_bin = fileExists(init.io, try std.fs.path.join(allocator, &.{ prefix, contract.tuiBinaryPath(os) }));
+    const legacy_tui_rel: []const u8 = if (is_windows) "bin/metacodes-tui.exe" else "bin/metacodes-tui";
+    const has_tui_bin = fileExists(init.io, try std.fs.path.join(allocator, &.{ prefix, legacy_tui_rel }));
     const has_tui_notices = fileExists(init.io, try std.fs.path.join(allocator, &.{ prefix, contract.tui_notices_path }));
-    const tui_layout = try classifyTui(release.channel, has_tui_bin, has_tui_notices, contract.tuiBinaryPath(os));
+    try validateTui(release.channel, tui_layout, has_tui_bin, has_tui_notices, legacy_tui_rel);
 
     var expected_buffer: [contract.MAX_EXPECTED_FILES][]const u8 = undefined;
     var expected_storage: [5][contract.MAX_COMPONENT_PATH]u8 = undefined;
@@ -364,7 +368,7 @@ pub fn main(init: std.process.Init) !void {
             .abi = abi,
             .zig_target = zig_target,
         },
-        .build = .{ .optimize = optimize, .strip = strip },
+        .build = .{ .optimize = optimize, .strip = strip, .tui = @tagName(tui_layout) },
         .contract = .{},
         .components = components,
         .compatibility = .{
@@ -455,37 +459,60 @@ fn fileExists(io: std.Io, path: []const u8) bool {
 
 fn usage() error{InvalidArguments} {
     std.debug.print(
-        "usage: release-manifest <prefix> <zig-target> <architecture> <os> <abi> <optimize> <strip:true|false> <version>\n",
+        "usage: release-manifest <prefix> <zig-target> <architecture> <os> <abi> <optimize> <strip:true|false> <tui:embedded|off> <version>\n",
         .{},
     );
     return error.InvalidArguments;
 }
 
-fn classifyTui(channel: Channel, has_tui_bin: bool, has_tui_notices: bool, tui_rel: []const u8) error{ StableReleaseRequiresTui, TuiNoticesMissing }!contract.TuiLayout {
-    if (has_tui_bin and !has_tui_notices) {
-        std.debug.print("{s}: {s} is missing for {s}\n", .{ TOOL_NAME, contract.tui_notices_path, tui_rel });
-        return error.TuiNoticesMissing;
+const TuiValidationError = error{
+    StableReleaseRequiresTui,
+    TuiNoticesMissing,
+    UnexpectedTuiNotices,
+    UnexpectedTuiBinary,
+};
+
+fn validateTui(channel: Channel, layout: contract.TuiLayout, has_tui_bin: bool, has_tui_notices: bool, tui_rel: []const u8) TuiValidationError!void {
+    if (has_tui_bin) {
+        std.debug.print("{s}: unexpected separate binary {s}\n", .{ TOOL_NAME, tui_rel });
+        return error.UnexpectedTuiBinary;
     }
-    if (has_tui_bin) return .separate;
-    if (has_tui_notices) return .embedded;
-    if (channel == .stable) {
-        std.debug.print("{s}: {s} is missing; a stable release ships the terminal interface and its notices\n", .{ TOOL_NAME, contract.tui_notices_path });
-        return error.StableReleaseRequiresTui;
+    switch (layout) {
+        .embedded => {
+            if (!has_tui_notices) {
+                std.debug.print("{s}: {s} is missing for embedded tui layout\n", .{ TOOL_NAME, contract.tui_notices_path });
+                return error.TuiNoticesMissing;
+            }
+        },
+        .off => {
+            if (has_tui_notices) {
+                std.debug.print("{s}: unexpected {s} for off tui layout\n", .{ TOOL_NAME, contract.tui_notices_path });
+                return error.UnexpectedTuiNotices;
+            }
+            if (channel == .stable) {
+                std.debug.print("{s}: stable release requires embedded tui layout\n", .{TOOL_NAME});
+                return error.StableReleaseRequiresTui;
+            }
+        },
     }
-    return .none;
 }
 
-fn checkTui(channel: Channel, has_tui: bool, tui_rel: []const u8) error{StableReleaseRequiresTui}!void {
-    _ = classifyTui(channel, has_tui, has_tui, tui_rel) catch |err| switch (err) {
-        error.StableReleaseRequiresTui => return error.StableReleaseRequiresTui,
-        error.TuiNoticesMissing => unreachable,
-    };
+fn parseTuiLayout(value: []const u8) error{InvalidTuiLayout}!contract.TuiLayout {
+    return std.meta.stringToEnum(contract.TuiLayout, value) orelse error.InvalidTuiLayout;
 }
 
 fn parseBool(value: []const u8) ?bool {
     if (std.mem.eql(u8, value, "true")) return true;
     if (std.mem.eql(u8, value, "false")) return false;
     return null;
+}
+
+test "parseTuiLayout accepts only embedded and off" {
+    try std.testing.expectEqual(contract.TuiLayout.embedded, try parseTuiLayout("embedded"));
+    try std.testing.expectEqual(contract.TuiLayout.off, try parseTuiLayout("off"));
+    try std.testing.expectError(error.InvalidTuiLayout, parseTuiLayout("separate"));
+    try std.testing.expectError(error.InvalidTuiLayout, parseTuiLayout("none"));
+    try std.testing.expectError(error.InvalidTuiLayout, parseTuiLayout(""));
 }
 
 test "parseBool accepts only true and false" {
@@ -495,15 +522,19 @@ test "parseBool accepts only true and false" {
     try std.testing.expectEqual(@as(?bool, null), parseBool(""));
 }
 
-test "a stable release refuses a unit without metacodes-tui, and a pre-release takes one" {
-    try std.testing.expectError(error.StableReleaseRequiresTui, checkTui(.stable, false, "bin/metacodes-tui"));
-    try checkTui(.stable, true, "bin/metacodes-tui");
-    try checkTui(.pre, false, "bin/metacodes-tui");
-    try checkTui(.pre, true, "bin/metacodes-tui");
-    try std.testing.expectEqual(contract.TuiLayout.embedded, try classifyTui(.stable, false, true, "bin/metacodes-tui"));
-    try std.testing.expectEqual(contract.TuiLayout.separate, try classifyTui(.stable, true, true, "bin/metacodes-tui"));
-    try std.testing.expectEqual(contract.TuiLayout.none, try classifyTui(.pre, false, false, "bin/metacodes-tui"));
-    try std.testing.expectError(error.TuiNoticesMissing, classifyTui(.pre, true, false, "bin/metacodes-tui"));
+test "validateTui enforces explicit layout and bidirectional notices rules" {
+    try validateTui(.stable, .embedded, false, true, "bin/metacodes-tui");
+    try validateTui(.pre, .embedded, false, true, "bin/metacodes-tui");
+    try std.testing.expectError(error.TuiNoticesMissing, validateTui(.stable, .embedded, false, false, "bin/metacodes-tui"));
+    try std.testing.expectError(error.TuiNoticesMissing, validateTui(.pre, .embedded, false, false, "bin/metacodes-tui"));
+    try std.testing.expectError(error.UnexpectedTuiBinary, validateTui(.stable, .embedded, true, true, "bin/metacodes-tui"));
+    try std.testing.expectError(error.UnexpectedTuiBinary, validateTui(.pre, .embedded, true, true, "bin/metacodes-tui"));
+    try validateTui(.pre, .off, false, false, "bin/metacodes-tui");
+    try std.testing.expectError(error.StableReleaseRequiresTui, validateTui(.stable, .off, false, false, "bin/metacodes-tui"));
+    try std.testing.expectError(error.UnexpectedTuiNotices, validateTui(.pre, .off, false, true, "bin/metacodes-tui"));
+    try std.testing.expectError(error.UnexpectedTuiNotices, validateTui(.stable, .off, false, true, "bin/metacodes-tui"));
+    try std.testing.expectError(error.UnexpectedTuiBinary, validateTui(.pre, .off, true, false, "bin/metacodes-tui"));
+    try std.testing.expectError(error.UnexpectedTuiBinary, validateTui(.stable, .off, true, false, "bin/metacodes-tui"));
 }
 
 test "the TinyKG requirement names the minor series" {
