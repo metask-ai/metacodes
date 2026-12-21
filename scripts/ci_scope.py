@@ -205,6 +205,7 @@ TEST_MODULES: Dict[str, Optional[str]] = {
     "vterm_screen_parity": "tests/fixtures/vterm/screen_parity.jsonl",
     "build_info": None,
     "project_harness_build_options": None,
+    "agentcore_abi_options": None,
 }
 TEST_BINARIES = {
     "metacodes": LAUNCHER_BINARY,

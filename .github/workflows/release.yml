@@ -310,11 +310,8 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal --target "$RUST_TARGET"
           export RUSTUP_TOOLCHAIN="$TUI_RUST_TOOLCHAIN"
-          zig build agentcore:archive -Dtarget="$ZIG_TARGET" -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/tui-sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"
-          bundle=$(find "$RUNNER_TEMP/tui-sdk/agentcore" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          test -n "$bundle"
-          METACODES_TUI_WORK="$RUNNER_TEMP/tui-work" apps/cli/tui-rs/scripts/release-build.sh "$RUST_TARGET" "$CLI_TARGET" "$bundle" "$RUNNER_TEMP/tui"
-          echo "TUI_OPTIONS=-Dtui-bin=$RUNNER_TEMP/tui/metacodes-tui -Dtui-notices=$RUNNER_TEMP/tui/metacodes-tui-NOTICES.md" >> "$GITHUB_ENV"
+          METACODES_TUI_WORK="$RUNNER_TEMP/tui-work" apps/cli/tui-rs/scripts/release-build.sh --staticlib "$RUST_TARGET" "$CLI_TARGET" "$RUNNER_TEMP/tui"
+          echo "TUI_OPTIONS=-Dtui-lib=$RUNNER_TEMP/tui/libmetacodes_tui.a -Dtui-notices=$RUNNER_TEMP/tui/metacodes-tui-NOTICES.md" >> "$GITHUB_ENV"
       - &check-release-tree
         name: The working tree is still clean before staging
         shell: bash
@@ -370,11 +367,15 @@ jobs:
         run: |
           set -euo pipefail
           prefix="$RUNNER_TEMP/installed"
-          version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["version"].split("+")[0])' "$prefix/manifest.json")
-          printed=$("$prefix/bin/metacodes-tui" --version) || { code=$?; echo "::error::$prefix/bin/metacodes-tui --version exited with $code"; exit 1; }
+          if [ -e "$prefix/bin/metacodes-tui" ]; then
+            echo "::error::unexpected separate binary $prefix/bin/metacodes-tui"
+            exit 1
+          fi
+          version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["version"])' "$prefix/manifest.json")
+          printed=$("$prefix/bin/metacodes" --version) || { code=$?; echo "::error::$prefix/bin/metacodes --version exited with $code"; exit 1; }
           printf '%s\n' "$printed"
           if [ "$printed" != "metacodes $version" ]; then
-            echo "::error::$prefix/bin/metacodes-tui --version printed '$printed', expected 'metacodes $version'"
+            echo "::error::$prefix/bin/metacodes --version printed '$printed', expected 'metacodes $version'"
             exit 1
           fi
       - name: The installed terminal interface draws its first frame
@@ -387,7 +388,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal
-          apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes-tui"
+          apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes"
       # AgentCore is released under its own agentcore-vX.Y.Z tag
       # (doc/RELEASE_AUTOMATION_DESIGN.md §2a); a main-project tag carries none of it.
       - name: Archive (AgentCore SDK)
@@ -477,15 +478,12 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal --target x86_64-pc-windows-gnu
           export RUSTUP_TOOLCHAIN="$TUI_RUST_TOOLCHAIN"
-          zig build agentcore:archive -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/tui-sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"
-          bundle=$(find "$RUNNER_TEMP/tui-sdk/agentcore" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          test -n "$bundle"
-          METACODES_TUI_WORK="$RUNNER_TEMP/tui-work" apps/cli/tui-rs/scripts/release-build.sh x86_64-pc-windows-gnu x86_64-windows-gnu "$bundle" "$RUNNER_TEMP/tui"
+          METACODES_TUI_WORK="$RUNNER_TEMP/tui-work" apps/cli/tui-rs/scripts/release-build.sh --staticlib x86_64-pc-windows-gnu x86_64-windows-gnu "$RUNNER_TEMP/tui"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tui-windows
           path: |
-            ${{ runner.temp }}/tui/metacodes-tui.exe
+            ${{ runner.temp }}/tui/libmetacodes_tui.a
             ${{ runner.temp }}/tui/metacodes-tui-NOTICES.md
           if-no-files-found: error
           retention-days: 7
@@ -543,7 +541,7 @@ jobs:
       - name: Pass the interface to the release build
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
-        run: echo TUI_OPTIONS=-Dtui-bin="%RUNNER_TEMP%\tui\metacodes-tui.exe" -Dtui-notices="%RUNNER_TEMP%\tui\metacodes-tui-NOTICES.md">> "%GITHUB_ENV%"
+        run: echo TUI_OPTIONS=-Dtui-lib="%RUNNER_TEMP%\tui\libmetacodes_tui.a" -Dtui-notices="%RUNNER_TEMP%\tui\metacodes-tui-NOTICES.md">> "%GITHUB_ENV%"
       - name: The working tree is still clean before staging
         shell: bash
         run: |
@@ -585,13 +583,15 @@ jobs:
         shell: pwsh
         run: |
           $prefix = Join-Path $env:RUNNER_TEMP 'installed'
-          $version = ((Get-Content -Raw -LiteralPath (Join-Path $prefix 'manifest.json') | ConvertFrom-Json).release.version -split '\+')[0]
-          $tui = Join-Path (Join-Path $prefix 'bin') 'metacodes-tui.exe'
-          $printed = (& $tui --version | Out-String).Trim()
+          $legacy = Join-Path (Join-Path $prefix 'bin') 'metacodes-tui.exe'
+          if (Test-Path -LiteralPath $legacy) { Write-Output "::error::unexpected separate binary $legacy"; exit 1 }
+          $version = (Get-Content -Raw -LiteralPath (Join-Path $prefix 'manifest.json') | ConvertFrom-Json).release.version
+          $exe = Join-Path (Join-Path $prefix 'bin') 'metacodes.exe'
+          $printed = (& $exe --version | Out-String).Trim()
           $code = $LASTEXITCODE
           Write-Output $printed
-          if ($code -ne 0) { Write-Output "::error::$tui --version exited with $code"; exit 1 }
-          if ($printed -cne "metacodes $version") { Write-Output "::error::$tui --version printed '$printed', expected 'metacodes $version'"; exit 1 }
+          if ($code -ne 0) { Write-Output "::error::$exe --version exited with $code"; exit 1 }
+          if ($printed -cne "metacodes $version") { Write-Output "::error::$exe --version printed '$printed', expected 'metacodes $version'"; exit 1 }
       - name: The installed terminal interface draws its first frame
         if: env.RELEASE_PRODUCT != 'agentcore'
         timeout-minutes: 20
@@ -602,7 +602,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal
-          apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes-tui.exe"
+          apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes.exe"
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd

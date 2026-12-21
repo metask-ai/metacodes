@@ -50,7 +50,7 @@ fn codeModule(b: *std.Build) *std.Build.Module {
         code.addAfterIncludePath(b.path("packages/base/src/code/compat"));
         // The embedded engine and bridge are private implementation details;
         // AgentCore shared libraries export only their declared public ABI.
-        const code_flags: []const []const u8 = &.{ "-std=gnu11", "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2025-09-13\"", "-DMETACODES_NO_ATOMICS", "-fwrapv", "-fvisibility=hidden", "-include", b.pathFromRoot("packages/base/src/code/quickjs_port.h") };
+        const code_flags: []const []const u8 = &.{ "-std=gnu11", "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2025-09-13\"", "-DMETACODES_NO_ATOMICS", "-fwrapv", "-fvisibility=hidden", "-fno-sanitize=function", "-include", b.pathFromRoot("packages/base/src/code/quickjs_port.h") };
         code.addCSourceFiles(.{
             .root = quickjs,
             .files = &.{ "quickjs.c", "cutils.c", "dtoa.c", "libregexp.c", "libunicode.c" },
@@ -183,22 +183,45 @@ fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow
 const ReleaseInstall = struct { step: *std.Build.Step, debug_file: ?std.Build.LazyPath };
 const ReleaseExecutable = struct { module: *std.Build.Module, exe: *std.Build.Step.Compile, install: ReleaseInstall, stripped: bool };
 
-fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, target: std.Build.ResolvedTarget, build_info: *std.Build.Step.Options, release_symbols: bool, objcopy_tool: []const u8, cli: bool) ReleaseExecutable {
+fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, target: std.Build.ResolvedTarget, build_info: *std.Build.Step.Options, release_symbols: bool, objcopy_tool: []const u8, cli: bool, tui_lib: ?[]const u8) ReleaseExecutable {
     const mod = b.createModule(.{
         .root_source_file = b.path(source),
         .target = target,
-        .optimize = .ReleaseSmall,
+        .optimize = .ReleaseSafe,
         .link_libc = true,
         .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
-        .strip = if (release_symbols) false else null,
+        .strip = if (release_symbols) false else true,
     });
     if (cli) {
         addLauncher(b, mod, build_info, false);
+        if (tui_lib) |lib_path| {
+            mod.addObjectFile(.{ .cwd_relative = lib_path });
+            if (target.result.os.tag == .macos) {
+                if (b.graph.host.result.os.tag == .macos) {
+                    var exit_code: u8 = 0;
+                    const sdk_raw = b.runAllowFail(&.{ "xcrun", "--show-sdk-path" }, &exit_code, .ignore) catch null;
+                    if (sdk_raw) |raw| {
+                        const sdk_path = std.mem.trim(u8, raw, " \t\r\n");
+                        if (sdk_path.len > 0) {
+                            mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib", .{sdk_path}) });
+                        }
+                    }
+                }
+                mod.linkSystemLibrary("iconv", .{ .use_pkg_config = .no });
+            } else if (target.result.os.tag == .windows and target.result.abi == .gnu) {
+                mod.linkSystemLibrary("unwind", .{ .use_pkg_config = .no });
+            } else if (target.result.os.tag == .linux) {
+                mod.linkSystemLibrary("unwind", .{ .use_pkg_config = .no });
+            }
+        }
     } else {
         mod.addOptions("build_info", build_info);
         addRunnerInternal(b, mod);
     }
     const exe = b.addExecutable(.{ .name = name, .root_module = mod });
+    if (cli) {
+        exe.rdynamic = false;
+    }
     const install: ReleaseInstall = if (release_symbols) blk: {
         if (target.result.os.tag != .linux)
             break :blk .{ .step = &b.addFail("-Drelease-symbols splits ELF symbols with objcopy: Linux targets only").step, .debug_file = null };
@@ -215,7 +238,7 @@ fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, tar
     const stripped = if (release_symbols)
         target.result.os.tag == .linux
     else
-        mod.strip orelse (mod.optimize == .ReleaseSmall);
+        mod.strip orelse false;
     return .{ .module = mod, .exe = exe, .install = install, .stripped = stripped };
 }
 
@@ -260,7 +283,7 @@ fn cliModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     cc.addOptions("build_info", info);
     addCliBase(b, cc);
-    const core = cliAgentCore(b, target, evaluation_shadow);
+    const core = cliAgentCore(b, target, optimize, evaluation_shadow);
     cc.addImport("agentcore-sdk", core.sdk);
     const internal = internalModule(b, cc, evaluation_shadow);
     addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
@@ -285,20 +308,21 @@ fn addCliTestImports(b: *std.Build, mod: *std.Build.Module, modules: CliModules,
 }
 
 const CliAgentCore = struct { sdk: *std.Build.Module, abi: *std.Build.Module };
-var g_cli_agentcore: [2]?CliAgentCore = .{ null, null };
+var g_cli_agentcore: [2][4]?CliAgentCore = .{
+    .{ null, null, null, null },
+    .{ null, null, null, null },
+};
 
-/// The ABI SDK and, until the CLI links a kernel release bundle, the ABI
-/// module over the same package modules as `metacodes-internal`.
-fn cliAgentCore(b: *std.Build, target: std.Build.ResolvedTarget, evaluation_shadow: bool) CliAgentCore {
-    const slot = &g_cli_agentcore[@intFromBool(evaluation_shadow)];
+fn cliAgentCore(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, evaluation_shadow: bool) CliAgentCore {
+    const slot = &g_cli_agentcore[@intFromBool(evaluation_shadow)][@intFromEnum(optimize)];
     if (slot.*) |modules| return modules;
-    const types_mod = b.createModule(.{ .root_source_file = b.path("sdk/zig/types.zig") });
-    const protocol_mod = b.createModule(.{ .root_source_file = b.path("sdk/zig/protocol.zig") });
-    const sdk = b.createModule(.{ .root_source_file = b.path("sdk/zig/root.zig") });
+    const types_mod = b.createModule(.{ .root_source_file = b.path("sdk/zig/types.zig"), .target = target, .optimize = optimize });
+    const protocol_mod = b.createModule(.{ .root_source_file = b.path("sdk/zig/protocol.zig"), .target = target, .optimize = optimize });
+    const sdk = b.createModule(.{ .root_source_file = b.path("sdk/zig/root.zig"), .target = target, .optimize = optimize });
     sdk.addImport("metask_agentcore_types", types_mod);
     sdk.addImport("metask_agentcore_protocol", protocol_mod);
-    const abi = b.createModule(.{ .root_source_file = b.path("packages/agentcore/abi_v1.zig"), .target = target, .link_libc = true });
-    wireAgentCoreAbiModule(b, abi, target, types_mod, protocol_mod, evaluation_shadow);
+    const abi = b.createModule(.{ .root_source_file = b.path("packages/agentcore/abi_v1.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    wireAgentCoreAbiModule(b, abi, target, types_mod, protocol_mod, evaluation_shadow, false);
     slot.* = .{ .sdk = sdk, .abi = abi };
     return slot.*.?;
 }
@@ -476,13 +500,11 @@ fn isLowerHex(value: []const u8, len: usize) bool {
 fn buildInfoOptions(
     b: *std.Build,
     target: std.Target,
-    /// The optimize mode of the module that receives these options — the
-    /// executable's own, not the -Doptimize default (the release app is always
-    /// ReleaseSmall, the debug app always Debug).
     optimize: std.builtin.OptimizeMode,
     release_layout: bool,
     tinykg_input: TinyKgBinaryInput,
     identity: GitIdentity,
+    tui_mode: []const u8,
 ) *std.Build.Step.Options {
     const sdk_types = @import("sdk/zig/types.zig");
     const ripgrep = ripgrepBundleInfo(b, target);
@@ -498,6 +520,7 @@ fn buildInfoOptions(
     }));
     options.addOption([]const u8, "optimize", @tagName(optimize));
     options.addOption(bool, "release_layout", release_layout);
+    options.addOption([]const u8, "tui_mode", tui_mode);
     options.addOption([]const u8, "runner_executable", b.fmt("metacodes-runner{s}", .{target.exeFileExt()}));
     options.addOption(u32, "abi_version", sdk_types.ABI_VERSION_V1);
     options.addOption(u32, "abi_revision", sdk_types.ABI_REVISION);
@@ -1125,7 +1148,19 @@ pub fn createAgentCoreAbiModule(b: *std.Build, options: AgentCoreAbiModuleOption
         .strip = options.strip,
         .link_libc = true,
     });
-    wireAgentCoreAbiModule(b, mod, options.target, options.types_mod, options.protocol_mod, false);
+    wireAgentCoreAbiModule(b, mod, options.target, options.types_mod, options.protocol_mod, false, true);
+    return mod;
+}
+
+var g_agentcore_abi_options: [2]?*std.Build.Module = .{ null, null };
+
+fn agentcoreAbiOptionsModule(b: *std.Build, export_entry: bool) *std.Build.Module {
+    const slot = &g_agentcore_abi_options[@intFromBool(export_entry)];
+    if (slot.*) |mod| return mod;
+    const opts = b.addOptions();
+    opts.addOption(bool, "export_entry", export_entry);
+    const mod = opts.createModule();
+    slot.* = mod;
     return mod;
 }
 
@@ -1136,11 +1171,13 @@ fn wireAgentCoreAbiModule(
     types_mod: *std.Build.Module,
     protocol_mod: *std.Build.Module,
     evaluation_shadow: bool,
+    export_entry: bool,
 ) void {
     addHlWithProjectHarnessActuation(b, mod, evaluation_shadow);
     addAgentCorePackages(b, mod, evaluation_shadow);
     mod.addImport("metask_agentcore_types", types_mod);
     mod.addImport("metask_agentcore_protocol", protocol_mod);
+    mod.addImport("agentcore_abi_options", agentcoreAbiOptionsModule(b, export_entry));
     if (target.result.os.tag == .windows)
         mod.linkSystemLibrary("advapi32", .{ .use_pkg_config = .no });
     if (target.result.os.tag == .windows and target.result.abi == .msvc)
@@ -1396,11 +1433,29 @@ pub fn build(b: *std.Build) void {
         "Split both release executables' debug symbols with objcopy (Linux, -Drelease-layout=true)",
     ) orelse false;
     const objcopy_tool = b.option([]const u8, "objcopy", "objcopy used by -Drelease-symbols (default: objcopy on PATH)") orelse "objcopy";
-    // One options module per app module, because each reports its own
-    // optimize mode; git is asked once.
+    const TuiBuildMode = enum { auto, off };
+    const tui_opt = b.option(TuiBuildMode, "tui", "Terminal interface build mode (auto or off)") orelse .auto;
+    const tui_lib = b.option([]const u8, "tui-lib", "A built libmetacodes_tui.a static library to link into bin/metacodes");
+    const tui_bin = b.option([]const u8, "tui-bin", "A built bin/metacodes-tui to install beside bin/metacodes");
+    const tui_notices = b.option([]const u8, "tui-notices", "Third-party notices installed as share/licenses/metacodes-tui-NOTICES.md");
+    const tui_config_err: ?[]const u8 = if (tui_opt == .off and (tui_lib != null or tui_bin != null or tui_notices != null))
+        "-Dtui=off cannot be combined with -Dtui-lib, -Dtui-bin, or -Dtui-notices"
+    else if (tui_lib != null and tui_bin != null)
+        "-Dtui-lib and -Dtui-bin cannot be combined"
+    else if (tui_lib != null and tui_notices == null)
+        "-Dtui-lib and -Dtui-notices go together: the embedded interface ships with its notices"
+    else if (tui_bin != null and tui_notices == null)
+        "-Dtui-bin and -Dtui-notices go together: the interface ships with its notices"
+    else if (tui_lib == null and tui_bin == null and tui_notices != null)
+        "-Dtui-notices requires -Dtui-lib or -Dtui-bin"
+    else
+        null;
+    if (tui_config_err) |msg| b.getInstallStep().dependOn(&b.addFail(msg).step);
+    const cli_tui_mode: []const u8 = if (tui_opt == .off) "off" else if (tui_lib != null) "staticlib" else "external";
     const build_identity = gitIdentity(b);
-    const build_info = buildInfoOptions(b, target.result, .ReleaseSmall, release_layout, tinykg_input, build_identity);
-    const debug_build_info = buildInfoOptions(b, target.result, .Debug, release_layout, tinykg_input, build_identity);
+    const build_info = buildInfoOptions(b, target.result, .ReleaseSafe, release_layout, tinykg_input, build_identity, "external");
+    const cli_build_info = buildInfoOptions(b, target.result, .ReleaseSafe, release_layout, tinykg_input, build_identity, cli_tui_mode);
+    const debug_build_info = buildInfoOptions(b, target.result, .Debug, release_layout, tinykg_input, build_identity, if (tui_opt == .off) "off" else "external");
     const tfilter = b.option([]const u8, "tfilter", "test filter");
     const lib_test_shards = b.option(u8, "lib-test-shards", "Parallel metacodes-core test shards (1-64)") orelse 4;
     if (lib_test_shards == 0 or lib_test_shards > 64) @panic("-Dlib-test-shards must be between 1 and 64");
@@ -1408,16 +1463,14 @@ pub fn build(b: *std.Build) void {
     if (integration_test_shards == 0 or integration_test_shards > 64) @panic("-Dintegration-test-shards must be between 1 and 64");
     const agentcore_strip = b.option(bool, "agentcore-strip", "Strip AgentCore library debug information") orelse (optimize != .Debug);
 
-    // 固定产出两个二进制：metacodes (ReleaseSmall) 和 metacodes-debug (Debug)。
-    // 不受 -Doptimize 影响，一次 build 同时得到发布版和调试版。
-    const cli_release = addReleaseExecutable(b, "metacodes", "apps/metacodes/main.zig", target, build_info, release_symbols, objcopy_tool, true);
+    const cli_release = addReleaseExecutable(b, "metacodes", "apps/metacodes/main.zig", target, cli_build_info, release_symbols, objcopy_tool, true, if (tui_config_err == null) tui_lib else null);
     const release_mod = cli_release.module;
     const exe = cli_release.exe;
     const cli_install = cli_release.install;
     const install_cli = cli_install.step;
     b.getInstallStep().dependOn(install_cli);
 
-    const runner_release = addReleaseExecutable(b, "metacodes-runner", "packages/runner/src/runner_main.zig", target, build_info, false, objcopy_tool, false);
+    const runner_release = addReleaseExecutable(b, "metacodes-runner", "packages/runner/src/runner_main.zig", target, build_info, false, objcopy_tool, false, null);
     const runner_exe = runner_release.exe;
     const install_runner = runner_release.install.step;
     const runner_step = b.step("runner", "Build and install the headless runner, bin/metacodes-runner");
@@ -1457,7 +1510,7 @@ pub fn build(b: *std.Build) void {
     const project_harness_shadow_mod = b.createModule(.{
         .root_source_file = b.path("apps/metacodes/main.zig"),
         .target = target,
-        .optimize = .ReleaseSmall,
+        .optimize = .ReleaseSafe,
         .link_libc = true,
     });
     addLauncher(b, project_harness_shadow_mod, build_info, true);
@@ -1721,15 +1774,16 @@ pub fn build(b: *std.Build) void {
         )).step);
     }
 
-    const tui_bin = b.option([]const u8, "tui-bin", "A built bin/metacodes-tui to install beside bin/metacodes (cargo build --release --features kernel in apps/cli/tui-rs)");
-    const tui_notices = b.option([]const u8, "tui-notices", "Its third-party notices (apps/cli/tui-rs/scripts/notices.py), installed as share/licenses/metacodes-tui-NOTICES.md");
-    if (tui_bin != null and tui_notices != null) {
-        const install_tui = b.addInstallFileWithDir(.{ .cwd_relative = tui_bin.? }, .bin, if (target.result.os.tag == .windows) "metacodes-tui.exe" else "metacodes-tui");
-        const install_tui_notices = b.addInstallFileWithDir(.{ .cwd_relative = tui_notices.? }, .{ .custom = "share/licenses" }, "metacodes-tui-NOTICES.md");
-        b.getInstallStep().dependOn(&install_tui.step);
-        b.getInstallStep().dependOn(&install_tui_notices.step);
-    } else if (tui_bin != null or tui_notices != null) {
-        b.getInstallStep().dependOn(&b.addFail("-Dtui-bin and -Dtui-notices go together: the interface ships with its notices").step);
+    if (tui_config_err == null) {
+        if (tui_lib != null and tui_notices != null) {
+            const install_tui_notices = b.addInstallFileWithDir(.{ .cwd_relative = tui_notices.? }, .{ .custom = "share/licenses" }, "metacodes-tui-NOTICES.md");
+            b.getInstallStep().dependOn(&install_tui_notices.step);
+        } else if (tui_bin != null and tui_notices != null) {
+            const install_tui = b.addInstallFileWithDir(.{ .cwd_relative = tui_bin.? }, .bin, if (target.result.os.tag == .windows) "metacodes-tui.exe" else "metacodes-tui");
+            const install_tui_notices = b.addInstallFileWithDir(.{ .cwd_relative = tui_notices.? }, .{ .custom = "share/licenses" }, "metacodes-tui-NOTICES.md");
+            b.getInstallStep().dependOn(&install_tui.step);
+            b.getInstallStep().dependOn(&install_tui_notices.step);
+        }
     }
 
     const busybox_bundle = busyboxBundleInfo(b, target.result);
@@ -1775,7 +1829,7 @@ pub fn build(b: *std.Build) void {
     dev_full_step.dependOn(tinykg_stage_step);
 
     // ── 共享测试模块────────────────────────────────────────────────────────
-    const test_info = if (optimize == .Debug) debug_build_info else buildInfoOptions(b, target.result, optimize, release_layout, tinykg_input, build_identity);
+    const test_info = if (optimize == .Debug) debug_build_info else buildInfoOptions(b, target.result, optimize, release_layout, tinykg_input, build_identity, "external");
     const cli_tests = cliModules(b, target, optimize, test_info, false);
     cli_tests.cc.addImport("agentcore-abi", cli_tests.agentcore.abi);
     const test_core_mod = b.createModule(.{
@@ -2045,7 +2099,7 @@ pub fn build(b: *std.Build) void {
         .runner_exe = if (release_layout) runner_exe else addRunnerExecutable(
             b,
             target,
-            buildInfoOptions(b, target.result, .ReleaseSmall, true, tinykg_input, build_identity),
+            buildInfoOptions(b, target.result, .ReleaseSmall, true, tinykg_input, build_identity, "external"),
         ),
         .http_status_gate_step = http_status_gate_step,
         .tinykg = staged_tinykg,
