@@ -334,6 +334,10 @@ pub enum Event {
         notices: Vec<String>,
         context: Option<calls::ContextReading>,
     },
+    SessionTitle {
+        epoch: u64,
+        title: Option<Option<String>>,
+    },
     KernelReply {
         ask: calls::Ask,
         result: Result<crate::kernel::Reply, String>,
@@ -501,6 +505,7 @@ pub struct UiState {
     pub ctrl_x: bool,
     pub loop_remaining: Option<u32>,
     pub goal_status: Option<String>,
+    pub session_title: Option<String>,
     pub session_epoch: u64,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
@@ -619,6 +624,7 @@ impl UiState {
             ctrl_x: false,
             loop_remaining: None,
             goal_status: None,
+            session_title: None,
             session_epoch: 0,
             effort: None,
             effort_levels: None,
@@ -1472,6 +1478,16 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             run_reverted(state, reverted, context)
         }
+        Event::SessionTitle { epoch, title } => {
+            if epoch == state.session_epoch
+                && let Some(title) = title
+                && state.session_title != title
+            {
+                state.session_title = title;
+                return vec![Effect::Redraw];
+            }
+            Vec::new()
+        }
         Event::AgentStopped { desc, result } => {
             let (kind, text) = match result {
                 Err(err) if !err.contains("already ended") => (
@@ -2129,6 +2145,12 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     state.model_error = None;
     state.phase = Phase::Input;
     let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];
+    if state.session_title.is_none() {
+        fx.push(Effect::Kernel(calls::Ask::SessionTitle {
+            epoch: state.session_epoch,
+            id: None,
+        }));
+    }
     fx.extend(reported);
     if let Some(commit) = state.queued_commit.take() {
         state.queued_switch_pending = true;

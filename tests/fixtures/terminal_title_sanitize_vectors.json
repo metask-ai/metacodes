@@ -1,0 +1,122 @@
+[
+  {
+    "name": "osc_bel",
+    "input": "a\u001b]0;pwn\u0007b",
+    "expected": "ab"
+  },
+  {
+    "name": "osc_st_7bit",
+    "input": "a\u001b]0;pwn\u001b\\b",
+    "expected": "ab"
+  },
+  {
+    "name": "osc_st_8bit",
+    "input": "a\u001b]0;pwn\u009cb",
+    "expected": "ab"
+  },
+  {
+    "name": "osc_c1_introducer",
+    "input": "a\u009d0;pwn\u009cb",
+    "expected": "ab"
+  },
+  {
+    "name": "osc_unterminated",
+    "input": "ok\u001b]0;pwned payload",
+    "expected": "ok"
+  },
+  {
+    "name": "osc_unterminated_trailing_esc",
+    "input": "ok\u001b]0;pwn\u001b",
+    "expected": "ok"
+  },
+  {
+    "name": "csi_sgr_and_clear",
+    "input": "fix\u001b[2J the\u001b[31;1m build\u001b[0m",
+    "expected": "fix the build"
+  },
+  {
+    "name": "csi_c1_introducer",
+    "input": "a\u009b31;1mb",
+    "expected": "ab"
+  },
+  {
+    "name": "csi_unterminated",
+    "input": "ok\u001b[31;1",
+    "expected": "ok"
+  },
+  {
+    "name": "dcs_st_7bit",
+    "input": "a\u001bP1$rpayload\u001b\\b",
+    "expected": "ab"
+  },
+  {
+    "name": "dcs_c1_introducer",
+    "input": "a\u0090payload\u009cb",
+    "expected": "ab"
+  },
+  {
+    "name": "apc_bel",
+    "input": "a\u001b_Ga=T;payload\u0007b",
+    "expected": "ab"
+  },
+  {
+    "name": "apc_c1_introducer",
+    "input": "a\u009fpayload\u009cb",
+    "expected": "ab"
+  },
+  {
+    "name": "pm_st_8bit",
+    "input": "a\u001b^private\u009cb",
+    "expected": "ab"
+  },
+  {
+    "name": "pm_c1_introducer",
+    "input": "a\u009eprivate\u001b\\b",
+    "expected": "ab"
+  },
+  {
+    "name": "sos_unterminated",
+    "input": "a\u001bXstart of string payload",
+    "expected": "a"
+  },
+  {
+    "name": "sos_c1_introducer",
+    "input": "a\u0098sos\u009cb",
+    "expected": "ab"
+  },
+  {
+    "name": "standalone_controls_and_empty_c1_osc",
+    "input": "  Project\t|\nWorking\u001b\u0007\u009d\u009c |  Thread  ",
+    "expected": "Project | Working | Thread"
+  },
+  {
+    "name": "trailing_bare_esc",
+    "input": "title\u001b",
+    "expected": "title"
+  },
+  {
+    "name": "spaces_around_stripped_sequence",
+    "input": "foo \u001b]0;pwn\u0007 bar",
+    "expected": "foo bar"
+  },
+  {
+    "name": "leading_osc_and_spaces",
+    "input": "\u001b]0;pwn\u0007   hello",
+    "expected": "hello"
+  },
+  {
+    "name": "zero_width_and_bidi_controls",
+    "input": "Pro\u202ej\u2066e\u200fc\u061ct\u200b\u200c\u200e \ufeffT\u2060itle",
+    "expected": "Project Title"
+  },
+  {
+    "name": "unicode_tag_characters",
+    "input": "a\udb40\udc00b\udb40\udc41\udb40\udc42\udb40\udc7fc",
+    "expected": "abc"
+  },
+  {
+    "name": "zwj_emoji_preserved",
+    "input": "ship \ud83d\udc69\u200d\ud83d\udcbb and \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66",
+    "expected": "ship \ud83d\udc69\u200d\ud83d\udcbb and \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66"
+  }
+]
