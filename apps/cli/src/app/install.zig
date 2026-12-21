@@ -1047,6 +1047,7 @@ test "install removeDropped exhausts 65 rename_aside attempts and returns replac
     const State = struct {
         attempts: usize = 0,
         rename_err: anyerror,
+        expected_from: []const u8,
         first_to: [std.fs.max_path_bytes]u8 = undefined,
         first_to_len: usize = 0,
         last_to: [std.fs.max_path_bytes]u8 = undefined,
@@ -1063,9 +1064,9 @@ test "install removeDropped exhausts 65 rename_aside attempts and returns replac
             const state: *State = @ptrCast(@alignCast(raw));
             var expected_buf: [std.fs.max_path_bytes]u8 = undefined;
             const expected = if (state.attempts == 0)
-                try std.fmt.bufPrint(&expected_buf, "/prefix/libexec/metacodes/metacodes-formal-kernel.exe.4242.old", .{})
+                try std.fmt.bufPrint(&expected_buf, "{s}.4242.old", .{state.expected_from})
             else
-                try std.fmt.bufPrint(&expected_buf, "/prefix/libexec/metacodes/metacodes-formal-kernel.exe.4242.{d}.old", .{state.attempts});
+                try std.fmt.bufPrint(&expected_buf, "{s}.4242.{d}.old", .{ state.expected_from, state.attempts });
             if (!std.mem.eql(u8, expected, to)) state.unexpected_path = true;
             if (state.attempts == 0) {
                 @memcpy(state.first_to[0..to.len], to);
@@ -1079,11 +1080,17 @@ test "install removeDropped exhausts 65 rename_aside attempts and returns replac
     }.call;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dropped_rel = "libexec/metacodes/metacodes-formal-kernel.exe";
+    const prefix = if (is_windows) "C:\\prefix" else "/prefix";
+    const expected_from = try std.fs.path.join(arena, &.{ prefix, dropped_rel });
+    const expected_first = try std.fmt.allocPrint(arena, "{s}.4242.old", .{expected_from});
+    const expected_last = try std.fmt.allocPrint(arena, "{s}.4242.64.old", .{expected_from});
     const old: UnitManifest = .{
         .schema_version = 2,
         .name = "metacodes-cli",
         .release = .{ .version = "0.18.0" },
-        .files = &.{.{ .path = "libexec/metacodes/metacodes-formal-kernel.exe", .sha256 = "0" ** 64 }},
+        .files = &.{.{ .path = dropped_rel, .sha256 = "0" ** 64 }},
     };
     const new: UnitManifest = .{
         .schema_version = 2,
@@ -1099,10 +1106,10 @@ test "install removeDropped exhausts 65 rename_aside attempts and returns replac
         .{ .rename_err = error.AccessDenied, .expected_err = error.ReplaceRefused },
     };
     for (cases) |case| {
-        var state: State = .{ .rename_err = case.rename_err };
+        var state: State = .{ .rename_err = case.rename_err, .expected_from = expected_from };
         var log_buf: [256]u8 = undefined;
         var log_writer: std.Io.Writer.Discarding = .init(&log_buf);
-        try testing.expectError(case.expected_err, removeDroppedWithOps(arena_state.allocator(), testing.io, "/prefix", old, new, &log_writer.writer, .{
+        try testing.expectError(case.expected_err, removeDroppedWithOps(arena, testing.io, prefix, old, new, &log_writer.writer, .{
             .ctx = @ptrCast(&state),
             .allow_rename_aside = true,
             .pid = 4242,
@@ -1111,14 +1118,8 @@ test "install removeDropped exhausts 65 rename_aside attempts and returns replac
         }));
         try testing.expectEqual(@as(usize, 65), state.attempts);
         try testing.expect(!state.unexpected_path);
-        try testing.expectEqualStrings(
-            "/prefix/libexec/metacodes/metacodes-formal-kernel.exe.4242.old",
-            state.first_to[0..state.first_to_len],
-        );
-        try testing.expectEqualStrings(
-            "/prefix/libexec/metacodes/metacodes-formal-kernel.exe.4242.64.old",
-            state.last_to[0..state.last_to_len],
-        );
+        try testing.expectEqualStrings(expected_first, state.first_to[0..state.first_to_len]);
+        try testing.expectEqualStrings(expected_last, state.last_to[0..state.last_to_len]);
     }
 }
 
