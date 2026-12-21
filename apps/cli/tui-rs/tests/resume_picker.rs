@@ -110,10 +110,15 @@ fn bare_resume_opens_a_picker_with_title_time_and_model_on_each_row() {
     assert!(first.contains('❯'), "{first:?}");
     assert!(first.contains("5m ago"), "{first:?}");
     assert!(first.contains("m1"), "{first:?}");
+    assert!(!first.contains("1."), "{first:?}");
+    assert!(!first.contains(FIRST), "{first:?}");
     let second = row_with(&rows, "(no title)");
     assert!(!second.contains('❯'), "{second:?}");
     assert!(second.contains("3h ago"), "{second:?}");
     assert!(second.contains("model-two"), "{second:?}");
+    assert!(!second.contains("2."), "{second:?}");
+    assert!(!second.contains(SECOND), "{second:?}");
+    assert!(rows.iter().any(|r| r.contains("[All]")), "{rows:#?}");
     let column = |row: &str, needle: &str| row[..row.find(needle).unwrap()].chars().count();
     assert_eq!(
         column(first, "5m ago"),
@@ -129,7 +134,12 @@ fn bare_resume_opens_a_picker_with_title_time_and_model_on_each_row() {
         !screen(&d).contains("Recent sessions (most recent first)"),
         "{rows:#?}"
     );
-    assert_eq!(d.kernel.calls, vec![Call::ListSessions]);
+    assert_eq!(
+        d.kernel.calls,
+        vec![Call::ListSessionsQuery(
+            metacodes_tui::kernel::SessionListQuery::default()
+        )]
+    );
 }
 
 #[test]
@@ -159,7 +169,8 @@ fn arrows_move_the_selection_and_enter_resumes_the_selected_session() {
     assert_eq!(cells[0].0, CellKind::Banner);
     assert_eq!(cells[1].1, format!("question in {SECOND}"));
     assert_eq!(cells[2].1, "old answer");
-    assert_eq!(cells[3], (CellKind::User, format!("/resume {SECOND}")));
+    assert_eq!(cells[3], (CellKind::User, "/resume (no title)".to_string()));
+    assert!(!cells[3].1.contains(SECOND));
     assert_eq!(
         cells.last().unwrap(),
         &(
@@ -205,6 +216,7 @@ fn terminal_title_shares_the_picker_title_and_refreshes_only_when_needed() {
         model: "m1".into(),
         message_count: 4,
         last_modified_ns: 0,
+        ..Default::default()
     };
     let picker_title = sessions::title(&entry);
     let tab_title = sessions::session_title(&entry).unwrap();
@@ -375,7 +387,12 @@ fn enter_during_a_reply_holds_the_resume_until_the_reply_ends() {
         d.state
             .queued
             .iter()
-            .any(|q| q.text == format!("/resume {SECOND}")),
+            .any(|q| q.text == "/resume (no title)"),
+        "{:#?}",
+        d.state.queued
+    );
+    assert!(
+        !d.state.queued.iter().any(|q| q.text.contains(SECOND)),
         "{:#?}",
         d.state.queued
     );
@@ -385,13 +402,17 @@ fn enter_during_a_reply_holds_the_resume_until_the_reply_ends() {
 }
 
 #[test]
-fn resume_with_an_argument_loads_the_session_without_opening_the_picker() {
+fn resume_with_an_argument_opens_the_picker_prefilled_and_waits_for_enter() {
     let mut d = with_two_sessions("");
-    send(&mut d, "/resume bbbb");
-    assert_eq!(resumed(&d), vec![SECOND.to_string()]);
-    assert!(!screen(&d).contains(TITLE), "{}", screen(&d));
-    send(&mut d, "/resume 1");
-    assert_eq!(resumed(&d), vec![SECOND.to_string(), FIRST.to_string()]);
+    send(&mut d, "/resume fix");
+    assert!(resumed(&d).is_empty());
+    assert!(screen(&d).contains(TITLE), "{}", screen(&d));
+    assert_eq!(
+        d.state.resume_picker.as_ref().map(|p| p.query.as_str()),
+        Some("fix")
+    );
+    d.event(key(KeyCode::Enter));
+    assert_eq!(resumed(&d), vec![FIRST.to_string()]);
     assert!(!screen(&d).contains(TITLE), "{}", screen(&d));
 }
 
@@ -400,9 +421,240 @@ fn a_paste_while_the_picker_is_open_does_not_reach_the_prompt() {
     let mut d = with_two_sessions("");
     send(&mut d, "/resume");
     d.event(Event::Paste("hello".into()));
+    assert_eq!(
+        d.state.resume_picker.as_ref().map(|p| p.query.as_str()),
+        Some("hello")
+    );
+    assert_eq!(d.state.composer.text(), "");
     d.event(key(KeyCode::Esc));
+    assert!(d.state.resume_picker.is_some());
+    assert_eq!(
+        d.state.resume_picker.as_ref().map(|p| p.query.as_str()),
+        Some("")
+    );
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.resume_picker.is_none());
     assert_eq!(d.state.composer.text(), "");
     assert!(resumed(&d).is_empty());
+}
+
+#[test]
+fn picker_defaults_to_all_sources_and_delegates_tab_sort_and_search_to_engine() {
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [
+                {
+                    "session_id": FIRST,
+                    "display_label": "fix the build",
+                    "title": "fix the build",
+                    "creator_product": "metacodes",
+                    "model": "m1",
+                    "created_at_ms": 1000,
+                    "last_modified_ns": ns_ago(60),
+                    "message_count": 4,
+                    "byte_size": 4096
+                },
+                {
+                    "session_id": SECOND,
+                    "display_label": "desktop review",
+                    "title": "desktop review",
+                    "creator_product": "metawork",
+                    "model": "m2",
+                    "created_at_ms": 2000,
+                    "last_modified_ns": ns_ago(120),
+                    "message_count": 6,
+                    "byte_size": 8192
+                }
+            ]
+        })
+        .to_string(),
+    );
+    send(&mut d, "/resume");
+    let rows = d.rows();
+    assert!(rows.iter().any(|r| r.contains("[All]")), "{rows:#?}");
+    assert!(
+        rows.iter().any(|r| r.contains("fix the build")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.contains("desktop review")),
+        "{rows:#?}"
+    );
+    assert!(rows.iter().any(|r| r.contains("metacodes")), "{rows:#?}");
+    assert!(rows.iter().any(|r| r.contains("metawork")), "{rows:#?}");
+    assert!(!screen(&d).contains(FIRST));
+    assert!(!screen(&d).contains(SECOND));
+
+    d.event(key(KeyCode::Tab));
+    let rows = d.rows();
+    assert!(rows.iter().any(|r| r.contains("[metacodes]")), "{rows:#?}");
+    assert!(
+        rows.iter().any(|r| r.contains("fix the build")),
+        "{rows:#?}"
+    );
+    assert!(
+        !rows.iter().any(|r| r.contains("desktop review")),
+        "{rows:#?}"
+    );
+
+    d.event(key(KeyCode::Tab));
+    let rows = d.rows();
+    assert!(rows.iter().any(|r| r.contains("[metawork]")), "{rows:#?}");
+    assert!(
+        !rows.iter().any(|r| r.contains("fix the build")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.contains("desktop review")),
+        "{rows:#?}"
+    );
+
+    d.event(key(KeyCode::Tab));
+    assert!(d.rows().iter().any(|r| r.contains("[All]")));
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(
+        d.kernel.calls.iter().any(|c| matches!(
+            c,
+            Call::ListSessionsQuery(q) if q.sort == "created_desc"
+        )),
+        "{:#?}",
+        d.kernel.calls
+    );
+    let rows = d.rows();
+    assert!(
+        rows.iter().any(|r| r.contains("sort: created")),
+        "{rows:#?}"
+    );
+    assert!(row_with(&rows, "desktop review").contains('❯'), "{rows:#?}");
+}
+
+#[test]
+fn ctrl_r_renames_active_and_inactive_sessions_and_shows_busy_and_validation_hints() {
+    let mut d = with_two_sessions("");
+    d.kernel.resume_id = Some(FIRST.into());
+    d.state.auto_title_pending = true;
+    send(&mut d, "/resume");
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(
+        d.state
+            .resume_picker
+            .as_ref()
+            .and_then(|p| p.renaming.as_ref())
+            .is_some()
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    d.event(Event::Paste("a".repeat(260)));
+    assert!(
+        screen(&d).contains("256 bytes"),
+        "expected instant length hint:\n{}",
+        screen(&d)
+    );
+    d.event(key(KeyCode::Enter));
+    assert!(
+        !d.kernel
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::RenameSession { .. }))
+    );
+
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.resume_picker.is_some());
+    assert!(
+        d.state
+            .resume_picker
+            .as_ref()
+            .and_then(|p| p.renaming.as_ref())
+            .is_none()
+    );
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    d.event(Event::Paste("排查超时".into()));
+    d.kernel.rename_error = Some("Busy: Session has an active run".into());
+    d.event(key(KeyCode::Enter));
+    assert!(
+        screen(&d).contains("Cannot rename active session while a run or compact is in progress."),
+        "{}",
+        screen(&d)
+    );
+
+    d.kernel.rename_error = None;
+    d.event(key(KeyCode::Enter));
+    assert!(
+        d.kernel.calls.iter().any(|c| matches!(
+            c,
+            Call::RenameSession {
+                session_id,
+                custom_title
+            } if session_id == FIRST && custom_title == "排查超时"
+        )),
+        "{:#?}",
+        d.kernel.calls
+    );
+    assert_eq!(d.state.session_title.as_deref(), Some("排查超时"));
+    assert!(!d.state.auto_title_pending);
+    assert!(screen(&d).contains("排查超时"), "{}", screen(&d));
+}
+
+#[test]
+fn idle_poll_events_refreshes_session_title_and_stops_when_settled_or_expired() {
+    use metacodes_tui::kernel::CoreEvent;
+    use metacodes_tui::kernel::event::SessionTitleUpdated;
+    use metacodes_tui::term::title;
+
+    let mut d = driver("await-input\nassistant done\nend\n");
+    assert!(!d.state.auto_title_pending);
+    d.event(Event::Tick);
+    assert_eq!(d.kernel.poll_events_calls, 0);
+
+    send(&mut d, "fix timeout");
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    assert!(d.state.auto_title_pending);
+
+    d.kernel
+        .pending_poll_events
+        .push_back(CoreEvent::SessionTitleUpdated(SessionTitleUpdated {
+            session_id: FIRST.into(),
+            title: "\u{1b}]0;evil\u{7}排查 Windows 超时".into(),
+            display_label: "排查 Windows 超时".into(),
+            title_source: "auto".into(),
+        }));
+    d.event(Event::Tick);
+    assert_eq!(d.kernel.poll_events_calls, 1);
+    assert_eq!(d.state.session_title.as_deref(), Some("排查 Windows 超时"));
+    assert!(!d.state.auto_title_pending);
+    assert_eq!(
+        title::osc_sequence(&title::compose_for_sanitized(
+            "project",
+            d.state.session_title.as_deref(),
+            title::Phase::Idle,
+        ))
+        .as_deref(),
+        Some("\x1b]0;排查 Windows 超时 · metacodes\x07")
+    );
+
+    d.event(Event::Tick);
+    assert_eq!(d.kernel.poll_events_calls, 1);
 }
 
 #[test]

@@ -396,8 +396,8 @@ fn resume_loads_a_session_by_number_or_prefix() {
     let mut d = driver("");
     d.kernel.sessions_json = Some(
         r#"{"project_dir":"/p","sessions":[
-            {"session_id":"aaaa00000000000000000001","title":"fix the build","model":"m1","last_modified_ns":2,"message_count":4},
-            {"session_id":"bbbb00000000000000000002","title":"","model":"m2","last_modified_ns":1,"message_count":2}]}"#
+            {"session_id":"aaaa00000000000000000001","display_label":"fix the build","title":"fix the build","model":"m1","last_modified_ns":2,"message_count":4},
+            {"session_id":"bbbb00000000000000000002","display_label":"deploy fix","title":"deploy fix","model":"m2","last_modified_ns":1,"message_count":2}]}"#
             .into(),
     );
     d.kernel.saved_sessions.insert(
@@ -408,9 +408,20 @@ fn resume_loads_a_session_by_number_or_prefix() {
         ],
     );
     send(&mut d, "/resume zzz");
-    assert_eq!(last(&d).1, "No session matching 'zzz'");
+    assert!(d.state.resume_picker.is_some());
+    assert!(screen(&d).contains("no session matches the filter"));
+    assert!(!d.kernel.calls.iter().any(|c| matches!(c, Call::Resume(_))));
+    d.event(key(KeyCode::Enter));
+    assert!(!d.kernel.calls.iter().any(|c| matches!(c, Call::Resume(_))));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
 
-    send(&mut d, "/resume bbbb");
+    send(&mut d, "/resume deploy");
+    assert!(d.state.resume_picker.is_some());
+    assert!(!d.kernel.calls.iter().any(|c| matches!(c, Call::Resume(_))));
+    d.event(key(KeyCode::Enter));
     assert!(
         d.kernel
             .calls
@@ -420,7 +431,8 @@ fn resume_loads_a_session_by_number_or_prefix() {
     assert_eq!(cells[0].kind, CellKind::Banner);
     assert_eq!(cells[1].text, "old question");
     assert_eq!(cells[2].text, "old answer");
-    assert_eq!(cells[3].text, "/resume bbbb");
+    assert_eq!(cells[3].text, "/resume deploy fix");
+    assert!(!cells[3].text.contains("bbbb00000000000000000002"));
     assert_eq!(
         last(&d).1,
         "Resumed session (2 messages). Continue by sending a message."
@@ -428,9 +440,16 @@ fn resume_loads_a_session_by_number_or_prefix() {
     assert!(!screen(&d).contains("Resume a session"));
 
     send(&mut d, "/resume 9");
-    assert_eq!(last(&d).1, "No session matching '9'");
+    assert!(d.state.resume_picker.is_some());
+    assert!(screen(&d).contains("no session matches the filter"));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
     d.kernel.saved_sessions.clear();
-    send(&mut d, "/resume 1");
+    send(&mut d, "/resume fix the build");
+    assert!(d.state.resume_picker.is_some());
+    d.event(key(KeyCode::Enter));
     assert_eq!(
         last(&d).1,
         "load failed: InvalidArgument (session state unchanged)"
@@ -438,7 +457,7 @@ fn resume_loads_a_session_by_number_or_prefix() {
 }
 
 const ONE_SAVED_SESSION: &str = r#"{"project_dir":"/p","sessions":[
-    {"session_id":"aaaa00000000000000000001","title":"fix the build","model":"m1","last_modified_ns":2,"message_count":2}]}"#;
+    {"session_id":"aaaa00000000000000000001","display_label":"fix the build","title":"fix the build","model":"m1","last_modified_ns":2,"message_count":2}]}"#;
 
 #[test]
 fn a_refused_resume_leaves_the_conversation_on_screen_with_the_reason_under_it() {
@@ -458,14 +477,16 @@ fn a_refused_resume_leaves_the_conversation_on_screen_with_the_reason_under_it()
             .collect()
     };
     let mut expected = shown(&d);
-    send(&mut d, "/resume aaaa");
+    send(&mut d, "/resume fix the build");
+    assert!(d.state.resume_picker.is_some());
+    d.event(key(KeyCode::Enter));
 
     assert!(
         d.kernel
             .calls
             .contains(&Call::Resume("aaaa00000000000000000001".into()))
     );
-    expected.push((CellKind::User, "/resume aaaa".into()));
+    expected.push((CellKind::User, "/resume fix the build".into()));
     expected.push((
         CellKind::CommandResult,
         "load failed: InvalidArgument (session state unchanged)".into(),
@@ -483,7 +504,7 @@ fn a_refused_resume_leaves_the_conversation_on_screen_with_the_reason_under_it()
     };
     let asked = row("pineapple");
     let answered = row("记住了");
-    let command = row("/resume aaaa");
+    let command = row("/resume fix the build");
     let reason = row("load failed: InvalidArgument (session state unchanged)");
     assert!(
         asked < answered && answered < command && command < reason,
@@ -494,6 +515,7 @@ fn a_refused_resume_leaves_the_conversation_on_screen_with_the_reason_under_it()
 #[test]
 fn only_an_accepted_resume_erases_the_terminal() {
     use metacodes_tui::app::UiState;
+    use metacodes_tui::app::dispatch;
     use metacodes_tui::app::run::Pending;
     use metacodes_tui::app::run::apply_all;
     use metacodes_tui::kernel::Kernel;
@@ -521,7 +543,10 @@ fn only_an_accepted_resume_erases_the_terminal() {
         state.push_banner();
         state.echo_user("pineapple");
         let mut pending = Pending::default();
-        let fx = metacodes_tui::app::submit(&mut state, "/resume 1".into());
+        let fx = metacodes_tui::app::submit(&mut state, "/resume fix the build".into());
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert!(state.resume_picker.is_some());
+        let fx = dispatch(&mut state, key(KeyCode::Enter), std::time::Instant::now());
         apply_all(&mut state, fx, &mut kernel, &mut pending);
         assert_eq!(pending.clear, accepted, "accepted={accepted}");
         assert!(pending.dirty, "accepted={accepted}");
@@ -591,7 +616,8 @@ fn successful_resume_silently_refreshes_goal_status() {
         .insert("bbbb00000000000000000002".into(), None);
 
     d.state.goal_status = Some("paused".into());
-    send(&mut d, "/resume aaaa");
+    send(&mut d, "/resume with goal");
+    d.event(key(KeyCode::Enter));
 
     let resume_pos = d
         .kernel
@@ -615,7 +641,8 @@ fn successful_resume_silently_refreshes_goal_status() {
         )
     );
 
-    send(&mut d, "/resume bbbb");
+    send(&mut d, "/resume no goal");
+    d.event(key(KeyCode::Enter));
     assert_eq!(d.state.goal_status, None);
     assert_eq!(
         last(&d),
@@ -626,7 +653,8 @@ fn successful_resume_silently_refreshes_goal_status() {
     );
 
     d.kernel.refuse_goal = Some("Busy".into());
-    send(&mut d, "/resume aaaa");
+    send(&mut d, "/resume with goal");
+    d.event(key(KeyCode::Enter));
     assert_eq!(d.state.goal_status, None);
     assert_eq!(
         last(&d),
@@ -665,7 +693,7 @@ fn stale_goal_refresh_reply_after_clear_or_session_change_is_ignored() {
     );
     let mut state = UiState::new(kernel.session_info(), 100, 30);
     let msgs = vec![saved("user", "q"), saved("assistant", "a")];
-    let fx = sessions::resumed(&mut state, "/resume 1", &msgs);
+    let fx = sessions::resumed(&mut state, "/resume first session", &msgs);
     let stale_ask = fx
         .into_iter()
         .find_map(|e| match e {
@@ -692,7 +720,7 @@ fn stale_goal_refresh_reply_after_clear_or_session_change_is_ignored() {
     assert_eq!(state.goal_status, None);
     assert_eq!(state.transcript.cells().len(), cells_after_clear);
 
-    let fx2 = sessions::resumed(&mut state, "/resume 2", &msgs);
+    let fx2 = sessions::resumed(&mut state, "/resume second session", &msgs);
     let current_ask = fx2
         .into_iter()
         .find_map(|e| match e {
@@ -1079,7 +1107,8 @@ fn clear_and_resume_reset_usage_tasks_and_agents() {
     d.kernel.sessions_json =
         Some(r#"{"project_dir":"/p","sessions":[{"session_id":"s-1","title":"earlier"}]}"#.into());
     d.kernel.saved_sessions.insert("s-1".into(), Vec::new());
-    send(&mut d, "/resume 1");
+    send(&mut d, "/resume earlier");
+    d.event(key(KeyCode::Enter));
     assert_eq!(
         d.state.usage,
         metacodes_tui::kernel::event::Usage::default()
@@ -1386,6 +1415,7 @@ fn slash_resume_replays_shell_records_and_thinking_then_reports_the_count() {
         .saved_sessions
         .insert("aaaa00000000000000000001".into(), resumed_conversation());
     send(&mut d, "/resume aaaa00000000000000000001");
+    d.event(key(KeyCode::Enter));
     let cells = kinds_and_texts(d.state.transcript.cells());
     let first_prompt = cells
         .iter()
@@ -1399,10 +1429,7 @@ fn slash_resume_replays_shell_records_and_thinking_then_reports_the_count() {
             (CellKind::CommandResult, "SHELL_IN_SESSION".to_string()),
             (CellKind::Thinking, "✻ Thought".to_string()),
             (CellKind::Assistant, "Final **answer** here.".to_string()),
-            (
-                CellKind::User,
-                "/resume aaaa00000000000000000001".to_string()
-            ),
+            (CellKind::User, "/resume demo".to_string()),
             (
                 CellKind::CommandResult,
                 "Resumed session (3 messages). Continue by sending a message.".to_string()
@@ -1440,6 +1467,7 @@ fn replayed_shell_output_has_its_control_sequences_replaced() {
         )],
     );
     send(&mut d, "/resume aaaa00000000000000000001");
+    d.event(key(KeyCode::Enter));
     let cells = kinds_and_texts(d.state.transcript.cells());
     let first = cells
         .iter()
@@ -1500,6 +1528,7 @@ fn a_user_message_that_starts_like_a_shell_record_replays_as_typed() {
         typed.iter().map(|t| saved("user", t)).collect(),
     );
     send(&mut d, "/resume aaaa00000000000000000001");
+    d.event(key(KeyCode::Enter));
     let users: Vec<String> = d
         .state
         .transcript
@@ -1509,7 +1538,7 @@ fn a_user_message_that_starts_like_a_shell_record_replays_as_typed() {
         .map(|c| c.text.clone())
         .collect();
     let mut expected: Vec<String> = typed.iter().map(|t| t.to_string()).collect();
-    expected.push("/resume aaaa00000000000000000001".into());
+    expected.push("/resume demo".into());
     assert_eq!(users, expected);
     assert!(
         !d.state
@@ -1590,6 +1619,7 @@ fn interrupted_and_backgrounded_shell_records_replay_as_shell_runs() {
         ],
     );
     send(&mut d, "/resume aaaa00000000000000000001");
+    d.event(key(KeyCode::Enter));
     let cells = kinds_and_texts(d.state.transcript.cells());
     let first = cells
         .iter()

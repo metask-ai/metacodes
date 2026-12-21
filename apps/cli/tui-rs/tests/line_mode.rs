@@ -496,19 +496,25 @@ fn resume_without_a_terminal_lists_sessions_with_their_age_instead_of_a_picker()
         "{out}"
     );
     assert!(
-        out.contains("1) aaaa00000000000000000001  fix the build  (4 msgs, model=m1, 5m ago)"),
+        out.contains("  fix the build  (4 msgs, metacodes, model=m1, 5m ago)"),
         "{out}"
     );
     assert!(!out.contains("[2J"), "{out:?}");
     assert!(!out.contains('\u{FFFD}'), "{out:?}");
     assert!(
-        out.contains("2) bbbb00000000000000000002  (no title)  (2 msgs, model=m2, 3h ago)"),
+        out.contains("  (no title)  (2 msgs, metacodes, model=m2, 3h ago)"),
         "{out}"
     );
+    assert!(!out.contains("1) "), "{out}");
+    assert!(!out.contains("2) "), "{out}");
+    assert!(!out.contains("aaaa00000000000000000001"), "{out}");
+    assert!(!out.contains("bbbb00000000000000000002"), "{out}");
     assert!(
-        out.contains("Use /resume <id> (or /resume <N>) to load a session."),
+        out.contains(metacodes_tui::app::sessions::LINE_MODE_HINT),
         "{out}"
     );
+    assert!(!out.contains("<id>"), "{out}");
+    assert!(!out.contains("<N>"), "{out}");
     assert!(!out.contains("Resume a session"), "{out}");
     assert!(!out.contains('\u{1b}'), "{out:?}");
     assert!(

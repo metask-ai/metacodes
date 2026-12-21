@@ -16,9 +16,15 @@ pub enum Ask {
     Retry,
     Compact,
     Sessions(String),
+    SessionsQuery(crate::kernel::SessionListQuery),
+    RenameSession {
+        session_id: String,
+        custom_title: String,
+    },
     Resume {
         id: String,
         line: String,
+        title: Option<String>,
     },
     Goal(GoalCall),
     GoalRun(u32),
@@ -59,8 +65,20 @@ impl Ask {
             Ask::Viewer => Call::Conversation,
             Ask::Retry => Call::Retry,
             Ask::Compact => Call::Compact,
-            Ask::Sessions(_) | Ask::SessionTitle { .. } => Call::ListSessions,
+            Ask::Sessions(query) => Call::ListSessionsQuery(crate::kernel::SessionListQuery {
+                query: query.trim().to_string(),
+                ..Default::default()
+            }),
+            Ask::SessionsQuery(query) => Call::ListSessionsQuery(query.clone()),
+            Ask::RenameSession {
+                session_id,
+                custom_title,
+            } => Call::RenameSession {
+                session_id: session_id.clone(),
+                custom_title: custom_title.clone(),
+            },
             Ask::Resume { id, .. } => Call::Resume(id.clone()),
+            Ask::SessionTitle { .. } => Call::ListSessions,
             Ask::Goal(goal) => Call::Goal(goal.clone()),
             Ask::GoalRun(_) => Call::Goal(GoalCall::Get),
             Ask::GoalContinue => Call::GoalContinue,
@@ -91,6 +109,26 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
     if let Ask::SessionTitle { epoch, id } = ask {
         let title = super::sessions::current_title(kernel, id.as_deref());
         return Event::SessionTitle { epoch, title };
+    }
+    if let Ask::RenameSession {
+        session_id,
+        custom_title,
+    } = ask
+    {
+        let active_match = kernel.resume_id().as_deref() == Some(session_id.as_str());
+        let result = kernel
+            .call(&Call::RenameSession {
+                session_id,
+                custom_title,
+            })
+            .map(|reply| match reply {
+                Reply::Json(json) => json,
+                _ => String::new(),
+            });
+        return Event::SessionRenamed {
+            active_match,
+            result,
+        };
     }
     if let Ask::Mode(Some(mode)) = &ask {
         let result = kernel
@@ -431,13 +469,27 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 &format!("listSessions failed: {err}"),
             ),
         },
-        Ask::Resume { id, line } => match outcome {
+        Ask::SessionsQuery(q) => match outcome {
+            Ok(Reply::Json(json)) => super::sessions::listed(state, &q.query, &json),
+            Ok(_) => Vec::new(),
+            Err(err) => result(
+                state,
+                CellKind::CommandResult,
+                &format!("listSessions failed: {err}"),
+            ),
+        },
+        Ask::RenameSession { .. } => Vec::new(),
+        Ask::Resume { id, line, title } => match outcome {
             Ok(Reply::Messages(messages)) => {
                 let mut fx = super::sessions::resumed(state, &line, &messages);
-                fx.push(Effect::Kernel(Ask::SessionTitle {
-                    epoch: state.session_epoch,
-                    id: Some(id),
-                }));
+                if title.is_some() {
+                    state.session_title = title;
+                } else {
+                    fx.push(Effect::Kernel(Ask::SessionTitle {
+                        epoch: state.session_epoch,
+                        id: Some(id),
+                    }));
+                }
                 fx
             }
             Ok(_) => Vec::new(),

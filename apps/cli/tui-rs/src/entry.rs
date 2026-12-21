@@ -22,7 +22,7 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILURE: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 
-const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--temperature <n>] [--top-p <n>] [--max-tokens <n>] [--openai-protocol chat_completions|responses] [--auth-precedence api-key-first|oauth-first] [--permission <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--sessions-dir <dir>] [--resume <session id>] [--stall-gate | --stall-gate-observe | --no-stall-gate] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
+const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--temperature <n>] [--top-p <n>] [--max-tokens <n>] [--openai-protocol chat_completions|responses] [--auth-precedence api-key-first|oauth-first] [--permission <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--sessions-dir <dir>] [--resume [<title>]] [--stall-gate | --stall-gate-observe | --no-stall-gate] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
        metacodes-tui --version
        metacodes-tui (--demo | --fake-script <file>) [--pace manual|instant|auto:<ms>] [--state-dir <dir>]";
 
@@ -58,6 +58,19 @@ pub struct LaunchHandoff {
     pub recovered: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeArg {
+    Latest,
+    Query(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedResume {
+    pub resume: Option<ResumeArg>,
+    pub model: Option<String>,
+    pub demo: bool,
+}
+
 #[derive(Default)]
 struct Args {
     demo: bool,
@@ -70,7 +83,7 @@ struct Args {
     state_dir: Option<String>,
     sessions_dir: Option<String>,
     permission_mode: Option<String>,
-    resume: Option<String>,
+    resume: Option<ResumeArg>,
     permissions: CliPermissions,
     add_dirs: Vec<String>,
     request: RequestOverrides,
@@ -123,7 +136,7 @@ fn parse(argv: Vec<String>) -> Parsed {
         probe_kitty: true,
         ..Args::default()
     };
-    let mut args = argv.into_iter();
+    let mut args = argv.into_iter().peekable();
     while let Some(arg) = args.next() {
         match a.preview.apply_arg(&arg) {
             Ok(true) => continue,
@@ -146,6 +159,13 @@ fn parse(argv: Vec<String>) -> Parsed {
                 return Parsed::Refused("empty value for --sessions-dir".into());
             }
             a.sessions_dir = Some(value.to_string());
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--resume=") {
+            if value.is_empty() {
+                return Parsed::Refused("empty value for --resume".into());
+            }
+            a.resume = Some(ResumeArg::Query(value.to_string()));
             continue;
         }
         let missing = || Parsed::Refused(format!("missing value for {arg}"));
@@ -280,14 +300,35 @@ fn parse(argv: Vec<String>) -> Parsed {
                 Some(v) => a.sessions_dir = Some(v),
                 None => return missing(),
             },
-            "--resume" => match args.next() {
-                Some(v) if !v.is_empty() && !v.starts_with('-') => a.resume = Some(v),
-                _ => return Parsed::Refused("missing session id for --resume".into()),
+            "--resume" => match args.peek().map(String::as_str) {
+                None => a.resume = Some(ResumeArg::Latest),
+                Some("") => {
+                    let _ = args.next();
+                    return Parsed::Refused("empty value for --resume".into());
+                }
+                Some(next) if next.starts_with('-') => a.resume = Some(ResumeArg::Latest),
+                Some(_) => {
+                    if let Some(value) = args.next() {
+                        a.resume = Some(ResumeArg::Query(value));
+                    }
+                }
             },
             other => return Parsed::Refused(format!("unknown flag '{other}'")),
         }
     }
     Parsed::Run(Box::new(a))
+}
+
+pub fn parse_resume_summary(argv: Vec<String>) -> Result<ParsedResume, String> {
+    match parse(argv) {
+        Parsed::Run(args) => Ok(ParsedResume {
+            resume: args.resume,
+            model: args.flags.model,
+            demo: args.demo,
+        }),
+        Parsed::Help => Err("help".into()),
+        Parsed::Refused(why) => Err(why),
+    }
 }
 
 fn parse_os(argv: Vec<OsString>) -> Parsed {
@@ -414,7 +455,9 @@ fn run_fake(args: Args, handoff: LaunchHandoff) -> i32 {
             if let Some(wait) = script.startup {
                 std::thread::sleep(wait);
             }
-            Ok(FakeKernel::new(script, pace, sink))
+            let mut kernel = FakeKernel::new(script, pace, sink);
+            kernel.open_resume_picker = matches!(args.resume, Some(ResumeArg::Latest));
+            Ok(kernel)
         },
     ) {
         Ok(()) => EXIT_OK,
@@ -518,7 +561,22 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     config.bypass_disabled = places.bypass_disabled();
     config.auto_disabled = places.auto_disabled();
     config.startup_notices = startup.notices;
-    config.resume_session_id = args.resume;
+    let interactive_tty = crate::app::lines::draws_tui(
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        std::env::var("TERM").ok().as_deref(),
+    );
+    match args.resume {
+        Some(ResumeArg::Latest) if interactive_tty => {
+            config.open_resume_picker = true;
+        }
+        Some(ResumeArg::Latest) => {
+            config.resume_latest = true;
+        }
+        Some(ResumeArg::Query(query)) => {
+            config.resume_session_id = Some(query);
+        }
+        None => {}
+    }
     config.stall_gate = args.stall_gate;
     config.additional_dirs = add_dirs.clone();
     config.request_overrides = args.request;
@@ -557,10 +615,14 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
             recovered: handoff.recovered,
         },
         |sink| {
-            RealKernel::start(config, sink).map_err(|e| {
+            let kernel = RealKernel::start(config, sink).map_err(|e| {
                 refused.set(true);
                 e.detail.clone()
-            })
+            })?;
+            if let Some(label) = kernel.resumed_latest_label() {
+                write_stderr(&format!("Resuming: {label}\n"));
+            }
+            Ok(kernel)
         },
     );
     match result {

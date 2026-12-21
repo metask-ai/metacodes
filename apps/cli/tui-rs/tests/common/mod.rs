@@ -965,6 +965,9 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::PollEvents => {
+                    let _ = self.kernel.poll_events();
+                }
                 Effect::KernelAdvance => {
                     self.kernel.debug_advance();
                 }

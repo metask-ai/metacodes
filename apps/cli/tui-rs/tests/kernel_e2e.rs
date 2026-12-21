@@ -150,8 +150,18 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
         "{main_screen}"
     );
     assert!(
-        main_screen.contains("metacodes --state-dir ") && main_screen.contains(" --resume "),
+        main_screen.contains("metacodes --state-dir ") && main_screen.contains(" --resume 'hi'"),
         "{main_screen}"
+    );
+    let hint_line = main_screen
+        .lines()
+        .find(|line| line.contains("--resume"))
+        .expect("resume hint line");
+    assert!(
+        !hint_line
+            .split_whitespace()
+            .any(|tok| tok.len() == 24 && tok.bytes().all(|b| b.is_ascii_hexdigit())),
+        "resume hint must not expose 24-hex session id: {hint_line}"
     );
     assert_eq!(provider.bodies().len(), 3);
 }
@@ -1019,6 +1029,18 @@ fn signalled_mid_run(
         signal != libc::SIGHUP,
         "{screen}"
     );
+    if signal != libc::SIGHUP {
+        let hint_line = screen
+            .lines()
+            .find(|line| line.contains("--resume"))
+            .expect("resume hint line");
+        assert!(
+            !hint_line
+                .split_whitespace()
+                .any(|tok| tok.len() == 24 && tok.bytes().all(|b| b.is_ascii_hexdigit())),
+            "resume hint must not expose 24-hex session id: {hint_line}"
+        );
+    }
     let events = journal_kinds(&session);
     let kinds: Vec<String> = events.iter().map(kind).collect();
     assert_eq!(

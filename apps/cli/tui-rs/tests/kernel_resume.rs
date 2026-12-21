@@ -132,10 +132,28 @@ fn a_session_id_prefix_resumes_the_stored_session_and_an_unknown_one_stops_the_s
         inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
         drop(first);
 
-        let (sink, mut inbox) = kernel_support::channel_sink();
+        let (sink, _inbox) = kernel_support::channel_sink();
         let mut cfg = kernel_support::config(&sandbox, &provider);
         cfg.resume_session_id = Some(SESSION_ID[..8].into());
-        let mut second = RealKernel::start(cfg, sink).expect("resume by prefix");
+        let prefix_err = match RealKernel::start(cfg, sink) {
+            Ok(_) => panic!("a short session id prefix must not resume"),
+            Err(err) => err,
+        };
+        assert!(
+            prefix_err.detail.contains("no session matching"),
+            "{}",
+            prefix_err.detail
+        );
+        assert!(
+            !prefix_err.detail.contains(SESSION_ID),
+            "{}",
+            prefix_err.detail
+        );
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.resume_session_id = Some(SESSION_ID.into());
+        let mut second = RealKernel::start(cfg, sink).expect("resume by full id");
         assert_eq!(second.session_id().as_deref(), Some(SESSION_ID));
         second.run_input("second question").expect("run");
         let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
@@ -152,16 +170,24 @@ fn a_session_id_prefix_resumes_the_stored_session_and_an_unknown_one_stops_the_s
 
         let (sink, _inbox) = kernel_support::channel_sink();
         let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.resume_session_id = Some("first question".into());
+        let third = RealKernel::start(cfg, sink).expect("resume by exact title");
+        assert_eq!(third.session_id().as_deref(), Some(SESSION_ID));
+        drop(third);
+
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
         cfg.resume_session_id = Some("ffff".into());
-        let workspace = cfg.workspace_root.display().to_string();
         let err = match RealKernel::start(cfg, sink) {
-            Ok(_) => panic!("an unknown prefix started a session"),
+            Ok(_) => panic!("an unknown query started a session"),
             Err(err) => err,
         };
-        assert_eq!(
-            err.detail,
-            format!("no session matching 'ffff' in {workspace} (/resume lists them)")
+        assert!(
+            err.detail.contains("no session matching 'ffff'"),
+            "{}",
+            err.detail
         );
+        assert!(!err.detail.contains(SESSION_ID), "{}", err.detail);
     });
 }
 
@@ -227,6 +253,16 @@ fn slash_resume_after_clear_restores_persisted_goal_and_respects_clear() {
 
         let fx = metacodes_tui::app::submit(&mut state, format!("/resume {SESSION_ID}"));
         apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert!(state.resume_picker.is_some());
+        let fx = metacodes_tui::app::dispatch(
+            &mut state,
+            metacodes_tui::app::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            std::time::Instant::now(),
+        );
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
         assert_eq!(state.goal_status.as_deref(), Some("active"));
         let Reply::Json(resumed_json) = kernel.call(&Call::Goal(GoalCall::Get)).expect("get")
         else {
@@ -249,6 +285,16 @@ fn slash_resume_after_clear_restores_persisted_goal_and_respects_clear() {
         let fx = metacodes_tui::app::submit(&mut state, "/clear".into());
         apply_all(&mut state, fx, &mut kernel, &mut pending);
         let fx = metacodes_tui::app::submit(&mut state, format!("/resume {SESSION_ID}"));
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert!(state.resume_picker.is_some());
+        let fx = metacodes_tui::app::dispatch(
+            &mut state,
+            metacodes_tui::app::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            std::time::Instant::now(),
+        );
         apply_all(&mut state, fx, &mut kernel, &mut pending);
         assert_eq!(state.goal_status, None);
         let Reply::Json(after_clear_json) = kernel.call(&Call::Goal(GoalCall::Get)).expect("get")
@@ -547,6 +593,16 @@ fn empty_or_corrupt_goal_json_does_not_fail_resume() {
             std::fs::write(&goal_path, bad).expect("rewrite bad goal.json");
             let fx = metacodes_tui::app::submit(&mut state, format!("/resume {SESSION_ID}"));
             apply_all(&mut state, fx, &mut resumed, &mut pending);
+            assert!(state.resume_picker.is_some());
+            let fx = metacodes_tui::app::dispatch(
+                &mut state,
+                metacodes_tui::app::Event::Key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Enter,
+                    crossterm::event::KeyModifiers::NONE,
+                )),
+                std::time::Instant::now(),
+            );
+            apply_all(&mut state, fx, &mut resumed, &mut pending);
             assert_eq!(state.goal_status, None, "slash resume bad={bad:?}");
             let last = state.transcript.cells().last().expect("resumed cell");
             assert_eq!(
@@ -796,9 +852,21 @@ fn resumed_session_replays_shell_records_and_thinking_summaries_cleanly() {
         apply_all(&mut state, fx, &mut second, &mut pending);
         let fx = metacodes_tui::app::submit(&mut state, format!("/resume {SESSION_ID}"));
         apply_all(&mut state, fx, &mut second, &mut pending);
+        let picker = state.resume_picker.as_ref().expect("resume picker open");
+        let label = metacodes_tui::app::sessions::title(&picker.sessions[0]);
+        assert!(!label.contains(SESSION_ID), "{label}");
+        let fx = metacodes_tui::app::dispatch(
+            &mut state,
+            metacodes_tui::app::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            std::time::Instant::now(),
+        );
+        apply_all(&mut state, fx, &mut second, &mut pending);
         let mut expected = expected;
         expected.pop();
-        expected.push((CellKind::User, format!("/resume {SESSION_ID}")));
+        expected.push((CellKind::User, format!("/resume {label}")));
         expected.push((CellKind::CommandResult, summary));
         assert_eq!(replayed(state.transcript.cells()), expected);
     });
@@ -899,5 +967,77 @@ fn resumed_shell_records_replay_as_they_ran_live_whatever_their_output() {
                 "{text:?}"
             );
         }
+    });
+}
+
+#[test]
+fn real_kernel_sets_writer_product_delegates_rename_and_resolves_id_free_hint() {
+    use metacodes_tui::app::sessions;
+    use metacodes_tui::kernel::Reply;
+    use metacodes_tui::kernel::SessionListQuery;
+
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![
+            Step::Text("first answer".into()),
+            Step::Text("second answer".into()),
+        ]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        kernel.run_input("initial task").expect("run 1");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let first_id = kernel.session_id().expect("first id");
+
+        kernel.new_session().expect("new session");
+        kernel.run_input("second task").expect("run 2");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let second_id = kernel.session_id().expect("second id");
+
+        let Reply::Json(list_json) = kernel
+            .call(&Call::ListSessionsQuery(SessionListQuery::default()))
+            .expect("list")
+        else {
+            panic!("expected list json");
+        };
+        let list = sessions::parse(&list_json).expect("parse");
+        assert_eq!(list.len(), 2, "{list_json}");
+        for entry in &list {
+            assert_eq!(entry.writer_product, "metacodes", "{entry:?}");
+            assert_eq!(entry.effective_source(), "metacodes", "{entry:?}");
+        }
+
+        let Reply::Json(active_renamed) = kernel
+            .call(&Call::RenameSession {
+                session_id: second_id.clone(),
+                custom_title: "活跃重命名".into(),
+            })
+            .expect("active rename")
+        else {
+            panic!("expected rename json");
+        };
+        let active_val: serde_json::Value =
+            serde_json::from_str(&active_renamed).expect("parse rename");
+        assert_eq!(active_val["title"].as_str(), Some("活跃重命名"));
+        assert_eq!(active_val["title_source"].as_str(), Some("user"));
+
+        let Reply::Json(inactive_renamed) = kernel
+            .call(&Call::RenameSession {
+                session_id: first_id.clone(),
+                custom_title: "历史重命名".into(),
+            })
+            .expect("inactive rename")
+        else {
+            panic!("expected rename json");
+        };
+        let inactive_val: serde_json::Value =
+            serde_json::from_str(&inactive_renamed).expect("parse rename");
+        assert_eq!(inactive_val["title"].as_str(), Some("历史重命名"));
+
+        let hint = kernel.resume_hint_target().expect("hint target");
+        assert_eq!(hint, "活跃重命名");
+        assert!(!hint.contains(&second_id));
+
+        kernel.poll_events().expect("poll_events");
     });
 }

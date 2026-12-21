@@ -270,6 +270,8 @@ where
             }
             if state.is_generating() {
                 timeout = timeout.min(SPINNER_TICK);
+            } else if state.auto_title_pending {
+                timeout = timeout.min(super::AUTO_TITLE_POLL_INTERVAL);
             }
             if let Some(delay) = state.gate.release_delay() {
                 timeout = timeout.min(delay);
@@ -379,13 +381,13 @@ where
         print!("{note}");
     }
     if io::stdout().is_terminal()
-        && let Some(id) = kernel.resume_id()
+        && let Some(target) = kernel.resume_hint_target()
     {
         let dim = crate::view::color::capability() != crate::view::color::ColorCapability::None;
         eprint!(
             "{}",
             resume_hint(
-                &id,
+                &target,
                 options.state_dir.as_deref(),
                 options.sessions_dir.as_deref(),
                 dim,
@@ -534,9 +536,12 @@ pub fn prepare_state<K: Kernel>(
         {
             state.goal_status = super::goal::decode(&json).map(|g| g.status);
         }
+        state.auto_title_ever_armed = true;
         if let Some(Some(title)) = super::sessions::current_title(kernel, None) {
             state.session_title = Some(title);
         }
+    } else if kernel.wants_resume_picker() {
+        super::sessions::open_initial_picker(&mut state, kernel);
     }
     if let Some(out) = suggestion.take(super::startup::SUGGESTION_WAIT)
         && !resumed
@@ -813,7 +818,7 @@ pub fn settle_variant(
 }
 
 pub fn resume_hint(
-    session_id: &str,
+    target_label: &str,
     state_dir: Option<&str>,
     sessions_dir: Option<&str>,
     dim: bool,
@@ -823,19 +828,31 @@ pub fn resume_hint(
     } else {
         ("", "")
     };
-    let mut out = format!("\n{on}Resume this session with:{off}\n{on}metacodes ");
+    let mut out = format!("\n{on}Resume this session with:{off}\n{on}metacodes");
     if let Some(dir) = state_dir {
-        out.push_str("--state-dir ");
+        out.push_str(" --state-dir ");
         out.push_str(&shell_word(dir));
-        out.push(' ');
     }
     if let Some(dir) = sessions_dir {
-        out.push_str("--sessions-dir ");
+        out.push_str(" --sessions-dir ");
         out.push_str(&shell_word(dir));
-        out.push(' ');
     }
-    out.push_str(&format!("--resume {session_id}{off}\n"));
+    if target_label.is_empty() {
+        out.push_str(" --resume");
+    } else if target_label.starts_with('-') {
+        out.push_str(" --resume=");
+        out.push_str(&single_quoted(target_label));
+    } else {
+        out.push_str(" --resume ");
+        out.push_str(&single_quoted(target_label));
+    }
+    out.push_str(off);
+    out.push('\n');
     out
+}
+
+fn single_quoted(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 fn shell_word(word: &str) -> String {
@@ -846,7 +863,7 @@ fn shell_word(word: &str) -> String {
     if bare {
         return word.to_string();
     }
-    format!("'{}'", word.replace('\'', "'\\''"))
+    single_quoted(word)
 }
 
 fn dir_label_for_run(cwd: &str, home: Option<&std::path::Path>) -> String {
@@ -940,6 +957,14 @@ mod titles_tests {
         assert_eq!(
             t.due(Some("renamed"), Phase::Idle).as_deref(),
             Some("\x1b]0;renamed · metacodes\x07")
+        );
+        assert_eq!(
+            t.due(Some("renamed"), Phase::Working).as_deref(),
+            Some("\x1b]0;✳ renamed · metacodes\x07")
+        );
+        assert_eq!(
+            t.due(Some("renamed"), Phase::ActionRequired).as_deref(),
+            Some("\x1b]0;● renamed · metacodes\x07")
         );
         assert_eq!(
             t.due(None, Phase::Idle).as_deref(),
@@ -1151,6 +1176,9 @@ fn apply<K: Kernel>(
         Effect::Abort => kernel.abort(),
         Effect::Answer(response) => kernel.answer(response),
         Effect::NewSession => return Some(Event::SessionCleared(kernel.new_session())),
+        Effect::PollEvents => {
+            let _ = kernel.poll_events();
+        }
         Effect::TakeDue => return Some(Event::CronDue(kernel.take_due())),
         Effect::StopWakeup => {
             return Some(Event::WakeupStopped(crate::kernel::stop_wakeup(kernel)));

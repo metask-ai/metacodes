@@ -318,6 +318,8 @@ pub struct RealConfig {
     pub allowed_tools: Vec<String>,
     pub persist_transcript: bool,
     pub resume_session_id: Option<String>,
+    pub resume_latest: bool,
+    pub open_resume_picker: bool,
     pub new_session_id: Option<String>,
     pub max_turns: u32,
     pub cost_budget_usd: Option<f64>,
@@ -371,6 +373,8 @@ impl RealConfig {
             allowed_tools: tools,
             persist_transcript: true,
             resume_session_id: None,
+            resume_latest: false,
+            open_resume_picker: false,
             new_session_id: None,
             max_turns: DEFAULT_MAX_TURNS,
             cost_budget_usd: None,
@@ -555,6 +559,7 @@ pub fn status_name(status: u32) -> String {
         raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED => "PositionCompacted",
         raw::METASK_AGENTCORE_STATUS_CHECKPOINT_BUDGET_REQUIRED => "CheckpointBudgetRequired",
         raw::METASK_AGENTCORE_STATUS_LOGICAL_SESSION_CONFLICT => "LogicalSessionConflict",
+        raw::METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED => "UnsupportedTranscriptFormat",
         other => return format!("Status{other}"),
     };
     name.to_string()
@@ -809,6 +814,7 @@ pub struct RealKernel {
     alerts: Vec<String>,
     start_input: Option<crate::route::start::StartInput>,
     problems: super::ConfigProblems,
+    resumed_latest_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -879,9 +885,20 @@ impl RealKernel {
             alerts: Vec::new(),
             problems: super::ConfigProblems::default(),
             start_input: None,
+            resumed_latest_label: None,
         };
-        if let Some(query) = kernel.config.resume_session_id.take() {
-            kernel.config.resume_session_id = Some(kernel.stored_session(&query)?);
+        if kernel.config.resume_latest {
+            let entry = kernel.resolve_session("", true, false)?;
+            let label = if !entry.display_label.is_empty() {
+                entry.display_label
+            } else {
+                entry.title
+            };
+            kernel.config.resume_session_id = Some(entry.session_id);
+            kernel.resumed_latest_label = Some(label);
+        } else if let Some(query) = kernel.config.resume_session_id.take() {
+            let entry = kernel.resolve_session(&query, false, false)?;
+            kernel.config.resume_session_id = Some(entry.session_id);
         }
         if let Some(input) = kernel.config.startup.take() {
             kernel.start_input = Some(input.clone());
@@ -1420,6 +1437,10 @@ impl RealKernel {
 
     pub fn session_id(&self) -> Option<String> {
         self.bridge.session_id.lock().ok().and_then(|s| s.clone())
+    }
+
+    pub fn resumed_latest_label(&self) -> Option<&str> {
+        self.resumed_latest_label.as_deref()
     }
 
     pub fn is_running(&self) -> bool {
@@ -2008,6 +2029,7 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
         .unwrap_or_default();
     settings.kg_service_executable = view(&kg_service);
     settings.state_dir = view(&state_dir);
+    settings.writer_product = view("metacodes");
     if !sys::set_runtime_settings_sessions_dir(&mut settings, view(&sessions_dir))
         && config.sessions_dir.is_some()
     {
@@ -2810,6 +2832,51 @@ impl Kernel for RealKernel {
     fn resume_id(&self) -> Option<String> {
         self.persisted.then(|| self.session_id()).flatten()
     }
+
+    fn resume_hint_target(&mut self) -> Option<String> {
+        let id = self.resume_id()?;
+        let Ok(super::Reply::Json(listing)) = self.dispatch_call(&super::Call::ListSessions) else {
+            return Some(String::new());
+        };
+        let list = crate::app::sessions::parse(&listing).ok()?;
+        let entry = list.into_iter().find(|e| e.session_id == id)?;
+        let label = if !entry.display_label.is_empty() {
+            entry.display_label.clone()
+        } else {
+            entry.title.clone()
+        };
+        if label.is_empty() {
+            return Some(String::new());
+        }
+        if let Ok(resolved) = self.resolve_session(&label, false, false)
+            && resolved.session_id == id
+        {
+            return Some(label);
+        }
+        let scoped = format!("{label} [{}]", entry.effective_source());
+        if let Ok(resolved) = self.resolve_session(&scoped, false, false)
+            && resolved.session_id == id
+        {
+            return Some(scoped);
+        }
+        Some(String::new())
+    }
+
+    fn wants_resume_picker(&self) -> bool {
+        self.config.open_resume_picker
+    }
+
+    fn poll_events(&mut self) -> Result<(), String> {
+        if self.session.is_null() || self.is_running() {
+            return Ok(());
+        }
+        let Some(call) = self.api.session_control().poll_events() else {
+            return Ok(());
+        };
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.session, error.as_mut_ptr()) };
+        check(status, &error).map_err(|e| e.to_string())
+    }
 }
 
 impl ReopenSteps for RealKernel {
@@ -2994,21 +3061,29 @@ impl RealKernel {
         Ok(buffer_text(&out))
     }
 
-    fn stored_session(&mut self, query: &str) -> Result<String, KernelError> {
-        let listing = match self.dispatch_call(&super::Call::ListSessions)? {
-            super::Reply::Json(json) => json,
-            _ => String::new(),
-        };
-        let list = crate::app::sessions::parse(&listing).unwrap_or_default();
-        crate::app::sessions::named(&list, query)
-            .map(|entry| entry.session_id.clone())
-            .ok_or_else(|| KernelError {
-                status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
-                detail: format!(
-                    "no session matching '{query}' in {} (/resume lists them)",
-                    self.config.workspace_root.display()
-                ),
-            })
+    fn resolve_session(
+        &self,
+        query: &str,
+        latest: bool,
+        include_archived: bool,
+    ) -> Result<crate::app::sessions::SessionEntry, KernelError> {
+        let call = self
+            .api
+            .transcript()
+            .resolve_session_id()
+            .ok_or_else(|| Self::missing("resolve_session_id"))?;
+        let request = serde_json::json!({
+            "cwd": self.config.workspace_root.display().to_string(),
+            "query": query,
+            "latest": latest,
+            "include_archived": include_archived,
+        })
+        .to_string();
+        let json = self.runtime_json(call, &request)?;
+        serde_json::from_str::<crate::app::sessions::SessionEntry>(&json).map_err(|e| KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INTERNAL_ERROR,
+            detail: format!("invalid resolve_session_id response: {e}"),
+        })
     }
 
     fn missing(slot: &str) -> KernelError {
@@ -3085,10 +3160,84 @@ impl RealKernel {
                     .transcript()
                     .list_sessions()
                     .ok_or_else(|| Self::missing("list_sessions"))?;
-                let request =
-                    serde_json::json!({"cwd": self.config.workspace_root.display().to_string()});
+                let request = serde_json::json!({
+                    "cwd": self.config.workspace_root.display().to_string(),
+                    "query": "",
+                    "match_mode": "picker",
+                    "source": "all",
+                    "sort": "updated_desc",
+                    "include_archived": false,
+                });
                 self.runtime_json(call, &request.to_string())
                     .map(Reply::Json)
+            }
+            Call::ListSessionsQuery(q) => {
+                let call = self
+                    .api
+                    .transcript()
+                    .list_sessions()
+                    .ok_or_else(|| Self::missing("list_sessions"))?;
+                let request = serde_json::json!({
+                    "cwd": self.config.workspace_root.display().to_string(),
+                    "query": q.query,
+                    "match_mode": "picker",
+                    "source": q.source,
+                    "sort": q.sort,
+                    "include_archived": q.include_archived,
+                });
+                self.runtime_json(call, &request.to_string())
+                    .map(Reply::Json)
+            }
+            Call::ResolveSession {
+                query,
+                latest,
+                include_archived,
+            } => {
+                let call = self
+                    .api
+                    .transcript()
+                    .resolve_session_id()
+                    .ok_or_else(|| Self::missing("resolve_session_id"))?;
+                let request = serde_json::json!({
+                    "cwd": self.config.workspace_root.display().to_string(),
+                    "query": query,
+                    "latest": latest,
+                    "include_archived": include_archived,
+                });
+                self.runtime_json(call, &request.to_string())
+                    .map(Reply::Json)
+            }
+            Call::RenameSession {
+                session_id,
+                custom_title,
+            } => {
+                let is_active =
+                    self.persisted && self.session_id().as_deref() == Some(session_id.as_str());
+                if is_active {
+                    let call = self
+                        .api
+                        .session_control()
+                        .rename_session()
+                        .ok_or_else(|| Self::missing("session_control rename_session"))?;
+                    let request = serde_json::json!({
+                        "custom_title": custom_title,
+                    });
+                    self.session_json(call, &request.to_string())
+                        .map(Reply::Json)
+                } else {
+                    let call = self
+                        .api
+                        .transcript()
+                        .rename_session()
+                        .ok_or_else(|| Self::missing("transcript rename_session"))?;
+                    let request = serde_json::json!({
+                        "cwd": self.config.workspace_root.display().to_string(),
+                        "session_id": session_id,
+                        "custom_title": custom_title,
+                    });
+                    self.runtime_json(call, &request.to_string())
+                        .map(Reply::Json)
+                }
             }
             Call::Resume(id) => {
                 if self.session_id().as_deref() == Some(id.as_str()) && self.persisted {

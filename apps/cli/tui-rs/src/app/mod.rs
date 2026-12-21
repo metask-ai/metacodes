@@ -338,6 +338,10 @@ pub enum Event {
         epoch: u64,
         title: Option<Option<String>>,
     },
+    SessionRenamed {
+        active_match: bool,
+        result: Result<String, String>,
+    },
     KernelReply {
         ask: calls::Ask,
         result: Result<crate::kernel::Reply, String>,
@@ -390,6 +394,7 @@ pub enum Effect {
     Abort,
     Answer(UiResponse),
     NewSession,
+    PollEvents,
     KernelAdvance,
     RefreshTasks,
     WriteStderr(String),
@@ -506,6 +511,11 @@ pub struct UiState {
     pub loop_remaining: Option<u32>,
     pub goal_status: Option<String>,
     pub session_title: Option<String>,
+    pub auto_title_pending: bool,
+    pub auto_title_armed_at: Option<Instant>,
+    pub auto_title_polled_at: Option<Instant>,
+    pub auto_title_ever_armed: bool,
+    pub pending_resume: Option<(u64, sessions::ConfirmedResume)>,
     pub session_epoch: u64,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
@@ -625,6 +635,11 @@ impl UiState {
             loop_remaining: None,
             goal_status: None,
             session_title: None,
+            auto_title_pending: false,
+            auto_title_armed_at: None,
+            auto_title_polled_at: None,
+            auto_title_ever_armed: false,
+            pending_resume: None,
             session_epoch: 0,
             effort: None,
             effort_levels: None,
@@ -985,7 +1000,16 @@ impl UiState {
             return OverlaySignature::Skills;
         }
         if let Some(picker) = &self.resume_picker {
-            return OverlaySignature::Resume(picker.sessions.len());
+            return OverlaySignature::Resume {
+                len: picker.sessions.len(),
+                query: picker.query.clone(),
+                sel: picker.sel,
+                source: picker.source,
+                sort: picker.sort,
+                show_archived: picker.show_archived,
+                renaming: picker.renaming.clone(),
+                notice: picker.notice.clone(),
+            };
         }
         if self.teamwork.as_ref().is_some_and(|p| p.shows_dialog()) {
             return OverlaySignature::Teamwork;
@@ -1066,7 +1090,16 @@ enum OverlaySignature {
         offers: usize,
     },
     Skills,
-    Resume(usize),
+    Resume {
+        len: usize,
+        query: String,
+        sel: usize,
+        source: sessions::SourceTab,
+        sort: sessions::SortOrder,
+        show_archived: bool,
+        renaming: Option<sessions::RenameDraft>,
+        notice: Option<String>,
+    },
     Teamwork,
     Picker {
         status: model_picker::Status,
@@ -1251,7 +1284,13 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 if !dialog.paste(&text) {
                     state.gate.close(now);
                 }
-            } else if state.help_dialog.is_some() || state.resume_picker.is_some() {
+            } else if state.help_dialog.is_some() {
+            } else if state.resume_picker.is_some() {
+                let mut fx = sessions::paste(state, &text);
+                if cleared && !redraws(&fx) {
+                    fx.push(Effect::Redraw);
+                }
+                return fx;
             } else if let Some(dialog) = &mut state.login_dialog {
                 let action = dialog.paste(&text);
                 calls::scrub(&mut text);
@@ -1368,6 +1407,23 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             } else if state.cron_poll && idle && poll_due {
                 state.cron_checked = Some(now);
                 fx.push(Effect::TakeDue);
+            }
+            if state.auto_title_pending {
+                let expired = state.auto_title_armed_at.is_some_and(|armed| {
+                    now.saturating_duration_since(armed) > AUTO_TITLE_POLL_WINDOW
+                });
+                if expired {
+                    state.auto_title_pending = false;
+                    state.auto_title_armed_at = None;
+                    state.auto_title_polled_at = None;
+                } else if !state.is_generating()
+                    && state.auto_title_polled_at.is_none_or(|at| {
+                        now.saturating_duration_since(at) >= AUTO_TITLE_POLL_INTERVAL
+                    })
+                {
+                    state.auto_title_polled_at = Some(now);
+                    fx.push(Effect::PollEvents);
+                }
             }
             fx.extend(mcp::tick(state, now));
             match composer_step(state, |c| c.flush_paste_burst_if_due(now)) {
@@ -1533,6 +1589,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::SessionCleared(answer) => commands::clear::answered(state, answer),
+        Event::SessionRenamed {
+            active_match,
+            result,
+        } => sessions::renamed(state, active_match, result),
         Event::AllowRulePersisted(result) => {
             if let Ok(path) = result {
                 state
@@ -2000,6 +2060,20 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             state.goal_status = Some(goal.status);
             return Vec::new();
         }
+        CoreEvent::SessionTitleUpdated(updated) => {
+            let raw = if !updated.title.trim().is_empty() {
+                updated.title.trim()
+            } else {
+                updated.display_label.trim()
+            };
+            let clean = crate::term::title::sanitize(raw);
+            state.session_title = (!clean.is_empty()).then_some(clean);
+            state.auto_title_pending = false;
+            state.auto_title_armed_at = None;
+            state.auto_title_polled_at = None;
+            state.auto_title_ever_armed = true;
+            return vec![Effect::Redraw];
+        }
         CoreEvent::RunState(run) => {
             let graph =
                 run.phase == "waiting" && run.waiting_for.as_deref() == Some("knowledge_graph");
@@ -2144,6 +2218,14 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     };
     state.model_error = None;
     state.phase = Phase::Input;
+    let end_turn = end.stop == Some(StopReason::EndTurn)
+        || (end.stop.is_none() && end.outcome == RunOutcome::Completed);
+    if end_turn && !state.auto_title_ever_armed && state.session_title.is_none() {
+        state.auto_title_ever_armed = true;
+        state.auto_title_pending = true;
+        state.auto_title_armed_at = Some(state.clock);
+        state.auto_title_polled_at = None;
+    }
     let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];
     if state.session_title.is_none() {
         fx.push(Effect::Kernel(calls::Ask::SessionTitle {
@@ -2315,12 +2397,39 @@ fn hold_command(state: &mut UiState, text: String) -> Vec<Effect> {
     vec![Effect::Redraw]
 }
 
+pub const AUTO_TITLE_POLL_INTERVAL: Duration = Duration::from_millis(300);
+pub const AUTO_TITLE_POLL_WINDOW: Duration = Duration::from_secs(7);
+
+pub fn hold_confirmed_resume(
+    state: &mut UiState,
+    resume: sessions::ConfirmedResume,
+) -> Vec<Effect> {
+    let local = state.next_local;
+    state.next_local += 1;
+    let note = format!("{} {HELD_COMMAND_NOTE}", command_label(&resume.line));
+    state.queued.push(Queued {
+        local,
+        text: resume.line.clone(),
+        sent: false,
+        input_id: None,
+    });
+    state.pending_resume = Some((local, resume));
+    state.transcript.push(CellKind::Notice, &note);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
+}
+
 fn cancel_held_commands(state: &mut UiState) {
     let queued = std::mem::take(&mut state.queued);
     let (held, kept): (Vec<Queued>, Vec<Queued>) = queued
         .into_iter()
         .partition(|q| during_reply(state, &q.text).is_some());
     state.queued = kept;
+    if let Some((local, _)) = &state.pending_resume
+        && held.iter().any(|q| q.local == *local)
+    {
+        state.pending_resume = None;
+    }
     for q in held {
         state.transcript.push(
             CellKind::Notice,
@@ -2351,6 +2460,26 @@ fn takes_queued(state: &UiState) -> bool {
 }
 
 fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
+    let Some(first_local) = state.queued.first().map(|q| q.local) else {
+        return Vec::new();
+    };
+    if state
+        .pending_resume
+        .as_ref()
+        .is_some_and(|(local, _)| *local == first_local)
+    {
+        state.queued.remove(0);
+        if let Some((_, resume)) = state.pending_resume.take() {
+            return vec![
+                Effect::Kernel(calls::Ask::Resume {
+                    id: resume.id,
+                    line: resume.line,
+                    title: resume.title,
+                }),
+                Effect::Redraw,
+            ];
+        }
+    }
     let Some(first) = state.queued.first() else {
         return Vec::new();
     };

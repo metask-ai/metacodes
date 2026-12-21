@@ -95,10 +95,8 @@ fn flag_values_are_checked_with_the_zig_wording() {
             vec!["--reasoning-effort", "huge"],
             "invalid value 'huge' for --reasoning-effort",
         ),
-        (
-            vec!["--resume", "--demo"],
-            "missing session id for --resume",
-        ),
+        (vec!["--resume="], "empty value for --resume"),
+        (vec!["--resume", ""], "empty value for --resume"),
         (vec!["--state-dir="], "empty value for --state-dir"),
         (vec!["--sessions-dir="], "empty value for --sessions-dir"),
         (vec!["--temperature"], "missing value for --temperature"),
@@ -190,6 +188,76 @@ fn help_lists_the_zig_flags() {
         assert!(out.contains(flag), "{flag}: {out}");
     }
     assert!(!out.contains("--kernel"));
+    assert!(out.contains("--resume [<title>]"), "{out}");
+    assert!(!out.contains("<session id>"), "{out}");
+}
+
+#[test]
+fn resume_flag_parses_a1_through_a14_vectors() {
+    use metacodes_tui::entry::ResumeArg;
+    use metacodes_tui::entry::parse_resume_summary;
+
+    let parse =
+        |args: &[&str]| parse_resume_summary(args.iter().map(|s| (*s).to_string()).collect());
+
+    let a1 = parse(&["--resume"]).expect("A1");
+    assert_eq!(a1.resume, Some(ResumeArg::Latest));
+
+    let a2 = parse(&["--resume", "--model", "m"]).expect("A2");
+    assert_eq!(a2.resume, Some(ResumeArg::Latest));
+    assert_eq!(a2.model.as_deref(), Some("m"));
+
+    let resume_demo = parse(&["--resume", "--demo"]).expect("--resume --demo");
+    assert_eq!(resume_demo.resume, Some(ResumeArg::Latest));
+    assert!(resume_demo.demo);
+
+    let a3 = parse(&["--resume", "-p", "hi"]).unwrap_err();
+    assert_eq!(a3, "unknown flag '-p'");
+
+    let a4 = parse(&["--resume", "-"]).unwrap_err();
+    assert_eq!(a4, "unknown flag '-'");
+
+    let a5 = parse(&["--model", "m", "--resume"]).expect("A5");
+    assert_eq!(a5.resume, Some(ResumeArg::Latest));
+    assert_eq!(a5.model.as_deref(), Some("m"));
+
+    let a6 = parse(&["--resume", "fix the build"]).expect("A6");
+    assert_eq!(a6.resume, Some(ResumeArg::Query("fix the build".into())));
+
+    let a7 = parse(&["--resume", "fix the build", "--model", "m"]).expect("A7");
+    assert_eq!(a7.resume, Some(ResumeArg::Query("fix the build".into())));
+    assert_eq!(a7.model.as_deref(), Some("m"));
+
+    let a8 = parse(&["--resume=-foo"]).expect("A8");
+    assert_eq!(a8.resume, Some(ResumeArg::Query("-foo".into())));
+
+    let a9 = parse(&["--resume=--model"]).expect("A9");
+    assert_eq!(a9.resume, Some(ResumeArg::Query("--model".into())));
+    assert_eq!(a9.model, None);
+
+    let a10 = parse(&["--resume=你好 · 12-19 16:56:07"]).expect("A10");
+    assert_eq!(
+        a10.resume,
+        Some(ResumeArg::Query("你好 · 12-19 16:56:07".into()))
+    );
+
+    for bad in [&["--resume", ""][..], &["--resume="][..]] {
+        let err = parse(bad).unwrap_err();
+        assert_eq!(err, "empty value for --resume", "{bad:?}");
+        assert!(!err.contains("id"), "{err}");
+    }
+
+    let a12 = parse(&["--resume", "a", "--resume", "b"]).expect("A12");
+    assert_eq!(a12.resume, Some(ResumeArg::Query("b".into())));
+
+    let a13 = parse(&["--resume", "foo", "bar"]).unwrap_err();
+    assert_eq!(a13, "unknown flag 'bar'");
+
+    let a14 = parse(&["--resume", "000001a25100000000000005"]).expect("A14");
+    assert_eq!(
+        a14.resume,
+        Some(ResumeArg::Query("000001a25100000000000005".into()))
+    );
 }
 
 #[cfg(not(feature = "kernel"))]

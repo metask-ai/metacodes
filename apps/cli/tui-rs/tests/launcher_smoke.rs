@@ -128,7 +128,17 @@ fn the_launcher_hands_over_to_the_tui_and_a_session_answers() {
         "{main_screen}"
     );
     assert!(
-        main_screen.contains("metacodes --state-dir ") && main_screen.contains(" --resume "),
+        main_screen.contains("metacodes --state-dir ") && main_screen.contains(" --resume 'hi'"),
         "{main_screen}"
+    );
+    let hint_line = main_screen
+        .lines()
+        .find(|line| line.contains("--resume"))
+        .expect("resume hint line");
+    assert!(
+        !hint_line
+            .split_whitespace()
+            .any(|tok| tok.len() == 24 && tok.bytes().all(|b| b.is_ascii_hexdigit())),
+        "resume hint must not expose 24-hex session id: {hint_line}"
     );
 }

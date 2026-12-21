@@ -328,6 +328,11 @@ pub struct FakeKernel {
     pub saved_goals: std::collections::HashMap<String, Option<serde_json::Value>>,
     pub saved_messages: Vec<super::event::SavedMessage>,
     pub resume_id: Option<String>,
+    pub resume_hint_target: Option<String>,
+    pub open_resume_picker: bool,
+    pub rename_error: Option<String>,
+    pub poll_events_calls: usize,
+    pub pending_poll_events: std::collections::VecDeque<CoreEvent>,
     pub first_start: bool,
     pub compact_report: Option<super::CompactReport>,
     pub goal: Option<serde_json::Value>,
@@ -415,6 +420,11 @@ impl FakeKernel {
             saved_goals: std::collections::HashMap::new(),
             saved_messages: Vec::new(),
             resume_id: None,
+            resume_hint_target: None,
+            open_resume_picker: false,
+            rename_error: None,
+            poll_events_calls: 0,
+            pending_poll_events: std::collections::VecDeque::new(),
             first_start: false,
             compact_report: None,
             goal: None,
@@ -824,6 +834,22 @@ impl Kernel for FakeKernel {
         self.resume_id.clone()
     }
 
+    fn resume_hint_target(&mut self) -> Option<String> {
+        self.resume_hint_target.clone()
+    }
+
+    fn wants_resume_picker(&self) -> bool {
+        self.open_resume_picker
+    }
+
+    fn poll_events(&mut self) -> Result<(), String> {
+        self.poll_events_calls += 1;
+        while let Some(ev) = self.pending_poll_events.pop_front() {
+            self.send(KernelMsg::Event(ev));
+        }
+        Ok(())
+    }
+
     fn saved_messages(&mut self) -> Vec<super::event::SavedMessage> {
         self.saved_messages.clone()
     }
@@ -986,9 +1012,47 @@ impl Kernel for FakeKernel {
                 .clone()
                 .map(Reply::Json)
                 .ok_or_else(|| "Unsupported".to_string()),
+            Call::ListSessionsQuery(q) => {
+                let Some(json) = &self.sessions_json else {
+                    return Err("Unsupported".to_string());
+                };
+                Ok(Reply::Json(filter_fake_sessions(json, q)))
+            }
+            Call::ResolveSession {
+                query,
+                latest,
+                include_archived,
+            } => {
+                let Some(json) = &self.sessions_json else {
+                    return Err("Unsupported".to_string());
+                };
+                resolve_fake_session(json, query, *latest, *include_archived).map(Reply::Json)
+            }
+            Call::RenameSession {
+                session_id,
+                custom_title,
+            } => {
+                if let Some(err) = &self.rename_error {
+                    return Err(err.clone());
+                }
+                if self.run_active && self.resume_id.as_deref() == Some(session_id.as_str()) {
+                    return Err("Busy: Session has an active run".into());
+                }
+                if custom_title.len() > 256 || custom_title.chars().any(char::is_control) {
+                    return Err(
+                        "InvalidArgument: custom_title must be valid UTF-8 within 256 bytes without control characters"
+                            .into(),
+                    );
+                }
+                let updated =
+                    rename_fake_session(self.sessions_json.as_deref(), session_id, custom_title)?;
+                self.sessions_json = Some(updated.0);
+                Ok(Reply::Json(updated.1))
+            }
             Call::Resume(id) => match self.saved_sessions.get(id) {
                 Some(messages) => {
                     self.history = messages.clone();
+                    self.resume_id = Some(id.clone());
                     if let Some(goal) = self.saved_goals.get(id) {
                         self.goal = goal.clone();
                     }
@@ -1300,6 +1364,195 @@ impl Kernel for FakeKernel {
     fn debug_steps(&self) -> usize {
         self.steps_run
     }
+}
+
+fn fake_effective_source(value: &serde_json::Value) -> &str {
+    let raw = value["creator_product"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| value["writer_product"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    if raw == "metawork" {
+        "metawork"
+    } else if raw.is_empty() || raw == "metacodes" || raw == "metacodes-agentcore" {
+        "metacodes"
+    } else {
+        raw
+    }
+}
+
+fn fake_entry_label(value: &serde_json::Value) -> &str {
+    value["display_label"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| value["title"].as_str())
+        .unwrap_or("")
+}
+
+fn filter_fake_sessions(json: &str, q: &super::SessionListQuery) -> String {
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(json) else {
+        return json.to_string();
+    };
+    let Some(items) = root["sessions"].as_array().cloned() else {
+        return json.to_string();
+    };
+    let trimmed = q.query.trim();
+    let needle = trimmed.to_ascii_lowercase();
+    let mut filtered: Vec<serde_json::Value> = items
+        .into_iter()
+        .filter(|item| {
+            if !q.include_archived && item["archived"].as_bool() == Some(true) {
+                return false;
+            }
+            if q.source != "all" && !q.source.is_empty() && fake_effective_source(item) != q.source
+            {
+                return false;
+            }
+            if needle.is_empty() {
+                return true;
+            }
+            let sid = item["session_id"].as_str().unwrap_or("");
+            if sid.len() == 24 && sid == trimmed {
+                return true;
+            }
+            let label = fake_entry_label(item).to_ascii_lowercase();
+            let title = item["title"].as_str().unwrap_or("").to_ascii_lowercase();
+            label.contains(&needle) || title.contains(&needle)
+        })
+        .collect();
+    if q.sort == "created_desc" {
+        filtered.sort_by(|a, b| {
+            let ca = a["created_at_ms"].as_i64().unwrap_or(0);
+            let cb = b["created_at_ms"].as_i64().unwrap_or(0);
+            cb.cmp(&ca).then_with(|| {
+                let ma = a["last_modified_ns"].as_i64().unwrap_or(0);
+                let mb = b["last_modified_ns"].as_i64().unwrap_or(0);
+                mb.cmp(&ma)
+            })
+        });
+    } else {
+        filtered.sort_by(|a, b| {
+            let ma = a["last_modified_ns"].as_i64().unwrap_or(0);
+            let mb = b["last_modified_ns"].as_i64().unwrap_or(0);
+            mb.cmp(&ma)
+        });
+    }
+    root["sessions"] = serde_json::Value::Array(filtered);
+    root.to_string()
+}
+
+fn resolve_fake_session(
+    json: &str,
+    query: &str,
+    latest: bool,
+    include_archived: bool,
+) -> Result<String, String> {
+    let root: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let items: Vec<serde_json::Value> = root["sessions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| include_archived || item["archived"].as_bool() != Some(true))
+        .collect();
+    if latest {
+        return items
+            .into_iter()
+            .next()
+            .map(|v| v.to_string())
+            .ok_or_else(|| {
+                "InvalidArgument: error: --resume: no saved sessions in this directory.".into()
+            });
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("InvalidArgument: error: --resume: query must not be empty".into());
+    }
+    if trimmed.len() == 24
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && let Some(found) = items
+            .iter()
+            .find(|item| item["session_id"].as_str() == Some(trimmed))
+    {
+        return Ok(found.to_string());
+    }
+    let matches: Vec<&serde_json::Value> = items
+        .iter()
+        .filter(|item| {
+            fake_entry_label(item).eq_ignore_ascii_case(trimmed)
+                || item["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .eq_ignore_ascii_case(trimmed)
+        })
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(only.to_string()),
+        [] => Err(format!(
+            "InvalidArgument: error: --resume: no session matching '{trimmed}' ({} sessions in this directory). Run --resume in a terminal to pick one.",
+            items.len()
+        )),
+        many => {
+            let mut lines = vec![format!(
+                "InvalidArgument: error: --resume: {} sessions match '{trimmed}':",
+                many.len()
+            )];
+            for m in many {
+                lines.push(format!("  {}", fake_entry_label(m)));
+            }
+            Err(lines.join("\n"))
+        }
+    }
+}
+
+fn rename_fake_session(
+    json: Option<&str>,
+    session_id: &str,
+    custom_title: &str,
+) -> Result<(String, String), String> {
+    let Some(json) = json else {
+        return Err("Unsupported".into());
+    };
+    let mut root: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let Some(items) = root["sessions"].as_array_mut() else {
+        return Err("InvalidArgument: session_not_found".into());
+    };
+    let Some(entry) = items
+        .iter_mut()
+        .find(|item| item["session_id"].as_str() == Some(session_id))
+    else {
+        return Err("InvalidArgument: session_not_found".into());
+    };
+    let auto_title = entry["auto_title"].as_str().unwrap_or("").to_string();
+    let title_guess = entry["title_guess"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| entry["title"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let (effective, source) = if !custom_title.is_empty() {
+        (custom_title.to_string(), "user")
+    } else if !auto_title.is_empty() {
+        (auto_title.clone(), "auto")
+    } else {
+        (title_guess.clone(), "guess")
+    };
+    entry["custom_title"] = serde_json::Value::String(custom_title.to_string());
+    entry["title"] = serde_json::Value::String(effective.clone());
+    entry["display_label"] = serde_json::Value::String(effective.clone());
+    entry["title_source"] = serde_json::Value::String(source.to_string());
+    let response = serde_json::json!({
+        "session_id": session_id,
+        "title": effective,
+        "custom_title": custom_title,
+        "auto_title": auto_title,
+        "title_source": source,
+        "display_label": effective,
+    })
+    .to_string();
+    Ok((root.to_string(), response))
 }
 
 const BUILTIN: &str = r"# built-in demo, one step per tick
