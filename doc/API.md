@@ -378,9 +378,52 @@ normative model; the entry points are:
 | `metacodes providers probe <id>` / `probe --base-url <url> --protocol <wire> [--auth …] [--key-env <VAR> \| --api-key-stdin]` | list the models the endpoint serves (the `data` array, an enriched `models` map, or Gemini's `models` array); a key, when there is one, is sent as the provider's requests send it, and no redirect is followed; nothing is stored; exit 1 when no listing answered |
 | `metacodes providers list` | the defined providers: channels, models, where each one's key comes from (names and paths, never a value), disabled ones marked |
 | `metacodes providers remove <id>` | remove a defined provider whole: `custom_providers.<id>`, `providers.<id>` and a `global_selection` that resolved to it in one write, then `keys/<id>.json` and `oauth/<id>.json` (not revoked); a built-in id exits 2. In the built-in interface, `/providers remove <id>` does the same for a defined provider |
-| `~/.metacodes/config.json` | `schema_version`, `config_revision`, `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets`, `directory_presets` and `global_default` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as `mcp__<id>__<tool>`: sent from the first request when the schemas of the MCP tools startup connects come to at most 27,500 estimated tokens, otherwise deferred (listed under the prompt's `# Deferred tools`, fetched with `ToolSearch select:mcp__<id>__<tool>` and called through `CallTool`), `/mcp` shows every configured server and why any failed, and `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
+| `~/.metacodes/config.json` | `schema_version`, `config_revision`, `auto_title` (root boolean, default `true`), `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets`, `directory_presets` and `global_default` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as `mcp__<id>__<tool>`: sent from the first request when the schemas of the MCP tools startup connects come to at most 27,500 estimated tokens, otherwise deferred (listed under the prompt's `# Deferred tools`, fetched with `ToolSearch select:mcp__<id>__<tool>` and called through `CallTool`), `/mcp` shows every configured server and why any failed, and `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
 | `<session_dir>/runtime-selection.json` | `session_selection`; a session-scoped choice never reaches `config.json` |
 | `packages/ai/src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
+
+### Session auto-title
+
+> Rollout status: PR-2b ships the underlying engine and `meta.json` `auto_title`
+> persistence only; AgentCore ABI rev 36 is unchanged and
+> `AbiSession.auto_title_enabled` defaults to `false`, so interactive TUI and
+> ABI hosts do not automatically generate titles until PR-4 (ABI rev 37) wires
+> `SessionCreateConfigV1.auto_title_code`, `session_control->rename_session`,
+> and `session_title_updated`.
+
+Persisted interactive sessions generate a one-shot background title after the
+first completed assistant turn (`end_turn`), persisting it to `meta.json` as
+`auto_title` without modifying `Conversation`, `transcript.jsonl`, or the
+main-conversation prompt cache prefix. Requests use an isolated system prompt,
+`tools = null`, a 1,000-byte user excerpt (expanding Skill invocations to
+`/<name> <args>` and skipping host/context injections), an optional 400-byte
+assistant text excerpt, a 256-byte visible `text_delta` cap, a 6-second wall-clock
+watchdog, pre-flight `cost_budget_usd`/`request_gate` gating, and once-only
+side-channel cost accounting. Lock edges are strictly acyclic:
+`AutoTitleRunner.mutex` -> `RequestAbortRegistry.mutex`, independent
+`Writer.flush_mutex`, and independent `AutoTitleRunner.sink_mutex` ->
+`AutoTitleRunner.pending_title_mutex`.
+
+Configuration precedence: `TTY_SKIP_MODEL=1` (force off) >
+`METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as
+unset) > root `"auto_title"` boolean in `<state root>/config.json` > default
+`true`. Headless `-p`, subagents (`agent_depth > 0`), and teammates/swarm
+members never trigger title generation.
+
+Per-provider low-cost selection matrix (`packages/coding/src/core/session_autotitle.zig`,
+keyed strictly by concrete `provider_id`, never `model_tiers`):
+
+| Provider ID | v1 Strategy | Model / Parameters |
+|---|---|---|
+| `gemini` | Enabled | `gemini-3.8-flash`, `reasoning_effort = low` |
+| `deepseek` | Enabled | `deepseek-flash`, thinking disabled (`none`); `max_tokens = 64` on Anthropic wire |
+| `qwen` | Enabled | `qwen3.8-flash`, thinking disabled (`none`); `max_tokens = 64` on Anthropic wire |
+| `minimax` | Enabled | `MiniMax-M3.1-Flash`, `reasoning_effort = low` |
+| `zai-coding-plan` | Enabled | `glm-5.3-flash`, `reasoning_effort = low`; `max_tokens = 64` on Anthropic wire |
+| `metask` | Model-gated (Messages wire) | `claude-haiku-4-5-20251001` when present in loaded catalog, else current Claude 3.x/4.x model with thinking disabled (`none`) and `max_tokens = 64`; other models skipped |
+| `bedrock` | Model-gated | Current Claude `<= 4.x`/`5.0` (non-`adaptive_only`) with thinking disabled (`none`) and `maxTokens = 64`; others skipped |
+| `kimi` | K2 only | Legacy K2 with thinking disabled (`none`); K3 and K2.7 skipped |
+| `openai`, `chatgpt-codex`, `openrouter`, `kimi-code`, custom providers | Skipped in v1 | Keeps `title_guess` |
 
 Interactive surfaces: `Ctrl+O` and `/model` open the route picker, one screen
 of models under a heading per provider (where its key comes from, who bills

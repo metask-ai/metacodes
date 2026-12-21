@@ -6,6 +6,7 @@ pub const core = struct {
     pub const hosted_session = @import("core/hosted_session.zig");
     pub const kg_attachment = @import("core/kg_attachment.zig");
     pub const run_policy = @import("core/run_policy.zig");
+    pub const session_autotitle_runner = @import("core/session_autotitle_runner.zig");
     pub const session_host = @import("core/session_host.zig");
 };
 
