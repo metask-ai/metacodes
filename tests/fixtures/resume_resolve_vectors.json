@@ -1,0 +1,774 @@
+{
+  "version": 1,
+  "now_unix_s": 1797818400,
+  "dataset": [
+    {
+      "name": "S1",
+      "session_id": "000001a287d8000000000001",
+      "title_guess": "你好",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797670567000,
+      "updated_ns": 900,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S2",
+      "session_id": "000001a287d8000000000002",
+      "title_guess": "你好",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797670602000,
+      "updated_ns": 800,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S3",
+      "session_id": "000001a25100000000000003",
+      "title_guess": "你好",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797663600000,
+      "updated_ns": 700,
+      "creator_product": "metacodes-agentcore",
+      "writer_product": "metacodes-agentcore",
+      "archived": false
+    },
+    {
+      "name": "S4",
+      "session_id": "000001a25100000000000004",
+      "title_guess": "你好",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1766134560000,
+      "updated_ns": 600,
+      "creator_product": "metawork",
+      "writer_product": "metawork",
+      "archived": false
+    },
+    {
+      "name": "S5",
+      "session_id": "000001a25100000000000005",
+      "title_guess": "fix the build",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797760800000,
+      "updated_ns": 500,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S6",
+      "session_id": "000001a25100000000000006",
+      "title_guess": "fix the build",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797768000000,
+      "updated_ns": 400,
+      "creator_product": "metawork",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S7",
+      "session_id": "000001a25100000000000007",
+      "title_guess": "deploy",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797784200000,
+      "updated_ns": 350,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S8",
+      "session_id": "000001a25100000000000008",
+      "title_guess": "deploy",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797784200000,
+      "updated_ns": 340,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S9",
+      "session_id": "000001a25100000000000009",
+      "title_guess": "old guess",
+      "auto_title": "",
+      "custom_title": "new custom",
+      "created_at_ms": 1797555600000,
+      "updated_ns": 300,
+      "creator_product": "",
+      "writer_product": "",
+      "archived": false
+    },
+    {
+      "name": "S10",
+      "session_id": "aaaa0000000000000000000a",
+      "title_guess": "42",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797469200000,
+      "updated_ns": 200,
+      "creator_product": "",
+      "writer_product": "",
+      "archived": true
+    },
+    {
+      "name": "S11",
+      "session_id": "000001a2510000000000000b",
+      "title_guess": "000001a25100000000000005",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797382800000,
+      "updated_ns": 150,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S12",
+      "session_id": "000001a2510000000000000c",
+      "title_guess": "000001a25100000000000099",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797296400000,
+      "updated_ns": 100,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S13",
+      "session_id": "000001a2510000000000000d",
+      "title_guess": "跨年",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1767211200000,
+      "updated_ns": 50,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S14",
+      "session_id": "000001a2510000000000000e",
+      "title_guess": "跨年",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1767226200000,
+      "updated_ns": 40,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S15",
+      "session_id": "000001a2510000000000000f",
+      "title_guess": "会议 · 12-19 16:56",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797728400000,
+      "updated_ns": 35,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S16",
+      "session_id": "000001a25100000000000010",
+      "title_guess": "会议",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797670560000,
+      "updated_ns": 30,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S17",
+      "session_id": "000001a25100000000000011",
+      "title_guess": "会议",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797671400000,
+      "updated_ns": 25,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S18",
+      "session_id": "000001a25100000000000012",
+      "title_guess": "A · B",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797570000000,
+      "updated_ns": 20,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S19",
+      "session_id": "000001a25100000000000013",
+      "title_guess": "A B",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797573600000,
+      "updated_ns": 15,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    },
+    {
+      "name": "S20",
+      "session_id": "000001a25100000000000014",
+      "title_guess": "log 12-19 16:56",
+      "auto_title": "",
+      "custom_title": "",
+      "created_at_ms": 1797577200000,
+      "updated_ns": 10,
+      "creator_product": "metacodes",
+      "writer_product": "metacodes",
+      "archived": false
+    }
+  ],
+  "display_label_vectors": [
+    {
+      "id": "L1",
+      "tz_offset_minutes": 480,
+      "expect": [
+        { "name": "S1", "display_label": "你好 · 12-19 16:56:07", "has_time_suffix": true },
+        { "name": "S2", "display_label": "你好 · 12-19 16:56:42", "has_time_suffix": true },
+        { "name": "S3", "display_label": "你好 · 12-19 15:00:00", "has_time_suffix": true }
+      ]
+    },
+    {
+      "id": "L2",
+      "tz_offset_minutes": 480,
+      "expect": [
+        { "name": "S4", "display_label": "你好", "has_time_suffix": false }
+      ]
+    },
+    {
+      "id": "L3",
+      "tz_offset_minutes": 480,
+      "expect": [
+        { "name": "S5", "display_label": "fix the build", "has_time_suffix": false },
+        { "name": "S6", "display_label": "fix the build", "has_time_suffix": false }
+      ]
+    },
+    {
+      "id": "L4",
+      "tz_offset_minutes": 480,
+      "expect": [
+        { "name": "S7", "display_label": "deploy · 12-21 00:30:00", "has_time_suffix": true },
+        { "name": "S8", "display_label": "deploy · 12-21 00:30:00", "has_time_suffix": true }
+      ]
+    },
+    {
+      "id": "L5",
+      "tz_offset_minutes": 0,
+      "expect": [
+        { "name": "S7", "display_label": "deploy · 12-20 16:30:00", "has_time_suffix": true },
+        { "name": "S8", "display_label": "deploy · 12-20 16:30:00", "has_time_suffix": true }
+      ]
+    },
+    {
+      "id": "L6",
+      "tz_offset_minutes": 480,
+      "expect": [
+        { "name": "S13", "display_label": "跨年 · 01-01 04:00", "has_time_suffix": true },
+        { "name": "S14", "display_label": "跨年 · 01-01 08:10", "has_time_suffix": true }
+      ]
+    },
+    {
+      "id": "L7",
+      "tz_offset_minutes": 0,
+      "expect": [
+        { "name": "S13", "display_label": "跨年 · 2025-12-31 20:00", "has_time_suffix": true },
+        { "name": "S14", "display_label": "跨年 · 2026-01-01 00:10", "has_time_suffix": true }
+      ]
+    },
+    {
+      "id": "L8",
+      "tz_offset_minutes": 480,
+      "expect": [
+        { "name": "S9", "display_label": "new custom", "has_time_suffix": false }
+      ]
+    },
+    {
+      "id": "L9",
+      "tz_offset_minutes": 480,
+      "expect": [
+        { "name": "S15", "display_label": "会议 · 12-19 16:56", "has_time_suffix": false },
+        { "name": "S16", "display_label": "会议 · 12-19 16:56", "has_time_suffix": true },
+        { "name": "S17", "display_label": "会议 · 12-19 17:10", "has_time_suffix": true }
+      ]
+    },
+    {
+      "id": "L10",
+      "tz_offset_minutes": 480,
+      "expect": [
+        { "name": "S18", "display_label": "A · B", "has_time_suffix": false },
+        { "name": "S19", "display_label": "A B", "has_time_suffix": false }
+      ]
+    },
+    {
+      "id": "L11",
+      "tz_offset_minutes": 480,
+      "expect": [
+        { "name": "S20", "display_label": "log 12-19 16:56", "has_time_suffix": false }
+      ]
+    }
+  ],
+  "resolve_vectors": [
+    {
+      "id": "V1",
+      "tz_offset_minutes": 480,
+      "latest": true,
+      "expect_kind": "one",
+      "expect_name": "S1"
+    },
+    {
+      "id": "V2",
+      "tz_offset_minutes": 480,
+      "empty_dataset": true,
+      "latest": true,
+      "expect_kind": "no_sessions"
+    },
+    {
+      "id": "V3a",
+      "tz_offset_minutes": 480,
+      "query": "",
+      "expect_kind": "empty_query"
+    },
+    {
+      "id": "V3b",
+      "tz_offset_minutes": 480,
+      "query": "   ",
+      "expect_kind": "empty_query"
+    },
+    {
+      "id": "V4",
+      "tz_offset_minutes": 480,
+      "query": "你好",
+      "expect_kind": "ambiguous",
+      "expect_names": ["S1", "S2", "S3", "S4"],
+      "expect_cross_source": true,
+      "expect_error_contains": [
+        "你好 · 12-19 16:56:07 [metacodes]",
+        "你好 · 12-19 16:56:42 [metacodes]",
+        "你好 · 12-19 15:00:00 [metacodes]",
+        "你好 [metawork]"
+      ]
+    },
+    {
+      "id": "V5",
+      "tz_offset_minutes": 480,
+      "query": "你好 · 12-19 16:56:07",
+      "expect_kind": "one",
+      "expect_name": "S1"
+    },
+    {
+      "id": "V6",
+      "tz_offset_minutes": 480,
+      "query": "你好 12-19 16:56:42",
+      "expect_kind": "one",
+      "expect_name": "S2"
+    },
+    {
+      "id": "V7",
+      "tz_offset_minutes": 480,
+      "query": "deploy · 12-21 00:30:00",
+      "expect_kind": "ambiguous",
+      "expect_names": ["S7", "S8"],
+      "expect_cross_source": false,
+      "expect_same_second": true,
+      "expect_error_contains": [
+        "deploy · 12-21 00:30:00 (same second — run /resume to pick or rename one)"
+      ]
+    },
+    {
+      "id": "V8",
+      "tz_offset_minutes": 480,
+      "query": "fix",
+      "expect_kind": "not_found",
+      "expect_total": 19
+    },
+    {
+      "id": "V9",
+      "tz_offset_minutes": 480,
+      "query": "000001a25100000000000005",
+      "expect_kind": "one",
+      "expect_name": "S5"
+    },
+    {
+      "id": "V10",
+      "tz_offset_minutes": 480,
+      "query": "000001a25100000000000099",
+      "expect_kind": "one",
+      "expect_name": "S12"
+    },
+    {
+      "id": "V11a",
+      "tz_offset_minutes": 480,
+      "query": "000001",
+      "expect_kind": "not_found",
+      "expect_total": 19
+    },
+    {
+      "id": "V11b",
+      "tz_offset_minutes": 480,
+      "query": "000001a287d8",
+      "expect_kind": "not_found",
+      "expect_total": 19
+    },
+    {
+      "id": "V11c",
+      "tz_offset_minutes": 480,
+      "query": "1",
+      "expect_kind": "not_found",
+      "expect_total": 19
+    },
+    {
+      "id": "V11d",
+      "tz_offset_minutes": 480,
+      "query": "01",
+      "expect_kind": "not_found",
+      "expect_total": 19
+    },
+    {
+      "id": "V11e",
+      "tz_offset_minutes": 480,
+      "query": "0",
+      "expect_kind": "not_found",
+      "expect_total": 19
+    },
+    {
+      "id": "V12a",
+      "tz_offset_minutes": 480,
+      "query": "old guess",
+      "expect_kind": "not_found",
+      "expect_total": 19
+    },
+    {
+      "id": "V12b",
+      "tz_offset_minutes": 480,
+      "query": "new custom",
+      "expect_kind": "one",
+      "expect_name": "S9"
+    },
+    {
+      "id": "V13a",
+      "tz_offset_minutes": 480,
+      "query": "42",
+      "include_archived": false,
+      "expect_kind": "not_found",
+      "expect_total": 19
+    },
+    {
+      "id": "V13b",
+      "tz_offset_minutes": 480,
+      "query": "aaaa0000000000000000000a",
+      "include_archived": false,
+      "expect_kind": "not_found",
+      "expect_total": 19
+    },
+    {
+      "id": "V14a",
+      "tz_offset_minutes": 480,
+      "query": "42",
+      "include_archived": true,
+      "expect_kind": "one",
+      "expect_name": "S10"
+    },
+    {
+      "id": "V14b",
+      "tz_offset_minutes": 480,
+      "query": "aaaa0000000000000000000a",
+      "include_archived": true,
+      "expect_kind": "one",
+      "expect_name": "S10"
+    },
+    {
+      "id": "V15",
+      "tz_offset_minutes": 0,
+      "query": "跨年 2025-12-31 20:00",
+      "expect_kind": "one",
+      "expect_name": "S13"
+    },
+    {
+      "id": "V16",
+      "tz_offset_minutes": 480,
+      "query": "fix the build",
+      "expect_kind": "ambiguous",
+      "expect_names": ["S5", "S6"],
+      "expect_cross_source": true,
+      "expect_error_contains": [
+        "fix the build [metacodes]",
+        "fix the build [metawork]"
+      ]
+    },
+    {
+      "id": "V17",
+      "tz_offset_minutes": 480,
+      "query": "fix the build [metawork]",
+      "expect_kind": "one",
+      "expect_name": "S6"
+    },
+    {
+      "id": "V18",
+      "tz_offset_minutes": 480,
+      "query": "你好 [metawork]",
+      "expect_kind": "one",
+      "expect_name": "S4"
+    },
+    {
+      "id": "V19",
+      "tz_offset_minutes": 480,
+      "query": "会议 · 12-19 16:56",
+      "expect_kind": "ambiguous",
+      "expect_names": ["S15", "S16"],
+      "expect_cross_source": false,
+      "expect_reasons": ["raw_title", "display_label"],
+      "expect_error_contains": [
+        "会议 · 12-19 16:56 (raw title)",
+        "会议 · 12-19 16:56 (timestamped)"
+      ]
+    },
+    {
+      "id": "V20a",
+      "tz_offset_minutes": 480,
+      "query": "A · B",
+      "expect_kind": "one",
+      "expect_name": "S18"
+    },
+    {
+      "id": "V20b",
+      "tz_offset_minutes": 480,
+      "query": "A B",
+      "expect_kind": "one",
+      "expect_name": "S19"
+    },
+    {
+      "id": "V21a",
+      "tz_offset_minutes": 480,
+      "query": "log 12-19 16:56",
+      "expect_kind": "one",
+      "expect_name": "S20"
+    },
+    {
+      "id": "V21b",
+      "tz_offset_minutes": 480,
+      "query": "log · 12-19 16:56",
+      "expect_kind": "not_found",
+      "expect_total": 19
+    },
+    {
+      "id": "V22",
+      "tz_offset_minutes": 480,
+      "query": "会议 12-19 17:10",
+      "expect_kind": "one",
+      "expect_name": "S17"
+    },
+    {
+      "id": "V23",
+      "tz_offset_minutes": 480,
+      "query": "fix the build [unknown-app]",
+      "expect_kind": "not_found",
+      "expect_total": 19
+    }
+  ],
+  "list_vectors": [
+    {
+      "id": "F1",
+      "tz_offset_minutes": 480,
+      "source": "metawork",
+      "query": "你好",
+      "expect_names": ["S4"]
+    },
+    {
+      "id": "F2",
+      "tz_offset_minutes": 480,
+      "source": "metawork",
+      "query": "build",
+      "expect_names": ["S6"]
+    },
+    {
+      "id": "F3",
+      "tz_offset_minutes": 480,
+      "source": "metacodes",
+      "query": "new custom",
+      "expect_names": ["S9"]
+    },
+    {
+      "id": "F4",
+      "tz_offset_minutes": 480,
+      "source": "metacodes",
+      "query": "你好",
+      "expect_names": ["S1", "S2", "S3"]
+    },
+    {
+      "id": "F5",
+      "tz_offset_minutes": 480,
+      "source": "all",
+      "sort": "created_desc",
+      "include_archived": false,
+      "expect_names": [
+        "S7", "S8", "S6", "S5", "S15", "S17", "S2", "S1", "S16",
+        "S3", "S20", "S19", "S18", "S9", "S11", "S12", "S14", "S13", "S4"
+      ]
+    },
+    {
+      "id": "F6",
+      "tz_offset_minutes": 480,
+      "source": "all",
+      "query": "ftb",
+      "match_mode": "picker",
+      "expect_names": ["S5", "S6"]
+    },
+    {
+      "id": "F7",
+      "tz_offset_minutes": 480,
+      "source": "all",
+      "query": "ftb",
+      "match_mode": "exact_or_substring",
+      "expect_names": []
+    },
+    {
+      "id": "F8",
+      "tz_offset_minutes": 480,
+      "source": "all",
+      "query": "000001a25100000000000005",
+      "expect_names": ["S5", "S11"]
+    },
+    {
+      "id": "F9",
+      "tz_offset_minutes": 480,
+      "source": "all",
+      "query": "000001a287d8",
+      "expect_names": []
+    }
+  ],
+  "auto_title_vectors": [
+    {
+      "id": "AT1",
+      "tz_offset_minutes": 480,
+      "entries": [
+        {
+          "name": "A1",
+          "session_id": "000001a29000000000000001",
+          "title_guess": "raw guess 1",
+          "auto_title": "auto summary",
+          "custom_title": "user pinned",
+          "created_at_ms": 1797670567000,
+          "updated_ns": 300,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes"
+        },
+        {
+          "name": "A2",
+          "session_id": "000001a29000000000000002",
+          "title_guess": "raw guess 2",
+          "auto_title": "auto summary",
+          "custom_title": "",
+          "created_at_ms": 1797670568000,
+          "updated_ns": 200,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes"
+        },
+        {
+          "name": "A3",
+          "session_id": "000001a29000000000000003",
+          "title_guess": "raw guess 3",
+          "auto_title": "",
+          "custom_title": "",
+          "created_at_ms": 1797670569000,
+          "updated_ns": 100,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes"
+        }
+      ],
+      "expect_labels": [
+        { "name": "A1", "display_label": "user pinned", "title_source": "user" },
+        { "name": "A2", "display_label": "auto summary", "title_source": "auto" },
+        { "name": "A3", "display_label": "raw guess 3", "title_source": "guess" }
+      ],
+      "resolve_checks": [
+        { "query": "user pinned", "expect_kind": "one", "expect_name": "A1" },
+        { "query": "auto summary", "expect_kind": "one", "expect_name": "A2" },
+        { "query": "raw guess 2", "expect_kind": "not_found" },
+        { "query": "raw guess 1", "expect_kind": "not_found" },
+        { "query": "raw guess 3", "expect_kind": "one", "expect_name": "A3" }
+      ]
+    },
+    {
+      "id": "AT2",
+      "tz_offset_minutes": 480,
+      "entries": [
+        {
+          "name": "B1",
+          "session_id": "000001a29000000000000011",
+          "title_guess": "first raw",
+          "auto_title": "排查构建超时",
+          "custom_title": "",
+          "created_at_ms": 1797670567000,
+          "updated_ns": 200,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes"
+        },
+        {
+          "name": "B2",
+          "session_id": "000001a29000000000000012",
+          "title_guess": "second raw",
+          "auto_title": "排查构建超时",
+          "custom_title": "",
+          "created_at_ms": 1797671400000,
+          "updated_ns": 100,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes"
+        }
+      ],
+      "expect_labels": [
+        { "name": "B1", "display_label": "排查构建超时 · 12-19 16:56", "title_source": "auto" },
+        { "name": "B2", "display_label": "排查构建超时 · 12-19 17:10", "title_source": "auto" }
+      ],
+      "resolve_checks": [
+        { "query": "排查构建超时 · 12-19 16:56", "expect_kind": "one", "expect_name": "B1" },
+        { "query": "排查构建超时 12-19 17:10", "expect_kind": "one", "expect_name": "B2" },
+        { "query": "first raw", "expect_kind": "not_found" }
+      ]
+    }
+  ],
+  "supplemental_resolve_vectors": [
+    {
+      "id": "SV1",
+      "tz_offset_minutes": 480,
+      "query": "\u0007",
+      "expect_kind": "empty_query"
+    },
+    {
+      "id": "SV2",
+      "tz_offset_minutes": 480,
+      "query": "  \u0001\u001b\u007f  ",
+      "expect_kind": "empty_query"
+    },
+    {
+      "id": "SV3",
+      "tz_offset_minutes": 480,
+      "query": "\u0085\u009b",
+      "expect_kind": "empty_query"
+    }
+  ]
+}

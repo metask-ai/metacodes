@@ -195,12 +195,26 @@ pub fn restoredMetaWithProduct(
         }
     }
     const effective_product = if (writer_product.len > 0) writer_product else transcript.DEFAULT_WRITER_PRODUCT;
+    const existing_creator = if (object.get("creator_product")) |v| if (v == .string and v.string.len > 0) v.string else "" else "";
+    const existing_writer = if (object.get("writer_product")) |v| if (v == .string and v.string.len > 0) v.string else "" else "";
+    const creator_product = if (existing_creator.len > 0) existing_creator else if (existing_writer.len > 0) existing_writer else effective_product;
     const model_str = if (object.get("model")) |v| if (v == .string) v.string else "" else "";
     const existing_title = if (object.get("title_guess")) |v| if (v == .string) v.string else "" else "";
     const title_str = if (report_id) |id|
         try std.fmt.allocPrint(arena, "[{s}] {s}", .{ id, existing_title })
     else
         existing_title;
+    const auto_title = if (object.get("auto_title")) |v| if (v == .string) v.string else "" else "";
+    const custom_title = if (object.get("custom_title")) |v| if (v == .string) v.string else "" else "";
+    const archived = if (object.get("archived")) |v| if (v == .bool) v.bool else false else false;
+    const now_ns = util_time.nowWallNs();
+    const created_at_ms: i64 = blk: {
+        if (object.get("created_at_ms")) |v| if (v == .integer and v.integer > 0) {
+            if (std.math.cast(i64, v.integer)) |ms| break :blk ms;
+        };
+        const ms = @divFloor(now_ns, std.time.ns_per_ms);
+        break :blk if (ms > 0) std.math.cast(i64, ms) orelse 0 else 0;
+    };
     const compact_boundary: ?i64 = if (object.get("compact_boundary")) |v| if (v == .integer) v.integer else null else null;
     const compact_summary: ?[]const u8 = if (object.get("compact_summary")) |v| if (v == .string) v.string else null else null;
 
@@ -208,18 +222,29 @@ pub fn restoredMetaWithProduct(
     var w: std.Io.Writer.Allocating = .fromArrayList(arena, &buf);
     defer buf = w.toArrayList();
     w.writer.print(
-        "{{\"format_version\":{d},\"writer_product\":{f},\"kernel_version\":{f},\"model\":{f},\"last_modified_ns\":{d},\"message_count\":{d}",
+        "{{\"format_version\":{d},\"writer_product\":{f},\"creator_product\":{f},\"kernel_version\":{f},\"model\":{f},\"created_at_ms\":{d},\"last_modified_ns\":{d},\"message_count\":{d}",
         .{
             transcript.FORMAT_VERSION,
             std.json.fmt(effective_product, .{}),
+            std.json.fmt(creator_product, .{}),
             std.json.fmt(transcript.KERNEL_VERSION, .{}),
             std.json.fmt(model_str, .{}),
-            util_time.nowWallNs(),
+            created_at_ms,
+            now_ns,
             message_count,
         },
     ) catch return error.OutOfMemory;
     if (report_id != null or object.get("title_guess") != null) {
         w.writer.print(",\"title_guess\":{f}", .{std.json.fmt(title_str, .{})}) catch return error.OutOfMemory;
+    }
+    if (auto_title.len > 0) {
+        w.writer.print(",\"auto_title\":{f}", .{std.json.fmt(auto_title, .{})}) catch return error.OutOfMemory;
+    }
+    if (custom_title.len > 0 or object.get("custom_title") != null) {
+        w.writer.print(",\"custom_title\":{f}", .{std.json.fmt(custom_title, .{})}) catch return error.OutOfMemory;
+    }
+    if (archived or object.get("archived") != null) {
+        w.writer.print(",\"archived\":{s}", .{if (archived) "true" else "false"}) catch return error.OutOfMemory;
     }
     if (compact_boundary) |cb| {
         w.writer.print(",\"compact_boundary\":{d}", .{cb}) catch return error.OutOfMemory;
@@ -687,4 +712,73 @@ test "restore refuses invalid meta, corrupted v2 meta, and oversized rendered me
     const list = try transcript.listSessions("/work/project", state.stateRoot(), testing.allocator);
     defer transcript.freeSessionList(list, testing.allocator);
     try testing.expectEqual(@as(usize, 0), list.len);
+}
+
+test "export and restore preserve creator_product, custom_title, auto_title, created_at_ms, archived, byte_size, and extras" {
+    var state: TestState = .{ .tmp = undefined };
+    try state.init();
+    defer state.deinit();
+
+    const sid = session_id.gen();
+    const dir = try transcript.sessionDir(testing.allocator, state.stateRoot(), "/source/project", sid);
+    defer testing.allocator.free(dir);
+
+    {
+        var conv = Conversation.init(testing.allocator);
+        defer conv.deinit();
+        try conv.appendText(.user, "original guess");
+        try conv.appendText(.assistant, "assistant answer");
+        var writer = try transcript.Writer.init(testing.allocator, "/source/project", state.stateRoot(), "test-model", sid);
+        defer writer.deinit();
+        writer.setWriterProduct("metawork");
+        try testing.expectEqual(transcript.FlushOutcome.written, writer.flushWithOutcome(&conv));
+        try testing.expect(try writer.writeAutoTitle("auto bundled title"));
+        try writer.rename("custom bundled title");
+        try writer.setArchived(true);
+    }
+
+    const orig_meta = try transcript.readSessionMeta(dir, testing.allocator);
+    defer orig_meta.deinit(testing.allocator);
+    try testing.expect(orig_meta.created_at_ms > 0);
+
+    {
+        const before_raw = try readTestFile(dir, meta_name);
+        defer testing.allocator.free(before_raw);
+        const trimmed = std.mem.trimEnd(u8, before_raw, "\r\n ");
+        const with_extra = try std.fmt.allocPrint(testing.allocator, "{s},\"bundle_ext\":{{\"v\":7}}}}\n", .{trimmed[0 .. trimmed.len - 1]});
+        defer testing.allocator.free(with_extra);
+        try writeSessionFile(testing.allocator, dir, meta_name, with_extra);
+    }
+
+    var bundle = try collect(testing.allocator, dir);
+    defer bundle.deinit(testing.allocator);
+    try state.tmp.dir.createDirPath(testing.io, "exported_v8");
+    const dest = try std.fmt.allocPrint(testing.allocator, "{s}/exported_v8", .{state.root()});
+    defer testing.allocator.free(dest);
+    try writeNew(testing.allocator, &bundle, dest);
+    const exported_transcript = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ dest, transcript_name });
+    defer testing.allocator.free(exported_transcript);
+
+    const restored = try restoreWithProduct(testing.allocator, state.stateRoot(), "/restored/project", exported_transcript, null, "metacodes");
+    try testing.expectEqual(@as(usize, 2), restored.message_count);
+
+    const listed = try transcript.listSessions("/restored/project", state.stateRoot(), testing.allocator);
+    defer transcript.freeSessionList(listed, testing.allocator);
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("metacodes", listed[0].writer_product);
+    try testing.expectEqualStrings("metawork", listed[0].creator_product);
+    try testing.expectEqualStrings("custom bundled title", listed[0].title);
+    try testing.expectEqualStrings("custom bundled title", listed[0].custom_title);
+    try testing.expectEqualStrings("auto bundled title", listed[0].auto_title);
+    try testing.expectEqualStrings("original guess", listed[0].title_guess);
+    try testing.expectEqual(orig_meta.created_at_ms, listed[0].created_at_ms);
+    try testing.expect(listed[0].archived);
+    try testing.expect(listed[0].byte_size > 0);
+
+    const restored_meta_raw = try readTestFile(listed[0].path, meta_name);
+    defer testing.allocator.free(restored_meta_raw);
+    const restored_transcript_raw = try readTestFile(listed[0].path, transcript_name);
+    defer testing.allocator.free(restored_transcript_raw);
+    try testing.expectEqual(@as(u64, restored_meta_raw.len + restored_transcript_raw.len), listed[0].byte_size);
+    try testing.expect(std.mem.indexOf(u8, restored_meta_raw, "\"bundle_ext\":{\"v\":7}") != null);
 }

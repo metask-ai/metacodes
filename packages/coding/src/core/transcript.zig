@@ -100,6 +100,69 @@ const MAX_TRANSCRIPT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TRANSCRIPT_LINE_BYTES: usize = 16 * 1024 * 1024;
 pub const LEGACY_TITLE_SCAN_BYTES: usize = 512 * 1024;
 pub const MAX_META_BYTES: usize = 1 * 1024 * 1024;
+pub const MAX_CUSTOM_TITLE_BYTES: usize = 256;
+
+pub const TitleValidationError = error{
+    TitleTooLong,
+    InvalidCustomTitle,
+};
+
+pub const MetaMutationError = error{
+    NotFound,
+    NotDirectory,
+    SessionOpen,
+    LockBusy,
+    UnsupportedTranscriptFormat,
+    InvalidMeta,
+    MetaTooLarge,
+    TitleTooLong,
+    InvalidCustomTitle,
+    AccessDenied,
+    NoSpace,
+    NoParentDir,
+    PathTooLong,
+    OpenFailed,
+    ReadFailed,
+    WriteFailed,
+    SyncFailed,
+    RenameFailed,
+    OutOfMemory,
+};
+
+fn isTitleWhitespace(cp: u21) bool {
+    return cp == ' ' or
+        cp == 0x00a0 or
+        cp == 0x1680 or
+        (cp >= 0x2000 and cp <= 0x200a) or
+        cp == 0x202f or
+        cp == 0x205f or
+        cp == 0x3000 or
+        cp == 0xfeff;
+}
+
+pub fn validateCustomTitle(title: []const u8) TitleValidationError!void {
+    if (title.len == 0) return;
+    if (title.len > MAX_CUSTOM_TITLE_BYTES) return error.TitleTooLong;
+    if (!std.unicode.utf8ValidateSlice(title)) return error.InvalidCustomTitle;
+    var has_non_ws = false;
+    var iter = std.unicode.Utf8View.initUnchecked(title).iterator();
+    while (iter.nextCodepoint()) |cp| {
+        if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return error.InvalidCustomTitle;
+        if (cp == 0x2028 or cp == 0x2029) return error.InvalidCustomTitle;
+        if ((cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069) or cp == 0x200e or cp == 0x200f or cp == 0x061c) {
+            return error.InvalidCustomTitle;
+        }
+        if (!isTitleWhitespace(cp)) has_non_ws = true;
+    }
+    if (!has_non_ws) return error.InvalidCustomTitle;
+}
+
+pub fn createdAtMsFromSessionId(id: []const u8) ?i64 {
+    if (SessionId.fromSlice(id) == null) return null;
+    const raw = std.fmt.parseInt(u64, id[0..16], 16) catch return null;
+    if (raw == 0) return null;
+    return std.math.cast(i64, raw);
+}
 
 /// genSessionId 是 session_id.gen 的兼容别名(保留供既有调用方;新代码直接用 session_id.gen)。
 pub fn genSessionId() SessionId {
@@ -613,6 +676,36 @@ pub const Writer = struct {
         self.needs_repair = false;
     }
 
+    pub fn rename(self: *Writer, custom_title: []const u8) MetaMutationError!void {
+        try validateCustomTitle(custom_title);
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
+        _ = try self.mutateMetaLocked(.{ .rename = custom_title });
+    }
+
+    pub fn setArchived(self: *Writer, archived: bool) MetaMutationError!void {
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
+        _ = try self.mutateMetaLocked(.{ .set_archived = archived });
+    }
+
+    pub fn writeAutoTitle(self: *Writer, auto_title: []const u8) MetaMutationError!bool {
+        if (auto_title.len == 0) return error.InvalidCustomTitle;
+        try validateCustomTitle(auto_title);
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
+        return self.mutateMetaLocked(.{ .set_auto_title_if_not_custom = auto_title });
+    }
+
+    fn mutateMetaLocked(self: *Writer, patch: MetaPatch) MetaMutationError!bool {
+        if (!self.session_lock.isHeldFor(self.dir)) return error.LockBusy;
+        var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.PathTooLong;
+        var lock = file_lock.acquire(lock_path, .{}) catch |err| return mapFileLockError(err);
+        defer lock.release();
+        return applyMetaPatchUnderLocks(self.allocator, self.dir, patch, self.model, self.writer_product);
+    }
+
     fn writeAllFd(fd: pfs.Fd, bytes: []const u8) !void {
         var written: usize = 0;
         while (written < bytes.len) {
@@ -818,24 +911,103 @@ fn printableTitle(text: []const u8, buf: *TitleBuffer) []const u8 {
     return buf[0..len];
 }
 
+const MetaPersistence = struct {
+    creator_product: []const u8 = "",
+    created_at_ms: i64 = 0,
+    auto_title: []const u8 = "",
+    custom_title: []const u8 = "",
+    archived: bool = false,
+
+    fn deinit(self: MetaPersistence, allocator: std.mem.Allocator) void {
+        if (self.creator_product.len > 0) allocator.free(self.creator_product);
+        if (self.auto_title.len > 0) allocator.free(self.auto_title);
+        if (self.custom_title.len > 0) allocator.free(self.custom_title);
+    }
+};
+
+fn extractPersistedMetaFields(bytes: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!MetaPersistence {
+    const repaired = if (std.unicode.utf8ValidateSlice(bytes)) null else try utf8.repairInvalidUtf8(allocator, bytes);
+    defer if (repaired) |owned| allocator.free(owned);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, repaired orelse bytes, .{ .allocate = .alloc_always }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{},
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{};
+    const obj = parsed.value.object;
+    const raw_creator = if (obj.get("creator_product")) |v| (if (v == .string and v.string.len > 0) v.string else "") else "";
+    const raw_writer = if (obj.get("writer_product")) |v| (if (v == .string and v.string.len > 0) v.string else "") else "";
+    const creator_src = if (raw_creator.len > 0) raw_creator else raw_writer;
+    const creator = if (creator_src.len > 0) try allocator.dupe(u8, creator_src) else "";
+    errdefer if (creator.len > 0) allocator.free(creator);
+    const auto_src = if (obj.get("auto_title")) |v| (if (v == .string) v.string else "") else "";
+    const auto_title = if (auto_src.len > 0) try allocator.dupe(u8, auto_src) else "";
+    errdefer if (auto_title.len > 0) allocator.free(auto_title);
+    const custom_src = if (obj.get("custom_title")) |v| (if (v == .string) v.string else "") else "";
+    const custom_title = if (custom_src.len > 0) try allocator.dupe(u8, custom_src) else "";
+    errdefer if (custom_title.len > 0) allocator.free(custom_title);
+    const created_at_ms: i64 = blk: {
+        const v = obj.get("created_at_ms") orelse break :blk 0;
+        if (v != .integer or v.integer <= 0) break :blk 0;
+        break :blk std.math.cast(i64, v.integer) orelse 0;
+    };
+    const archived: bool = if (obj.get("archived")) |v| (if (v == .bool) v.bool else false) else false;
+    return .{
+        .creator_product = creator,
+        .created_at_ms = created_at_ms,
+        .auto_title = auto_title,
+        .custom_title = custom_title,
+        .archived = archived,
+    };
+}
+
+fn resolveCreatedAtMs(existing_ms: i64, dir: []const u8, has_existing_meta: bool, fallback_ns: i128) i64 {
+    if (existing_ms > 0) return existing_ms;
+    if (has_existing_meta) {
+        if (createdAtMsFromSessionId(std.fs.path.basename(dir))) |from_id| return from_id;
+    }
+    const ms = @divFloor(fallback_ns, std.time.ns_per_ms);
+    if (ms <= 0) return 0;
+    return std.math.cast(i64, ms) orelse 0;
+}
+
 fn renderMeta(
     w: *std.Io.Writer,
     fields: MetaFields,
     last_modified_ns: i128,
     writer_product: []const u8,
+    kernel_ver: []const u8,
+    persistence: MetaPersistence,
     preserved_extras: ?[]const u8,
 ) !void {
     const product = if (writer_product.len > 0) writer_product else DEFAULT_WRITER_PRODUCT;
+    const creator = if (persistence.creator_product.len > 0) persistence.creator_product else product;
+    const effective_kernel = if (kernel_ver.len > 0) kernel_ver else KERNEL_VERSION;
     try w.print("{{\"format_version\":{d},\"writer_product\":", .{FORMAT_VERSION});
     try util_json.writeJsonString(w, product);
+    try w.writeAll(",\"creator_product\":");
+    try util_json.writeJsonString(w, creator);
     try w.writeAll(",\"kernel_version\":");
-    try util_json.writeJsonString(w, KERNEL_VERSION);
+    try util_json.writeJsonString(w, effective_kernel);
     try w.writeAll(",\"model\":");
     try util_json.writeJsonString(w, fields.model);
-    try w.print(",\"last_modified_ns\":{d},\"message_count\":{d},\"title_guess\":", .{ last_modified_ns, fields.message_count });
+    try w.print(",\"created_at_ms\":{d},\"last_modified_ns\":{d},\"message_count\":{d},\"title_guess\":", .{
+        persistence.created_at_ms,
+        last_modified_ns,
+        fields.message_count,
+    });
     var title_buf: TitleBuffer = undefined;
     try util_json.writeJsonString(w, displayTitle(fields.title_guess, &title_buf));
-    try w.print(",\"compact_boundary\":{d},\"compact_summary\":", .{fields.compact_boundary});
+    if (persistence.auto_title.len > 0) {
+        try w.writeAll(",\"auto_title\":");
+        try util_json.writeJsonString(w, persistence.auto_title);
+    }
+    try w.writeAll(",\"custom_title\":");
+    try util_json.writeJsonString(w, persistence.custom_title);
+    try w.print(",\"archived\":{s},\"compact_boundary\":{d},\"compact_summary\":", .{
+        if (persistence.archived) "true" else "false",
+        fields.compact_boundary,
+    });
     if (fields.compact_summary) |summary| {
         try util_json.writeJsonString(w, summary);
     } else {
@@ -882,9 +1054,18 @@ fn prepareMetaBytes(
         null;
     defer if (preserved_extras) |bytes| allocator.free(bytes);
 
+    var persistence = if (existing_meta) |bytes|
+        try extractPersistedMetaFields(bytes, allocator)
+    else
+        MetaPersistence{};
+    defer persistence.deinit(allocator);
+
+    const now_ns = util_time.nowWallNs();
+    persistence.created_at_ms = resolveCreatedAtMs(persistence.created_at_ms, dir, existing_meta != null, now_ns);
+
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
-    try renderMeta(&aw.writer, fields, util_time.nowWallNs(), writer_product, preserved_extras);
+    try renderMeta(&aw.writer, fields, now_ns, writer_product, KERNEL_VERSION, persistence, preserved_extras);
     if (aw.written().len > MAX_META_BYTES) return error.MetaTooLarge;
     return aw.toOwnedSlice();
 }
@@ -1894,6 +2075,35 @@ fn parseMessageLine(line: []const u8, allocator: std.mem.Allocator) !msg_mod.Mes
 // Session 列表：扫 `<state_root>/projects/<cwd_hash>/` 所有子目录读 meta.json
 // ============================================================================
 
+pub const SessionMeta = struct {
+    format_version: u32 = FORMAT_VERSION,
+    writer_product: []const u8 = "",
+    creator_product: []const u8 = "",
+    kernel_version: []const u8 = "",
+    model: []const u8 = "",
+    created_at_ms: i64 = 0,
+    last_modified_ns: i128 = 0,
+    message_count: usize = 0,
+    title_guess: []const u8 = "",
+    auto_title: []const u8 = "",
+    custom_title: []const u8 = "",
+    archived: bool = false,
+    byte_size: u64 = 0,
+    compact_boundary: usize = 0,
+    compact_summary: ?[]const u8 = null,
+
+    pub fn deinit(self: SessionMeta, allocator: std.mem.Allocator) void {
+        if (self.writer_product.len > 0) allocator.free(self.writer_product);
+        if (self.creator_product.len > 0) allocator.free(self.creator_product);
+        if (self.kernel_version.len > 0) allocator.free(self.kernel_version);
+        if (self.model.len > 0) allocator.free(self.model);
+        if (self.title_guess.len > 0) allocator.free(self.title_guess);
+        if (self.auto_title.len > 0) allocator.free(self.auto_title);
+        if (self.custom_title.len > 0) allocator.free(self.custom_title);
+        if (self.compact_summary) |summary| allocator.free(summary);
+    }
+};
+
 pub const SessionListEntry = struct {
     id: []const u8,
     path: []const u8,
@@ -1904,6 +2114,13 @@ pub const SessionListEntry = struct {
     format_version: u32 = FORMAT_VERSION,
     writer_product: []const u8 = "",
     kernel_version: []const u8 = "",
+    creator_product: []const u8 = "",
+    title_guess: []const u8 = "",
+    auto_title: []const u8 = "",
+    custom_title: []const u8 = "",
+    created_at_ms: i64 = 0,
+    archived: bool = false,
+    byte_size: u64 = 0,
 };
 
 pub fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.Allocator) ![]SessionListEntry {
@@ -1932,31 +2149,50 @@ pub fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.A
         const full_path = try sessionDir(allocator, state_root, cwd, parsed_id);
         errdefer allocator.free(full_path);
 
-        const meta = readMeta(full_path, allocator) catch {
+        const meta = readSessionMeta(full_path, allocator) catch {
             allocator.free(full_path);
             continue;
         };
-        errdefer {
-            allocator.free(meta.title);
-            allocator.free(meta.model);
-            if (meta.writer_product.len > 0) allocator.free(meta.writer_product);
-            if (meta.kernel_version.len > 0) allocator.free(meta.kernel_version);
-        }
+        var meta_owned = meta;
+        errdefer meta_owned.deinit(allocator);
+
+        const effective_title_src = if (meta_owned.custom_title.len > 0)
+            meta_owned.custom_title
+        else if (meta_owned.auto_title.len > 0)
+            meta_owned.auto_title
+        else
+            meta_owned.title_guess;
+        const title_owned = try allocator.dupe(u8, effective_title_src);
+        errdefer allocator.free(title_owned);
 
         const id_owned = try allocator.dupe(u8, name);
         errdefer allocator.free(id_owned);
 
-        try list.append(allocator, .{
+        if (meta_owned.compact_summary) |summary| {
+            allocator.free(summary);
+            meta_owned.compact_summary = null;
+        }
+
+        const entry: SessionListEntry = .{
             .id = id_owned,
             .path = full_path,
-            .title = meta.title,
-            .last_modified_ns = meta.last_modified_ns,
-            .message_count = meta.message_count,
-            .model = meta.model,
-            .format_version = meta.format_version,
-            .writer_product = meta.writer_product,
-            .kernel_version = meta.kernel_version,
-        });
+            .title = title_owned,
+            .last_modified_ns = meta_owned.last_modified_ns,
+            .message_count = meta_owned.message_count,
+            .model = meta_owned.model,
+            .format_version = meta_owned.format_version,
+            .writer_product = meta_owned.writer_product,
+            .kernel_version = meta_owned.kernel_version,
+            .creator_product = meta_owned.creator_product,
+            .title_guess = meta_owned.title_guess,
+            .auto_title = meta_owned.auto_title,
+            .custom_title = meta_owned.custom_title,
+            .created_at_ms = meta_owned.created_at_ms,
+            .archived = meta_owned.archived,
+            .byte_size = meta_owned.byte_size,
+        };
+        try list.append(allocator, entry);
+        meta_owned = .{};
     }
 
     const out = try list.toOwnedSlice(allocator);
@@ -1972,9 +2208,13 @@ fn freeSessionEntryFields(e: SessionListEntry, allocator: std.mem.Allocator) voi
     allocator.free(e.id);
     allocator.free(e.path);
     allocator.free(e.title);
-    allocator.free(e.model);
+    if (e.model.len > 0) allocator.free(e.model);
     if (e.writer_product.len > 0) allocator.free(e.writer_product);
     if (e.kernel_version.len > 0) allocator.free(e.kernel_version);
+    if (e.creator_product.len > 0) allocator.free(e.creator_product);
+    if (e.title_guess.len > 0) allocator.free(e.title_guess);
+    if (e.auto_title.len > 0) allocator.free(e.auto_title);
+    if (e.custom_title.len > 0) allocator.free(e.custom_title);
 }
 
 fn parseFormatVersionValue(v: ?std.json.Value) error{InvalidMeta}!u32 {
@@ -2176,11 +2416,16 @@ pub fn checkRestorableFormat(session_dir: []const u8, allocator: std.mem.Allocat
 fn isKnownMetaKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "format_version") or
         std.mem.eql(u8, key, "writer_product") or
+        std.mem.eql(u8, key, "creator_product") or
         std.mem.eql(u8, key, "kernel_version") or
         std.mem.eql(u8, key, "model") or
+        std.mem.eql(u8, key, "created_at_ms") or
         std.mem.eql(u8, key, "last_modified_ns") or
         std.mem.eql(u8, key, "message_count") or
         std.mem.eql(u8, key, "title_guess") or
+        std.mem.eql(u8, key, "auto_title") or
+        std.mem.eql(u8, key, "custom_title") or
+        std.mem.eql(u8, key, "archived") or
         std.mem.eql(u8, key, "compact_boundary") or
         std.mem.eql(u8, key, "compact_summary");
 }
@@ -2219,47 +2464,82 @@ pub fn extractMetaExtrasJson(meta_bytes: []const u8, allocator: std.mem.Allocato
     return extras.toOwnedSlice(allocator);
 }
 
-fn readMeta(session_dir: []const u8, allocator: std.mem.Allocator) !struct {
-    title: []const u8,
-    model: []const u8,
-    last_modified_ns: i128,
-    message_count: usize,
-    format_version: u32,
-    writer_product: []const u8,
-    kernel_version: []const u8,
-} {
-    var parsed = try readMetaJson(session_dir, allocator, false);
-    defer parsed.deinit();
-    const root = parsed.value;
-    const fmt_ver = try parseFormatVersionValue(root.object.get("format_version"));
-    const title_v = root.object.get("title_guess") orelse std.json.Value{ .string = "" };
-    const model_v = root.object.get("model") orelse std.json.Value{ .string = "" };
-    const lm_v = root.object.get("last_modified_ns") orelse std.json.Value{ .integer = 0 };
-    const mc_v = root.object.get("message_count") orelse std.json.Value{ .integer = 0 };
-    const wp_str = if (root.object.get("writer_product")) |v| (if (v == .string) v.string else "") else "";
-    const kv_str = if (root.object.get("kernel_version")) |v| (if (v == .string) v.string else "") else "";
+fn transcriptFileByteSize(session_dir: []const u8) u64 {
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&path_buf, "{s}/transcript.jsonl", .{session_dir}) catch return 0;
+    const st = pfs.statNoFollow(path.ptr) catch return 0;
+    return if (st.kind == .regular) st.size else 0;
+}
+
+pub fn readSessionMeta(session_dir: []const u8, allocator: std.mem.Allocator) !SessionMeta {
+    var result = try readMetaJsonWithSize(session_dir, allocator, false);
+    defer result.parsed.deinit();
+    const root = result.parsed.value;
+    const obj = root.object;
+    const fmt_ver = try parseFormatVersionValue(obj.get("format_version"));
+    const title_v = obj.get("title_guess") orelse std.json.Value{ .string = "" };
+    const model_v = obj.get("model") orelse std.json.Value{ .string = "" };
+    const lm_v = obj.get("last_modified_ns") orelse std.json.Value{ .integer = 0 };
+    const mc_v = obj.get("message_count") orelse std.json.Value{ .integer = 0 };
+    const wp_str = if (obj.get("writer_product")) |v| (if (v == .string) v.string else "") else "";
+    const cp_raw = if (obj.get("creator_product")) |v| (if (v == .string and v.string.len > 0) v.string else "") else "";
+    const cp_str = if (cp_raw.len > 0) cp_raw else wp_str;
+    const kv_str = if (obj.get("kernel_version")) |v| (if (v == .string) v.string else "") else "";
+    const auto_str = if (obj.get("auto_title")) |v| (if (v == .string) v.string else "") else "";
+    const custom_str = if (obj.get("custom_title")) |v| (if (v == .string) v.string else "") else "";
+    const archived = if (obj.get("archived")) |v| (if (v == .bool) v.bool else false) else false;
+    const cb_v = obj.get("compact_boundary");
+    const compact_boundary: usize = if (cb_v) |v| (if (v == .integer) std.math.cast(usize, v.integer) orelse 0 else 0) else 0;
+    const cs_v = obj.get("compact_summary");
+    const cs_str: ?[]const u8 = if (cs_v) |v| (if (v == .string) v.string else null) else null;
 
     const message_count = if (mc_v == .integer) std.math.cast(usize, mc_v.integer) orelse return error.InvalidMeta else 0;
+    const last_modified_ns: i128 = if (lm_v == .integer) lm_v.integer else 0;
+    const explicit_created_ms: i64 = blk: {
+        const v = obj.get("created_at_ms") orelse break :blk 0;
+        if (v != .integer or v.integer <= 0) break :blk 0;
+        break :blk std.math.cast(i64, v.integer) orelse 0;
+    };
+    const created_at_ms = resolveCreatedAtMs(explicit_created_ms, session_dir, true, last_modified_ns);
+
     const stored_title = if (title_v == .string) title_v.string else "";
     const rederived = if (context_blocks.isRenderedPrefix(stored_title) or std.mem.startsWith(u8, stored_title, SKILL_INVOCATION_LEAD))
         try rederivedTitle(session_dir, allocator)
     else
         null;
-    const title = rederived orelse try allocator.dupe(u8, stored_title);
-    errdefer allocator.free(title);
-    const model = try allocator.dupe(u8, if (model_v == .string) model_v.string else "");
-    errdefer allocator.free(model);
+    const title_guess = if (rederived) |r| r else if (stored_title.len > 0) try allocator.dupe(u8, stored_title) else "";
+    errdefer if (title_guess.len > 0) allocator.free(title_guess);
+    const model_src = if (model_v == .string) model_v.string else "";
+    const model = if (model_src.len > 0) try allocator.dupe(u8, model_src) else "";
+    errdefer if (model.len > 0) allocator.free(model);
     const writer_product = if (wp_str.len > 0) try allocator.dupe(u8, wp_str) else "";
     errdefer if (writer_product.len > 0) allocator.free(writer_product);
+    const creator_product = if (cp_str.len > 0) try allocator.dupe(u8, cp_str) else "";
+    errdefer if (creator_product.len > 0) allocator.free(creator_product);
     const kernel_version = if (kv_str.len > 0) try allocator.dupe(u8, kv_str) else "";
+    errdefer if (kernel_version.len > 0) allocator.free(kernel_version);
+    const auto_title = if (auto_str.len > 0) try allocator.dupe(u8, auto_str) else "";
+    errdefer if (auto_title.len > 0) allocator.free(auto_title);
+    const custom_title = if (custom_str.len > 0) try allocator.dupe(u8, custom_str) else "";
+    errdefer if (custom_title.len > 0) allocator.free(custom_title);
+    const compact_summary: ?[]const u8 = if (cs_str) |s| try allocator.dupe(u8, s) else null;
+
     return .{
-        .title = title,
-        .model = model,
-        .last_modified_ns = if (lm_v == .integer) lm_v.integer else 0,
-        .message_count = message_count,
         .format_version = fmt_ver,
         .writer_product = writer_product,
+        .creator_product = creator_product,
         .kernel_version = kernel_version,
+        .model = model,
+        .created_at_ms = created_at_ms,
+        .last_modified_ns = last_modified_ns,
+        .message_count = message_count,
+        .title_guess = title_guess,
+        .auto_title = auto_title,
+        .custom_title = custom_title,
+        .archived = archived,
+        .byte_size = result.meta_byte_size + transcriptFileByteSize(session_dir),
+        .compact_boundary = compact_boundary,
+        .compact_summary = compact_summary,
     };
 }
 
@@ -2305,7 +2585,17 @@ fn parseTitleLine(line: []const u8, allocator: std.mem.Allocator) error{OutOfMem
     return m;
 }
 
+const MetaJsonWithSize = struct {
+    parsed: std.json.Parsed(std.json.Value),
+    meta_byte_size: u64,
+};
+
 fn readMetaJson(session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !std.json.Parsed(std.json.Value) {
+    const result = try readMetaJsonWithSize(session_dir, allocator, persist_repairs);
+    return result.parsed;
+}
+
+fn readMetaJsonWithSize(session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !MetaJsonWithSize {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/meta.json\x00", .{session_dir});
     const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
@@ -2343,7 +2633,216 @@ fn readMetaJson(session_dir: []const u8, allocator: std.mem.Allocator, persist_r
             };
         }
     }
-    return parsed;
+    return .{ .parsed = parsed, .meta_byte_size = all.items.len };
+}
+
+const MetaPatch = union(enum) {
+    rename: []const u8,
+    set_archived: bool,
+    set_auto_title_if_not_custom: []const u8,
+};
+
+fn mapFileLockError(err: file_lock.LockError) MetaMutationError {
+    return switch (err) {
+        error.NoParentDir => error.NotFound,
+        error.AccessDenied => error.AccessDenied,
+        error.LockBusy => error.LockBusy,
+        error.PathTooLong => error.PathTooLong,
+        error.NoSpace => error.NoSpace,
+    };
+}
+
+fn mapSessionLockError(err: session_lock.AcquireError) MetaMutationError {
+    return switch (err) {
+        error.SessionAlreadyOpen => error.SessionOpen,
+        error.NoParentDir => error.NotFound,
+        error.AccessDenied => error.AccessDenied,
+        error.PathTooLong => error.PathTooLong,
+        error.SessionLockFailed => error.LockBusy,
+    };
+}
+
+fn applyMetaPatchUnderLocks(
+    allocator: std.mem.Allocator,
+    session_dir: []const u8,
+    patch: MetaPatch,
+    fallback_model: ?[]const u8,
+    fallback_product: ?[]const u8,
+) MetaMutationError!bool {
+    const existing_meta = readMetaBytes(session_dir, allocator) catch |err| switch (err) {
+        error.NotFound => null,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.MetaTooLarge => return error.MetaTooLarge,
+        error.OpenFailed => return error.OpenFailed,
+        error.ReadFailed => return error.ReadFailed,
+        error.NoSpaceLeft => return error.PathTooLong,
+    };
+    defer if (existing_meta) |bytes| allocator.free(bytes);
+
+    if (existing_meta == null and fallback_model == null) return error.NotFound;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var writer_product: []const u8 = fallback_product orelse DEFAULT_WRITER_PRODUCT;
+    var kernel_ver: []const u8 = KERNEL_VERSION;
+    var fields: MetaFields = .{
+        .model = fallback_model orelse "",
+        .message_count = 0,
+        .title_guess = "",
+        .compact_boundary = 0,
+        .compact_summary = null,
+    };
+    var last_modified_ns: i128 = util_time.nowWallNs();
+    var persistence: MetaPersistence = .{
+        .creator_product = fallback_product orelse DEFAULT_WRITER_PRODUCT,
+        .created_at_ms = resolveCreatedAtMs(0, session_dir, false, last_modified_ns),
+    };
+    var preserved_extras: ?[]const u8 = null;
+
+    if (existing_meta) |bytes| {
+        try checkWritableMetaBytes(bytes, allocator);
+        const repaired = if (std.unicode.utf8ValidateSlice(bytes)) null else try utf8.repairInvalidUtf8(arena, bytes);
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, repaired orelse bytes, .{}) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidMeta,
+        };
+        if (parsed != .object) return error.InvalidMeta;
+        const obj = parsed.object;
+        if (obj.get("writer_product")) |v| if (v == .string and v.string.len > 0) {
+            writer_product = v.string;
+        };
+        if (obj.get("kernel_version")) |v| if (v == .string and v.string.len > 0) {
+            kernel_ver = v.string;
+        };
+        if (obj.get("model")) |v| if (v == .string) {
+            fields.model = v.string;
+        };
+        if (obj.get("message_count")) |v| if (v == .integer) {
+            fields.message_count = std.math.cast(usize, v.integer) orelse return error.InvalidMeta;
+        };
+        if (obj.get("title_guess")) |v| if (v == .string) {
+            fields.title_guess = v.string;
+        };
+        if (obj.get("compact_boundary")) |v| if (v == .integer) {
+            fields.compact_boundary = std.math.cast(usize, v.integer) orelse return error.InvalidMeta;
+        };
+        if (obj.get("compact_summary")) |v| if (v == .string) {
+            fields.compact_summary = v.string;
+        };
+        if (obj.get("last_modified_ns")) |v| if (v == .integer) {
+            last_modified_ns = v.integer;
+        };
+        const raw_creator = if (obj.get("creator_product")) |v| (if (v == .string and v.string.len > 0) v.string else "") else "";
+        const raw_writer = if (obj.get("writer_product")) |v| (if (v == .string and v.string.len > 0) v.string else "") else "";
+        persistence.creator_product = if (raw_creator.len > 0) raw_creator else if (raw_writer.len > 0) raw_writer else writer_product;
+        const explicit_created: i64 = blk: {
+            const v = obj.get("created_at_ms") orelse break :blk 0;
+            if (v != .integer or v.integer <= 0) break :blk 0;
+            break :blk std.math.cast(i64, v.integer) orelse 0;
+        };
+        persistence.created_at_ms = resolveCreatedAtMs(explicit_created, session_dir, true, last_modified_ns);
+        persistence.auto_title = if (obj.get("auto_title")) |v| (if (v == .string) v.string else "") else "";
+        persistence.custom_title = if (obj.get("custom_title")) |v| (if (v == .string) v.string else "") else "";
+        persistence.archived = if (obj.get("archived")) |v| (if (v == .bool) v.bool else false) else false;
+        preserved_extras = extractMetaExtrasJson(bytes, arena) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidMeta,
+        };
+    }
+
+    switch (patch) {
+        .rename => |new_title| persistence.custom_title = new_title,
+        .set_archived => |flag| persistence.archived = flag,
+        .set_auto_title_if_not_custom => |new_auto| {
+            if (persistence.custom_title.len > 0) return false;
+            persistence.auto_title = new_auto;
+        },
+    }
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    renderMeta(&aw.writer, fields, last_modified_ns, writer_product, kernel_ver, persistence, preserved_extras) catch return error.OutOfMemory;
+    if (aw.written().len > MAX_META_BYTES) return error.MetaTooLarge;
+    writePreparedMetaFile(session_dir, aw.written()) catch |err| return switch (err) {
+        error.NoSpaceLeft => error.PathTooLong,
+        error.MetaTooLarge => error.MetaTooLarge,
+        error.AccessDenied => error.AccessDenied,
+        error.NoSpace => error.NoSpace,
+        error.NoParentDir => error.NoParentDir,
+        error.PathTooLong => error.PathTooLong,
+        error.OpenFailed => error.OpenFailed,
+        error.WriteFailed => error.WriteFailed,
+        error.SyncFailed => error.SyncFailed,
+        error.RenameFailed => error.RenameFailed,
+        else => error.WriteFailed,
+    };
+    return true;
+}
+
+fn mutateInactiveSessionDir(allocator: std.mem.Allocator, session_dir: []const u8, patch: MetaPatch) MetaMutationError!void {
+    const dir_z = try allocator.dupeZ(u8, session_dir);
+    defer allocator.free(dir_z);
+    const st = pfs.statNoFollow(dir_z.ptr) catch |err| return switch (err) {
+        error.NotFound => error.NotFound,
+        error.Unavailable => if (isAccessErrno()) error.AccessDenied else error.OpenFailed,
+    };
+    if (st.kind != .directory) return error.NotDirectory;
+
+    var meta_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const meta_path = std.fmt.bufPrintZ(&meta_path_buf, "{s}/meta.json", .{session_dir}) catch return error.PathTooLong;
+    const meta_st = pfs.statNoFollow(meta_path.ptr) catch |err| return switch (err) {
+        error.NotFound => error.NotFound,
+        error.Unavailable => if (isAccessErrno()) error.AccessDenied else error.OpenFailed,
+    };
+    if (meta_st.kind != .regular) return error.InvalidMeta;
+
+    try checkWritableFormat(session_dir, allocator);
+
+    var held = session_lock.SessionLock.acquire(session_dir) catch |err| return mapSessionLockError(err);
+    defer held.release();
+
+    var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{session_dir}) catch return error.PathTooLong;
+    var lock = file_lock.acquire(lock_path, .{}) catch |err| return mapFileLockError(err);
+    defer lock.release();
+
+    _ = try applyMetaPatchUnderLocks(allocator, session_dir, patch, null, null);
+}
+
+pub fn renameSessionDir(allocator: std.mem.Allocator, session_dir: []const u8, custom_title: []const u8) MetaMutationError!void {
+    try validateCustomTitle(custom_title);
+    try mutateInactiveSessionDir(allocator, session_dir, .{ .rename = custom_title });
+}
+
+pub fn renameSession(
+    allocator: std.mem.Allocator,
+    state_root: StateRoot,
+    cwd: []const u8,
+    id: SessionId,
+    custom_title: []const u8,
+) MetaMutationError!void {
+    try validateCustomTitle(custom_title);
+    const dir = try sessionDir(allocator, state_root, cwd, id);
+    defer allocator.free(dir);
+    try mutateInactiveSessionDir(allocator, dir, .{ .rename = custom_title });
+}
+
+pub fn setArchivedDir(allocator: std.mem.Allocator, session_dir: []const u8, archived: bool) MetaMutationError!void {
+    try mutateInactiveSessionDir(allocator, session_dir, .{ .set_archived = archived });
+}
+
+pub fn setArchived(
+    allocator: std.mem.Allocator,
+    state_root: StateRoot,
+    cwd: []const u8,
+    id: SessionId,
+    archived: bool,
+) MetaMutationError!void {
+    const dir = try sessionDir(allocator, state_root, cwd, id);
+    defer allocator.free(dir);
+    try mutateInactiveSessionDir(allocator, dir, .{ .set_archived = archived });
 }
 
 /// The session `/resume <id>` and `--resume <id>` name: the first entry of
@@ -4013,10 +4512,10 @@ test "metaFields is what writeMeta renders, apart from last_modified_ns" {
 
     var rendered: std.Io.Writer.Allocating = .init(a);
     defer rendered.deinit();
-    try renderMeta(&rendered.writer, expected, 0, DEFAULT_WRITER_PRODUCT, null);
+    try renderMeta(&rendered.writer, expected, 0, DEFAULT_WRITER_PRODUCT, KERNEL_VERSION, .{}, null);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, rendered.written(), .{});
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 9), parsed.value.object.count());
+    try std.testing.expectEqual(@as(usize, 13), parsed.value.object.count());
 }
 
 test "Claim.acquire while another holder has the transcript lock is LockBusy" {
@@ -4170,4 +4669,248 @@ test "normalizeCanonicalSessionCwd handles Windows verbatim, separators, drive c
     const posix_root = try normalizeCanonicalSessionCwd(a, "/", false);
     defer a.free(posix_root);
     try std.testing.expectEqualStrings("/", posix_root);
+}
+
+test "meta.json persists creator_product, auto_title, custom_title, created_at_ms, archived, byte_size, and extras across flushes and mutations" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+    const sid = genSessionId();
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "first message title guess");
+
+    var first_created_ms: i64 = 0;
+    {
+        var writer = try Writer.init(a, "/project/a", root, "model-1", sid);
+        defer writer.deinit();
+        writer.setWriterProduct("metawork");
+        try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+        const raw_initial = try readMetaForTest(a, writer.dir);
+        defer a.free(raw_initial);
+        try std.testing.expect(std.mem.indexOf(u8, raw_initial, "\"auto_title\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_initial, "\"creator_product\":\"metawork\"") != null);
+
+        try std.testing.expect(try writer.writeAutoTitle("auto generated title"));
+        const raw_auto = try readMetaForTest(a, writer.dir);
+        defer a.free(raw_auto);
+        try std.testing.expect(std.mem.indexOf(u8, raw_auto, "\"auto_title\":\"auto generated title\"") != null);
+
+        try writer.rename("user renamed title");
+        try std.testing.expect(!(try writer.writeAutoTitle("late auto title")));
+        try writer.setArchived(true);
+
+        const meta_active = try readSessionMeta(writer.dir, a);
+        defer meta_active.deinit(a);
+        try std.testing.expectEqualStrings("metawork", meta_active.creator_product);
+        try std.testing.expectEqualStrings("auto generated title", meta_active.auto_title);
+        try std.testing.expectEqualStrings("user renamed title", meta_active.custom_title);
+        try std.testing.expect(meta_active.archived);
+        try std.testing.expect(meta_active.created_at_ms > 0);
+        try std.testing.expect(meta_active.byte_size > 0);
+        first_created_ms = meta_active.created_at_ms;
+
+        try std.testing.expectError(error.SessionOpen, renameSession(a, root, "/project/a", sid, "blocked"));
+        try std.testing.expectError(error.SessionOpen, setArchived(a, root, "/project/a", sid, false));
+    }
+
+    const dir = try sessionDir(a, root, "/project/a", sid);
+    defer a.free(dir);
+    {
+        const before_raw = try readMetaForTest(a, dir);
+        defer a.free(before_raw);
+        const trimmed = std.mem.trimEnd(u8, before_raw, "\r\n ");
+        const with_extra = try std.fmt.allocPrint(a, "{s},\"host_ext\":{{\"k\":42}}}}\n", .{trimmed[0 .. trimmed.len - 1]});
+        defer a.free(with_extra);
+        try writeTestFile(a, dir, "meta.json", with_extra);
+    }
+
+    try renameSession(a, root, "/project/a", sid, "");
+    try setArchived(a, root, "/project/a", sid, false);
+
+    {
+        const listed = try listSessions("/project/a", root, a);
+        defer freeSessionList(listed, a);
+        try std.testing.expectEqual(@as(usize, 1), listed.len);
+        try std.testing.expectEqualStrings("auto generated title", listed[0].title);
+        try std.testing.expectEqualStrings("first message title guess", listed[0].title_guess);
+        try std.testing.expectEqualStrings("auto generated title", listed[0].auto_title);
+        try std.testing.expectEqualStrings("", listed[0].custom_title);
+        try std.testing.expectEqualStrings("metawork", listed[0].creator_product);
+        try std.testing.expectEqual(first_created_ms, listed[0].created_at_ms);
+        try std.testing.expect(!listed[0].archived);
+        try std.testing.expect(listed[0].byte_size > 0);
+    }
+
+    {
+        try conv.appendText(.assistant, "reply");
+        const dir_owned = try a.dupe(u8, dir);
+        var writer = try Writer.openExisting(a, dir_owned, "model-1", 1);
+        defer writer.deinit();
+        writer.setWriterProduct("metacodes");
+        try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    }
+
+    const after_flush = try readSessionMeta(dir, a);
+    defer after_flush.deinit(a);
+    try std.testing.expectEqualStrings("metacodes", after_flush.writer_product);
+    try std.testing.expectEqualStrings("metawork", after_flush.creator_product);
+    try std.testing.expectEqualStrings("auto generated title", after_flush.auto_title);
+    try std.testing.expectEqualStrings("", after_flush.custom_title);
+    try std.testing.expectEqual(first_created_ms, after_flush.created_at_ms);
+    try std.testing.expect(!after_flush.archived);
+
+    const after_raw = try readMetaForTest(a, dir);
+    defer a.free(after_raw);
+    try std.testing.expect(std.mem.indexOf(u8, after_raw, "\"host_ext\":{\"k\":42}") != null);
+}
+
+test "renameSession and setArchived validate inputs, honor legacy fallbacks, and fail closed on v2 format" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const too_long = "a" ** (MAX_CUSTOM_TITLE_BYTES + 1);
+    try std.testing.expectError(error.TitleTooLong, validateCustomTitle(too_long));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle("bad\nline"));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle("bad\x1b]0;pwn\x07"));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle("bad\xe2\x80\xaetext"));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle(&[_]u8{ 0xff, 0xfe }));
+    try validateCustomTitle("");
+    try validateCustomTitle("a" ** MAX_CUSTOM_TITLE_BYTES);
+
+    const legacy_sid = SessionId.fromSlice("000001a287d8000000000001").?;
+    const legacy_dir = try sessionDir(a, root, "/legacy/cwd", legacy_sid);
+    defer a.free(legacy_dir);
+    try util_fs.mkdirParents(legacy_dir);
+    try writeTestFile(a, legacy_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metawork\",\"model\":\"m\",\"last_modified_ns\":123456,\"message_count\":2,\"title_guess\":\"legacy title\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+
+    const legacy_meta = try readSessionMeta(legacy_dir, a);
+    defer legacy_meta.deinit(a);
+    try std.testing.expectEqualStrings("metawork", legacy_meta.creator_product);
+    try std.testing.expectEqual(createdAtMsFromSessionId(legacy_sid.asSlice()).?, legacy_meta.created_at_ms);
+    try std.testing.expect(!legacy_meta.archived);
+
+    try renameSession(a, root, "/legacy/cwd", legacy_sid, "renamed legacy");
+    const renamed_meta = try readSessionMeta(legacy_dir, a);
+    defer renamed_meta.deinit(a);
+    try std.testing.expectEqualStrings("renamed legacy", renamed_meta.custom_title);
+    try std.testing.expectEqualStrings("legacy title", renamed_meta.title_guess);
+    try std.testing.expectEqualStrings("metawork", renamed_meta.creator_product);
+    try std.testing.expectEqual(@as(i128, 123456), renamed_meta.last_modified_ns);
+
+    const v2_sid = genSessionId();
+    const v2_dir = try sessionDir(a, root, "/legacy/cwd", v2_sid);
+    defer a.free(v2_dir);
+    try util_fs.mkdirParents(v2_dir);
+    const v2_meta = "{\"format_version\":2,\"writer_product\":\"future\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"v2\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    try writeTestFile(a, v2_dir, "meta.json", v2_meta);
+
+    try std.testing.expectError(error.UnsupportedTranscriptFormat, renameSession(a, root, "/legacy/cwd", v2_sid, "nope"));
+    try std.testing.expectError(error.UnsupportedTranscriptFormat, setArchived(a, root, "/legacy/cwd", v2_sid, true));
+    const v2_after = try readMetaForTest(a, v2_dir);
+    defer a.free(v2_after);
+    try std.testing.expectEqualStrings(v2_meta, v2_after);
+
+    const lock_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ v2_dir, session_lock.FILE_NAME }, 0);
+    defer a.free(lock_path);
+    try std.testing.expect(!pfs.exists(lock_path.ptr));
+
+    try std.testing.expectError(error.NotFound, renameSession(a, root, "/legacy/cwd", genSessionId(), "missing"));
+}
+
+test "validateCustomTitle rejects whitespace-only strings and Unicode line separators while allowing empty clear" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle(" "));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle("   "));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle("\u{3000}\u{00a0}"));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle("line\u{2028}sep"));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle("para\u{2029}sep"));
+    try validateCustomTitle("");
+    try validateCustomTitle(" valid title ");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+    const sid = genSessionId();
+
+    {
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "guess title");
+        var writer = try Writer.init(a, "/ws/title", root, "m", sid);
+        defer writer.deinit();
+        try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+        try writer.rename("initial custom");
+    }
+
+    try std.testing.expectError(error.InvalidCustomTitle, renameSession(a, root, "/ws/title", sid, "   "));
+    try std.testing.expectError(error.InvalidCustomTitle, renameSession(a, root, "/ws/title", sid, "a\u{2028}b"));
+    try std.testing.expectError(error.InvalidCustomTitle, renameSession(a, root, "/ws/title", sid, "a\u{2029}b"));
+
+    const dir = try sessionDir(a, root, "/ws/title", sid);
+    defer a.free(dir);
+    const unchanged = try readSessionMeta(dir, a);
+    defer unchanged.deinit(a);
+    try std.testing.expectEqualStrings("initial custom", unchanged.custom_title);
+
+    try renameSession(a, root, "/ws/title", sid, "");
+    const cleared = try readSessionMeta(dir, a);
+    defer cleared.deinit(a);
+    try std.testing.expectEqualStrings("", cleared.custom_title);
+    try std.testing.expectEqualStrings("guess title", cleared.title_guess);
+}
+
+test "renameSession and setArchived reject non-regular meta.json symlink and directory" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const dir_sid = genSessionId();
+    const dir_sess = try sessionDir(a, root, "/ws/meta-kind", dir_sid);
+    defer a.free(dir_sess);
+    const meta_as_dir = try std.fs.path.join(a, &.{ dir_sess, "meta.json" });
+    defer a.free(meta_as_dir);
+    try util_fs.mkdirParents(meta_as_dir);
+
+    try std.testing.expectError(error.InvalidMeta, renameSession(a, root, "/ws/meta-kind", dir_sid, "new"));
+    try std.testing.expectError(error.InvalidMeta, setArchived(a, root, "/ws/meta-kind", dir_sid, true));
+    const dir_lock = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir_sess, session_lock.FILE_NAME }, 0);
+    defer a.free(dir_lock);
+    try std.testing.expect(!pfs.exists(dir_lock.ptr));
+
+    const outside_body = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"outside\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside.json", .data = outside_body });
+    const outside_path = try std.fs.path.join(a, &.{ root.path, "outside.json" });
+    defer a.free(outside_path);
+
+    const link_sid = genSessionId();
+    const link_sess = try sessionDir(a, root, "/ws/meta-kind", link_sid);
+    defer a.free(link_sess);
+    try util_fs.mkdirParents(link_sess);
+    const rel_link_meta = try std.fmt.allocPrint(a, "projects/{s}/{s}/meta.json", .{ hashCwd("/ws/meta-kind")[0..], link_sid.asSlice() });
+    defer a.free(rel_link_meta);
+    try @import("metacodes-base").platform.test_support.symlinkOrSkip(tmp.dir, std.testing.io, outside_path, rel_link_meta, .{});
+
+    try std.testing.expectError(error.InvalidMeta, renameSession(a, root, "/ws/meta-kind", link_sid, "hijack"));
+    try std.testing.expectError(error.InvalidMeta, setArchived(a, root, "/ws/meta-kind", link_sid, true));
+    const link_lock = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ link_sess, session_lock.FILE_NAME }, 0);
+    defer a.free(link_lock);
+    try std.testing.expect(!pfs.exists(link_lock.ptr));
+    const outside_after = try readFileForTest(a, root.path, "outside.json");
+    defer a.free(outside_after);
+    try std.testing.expectEqualStrings(outside_body, outside_after);
 }
