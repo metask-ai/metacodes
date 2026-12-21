@@ -2810,6 +2810,10 @@ See [LIB_API.md](LIB_API.md) for the dependency/build wiring and
 
 ## AgentCore binary embedding
 
+The npm package `@metask-labs/agentcore` exports the Node API and
+`resolve({ platform, arch })`. With no arguments, `resolve()` locates the
+host's [native SDK bundle](AGENTCORE_BINARY_ABI.md) without loading native code.
+
 Hosts explicitly connect configuration MCP with `mcp->connect_configured` and
 enable the Session's `configured_mcp` policy. Repeated calls retry connections,
 optionally forcing one `server`; Runs retain immutable connection snapshots.
