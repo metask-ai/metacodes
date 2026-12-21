@@ -222,6 +222,7 @@ pub fn edited(state: &mut UiState, target: EditTarget, outcome: EditOutcome) -> 
     };
     match (target, outcome) {
         (EditTarget::Draft, EditOutcome::Text(text)) => {
+            state.history_browsing = false;
             state.composer.set_text(&text);
         }
         (EditTarget::Note, EditOutcome::Text(text)) => {

@@ -84,13 +84,22 @@ fn a_message_typed_during_a_reply_is_handed_to_the_run_and_echoed_when_adopted()
     d.advance(2);
     type_and_enter(&mut d, "also check the tests");
     assert_eq!(d.state.queued.len(), 1);
+    assert!(!d.state.queued[0].sent);
+    assert_eq!(d.state.queued[0].input_id, None);
+    assert!(d.kernel.submitted.is_empty());
+    assert_eq!(d.state.history.last().unwrap(), "also check the tests");
+    assert!(texts(&d, CellKind::User) == vec!["q".to_string()]);
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::CONTROL,
+    )));
     assert!(d.state.queued[0].sent);
     assert_eq!(d.state.queued[0].input_id, Some(1));
     assert_eq!(
         d.kernel.submitted,
         vec![(1, "also check the tests".to_string())]
     );
-    assert!(texts(&d, CellKind::User) == vec!["q".to_string()]);
 
     d.advance(1);
     assert!(d.state.queued.is_empty());
@@ -131,6 +140,15 @@ fn input_not_adopted_before_the_run_ends_becomes_the_next_run_joined_by_blank_li
     d.advance(2);
     type_and_enter(&mut d, "one");
     type_and_enter(&mut d, "two");
+    assert!(d.kernel.submitted.is_empty());
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::CONTROL,
+    )));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::CONTROL,
+    )));
     assert_eq!(d.kernel.submitted.len(), 2);
     d.advance(1);
     assert!(d.state.queued.is_empty());
@@ -1934,6 +1952,12 @@ fn an_unregistered_slash_line_typed_during_a_reply_is_steered_like_text_and_hint
     d.advance(2);
     type_and_enter(&mut d, "/modle hello");
     assert_eq!(d.state.queued.len(), 1);
+    assert!(!d.state.queued[0].sent);
+    assert!(d.kernel.submitted.is_empty());
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::CONTROL,
+    )));
     assert!(d.state.queued[0].sent);
     assert_eq!(d.kernel.submitted, vec![(1, "/modle hello".to_string())]);
     assert!(texts(&d, CellKind::WarnMark).is_empty());

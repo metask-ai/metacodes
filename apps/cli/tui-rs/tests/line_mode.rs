@@ -1105,3 +1105,63 @@ fn memory_edit_in_line_mode_names_the_agents_md_a_project_keeps() {
     );
     assert!(!out.contains("CLAUDE.md"), "{out:?}");
 }
+
+#[test]
+fn line_mode_persists_history_incrementally_after_each_prompt() {
+    use metacodes_tui::app::lines::Line;
+    use metacodes_tui::app::lines::LineInput;
+
+    struct CheckingInput {
+        history_path: std::path::PathBuf,
+        step: usize,
+        observed_after_first: Vec<String>,
+    }
+
+    impl LineInput for CheckingInput {
+        fn next_line(&mut self) -> std::io::Result<Line> {
+            self.step += 1;
+            match self.step {
+                1 => Ok(Line::Text("first prompt".into())),
+                2 => {
+                    self.observed_after_first =
+                        metacodes_tui::composer::history::load(&self.history_path);
+                    Ok(Line::Text("second prompt".into()))
+                }
+                _ => Ok(Line::End),
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let history_path = dir.path().join(metacodes_tui::composer::history::FILE_NAME);
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse("assistant a\nend\nassistant b\nend\n").unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    let mut out = Vec::new();
+    let mut input = CheckingInput {
+        history_path: history_path.clone(),
+        step: 0,
+        observed_after_first: Vec::new(),
+    };
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    LineMode::new(&mut state, &mut kernel, 80)
+        .saving_history(Some(history_path.clone()))
+        .run(&mut input, &mut out, &mut recv)
+        .unwrap();
+
+    assert_eq!(input.observed_after_first, vec!["first prompt".to_string()]);
+    assert_eq!(
+        metacodes_tui::composer::history::load(&history_path),
+        vec!["first prompt".to_string(), "second prompt".to_string()]
+    );
+}

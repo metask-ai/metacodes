@@ -523,7 +523,7 @@ fn is_newline_key(key: &KeyEvent) -> bool {
     match key.code {
         KeyCode::Enter => key
             .modifiers
-            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL),
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT),
         KeyCode::Char('j') => key.modifiers == KeyModifiers::CONTROL,
         _ => false,
     }

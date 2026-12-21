@@ -797,11 +797,31 @@ fn generating_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
         }
     }
     let shown = state.queued.len().min(QUEUE_PREVIEW_ROWS);
+    let mut blocked = false;
     for q in &state.queued[..shown] {
         let first = q.text.lines().next().unwrap_or("");
         let room = (width as usize).saturating_sub(3);
+        if !state.is_steerable(&q.text) {
+            blocked = true;
+            out.push(Line::styled(
+                format!(" ⏳ {}", truncate_to_width(first, room)),
+                theme::dim(),
+            ));
+            continue;
+        }
+        out.push(Line::from(vec![
+            Span::styled(" ❯ ", theme::accent()),
+            Span::raw(truncate_to_width(first, room).to_string()),
+        ]));
+        let status = if q.sent {
+            "   └ Sending next turn…"
+        } else if !blocked {
+            "   └ Queued · ctrl+enter to send now"
+        } else {
+            "   └ Queued"
+        };
         out.push(Line::styled(
-            format!(" ⏳ {}", truncate_to_width(first, room)),
+            truncate_to_width(status, width as usize).to_string(),
             theme::dim(),
         ));
     }
