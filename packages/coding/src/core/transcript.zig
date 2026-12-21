@@ -129,17 +129,32 @@ pub const MetaMutationError = error{
     OutOfMemory,
 };
 
+fn isTitleWhitespace(cp: u21) bool {
+    return cp == ' ' or
+        cp == 0x00a0 or
+        cp == 0x1680 or
+        (cp >= 0x2000 and cp <= 0x200a) or
+        cp == 0x202f or
+        cp == 0x205f or
+        cp == 0x3000 or
+        cp == 0xfeff;
+}
+
 pub fn validateCustomTitle(title: []const u8) TitleValidationError!void {
     if (title.len == 0) return;
     if (title.len > MAX_CUSTOM_TITLE_BYTES) return error.TitleTooLong;
     if (!std.unicode.utf8ValidateSlice(title)) return error.InvalidCustomTitle;
+    var has_non_ws = false;
     var iter = std.unicode.Utf8View.initUnchecked(title).iterator();
     while (iter.nextCodepoint()) |cp| {
         if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return error.InvalidCustomTitle;
+        if (cp == 0x2028 or cp == 0x2029) return error.InvalidCustomTitle;
         if ((cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069) or cp == 0x200e or cp == 0x200f or cp == 0x061c) {
             return error.InvalidCustomTitle;
         }
+        if (!isTitleWhitespace(cp)) has_non_ws = true;
     }
+    if (!has_non_ws) return error.InvalidCustomTitle;
 }
 
 pub fn createdAtMsFromSessionId(id: []const u8) ?i64 {
@@ -2777,10 +2792,11 @@ fn mutateInactiveSessionDir(allocator: std.mem.Allocator, session_dir: []const u
 
     var meta_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const meta_path = std.fmt.bufPrintZ(&meta_path_buf, "{s}/meta.json", .{session_dir}) catch return error.PathTooLong;
-    _ = pfs.statNoFollow(meta_path.ptr) catch |err| return switch (err) {
+    const meta_st = pfs.statNoFollow(meta_path.ptr) catch |err| return switch (err) {
         error.NotFound => error.NotFound,
         error.Unavailable => if (isAccessErrno()) error.AccessDenied else error.OpenFailed,
     };
+    if (meta_st.kind != .regular) return error.InvalidMeta;
 
     try checkWritableFormat(session_dir, allocator);
 
@@ -4809,4 +4825,92 @@ test "renameSession and setArchived validate inputs, honor legacy fallbacks, and
     try std.testing.expect(!pfs.exists(lock_path.ptr));
 
     try std.testing.expectError(error.NotFound, renameSession(a, root, "/legacy/cwd", genSessionId(), "missing"));
+}
+
+test "validateCustomTitle rejects whitespace-only strings and Unicode line separators while allowing empty clear" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle(" "));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle("   "));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle("\u{3000}\u{00a0}"));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle("line\u{2028}sep"));
+    try std.testing.expectError(error.InvalidCustomTitle, validateCustomTitle("para\u{2029}sep"));
+    try validateCustomTitle("");
+    try validateCustomTitle(" valid title ");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+    const sid = genSessionId();
+
+    {
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "guess title");
+        var writer = try Writer.init(a, "/ws/title", root, "m", sid);
+        defer writer.deinit();
+        try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+        try writer.rename("initial custom");
+    }
+
+    try std.testing.expectError(error.InvalidCustomTitle, renameSession(a, root, "/ws/title", sid, "   "));
+    try std.testing.expectError(error.InvalidCustomTitle, renameSession(a, root, "/ws/title", sid, "a\u{2028}b"));
+    try std.testing.expectError(error.InvalidCustomTitle, renameSession(a, root, "/ws/title", sid, "a\u{2029}b"));
+
+    const dir = try sessionDir(a, root, "/ws/title", sid);
+    defer a.free(dir);
+    const unchanged = try readSessionMeta(dir, a);
+    defer unchanged.deinit(a);
+    try std.testing.expectEqualStrings("initial custom", unchanged.custom_title);
+
+    try renameSession(a, root, "/ws/title", sid, "");
+    const cleared = try readSessionMeta(dir, a);
+    defer cleared.deinit(a);
+    try std.testing.expectEqualStrings("", cleared.custom_title);
+    try std.testing.expectEqualStrings("guess title", cleared.title_guess);
+}
+
+test "renameSession and setArchived reject non-regular meta.json symlink and directory" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const dir_sid = genSessionId();
+    const dir_sess = try sessionDir(a, root, "/ws/meta-kind", dir_sid);
+    defer a.free(dir_sess);
+    const meta_as_dir = try std.fs.path.join(a, &.{ dir_sess, "meta.json" });
+    defer a.free(meta_as_dir);
+    try util_fs.mkdirParents(meta_as_dir);
+
+    try std.testing.expectError(error.InvalidMeta, renameSession(a, root, "/ws/meta-kind", dir_sid, "new"));
+    try std.testing.expectError(error.InvalidMeta, setArchived(a, root, "/ws/meta-kind", dir_sid, true));
+    const dir_lock = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir_sess, session_lock.FILE_NAME }, 0);
+    defer a.free(dir_lock);
+    try std.testing.expect(!pfs.exists(dir_lock.ptr));
+
+    const outside_body = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"outside\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside.json", .data = outside_body });
+    const outside_path = try std.fs.path.join(a, &.{ root.path, "outside.json" });
+    defer a.free(outside_path);
+
+    const link_sid = genSessionId();
+    const link_sess = try sessionDir(a, root, "/ws/meta-kind", link_sid);
+    defer a.free(link_sess);
+    try util_fs.mkdirParents(link_sess);
+    const rel_link_meta = try std.fmt.allocPrint(a, "projects/{s}/{s}/meta.json", .{ hashCwd("/ws/meta-kind")[0..], link_sid.asSlice() });
+    defer a.free(rel_link_meta);
+    try @import("metacodes-base").platform.test_support.symlinkOrSkip(tmp.dir, std.testing.io, outside_path, rel_link_meta, .{});
+
+    try std.testing.expectError(error.InvalidMeta, renameSession(a, root, "/ws/meta-kind", link_sid, "hijack"));
+    try std.testing.expectError(error.InvalidMeta, setArchived(a, root, "/ws/meta-kind", link_sid, true));
+    const link_lock = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ link_sess, session_lock.FILE_NAME }, 0);
+    defer a.free(link_lock);
+    try std.testing.expect(!pfs.exists(link_lock.ptr));
+    const outside_after = try readFileForTest(a, root.path, "outside.json");
+    defer a.free(outside_after);
+    try std.testing.expectEqualStrings(outside_body, outside_after);
 }

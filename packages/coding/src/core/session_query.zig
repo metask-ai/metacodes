@@ -577,6 +577,7 @@ pub fn resolve(
     }
 
     const q_norm = try normalizeText(arena, q);
+    if (q_norm.len == 0) return .empty_query;
     const direct_matches = try collectExactMatches(arena, prepared, q_norm, null);
     if (direct_matches.len > 0) {
         return buildResolveOutcome(allocator, direct_matches, prepared.len);
@@ -1168,4 +1169,62 @@ test "resolve handles title ending with time pattern when duplicated" {
     var r3 = try resolve(a, &entries, .{ .query = "log \xc2\xb7 12-19 16:56 \xc2\xb7 12-20 09:00", .time_context = tc });
     defer r3.deinit(a);
     try std.testing.expect(r3 == .not_found);
+}
+
+test "resume_resolve_vectors.json supplemental control-only empty_query vectors" {
+    const a = std.testing.allocator;
+    const bytes = try readFixtureBytes(a, "tests/fixtures/resume_resolve_vectors.json");
+    defer a.free(bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const now_unix_s: i64 = @intCast(root.get("now_unix_s").?.integer);
+
+    const dataset_arr = root.get("dataset").?.array.items;
+    var entries = try a.alloc(transcript.SessionListEntry, dataset_arr.len);
+    defer a.free(entries);
+    for (dataset_arr, 0..) |item_v, idx| {
+        const obj = item_v.object;
+        const title_guess = obj.get("title_guess").?.string;
+        const auto_title = if (obj.get("auto_title")) |v| v.string else "";
+        const custom_title = obj.get("custom_title").?.string;
+        const eff = effectiveTitle(custom_title, auto_title, title_guess);
+        entries[idx] = .{
+            .id = obj.get("session_id").?.string,
+            .path = obj.get("session_id").?.string,
+            .title = eff.text,
+            .title_guess = title_guess,
+            .auto_title = auto_title,
+            .custom_title = custom_title,
+            .created_at_ms = @intCast(obj.get("created_at_ms").?.integer),
+            .last_modified_ns = @as(i128, obj.get("updated_ns").?.integer),
+            .message_count = 1,
+            .model = "test-model",
+            .creator_product = obj.get("creator_product").?.string,
+            .writer_product = obj.get("writer_product").?.string,
+            .archived = obj.get("archived").?.bool,
+        };
+    }
+
+    const sup_cases = root.get("supplemental_resolve_vectors").?.array.items;
+    try std.testing.expect(sup_cases.len >= 3);
+    for (sup_cases) |case_v| {
+        const obj = case_v.object;
+        const tz_offset: i32 = @intCast(obj.get("tz_offset_minutes").?.integer);
+        const query = obj.get("query").?.string;
+        var res = try resolve(a, entries, .{
+            .query = query,
+            .time_context = .{
+                .now_unix_seconds = now_unix_s,
+                .fixed_offset_minutes = tz_offset,
+            },
+        });
+        defer res.deinit(a);
+        try std.testing.expectEqualStrings("empty_query", obj.get("expect_kind").?.string);
+        try std.testing.expect(res == .empty_query);
+        const formatted = (try formatResolveError(a, query, res)).?;
+        defer a.free(formatted);
+        try std.testing.expect(std.mem.indexOf(u8, formatted, "query must not be empty") != null);
+    }
 }

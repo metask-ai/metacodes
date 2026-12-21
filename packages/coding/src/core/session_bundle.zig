@@ -713,3 +713,72 @@ test "restore refuses invalid meta, corrupted v2 meta, and oversized rendered me
     defer transcript.freeSessionList(list, testing.allocator);
     try testing.expectEqual(@as(usize, 0), list.len);
 }
+
+test "export and restore preserve creator_product, custom_title, auto_title, created_at_ms, archived, byte_size, and extras" {
+    var state: TestState = .{ .tmp = undefined };
+    try state.init();
+    defer state.deinit();
+
+    const sid = session_id.gen();
+    const dir = try transcript.sessionDir(testing.allocator, state.stateRoot(), "/source/project", sid);
+    defer testing.allocator.free(dir);
+
+    {
+        var conv = Conversation.init(testing.allocator);
+        defer conv.deinit();
+        try conv.appendText(.user, "original guess");
+        try conv.appendText(.assistant, "assistant answer");
+        var writer = try transcript.Writer.init(testing.allocator, "/source/project", state.stateRoot(), "test-model", sid);
+        defer writer.deinit();
+        writer.setWriterProduct("metawork");
+        try testing.expectEqual(transcript.FlushOutcome.written, writer.flushWithOutcome(&conv));
+        try testing.expect(try writer.writeAutoTitle("auto bundled title"));
+        try writer.rename("custom bundled title");
+        try writer.setArchived(true);
+    }
+
+    const orig_meta = try transcript.readSessionMeta(dir, testing.allocator);
+    defer orig_meta.deinit(testing.allocator);
+    try testing.expect(orig_meta.created_at_ms > 0);
+
+    {
+        const before_raw = try readTestFile(dir, meta_name);
+        defer testing.allocator.free(before_raw);
+        const trimmed = std.mem.trimEnd(u8, before_raw, "\r\n ");
+        const with_extra = try std.fmt.allocPrint(testing.allocator, "{s},\"bundle_ext\":{{\"v\":7}}}}\n", .{trimmed[0 .. trimmed.len - 1]});
+        defer testing.allocator.free(with_extra);
+        try writeSessionFile(testing.allocator, dir, meta_name, with_extra);
+    }
+
+    var bundle = try collect(testing.allocator, dir);
+    defer bundle.deinit(testing.allocator);
+    try state.tmp.dir.createDirPath(testing.io, "exported_v8");
+    const dest = try std.fmt.allocPrint(testing.allocator, "{s}/exported_v8", .{state.root()});
+    defer testing.allocator.free(dest);
+    try writeNew(testing.allocator, &bundle, dest);
+    const exported_transcript = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ dest, transcript_name });
+    defer testing.allocator.free(exported_transcript);
+
+    const restored = try restoreWithProduct(testing.allocator, state.stateRoot(), "/restored/project", exported_transcript, null, "metacodes");
+    try testing.expectEqual(@as(usize, 2), restored.message_count);
+
+    const listed = try transcript.listSessions("/restored/project", state.stateRoot(), testing.allocator);
+    defer transcript.freeSessionList(listed, testing.allocator);
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("metacodes", listed[0].writer_product);
+    try testing.expectEqualStrings("metawork", listed[0].creator_product);
+    try testing.expectEqualStrings("custom bundled title", listed[0].title);
+    try testing.expectEqualStrings("custom bundled title", listed[0].custom_title);
+    try testing.expectEqualStrings("auto bundled title", listed[0].auto_title);
+    try testing.expectEqualStrings("original guess", listed[0].title_guess);
+    try testing.expectEqual(orig_meta.created_at_ms, listed[0].created_at_ms);
+    try testing.expect(listed[0].archived);
+    try testing.expect(listed[0].byte_size > 0);
+
+    const restored_meta_raw = try readTestFile(listed[0].path, meta_name);
+    defer testing.allocator.free(restored_meta_raw);
+    const restored_transcript_raw = try readTestFile(listed[0].path, transcript_name);
+    defer testing.allocator.free(restored_transcript_raw);
+    try testing.expectEqual(@as(u64, restored_meta_raw.len + restored_transcript_raw.len), listed[0].byte_size);
+    try testing.expect(std.mem.indexOf(u8, restored_meta_raw, "\"bundle_ext\":{\"v\":7}") != null);
+}
