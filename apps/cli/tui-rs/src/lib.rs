@@ -1,6 +1,8 @@
 pub mod app;
+pub mod c_entry;
 pub mod commands;
 pub mod composer;
+pub mod entry;
 pub mod kernel;
 pub mod path_style;
 pub mod permission_mode;

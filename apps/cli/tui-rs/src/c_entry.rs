@@ -1,0 +1,196 @@
+use std::ffi::c_int;
+use std::mem::size_of;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+
+use crate::app::startup::normalize_recovered;
+use crate::entry::EXIT_USAGE;
+use crate::entry::LaunchHandoff;
+use crate::entry::run_args;
+use crate::entry::write_stderr;
+use crate::term::newline::Newline;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MetacodesTuiSlice {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+impl MetacodesTuiSlice {
+    pub const EMPTY: Self = Self {
+        ptr: std::ptr::null(),
+        len: 0,
+    };
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            ptr: bytes.as_ptr(),
+            len: bytes.len(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MetacodesTuiLaunchOptions {
+    pub struct_size: usize,
+    pub args_ptr: *const MetacodesTuiSlice,
+    pub args_len: usize,
+    pub invoked_command: MetacodesTuiSlice,
+    pub newline: MetacodesTuiSlice,
+    pub recovered_state: MetacodesTuiSlice,
+    pub has_invoked_command: u8,
+    pub has_newline: u8,
+    pub has_recovered_state: u8,
+    pub _reserved: [u8; 5],
+}
+
+impl MetacodesTuiLaunchOptions {
+    pub const fn empty() -> Self {
+        Self {
+            struct_size: size_of::<Self>(),
+            args_ptr: std::ptr::null(),
+            args_len: 0,
+            invoked_command: MetacodesTuiSlice::EMPTY,
+            newline: MetacodesTuiSlice::EMPTY,
+            recovered_state: MetacodesTuiSlice::EMPTY,
+            has_invoked_command: 0,
+            has_newline: 0,
+            has_recovered_state: 0,
+            _reserved: [0; 5],
+        }
+    }
+}
+
+pub fn catch_boundary<F>(body: F) -> c_int
+where
+    F: FnOnce() -> c_int,
+{
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(code) => code,
+        Err(payload) => {
+            let cleanup = catch_unwind(AssertUnwindSafe(|| {
+                crate::term::restore();
+                write_stderr("error: metacodes-tui panicked\n");
+                drop(payload);
+            }));
+            if let Err(nested) = cleanup {
+                std::mem::forget(nested);
+            }
+            EXIT_USAGE
+        }
+    }
+}
+
+unsafe fn decode_utf8(slice: MetacodesTuiSlice, field: &str) -> Result<String, String> {
+    if slice.len == 0 {
+        return Ok(String::new());
+    }
+    if slice.ptr.is_null() {
+        return Err(format!("null pointer for {field}"));
+    }
+    if slice.len > isize::MAX as usize {
+        return Err(format!("length overflow for {field}"));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(slice.ptr, slice.len) };
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|_| format!("invalid UTF-8 for {field}"))
+}
+
+fn decode_flag(value: u8, field: &str) -> Result<bool, String> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(format!("invalid flag value for {field}")),
+    }
+}
+
+unsafe fn decode_options(
+    options: *const MetacodesTuiLaunchOptions,
+) -> Result<(Vec<String>, LaunchHandoff), String> {
+    if options.is_null() {
+        return Err("null launch options pointer".to_string());
+    }
+    if !options.is_aligned() {
+        return Err("unaligned launch options pointer".to_string());
+    }
+    let opts = unsafe { &*options };
+    if opts.struct_size != size_of::<MetacodesTuiLaunchOptions>() {
+        return Err(format!(
+            "unexpected launch options size {}",
+            opts.struct_size
+        ));
+    }
+    if opts._reserved != [0; 5] {
+        return Err("non-zero reserved bytes in launch options".to_string());
+    }
+    let has_invoked_command = decode_flag(opts.has_invoked_command, "has_invoked_command")?;
+    let has_newline = decode_flag(opts.has_newline, "has_newline")?;
+    let has_recovered_state = decode_flag(opts.has_recovered_state, "has_recovered_state")?;
+    let mut args = Vec::with_capacity(if opts.args_len > 0 && !opts.args_ptr.is_null() {
+        opts.args_len.min(1024)
+    } else {
+        0
+    });
+    if opts.args_len > 0 {
+        if opts.args_ptr.is_null() {
+            return Err("null args pointer with non-zero args length".to_string());
+        }
+        if !opts.args_ptr.is_aligned() {
+            return Err("unaligned args pointer".to_string());
+        }
+        if opts.args_len > isize::MAX as usize / size_of::<MetacodesTuiSlice>() {
+            return Err("args length overflow".to_string());
+        }
+        let raw_args = unsafe { std::slice::from_raw_parts(opts.args_ptr, opts.args_len) };
+        for (index, item) in raw_args.iter().enumerate() {
+            args.push(unsafe { decode_utf8(*item, &format!("args[{index}]"))? });
+        }
+    }
+    let invoked_command = if has_invoked_command {
+        Some(unsafe { decode_utf8(opts.invoked_command, "invoked_command")? })
+    } else {
+        None
+    };
+    let newline = if has_newline {
+        let text = unsafe { decode_utf8(opts.newline, "newline")? };
+        Newline::parse(&text)
+    } else {
+        None
+    };
+    let recovered = if has_recovered_state {
+        let text = unsafe { decode_utf8(opts.recovered_state, "recovered_state")? };
+        normalize_recovered(&text)
+    } else {
+        None
+    };
+    Ok((
+        args,
+        LaunchHandoff {
+            invoked_command,
+            newline,
+            recovered,
+        },
+    ))
+}
+
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn decode_launch_options(
+    options: *const MetacodesTuiLaunchOptions,
+) -> Result<(Vec<String>, LaunchHandoff), String> {
+    unsafe { decode_options(options) }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn metacodes_tui_main(options: *const MetacodesTuiLaunchOptions) -> c_int {
+    catch_boundary(|| match unsafe { decode_options(options) } {
+        Ok((args, handoff)) => run_args(args, handoff),
+        Err(err) => {
+            write_stderr(&format!("error: {err}\n"));
+            EXIT_USAGE
+        }
+    })
+}
