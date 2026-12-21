@@ -15,6 +15,7 @@ path = "src/main.rs"
 [lib]
 name = "metacodes_tui"
 path = "src/lib.rs"
+crate-type = ["lib", "staticlib"]
 
 [features]
 kernel = ["dep:agentcore-sys"]

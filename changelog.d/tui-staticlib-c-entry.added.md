@@ -1,0 +1,1 @@
+- Add `staticlib` output, a `catch_unwind`-guarded `metacodes_tui_main` C entry point with struct-based launch handoff, and `METASK_AGENTCORE_LINK=external` support to `apps/cli/tui-rs` without changing release packaging or panic unwinding.

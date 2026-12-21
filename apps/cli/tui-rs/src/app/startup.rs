@@ -19,10 +19,14 @@ pub const GUIDE_URL: &str = "https://github.com/metask-ai/metacodes/blob/main/do
 pub const SUGGESTION_WAIT: Duration = Duration::from_millis(250);
 pub const RECOVERED_ENV: &str = "METACODES_RECOVERED_STATE";
 
+pub fn normalize_recovered(text: &str) -> Option<String> {
+    (!text.trim().is_empty()).then(|| text.to_string())
+}
+
 pub fn take_recovered_from_process() -> Option<String> {
     let handed = std::env::var(RECOVERED_ENV).ok();
     unsafe { std::env::remove_var(RECOVERED_ENV) };
-    handed.filter(|text| !text.trim().is_empty())
+    handed.as_deref().and_then(normalize_recovered)
 }
 
 pub fn push_recovered_notice(state: &mut UiState, text: &str) {
