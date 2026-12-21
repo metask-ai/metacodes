@@ -14185,6 +14185,8 @@ metacodes-core.util_toolchain.ripgrepResolution: fn ripgrepResolution() error{Ri
 metacodes-core.util_toolchain.ripgrepBesideLibrary: fn ripgrepBesideLibrary(library_path: []const u8, buf: []u8) ?[:0]const u8
 metacodes-core.util_toolchain.leanKernelPathBeside: fn leanKernelPathBeside(exe_path: []const u8, buf: []u8) ?[:0]const u8
 metacodes-core.util_toolchain.kernelPathBeside: fn kernelPathBeside(exe_path: []const u8, name: KernelName, buf: []u8) ?[:0]const u8
+metacodes-core.util_toolchain.setLeanKernelFallbackPath: fn setLeanKernelFallbackPath(path: ?[]const u8) error{OutOfMemory}!void
+metacodes-core.util_toolchain.resetLeanKernelCacheForTest: fn resetLeanKernelCacheForTest() void
 metacodes-core.util_toolchain.leanKernelAdjacentPath: fn leanKernelAdjacentPath() ?[:0]const u8
 metacodes-core.util_toolchain.kernelAdjacentPath: fn kernelAdjacentPath(name: KernelName) ?[:0]const u8
 metacodes-core.util_state_root: file

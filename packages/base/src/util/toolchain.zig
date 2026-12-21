@@ -79,10 +79,52 @@ var init_mutex: sync.Mutex = .{};
 pub const Layout = enum { development, release };
 var current_layout: Layout = .development;
 
-var lean_kernel_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-var lean_kernel_buf: [std.fs.max_path_bytes]u8 = undefined;
-var lean_kernel_initialized = false;
-var lean_kernel_cached: ?[:0]const u8 = null;
+const LeanKernelPathCache = struct {
+    mutex: sync.Mutex = .{},
+    interned: std.ArrayListUnmanaged([:0]const u8) = .empty,
+    adjacent: ?[:0]const u8 = null,
+    fallback: ?[:0]const u8 = null,
+    exe_scratch: [std.fs.max_path_bytes]u8 = undefined,
+    path_scratch: [std.fs.max_path_bytes]u8 = undefined,
+
+    fn internLocked(self: *LeanKernelPathCache, allocator: std.mem.Allocator, value: []const u8) error{OutOfMemory}![:0]const u8 {
+        for (self.interned.items) |existing| {
+            if (std.mem.eql(u8, existing, value)) return existing;
+        }
+        const owned = try allocator.dupeZ(u8, value);
+        errdefer allocator.free(owned);
+        try self.interned.append(allocator, owned);
+        return owned;
+    }
+
+    fn setAdjacentLocked(self: *LeanKernelPathCache, allocator: std.mem.Allocator, value: []const u8) error{OutOfMemory}![:0]const u8 {
+        if (self.adjacent) |cached| {
+            if (std.mem.eql(u8, cached, value)) return cached;
+        }
+        const owned = try self.internLocked(allocator, value);
+        self.adjacent = owned;
+        return owned;
+    }
+
+    fn setFallbackLocked(self: *LeanKernelPathCache, allocator: std.mem.Allocator, value: ?[]const u8) error{OutOfMemory}!?[:0]const u8 {
+        const path = value orelse {
+            self.fallback = null;
+            return null;
+        };
+        if (path.len == 0) {
+            self.fallback = null;
+            return null;
+        }
+        if (self.fallback) |cached| {
+            if (std.mem.eql(u8, cached, path)) return cached;
+        }
+        const owned = try self.internLocked(allocator, path);
+        self.fallback = owned;
+        return owned;
+    }
+};
+
+var lean_kernel_cache: LeanKernelPathCache = .{};
 
 /// Must be called before the first resolution. A later call is a programming error.
 pub fn setLayout(layout: Layout) void {
@@ -398,17 +440,34 @@ fn kernelBesideSelf(name: KernelName, exe_buf: []u8, buf: []u8) ?[:0]const u8 {
     return kernelPathBeside(exe, name, buf);
 }
 
+pub fn setLeanKernelFallbackPath(path: ?[]const u8) error{OutOfMemory}!void {
+    lean_kernel_cache.mutex.lock();
+    defer lean_kernel_cache.mutex.unlock();
+    _ = try lean_kernel_cache.setFallbackLocked(std.heap.page_allocator, path);
+}
+
+pub fn resetLeanKernelCacheForTest() void {
+    lean_kernel_cache.mutex.lock();
+    defer lean_kernel_cache.mutex.unlock();
+    lean_kernel_cache.adjacent = null;
+    lean_kernel_cache.fallback = null;
+}
+
 pub fn leanKernelAdjacentPath() ?[:0]const u8 {
     return kernelAdjacentPath(.formal);
 }
 
 pub fn kernelAdjacentPath(name: KernelName) ?[:0]const u8 {
-    _ = init_mutex.lock();
-    defer _ = init_mutex.unlock();
-    if (lean_kernel_initialized) return lean_kernel_cached;
-    lean_kernel_cached = kernelBesideSelf(name, &lean_kernel_exe_buf, &lean_kernel_buf);
-    lean_kernel_initialized = true;
-    return lean_kernel_cached;
+    lean_kernel_cache.mutex.lock();
+    defer lean_kernel_cache.mutex.unlock();
+    if (kernelBesideSelf(name, &lean_kernel_cache.exe_scratch, &lean_kernel_cache.path_scratch)) |found| {
+        return lean_kernel_cache.setAdjacentLocked(std.heap.page_allocator, found) catch null;
+    }
+    lean_kernel_cache.adjacent = null;
+    if (lean_kernel_cache.fallback) |fb| {
+        if (pfs.exists(fb.ptr)) return fb;
+    }
+    return null;
 }
 
 /// PATH 逐目录拼 <dir><sep>rg[.exe],存在即把绝对路径写进 `out`(与 `path_buf` 独立,不互踩)。
@@ -612,6 +671,160 @@ test "kernelPathBeside finds an adjacent Kernel without dot segments" {
     try std.testing.expect(std.mem.endsWith(u8, found, file_name));
     try tmp.dir.deleteFile(std.testing.io, file);
     try std.testing.expect(kernelPathBeside(exe, .formal, &out) == null);
+}
+
+test "leanKernelAdjacentPath refreshes after install instead of negative caching" {
+    defer resetLeanKernelCacheForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "bin");
+    try tmp.dir.createDirPath(std.testing.io, "libexec/metacodes");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const paths = @import("platform").paths;
+    const exe = try std.fs.path.join(std.testing.allocator, &.{ root, "bin", "metacodes" });
+    defer std.testing.allocator.free(exe);
+    const exe_z = try std.testing.allocator.dupeZ(u8, exe);
+    defer std.testing.allocator.free(exe_z);
+    paths.test_self_exe_override = exe_z;
+    defer paths.test_self_exe_override = null;
+
+    resetLeanKernelCacheForTest();
+    try std.testing.expect(leanKernelAdjacentPath() == null);
+
+    const kernel_rel = try std.fs.path.join(std.testing.allocator, &.{ "libexec", "metacodes", LEAN_KERNEL_NAME });
+    defer std.testing.allocator.free(kernel_rel);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = kernel_rel, .data = "kernel" });
+
+    const found = leanKernelAdjacentPath() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.endsWith(u8, found, LEAN_KERNEL_NAME));
+}
+
+test "leanKernelAdjacentPath falls back to injected path and prefers adjacent binary" {
+    defer resetLeanKernelCacheForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "bin");
+    try tmp.dir.createDirPath(std.testing.io, "libexec/metacodes");
+    try tmp.dir.createDirPath(std.testing.io, "state/components/lean-kernel/gen-0123456789abcdef");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const paths = @import("platform").paths;
+    const exe = try std.fs.path.join(std.testing.allocator, &.{ root, "bin", "metacodes" });
+    defer std.testing.allocator.free(exe);
+    const exe_z = try std.testing.allocator.dupeZ(u8, exe);
+    defer std.testing.allocator.free(exe_z);
+    paths.test_self_exe_override = exe_z;
+    defer paths.test_self_exe_override = null;
+
+    const fb_rel = try std.fs.path.join(std.testing.allocator, &.{ "state", "components", "lean-kernel", "gen-0123456789abcdef", LEAN_KERNEL_NAME });
+    defer std.testing.allocator.free(fb_rel);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = fb_rel, .data = "fallback" });
+    const fb_abs = try std.fs.path.join(std.testing.allocator, &.{ root, fb_rel });
+    defer std.testing.allocator.free(fb_abs);
+
+    resetLeanKernelCacheForTest();
+    try setLeanKernelFallbackPath(fb_abs);
+    const from_fb = leanKernelAdjacentPath() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(fb_abs, from_fb);
+
+    const adj_rel = try std.fs.path.join(std.testing.allocator, &.{ "libexec", "metacodes", LEAN_KERNEL_NAME });
+    defer std.testing.allocator.free(adj_rel);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = adj_rel, .data = "adjacent" });
+    var adj_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const adj_expected = kernelPathBeside(exe, .formal, &adj_buf) orelse return error.TestUnexpectedResult;
+
+    const from_adj = leanKernelAdjacentPath() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.endsWith(u8, from_adj, LEAN_KERNEL_NAME));
+    try std.testing.expect(!std.mem.eql(u8, from_fb, from_adj));
+    try std.testing.expectEqualStrings(fb_abs, from_fb);
+    try std.testing.expectEqualStrings(adj_expected, from_adj);
+    try std.testing.expectEqual(@as(u8, 0), from_fb.ptr[from_fb.len]);
+}
+
+test "leanKernelAdjacentPath refreshes safely across threads" {
+    defer resetLeanKernelCacheForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "bin");
+    try tmp.dir.createDirPath(std.testing.io, "gen-a");
+    try tmp.dir.createDirPath(std.testing.io, "gen-b");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const paths = @import("platform").paths;
+    const exe = try std.fs.path.join(std.testing.allocator, &.{ root, "bin", "metacodes" });
+    defer std.testing.allocator.free(exe);
+    const exe_z = try std.testing.allocator.dupeZ(u8, exe);
+    defer std.testing.allocator.free(exe_z);
+    paths.test_self_exe_override = exe_z;
+    defer paths.test_self_exe_override = null;
+
+    const rel_a = try std.fs.path.join(std.testing.allocator, &.{ "gen-a", LEAN_KERNEL_NAME });
+    defer std.testing.allocator.free(rel_a);
+    const rel_b = try std.fs.path.join(std.testing.allocator, &.{ "gen-b", LEAN_KERNEL_NAME });
+    defer std.testing.allocator.free(rel_b);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = rel_a, .data = "a" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = rel_b, .data = "b" });
+    const abs_a = try std.fs.path.join(std.testing.allocator, &.{ root, rel_a });
+    defer std.testing.allocator.free(abs_a);
+    const abs_b = try std.fs.path.join(std.testing.allocator, &.{ root, rel_b });
+    defer std.testing.allocator.free(abs_b);
+
+    resetLeanKernelCacheForTest();
+    try setLeanKernelFallbackPath(abs_a);
+
+    const Shared = struct {
+        path_a: []const u8,
+        path_b: []const u8,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        reads: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+        fn writer(self: *@This()) void {
+            var i: usize = 0;
+            while (i < 200) : (i += 1) {
+                const next = if (i % 2 == 0) self.path_b else self.path_a;
+                setLeanKernelFallbackPath(next) catch {
+                    self.failed.store(true, .release);
+                    break;
+                };
+            }
+            self.stop.store(true, .release);
+        }
+
+        fn reader(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const resolved = leanKernelAdjacentPath() orelse {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                if (resolved.ptr[resolved.len] != 0) {
+                    self.failed.store(true, .release);
+                    return;
+                }
+                const ok = std.mem.eql(u8, resolved, self.path_a) or std.mem.eql(u8, resolved, self.path_b);
+                if (!ok) {
+                    self.failed.store(true, .release);
+                    return;
+                }
+                _ = self.reads.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    var shared: Shared = .{ .path_a = abs_a, .path_b = abs_b };
+    const pthread = @import("platform").thread;
+    const w = try pthread.spawn(.waiter, Shared.writer, .{&shared});
+    const r1 = try pthread.spawn(.waiter, Shared.reader, .{&shared});
+    const r2 = try pthread.spawn(.waiter, Shared.reader, .{&shared});
+    w.join();
+    r1.join();
+    r2.join();
+
+    try std.testing.expect(!shared.failed.load(.acquire));
+    try std.testing.expect(shared.reads.load(.monotonic) > 0);
 }
 
 const SavedEnv = struct {

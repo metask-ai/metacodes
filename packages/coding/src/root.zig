@@ -113,6 +113,7 @@ pub const core = struct {
     pub const writer_backend = @import("core/writer_backend.zig");
 };
 pub const formal = struct {
+    pub const lean_installer = @import("formal/lean_installer.zig");
     pub const task_audit = @import("formal/task_audit.zig");
 };
 pub const kg = struct {
