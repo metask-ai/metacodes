@@ -295,4 +295,6 @@ test {
     _ = &@import("metacodes-teamwork").progress;
     // Reached through the Bash tool, not re-exported: name it so its own tests run.
     _ = &@import("metacodes-coding").core.command_file_changes;
+    _ = &@import("metacodes-coding").core.session_autotitle;
+    _ = &@import("metacodes-session").core.session_autotitle_runner;
 }

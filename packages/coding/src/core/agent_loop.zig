@@ -369,6 +369,7 @@ pub const RunResult = struct {
     /// terminal boundary (`learning_turn.zig`). `stop_reason` stays the
     /// attempt's own; this says what the learning turn did after it.
     learning: ?learning_turn_mod.Report = null,
+    cost_usd: f64 = 0,
 };
 
 /// Probe supplied by an interactive host so a queued user message can end the
@@ -2664,7 +2665,7 @@ fn runCounted(
         .context_warning_emitted = &context_warning_emitted,
         .compact_summary_reserve_tokens = &compact_summary_reserve_tokens,
     };
-    return kernel.drive(
+    var result = try kernel.drive(
         RunResult,
         &turn_driver,
         TurnDriver.turnLimit,
@@ -2674,6 +2675,8 @@ fn runCounted(
         TurnDriver.onLimit,
         false,
     );
+    result.cost_usd = run_cost_usd;
+    return result;
 }
 
 const TurnDriver = struct {

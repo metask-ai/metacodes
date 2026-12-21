@@ -15,6 +15,7 @@ pasted with `metacodes login --provider <id>`, and a model API of your own
 - [Which provider and model are used](#which-provider-and-model-are-used)
 - [Presets](#presets)
 - [Preview features](#preview-features)
+- [Session auto-title](#session-auto-title)
 - [What the file cannot set](#what-the-file-cannot-set)
 - [Checking it](#checking-it)
 
@@ -164,6 +165,26 @@ comment check off.
 HarnessMM and RSI have their own switches, `--harnessmm` and
 `--rsi --rsi-policy policy.json`, and do not depend on `preview`. See
 [HarnessMM](HARNESSMM_PROTOCOL.md) and [RSI](SKILL_RSI_PROTOCOL.md).
+
+## Session auto-title
+
+Interactive persisted sessions automatically generate a concise session title
+once after the first completed assistant turn and save it as `auto_title` in
+`meta.json`. Headless `-p`, subagents (`agent_depth > 0`), teammates/swarm
+members, and `TTY_SKIP_MODEL=1` never generate titles.
+
+Note: PR-2b lands the underlying auto-title engine only without modifying
+AgentCore ABI rev 36 (`AbiSession.auto_title_enabled` remains `false` by
+default). Interactive TUI and ABI hosts do not automatically generate titles
+yet until PR-4 (ABI rev 37) wires and enables it.
+
+Set the top-level `"auto_title": false` boolean in `<state root>/config.json`
+to turn it off (nested `"auto_title"` keys are ignored). `METACODES_AUTO_TITLE`
+overrides `config.json` bidirectionally (`1`/`true` enables, `0`/`false`
+disables; empty or invalid values are treated as unset and fall back to
+`config.json` and the default `true`). Precedence is `TTY_SKIP_MODEL=1` >
+`METACODES_AUTO_TITLE` > `config.json` `"auto_title"` > default `true`. See
+[doc/API.md](API.md#session-auto-title) for the per-provider low-cost matrix.
 
 ## Writing the file
 

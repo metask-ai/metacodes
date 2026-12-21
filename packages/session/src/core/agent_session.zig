@@ -31,6 +31,8 @@ const CoreEvent = ui_backend.CoreEvent;
 const UiEvent = ui_backend.UiEvent;
 const SessionId = ui_backend.SessionId;
 const agent_loop = @import("metacodes-coding").core.agent_loop;
+const request_gate_mod = @import("metacodes-coding").core.request_gate;
+const session_autotitle = @import("metacodes-coding").core.session_autotitle;
 const model_switch_mod = @import("metacodes-coding").core.model_switch;
 const secure = @import("metacodes-base").util.secure;
 const url_util = @import("metacodes-base").util.url;
@@ -1050,6 +1052,10 @@ pub const SessionConfig = struct {
     /// `SwarmContext` rooted under the workspace state root.
     team: ?TeamConfig = null,
     web_search: ?WebSearchBackend = null,
+    provider_id: ?[]const u8 = null,
+    custom_base_url: bool = false,
+    agent_depth: u8 = 0,
+    auto_title_override: ?bool = null,
 };
 
 /// Issue #277: a Session's team role. The lead creates the team and delegates
@@ -1167,6 +1173,8 @@ pub const Route = struct {
     base_url: ?[]const u8 = null,
     token_renewal: TokenRenewal = .{},
     web_search: ?WebSearchBackend = null,
+    provider_id: ?[]const u8 = null,
+    custom_base_url: bool = false,
 };
 
 pub const WebSearchBackend = struct {
@@ -2060,6 +2068,10 @@ pub const AgentSession = struct {
     token_renewal: TokenRenewal = .{},
     model: []u8,
     base_url: ?[]u8,
+    provider_id: ?[]u8 = null,
+    custom_base_url: bool = false,
+    agent_depth: u8 = 0,
+    auto_title_override: ?bool = null,
     openai_protocol: types.OpenAIProtocol,
     /// Carried so a tool-scoped provider authenticates the way the session's
     /// own route does; a subagent sending bearer at an `x-api-key` endpoint has
@@ -2216,6 +2228,9 @@ pub const AgentSession = struct {
     /// BUSY until these borrows drain, so model replacement/destroy cannot free
     /// a provider still used by a cross-thread abort.
     in_flight_provider_cancels: usize = 0,
+    side_channel_cost_mutex: sync.Mutex = .{},
+    side_channel_cost: SideChannelCost = .{},
+    main_runs_cost_usd: f64 = 0,
     /// Broadcast under `mutex` when `in_flight_provider_cancels` reaches zero
     /// (`awaitProviderCancelsDrained`).
     provider_cancels_drained: sync.Condition = .{},
@@ -2400,6 +2415,151 @@ pub const AgentSession = struct {
         return buildProvider(std.heap.c_allocator, self.currentProviderSpec(), .{ .purpose = .tool, .overrides = self.request_overrides });
     }
 
+    pub const SideChannelCost = struct {
+        total_usd: f64 = 0,
+        charged_usd: f64 = 0,
+        input_tokens: u64 = 0,
+        output_tokens: u64 = 0,
+        request_count: u64 = 0,
+
+        pub fn pendingUsd(self: SideChannelCost) f64 {
+            return @max(@as(f64, 0), self.total_usd - self.charged_usd);
+        }
+    };
+
+    pub fn recordSideChannelCost(self: *AgentSession, cost_usd: f64, input_tokens: u64, output_tokens: u64) void {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        if (cost_usd > 0) self.side_channel_cost.total_usd += cost_usd;
+        self.side_channel_cost.input_tokens += input_tokens;
+        self.side_channel_cost.output_tokens += output_tokens;
+        self.side_channel_cost.request_count += 1;
+    }
+
+    pub fn sideChannelCostSnapshot(self: *AgentSession) SideChannelCost {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        return self.side_channel_cost;
+    }
+
+    const PendingSideChannelDebit = struct {
+        pending: f64 = 0,
+        snapshot_total: f64 = 0,
+    };
+
+    fn peekPendingSideChannelCostDebit(self: *AgentSession) PendingSideChannelDebit {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        return .{
+            .pending = @max(@as(f64, 0), self.side_channel_cost.total_usd - self.side_channel_cost.charged_usd),
+            .snapshot_total = self.side_channel_cost.total_usd,
+        };
+    }
+
+    fn commitSideChannelCostDebit(self: *AgentSession, charged_up_to: f64) void {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        const capped = @min(charged_up_to, self.side_channel_cost.total_usd);
+        if (capped > self.side_channel_cost.charged_usd) {
+            self.side_channel_cost.charged_usd = capped;
+        }
+    }
+
+    fn cumulativeCostUsd(self: *AgentSession) f64 {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        return self.main_runs_cost_usd + self.side_channel_cost.total_usd;
+    }
+
+    pub fn canAffordAutoTitle(self: *AgentSession, model: []const u8, request_gate: ?request_gate_mod.Gate) bool {
+        if (request_gate) |gate| {
+            if (!gate.allowsRequest(.{
+                .max_input_tokens = session_autotitle.ESTIMATED_INPUT_TOKENS,
+                .max_output_tokens = session_autotitle.ESTIMATED_OUTPUT_TOKENS,
+            })) return false;
+        }
+        const budget = self.runPolicy().cost_budget_usd orelse return true;
+        const spent = self.cumulativeCostUsd();
+        const estimated = session_autotitle.estimateCostUsd(model);
+        if (spent >= budget) return false;
+        return (budget - spent) >= estimated;
+    }
+
+    pub const OwnedAutoTitleSelection = struct {
+        model: []u8,
+        reasoning_effort: types.ReasoningEffort,
+        max_tokens_override: ?u32,
+
+        pub fn deinit(self: OwnedAutoTitleSelection, allocator: std.mem.Allocator) void {
+            allocator.free(self.model);
+        }
+    };
+
+    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const pid = session_autotitle.inferProviderId(self.provider_id, self.provider.kind(), self.dialect, self.base_url);
+        const sel = session_autotitle.selectProfile(.{
+            .provider_id = pid,
+            .wire = session_autotitle.Wire.fromProvider(self.provider.kind(), self.openai_protocol),
+            .current_model = self.model,
+            .base_url = self.base_url,
+            .custom_base_url = self.custom_base_url,
+            .catalog = if (self.model_catalog) |*catalog| catalog else null,
+        }) orelse return null;
+        return .{
+            .model = try allocator.dupe(u8, sel.model),
+            .reasoning_effort = sel.reasoning_effort,
+            .max_tokens_override = sel.max_tokens_override,
+        };
+    }
+
+    pub fn isTeammateSession(self: *const AgentSession) bool {
+        const s = if (self.swarm) |*swarm| swarm else return false;
+        return !s.is_lead;
+    }
+
+    pub fn makeAutoTitleProvider(
+        self: *AgentSession,
+        allocator: std.mem.Allocator,
+        selection: session_autotitle.Selection,
+        stream_idle_timeout_ms: u64,
+    ) !provider_factory.OwnedProvider {
+        var owned = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var spec = self.currentProviderSpec();
+            spec.model = selection.model;
+            spec.dialect = self.dialect.rebind(self.model, selection.model);
+            break :blk try provider_factory.makeProviderOwningRouteFor(
+                allocator,
+                spec.kind,
+                .{ .replaceable = spec.credential },
+                spec.model,
+                spec.base_url,
+                spec.openai_protocol,
+                spec.dialect_resolver,
+                .{
+                    .auth_scheme = spec.auth_scheme,
+                    .dialect = spec.dialect,
+                    .limits = .{
+                        .catalog = spec.model_catalog,
+                        .model_context = spec.model_context,
+                        .max_tokens_override = selection.max_tokens_override,
+                    },
+                    .stream_idle_timeout_ms = stream_idle_timeout_ms,
+                    .stream_body_idle_timeout_ms = stream_idle_timeout_ms,
+                    .capability_declarations = spec.capability_declarations,
+                    .token_renewal = spec.token_renewal,
+                    .web_search = null,
+                },
+            );
+        };
+        errdefer owned.deinit();
+        owned.provider().setReasoningEffort(selection.reasoning_effort) catch {};
+        return owned;
+    }
+
     pub fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider {
         return buildProvider(std.heap.c_allocator, self.currentProviderSpec(), .{ .purpose = .detached, .overrides = self.request_overrides });
     }
@@ -2487,6 +2647,8 @@ pub const AgentSession = struct {
         errdefer allocator.free(model);
         const base_url = if (config.base_url) |url| try allocator.dupe(u8, url) else null;
         errdefer if (base_url) |url| allocator.free(url);
+        const provider_id = if (config.provider_id) |pid| try allocator.dupe(u8, pid) else null;
+        errdefer if (provider_id) |pid| allocator.free(pid);
         const auth_scheme = try dupeAuthScheme(allocator, config.auth_scheme);
         errdefer freeAuthScheme(allocator, auth_scheme);
         if (config.web_search) |backend| try checkWebSearchBackend(config.provider_kind, config.openai_protocol, config.base_url, backend);
@@ -2583,6 +2745,10 @@ pub const AgentSession = struct {
             .token_renewal = config.token_renewal,
             .model = model,
             .base_url = base_url,
+            .provider_id = provider_id,
+            .custom_base_url = config.custom_base_url,
+            .agent_depth = config.agent_depth,
+            .auto_title_override = config.auto_title_override,
             .openai_protocol = config.openai_protocol,
             .auth_scheme = auth_scheme,
             .dialect = config.dialect,
@@ -2975,6 +3141,7 @@ pub const AgentSession = struct {
         allocator.free(self.run_journal_root);
         allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);
+        if (self.provider_id) |pid| allocator.free(pid);
         freeAuthScheme(allocator, self.auth_scheme);
         if (self.web_search) |backend| backend.deinit(allocator);
         self.clearPendingModelSwitch();
@@ -4352,6 +4519,8 @@ pub const AgentSession = struct {
         errdefer self.allocator.free(model);
         const base_url = if (route.base_url) |url| try self.allocator.dupe(u8, url) else null;
         errdefer if (base_url) |url| self.allocator.free(url);
+        const provider_id = if (route.provider_id) |pid| try self.allocator.dupe(u8, pid) else null;
+        errdefer if (provider_id) |pid| self.allocator.free(pid);
         const auth_scheme = try dupeAuthScheme(self.allocator, route.auth_scheme);
         errdefer freeAuthScheme(self.allocator, auth_scheme);
         const web_search = try OwnedWebSearchBackend.copyOptional(self.allocator, route.web_search);
@@ -4391,11 +4560,14 @@ pub const AgentSession = struct {
         const previous_provider = self.provider;
         const previous_model = self.model;
         const previous_base_url = self.base_url;
+        const previous_provider_id = self.provider_id;
         const previous_auth_scheme = self.auth_scheme;
         const previous_web_search = self.web_search;
         self.provider = provider;
         self.model = model;
         self.base_url = base_url;
+        self.provider_id = provider_id;
+        self.custom_base_url = route.custom_base_url;
         self.openai_protocol = route.openai_protocol;
         self.auth_scheme = auth_scheme;
         self.dialect = route.dialect;
@@ -4411,6 +4583,7 @@ pub const AgentSession = struct {
         previous_provider.deinit();
         self.allocator.free(previous_model);
         if (previous_base_url) |url| self.allocator.free(url);
+        if (previous_provider_id) |pid| self.allocator.free(pid);
         freeAuthScheme(self.allocator, previous_auth_scheme);
         if (previous_web_search) |backend| backend.deinit(self.allocator);
 
@@ -4953,6 +5126,14 @@ pub const AgentSession = struct {
         };
         defer if (kg_recall) |text| self.allocator.free(text);
         const kg_context = self.firstUserContext();
+        const side_channel_debit = if (policy.cost_budget_usd != null)
+            self.peekPendingSideChannelCostDebit()
+        else
+            PendingSideChannelDebit{};
+        const effective_cost_budget_usd: ?f64 = if (policy.cost_budget_usd) |budget|
+            @max(@as(f64, 0), budget - side_channel_debit.pending)
+        else
+            null;
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(self), .hasPendingFn = runInputPending },
@@ -4963,7 +5144,7 @@ pub const AgentSession = struct {
             .hide_deferred_tools = policy.defer_mcp_tools,
             .host_notifications = true,
             .host_services = .{ .ctx = self, .worktree_scope = .session, .worktreePushFn = worktreePush, .worktreePopFn = worktreePop, .workingRootFn = workingRootCallback },
-            .cost_budget_usd = policy.cost_budget_usd,
+            .cost_budget_usd = effective_cost_budget_usd,
             .check_gate = policy.check_gate,
             .isolated_verifier = policy.isolated_verifier,
             .learning_turn = learning_turn.labelled(policy.learning_turn, run_control),
@@ -5067,6 +5248,17 @@ pub const AgentSession = struct {
             return error.RunJournalFailed;
         };
 
+        const budget_exhausted_by_debit = native_result.stop_reason == .budget and
+            effective_cost_budget_usd != null and effective_cost_budget_usd.? == 0;
+        const run_consumed_budget = native_result.turns > 0 or native_result.cost_usd > 0 or budget_exhausted_by_debit;
+        if (policy.cost_budget_usd != null and side_channel_debit.pending > 0 and run_consumed_budget) {
+            self.commitSideChannelCostDebit(side_channel_debit.snapshot_total);
+        }
+        if (native_result.cost_usd > 0) {
+            self.side_channel_cost_mutex.lock();
+            self.main_runs_cost_usd += native_result.cost_usd;
+            self.side_channel_cost_mutex.unlock();
+        }
         const completion = self.finishRunLifecycle();
         if (completion.callback_failed) {
             if (native_result.suspend_info) |suspend_info| suspend_info.deinit();
