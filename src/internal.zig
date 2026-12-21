@@ -155,6 +155,7 @@ pub const core = struct {
     pub const session_bundle = @import("metacodes-coding").core.session_bundle;
     pub const session_import = @import("metacodes-coding").core.session_import;
     pub const session_lock = @import("metacodes-coding").core.session_lock;
+    pub const session_query = @import("metacodes-coding").core.session_query;
     pub const tee_backend = @import("metacodes-coding").core.tee_backend;
     pub const test_integrity = @import("metacodes-coding").core.test_integrity;
     pub const time_context = @import("metacodes-coding").core.time_context;

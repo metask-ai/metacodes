@@ -195,12 +195,26 @@ pub fn restoredMetaWithProduct(
         }
     }
     const effective_product = if (writer_product.len > 0) writer_product else transcript.DEFAULT_WRITER_PRODUCT;
+    const existing_creator = if (object.get("creator_product")) |v| if (v == .string and v.string.len > 0) v.string else "" else "";
+    const existing_writer = if (object.get("writer_product")) |v| if (v == .string and v.string.len > 0) v.string else "" else "";
+    const creator_product = if (existing_creator.len > 0) existing_creator else if (existing_writer.len > 0) existing_writer else effective_product;
     const model_str = if (object.get("model")) |v| if (v == .string) v.string else "" else "";
     const existing_title = if (object.get("title_guess")) |v| if (v == .string) v.string else "" else "";
     const title_str = if (report_id) |id|
         try std.fmt.allocPrint(arena, "[{s}] {s}", .{ id, existing_title })
     else
         existing_title;
+    const auto_title = if (object.get("auto_title")) |v| if (v == .string) v.string else "" else "";
+    const custom_title = if (object.get("custom_title")) |v| if (v == .string) v.string else "" else "";
+    const archived = if (object.get("archived")) |v| if (v == .bool) v.bool else false else false;
+    const now_ns = util_time.nowWallNs();
+    const created_at_ms: i64 = blk: {
+        if (object.get("created_at_ms")) |v| if (v == .integer and v.integer > 0) {
+            if (std.math.cast(i64, v.integer)) |ms| break :blk ms;
+        };
+        const ms = @divFloor(now_ns, std.time.ns_per_ms);
+        break :blk if (ms > 0) std.math.cast(i64, ms) orelse 0 else 0;
+    };
     const compact_boundary: ?i64 = if (object.get("compact_boundary")) |v| if (v == .integer) v.integer else null else null;
     const compact_summary: ?[]const u8 = if (object.get("compact_summary")) |v| if (v == .string) v.string else null else null;
 
@@ -208,18 +222,29 @@ pub fn restoredMetaWithProduct(
     var w: std.Io.Writer.Allocating = .fromArrayList(arena, &buf);
     defer buf = w.toArrayList();
     w.writer.print(
-        "{{\"format_version\":{d},\"writer_product\":{f},\"kernel_version\":{f},\"model\":{f},\"last_modified_ns\":{d},\"message_count\":{d}",
+        "{{\"format_version\":{d},\"writer_product\":{f},\"creator_product\":{f},\"kernel_version\":{f},\"model\":{f},\"created_at_ms\":{d},\"last_modified_ns\":{d},\"message_count\":{d}",
         .{
             transcript.FORMAT_VERSION,
             std.json.fmt(effective_product, .{}),
+            std.json.fmt(creator_product, .{}),
             std.json.fmt(transcript.KERNEL_VERSION, .{}),
             std.json.fmt(model_str, .{}),
-            util_time.nowWallNs(),
+            created_at_ms,
+            now_ns,
             message_count,
         },
     ) catch return error.OutOfMemory;
     if (report_id != null or object.get("title_guess") != null) {
         w.writer.print(",\"title_guess\":{f}", .{std.json.fmt(title_str, .{})}) catch return error.OutOfMemory;
+    }
+    if (auto_title.len > 0) {
+        w.writer.print(",\"auto_title\":{f}", .{std.json.fmt(auto_title, .{})}) catch return error.OutOfMemory;
+    }
+    if (custom_title.len > 0 or object.get("custom_title") != null) {
+        w.writer.print(",\"custom_title\":{f}", .{std.json.fmt(custom_title, .{})}) catch return error.OutOfMemory;
+    }
+    if (archived or object.get("archived") != null) {
+        w.writer.print(",\"archived\":{s}", .{if (archived) "true" else "false"}) catch return error.OutOfMemory;
     }
     if (compact_boundary) |cb| {
         w.writer.print(",\"compact_boundary\":{d}", .{cb}) catch return error.OutOfMemory;
