@@ -778,24 +778,25 @@ test "leanKernelAdjacentPath refreshes safely across threads" {
     const Shared = struct {
         path_a: []const u8,
         path_b: []const u8,
-        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        readers_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         reads: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
         fn writer(self: *@This()) void {
             var i: usize = 0;
-            while (i < 200) : (i += 1) {
+            while ((i < 200 or self.readers_done.load(.acquire) < 2) and !self.failed.load(.acquire)) : (i += 1) {
                 const next = if (i % 2 == 0) self.path_b else self.path_a;
                 setLeanKernelFallbackPath(next) catch {
                     self.failed.store(true, .release);
                     break;
                 };
             }
-            self.stop.store(true, .release);
         }
 
         fn reader(self: *@This()) void {
-            while (!self.stop.load(.acquire)) {
+            defer _ = self.readers_done.fetchAdd(1, .release);
+            var i: usize = 0;
+            while (i < 200 and !self.failed.load(.acquire)) : (i += 1) {
                 const resolved = leanKernelAdjacentPath() orelse {
                     self.failed.store(true, .release);
                     return;
@@ -824,7 +825,7 @@ test "leanKernelAdjacentPath refreshes safely across threads" {
     r2.join();
 
     try std.testing.expect(!shared.failed.load(.acquire));
-    try std.testing.expect(shared.reads.load(.monotonic) > 0);
+    try std.testing.expectEqual(@as(u32, 400), shared.reads.load(.monotonic));
 }
 
 const SavedEnv = struct {
