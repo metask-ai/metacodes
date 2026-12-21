@@ -57,6 +57,7 @@ const tool_observation_journal = @import("metacodes-guard").core.tool_observatio
 const transcript_mod = @import("metacodes-coding").core.transcript;
 const pfs = @import("platform").fs;
 const project_rule_activation = @import("metacodes-coding").core.project_rule_activation;
+const lean_trigger = @import("metacodes-coding").formal.lean_trigger;
 const learning_turn = @import("metacodes-coding").core.learning_turn;
 const kg_attachment = @import("kg_attachment.zig");
 const log = @import("metacodes-base").util.log;
@@ -2130,6 +2131,7 @@ pub const AgentSession = struct {
     /// Why the last Run was turned away before it began, as
     /// `tool_observation_journal.describeRefusal` says it; owned.
     run_refusal_notice: ?[]u8 = null,
+    lean_prefetch: lean_trigger.Prefetcher = .{},
     session_zone: time_context.Zone = time_context.Zone.utc_unknown,
     announcer: ?time_context.Announcer = null,
     telemetry: ?telemetry_mod.RunTelemetry = null,
@@ -2858,6 +2860,15 @@ pub const AgentSession = struct {
                 break;
             }
         }
+        if (self.run_control.project_rules == .enforced and self.run_journal_root.len > 0) {
+            if (std.fs.path.dirname(self.run_journal_root)) |state_root| {
+                var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+                _ = self.lean_prefetch.startForActiveRules(.{
+                    .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+                    .state_root = state_root,
+                });
+            }
+        }
         return self;
     }
 
@@ -3099,6 +3110,7 @@ pub const AgentSession = struct {
         const sid = self.session_id;
         const lender = self.permission_lender;
         self.noteClosing(.destroy);
+        self.lean_prefetch.deinit();
         if (self.agent_jobs) |*registry| registry.deinit();
         if (self.swarm) |*s| s.deinit();
         if (self.swarm_self_name) |n| allocator.free(n);
@@ -5298,9 +5310,33 @@ pub const AgentSession = struct {
         self.noteAbandonedRun(&report);
         switch (if (project_rules) |enabled| (if (enabled) ProjectRules.enforced else ProjectRules.ignored) else self.run_control.project_rules) {
             .ignored => {},
-            .enforced => control.loadProjectGate(self.workspace.root, &self.abort_signal) catch |err| {
-                control.deinit();
-                return .{ .refused = err };
+            .enforced => {
+                if (std.fs.path.dirname(self.run_journal_root)) |state_root| {
+                    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+                    defer arena_state.deinit();
+                    if (lean_trigger.hasActiveRules(arena_state.allocator(), state_root)) {
+                        var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+                        var threaded = @import("platform").signal.threadedIo(self.allocator, .{});
+                        defer threaded.deinit();
+                        _ = lean_trigger.ensureForActiveRules(self.allocator, threaded.io(), .{
+                            .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+                            .state_root = state_root,
+                            .abort = &self.abort_signal,
+                        }) catch |err| {
+                            if (err != error.KernelEnvInvalid) {
+                                var msg_buf: [256]u8 = undefined;
+                                self.noteLeanRefusal(lean_trigger.formatFailure(&msg_buf, err));
+                                control.journal.finishRun("lean_kernel_unavailable") catch {};
+                                control.deinit();
+                                return .{ .refused = err };
+                            }
+                        };
+                    }
+                }
+                control.loadProjectGate(self.workspace.root, &self.abort_signal) catch |err| {
+                    control.deinit();
+                    return .{ .refused = err };
+                };
             },
         }
         control.requireDetachedIdle(
@@ -5382,6 +5418,11 @@ pub const AgentSession = struct {
         log.warn("agent_session", "{s}", .{notice});
         self.clearRunRefusal();
         self.run_refusal_notice = self.allocator.dupe(u8, notice) catch null;
+    }
+
+    fn noteLeanRefusal(self: *AgentSession, message: []const u8) void {
+        self.clearRunRefusal();
+        self.run_refusal_notice = self.allocator.dupe(u8, message) catch null;
     }
 
     fn clearRunRefusal(self: *AgentSession) void {

@@ -27,6 +27,8 @@ const McpUnavailable = @import("metacodes-internal").core.mcp_session.McpUnavail
 const evaluation_backend_mod = @import("metacodes-internal").core.evaluation_backend;
 const permission_mod = @import("metacodes-internal").permission_root;
 const project_activation = @import("metacodes-internal").core.project_rule_activation;
+const lean_trigger = @import("metacodes-internal").formal.lean_trigger;
+const platform_signal = @import("metacodes-internal").platform.signal;
 const run_journal = @import("metacodes-internal").core.tool_observation_journal;
 const self_evolution_mod = @import("metacodes-internal").core.self_evolution;
 const request_gate_mod = @import("metacodes-internal").core.request_gate;
@@ -873,7 +875,53 @@ pub fn resumeSuspended(
 /// why the session cannot run one (another process holds it, its journal is
 /// unusable). A previous Run whose process died is closed as abandoned first,
 /// and noted.
+fn defaultStderrLine(_: ?*anyopaque, line: []const u8) void {
+    std.debug.print("{s}\n", .{line});
+}
+
+fn ensureRunControlLean(
+    allocator: std.mem.Allocator,
+    session_dir: []const u8,
+    abort: ?*const @import("metacodes-internal").util.abort.AbortSignal,
+    lean_opts_override: ?lean_trigger.EnsureOptions,
+    write_ctx: ?*anyopaque,
+    write_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void,
+) bool {
+    const state_root = std.fs.path.dirname(session_dir) orelse return true;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    if (!lean_trigger.hasActiveRules(arena_state.allocator(), state_root)) return true;
+
+    var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var progress = lean_trigger.StderrProgress{
+        .write_fn = write_fn,
+        .ctx = write_ctx,
+    };
+    var opts = lean_opts_override orelse lean_trigger.EnsureOptions{
+        .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+        .state_root = state_root,
+        .abort = abort,
+    };
+    if (opts.abort == null) opts.abort = abort;
+    if (opts.progress_cb == null) {
+        opts.progress_ctx = &progress;
+        opts.progress_cb = lean_trigger.StderrProgress.callback;
+    }
+
+    var threaded = platform_signal.threadedIo(allocator, .{});
+    defer threaded.deinit();
+    _ = lean_trigger.ensureForActiveRules(allocator, threaded.io(), opts) catch |err| {
+        var msg_buf: [256]u8 = undefined;
+        var line_buf: [280]u8 = undefined;
+        const msg = std.fmt.bufPrint(&line_buf, "error: {s}", .{lean_trigger.formatFailure(&msg_buf, err)}) catch lean_trigger.formatFailure(&msg_buf, err);
+        write_fn(write_ctx, msg);
+        return false;
+    };
+    return true;
+}
+
 fn openRunControl(app: *app_mod.App, allocator: std.mem.Allocator, dir: []const u8) ?*project_activation.RunControl {
+    if (!ensureRunControlLean(allocator, dir, &app.abort, null, null, defaultStderrLine)) return null;
     var report: run_journal.OpenReport = .{};
     var text_buf: [512]u8 = undefined;
     const control = project_activation.RunControl.init(
@@ -1324,4 +1372,63 @@ test "buildImageUserMessage rejects non-image .png and relabels JPEG bytes in .p
     try std.testing.expectEqual(@as(usize, 2), m.blocks.len);
     try std.testing.expectEqualStrings("image/jpeg", m.blocks[1].image.media_type);
     try std.testing.expectEqualStrings("/9j/4AAQ", m.blocks[1].image.data);
+}
+
+test "headless ensureRunControlLean skips when no active rules and writes stderr only on failure" {
+    const a = std.testing.allocator;
+    const ppaths = @import("metacodes-internal").platform.paths;
+    const lean_config = @import("metacodes-internal").formal.lean_config;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const session_dir = try std.fs.path.join(a, &.{ root, "session" });
+    defer a.free(session_dir);
+
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    defer {
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+        ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    }
+
+    const Capture = struct {
+        lines: usize = 0,
+        last: [280]u8 = undefined,
+        last_len: usize = 0,
+        fn write(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.lines += 1;
+            const n = @min(line.len, self.last.len);
+            @memcpy(self.last[0..n], line[0..n]);
+            self.last_len = n;
+        }
+    };
+
+    var clean_cap = Capture{};
+    try std.testing.expect(ensureRunControlLean(a, session_dir, null, .{
+        .prefix_dir = root,
+        .state_root = root,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    }, &clean_cap, Capture.write));
+    try std.testing.expectEqual(@as(usize, 0), clean_cap.lines);
+
+    try tmp.dir.createDirPath(std.testing.io, "project-rules");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "project-rules/active.json", .data = "{}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+
+    var fail_cap = Capture{};
+    try std.testing.expect(!ensureRunControlLean(a, session_dir, null, .{
+        .prefix_dir = root,
+        .state_root = root,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    }, &fail_cap, Capture.write));
+    try std.testing.expectEqual(@as(usize, 1), fail_cap.lines);
+    const err_line = fail_cap.last[0..fail_cap.last_len];
+    try std.testing.expect(std.mem.indexOfScalar(u8, err_line, '\n') == null);
+    try std.testing.expect(std.mem.indexOf(u8, err_line, "metacodes lean install --from") != null);
 }

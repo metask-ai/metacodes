@@ -134,6 +134,7 @@ pub enum KernelMsg {
     OpenRouterListed(Result<usize, crate::route::openrouter_listing::Failure>),
     Warning(String),
     McpWait(bool),
+    LeanWait(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -1145,3 +1145,30 @@ fn the_spinner_says_what_a_reply_waits_for_before_its_first_request_like_zig() {
         )
     );
 }
+
+#[test]
+fn lean_wait_shows_single_line_prompt_clears_on_done_and_esc_aborts() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.advance(2);
+    assert!(d.state.is_generating());
+    let verb = spinner_text(&d);
+    assert!(!verb.contains("正在准备 Lean 组件"));
+
+    d.event(Event::Kernel(KernelMsg::LeanWait(true)));
+    let waiting = spinner_text(&d);
+    assert!(waiting.contains("正在准备 Lean 组件"), "{waiting}");
+    assert!(!waiting.contains('\n'), "{waiting}");
+
+    d.event(Event::Kernel(KernelMsg::McpWait(false)));
+    assert!(spinner_text(&d).contains("正在准备 Lean 组件"));
+
+    d.event(Event::Kernel(KernelMsg::LeanWait(false)));
+    assert_eq!(spinner_text(&d), verb);
+
+    d.event(Event::Kernel(KernelMsg::LeanWait(true)));
+    assert!(spinner_text(&d).contains("正在准备 Lean 组件"));
+    d.event(key(KeyCode::Esc));
+    assert!(!d.state.is_generating());
+    assert_eq!(d.state.phase, Phase::Input);
+    assert!(!d.quit);
+}

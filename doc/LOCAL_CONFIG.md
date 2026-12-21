@@ -208,7 +208,20 @@ object in `<state root>/config.json`:
 - `METACODES_LEAN_KERNEL_AUTO_DOWNLOAD` (`1`/`true` or `0`/`false`) overrides
   `config.json` when set; invalid values are rejected.
 - `metacodes lean status` and `metacodes doctor` parse, validate, and report
-  this setting. Automatic download triggers are wired in a later change.
+  this setting.
+- When a project has active project rules (`<state root>/project-rules/active.json`),
+  opening a session starts a silent background prefetch without prompting.
+  Headless (`-p`), enforced `agent_session` Runs, `FormalAuditTask` (`task_audit`),
+  and the `promoteEnsuringKernel` / `rule_evaluation` ensure helpers wait up to
+  60 seconds (cancellable via `Esc` in the TUI) for Lean to become ready, then
+  fail closed with a `metacodes lean install` hint if download fails, times out,
+  is cancelled, is disabled via `auto_download: false`, or lacks a compile-time
+  archive pin. Projects without active project rules perform zero network
+  requests.
+- Headless (`-p`) writes progress and failure hints as single lines to stderr
+  only, keeping stdout and `--json` clean. The TUI shows a transient single-line
+  `正在准备 Lean 组件` indicator only while a Run is actively waiting on Lean
+  installation (never during silent idle prefetch).
 
 Offline management commands:
 
