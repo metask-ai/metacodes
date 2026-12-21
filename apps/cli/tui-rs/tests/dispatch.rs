@@ -72,7 +72,11 @@ fn submit_echoes_the_user_and_starts_a_run() {
 
 #[test]
 fn newline_keys_do_not_submit() {
-    for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+    for modifiers in [
+        KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL,
+    ] {
         let mut d = driver("");
         d.event(Event::Paste("a".into()));
         d.event(Event::Key(KeyEvent::new(KeyCode::Enter, modifiers)));
@@ -83,16 +87,6 @@ fn newline_keys_do_not_submit() {
     d.event(Event::Paste("a\\".into()));
     d.event(key(KeyCode::Enter));
     assert_eq!(d.state.composer.text(), "a\n");
-
-    let mut d = driver("");
-    d.event(Event::Paste("send idle".into()));
-    d.event(Event::Key(KeyEvent::new(
-        KeyCode::Enter,
-        KeyModifiers::CONTROL,
-    )));
-    assert_eq!(d.state.composer.text(), "");
-    assert_eq!(d.kernel.inputs, vec!["send idle".to_string()]);
-    assert_eq!(last(&d), (CellKind::User, "send idle".into()));
 }
 
 #[test]
@@ -375,14 +369,12 @@ fn up_and_down_walk_wrapped_double_width_rows_before_the_history() {
     d.event(key(KeyCode::Up));
     assert_eq!(d.state.composer.text(), wide);
     assert_eq!(d.state.composer.cursor_row(10), (1, 2));
-    // While browsing history, Up at the oldest item stays in browsing mode so Down returns to "two" in one press.
     d.event(key(KeyCode::Up));
     assert_eq!(d.state.composer.text(), wide);
     assert!(d.state.history_browsing);
     d.event(key(KeyCode::Down));
     assert_eq!(d.state.composer.text(), "two");
 
-    // Moving the cursor inside a recalled soft-wrapped prompt exits browsing mode so Up/Down walk wrapped rows first.
     d.event(key(KeyCode::Up));
     assert_eq!(d.state.composer.text(), wide);
     assert_eq!(d.state.composer.cursor_row(10), (1, 2));
@@ -427,23 +419,19 @@ fn failed_question_then_model_switch_recalls_model_then_question_without_menu_hi
     d.event(key(KeyCode::Esc));
     assert!(d.state.picker.is_none());
 
-    // First Up recalls /model with slash menu suppressed so it does not hijack Up/Down.
     d.event(key(KeyCode::Up));
     assert_eq!(d.state.composer.text(), "/model");
     assert!(d.state.slash_menu().is_empty());
 
-    // Second Up immediately recalls the failed question.
     d.event(key(KeyCode::Up));
     assert_eq!(d.state.composer.text(), question);
 
-    // Down steps back symmetrically to /model (still suppressed) and then to empty draft.
     d.event(key(KeyCode::Down));
     assert_eq!(d.state.composer.text(), "/model");
     assert!(d.state.slash_menu().is_empty());
     d.event(key(KeyCode::Down));
     assert_eq!(d.state.composer.text(), "");
 
-    // Editing a recalled slash command re-opens the slash menu.
     d.event(key(KeyCode::Up));
     assert_eq!(d.state.composer.text(), "/model");
     assert!(d.state.slash_menu().is_empty());
@@ -470,7 +458,6 @@ fn up_up_up_down_across_wrapped_chinese_and_slash_commands_lands_on_second_quest
     assert_eq!(d.state.composer.text(), q1);
     assert!(d.state.composer.cursor_row(18).1 >= 2);
 
-    // Pressing Down once lands on the 2nd question, never trapped inside q1.
     d.event(key(KeyCode::Down));
     assert_eq!(d.state.composer.text(), q2);
     d.event(key(KeyCode::Down));
@@ -505,20 +492,37 @@ fn messages_typed_during_a_reply_queue_and_run_after_it() {
 }
 
 #[test]
-fn ctrl_enter_steers_queued_and_draft_messages_in_order_and_respects_barriers() {
+fn ctrl_enter_and_tab_fallback_steer_queued_messages_and_respect_barriers() {
     let ctrl_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
     let mut d = driver("user q\nassistant a\nadopt\nassistant b\nend\n");
     d.advance(2);
 
-    // Plain Enter queues without steering.
-    type_and_submit(&mut d, "first follow up");
-    assert_eq!(d.state.queued.len(), 1);
-    assert!(!d.state.queued[0].sent);
-    assert!(d.kernel.submitted.is_empty());
+    d.event(ctrl_enter.clone());
+    assert_eq!(d.state.composer.text(), "");
 
-    // Ctrl+Enter on empty draft steers the first unsent message and updates the hint.
+    d.event(Event::Paste("draft".into()));
+    d.event(ctrl_enter.clone());
+    assert_eq!(d.state.composer.text(), "draft\n");
+    assert!(d.state.queued.is_empty());
+    d.state.set_draft("");
+
+    type_and_submit(&mut d, "first follow up");
+    type_and_submit(&mut d, "second follow up");
+    assert_eq!(d.state.queued.len(), 2);
+    assert!(d.state.queued.iter().all(|q| !q.sent));
+    assert!(d.kernel.submitted.is_empty());
+    let lines: Vec<String> = view::activity_lines(&d.state, 80)
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    assert_eq!(lines[1], " ❯ first follow up");
+    assert_eq!(lines[2], "   └ Queued · ctrl+enter to send now");
+    assert_eq!(lines[3], " ❯ second follow up");
+    assert_eq!(lines[4], "   └ Queued");
+
     d.event(ctrl_enter.clone());
     assert!(d.state.queued[0].sent);
+    assert!(!d.state.queued[1].sent);
     assert_eq!(d.kernel.submitted, vec![(1, "first follow up".to_string())]);
     let lines: Vec<String> = view::activity_lines(&d.state, 80)
         .iter()
@@ -526,8 +530,9 @@ fn ctrl_enter_steers_queued_and_draft_messages_in_order_and_respects_barriers() 
         .collect();
     assert_eq!(lines[1], " ❯ first follow up");
     assert_eq!(lines[2], "   └ Sending next turn…");
+    assert_eq!(lines[3], " ❯ second follow up");
+    assert_eq!(lines[4], "   └ Queued · ctrl+enter to send now");
 
-    // Narrow terminals truncate status lines cleanly without panicking.
     let narrow: Vec<String> = view::activity_lines(&d.state, 20)
         .iter()
         .map(|l| l.to_string())
@@ -538,24 +543,67 @@ fn ctrl_enter_steers_queued_and_draft_messages_in_order_and_respects_barriers() 
             .all(|l| unicode_width::UnicodeWidthStr::width(l.as_str()) <= 20)
     );
 
-    // Adoption echoes and removes the steered item.
-    d.advance(1);
-    assert!(d.state.queued.is_empty());
-    assert_eq!(last(&d), (CellKind::User, "first follow up".into()));
-
-    // Queue M1 with plain Enter, then type M2 and press Ctrl+Enter: both steer in FIFO order.
-    type_and_submit(&mut d, "m1");
-    assert!(d.kernel.submitted.is_empty());
-    d.event(Event::Paste("m2".into()));
     d.event(ctrl_enter.clone());
-    assert_eq!(d.state.composer.text(), "");
+    assert!(d.state.queued.iter().all(|q| q.sent));
     assert_eq!(
         d.kernel.submitted,
-        vec![(2, "m1".to_string()), (3, "m2".to_string())]
+        vec![
+            (1, "first follow up".to_string()),
+            (2, "second follow up".to_string()),
+        ]
     );
-    assert!(d.state.queued.iter().all(|q| q.sent));
 
-    // A non-steerable /compact barrier blocks steering messages behind it.
+    d.advance(1);
+    assert!(d.state.queued.is_empty());
+    assert_eq!(last(&d), (CellKind::User, "second follow up".into()));
+    assert_eq!(
+        d.state.history,
+        vec![
+            "q".to_string(),
+            "first follow up".to_string(),
+            "second follow up".to_string(),
+        ]
+    );
+
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.advance(2);
+    d.state.ctrl_enter_works = false;
+    type_and_submit(&mut d, "via tab");
+    type_and_submit(&mut d, "via ctrl enter anyway");
+    let lines: Vec<String> = view::activity_lines(&d.state, 80)
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    assert_eq!(lines[1], " ❯ via tab");
+    assert_eq!(lines[2], "   └ Queued · tab to send now");
+    assert_eq!(lines[3], " ❯ via ctrl enter anyway");
+    assert_eq!(lines[4], "   └ Queued");
+    d.event(key(KeyCode::Tab));
+    assert!(d.state.queued[0].sent);
+    assert!(!d.state.queued[1].sent);
+    assert_eq!(d.kernel.submitted, vec![(1, "via tab".to_string())]);
+    d.event(ctrl_enter.clone());
+    assert!(d.state.queued[1].sent);
+    assert_eq!(
+        d.kernel.submitted,
+        vec![
+            (1, "via tab".to_string()),
+            (2, "via ctrl enter anyway".to_string()),
+        ]
+    );
+
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.advance(2);
+    type_and_submit(&mut d, "a");
+    type_and_submit(&mut d, "b");
+    d.advance(1);
+    assert!(d.state.queued.is_empty());
+    assert_eq!(d.kernel.inputs.last().map(String::as_str), Some("a\n\nb"));
+    assert_eq!(
+        d.state.history,
+        vec!["q".to_string(), "a".to_string(), "b".to_string()]
+    );
+
     let mut d = driver("user q\nassistant a\nend\n");
     d.advance(2);
     type_and_submit(&mut d, "/compact");
@@ -571,10 +619,11 @@ fn ctrl_enter_steers_queued_and_draft_messages_in_order_and_respects_barriers() 
     );
     assert!(lines.contains(&"   └ Queued".to_string()), "{lines:#?}");
     assert!(
-        !lines.iter().any(|l| l.contains("ctrl+enter")),
+        !lines.iter().any(|l| l.contains("to send now")),
         "{lines:#?}"
     );
     d.event(ctrl_enter);
+    assert_eq!(d.state.composer.text(), "");
     assert!(d.kernel.submitted.is_empty());
 }
 

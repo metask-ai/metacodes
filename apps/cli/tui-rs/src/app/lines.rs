@@ -376,32 +376,22 @@ pub struct LineMode<'a, K: Kernel> {
     pub width: u16,
     printed: usize,
     answers: Option<(&'a mut AnswerQueue, &'a mut dyn Write)>,
-    history_path: Option<std::path::PathBuf>,
-    saved_history_gen: u64,
 }
 
 impl<'a, K: Kernel> LineMode<'a, K> {
     pub fn new(state: &'a mut UiState, kernel: &'a mut K, width: u16) -> Self {
         let printed = state.transcript.cells().len();
-        let saved_history_gen = state.history_gen;
         Self {
             state,
             kernel,
             width,
             printed,
             answers: None,
-            history_path: None,
-            saved_history_gen,
         }
     }
 
     pub fn answering(mut self, queue: &'a mut AnswerQueue, notes: &'a mut dyn Write) -> Self {
         self.answers = Some((queue, notes));
-        self
-    }
-
-    pub fn saving_history(mut self, path: Option<std::path::PathBuf>) -> Self {
-        self.history_path = path;
         self
     }
 
@@ -562,11 +552,6 @@ impl<'a, K: Kernel> LineMode<'a, K> {
             let held = std::mem::take(&mut pending.after_frame);
             super::run::apply_all(self.state, held, self.kernel, pending);
         }
-        super::run::persist_history(
-            self.history_path.as_deref(),
-            self.state,
-            &mut self.saved_history_gen,
-        );
     }
 
     fn answer_dialog(&mut self, pending: &mut Pending) {

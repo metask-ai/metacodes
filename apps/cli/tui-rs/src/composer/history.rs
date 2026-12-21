@@ -2,10 +2,13 @@ use std::fs;
 use std::io;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use crate::app::HISTORY_MAX;
 
 pub const FILE_NAME: &str = "history";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn load(path: &Path) -> Vec<String> {
     let Ok(text) = fs::read_to_string(path) else {
@@ -43,25 +46,42 @@ pub fn append(entries: &mut Vec<String>, line: &str) -> bool {
 }
 
 pub fn save(path: &Path, entries: &[String]) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(parent)?;
     }
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
     let mut out = String::new();
     for entry in entries {
         out.push_str(&serde_json::to_string(entry).map_err(io::Error::other)?);
         out.push('\n');
     }
-    file.write_all(out.as_bytes())?;
-    file.sync_all()
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(FILE_NAME);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{name}.tmp.{}.{seq}", std::process::id());
+    let tmp = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => std::path::PathBuf::from(tmp_name),
+    };
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = (|| -> io::Result<()> {
+        let mut file = options.open(&tmp)?;
+        file.write_all(out.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }

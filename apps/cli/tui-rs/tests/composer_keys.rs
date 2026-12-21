@@ -973,6 +973,8 @@ fn a_second_session_paste_claims_next_number_and_history_recall_stays_safe() {
     );
     paste(&mut c.state, &first);
     assert_eq!(c.state.composer.text(), "[Pasted text #3 +4 lines]");
+    let effects = tap(&mut c.state, KeyCode::Enter);
+    assert_eq!(handed(&effects), None);
     let effects = press(&mut c.state, KeyCode::Enter, KeyModifiers::CONTROL);
     assert_eq!(handed(&effects).as_deref(), Some(first.as_str()));
     assert_eq!(
@@ -992,7 +994,6 @@ fn history_recall_suppresses_at_menu_and_restores_stashed_menu_dismissal() {
     let mut d = driver(dir.path());
     d.state.history = vec!["first question".into(), "check @al".into()];
 
-    // Dismiss slash menu on current draft, then browse history past an @path entry and back.
     type_str(&mut d.state, "/cl");
     assert!(!d.state.slash_menu().is_empty());
     tap(&mut d.state, KeyCode::Esc);
@@ -1002,11 +1003,9 @@ fn history_recall_suppresses_at_menu_and_restores_stashed_menu_dismissal() {
     assert_eq!(d.state.composer.text(), "check @al");
     assert!(d.state.at_menu().is_empty());
 
-    // Next Up is not hijacked by the @ menu.
     tap(&mut d.state, KeyCode::Up);
     assert_eq!(d.state.composer.text(), "first question");
 
-    // Down returns to @path (still suppressed), then restores the stashed draft with its menu dismissal intact.
     tap(&mut d.state, KeyCode::Down);
     assert_eq!(d.state.composer.text(), "check @al");
     assert!(d.state.at_menu().is_empty());
@@ -1014,7 +1013,6 @@ fn history_recall_suppresses_at_menu_and_restores_stashed_menu_dismissal() {
     assert_eq!(d.state.composer.text(), "/cl");
     assert!(d.state.slash_menu().is_empty());
 
-    // Editing a recalled @path entry re-opens the @ menu.
     tap(&mut d.state, KeyCode::Up);
     assert!(d.state.at_menu().is_empty());
     tap(&mut d.state, KeyCode::Backspace);

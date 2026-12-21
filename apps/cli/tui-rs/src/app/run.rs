@@ -192,6 +192,7 @@ where
         .map(|root| root.join(crate::composer::history::FILE_NAME));
     state.transcript_on = kernel.state_root().is_some();
     state.kitty = guard.kitty_enabled();
+    state.ctrl_enter_works = term_env.ctrl_enter_distinct(guard.kitty_enabled());
     state.mouse = guard.mouse_enabled();
     state.right_click_pastes = guard.mouse_enabled() && term_env.pastes_natively();
     state.debug_keys = options.debug_keys;
@@ -360,9 +361,7 @@ where
     if state.is_generating() {
         kernel.abort();
     }
-    if let Some(path) = &history_path
-        && !state.history.is_empty()
-    {
+    if let Some(path) = &history_path {
         let _ = crate::composer::history::save(path, &state.history);
     }
     let width = state.width;
@@ -395,11 +394,7 @@ where
     Ok(())
 }
 
-pub(crate) fn persist_history(
-    path: Option<&std::path::Path>,
-    state: &UiState,
-    saved_gen: &mut u64,
-) {
+fn persist_history(path: Option<&std::path::Path>, state: &UiState, saved_gen: &mut u64) {
     if state.history_gen == *saved_gen {
         return;
     }
@@ -563,10 +558,6 @@ fn run_line_mode<K: Kernel>(
     };
     crate::term::own_lines();
     let mut state = prepare_state(&mut kernel, options, width, 24, suggestion);
-    let history_path = options
-        .state_root
-        .as_ref()
-        .map(|root| root.join(crate::composer::history::FILE_NAME));
     state.theme = crate::view::theme::Theme::new(variant, cap);
     let mut out = io::stdout().lock();
     let mut input = line_input()?;
@@ -581,8 +572,7 @@ fn run_line_mode<K: Kernel>(
         None => None,
     };
     let mut notes = io::stderr();
-    let mut mode = super::lines::LineMode::new(&mut state, &mut kernel, width)
-        .saving_history(history_path.clone());
+    let mut mode = super::lines::LineMode::new(&mut state, &mut kernel, width);
     if let Some(queue) = queue.as_mut() {
         mode = mode.answering(queue, &mut notes);
     }
@@ -631,11 +621,6 @@ fn run_line_mode<K: Kernel>(
     let ended = mode.run(input.as_mut(), &mut out, &mut recv)?;
     if state.is_generating() {
         kernel.abort();
-    }
-    if let Some(path) = &history_path
-        && !state.history.is_empty()
-    {
-        let _ = crate::composer::history::save(path, &state.history);
     }
     if ended == super::lines::Ended::Interrupted {
         drop(out);

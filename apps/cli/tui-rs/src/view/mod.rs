@@ -798,6 +798,7 @@ fn generating_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     }
     let shown = state.queued.len().min(QUEUE_PREVIEW_ROWS);
     let mut blocked = false;
+    let mut send_hint_shown = false;
     for q in &state.queued[..shown] {
         let first = q.text.lines().next().unwrap_or("");
         let room = (width as usize).saturating_sub(3);
@@ -815,8 +816,13 @@ fn generating_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
         ]));
         let status = if q.sent {
             "   └ Sending next turn…"
-        } else if !blocked {
-            "   └ Queued · ctrl+enter to send now"
+        } else if !blocked && !send_hint_shown {
+            send_hint_shown = true;
+            if state.ctrl_enter_works {
+                "   └ Queued · ctrl+enter to send now"
+            } else {
+                "   └ Queued · tab to send now"
+            }
         } else {
             "   └ Queued"
         };

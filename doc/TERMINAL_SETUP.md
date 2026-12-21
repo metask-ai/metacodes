@@ -1,7 +1,10 @@
 # Terminal setup
 
 In the metacodes prompt, Enter submits and Shift+Enter starts a new line;
-Ctrl+Enter starts one too where the terminal reports it apart from Enter. A
+Ctrl+Enter starts a new line in a draft where the terminal reports it apart
+from Enter, and at an empty prompt during a reply sends the next queued
+message into the running turn (Tab does so where the terminal does not tell
+Ctrl+Enter apart from Enter). A
 terminal can only report Shift+Enter when it tells it apart from Enter, and
 not every terminal does. Ctrl+J starts a new line with no setup: a terminal
 sends it as the line feed byte (`0a`), which is not the byte Enter sends

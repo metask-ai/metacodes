@@ -523,6 +523,7 @@ pub struct UiState {
     pub skill_count: Option<usize>,
     pub transcript_on: bool,
     pub kitty: bool,
+    pub ctrl_enter_works: bool,
     pub additional_dirs: Vec<String>,
     pub theme: crate::view::theme::Theme,
     pub mouse: bool,
@@ -640,6 +641,7 @@ impl UiState {
             skill_count: None,
             transcript_on: false,
             kitty: false,
+            ctrl_enter_works: true,
             additional_dirs: Vec::new(),
             theme: crate::view::theme::Theme::default(),
             mouse: false,
@@ -1973,7 +1975,6 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
                 state.close_segment();
                 state.echo_user(&q.text);
                 note_unregistered(state, &q.text);
-                state.push_history(&q.text);
             }
         }
         CoreEvent::StreamDone => {
@@ -2341,7 +2342,7 @@ fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
             .count()
     };
     let parts = state.queued.drain(..count).map(|q| q.text).collect();
-    submit_parts(state, parts)
+    submit_parts_recorded(state, parts, false)
 }
 
 pub const MAX_REPLAYED_MESSAGES: usize = 200;
@@ -2543,7 +2544,7 @@ fn submits_forget_row(state: &mut UiState, key: &KeyEvent) -> bool {
     let submit_key = match key.code {
         KeyCode::Enter => !key
             .modifiers
-            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT),
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL),
         KeyCode::Char('m') => key.modifiers == KeyModifiers::CONTROL,
         _ => false,
     };
@@ -2585,10 +2586,14 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
 }
 
 fn submit_parts(state: &mut UiState, parts: Vec<String>) -> Vec<Effect> {
-    submit_parts_with(state, parts, false)
+    submit_parts_recorded(state, parts, true)
 }
 
-fn submit_parts_with(state: &mut UiState, parts: Vec<String>, send_now: bool) -> Vec<Effect> {
+fn submit_parts_recorded(
+    state: &mut UiState,
+    parts: Vec<String>,
+    record_history: bool,
+) -> Vec<Effect> {
     let text = parts.join("\n\n");
     if forget_blocked(state, &text) {
         state.set_draft(&text);
@@ -2601,16 +2606,14 @@ fn submit_parts_with(state: &mut UiState, parts: Vec<String>, send_now: bool) ->
             feedback::Answered::PassOn(fx) => answered = fx,
         }
     }
-    answered.extend(submit_input(state, text, &parts, send_now));
+    answered.extend(submit_input(state, text, &parts, record_history));
     answered
 }
 
-fn steer_next_queued(state: &mut UiState) -> Vec<Effect> {
-    let Some(pos) = state.queued.iter().position(|q| !q.sent) else {
-        return Vec::new();
-    };
+fn steer_next_queued(state: &mut UiState) -> Option<Vec<Effect>> {
+    let pos = state.queued.iter().position(|q| !q.sent)?;
     if !state.is_steerable(&state.queued[pos].text) {
-        return Vec::new();
+        return None;
     }
     let local = state.queued[pos].local;
     let expanded = paste::expand(
@@ -2619,45 +2622,20 @@ fn steer_next_queued(state: &mut UiState) -> Vec<Effect> {
         &state.session_pastes,
     );
     state.queued[pos].sent = true;
-    vec![
+    Some(vec![
         Effect::SubmitInput {
             local,
             text: expanded,
         },
         Effect::Redraw,
-    ]
-}
-
-fn steer_leading_steerable(state: &mut UiState) -> Vec<Effect> {
-    let mut fx = Vec::new();
-    for i in 0..state.queued.len() {
-        if state.queued[i].sent {
-            continue;
-        }
-        if !state.is_steerable(&state.queued[i].text) {
-            break;
-        }
-        let local = state.queued[i].local;
-        let expanded = paste::expand(
-            state.state_root.as_deref(),
-            &state.queued[i].text,
-            &state.session_pastes,
-        );
-        state.queued[i].sent = true;
-        fx.push(Effect::SubmitInput {
-            local,
-            text: expanded,
-        });
-    }
-    fx.push(Effect::Redraw);
-    fx
+    ])
 }
 
 fn submit_input(
     state: &mut UiState,
     text: String,
     parts: &[String],
-    send_now: bool,
+    record_history: bool,
 ) -> Vec<Effect> {
     if state.is_generating() {
         let class = during_reply(state, &text);
@@ -2666,14 +2644,18 @@ fn submit_input(
         }
         match class {
             Some(DuringReply::Now | DuringReply::NextTurn) => {
-                state.push_history(&text);
+                if record_history {
+                    state.push_history(&text);
+                }
                 state.paste_hint = false;
                 return commands::dispatch(state, &text).unwrap_or_else(|| vec![Effect::Redraw]);
             }
             Some(DuringReply::AfterReply) => return hold_command(state, text),
             None => {}
         }
-        state.push_history(&text);
+        if record_history {
+            state.push_history(&text);
+        }
         state.paste_hint = false;
         let local = state.next_local;
         state.next_local += 1;
@@ -2683,12 +2665,11 @@ fn submit_input(
             sent: false,
             input_id: None,
         });
-        if send_now {
-            return steer_leading_steerable(state);
-        }
         return vec![Effect::Redraw];
     }
-    state.push_history(&text);
+    if record_history {
+        state.push_history(&text);
+    }
     state.paste_hint = false;
     let expanded = paste::expand(state.state_root.as_deref(), &text, &state.session_pastes);
     if let Some(command) = shell_command(&expanded) {
@@ -3651,6 +3632,17 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             return vec![Effect::Redraw];
         }
     }
+    if !state.ctrl_enter_works
+        && state.is_generating()
+        && state.draft_is_empty()
+        && !state.composer.burst_pending()
+        && key.code == KeyCode::Tab
+        && key.modifiers == KeyModifiers::NONE
+        && let Some(fx) = steer_next_queued(state)
+    {
+        state.press = None;
+        return fx;
+    }
     if let Some(fx) = menu_key(state, key) {
         return fx;
     }
@@ -3712,7 +3704,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
                 && !state.composer.burst_pending() =>
         {
             state.press = None;
-            return steer_next_queued(state);
+            return steer_next_queued(state).unwrap_or_default();
         }
         KeyCode::Enter
             if key.modifiers == KeyModifiers::NONE
@@ -3781,16 +3773,12 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         state.paste_hint = false;
     }
     match action {
-        ComposerAction::Submitted(text) => submit_composed_with(state, text, ctrl_enter),
+        ComposerAction::Submitted(text) => submit_composed(state, text),
         ComposerAction::None => vec![Effect::Redraw],
     }
 }
 
 fn submit_composed(state: &mut UiState, text: String) -> Vec<Effect> {
-    submit_composed_with(state, text, false)
-}
-
-fn submit_composed_with(state: &mut UiState, text: String, send_now: bool) -> Vec<Effect> {
     state.history_pos = None;
     state.history_browsing = false;
     state.history_stash_menu_dismissed = None;
@@ -3801,7 +3789,7 @@ fn submit_composed_with(state: &mut UiState, text: String, send_now: bool) -> Ve
     } else {
         text
     };
-    submit_parts_with(state, vec![text], send_now)
+    submit(state, text)
 }
 
 impl UiState {

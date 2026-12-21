@@ -154,6 +154,10 @@ fn input_not_adopted_before_the_run_ends_becomes_the_next_run_joined_by_blank_li
     assert!(d.state.queued.is_empty());
     assert_eq!(d.kernel.inputs.last().unwrap(), "one\n\ntwo");
     assert_eq!(texts(&d, CellKind::User).last().unwrap(), "one\n\ntwo");
+    assert_eq!(
+        d.state.history,
+        vec!["q".to_string(), "one".to_string(), "two".to_string()]
+    );
 }
 
 #[test]
@@ -184,6 +188,14 @@ fn history_file_round_trips_jsonl_reads_plain_lines_and_keeps_the_last_thousand(
         "\"a\"\n\"multi\\nline \\\"quoted\\\"\"\n"
     );
     assert_eq!(history::load(&path), entries);
+    let updated = vec!["replaced".to_string()];
+    history::save(&path, &updated).unwrap();
+    assert_eq!(history::load(&path), updated);
+    let names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["history".to_string()]);
 
     std::fs::write(&path, "legacy\n\n\"x\"\n\"x\"\n  spaced  \r\n").unwrap();
     assert_eq!(history::load(&path), vec!["legacy", "x", "spaced"]);
