@@ -11826,12 +11826,22 @@ const legacy_api_v1 = blk: {
     break :blk value;
 };
 
-pub export fn metask_agentcore_get_api(requested_abi: u32) callconv(.c) ?*const anyopaque {
+const agentcore_abi_options = @import("agentcore_abi_options");
+
+pub fn metask_agentcore_get_api(requested_abi: u32) callconv(.c) ?*const anyopaque {
     return switch (requested_abi) {
         wire.ABI_VERSION_V1 => @ptrCast(&legacy_api_v1),
         wire.ABI_V1_EXTENSIONS => @ptrCast(&api_v1),
         else => null,
     };
+}
+
+comptime {
+    if (agentcore_abi_options.export_entry) {
+        @export(&metask_agentcore_get_api, .{ .name = "metask_agentcore_get_api", .linkage = .strong, .visibility = .default });
+    } else {
+        @export(&metask_agentcore_get_api, .{ .name = "metask_agentcore_get_api", .linkage = .strong, .visibility = .hidden });
+    }
 }
 
 const TestCheckpointBuffer = struct {

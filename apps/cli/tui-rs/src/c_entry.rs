@@ -120,6 +120,13 @@ fn decode_flag(value: u8, field: &str) -> Result<bool, String> {
     }
 }
 
+fn ensure_empty_slice(slice: MetacodesTuiSlice, field: &str) -> Result<(), String> {
+    if !slice.ptr.is_null() || slice.len != 0 {
+        return Err(format!("non-empty slice for disabled {field}"));
+    }
+    Ok(())
+}
+
 unsafe fn decode_options(
     options: *const MetacodesTuiLaunchOptions,
 ) -> Result<(Vec<String>, LaunchHandoff), String> {
@@ -163,18 +170,21 @@ unsafe fn decode_options(
     let invoked_command = if has_invoked_command {
         Some(unsafe { decode_utf8(opts.invoked_command, "invoked_command")? })
     } else {
+        ensure_empty_slice(opts.invoked_command, "invoked_command")?;
         None
     };
     let newline = if has_newline {
         let text = unsafe { decode_utf8(opts.newline, "newline")? };
-        Newline::parse(&text)
+        Some(Newline::parse(&text).ok_or_else(|| format!("invalid value '{text}' for newline"))?)
     } else {
+        ensure_empty_slice(opts.newline, "newline")?;
         None
     };
     let recovered = if has_recovered_state {
         let text = unsafe { decode_utf8(opts.recovered_state, "recovered_state")? };
         normalize_recovered(&text)
     } else {
+        ensure_empty_slice(opts.recovered_state, "recovered_state")?;
         None
     };
     Ok((

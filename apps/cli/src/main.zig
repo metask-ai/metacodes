@@ -38,6 +38,8 @@ pub const transcript = @import("transcript.zig");
 pub const skill_catalog = @import("skill_catalog.zig");
 pub const teammates = @import("teammates.zig");
 const tui_handoff = @import("tui_handoff.zig");
+const tui_entry = @import("metacodes-base").app.tui_entry;
+const state_recovery = @import("metacodes-base").app.state_recovery;
 pub const host_shutdown = @import("host_shutdown.zig");
 pub const permission_names = @import("permission_names.zig");
 const kernel_auth = @import("kernel_auth.zig");
@@ -69,9 +71,19 @@ pub const daemon_serve = @import("daemon/serve.zig"); // U10-D:serve(单 session
 pub const daemon_serve_multi = @import("daemon/serve_multi.zig"); // U10-C/#254:multi-session daemon (component tests drive it)
 pub const daemon_uds = @import("daemon/uds.zig"); // U10-B:UDS+NDJSON 绑定(组件测试驱动 message op)
 
+var configured_tui_mode: tui_entry.Mode = .external;
+var configured_tui_entry: ?tui_entry.Entry = null;
+var saved_cli_argv: []const [:0]const u8 = &.{};
+
+pub fn configureTui(mode: tui_entry.Mode, entry: ?tui_entry.Entry) void {
+    configured_tui_mode = mode;
+    configured_tui_entry = entry;
+}
+
 pub fn prepare(init: std.process.Init) !process_startup.Directories {
     const allocator = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(allocator);
+    saved_cli_argv = argv;
     tui_handoff.begin(argv);
     const directories = process_startup.Directories.parse(argv);
     invocation.recordInvocation(argv);
@@ -473,11 +485,51 @@ fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, alloca
     return 0;
 }
 
-fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
-    const tui = tui_handoff.target(allocator);
-    offerUpdate(init, allocator, state_root);
-    const newline_state = offerTerminalSetup(init, allocator, state_root);
-    tui_handoff.handOver(allocator, tui, invokedCommand(allocator), newline_state.text());
+fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, recovered_state: ?[:0]const u8) void {
+    switch (configured_tui_mode) {
+        .staticlib => {
+            const environment = platform_paths.environment(allocator) catch platform_term.exitProcess(2);
+            if (tui_handoff.asksForZig(environment)) {
+                std.debug.print("error: {s}=zig chose the built-in interface, which was removed; metacodes-tui is the terminal interface now\nFix: unset {s}\n", .{ tui_handoff.choice_env_name, tui_handoff.choice_env_name });
+                platform_term.exitProcess(2);
+            }
+            const entry = configured_tui_entry orelse {
+                std.debug.print("error: embedded terminal interface is missing\n", .{});
+                platform_term.exitProcess(2);
+            };
+            offerUpdate(init, allocator, state_root);
+            const newline_state = offerTerminalSetup(init, allocator, state_root);
+            const raw_args = if (saved_cli_argv.len > 0) saved_cli_argv[1..] else saved_cli_argv;
+            const args = allocator.alloc([]const u8, raw_args.len) catch platform_term.exitProcess(2);
+            for (raw_args, args) |arg, *slot| slot.* = arg;
+            const opts = tui_entry.buildOptions(
+                allocator,
+                args,
+                invokedCommand(allocator),
+                newline_state.text(),
+                if (recovered_state) |text| text else null,
+            ) catch platform_term.exitProcess(2);
+            platform_term.restoreConsoleCp();
+            const code = entry(&opts);
+            platform_term.exitProcess(tui_entry.exitCodeFromC(code));
+        },
+        .off => {
+            const environment = platform_paths.environment(allocator) catch platform_term.exitProcess(2);
+            if (tui_handoff.asksForZig(environment)) {
+                std.debug.print("error: {s}=zig chose the built-in interface, which was removed; metacodes-tui is the terminal interface now\nFix: unset {s}\n", .{ tui_handoff.choice_env_name, tui_handoff.choice_env_name });
+                platform_term.exitProcess(2);
+            }
+            std.debug.print("error: this metacodes binary was built without a terminal interface (-Dtui=off)\nFix: use a release binary with the terminal interface, or run one prompt with -p/--print\n", .{});
+            platform_term.exitProcess(2);
+        },
+        .external => {
+            const tui = tui_handoff.target(allocator);
+            offerUpdate(init, allocator, state_root);
+            const newline_state = offerTerminalSetup(init, allocator, state_root);
+            if (recovered_state) |text| platform_paths.setEnv(state_recovery.notice_env, text.ptr);
+            tui_handoff.handOver(allocator, tui, invokedCommand(allocator), newline_state.text());
+        },
+    }
 }
 
 fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) @import("app/terminal_setup/newline.zig").State {

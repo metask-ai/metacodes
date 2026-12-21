@@ -236,7 +236,72 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         (root / "share/licenses/metacodes-tui-NOTICES.md").write_text("notices", encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
         (root / "bin/metacodes-tui").unlink()
-        self.assertIn("unexpected: share/licenses/metacodes-tui-NOTICES.md", check(root, release=True))
+        self.assertEqual(check(root, release=True), [])
+
+    def test_hidden_private_symbols_detects_leaks_across_elf_macho_and_pe(self):
+        import struct
+        from scripts.verify_install_prefix import check_hidden_symbols
+
+        def make_elf(sym_name: bytes, bind: int = 1, vis: int = 0) -> bytes:
+            strtab = b"\x00" + sym_name + b"\x00"
+            sym = struct.pack("<IBBHQQ", 1, (bind << 4) | 2, vis, 1, 0x1000, 16)
+            sh_null = b"\x00" * 64
+            sh_str = struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, 64, len(strtab), 0, 0, 1, 0)
+            sh_sym = struct.pack("<IIQQQQIIQQ", 0, 11, 0, 0, 64 + len(strtab), len(sym), 1, 0, 8, 24)
+            shoff = 64 + len(strtab) + len(sym)
+            ehdr = bytearray(64)
+            ehdr[0:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<Q", ehdr, 0x28, shoff)
+            struct.pack_into("<HHH", ehdr, 0x3A, 64, 3, 1)
+            return bytes(ehdr) + strtab + sym + sh_null + sh_str + sh_sym
+
+        def make_macho(sym_name: bytes, n_type: int) -> bytes:
+            strtab = b"\x00" + sym_name + b"\x00"
+            nlist = struct.pack("<IBBHQ", 1, n_type, 1, 0, 0x1000)
+            cmd = struct.pack("<IIIIII", 2, 24, 32 + 24, 1, 32 + 24 + 16, len(strtab))
+            hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+            return hdr + cmd + nlist + strtab
+
+        def make_pe(export_name: bytes) -> bytes:
+            pe_off = 0x40
+            opt_size = 240
+            sec_off = pe_off + 24 + opt_size
+            raw_ptr = 0x200
+            exp_rva = 0x1000
+            name_rva = exp_rva + 44
+            names_rva = exp_rva + 40
+            exp_dir = bytearray(40)
+            struct.pack_into("<I", exp_dir, 24, 1)
+            struct.pack_into("<I", exp_dir, 32, names_rva)
+            sec_data = bytes(exp_dir) + struct.pack("<I", name_rva) + export_name + b"\x00"
+            buf = bytearray(raw_ptr + len(sec_data))
+            buf[0:2] = b"MZ"
+            struct.pack_into("<I", buf, 0x3C, pe_off)
+            buf[pe_off:pe_off + 4] = b"PE\x00\x00"
+            struct.pack_into("<H", buf, pe_off + 6, 1)
+            struct.pack_into("<H", buf, pe_off + 20, opt_size)
+            struct.pack_into("<H", buf, pe_off + 24, 0x20B)
+            struct.pack_into("<II", buf, pe_off + 24 + 112, exp_rva, len(sec_data))
+            struct.pack_into("<IIII", buf, sec_off + 8, len(sec_data), exp_rva, len(sec_data), raw_ptr)
+            buf[raw_ptr:raw_ptr + len(sec_data)] = sec_data
+            return bytes(buf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin/metacodes").write_bytes(make_elf(b"metacodes_tui_main", vis=0))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: metacodes_tui_main"])
+            (root / "bin/metacodes").write_bytes(make_elf(b"metacodes_tui_main", vis=2))
+            self.assertEqual(check_hidden_symbols(root), [])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_metask_agentcore_get_api", 0x0F))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: metask_agentcore_get_api"])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_metask_agentcore_get_api", 0x1F))
+            self.assertEqual(check_hidden_symbols(root), [])
+            (root / "bin/metacodes").unlink()
+            (root / "bin/metacodes.exe").write_bytes(make_pe(b"metask_agentcore_get_api"))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes.exe: metask_agentcore_get_api"])
+            (root / "bin/metacodes.exe").write_bytes(make_pe(b"other_sym"))
+            self.assertEqual(check_hidden_symbols(root), [])
 
     def test_windows_release_prefix_names_exe_kernels_and_their_sidecars(self):
         renames = {

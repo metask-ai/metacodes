@@ -300,10 +300,8 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         },
     };
     if (interactive_tui) if (terminal) |ui| {
-        if (hands_recovered_over) platform_paths.setEnv(state_recovery.notice_env, recovered_state.?.ptr);
-        ui.offerUpdate(init, allocator, config.state_root);
+        ui.offerUpdate(init, allocator, config.state_root, if (hands_recovered_over) recovered_state else null);
         if (hands_recovered_over) {
-            platform_paths.unsetEnv(state_recovery.notice_env);
             std.debug.print("{s}\n", .{recovered_state.?});
         }
     };
