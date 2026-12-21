@@ -35,6 +35,7 @@ fn full_conversation_from_start_to_exit() {
     });
     let title = |t: &str| format!("\x1b]0;{t}\x07").into_bytes();
     assert_eq!(s.count(b"\x1b[22;0t"), 1);
+    s.wait_for("initial title", |s| s.count(&title("metacodes ~")) == 1);
     assert_eq!(s.count(&title("metacodes ~")), 1);
 
     let keys: Vec<&[u8]> = vec![b"l", b"s", b" ", "看看".as_bytes()];
@@ -207,6 +208,17 @@ end
     let title = |t: &str| format!("\x1b]0;{t}\x07").into_bytes();
 
     s.wait_for("first frame", |s| s.status().contains("input"));
+    let placeholder_row = format!("❯ {PLACEHOLDER}");
+    s.wait_to_show("the banner and the empty input box", (true, true), |s| {
+        let lines = s.lines();
+        (
+            lines
+                .iter()
+                .any(|l| l.starts_with("╭─ metacodes v") && l.ends_with('╮')),
+            lines.contains(&placeholder_row),
+        )
+    });
+    s.wait_for("initial title", |s| s.count(&title("metacodes ~")) == 1);
     assert_eq!(s.count(&title("metacodes ~")), 1);
 
     type_line(&mut s, "介绍美国现代海军装备更新计划");
