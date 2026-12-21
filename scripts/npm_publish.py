@@ -109,8 +109,10 @@ class Product:
 
 
 AGENTCORE = Product("agentcore", "Embed the metacodes agent runtime (AgentCore C ABI) in Node.js", POSIX_TARGETS + ("x86_64-windows-msvc",))
+AGENTCORE_SDK = Product("agentcore-sdk", "The AgentCore C ABI SDK bundle for C, Zig and Rust hosts", AGENTCORE.targets)
 METACODES = Product("metacodes", "metacodes, the coding agent CLI", POSIX_TARGETS + ("x86_64-windows-gnu",))
-PRODUCTS = (AGENTCORE, METACODES)
+PRODUCTS = (AGENTCORE, AGENTCORE_SDK, METACODES)
+RELEASES = ((AGENTCORE, AGENTCORE_SDK), (METACODES,))
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,10 @@ def product_package_names(product: Product) -> List[str]:
 
 def all_package_names() -> List[str]:
     return [name for product in PRODUCTS for name in product_package_names(product)]
+
+
+def release_package_names(products: Sequence[Product]) -> List[str]:
+    return [name for product in products for name in product_package_names(product)]
 
 
 def safe_member(name: str, strip: str) -> Optional[PurePosixPath]:
@@ -265,6 +271,46 @@ def stage_agentcore(dist: Path, out: Path) -> List[Package]:
     return packages
 
 
+def stage_agentcore_sdk(dist: Path, out: Path, root: Path) -> List[Package]:
+    found = find_assets(dist, "metask-agentcore-", [".tar.gz", ".zip"], AGENTCORE_SDK)
+    coordinate = one_version(found, "AgentCore SDK")
+    version = npm_package_version(coordinate)
+    packages = []
+    for target in AGENTCORE_SDK.targets:
+        os_name, cpu = NPM_PLATFORMS[target]
+        name = package_name(AGENTCORE_SDK, target)
+        directory = out / name.split("/")[1]
+        archive = found[target][1]
+        if archive.name.endswith(".zip"):
+            extract_zip(archive, archive.name[: -len(".zip")], directory / "bundle")
+        else:
+            extract_tar(archive, archive.name[: -len(".tar.gz")], directory / "bundle")
+        bundle = json.loads((directory / "bundle" / "manifest.json").read_text(encoding="utf-8"))
+        identity = (bundle.get("version"), bundle.get("target", {}).get("id"))
+        if identity != (coordinate, target):
+            raise NpmError(f"{archive.name} holds the bundle of {identity[0]} for {identity[1]}, not {coordinate} for {target}")
+        (directory / "README.md").write_text(f"The {os_name}-{cpu} bundle of `{package_name(AGENTCORE_SDK)}`. Install that package instead.\n", encoding="utf-8")
+        manifest = common_fields(name, version, f"{AGENTCORE_SDK.description} ({os_name}-{cpu} bundle)")
+        manifest.update({"os": [os_name], "cpu": [cpu], "files": ["bundle/", "README.md"]})
+        write_json(directory / "package.json", manifest)
+        packages.append(Package(name, version, directory))
+    source = root / "sdk" / "npm" / AGENTCORE_SDK.name
+    template = json.loads((source / "package.json").read_text(encoding="utf-8"))
+    main = out / AGENTCORE_SDK.name
+    main.mkdir(parents=True)
+    for file in template["files"]:
+        shutil.copyfile(source / file, main / file)
+    manifest = common_fields(package_name(AGENTCORE_SDK), version, template["description"])
+    manifest.update({key: template[key] for key in ("main", "types", "files", "engines", "keywords")})
+    manifest.update({
+        "os": sorted({NPM_PLATFORMS[target][0] for target in AGENTCORE_SDK.targets}),
+        "optionalDependencies": {package.name: version for package in packages},
+    })
+    write_json(main / "package.json", manifest)
+    packages.append(Package(package_name(AGENTCORE_SDK), version, main))
+    return packages
+
+
 def stage_metacodes(dist: Path, out: Path, root: Path) -> List[Package]:
     found = find_assets(dist, "metacodes-", [".tar.gz", ".zip"], METACODES)
     coordinate = one_version(found, "metacodes")
@@ -313,6 +359,7 @@ def stage(dist: Path, out: Path, root: Path, products: Sequence[str] = ("agentco
     packages = []
     if "agentcore" in products:
         packages += stage_agentcore(dist, out)
+        packages += stage_agentcore_sdk(dist, out, root)
     if "metacodes" in products:
         packages += stage_metacodes(dist, out, root)
     return packages
@@ -350,7 +397,7 @@ def pack(packages: Sequence[Package], out: Path, runner: Runner = run) -> List[d
 
 def read_plan(directory: Path) -> List[dict]:
     plan = json.loads((directory / PLAN_FILE).read_text(encoding="utf-8"))["packages"]
-    publishing_orders = [all_package_names()] + [product_package_names(product) for product in PRODUCTS]
+    publishing_orders = [all_package_names()] + [product_package_names(product) for product in PRODUCTS] + [release_package_names(release) for release in RELEASES]
     if [entry["name"] for entry in plan] not in publishing_orders:
         raise NpmError(f"{PLAN_FILE} does not list the npm packages in publishing order")
     return plan
@@ -407,6 +454,7 @@ def release_patterns(tag: str) -> List[str]:
     if tag.startswith("agentcore-v"):
         names = [f"metacodes-node-*-{target}.tgz" for target in AGENTCORE.targets]
         names.append("metacodes-node-*-x86_64-windows-gnu.tgz")
+        names += [f"metask-agentcore-[0-9]*-{target}{'.zip' if '-windows-' in target else '.tar.gz'}" for target in AGENTCORE_SDK.targets]
     else:
         names = [f"metacodes-[0-9]*-{target}{'.zip' if target.endswith('windows-gnu') else '.tar.gz'}" for target in METACODES.targets]
     return [pattern for name in names for pattern in (name, name + ".sha256")]
