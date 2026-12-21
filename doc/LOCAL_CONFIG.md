@@ -112,12 +112,12 @@ To resume an old session that was not moved (still in `<prefix>/state`), run
 the following from the session's working directory.
 
 ```sh
-metacodes --state-dir "$HOME/.local/opt/metacodes/state" --resume <session-id>
+metacodes --state-dir "$HOME/.local/opt/metacodes/state" --resume "<title>"
 ```
 
 On Windows, use the original `%LOCALAPPDATA%\Programs\metacodes\state`
 path with the same leading flag. Use the flag with an interactive start to find
-the ID with `/resume`. On macOS/Linux, `install.sh --uninstall` refuses to remove
+the session with `/resume`. On macOS/Linux, `install.sh --uninstall` refuses to remove
 a prefix that still contains old state after switching to an outside root.
 Move the old directory outside the prefix first. An explicit install-time
 `--state-dir` is kept on subsequent upgrades, so rerunning the script with

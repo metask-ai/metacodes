@@ -102,14 +102,18 @@ pub fn runWithOutcome(
         return .{ .exit = 1 };
     };
     std.debug.print("{s}", .{restored.summary});
-    std.debug.print("Restored as session {s} in {s}\n", .{ restored.session_id, restored.session_dir });
+    std.debug.print("Restored '{s}' in {s}\n", .{ restored.display_label, restored.cwd });
     if (resume_when_done and restored_json == null) {
         const session_id = gpa.dupe(u8, restored.session_id) catch return .{ .exit = 1 };
+        const display_label = gpa.dupe(u8, restored.display_label) catch return .{ .exit = 1 };
+        const hint_target = gpa.dupe(u8, restored.hint_target) catch return .{ .exit = 1 };
         const owned_state = gpa.dupe(u8, state_root) catch return .{ .exit = 1 };
         const owned_sessions = gpa.dupe(u8, effective_sessions) catch return .{ .exit = 1 };
         const owned_model = if (restored.model) |model| gpa.dupe(u8, model) catch return .{ .exit = 1 } else null;
         return .{ .resume_session = .{
             .session_id = session_id,
+            .display_label = display_label,
+            .hint_target = hint_target,
             .state_root = owned_state,
             .sessions_root = owned_sessions,
             .model = owned_model,
@@ -118,14 +122,26 @@ pub fn runWithOutcome(
     const json_path = restored_json orelse {
         var hint_buf: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&hint_buf);
-        resume_hint.writeResumeCommand(&w, command_name, explicit_state_dir, explicit_sessions_dir, restored.session_id, null) catch {
-            std.debug.print("Resume it with: {s} --resume {s}\n", .{ command_name, restored.session_id });
+        resume_hint.writeResumeCommand(&w, command_name, explicit_state_dir, explicit_sessions_dir, restored.hint_target, null) catch {
+            var fallback_buf: [512]u8 = undefined;
+            var fw: std.Io.Writer = .fixed(&fallback_buf);
+            resume_hint.writeResumeCommand(&fw, command_name, null, null, restored.hint_target, null) catch {
+                std.debug.print("Resume it with: {s} --resume\n", .{command_name});
+                return .{ .exit = 0 };
+            };
+            std.debug.print("Resume it with: {s}\n", .{fw.buffered()});
             return .{ .exit = 0 };
         };
         std.debug.print("Resume it with: {s}\n", .{w.buffered()});
         return .{ .exit = 0 };
     };
-    const restored_line = std.json.Stringify.valueAlloc(arena, RestoredSession{
+    const RestoredJson = struct {
+        session_id: []const u8,
+        state_root: []const u8,
+        sessions_root: []const u8 = "",
+        model: ?[]const u8,
+    };
+    const restored_line = std.json.Stringify.valueAlloc(arena, RestoredJson{
         .session_id = restored.session_id,
         .state_root = state_root,
         .sessions_root = effective_sessions,
@@ -140,6 +156,8 @@ pub fn runWithOutcome(
 
 pub const RestoredSession = struct {
     session_id: []const u8,
+    display_label: []const u8 = "",
+    hint_target: []const u8 = "",
     state_root: []const u8,
     sessions_root: []const u8 = "",
     model: ?[]const u8,
@@ -171,7 +189,9 @@ fn describe(err: anyerror) []const u8 {
 const Restored = struct {
     model: ?[]const u8,
     session_id: []const u8,
-    session_dir: []const u8,
+    display_label: []const u8,
+    hint_target: []const u8,
+    cwd: []const u8,
     summary: []const u8,
 };
 
@@ -192,10 +212,13 @@ fn reproduce(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, sessi
     const report_id = reportId(arena, report) orelse std.fs.path.stem(target);
     const sessions: transcript.StateRoot = .{ .path = sessions_root };
     const restored = try session_bundle.restore(arena, sessions, cwd, transcript_path, report_id);
+    const display = try resume_hint.resolveSessionDisplay(arena, sessions_root, null, raw_cwd, &restored.id.bytes);
     return .{
         .model = reportedModel(arena, report),
         .session_id = try arena.dupe(u8, &restored.id.bytes),
-        .session_dir = try transcript.sessionDir(arena, sessions, cwd, restored.id),
+        .display_label = display.display_label,
+        .hint_target = display.hint_target,
+        .cwd = cwd,
         .summary = try summary(arena, report, report_id),
     };
 }

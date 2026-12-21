@@ -1,6 +1,7 @@
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -43,9 +44,14 @@ def test_reproduce_restores_a_reported_session_and_hands_it_to_the_interface(bin
     assert done.returncode == 0, done.stderr
     for expected in ("Feedback report FB-TEST-REPRO", "version: 9.9.9", "model: reported-model", "http_status: 429"):
         assert expected in done.stderr, done.stderr
-    session_id = done.stderr.split("Restored as session ", 1)[1].split(" ", 1)[0]
-    restored = glob.glob(os.path.join(state, "projects", "*", session_id, "transcript.jsonl"))
+    assert "Restored '[FB-TEST-REPRO] remember HERON-42' in " in done.stderr, done.stderr
+    assert "Resume it with: " in done.stderr and "--resume '[FB-TEST-REPRO] remember HERON-42'" in done.stderr, done.stderr
+    restored = glob.glob(os.path.join(state, "projects", "*", "*", "transcript.jsonl"))
     assert len(restored) == 1, done.stderr
+    session_id = os.path.basename(os.path.dirname(restored[0]))
+    assert len(session_id) == 24, session_id
+    assert session_id not in done.stderr, done.stderr
+    assert not re.search(r"\b[0-9a-f]{24}\b", done.stderr), done.stderr
     with open(restored[0], encoding="utf-8") as handle:
         assert handle.read() == transcript
 

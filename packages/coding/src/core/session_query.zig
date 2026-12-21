@@ -638,13 +638,16 @@ pub fn formatResolveError(
             const w = &aw.writer;
             w.print("error: --resume: {d} sessions match '{s}':\n", .{ amb.total_matches, query }) catch return error.OutOfMemory;
             const mixed_reason = hasMixedReasonCollision(amb.candidates);
+            var all_same_second = amb.candidates.len > 0;
             for (amb.candidates) |cand| {
+                const shares_second = candidateSharesSecond(amb.candidates, cand);
+                if (!shares_second) all_same_second = false;
                 w.writeAll("  ") catch return error.OutOfMemory;
                 w.writeAll(cand.display_label) catch return error.OutOfMemory;
                 if (amb.cross_source) {
                     w.print(" [{s}]", .{cand.source}) catch return error.OutOfMemory;
                 }
-                if (candidateSharesSecond(amb.candidates, cand)) {
+                if (shares_second) {
                     w.writeAll(" (same second \xe2\x80\x94 run /resume to pick or rename one)") catch return error.OutOfMemory;
                 } else if (mixed_reason) {
                     if (cand.match_reason == .raw_title) {
@@ -658,7 +661,17 @@ pub fn formatResolveError(
             if (amb.truncated_count > 0) {
                 w.print("  ... and {d} more\n", .{amb.truncated_count}) catch return error.OutOfMemory;
             }
-            w.writeAll("Copy one line above to --resume \"<line>\", or run /resume to pick or rename.") catch return error.OutOfMemory;
+            if (mixed_reason and amb.same_second_collision) {
+                w.writeAll("Some candidates share the same label; run `metacodes --resume` in a terminal to pick or rename one.") catch return error.OutOfMemory;
+            } else if (mixed_reason) {
+                w.writeAll("A raw session title collides with a timestamped label; run `metacodes --resume` in a terminal to pick or rename one.") catch return error.OutOfMemory;
+            } else if (amb.same_second_collision and all_same_second) {
+                w.writeAll("These sessions were created in the same second; run `metacodes --resume` in a terminal to pick or rename one.") catch return error.OutOfMemory;
+            } else if (amb.same_second_collision) {
+                w.writeAll("Copy an unambiguous line above to --resume \"<line>\", or run `metacodes --resume` in a terminal to pick or rename.") catch return error.OutOfMemory;
+            } else {
+                w.writeAll("Copy one line above to --resume \"<line>\", or run `metacodes --resume` in a terminal to pick or rename.") catch return error.OutOfMemory;
+            }
             return try aw.toOwnedSlice();
         },
     }
@@ -1227,4 +1240,95 @@ test "resume_resolve_vectors.json supplemental control-only empty_query vectors"
         defer a.free(formatted);
         try std.testing.expect(std.mem.indexOf(u8, formatted, "query must not be empty") != null);
     }
+}
+
+test "formatResolveError tailors guidance for normal, same-second, and mixed-reason collisions without IDs" {
+    const a = std.testing.allocator;
+    const tc: TimeContext = .{ .now_unix_seconds = 1_797_818_400, .fixed_offset_minutes = 480 };
+    const entries = [_]transcript.SessionListEntry{
+        .{
+            .id = "000001a287d8000000000001",
+            .path = "p1",
+            .title = "deploy",
+            .title_guess = "deploy",
+            .last_modified_ns = 300,
+            .created_at_ms = 1_797_784_200_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000002",
+            .path = "p2",
+            .title = "deploy",
+            .title_guess = "deploy",
+            .last_modified_ns = 290,
+            .created_at_ms = 1_797_784_200_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000003",
+            .path = "p3",
+            .title = "meeting \xc2\xb7 12-19 16:56",
+            .title_guess = "meeting \xc2\xb7 12-19 16:56",
+            .last_modified_ns = 250,
+            .created_at_ms = 1_797_728_400_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000004",
+            .path = "p4",
+            .title = "meeting",
+            .title_guess = "meeting",
+            .last_modified_ns = 240,
+            .created_at_ms = 1_797_670_560_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000005",
+            .path = "p5",
+            .title = "meeting",
+            .title_guess = "meeting",
+            .last_modified_ns = 230,
+            .created_at_ms = 1_797_671_400_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+    };
+
+    var same_sec = try resolve(a, &entries, .{ .query = "deploy \xc2\xb7 12-21 00:30:00", .time_context = tc });
+    defer same_sec.deinit(a);
+    const same_sec_msg = (try formatResolveError(a, "deploy \xc2\xb7 12-21 00:30:00", same_sec)).?;
+    defer a.free(same_sec_msg);
+    try std.testing.expect(std.mem.indexOf(u8, same_sec_msg, "same second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, same_sec_msg, "Copy one line above") == null);
+    try std.testing.expect(std.mem.indexOf(u8, same_sec_msg, "000001a287d8000000000001") == null);
+
+    var mixed = try resolve(a, &entries, .{ .query = "meeting \xc2\xb7 12-19 16:56", .time_context = tc });
+    defer mixed.deinit(a);
+    const mixed_msg = (try formatResolveError(a, "meeting \xc2\xb7 12-19 16:56", mixed)).?;
+    defer a.free(mixed_msg);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_msg, "(raw title)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_msg, "(timestamped)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_msg, "Copy one line above") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_msg, "000001a287d8000000000003") == null);
+
+    var normal = try resolve(a, &entries, .{ .query = "meeting", .time_context = tc });
+    defer normal.deinit(a);
+    const normal_msg = (try formatResolveError(a, "meeting", normal)).?;
+    defer a.free(normal_msg);
+    try std.testing.expect(std.mem.indexOf(u8, normal_msg, "Copy one line above") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normal_msg, "000001a287d8000000000004") == null);
 }

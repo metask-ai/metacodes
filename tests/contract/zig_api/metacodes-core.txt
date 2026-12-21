@@ -9896,6 +9896,9 @@ metacodes-core.types.PreviewSetting.overlay: fn overlay(base: PreviewSetting, to
 metacodes-core.types.PreviewSetting.isComplete: fn isComplete(self: PreviewSetting) bool
 metacodes-core.types.PreviewSetting.resolve: fn resolve(self: PreviewSetting, persisted: ?PreviewFeatures) PreviewSetting
 metacodes-core.types.PreviewSetting.features: fn features(self: PreviewSetting) PreviewFeatures
+metacodes-core.types.ResumeArg: union(enum)
+metacodes-core.types.ResumeArg.latest
+metacodes-core.types.ResumeArg.query: []const u8
 metacodes-core.types.Config: struct
 metacodes-core.types.Config.parse_error: ?[]const u8 = null
 metacodes-core.types.Config.api_key: ?[]const u8 = null
@@ -9949,7 +9952,7 @@ metacodes-core.types.Config.web_allow_unauth: bool = false
 metacodes-core.types.Config.session_id: ?[]const u8 = null
 metacodes-core.types.Config.suspendable: bool = false
 metacodes-core.types.Config.resume_response: ?[]const u8 = null
-metacodes-core.types.Config.resume_session: ?[]const u8 = null
+metacodes-core.types.Config.resume_session: ?ResumeArg = null
 metacodes-core.types.Config.settings_path: ?[]const u8 = null
 metacodes-core.types.Config.allowed_tools: ?[]const u8 = null
 metacodes-core.types.Config.disallowed_tools: ?[]const u8 = null

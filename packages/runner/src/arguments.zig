@@ -128,15 +128,29 @@ fn listed(comptime flags: []const []const u8, arg: []const u8) ?[]const u8 {
     return null;
 }
 
+fn nextArg(args: *std.process.Args.Iterator, peeked: *?[:0]const u8) ?[:0]const u8 {
+    if (peeked.*) |arg| {
+        peeked.* = null;
+        return arg;
+    }
+    return args.next();
+}
+
+fn peekArg(args: *std.process.Args.Iterator, peeked: *?[:0]const u8) ?[:0]const u8 {
+    if (peeked.* == null) peeked.* = args.next();
+    return peeked.*;
+}
+
 fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, allocator: std.mem.Allocator, help: HelpPrinters) void {
     // argv[0] 是程序名,显式消费。旧实现靠"未匹配即忽略"让它混过循环——
     // 那个静默 else 同时也吞掉了所有拼错的 flag(评估 treatment 参数
     // 拼错 → 无声降级),所以这里改为显式跳过 + 尾部 fail-closed。
-    _ = args.next();
+    var peeked: ?[:0]const u8 = null;
+    _ = nextArg(args, &peeked);
     var lsp_flag: ?[]const u8 = null;
     var terminal_refused: ?[]const u8 = null;
     var teammate_only: ?[]const u8 = null;
-    while (args.next()) |arg| {
+    while (nextArg(args, &peeked)) |arg| {
         if (terminal_refused == null) terminal_refused = listed(&terminal_refused_flags, arg);
         if (teammate_only == null) teammate_only = listed(&teammate_only_flags, arg);
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -148,21 +162,21 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--version")) {
             config.show_version = true;
         } else if (std.mem.eql(u8, arg, "--model")) {
-            const m = args.next() orelse {
+            const m = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --model", .{});
                 return;
             };
             config.model = allocator.dupe(u8, m) catch m;
             config.model_explicit = true;
         } else if (std.mem.eql(u8, arg, "--model-display-name")) {
-            const name = args.next() orelse {
+            const name = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --model-display-name", .{});
                 return;
             };
             config.model_display_name = allocator.dupe(u8, name) catch name;
         } else if (std.mem.eql(u8, arg, "--reasoning-effort") or std.mem.eql(u8, arg, "--thinking")) {
             // 值域 fail-closed:拼错的档位静默落自适应 = 评估 treatment 无声降级。
-            const e = args.next() orelse {
+            const e = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for {s}", .{arg});
                 return;
             };
@@ -171,7 +185,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             };
         } else if (std.mem.eql(u8, arg, "--temperature")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --temperature", .{});
                 return;
             };
@@ -180,7 +194,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             };
         } else if (std.mem.eql(u8, arg, "--top-p")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --top-p", .{});
                 return;
             };
@@ -189,13 +203,13 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             };
         } else if (std.mem.eql(u8, arg, "--prompt-cache-key")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --prompt-cache-key", .{});
                 return;
             };
             config.prompt_cache_key = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--parallel-tool-calls")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --parallel-tool-calls", .{});
                 return;
             };
@@ -208,7 +222,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             }
         } else if (std.mem.eql(u8, arg, "--response-format")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --response-format", .{});
                 return;
             };
@@ -219,7 +233,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             }
         } else if (std.mem.eql(u8, arg, "--api-key")) {
-            const k = args.next() orelse {
+            const k = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --api-key", .{});
                 return;
             };
@@ -227,7 +241,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--permission") or std.mem.eql(u8, arg, "--permission-mode")) {
             // 词表外的 mode 曾静默落 .default(最严档)——评估 harness 传
             // bypassPermissions 拼错时,付费 arm 会在错误权限档下跑完全程。
-            const m = args.next() orelse {
+            const m = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for {s}", .{arg});
                 return;
             };
@@ -237,19 +251,19 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             };
             config.permission_mode_explicit = true;
         } else if (std.mem.eql(u8, arg, "--settings")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --settings", .{});
                 return;
             };
             config.settings_path = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--allowedTools") or std.mem.eql(u8, arg, "--allowed-tools")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for {s}", .{arg});
                 return;
             };
             config.allowed_tools = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--disallowedTools") or std.mem.eql(u8, arg, "--disallowed-tools")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for {s}", .{arg});
                 return;
             };
@@ -276,7 +290,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--progress-updates-observe")) {
             config.progress_updates_observe = true;
         } else if (std.mem.eql(u8, arg, "--host-check")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --host-check", .{});
                 return;
             };
@@ -300,7 +314,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--no-rsi")) {
             config.rsi = false;
         } else if (std.mem.eql(u8, arg, "--rsi-policy")) {
-            const path = args.next() orelse {
+            const path = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --rsi-policy", .{});
                 return;
             };
@@ -316,7 +330,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--verifier-observe")) {
             config.verifier_observe = true;
         } else if (std.mem.eql(u8, arg, "--verifier-model")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --verifier-model", .{});
                 return;
             };
@@ -336,7 +350,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--no-stall-gate")) {
             config.stall_gate = .off;
         } else if (std.mem.eql(u8, arg, "--check-gate-max")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --check-gate-max", .{});
                 return;
             };
@@ -347,7 +361,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             }
             config.check_gate_max = n;
         } else if (std.mem.eql(u8, arg, "--delivery-cadence-thresholds")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --delivery-cadence-thresholds", .{});
                 return;
             };
@@ -364,7 +378,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             config.delivery_cadence_first = first;
             config.delivery_cadence_second = second;
         } else if (std.mem.eql(u8, arg, "--add-dir")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --add-dir", .{});
                 return;
             };
@@ -372,31 +386,31 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--image")) {
             // headless 多模态输入(issue #10):可重复,顺序保留。路径在 headless.run
             // 读取校验(MIME 白名单/大小上限),这里只收集。
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --image", .{});
                 return;
             };
             config.images = appendNulList(allocator, config.images, s);
         } else if (std.mem.eql(u8, arg, "--plugin-dir")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --plugin-dir", .{});
                 return;
             };
             config.plugin_dirs = appendNulList(allocator, config.plugin_dirs, s);
         } else if (std.mem.eql(u8, arg, "--process-plugin-dir")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --process-plugin-dir", .{});
                 return;
             };
             config.process_plugin_dirs = appendNulList(allocator, config.process_plugin_dirs, s);
         } else if (std.mem.eql(u8, arg, "--answers-file")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --answers-file", .{});
                 return;
             };
             config.answers_file = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--base-url")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --base-url", .{});
                 return;
             };
@@ -404,32 +418,32 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--check-providers")) {
             config.check_providers = true;
         } else if (std.mem.eql(u8, arg, "--provider")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --provider", .{});
                 return;
             };
             config.provider_profile = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--channel")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --channel", .{});
                 return;
             };
             config.provider_channel = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--offer")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --offer", .{});
                 return;
             };
             config.provider_offer = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--preset")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --preset", .{});
                 return;
             };
             config.preset = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--openai-protocol")) {
             // 值域 fail-closed:拼错的协议名静默落默认 = 请求打到错误端点还不知情。
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --openai-protocol", .{});
                 return;
             };
@@ -439,7 +453,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             };
         } else if (std.mem.eql(u8, arg, "--auth-precedence")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --auth-precedence", .{});
                 return;
             };
@@ -449,13 +463,13 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             };
             config.auth_precedence_explicit = true;
         } else if (std.mem.eql(u8, arg, "--record")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --record", .{});
                 return;
             };
             config.record_dir = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--state-dir") or std.mem.startsWith(u8, arg, "--state-dir=")) {
-            const value = if (arg.len > "--state-dir".len) arg["--state-dir=".len..] else args.next() orelse {
+            const value = if (arg.len > "--state-dir".len) arg["--state-dir=".len..] else nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --state-dir", .{});
                 return;
             };
@@ -465,7 +479,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             }
             config.state_dir = allocator.dupe(u8, value) catch value;
         } else if (std.mem.eql(u8, arg, "--sessions-dir") or std.mem.startsWith(u8, arg, "--sessions-dir=")) {
-            const value = if (arg.len > "--sessions-dir".len) arg["--sessions-dir=".len..] else args.next() orelse {
+            const value = if (arg.len > "--sessions-dir".len) arg["--sessions-dir=".len..] else nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --sessions-dir", .{});
                 return;
             };
@@ -475,7 +489,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             }
             config.sessions_dir = allocator.dupe(u8, value) catch value;
         } else if (std.mem.eql(u8, arg, "--max-tokens")) {
-            const s = args.next() orelse {
+            const s = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --max-tokens", .{});
                 return;
             };
@@ -496,38 +510,38 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--agent-teams")) {
             config.agent_teams = true; // SW2:开 teams/teammates(TeamCreate/SendMessage 等)
         } else if (std.mem.eql(u8, arg, "--agent-name")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --agent-name", .{});
                 return;
             };
             config.agent_teams = true;
             config.teammate_name = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--team-name")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --team-name", .{});
                 return;
             };
             config.teammate_team = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--parent-session-id")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --parent-session-id", .{});
                 return;
             };
             config.teammate_parent_session = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--teammate-lease-id")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --teammate-lease-id", .{});
                 return;
             };
             config.teammate_lease_id = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--teammate-cwd")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --teammate-cwd", .{});
                 return;
             };
             config.teammate_cwd = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--teammate-key-fd")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --teammate-key-fd", .{});
                 return;
             };
@@ -536,13 +550,13 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             };
         } else if (std.mem.eql(u8, arg, "--teammate-key-route")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --teammate-key-route", .{});
                 return;
             };
             config.teammate_key_route = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--teammate-mode")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --teammate-mode", .{});
                 return;
             };
@@ -556,7 +570,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             }
         } else if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--print")) {
-            const p = args.next() orelse {
+            const p = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for {s}", .{arg});
                 return;
             };
@@ -571,11 +585,10 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "serve")) {
             // U10-D:`serve [port]` daemon 模式(位置子命令)。可选端口(下一个 arg 是数字才吃)。
             config.serve_port = 7777;
-            var probe = args.*;
-            if (probe.next()) |maybe_port| {
+            if (peekArg(args, &peeked)) |maybe_port| {
                 if (std.fmt.parseInt(u16, maybe_port, 10)) |p| {
                     config.serve_port = p;
-                    _ = args.next();
+                    _ = nextArg(args, &peeked);
                 } else |_| if (isAllDigits(maybe_port)) {
                     setParseError(config, allocator, "invalid port '{s}' for serve (0-65535)", .{maybe_port});
                     return;
@@ -583,7 +596,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             }
         } else if (std.mem.eql(u8, arg, "--sessions")) {
             // U10-C/#254:the multi-session daemon, with N sessions built at startup (N ≥ 0).
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --sessions", .{});
                 return;
             };
@@ -593,7 +606,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             };
         } else if (std.mem.eql(u8, arg, "--max-sessions")) {
             // #254:the multi-session daemon's cap on live sessions.
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --max-sessions", .{});
                 return;
             };
@@ -605,14 +618,14 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             config.serve_max_sessions = max;
         } else if (std.mem.eql(u8, arg, "--uds")) {
             // U10-B:daemon 附加 UDS+NDJSON 绑定(路径)。设置即启用(强制走 serveMulti)。
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --uds", .{});
                 return;
             };
             config.uds_path = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--web-bind")) {
             // #253: validated here, so a typo fails before anything starts.
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --web-bind", .{});
                 return;
             };
@@ -622,7 +635,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             };
         } else if (std.mem.eql(u8, arg, "--web-token")) {
             // #252. The value is never echoed, not even in an error.
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --web-token", .{});
                 return;
             };
@@ -634,7 +647,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--web-allow-unauth")) {
             config.web_allow_unauth = true;
         } else if (std.mem.eql(u8, arg, "--session")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --session", .{});
                 return;
             };
@@ -647,7 +660,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             config.suspendable = true; // task#20:headless 遇 UI 工具挂起(写 suspend.json)而非 NotATty
 
         } else if (std.mem.eql(u8, arg, "--resume-response")) {
-            const v = args.next() orelse {
+            const v = nextArg(args, &peeked) orelse {
                 setParseError(config, allocator, "missing value for --resume-response", .{});
                 return;
             };
@@ -659,14 +672,29 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             } else {
                 config.resume_response = allocator.dupe(u8, v) catch v;
             }
-        } else if (std.mem.eql(u8, arg, "--resume")) {
-            // A flag in the id's place means the id was left out.
-            const v = args.next() orelse "";
-            if (v.len == 0 or v[0] == '-') {
-                setParseError(config, allocator, "missing session id for --resume", .{});
-                return;
+        } else if (std.mem.eql(u8, arg, "--resume") or std.mem.startsWith(u8, arg, "--resume=")) {
+            if (std.mem.startsWith(u8, arg, "--resume=")) {
+                const v = arg["--resume=".len..];
+                if (v.len == 0) {
+                    setParseError(config, allocator, "empty value for --resume", .{});
+                    return;
+                }
+                config.resume_session = .{ .query = allocator.dupe(u8, v) catch v };
+            } else if (peekArg(args, &peeked)) |next| {
+                if (next.len == 0) {
+                    _ = nextArg(args, &peeked);
+                    setParseError(config, allocator, "empty value for --resume", .{});
+                    return;
+                }
+                if (next[0] == '-') {
+                    config.resume_session = .latest;
+                } else {
+                    const v = nextArg(args, &peeked).?;
+                    config.resume_session = .{ .query = allocator.dupe(u8, v) catch v };
+                }
+            } else {
+                config.resume_session = .latest;
             }
-            config.resume_session = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--dump-prompt")) {
             config.dump_prompt = true;
         } else if (std.mem.eql(u8, arg, "--sections")) {
@@ -703,12 +731,8 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
     if (config.dump_prompt_sections and !config.dump_prompt and config.parse_error == null) {
         setParseError(config, allocator, "--sections requires --dump-prompt", .{});
     }
-    // `--resume` opens a session in the interactive REPL; every other mode
-    // would ignore it, and `--session` names a different session identity.
     if (config.resume_session != null and config.parse_error == null) {
-        const other: ?[]const u8 = if (config.prompt != null)
-            "-p/--print or -"
-        else if (config.serve_port != null)
+        const other: ?[]const u8 = if (config.serve_port != null)
             "serve"
         else if (config.resume_response != null)
             "--resume-response"
@@ -722,7 +746,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             "--dump-plugins"
         else
             null;
-        if (other) |flag| setParseError(config, allocator, "--resume opens the interactive REPL and cannot be combined with {s}", .{flag});
+        if (other) |flag| setParseError(config, allocator, "--resume cannot be combined with {s}", .{flag});
     }
     const is_serve = config.serve_port != null;
     const is_headless = (config.prompt != null or config.resume_response != null) and !is_serve;

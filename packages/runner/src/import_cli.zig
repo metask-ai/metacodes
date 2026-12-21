@@ -9,7 +9,7 @@ pub const usage =
     \\usage: metacodes import <claude-code|codex|workbuddy|dsh> <session-file>
     \\
     \\Copies a session saved by another agent into this directory's sessions,
-    \\so `metacodes --resume <id>` or /resume continues it.
+    \\so `metacodes --resume '<title>'` or /resume continues it.
     \\Where each agent keeps its sessions:
     \\  claude-code  ~/.claude/projects/<project>/<session>.jsonl
     \\  codex        ~/.codex/sessions/<yyyy>/<mm>/<dd>/rollout-*.jsonl
@@ -75,10 +75,12 @@ pub fn run(
         std.debug.print("error: cannot import {s} as a {s} session: {s}\n", .{ path, source.name(), why });
         return 1;
     };
+    const display = resume_hint.resolveSessionDisplay(allocator, sessions_dir, null, raw_cwd, imported.id.bytes[0..]) catch return 0;
+    defer display.deinit(allocator);
     var hint_buf: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&hint_buf);
-    w.print("imported {d} messages as session {s}\nresume it here with: ", .{ imported.message_count, imported.id.bytes[0..] }) catch return 0;
-    resume_hint.writeResumeCommand(&w, command_name, explicit_state_dir, explicit_sessions_dir, imported.id.bytes[0..], null) catch return 0;
+    w.print("imported {d} messages as '{s}'\nresume it here with: ", .{ imported.message_count, display.display_label }) catch return 0;
+    resume_hint.writeResumeCommand(&w, command_name, explicit_state_dir, explicit_sessions_dir, display.hint_target, null) catch return 0;
     w.writeByte('\n') catch return 0;
     _ = pfs.writeAll(1, w.buffered());
     return 0;

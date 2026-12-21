@@ -84,9 +84,8 @@ test "metacodes import codex <file> stores a session that /resume lists and load
 
     const list = try core.transcript.listSessions(case.work, .{ .path = case.state }, a);
     try testing.expectEqual(@as(usize, 1), list.len);
-    const expected_line = try std.fmt.allocPrint(a, "imported 4 messages as session {s}\n", .{list[0].id});
-    try testing.expect(std.mem.indexOf(u8, out.stdout, expected_line) != null);
-    try testing.expect(std.mem.indexOf(u8, out.stdout, list[0].id) != null);
+    try testing.expect(std.mem.indexOf(u8, out.stdout, "imported 4 messages as 'rename the flag'\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.stdout, list[0].id) == null);
     try testing.expectEqualStrings("rename the flag", list[0].title);
 
     var conversation = core.conversation.Conversation.init(a);
@@ -136,8 +135,9 @@ test "metacodes import run under another command name names that command in the 
     };
     const list = try core.transcript.listSessions(case.work, .{ .path = case.state }, a);
     try testing.expectEqual(@as(usize, 1), list.len);
-    const hint = try std.fmt.allocPrint(a, "resume it here with: mc --state-dir {s} --resume {s}\n", .{ case.state, list[0].id });
+    const hint = try std.fmt.allocPrint(a, "resume it here with: mc --state-dir {s} --resume 'rename the flag'\n", .{case.state});
     try testing.expect(std.mem.indexOf(u8, out.stdout, hint) != null);
+    try testing.expect(std.mem.indexOf(u8, out.stdout, list[0].id) == null);
 }
 
 test "metacodes --sessions-dir import writes to sessions dir and prints shell-quoted resume hint" {
@@ -161,10 +161,11 @@ test "metacodes --sessions-dir import writes to sessions dir and prints shell-qu
     try testing.expectEqual(@as(usize, 0), in_state.len);
     const hint = try std.fmt.allocPrint(
         a,
-        "resume it here with: metacodes --state-dir {s} --sessions-dir '{s}' --resume {s}\n",
-        .{ case.state, sessions, in_sessions[0].id },
+        "resume it here with: metacodes --state-dir {s} --sessions-dir '{s}' --resume 'rename the flag'\n",
+        .{ case.state, sessions },
     );
     try testing.expect(std.mem.indexOf(u8, out.stdout, hint) != null);
+    try testing.expect(std.mem.indexOf(u8, out.stdout, in_sessions[0].id) == null);
 }
 
 test "metacodes doctor runs standalone without metacodes-runner beside it" {

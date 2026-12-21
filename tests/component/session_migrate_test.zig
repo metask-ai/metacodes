@@ -723,7 +723,7 @@ test "L2 session_migrate: App resume falls back to legacy dir with full history 
         config.state_root = old_root;
         config.sessions_root = new_root;
         config.session_id = sid.asSlice();
-        config.resume_session = sid.asSlice();
+        config.resume_session = .{ .query = sid.asSlice() };
         const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
         defer app.deinit();
 
@@ -763,7 +763,7 @@ test "L2 session_migrate: App resume falls back to legacy dir with full history 
         config.state_root = old_root;
         config.sessions_root = new_root;
         config.session_id = sid.asSlice();
-        config.resume_session = sid.asSlice();
+        config.resume_session = .{ .query = sid.asSlice() };
         const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
         defer app.deinit();
 
