@@ -68,12 +68,22 @@ CLI_EXECUTABLES = ("bin/metacodes",)
 SANDBOX_HELPER = "bin/metacodes-fs-helper"
 ELF_UNSTRIPPED_SECTIONS = (".symtab", ".debug_")
 MACHO_SYMTAB = 0x2
+MACHO_DYLD_INFO = 0x22
+MACHO_DYLD_INFO_ONLY = 0x80000022
+MACHO_DYLD_EXPORTS_TRIE = 0x80000033
 MACHO_STAB = 0xE0
 MACHO_OPT = 0x3C
 MACHO_N_ABS = 0x02
 MACHO_N_INDR = 0x0A
 MACHO_N_PBUD = 0x0C
 MACHO_N_SECT = 0x0E
+MACHO_N_EXT = 0x01
+MACHO_N_PEXT = 0x10
+MACHO_N_TYPE = 0x0E
+MACHO_DEFINED_TYPES = (MACHO_N_ABS, MACHO_N_INDR, MACHO_N_SECT)
+HIDDEN_PRIVATE_SYMBOLS = frozenset(("metacodes_tui_main", "metask_agentcore_get_api", "rust_eh_personality"))
+HIDDEN_PRIVATE_PREFIXES = ("metask_agentcore_",)
+MAX_EXPORT_TRIE_NODES = 1_000_000
 KERNEL_CHECKS = ("formal_kernel", "project_kernel")
 # Everything doctor reads from the environment; stripped so the report describes
 # the prefix and nothing the developer's shell points at.
@@ -200,6 +210,256 @@ def check_build_strip(prefix: Path, manifest: object) -> list[str]:
     return findings
 
 
+def _strip_leading_underscore(name: str) -> str:
+    return name[1:] if name.startswith("_") else name
+
+
+def _read_uleb128(data: bytes, offset: int) -> tuple[int, int] | None:
+    result = 0
+    shift = 0
+    while True:
+        if offset >= len(data) or shift >= 64:
+            return None
+        byte = data[offset]
+        offset += 1
+        result |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return result, offset
+        shift += 7
+
+
+def _parse_macho_export_trie(trie: bytes) -> list[str] | None:
+    if not trie:
+        return []
+    exports: list[str] = []
+    visiting: set[int] = set()
+    visits = 0
+    stack: list[tuple[bool, int, str]] = [(False, 0, "")]
+    while stack:
+        leaving, node_offset, prefix = stack.pop()
+        if leaving:
+            visiting.discard(node_offset)
+            continue
+        if node_offset >= len(trie) or node_offset in visiting:
+            return None
+        visits += 1
+        if visits > MAX_EXPORT_TRIE_NODES:
+            return None
+        visiting.add(node_offset)
+        stack.append((True, node_offset, prefix))
+        term = _read_uleb128(trie, node_offset)
+        if term is None:
+            return None
+        terminal_size, cursor = term
+        if cursor + terminal_size > len(trie):
+            return None
+        if terminal_size != 0 and prefix:
+            exports.append(_strip_leading_underscore(prefix))
+        cursor += terminal_size
+        if cursor >= len(trie):
+            return None
+        child_count = trie[cursor]
+        cursor += 1
+        children: list[tuple[bool, int, str]] = []
+        for _ in range(child_count):
+            end = trie.find(b"\0", cursor)
+            if end < 0:
+                return None
+            edge = trie[cursor:end].decode("ascii", "replace")
+            child = _read_uleb128(trie, end + 1)
+            if child is None:
+                return None
+            child_offset, cursor = child
+            if child_offset >= len(trie) or child_offset in visiting:
+                return None
+            children.append((False, child_offset, prefix + edge))
+        stack.extend(reversed(children))
+    return exports
+
+
+def _macho_exported_symbols(image: bytes) -> list[str] | None:
+    if len(image) < 32:
+        return None
+    command_count, sizeofcmds = struct.unpack_from("<II", image, 16)
+    cmds_end = 32 + sizeofcmds
+    if cmds_end > len(image):
+        return None
+    offset = 32
+    exported: set[str] = set()
+    for _ in range(command_count):
+        if offset + 8 > cmds_end:
+            return None
+        command, size = struct.unpack_from("<II", image, offset)
+        if size < 8 or offset + size > cmds_end:
+            return None
+        if command == MACHO_SYMTAB:
+            if size < 24:
+                return None
+            symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", image, offset + 8)
+            if symoff + nsyms * 16 > len(image) or stroff + strsize > len(image):
+                return None
+            strtab = image[stroff:stroff + strsize]
+            for index in range(nsyms):
+                strx, n_type = struct.unpack_from("<IB", image, symoff + index * 16)
+                if (n_type & MACHO_STAB) != 0:
+                    continue
+                if (n_type & MACHO_N_EXT) == 0 or (n_type & MACHO_N_PEXT) != 0:
+                    continue
+                if (n_type & MACHO_N_TYPE) not in MACHO_DEFINED_TYPES:
+                    continue
+                if strx >= len(strtab):
+                    continue
+                end = strtab.find(b"\0", strx)
+                name = strtab[strx:len(strtab) if end < 0 else end].decode("ascii", "replace")
+                exported.add(_strip_leading_underscore(name))
+        elif command in (MACHO_DYLD_INFO, MACHO_DYLD_INFO_ONLY):
+            if size < 48:
+                return None
+            export_off, export_size = struct.unpack_from("<II", image, offset + 40)
+            if export_size != 0:
+                if export_off + export_size > len(image):
+                    return None
+                trie_exports = _parse_macho_export_trie(image[export_off:export_off + export_size])
+                if trie_exports is None:
+                    return None
+                exported.update(trie_exports)
+        elif command == MACHO_DYLD_EXPORTS_TRIE:
+            if size < 16:
+                return None
+            dataoff, datasize = struct.unpack_from("<II", image, offset + 8)
+            if datasize != 0:
+                if dataoff + datasize > len(image):
+                    return None
+                trie_exports = _parse_macho_export_trie(image[dataoff:dataoff + datasize])
+                if trie_exports is None:
+                    return None
+                exported.update(trie_exports)
+        offset += size
+    return sorted(exported)
+
+
+def _elf_exported_symbols(image: bytes) -> list[str] | None:
+    if len(image) < 64 or image[4] != 2 or image[5] != 1:
+        return None
+    (shoff,) = struct.unpack_from("<Q", image, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", image, 0x3A)
+    if shoff == 0 or shentsize < 64 or shoff + shnum * shentsize > len(image):
+        return None
+    exported: list[str] = []
+    for index in range(shnum):
+        hdr = shoff + index * shentsize
+        (sh_type,) = struct.unpack_from("<I", image, hdr + 4)
+        if sh_type != 11:
+            continue
+        sh_offset, sh_size, sh_link = struct.unpack_from("<QQI", image, hdr + 0x18)
+        (sh_entsize,) = struct.unpack_from("<Q", image, hdr + 0x38)
+        if sh_link >= shnum or sh_entsize < 24 or sh_offset + sh_size > len(image):
+            return None
+        str_hdr = shoff + sh_link * shentsize
+        str_offset, str_size = struct.unpack_from("<QQ", image, str_hdr + 0x18)
+        if str_offset + str_size > len(image):
+            return None
+        strtab = image[str_offset:str_offset + str_size]
+        pos = 0
+        while pos + sh_entsize <= sh_size:
+            st_name, st_info, st_other, st_shndx = struct.unpack_from("<IBBH", image, sh_offset + pos)
+            pos += sh_entsize
+            if st_shndx == 0 or st_name == 0 or st_name >= len(strtab):
+                continue
+            bind = st_info >> 4
+            vis = st_other & 0x3
+            if bind not in (1, 2) or vis != 0:
+                continue
+            end = strtab.find(b"\0", st_name)
+            exported.append(strtab[st_name:len(strtab) if end < 0 else end].decode("ascii", "replace"))
+    return exported
+
+
+def _pe_rva_to_offset(rva: int, sections: list[tuple[int, int, int, int]]) -> int | None:
+    for vaddr, vsize, raw_ptr, raw_size in sections:
+        span = max(vsize, raw_size)
+        if vaddr <= rva < vaddr + span:
+            off = raw_ptr + (rva - vaddr)
+            return off
+    return None
+
+
+def _pe_exported_symbols(image: bytes) -> list[str] | None:
+    if len(image) < 64 or image[:2] != b"MZ":
+        return None
+    (pe_off,) = struct.unpack_from("<I", image, 0x3C)
+    if pe_off + 24 > len(image) or image[pe_off:pe_off + 4] != b"PE\0\0":
+        return None
+    nsects = struct.unpack_from("<H", image, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", image, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    if opt_off + 120 > len(image) or opt_size < 120:
+        return None
+    if struct.unpack_from("<H", image, opt_off)[0] != 0x20B:
+        return None
+    exp_rva, exp_size = struct.unpack_from("<II", image, opt_off + 112)
+    if exp_rva == 0 or exp_size == 0:
+        return []
+    sec_off = opt_off + opt_size
+    if sec_off + nsects * 40 > len(image):
+        return None
+    sections: list[tuple[int, int, int, int]] = []
+    for index in range(nsects):
+        base = sec_off + index * 40
+        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", image, base + 8)
+        sections.append((vaddr, vsize, raw_ptr, raw_size))
+    exp_off = _pe_rva_to_offset(exp_rva, sections)
+    if exp_off is None or exp_off + 40 > len(image):
+        return None
+    num_names = struct.unpack_from("<I", image, exp_off + 24)[0]
+    names_rva = struct.unpack_from("<I", image, exp_off + 32)[0]
+    if num_names == 0:
+        return []
+    names_off = _pe_rva_to_offset(names_rva, sections)
+    if names_off is None or names_off + num_names * 4 > len(image):
+        return None
+    exported: list[str] = []
+    for index in range(num_names):
+        (name_rva,) = struct.unpack_from("<I", image, names_off + index * 4)
+        name_off = _pe_rva_to_offset(name_rva, sections)
+        if name_off is None or name_off >= len(image):
+            return None
+        end = image.find(b"\0", name_off)
+        name = image[name_off:len(image) if end < 0 else end].decode("ascii", "replace")
+        exported.append(_strip_leading_underscore(name))
+    return exported
+
+
+def binary_exported_symbols(path: Path) -> list[str] | None:
+    try:
+        image = path.read_bytes()
+    except OSError:
+        return None
+    if image[:4] == b"\x7fELF":
+        return _elf_exported_symbols(image)
+    if image[:4] == b"\xcf\xfa\xed\xfe":
+        return _macho_exported_symbols(image)
+    if image[:2] == b"MZ":
+        return _pe_exported_symbols(image)
+    return None
+
+
+def check_hidden_symbols(prefix: Path) -> list[str]:
+    findings: list[str] = []
+    for rel in ("bin/metacodes", "bin/metacodes.exe"):
+        candidate = prefix / rel
+        if not candidate.is_file():
+            continue
+        exported = binary_exported_symbols(candidate)
+        if exported is None:
+            findings.append(f"unreadable or malformed executable for symbol check: {rel}")
+            continue
+        for symbol in sorted(set(exported)):
+            if symbol in HIDDEN_PRIVATE_SYMBOLS or symbol.startswith(HIDDEN_PRIVATE_PREFIXES):
+                findings.append(f"exported private symbol in {rel}: {symbol}")
+    return findings
+
+
 def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str]:
     actual = set()
     if prefix.exists():
@@ -215,6 +475,8 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str
     if tui:
         expected.update(TUI_ENTRIES)
         expected.update(tui)
+    elif "share/licenses/metacodes-tui-NOTICES.md" in actual:
+        expected.update(TUI_ENTRIES)
     if release:
         expected.update(RELEASE_ENTRIES)
         changelogs = sorted(p for p in actual if p.startswith(RELEASE_CHANGELOG_PREFIX) and p.endswith(".md"))
@@ -254,6 +516,8 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str
         except (OSError, json.JSONDecodeError):
             manifest_doc = None
         findings.extend(check_build_strip(prefix, manifest_doc))
+    if release:
+        findings.extend(check_hidden_symbols(prefix))
     return findings
 
 

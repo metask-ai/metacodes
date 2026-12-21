@@ -1584,8 +1584,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.text.count("agentcore_release.py package-base"), 1)
         self.assertIn('agentcore_release.py package-base --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --verify-consumer', self.text)
         self.assertIn('base_archive="metacodes_base-${RELEASE_REF#agentcore-v}.tar.gz"', self.text)
-        self.assertEqual(self.text.count("agentcore:archive -Dtarget"), 4)
-        self.assertEqual(self.text.count('-Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"'), 2)
+        self.assertEqual(self.text.count("agentcore:archive -Dtarget"), 2)
+        self.assertEqual(self.text.count('-Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"'), 0)
         self.assertNotIn("fetch-reused", self.text)
         self.assertIn('verify-dist --product "$RELEASE_PRODUCT"', self.text)
         self.assertIn("zig build agentcore:gate -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --test-timeout 5m $KERNEL_PINS", self.text)
@@ -2515,7 +2515,8 @@ class InstalledTuiStartsWorkflowTest(unittest.TestCase):
     STEP = "The installed terminal interface starts"
     CASES = (
         ("0.17.0", "metacodes 0.17.0", 0, True),
-        ("0.17.1-dev+0123456789ab", "metacodes 0.17.1-dev", 0, True),
+        ("0.17.1-dev+0123456789ab", "metacodes 0.17.1-dev+0123456789ab", 0, True),
+        ("0.17.1-dev+0123456789ab", "metacodes 0.17.1-dev", 0, False),
         ("0.17.0", "metacodes 0.16.0", 0, False),
         ("0.17.0", "metacodes 0.17.0", 3, False),
         ("0.17.0", None, 0, False),
@@ -2563,12 +2564,12 @@ class InstalledTuiStartsWorkflowTest(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "the POSIX units run it in bash")
     def test_the_posix_step_requires_the_release_version(self) -> None:
         script = self.step("build-posix")["run"]
-        self.check(["bash", "-c", script], "metacodes-tui")
+        self.check(["bash", "-c", script], "metacodes")
 
     @unittest.skipIf(os.name == "nt" or shutil.which("pwsh") is None, "needs pwsh and a shell script standing in for the .exe")
     def test_the_windows_step_requires_the_release_version(self) -> None:
         script = "$ErrorActionPreference = 'stop'\n" + self.step("build-windows")["run"]
-        self.check(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], "metacodes-tui.exe")
+        self.check(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], "metacodes.exe")
 
 
 class InstalledTuiFirstFrameWorkflowTest(unittest.TestCase):
@@ -2583,7 +2584,7 @@ class InstalledTuiFirstFrameWorkflowTest(unittest.TestCase):
         cls.jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
 
     def test_every_native_cli_job_draws_the_installed_interface_after_it_starts(self) -> None:
-        for job, exe in (("build-posix", "metacodes-tui"), ("build-windows", "metacodes-tui.exe")):
+        for job, exe in (("build-posix", "metacodes"), ("build-windows", "metacodes.exe")):
             with self.subTest(job=job):
                 steps = self.jobs[job]["steps"]
                 names = [step.get("name") for step in steps]

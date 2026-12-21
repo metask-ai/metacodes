@@ -80,6 +80,12 @@ X86_RULES = (
 )
 COMMENT_RE = re.compile(r"<[^>]*>")
 X86_VEX_OPERAND = re.compile(r"%[xyz]mm\d")
+X86_RUNTIME_FMA_LEAVES = frozenset((
+    ("vfmadd213sd", "%xmm2,%xmm1,%xmm0"),
+    ("vfmaddsd", "%xmm2,%xmm1,%xmm0,%xmm0"),
+))
+X86_PADDING_MNEMONICS = frozenset(("int3", "nop", "nopl", "nopw", "data16"))
+X86_RET_MNEMONICS = frozenset(("ret", "retq"))
 AARCH64_RULES = (
     ("SVE/SME", re.compile(r"\bz\d{1,2}\.[bhsdq]\b|\bp\d{1,2}(?:/[zm]|\.[bhsd])\b|\bza\b")),
 )
@@ -323,6 +329,18 @@ def is_llvm(objdump: str) -> bool:
     return "LLVM" in out
 
 
+def _is_x86_runtime_fma_leaf(parsed: list[tuple[str, str, str, str]], index: int) -> bool:
+    _, mnemonic, operands, _ = parsed[index]
+    normalized = "".join(operands.split())
+    if (mnemonic, normalized) not in X86_RUNTIME_FMA_LEAVES:
+        return False
+    if index == 0 or index + 1 >= len(parsed):
+        return False
+    prev_mnemonic = parsed[index - 1][1]
+    next_mnemonic = parsed[index + 1][1]
+    return prev_mnemonic in X86_PADDING_MNEMONICS and next_mnemonic in X86_RET_MNEMONICS
+
+
 def instruction_findings(lines: Iterable[str], arch: str) -> dict:
     """{class: (count, [example lines])} of instructions beyond the baseline."""
     found: dict = {}
@@ -333,16 +351,17 @@ def instruction_findings(lines: Iterable[str], arch: str) -> dict:
             examples.append(line.strip())
         found[name] = (count + 1, examples)
 
+    parsed: list[tuple[str, str, str, str]] = []
     for line in lines:
         match = INSN_RE.match(line)
         if not match:
             continue
         mnemonic = match.group(2)
-        # Drop the disassembler's annotations (`<symbol>`, `# 0x..` on x86,
-        # `// =0x..` on aarch64, `; literal pool for: ".."` in Mach-O mode),
-        # so a symbol name or string is never read as a register.
         operands = COMMENT_RE.sub("", match.group(3))
         operands = operands.split("#")[0] if arch == "x86_64" else operands.split("//")[0].split(";")[0]
+        parsed.append((line, mnemonic, operands, match.group(1)))
+
+    for index, (line, mnemonic, operands, _) in enumerate(parsed):
         if arch == "x86_64":
             for name, rule in X86_RULES:
                 if rule.search(operands):
@@ -350,6 +369,8 @@ def instruction_findings(lines: Iterable[str], arch: str) -> dict:
                     break
             else:
                 if mnemonic.startswith("v") and X86_VEX_OPERAND.search(operands):
+                    if _is_x86_runtime_fma_leaf(parsed, index):
+                        continue
                     hit("AVX 128-bit (VEX)", line)
         else:
             for name, rule in AARCH64_RULES:

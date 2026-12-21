@@ -336,6 +336,50 @@ class MainTest(unittest.TestCase):
             with self.assertRaisesRegex(cbb.CheckError, "printed no instructions"):
                 cbb.disassemble("objdump", Path("bin/metacodes"), "x86_64")
 
+    def test_standalone_x86_runtime_fma_leaves_are_allowed_only_in_leaf_shape(self) -> None:
+        leaves = (
+            "  146ac8f:\tint3\n"
+            "  146ac90:\tvfmadd213sd\t%xmm2, %xmm1, %xmm0 # xmm0 = (xmm1 * xmm0) + xmm2\n"
+            "  146ac95:\tretq\n"
+            "  146ac9f:\tint3\n"
+            "  146aca0:\tvfmaddsd\t%xmm2, %xmm1, %xmm0, %xmm0 # xmm0 = (xmm0 * xmm1) + xmm2\n"
+            "  146aca6:\tretq\n"
+        )
+        self.assertEqual(cbb.instruction_findings(leaves.splitlines(), "x86_64"), {})
+        gnu_leaves = (
+            "  146eb6f:\tnop\n"
+            "  146eb70:\tvfmadd213sd %xmm2,%xmm1,%xmm0\n"
+            "  146eb75:\tret\n"
+            "  146eb7f:\tint3\n"
+            "  146eb80:\tvfmaddsd %xmm2,%xmm1,%xmm0,%xmm0\n"
+            "  146eb86:\tret\n"
+        )
+        self.assertEqual(cbb.instruction_findings(gnu_leaves.splitlines(), "x86_64"), {})
+        inline = (
+            "  146ac8f:\tpushq\t%rbp\n"
+            "  146ac90:\tvfmadd213sd\t%xmm2, %xmm1, %xmm0\n"
+            "  146ac95:\taddsd\t%xmm3, %xmm0\n"
+        )
+        self.assertIn("AVX 128-bit (VEX)", cbb.instruction_findings(inline.splitlines(), "x86_64"))
+        gnu_inline = (
+            "  146eb6f:\tpush   %rbp\n"
+            "  146eb70:\tvfmadd213sd %xmm2,%xmm1,%xmm0\n"
+            "  146eb75:\taddsd  %xmm3,%xmm0\n"
+        )
+        self.assertIn("AVX 128-bit (VEX)", cbb.instruction_findings(gnu_inline.splitlines(), "x86_64"))
+        wrong_regs = (
+            "  146ac8f:\tint3\n"
+            "  146ac90:\tvfmadd213sd\t%xmm3, %xmm1, %xmm0\n"
+            "  146ac95:\tretq\n"
+        )
+        self.assertIn("AVX 128-bit (VEX)", cbb.instruction_findings(wrong_regs.splitlines(), "x86_64"))
+        gnu_wrong_regs = (
+            "  146eb6f:\tnop\n"
+            "  146eb70:\tvfmadd213sd %xmm3,%xmm1,%xmm0\n"
+            "  146eb75:\tret\n"
+        )
+        self.assertIn("AVX 128-bit (VEX)", cbb.instruction_findings(gnu_wrong_regs.splitlines(), "x86_64"))
+
 
 if __name__ == "__main__":
     unittest.main()

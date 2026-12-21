@@ -227,13 +227,13 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}: warning: {s} is missing (pre channel)\n", .{ TOOL_NAME, license_rel });
     }
 
-    const has_tui = fileExists(init.io, try std.fs.path.join(allocator, &.{ prefix, contract.tuiBinaryPath(os) }));
-    try checkTui(release.channel, has_tui, contract.tuiBinaryPath(os));
+    const has_tui_bin = fileExists(init.io, try std.fs.path.join(allocator, &.{ prefix, contract.tuiBinaryPath(os) }));
+    const has_tui_notices = fileExists(init.io, try std.fs.path.join(allocator, &.{ prefix, contract.tui_notices_path }));
+    const tui_layout = try classifyTui(release.channel, has_tui_bin, has_tui_notices, contract.tuiBinaryPath(os));
 
-    // Exactly the reader's whitelist (release/manifest_contract.zig).
     var expected_buffer: [contract.MAX_EXPECTED_FILES][]const u8 = undefined;
     var expected_storage: [5][contract.MAX_COMPONENT_PATH]u8 = undefined;
-    const expected_paths = contract.expectedFiles(os, changelog_rel, has_license, has_tui, &expected_buffer, &expected_storage);
+    const expected_paths = contract.expectedFiles(os, changelog_rel, has_license, tui_layout, &expected_buffer, &expected_storage);
     var relative_paths: std.ArrayList([]const u8) = .empty;
     for (expected_paths) |path| try relative_paths.append(allocator, try allocator.dupe(u8, path));
 
@@ -461,10 +461,25 @@ fn usage() error{InvalidArguments} {
     return error.InvalidArguments;
 }
 
+fn classifyTui(channel: Channel, has_tui_bin: bool, has_tui_notices: bool, tui_rel: []const u8) error{ StableReleaseRequiresTui, TuiNoticesMissing }!contract.TuiLayout {
+    if (has_tui_bin and !has_tui_notices) {
+        std.debug.print("{s}: {s} is missing for {s}\n", .{ TOOL_NAME, contract.tui_notices_path, tui_rel });
+        return error.TuiNoticesMissing;
+    }
+    if (has_tui_bin) return .separate;
+    if (has_tui_notices) return .embedded;
+    if (channel == .stable) {
+        std.debug.print("{s}: {s} is missing; a stable release ships the terminal interface and its notices\n", .{ TOOL_NAME, contract.tui_notices_path });
+        return error.StableReleaseRequiresTui;
+    }
+    return .none;
+}
+
 fn checkTui(channel: Channel, has_tui: bool, tui_rel: []const u8) error{StableReleaseRequiresTui}!void {
-    if (has_tui or channel != .stable) return;
-    std.debug.print("{s}: {s} is missing; a stable release ships metacodes-tui, the terminal interface\n", .{ TOOL_NAME, tui_rel });
-    return error.StableReleaseRequiresTui;
+    _ = classifyTui(channel, has_tui, has_tui, tui_rel) catch |err| switch (err) {
+        error.StableReleaseRequiresTui => return error.StableReleaseRequiresTui,
+        error.TuiNoticesMissing => unreachable,
+    };
 }
 
 fn parseBool(value: []const u8) ?bool {
@@ -485,6 +500,10 @@ test "a stable release refuses a unit without metacodes-tui, and a pre-release t
     try checkTui(.stable, true, "bin/metacodes-tui");
     try checkTui(.pre, false, "bin/metacodes-tui");
     try checkTui(.pre, true, "bin/metacodes-tui");
+    try std.testing.expectEqual(contract.TuiLayout.embedded, try classifyTui(.stable, false, true, "bin/metacodes-tui"));
+    try std.testing.expectEqual(contract.TuiLayout.separate, try classifyTui(.stable, true, true, "bin/metacodes-tui"));
+    try std.testing.expectEqual(contract.TuiLayout.none, try classifyTui(.pre, false, false, "bin/metacodes-tui"));
+    try std.testing.expectError(error.TuiNoticesMissing, classifyTui(.pre, true, false, "bin/metacodes-tui"));
 }
 
 test "the TinyKG requirement names the minor series" {

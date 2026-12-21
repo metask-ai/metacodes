@@ -129,8 +129,51 @@ fn c_entry_rejects_short_buffer_without_out_of_bounds_reference() {
 
 #[test]
 fn c_entry_launch_options_layout_starts_with_struct_size() {
+    assert_eq!(offset_of!(MetacodesTuiSlice, ptr), 0);
+    assert_eq!(offset_of!(MetacodesTuiSlice, len), size_of::<usize>());
+    assert_eq!(size_of::<MetacodesTuiSlice>(), 2 * size_of::<usize>());
+    assert_eq!(align_of::<MetacodesTuiSlice>(), align_of::<usize>());
+
     assert_eq!(offset_of!(MetacodesTuiLaunchOptions, struct_size), 0);
-    assert!(align_of::<MetacodesTuiLaunchOptions>() >= align_of::<usize>());
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, args_ptr),
+        size_of::<usize>()
+    );
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, args_len),
+        2 * size_of::<usize>()
+    );
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, invoked_command),
+        3 * size_of::<usize>()
+    );
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, newline),
+        5 * size_of::<usize>()
+    );
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, recovered_state),
+        7 * size_of::<usize>()
+    );
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, has_invoked_command),
+        9 * size_of::<usize>()
+    );
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, has_newline),
+        9 * size_of::<usize>() + 1
+    );
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, has_recovered_state),
+        9 * size_of::<usize>() + 2
+    );
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, _reserved),
+        9 * size_of::<usize>() + 3
+    );
+    let expected_size = if size_of::<usize>() == 8 { 80 } else { 44 };
+    assert_eq!(size_of::<MetacodesTuiLaunchOptions>(), expected_size);
+    assert_eq!(align_of::<MetacodesTuiLaunchOptions>(), align_of::<usize>());
     assert_eq!(
         MetacodesTuiLaunchOptions::empty().struct_size,
         size_of::<MetacodesTuiLaunchOptions>()
@@ -229,6 +272,42 @@ fn c_entry_rejects_malformed_launch_options_with_exit_code_two() {
     opts_bad_recovered.has_recovered_state = 1;
     opts_bad_recovered.recovered_state = MetacodesTuiSlice::from_bytes(bad_utf8);
     assert_eq!(unsafe { entry(&opts_bad_recovered) }, 2);
+
+    for invalid_newline in [&b""[..], &b"bogus"[..], &b"ctrl-j:unknown"[..]] {
+        let mut opts_invalid_newline = MetacodesTuiLaunchOptions::empty();
+        opts_invalid_newline.has_newline = 1;
+        opts_invalid_newline.newline = MetacodesTuiSlice::from_bytes(invalid_newline);
+        assert_eq!(unsafe { entry(&opts_invalid_newline) }, 2);
+    }
+
+    let sample = b"x";
+    let nonempty_slices = [
+        MetacodesTuiSlice::from_bytes(sample),
+        MetacodesTuiSlice {
+            ptr: sample.as_ptr(),
+            len: 0,
+        },
+        MetacodesTuiSlice {
+            ptr: std::ptr::null(),
+            len: 1,
+        },
+    ];
+    for slice in nonempty_slices {
+        let mut bad_invoked = MetacodesTuiLaunchOptions::empty();
+        bad_invoked.has_invoked_command = 0;
+        bad_invoked.invoked_command = slice;
+        assert_eq!(unsafe { entry(&bad_invoked) }, 2);
+
+        let mut bad_nl = MetacodesTuiLaunchOptions::empty();
+        bad_nl.has_newline = 0;
+        bad_nl.newline = slice;
+        assert_eq!(unsafe { entry(&bad_nl) }, 2);
+
+        let mut bad_rec = MetacodesTuiLaunchOptions::empty();
+        bad_rec.has_recovered_state = 0;
+        bad_rec.recovered_state = slice;
+        assert_eq!(unsafe { entry(&bad_rec) }, 2);
+    }
 }
 
 #[test]
@@ -257,8 +336,11 @@ fn c_entry_decodes_struct_handoff_fields_without_reading_env() {
     assert_eq!(handoff.recovered.as_deref(), Some("recovered 3 sessions"));
 
     opts.has_invoked_command = 0;
+    opts.invoked_command = MetacodesTuiSlice::EMPTY;
     opts.has_newline = 0;
+    opts.newline = MetacodesTuiSlice::EMPTY;
     opts.has_recovered_state = 0;
+    opts.recovered_state = MetacodesTuiSlice::EMPTY;
     let (_, absent) = unsafe { decode_launch_options(&opts) }.expect("decode absent");
     assert_eq!(absent.invoked_command, None);
     assert_eq!(absent.newline, None);
@@ -268,6 +350,18 @@ fn c_entry_decodes_struct_handoff_fields_without_reading_env() {
     opts.recovered_state = MetacodesTuiSlice::from_bytes(b"   ");
     let (_, blank) = unsafe { decode_launch_options(&opts) }.expect("decode blank");
     assert_eq!(blank.recovered, None);
+}
+
+#[test]
+fn c_entry_absent_invoked_command_ignores_env_var() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestore::capture(&[INVOKED_COMMAND_ENV]);
+    unsafe {
+        std::env::set_var(INVOKED_COMMAND_ENV, "env-leftover");
+    }
+    let opts = MetacodesTuiLaunchOptions::empty();
+    let (_, handoff) = unsafe { decode_launch_options(&opts) }.expect("decode");
+    assert_eq!(handoff.invoked_command, None);
 }
 
 #[test]
