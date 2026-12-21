@@ -17,6 +17,7 @@ pub const help =
     \\  metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
     \\  metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
     \\  metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] kgd [--config <path>] [--store <path>]
+    \\  metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] lean <status|install|remove> [options]
     \\  metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] ledger metask
     \\  metacodes runner [--state-dir <dir>] [--sessions-dir <dir>] sealed <install|list|bind|unbind|ledger|serve> [...]
     \\  metacodes runner --version [--verbose | --json]
@@ -26,7 +27,7 @@ pub const help =
     \\(`metacodes --help` lists them all), and prints the same output: with
     \\--json --stream-json, one NDJSON event per line on stdout.
     \\
-    \\doctor, feedback, import, kg, kgd, ledger, sealed and teamwork take the same arguments and
+    \\doctor, feedback, import, kg, kgd, lean, ledger, sealed and teamwork take the same arguments and
     \\print the same output as the `metacodes` subcommands of the same name.
     \\
     \\An interactive session and serve belong to `metacodes`; so do
