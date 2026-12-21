@@ -1321,9 +1321,34 @@ const AbiSession = struct {
             }
         }
         const permission_context = &self.core_session.permission_ctx;
-        const settings = if (permission_context.inherited) |lent| lent.borrowedSettings() else permission_context.settings;
-        var match_context = permission_context.match_ctx;
-        if (permission_context.inherited) |lent| match_context.additional_dirs = lent.additional_dirs;
+        const active_ctx = core.permission.currentDecisionContext();
+        const use_active_match = active_ctx != null and active_ctx.?.match_ctx.cwd.len > 0;
+        // When invoked outside checkPermission on a borrower Session, hold the
+        // lender lock across evaluateExplicit so borrowed settings and
+        // additional_dirs cannot be freed concurrently. Inside checkPermission,
+        // permission.zig already holds lent.mutex and populated active_ctx.
+        const direct_lender = if (active_ctx == null) permission_context.inherited else null;
+        if (direct_lender) |lent| lent.mutex.lock();
+        defer if (direct_lender) |lent| lent.mutex.unlock();
+        const settings = if (active_ctx) |dctx|
+            dctx.settings
+        else if (direct_lender) |lent|
+            lent.borrowedSettings()
+        else
+            permission_context.settings;
+        var match_context = if (use_active_match)
+            active_ctx.?.match_ctx
+        else blk: {
+            var live = self.core_session.permissionMatchContext();
+            if (active_ctx) |dctx| {
+                live.additional_dirs = dctx.match_ctx.additional_dirs;
+            } else if (direct_lender) |lent| {
+                live.additional_dirs = lent.additional_dirs;
+            } else if (stages) {
+                live.additional_dirs = permission_context.match_ctx.additional_dirs;
+            }
+            break :blk live;
+        };
         if (match_context.alloc == null)
             match_context.alloc = self.core_session.permission_ctx.allocator;
         const imported_decision = imported.resolved();
@@ -1365,7 +1390,11 @@ const AbiSession = struct {
             allocator,
             tool,
             arguments_json,
-            self.fileTargetContext(),
+            if (use_active_match) .{
+                .home = if (match_context.home.len > 0) match_context.home else self.core_session.workspace.home,
+                .base_dir = match_context.cwd,
+                .resolve_relative = true,
+            } else self.fileTargetContext(),
         ) catch return .deny;
         defer if (file_target) |*target| target.deinit(allocator);
         var result = if (is_shared_ceiling)
@@ -1446,6 +1475,82 @@ const AbiSession = struct {
         };
     }
 
+    fn teamworkPermissionOverride(self: *AbiSession) core.permission.PermissionDecisionOverride {
+        return .{
+            .ctx = self,
+            .decideFn = AbiSession.decideTeamworkSeat,
+        };
+    }
+
+    /// Seat-aware permission evaluator for teamwork seats and the isolated
+    /// verifier auditor. Evaluates explicit path rules and file-target grants
+    /// against the seat's own `match_ctx` (never the parent Session's mutable
+    /// `match_ctx` / `workingRoot`), never touches root-Run staging or pending
+    /// prompts, and turns any `.ask` into `.deny`.
+    fn decideTeamworkSeat(
+        raw: *anyopaque,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        imported: core.permission.ImportedPermissionDecision,
+    ) ?core.permission.PermissionResult {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        switch (imported.source()) {
+            .core_safety, .active_skill, .session_memory => if (imported.resolved()) |decision| return if (decision == .ask) .deny else decision,
+            .none, .settings => {},
+        }
+        const identity = self.permissionSessionToolIdentity(tool_name) catch return .deny;
+        const active_ctx = core.permission.currentDecisionContext();
+        var match: core.permission.MatchContext = if (active_ctx) |dctx| blk: {
+            if (dctx.match_ctx.cwd.len > 0) break :blk dctx.match_ctx;
+            break :blk self.core_session.permissionMatchContext();
+        } else self.core_session.permissionMatchContext();
+        if (match.alloc == null) match.alloc = allocator;
+        const direct_lender = if (active_ctx == null) self.core_session.permission_ctx.inherited else null;
+        if (direct_lender) |lent| lent.mutex.lock();
+        defer if (direct_lender) |lent| lent.mutex.unlock();
+        const settings = if (active_ctx) |dctx|
+            dctx.settings
+        else if (direct_lender) |lent|
+            lent.borrowedSettings()
+        else
+            self.core_session.permission_ctx.settings;
+        const explicit = session_permission.evaluateExplicit(settings, &match, tool_name, arguments_json);
+        const digest = session_permission.digestCanonicalArguments(allocator, arguments_json, .{}) catch return .deny;
+        var target = session_permission.deriveFileTarget(allocator, identity, arguments_json, .{
+            .home = if (match.home.len > 0) match.home else self.core_session.workspace.home,
+            .base_dir = match.cwd,
+            .resolve_relative = true,
+        }) catch return .deny;
+        defer if (target) |*value| value.deinit(allocator);
+        const effective_mode = if (active_ctx) |dctx|
+            core.permission.effectiveMode(dctx.mode, settings)
+        else
+            self.core_session.permission_ctx.effectiveMode();
+        const fallback: session_permission.Decision = if (identity.namespace == .builtin)
+            .ask
+        else
+            externalModeFallback(effective_mode);
+        const session_rules = if (active_ctx) |dctx| dctx.session_rules else null;
+        const result = if (explicit == .undecided and identity.namespace != .mcp and
+            session_rules != null and session_rules.?.decisionFor(tool_name) == .allow)
+            session_permission.DecisionResult{ .decision = .allow, .source = .session_allow }
+        else
+            self.permission_state.decide(
+                identity,
+                .{
+                    .arguments_digest = digest,
+                    .file_target = if (target) |value| value.digest else null,
+                },
+                explicit,
+                .{ .decision = fallback, .source = .mode_fallback },
+            ) catch return .deny;
+        if (identity.namespace == .builtin and result.source == .mode_fallback) return null;
+        return switch (result.decision) {
+            .allow => .allow,
+            .ask, .deny => .deny,
+        };
+    }
+
     fn permissionToolIdentity(
         self: *AbiSession,
         tool_name: []const u8,
@@ -1453,12 +1558,10 @@ const AbiSession = struct {
         return self.permissionToolIdentityFor(tool_name, if (self.active_configured_surface) |surface| surface.servers else null);
     }
 
-    fn permissionToolIdentityFor(self: *AbiSession, tool_name: []const u8, configured: ?*const core.mcp_configured.Servers) session_permission.Error!session_permission.ToolIdentity {
-        if (configured) |servers|
-            if (try mcp_configured.Surface.permissionIdentityFor(allocator, servers, tool_name)) |identity| return identity;
-        if (self.active_mcp_environment) |mcp_bound|
-            if (mcp_bound.findModelTool(tool_name)) |entry|
-                return entry.permissionIdentity();
+    fn permissionSessionToolIdentity(
+        self: *AbiSession,
+        tool_name: []const u8,
+    ) session_permission.Error!session_permission.ToolIdentity {
         // The model-facing Skill tool is AgentCore-owned but materialized
         // outside Core's immutable Runtime catalog. It remains once-only until
         // its selected catalog revision is incorporated into a Session rule
@@ -1500,6 +1603,15 @@ const AbiSession = struct {
                 .binding = isolated.authority_binding,
             },
         };
+    }
+
+    fn permissionToolIdentityFor(self: *AbiSession, tool_name: []const u8, configured: ?*const core.mcp_configured.Servers) session_permission.Error!session_permission.ToolIdentity {
+        if (configured) |servers|
+            if (try mcp_configured.Surface.permissionIdentityFor(allocator, servers, tool_name)) |identity| return identity;
+        if (self.active_mcp_environment) |mcp_bound|
+            if (mcp_bound.findModelTool(tool_name)) |entry|
+                return entry.permissionIdentity();
+        return self.permissionSessionToolIdentity(tool_name);
     }
 
     fn copyPermissionToolCallId(
@@ -11380,7 +11492,7 @@ fn teamworkPrepare(self: *AbiSession, request: []const u8, failure: *auth_login.
             .background = .{ .ctx = self, .publish = AbiSession.backgroundProgress },
         };
     }
-    return teamwork_session.prepare(self.core_session, &self.teamwork, request, failure);
+    return teamwork_session.prepare(self.core_session, &self.teamwork, request, self.teamworkPermissionOverride(), failure);
 }
 
 fn teamworkInterview(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
@@ -20264,4 +20376,352 @@ test "issue #1598: non-publishing child and prefetch checks never stage receipts
         .allowed = false,
     } }));
     try std.testing.expectEqual(wire.STATUS_OK, fake.callback_status.load(.acquire));
+}
+
+test "issue #1622: teamwork seat and auditor resolve relative rules and file-target grants against their own worktree cwd without staging or prompting" {
+    const seats = @import("metacodes-teamwork").drivers.metacodes;
+    const UiProbe = struct {
+        var calls: usize = 0;
+
+        fn request(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            calls += 1;
+            if (out) |result| result.* = .{ .ptr = null, .len = 0 };
+            return wire.UI_FATAL;
+        }
+
+        fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "parent-root");
+    try tmp.dir.createDirPath(std.testing.io, "parent-wt");
+    try tmp.dir.createDirPath(std.testing.io, "seat-wt");
+    try tmp.dir.createDirPath(std.testing.io, "seat-dir");
+    try tmp.dir.createDirPath(std.testing.io, "audit-snap");
+    var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = base_buf[0..try tmp.dir.realPath(std.testing.io, &base_buf)];
+    const parent_root = try std.fs.path.join(std.testing.allocator, &.{ base, "parent-root" });
+    defer std.testing.allocator.free(parent_root);
+    const parent_wt = try std.fs.path.join(std.testing.allocator, &.{ base, "parent-wt" });
+    defer std.testing.allocator.free(parent_wt);
+    const seat_wt = try std.fs.path.join(std.testing.allocator, &.{ base, "seat-wt" });
+    defer std.testing.allocator.free(seat_wt);
+    const seat_dir = try std.fs.path.join(std.testing.allocator, &.{ base, "seat-dir" });
+    defer std.testing.allocator.free(seat_dir);
+    const audit_snap = try std.fs.path.join(std.testing.allocator, &.{ base, "audit-snap" });
+    defer std.testing.allocator.free(audit_snap);
+
+    const native_runtime = try core.agent_session.AgentRuntime.create(
+        std.testing.allocator,
+        .{ .builtin_tools = &.{ "Read", "Write", "Edit" } },
+    );
+    defer native_runtime.destroy() catch unreachable;
+    const native_session = try native_runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = parent_root, .home = base, .shell = .unrestricted },
+        .allowed_tools = &.{ "Read", "Write", "Edit" },
+    });
+    defer native_session.destroy() catch unreachable;
+    try native_session.updatePermissionRules(.{
+        .deny = &.{"Write(secret.txt)"},
+        .ask = &.{"Read(prompt-only.txt)"},
+    });
+
+    var fake = AbiSession{
+        .callbacks = .{
+            .struct_size = @sizeOf(wire.SessionCallbacksV1),
+            .reserved0 = 0,
+            .ctx = null,
+            .on_event = null,
+            .on_ui_request = UiProbe.request,
+            .release_response = UiProbe.release,
+            .reserved = [_]u64{0} ** 4,
+        },
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = native_session,
+        .run_thread = std.Thread.getCurrentId(),
+    };
+    defer fake.permission_state.deinit();
+    fake.permission_audit = try session_permission.AuditTrail.init(std.testing.allocator);
+    defer if (fake.permission_audit) |*audit| audit.deinit();
+    var event_ctx: u8 = 0;
+    var active_run = try native_session.admitRun(1, TestEventSink.sink(&event_ctx));
+    var active_run_finished = false;
+    defer if (!active_run_finished) {
+        _ = active_run.finishWithoutConversation() catch {};
+    };
+
+    // Record file-target deny grants for the seat worktree, parent root, and
+    // parent entered worktree to prove each decision resolves relative paths
+    // against its own cwd.
+    const write_id = session_permission.ToolIdentity{ .namespace = .builtin, .name = "Write" };
+    for ([_]struct { dir: []const u8, file: []const u8 }{
+        .{ .dir = seat_wt, .file = "seat_denied.txt" },
+        .{ .dir = parent_root, .file = "parent_denied.txt" },
+        .{ .dir = parent_wt, .file = "parent_denied.txt" },
+    }) |entry| {
+        const args = try std.fmt.allocPrint(std.testing.allocator, "{{\"file_path\":\"{s}\",\"content\":\"x\"}}", .{entry.file});
+        defer std.testing.allocator.free(args);
+        var target = (try session_permission.deriveFileTarget(std.testing.allocator, write_id, args, .{
+            .home = base,
+            .base_dir = entry.dir,
+            .resolve_relative = true,
+        })).?;
+        defer target.deinit(std.testing.allocator);
+        const candidate = (try session_permission.deriveFileTargetCandidate(write_id, &target)).?;
+        _ = try fake.permission_state.remember(.deny_session, candidate, fake.policy_generation);
+    }
+
+    var tw_state: teamwork_session.State = .{};
+    defer tw_state.deinit();
+    const tw_host = try teamwork_session.Host.create(native_session, &tw_state, fake.teamworkPermissionOverride());
+    defer tw_host.destroy();
+    const host_perm = tw_host.appHost().view().seat.permission_ctx;
+    try std.testing.expect(host_perm.ui_requester == null);
+    try std.testing.expect(host_perm.no_interactive_prompt);
+    try std.testing.expect(host_perm.session_rules == null);
+
+    const seat_dirs = [_][]const u8{seat_dir};
+    const sandbox: @import("metacodes-guard").sandbox.config.SandboxSettings = .{};
+    const seat_perm = seats.seatPermission(host_perm, seat_wt, base, &seat_dirs, &sandbox);
+
+    // Move the parent Session into another worktree (EnterWorktree) and verify
+    // the seat still resolves relative rules and file-target grants against its
+    // own worktree cwd.
+    try native_session.pushWorkingRoot(parent_wt, parent_root);
+    UiProbe.calls = 0;
+
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.deny,
+        core.permission.checkPermission(&seat_perm, "Write", "{\"file_path\":\"secret.txt\",\"content\":\"x\"}"),
+    );
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.deny,
+        core.permission.checkPermission(&seat_perm, "Write", "{\"file_path\":\"seat_denied.txt\",\"content\":\"x\"}"),
+    );
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.allow,
+        core.permission.checkPermission(&seat_perm, "Write", "{\"file_path\":\"parent_denied.txt\",\"content\":\"x\"}"),
+    );
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.deny,
+        core.permission.checkPermission(&seat_perm, "Read", "{\"file_path\":\"prompt-only.txt\"}"),
+    );
+
+    // Exit the parent worktree and verify the seat remains unaffected.
+    const popped = (try native_session.popWorkingRoot(std.testing.allocator)).?;
+    std.testing.allocator.free(popped.worktree_path);
+    std.testing.allocator.free(popped.original_cwd);
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.deny,
+        core.permission.checkPermission(&seat_perm, "Write", "{\"file_path\":\"seat_denied.txt\",\"content\":\"x\"}"),
+    );
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.allow,
+        core.permission.checkPermission(&seat_perm, "Write", "{\"file_path\":\"parent_denied.txt\",\"content\":\"x\"}"),
+    );
+
+    // Auditor derives from host_perm with snapshot cwd and empty additional_dirs.
+    var auditor_perm = host_perm.scopedDerive(null);
+    auditor_perm.match_ctx.cwd = audit_snap;
+    auditor_perm.match_ctx.project_root = audit_snap;
+    try std.testing.expectEqual(@as(usize, 0), auditor_perm.match_ctx.additional_dirs.len);
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.deny,
+        core.permission.checkPermission(&auditor_perm, "Write", "{\"file_path\":\"secret.txt\",\"content\":\"x\"}"),
+    );
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.deny,
+        core.permission.checkPermission(&auditor_perm, "Read", "{\"file_path\":\"prompt-only.txt\"}"),
+    );
+
+    try std.testing.expectEqual(@as(usize, 0), UiProbe.calls);
+    try std.testing.expect(fake.staged_permission_provenance == null);
+    try std.testing.expect(fake.pending_permission == null);
+    try std.testing.expectEqual(@as(usize, 0), fake.permission_audit.?.count());
+
+    // A borrower Session (#445) still inherits the lead's deny/ask rules via
+    // lent_permissions, while its teamwork seats keep only their own seat_dir
+    // and never inherit the lead's additional_dirs.
+    _ = try active_run.finishWithoutConversation();
+    active_run_finished = true;
+    const borrower_session = try native_runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = parent_root, .home = base, .shell = .unrestricted },
+        .allowed_tools = &.{ "Read", "Write", "Edit" },
+    });
+    defer borrower_session.destroy() catch unreachable;
+    try native_session.setAdditionalDirectories(&.{parent_wt});
+    try borrower_session.inheritPermissions(native_session);
+    var borrower_fake = AbiSession{
+        .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = borrower_session,
+    };
+    defer borrower_fake.permission_state.deinit();
+    var borrower_tw_state: teamwork_session.State = .{};
+    defer borrower_tw_state.deinit();
+    const borrower_tw_host = try teamwork_session.Host.create(borrower_session, &borrower_tw_state, borrower_fake.teamworkPermissionOverride());
+    defer borrower_tw_host.destroy();
+    const borrower_seat = seats.seatPermission(borrower_tw_host.appHost().view().seat.permission_ctx, seat_wt, base, &seat_dirs, &sandbox);
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.deny,
+        core.permission.checkPermission(&borrower_seat, "Write", "{\"file_path\":\"secret.txt\",\"content\":\"x\"}"),
+    );
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.deny,
+        core.permission.checkPermission(&borrower_seat, "Read", "{\"file_path\":\"prompt-only.txt\"}"),
+    );
+    const seat_handoff_path = try std.fs.path.join(std.testing.allocator, &.{ seat_dir, "handoff.md" });
+    defer std.testing.allocator.free(seat_handoff_path);
+    const seat_handoff_args = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+        .file_path = seat_handoff_path,
+        .content = "x",
+    }, .{});
+    defer std.testing.allocator.free(seat_handoff_args);
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.allow,
+        core.permission.checkPermission(&borrower_seat, "Write", seat_handoff_args),
+    );
+    const lender_outside_path = try std.fs.path.join(std.testing.allocator, &.{ parent_wt, "outside.txt" });
+    defer std.testing.allocator.free(lender_outside_path);
+    const lender_add_dir_args = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+        .file_path = lender_outside_path,
+        .content = "x",
+    }, .{});
+    defer std.testing.allocator.free(lender_add_dir_args);
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.ask,
+        core.permission.checkPermission(&borrower_seat, "Write", lender_add_dir_args),
+    );
+}
+
+test "issue #1622: concurrent EnterWorktree/ExitWorktree mutations cannot tear match_ctx slices for seats or permissionDecisionFor" {
+    const seats = @import("metacodes-teamwork").drivers.metacodes;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "root");
+    try tmp.dir.createDirPath(std.testing.io, "worktree-alpha-long-name");
+    try tmp.dir.createDirPath(std.testing.io, "worktree-beta");
+    try tmp.dir.createDirPath(std.testing.io, "seat-wt");
+    var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = base_buf[0..try tmp.dir.realPath(std.testing.io, &base_buf)];
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "root" });
+    defer std.testing.allocator.free(root);
+    const wt_a = try std.fs.path.join(std.testing.allocator, &.{ base, "worktree-alpha-long-name" });
+    defer std.testing.allocator.free(wt_a);
+    const wt_b = try std.fs.path.join(std.testing.allocator, &.{ base, "worktree-beta" });
+    defer std.testing.allocator.free(wt_b);
+    const seat_wt = try std.fs.path.join(std.testing.allocator, &.{ base, "seat-wt" });
+    defer std.testing.allocator.free(seat_wt);
+
+    const native_runtime = try core.agent_session.AgentRuntime.create(
+        std.testing.allocator,
+        .{ .builtin_tools = &.{ "Read", "Write" } },
+    );
+    defer native_runtime.destroy() catch unreachable;
+    const native_session = try native_runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = root, .home = base, .shell = .unrestricted },
+        .allowed_tools = &.{ "Read", "Write" },
+    });
+    defer native_session.destroy() catch unreachable;
+    try native_session.updatePermissionRules(.{
+        .deny = &.{"Write(secret.txt)"},
+    });
+
+    var fake = AbiSession{
+        .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = native_session,
+        .run_thread = std.Thread.getCurrentId(),
+    };
+    defer fake.permission_state.deinit();
+
+    var tw_state: teamwork_session.State = .{};
+    defer tw_state.deinit();
+    const tw_host = try teamwork_session.Host.create(native_session, &tw_state, fake.teamworkPermissionOverride());
+    defer tw_host.destroy();
+    const sandbox: @import("metacodes-guard").sandbox.config.SandboxSettings = .{};
+    const seat_perm = seats.seatPermission(tw_host.appHost().view().seat.permission_ctx, seat_wt, base, &.{}, &sandbox);
+
+    const Shared = struct {
+        ready: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+        reader_failed: std.atomic.Value(bool) = .init(false),
+        checks: std.atomic.Value(usize) = .init(0),
+        session: *core.agent_session.AgentSession,
+        facade: *AbiSession,
+        seat_perm: *const core.permission.PermissionContext,
+        root: []const u8,
+        wt_a: []const u8,
+        wt_b: []const u8,
+
+        fn reader(self: *@This()) void {
+            self.ready.store(true, .release);
+            while (!self.stop.load(.acquire) or self.checks.load(.monotonic) < 20) {
+                const snap = self.session.permissionMatchContext();
+                const valid_cwd = std.mem.eql(u8, snap.cwd, self.root) or
+                    std.mem.eql(u8, snap.cwd, self.wt_a) or
+                    std.mem.eql(u8, snap.cwd, self.wt_b);
+                if (!valid_cwd or !std.mem.eql(u8, snap.cwd, snap.project_root)) {
+                    self.reader_failed.store(true, .release);
+                    return;
+                }
+                if (core.permission.checkPermission(self.seat_perm, "Write", "{\"file_path\":\"secret.txt\",\"content\":\"x\"}") != .deny) {
+                    self.reader_failed.store(true, .release);
+                    return;
+                }
+                if (core.permission.checkPermission(self.seat_perm, "Write", "{\"file_path\":\"ok.txt\",\"content\":\"x\"}") != .allow) {
+                    self.reader_failed.store(true, .release);
+                    return;
+                }
+                if (AbiSession.permissionDecisionOverride(self.facade, "Write", "{\"file_path\":\"secret.txt\",\"content\":\"x\"}", .undecided) != .deny) {
+                    self.reader_failed.store(true, .release);
+                    return;
+                }
+                _ = self.checks.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    var shared = Shared{
+        .session = native_session,
+        .facade = &fake,
+        .seat_perm = &seat_perm,
+        .root = root,
+        .wt_a = wt_a,
+        .wt_b = wt_b,
+    };
+    const thread = try std.Thread.spawn(.{}, Shared.reader, .{&shared});
+    var joined = false;
+    defer if (!joined) {
+        shared.stop.store(true, .release);
+        thread.join();
+    };
+    while (!shared.ready.load(.acquire)) std.atomic.spinLoopHint();
+    var iter: usize = 0;
+    while (iter < 200) : (iter += 1) {
+        try native_session.pushWorkingRoot(wt_a, root);
+        try native_session.pushWorkingRoot(wt_b, wt_a);
+        const pop_b = (try native_session.popWorkingRoot(std.testing.allocator)).?;
+        std.testing.allocator.free(pop_b.worktree_path);
+        std.testing.allocator.free(pop_b.original_cwd);
+        const pop_a = (try native_session.popWorkingRoot(std.testing.allocator)).?;
+        std.testing.allocator.free(pop_a.worktree_path);
+        std.testing.allocator.free(pop_a.original_cwd);
+    }
+    shared.stop.store(true, .release);
+    thread.join();
+    joined = true;
+    try std.testing.expect(!shared.reader_failed.load(.acquire));
+    try std.testing.expect(shared.checks.load(.monotonic) >= 20);
 }

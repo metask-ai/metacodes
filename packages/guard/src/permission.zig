@@ -21,14 +21,23 @@ pub const PermissionResult = decision_mod.Decision;
 pub const ImportedPermissionDecision = decision_mod.ImportedDecision;
 pub const ImportedPermissionSource = decision_mod.ImportedSource;
 pub const PermissionDecisionOverride = decision_mod.DecisionOverride;
+pub const DecisionContext = decision_mod.Context;
+pub const effectiveMode = decision_mod.effectiveMode;
 
 threadlocal var active_publishes_policy_decision: ?bool = null;
+threadlocal var active_decision_context: ?*const DecisionContext = null;
 
 /// Returns whether the active `checkPermission` / `checkPermissionClassified`
 /// call on the current thread belongs to a loop that publishes `policy_decision`
 /// events to the Session's Run stream, or null outside a check.
 pub fn currentPublishesPolicyDecision() ?bool {
     return active_publishes_policy_decision;
+}
+
+/// Returns the decision context active on the current thread inside
+/// `checkPermission` / `checkPermissionClassified`, or null outside a check.
+pub fn currentDecisionContext() ?*const DecisionContext {
+    return active_decision_context;
 }
 pub const ToolCategory = category_mod.ToolCategory;
 pub const RiskLevel = category_mod.RiskLevel;
@@ -82,6 +91,11 @@ pub const PermissionContext = struct {
     /// at each decision; see permission/lent.zig for the locking rule.
     /// `scopedDerive` copies it, so a member's scoped copies follow too.
     inherited: ?*LentPermissions = null,
+    /// When true, `checkPermissionClassified` keeps `match_ctx.additional_dirs`
+    /// as configured on this context instead of replacing it with
+    /// `inherited.additional_dirs` (for isolated teamwork seats and auditors
+    /// derived from a borrower Session).
+    isolate_additional_dirs: bool = false,
     /// Where an "allow always" answer is remembered beyond `session_rules`.
     /// The default keeps it in the Session: an embedding Host owns its
     /// permission store and imports rules through
@@ -212,7 +226,9 @@ pub fn checkPermissionClassified(
     if (lender) |lent| {
         lent.mutex.lock();
         settings = lent.borrowedSettings();
-        mctx.additional_dirs = lent.additional_dirs;
+        if (!ctx.isolate_additional_dirs) {
+            mctx.additional_dirs = lent.additional_dirs;
+        }
     }
     defer if (lender) |lent| lent.mutex.unlock();
     const d_ctx = decision_mod.Context{
@@ -234,6 +250,9 @@ pub fn checkPermissionClassified(
     const previous_publishes = active_publishes_policy_decision;
     active_publishes_policy_decision = ctx.publishes_policy_decision;
     defer active_publishes_policy_decision = previous_publishes;
+    const previous_decision = active_decision_context;
+    active_decision_context = &d_ctx;
+    defer active_decision_context = previous_decision;
     return decision_mod.checkClassified(&d_ctx, tool_name, args, category);
 }
 

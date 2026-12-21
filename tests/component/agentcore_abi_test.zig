@@ -28066,6 +28066,172 @@ test "L2 teamwork prepare: the proposal and the interviewer keep the request aft
     try std.testing.expectEqualStrings("rejected", rejected.get("outcome").?.string);
 }
 
+test "L2 issue #1622: a teamwork metacodes seat evaluates relative path rules against its own worktree without prompting Host UI or poisoning the Session" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const UiProbe = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn onUiRequest(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            if (out) |resp| resp.* = .{ .ptr = null, .len = 0 };
+            return wire.UI_FATAL;
+        }
+
+        fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+    };
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = home_buf[0..try home_tmp.dir.realPath(std.testing.io, &home_buf)];
+    const repo = try std.fs.path.join(arena, &.{ home, "repo" });
+    const extra_dir = try std.fs.path.join(arena, &.{ home, "extra" });
+    const state = fixture.settings.root;
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, repo);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, extra_dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ repo, "README" }), .data = "readme-visible\n" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ repo, "secret.txt" }), .data = "secret-hidden\n" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ repo, "ask-me.txt" }), .data = "ask-hidden\n" });
+    const init_repo = try std.fmt.allocPrintSentinel(arena, "cd '{s}' && git init -q && git add README secret.txt ask-me.txt && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgSign=false commit -qm init", .{repo}, 0);
+    const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", init_repo };
+    const out = try @import("platform").process.capture(&argv, arena, .{ .timeout_ms = 60_000, .max_bytes = 1 << 16 });
+    try std.testing.expectEqual(@as(i32, 0), out.exit_code);
+
+    const stop_reviewer = try std.fs.path.join(arena, &.{ home, "stop-reviewer" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = stop_reviewer, .data = "#!/bin/sh\nexit 1\n" });
+    try std.testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(try arena.dupeZ(u8, stop_reviewer), 0o755));
+    const cfg = try std.json.Stringify.valueAlloc(arena, .{ .teamwork = .{
+        .budget_usd = 2,
+        .max_rounds = 1,
+        .check_command = "test -f feature.txt",
+        .seats = .{
+            .implementer = .{ .harness = "metacodes" },
+            .reviewer = .{ .harness = "claude_code", .command = stop_reviewer },
+        },
+    } }, .{});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "config.json" }), .data = cfg });
+
+    const handoff_body = "## Observation\\\\no\\\\n## Reasoning\\\\nr\\\\n## Caveats\\\\nc\\\\n## Conclusion\\\\nAdded feature.txt.\\\\n## Verification\\\\ntest -f feature.txt\\\\n";
+    const bodies = [_][]const u8{
+        teamToolSse("seat_read_secret", "Read", "{\\\"file_path\\\":\\\"secret.txt\\\"}"),
+        teamToolSse("seat_read_ask", "Read", "{\\\"file_path\\\":\\\"ask-me.txt\\\"}"),
+        teamToolSse("seat_read_ok", "Read", "{\\\"file_path\\\":\\\"README\\\"}"),
+        teamToolSse("seat_write_feature", "Write", "{\\\"file_path\\\":\\\"feature.txt\\\",\\\"content\\\":\\\"feature\\\\n\\\"}"),
+        teamToolSse("seat_handoff", "Write", "{\\\"file_path\\\":\\\"$SEAT/handoff.md\\\",\\\"content\\\":\\\"" ++ handoff_body ++ "\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(state);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.settings = &settings;
+    runtime_config.preview = wire.PREVIEW_TEAMWORK;
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("Write"), sdk.bytesView("Edit"), sdk.bytesView("Bash") };
+    runtime_config.builtin_tools = &tools;
+    runtime_config.builtin_tool_count = tools.len;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |handle| {
+        _ = fixture.api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var ui_probe: UiProbe = .{};
+    var callbacks = eventCallbacks(&ui_probe, acceptEvent);
+    callbacks.on_ui_request = UiProbe.onUiRequest;
+    callbacks.release_response = UiProbe.release;
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(try server.urlOwned(arena));
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.workspace_root = sdk.bytesView(repo);
+    host_config.workspace_home = sdk.bytesView(home);
+    var config_view = sessionCreateConfig(&host_config, "test-model");
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(runtime, &config_view, &callbacks, &session, &diagnostic));
+    defer if (session) |handle| {
+        _ = fixture.api.session().destroy()(handle, &diagnostic);
+    };
+
+    // Deny Read of parent <repo>/README by absolute path (//<abs>) while keeping
+    // the seat's worktree copy of README readable: before #1622, relative
+    // Read("README") in the implementer worktree resolved against parent <repo>
+    // and was falsely denied by this rule.
+    const repo_readme_rule = try std.fmt.allocPrint(arena, "Read(/{s}/README)", .{repo});
+    const deny_rules = [_]wire.BytesViewV1{
+        sdk.bytesView("Read(secret.txt)"),
+        sdk.bytesView(repo_readme_rule),
+    };
+    const ask_rules = [_]wire.BytesViewV1{sdk.bytesView("Read(ask-me.txt)")};
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.deny = &deny_rules;
+    rules.deny_count = deny_rules.len;
+    rules.ask = &ask_rules;
+    rules.ask_count = ask_rules.len;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionRules()(session, &rules, &diagnostic));
+
+    const teamwork = fixture.api.teamwork();
+    const first = try sessionJson(&fixture, teamwork.prepare(), session, "{\"request\":\"[skip-interview] Add feature.txt\"}");
+    if (first.code != wire.STATUS_OK and std.mem.indexOf(u8, first.json, "teamwork_unavailable") != null) return error.SkipZigTest;
+    const prepared = try expectProviderOk(&fixture, first);
+    const run_id = try arena.dupe(u8, prepared.get("run_id").?.string);
+
+    // Mutate additional_dirs after prepare to verify the seat never reads the
+    // parent Session's freed additional_dirs slice.
+    const set_dirs_req = try std.json.Stringify.valueAlloc(arena, .{ .directories = .{extra_dir} }, .{});
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setAdditionalDirectories(), session, set_dirs_req));
+
+    const interview_req = try std.json.Stringify.valueAlloc(arena, .{ .run_id = run_id }, .{});
+    const drafted = try expectProviderOk(&fixture, try sessionJson(&fixture, teamwork.interview(), session, interview_req));
+    try std.testing.expectEqualStrings("drafted", drafted.get("outcome").?.string);
+
+    const start_req = try std.json.Stringify.valueAlloc(arena, .{ .run_id = run_id, .decision = "approve" }, .{});
+    const started = try expectProviderOk(&fixture, try sessionJson(&fixture, teamwork.start(), session, start_req));
+    try std.testing.expectEqualStrings("started", started.get("outcome").?.string);
+
+    const list = fixture.api.jobs().list();
+    const deadline = core.util_time.nowMs() + 30_000;
+    while (true) {
+        const current = (try expectProviderOk(&fixture, try sessionJson(&fixture, list, session, "{}"))).get("teamwork").?.object;
+        if (!current.get("runs").?.array.items[0].object.get("running").?.bool) break;
+        if (core.util_time.nowMs() >= deadline) return error.WorkerStillRunning;
+        sync.sleepMs(20);
+    }
+
+    const handoff_path = try std.fs.path.join(arena, &.{ state, "teamwork", run_id, "seats/implementer-1/handoff.md" });
+    try std.testing.expect(pathExists(handoff_path));
+    try std.testing.expectEqual(@as(usize, 0), ui_probe.calls.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+    // Implementer runs in <state>/teamwork/<run_id>/worktree != <repo>.
+    // Relative rules Read(secret.txt) and Read(ask-me.txt) must resolve against
+    // the seat's worktree cwd, denying both directly by rule without reaching
+    // promptUser ("was denied without asking").
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "secret-hidden") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "denied by permission rule") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "ask-hidden") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "denied by permission rule") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "was denied without asking") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 3), "readme-visible") != null);
+
+    const followup = try runTranscriptTextResult(&fixture, session, 1, "still usable");
+    try std.testing.expectEqual(wire.STOP_END_TURN, followup.stop_reason_code);
+}
+
 const USER_SKILL_CALL_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_user_skill\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_user_skill\",\"name\":\"Skill\",\"input\":{}}}\n\n" ++
