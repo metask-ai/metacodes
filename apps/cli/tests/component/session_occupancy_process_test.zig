@@ -1388,15 +1388,15 @@ test "L2 CLI session_migrate: two OS child processes racing default startup migr
         .argv = &argv,
         .cwd = .{ .path = case.work },
         .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
     });
     var child2 = try std.process.spawn(std.testing.io, .{
         .argv = &argv,
         .cwd = .{ .path = case.work },
         .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
     });
 
     const term1 = try child1.wait(std.testing.io);

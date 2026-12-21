@@ -876,13 +876,17 @@ pub fn resumeSuspended(
 fn openRunControl(app: *app_mod.App, allocator: std.mem.Allocator, dir: []const u8) ?*project_activation.RunControl {
     var report: run_journal.OpenReport = .{};
     var text_buf: [512]u8 = undefined;
-    const control = project_activation.RunControl.init(
+    const control = project_activation.RunControl.initWithOptions(
         allocator,
         dir,
         app.session_id,
-        if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs(),
-        &app.abort,
-        &report,
+        .{
+            .project_root = if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs(),
+            .abandoned_run = .record_abandoned,
+            .abort = &app.abort,
+            .report = &report,
+            .state_root = if (app.stateRoot().len > 0) app.stateRoot() else null,
+        },
     ) catch |err| {
         std.debug.print("error: {s}\n", .{run_journal.describeRefusal(&text_buf, err, &report) orelse @errorName(err)});
         return null;

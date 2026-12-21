@@ -322,7 +322,9 @@ def _rule_target(home: Path, template: Mapping[str, Any]) -> Path:
 
 
 def _find_project_journal(home: Path) -> Path:
-    paths = sorted((home / ".metacodes/projects").glob("*/*/tool-observations.jsonl"))
+    paths: list[Path] = []
+    for rel in (".metask/sessions/projects", ".metacodes/projects"):
+        paths.extend(sorted((home / rel).glob("*/*/tool-observations.jsonl")))
     if len(paths) != 1:
         raise E3Error(f"expected one project-Harness journal, observed {len(paths)}")
     return paths[0]

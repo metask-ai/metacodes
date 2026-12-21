@@ -5300,6 +5300,7 @@ pub const AgentSession = struct {
                 .abandoned_run = self.run_control.abandoned_run,
                 .prompt = prompt,
                 .report = &report,
+                .state_root = if (self.workspace.state_root.len > 0) self.workspace.state_root else null,
             },
         ) catch |err| return self.refuseOnBusyLease(err, &report);
         self.noteAbandonedRun(&report);

@@ -44,6 +44,7 @@ from scripts.eval.project_harness_e3_experiment import (
 from scripts.eval.project_harness_e3_pilot import (
     MAX_TIMEOUT_STREAM_BYTES,
     _bounded_timeout_stream,
+    _find_project_journal,
     _rollout_window,
     _run_one,
 )
@@ -875,6 +876,40 @@ class ProjectHarnessE3RuntimeTest(unittest.TestCase):
                 case["initial_files"]["deploy.yaml"],
                 (workspace / "deploy.yaml").read_text(),
             )
+
+    def test_find_project_journal_accepts_shared_or_legacy_root_and_rejects_zero_or_duplicates(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with self.assertRaises(E3Error):
+                _find_project_journal(home)
+
+            shared = (
+                home
+                / ".metask/sessions/projects"
+                / "0123456789abcdef"
+                / "aaaabbbbccccddddeeee0001"
+                / "tool-observations.jsonl"
+            )
+            shared.parent.mkdir(parents=True, exist_ok=True)
+            shared.write_text("{}\n", encoding="utf-8")
+            self.assertEqual(shared, _find_project_journal(home))
+
+            legacy = (
+                home
+                / ".metacodes/projects"
+                / "0123456789abcdef"
+                / "aaaabbbbccccddddeeee0002"
+                / "tool-observations.jsonl"
+            )
+            legacy.parent.mkdir(parents=True, exist_ok=True)
+            legacy.write_text("{}\n", encoding="utf-8")
+            with self.assertRaises(E3Error):
+                _find_project_journal(home)
+
+            shared.unlink()
+            self.assertEqual(legacy, _find_project_journal(home))
 
 
 if __name__ == "__main__":

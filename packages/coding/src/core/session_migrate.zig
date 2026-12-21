@@ -442,7 +442,7 @@ pub fn migrateSingleSession(
     const dst_dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dst_project_dir, sid.bytes[0..] }, 0);
     defer allocator.free(dst_dir_z);
 
-    if (pfs.exists(dst_dir_z.ptr)) return .already_present;
+    if (pfs.exists(dst_dir_z.ptr) and !try isEmptyDirectory(allocator, dst_dir_z)) return .already_present;
 
     const src_z = try allocator.dupeZ(u8, source_session_dir);
     defer allocator.free(src_z);
@@ -455,14 +455,6 @@ pub fn migrateSingleSession(
         error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => error.UnsafeSource,
     };
 
-    var src_lock = try probeAndHoldSourceLock(allocator, source_session_dir, false);
-    defer src_lock.release();
-    switch (src_lock) {
-        .locked => return error.SessionLocked,
-        .unsafe => return error.UnsafeSource,
-        .no_lock, .unlocked, .held => {},
-    }
-
     var migration_lock = MigrationLock.tryAcquire(allocator, target_sessions_root) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.WouldBlock => error.MigrationLockBusy,
@@ -470,7 +462,21 @@ pub fn migrateSingleSession(
     };
     defer migration_lock.release();
 
-    if (pfs.exists(dst_dir_z.ptr)) return .already_present;
+    if (pfs.exists(dst_dir_z.ptr)) {
+        if (try isEmptyDirectory(allocator, dst_dir_z)) {
+            if (pfs.rmdir(dst_dir_z.ptr) != 0) return .already_present;
+        } else {
+            return .already_present;
+        }
+    }
+
+    var src_lock = try probeAndHoldSourceLock(allocator, source_session_dir, false);
+    defer src_lock.release();
+    switch (src_lock) {
+        .locked => return error.SessionLocked,
+        .unsafe => return error.UnsafeSource,
+        .no_lock, .unlocked, .held => {},
+    }
 
     util_fs.mkdirParents(dst_project_dir) catch return error.TargetUnwritable;
     const staging_z = try makeStagingPathZ(allocator, dst_project_dir, sid.asSlice());
@@ -537,6 +543,14 @@ fn cleanStaleStagingDirs(allocator: std.mem.Allocator, target_sessions_root: []c
                 continue;
             }
             if (SessionId.fromSlice(name) == null) continue;
+            const session_dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ proj_dir, name }, 0);
+            defer allocator.free(session_dir_z);
+            if (try isEmptyDirectory(allocator, session_dir_z)) {
+                if (pfs.rmdir(session_dir_z.ptr) == 0) {
+                    cleaned += 1;
+                    continue;
+                }
+            }
             const blobs_dir = try std.fmt.allocPrint(allocator, "{s}/{s}/tool-results/sha256", .{ proj_dir, name });
             defer allocator.free(blobs_dir);
             const blob_entries = try listEntryNames(allocator, blobs_dir);
@@ -1212,6 +1226,14 @@ fn parseBlobHexName(filename: []const u8) ?[]const u8 {
         if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return null;
     }
     return hex;
+}
+
+fn isEmptyDirectory(allocator: std.mem.Allocator, path_z: [:0]const u8) error{OutOfMemory}!bool {
+    const st = pfs.statNoFollow(path_z.ptr) catch return false;
+    if (st.kind != .directory) return false;
+    const entries = try listEntryNames(allocator, path_z);
+    defer freeStringSlice(allocator, entries);
+    return entries.len == 0;
 }
 
 fn isSafeDirComponent(name: []const u8) bool {

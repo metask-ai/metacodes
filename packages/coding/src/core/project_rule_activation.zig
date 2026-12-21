@@ -6,6 +6,7 @@
 const std = @import("std");
 const bundle = @import("project_rule_bundle.zig");
 const runtime_gate = @import("project_rule_gate.zig");
+const transcript = @import("transcript.zig");
 const kernel = @import("metacodes-guard").formal.project_harness_runtime;
 const protocol = @import("../tools/project_rule_gate.zig");
 const observation = @import("metacodes-guard").tools.observation;
@@ -30,6 +31,7 @@ test "ordinary product and library roots compile project rules enforced" {
 pub const RunControl = struct {
     allocator: std.mem.Allocator,
     session_dir: []u8,
+    state_root: ?[]u8 = null,
     journal: journal_mod.Journal,
     project_gate: ?*RunGate,
     operational_observation_id: ?[64]u8,
@@ -45,6 +47,7 @@ pub const RunControl = struct {
         prompt: ?@import("metacodes-guard").core.prompt_sections.Manifest = null,
         abort: ?*const @import("metacodes-base").util.abort.AbortSignal = null,
         report: ?*journal_mod.OpenReport = null,
+        state_root: ?[]const u8 = null,
     };
 
     /// A product session: a Run whose process died is closed as abandoned
@@ -79,6 +82,11 @@ pub const RunControl = struct {
         errdefer allocator.destroy(self);
         const owned_session_dir = try allocator.dupe(u8, session_dir);
         errdefer allocator.free(owned_session_dir);
+        const owned_state_root: ?[]u8 = if (options.state_root) |sr|
+            if (sr.len > 0) try allocator.dupe(u8, sr) else null
+        else
+            null;
+        errdefer if (owned_state_root) |sr| allocator.free(sr);
         const journal = try journal_mod.Journal.initWithOptions(session_dir, session_id, .{
             .prompt = options.prompt,
             .abandoned_run = options.abandoned_run,
@@ -87,6 +95,7 @@ pub const RunControl = struct {
         self.* = .{
             .allocator = allocator,
             .session_dir = owned_session_dir,
+            .state_root = owned_state_root,
             .journal = journal,
             .project_gate = null,
             .operational_observation_id = null,
@@ -109,9 +118,10 @@ pub const RunControl = struct {
         abort: ?*const @import("metacodes-base").util.abort.AbortSignal,
     ) !void {
         std.debug.assert(self.project_gate == null);
-        self.project_gate = RunGate.load(
+        self.project_gate = RunGate.loadWithStateRoot(
             self.allocator,
             self.session_dir,
+            self.state_root,
             project_root,
             abort,
             self.journal.sink(),
@@ -198,6 +208,7 @@ pub const RunControl = struct {
         const allocator = self.allocator;
         if (self.project_gate) |gate| gate.deinit();
         self.journal.deinit();
+        if (self.state_root) |sr| allocator.free(sr);
         allocator.free(self.session_dir);
         allocator.destroy(self);
     }
@@ -216,13 +227,19 @@ pub const RunGate = struct {
         abort: ?*const @import("metacodes-base").util.abort.AbortSignal,
         observation_sink: ?@import("metacodes-guard").tools.observation.Sink,
     ) !?*RunGate {
-        const state_root = std.fs.path.dirname(session_dir) orelse return error.InvalidSessionDirectory;
-        const directory = try std.fmt.allocPrint(allocator, "{s}/project-rules", .{state_root});
+        return loadWithStateRoot(allocator, session_dir, null, project_root, abort, observation_sink);
+    }
+
+    pub fn loadWithStateRoot(
+        allocator: std.mem.Allocator,
+        session_dir: []const u8,
+        state_root_opt: ?[]const u8,
+        project_root: []const u8,
+        abort: ?*const @import("metacodes-base").util.abort.AbortSignal,
+        observation_sink: ?@import("metacodes-guard").tools.observation.Sink,
+    ) !?*RunGate {
+        const directory = (try resolveActiveRulesDirectory(allocator, session_dir, state_root_opt, project_root)) orelse return null;
         errdefer allocator.free(directory);
-        if (!bundle.hasActive(directory)) {
-            allocator.free(directory);
-            return null;
-        }
         // A production formal decision without a durable host journal is not
         // an auditable control loop. Direct RuntimeGate construction remains
         // available to focused tests, but the product loader never creates an
@@ -273,6 +290,73 @@ pub const RunGate = struct {
         allocator.destroy(self);
     }
 };
+
+fn resolveActiveRulesDirectory(
+    allocator: std.mem.Allocator,
+    session_dir: []const u8,
+    state_root_opt: ?[]const u8,
+    project_root: []const u8,
+) !?[]u8 {
+    const project_dir = std.fs.path.dirname(session_dir) orelse return error.InvalidSessionDirectory;
+    const beside_session = try std.fmt.allocPrint(allocator, "{s}/project-rules", .{project_dir});
+    if (bundle.hasActive(beside_session)) return beside_session;
+    allocator.free(beside_session);
+
+    const state_root = state_root_opt orelse return null;
+    if (state_root.len == 0 or project_root.len == 0) return null;
+
+    const hashes = try transcript.sessionCwdHashes(allocator, project_root);
+    const canonical_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hashes.canonical[0..] });
+    if (bundle.hasActive(canonical_dir)) return canonical_dir;
+    allocator.free(canonical_dir);
+
+    for (hashes.legacySlice()) |legacy_hash| {
+        const legacy_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, legacy_hash[0..] });
+        if (bundle.hasActive(legacy_dir)) return legacy_dir;
+        allocator.free(legacy_dir);
+    }
+    return null;
+}
+
+test "resolveActiveRulesDirectory falls back to state_root when sessions_root is separate" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+
+    const project_root = try std.fmt.allocPrint(allocator, "{s}/work", .{base});
+    defer allocator.free(project_root);
+    const state_root = try std.fmt.allocPrint(allocator, "{s}/state", .{base});
+    defer allocator.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(allocator, "{s}/sessions", .{base});
+    defer allocator.free(sessions_root);
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234567").?;
+    const session_dir = try transcript.sessionDir(allocator, .{ .path = sessions_root }, project_root, sid);
+    defer allocator.free(session_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+
+    const hash = try transcript.sessionCwdHash(allocator, project_root);
+    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer allocator.free(rules_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(rules_dir);
+    const active_path = try std.fmt.allocPrintSentinel(allocator, "{s}/active.json", .{rules_dir}, 0);
+    defer allocator.free(active_path);
+    const pfs = @import("platform").fs;
+    const fd = pfs.open(active_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(fd >= 0);
+    defer pfs.close(fd);
+    try std.testing.expect(pfs.writeAll(fd, "{}\n"));
+
+    const none_without_state = try resolveActiveRulesDirectory(allocator, session_dir, null, project_root);
+    try std.testing.expect(none_without_state == null);
+
+    const found = (try resolveActiveRulesDirectory(allocator, session_dir, state_root, project_root)).?;
+    defer allocator.free(found);
+    try std.testing.expectEqualStrings(rules_dir, found);
+}
 
 test "production loader keeps an unconfigured project without active pointer unchanged" {
     var tmp = std.testing.tmpDir(.{});

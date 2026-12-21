@@ -852,3 +852,88 @@ test "L2 session_migrate: SessionHost resume enforces SessionLocked as SessionAl
     try std.testing.expectEqualStrings(old_dir, hosted.session.run_journal_root);
     try std.testing.expect(!try pathExists(a, new_dir));
 }
+
+test "L2 session_migrate: next startup cleans SIGKILL-leftover empty target dir and recovers migration while never overwriting non-empty target" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/unsupported-kill");
+    const sid_empty_target = transcript.genSessionId();
+    const sid_nonempty_target = transcript.genSessionId();
+    const sid_single_empty = transcript.genSessionId();
+
+    const old_empty_src = try transcript.sessionDirForHash(a, .{ .path = old_root }, cwd_hash[0..], sid_empty_target);
+    defer a.free(old_empty_src);
+    const meta_empty_src = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":100,\"message_count\":1,\"title_guess\":\"recovered-from-empty\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr_empty_src = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"recovered payload\"}]}\n";
+    try writeFile(a, old_empty_src, "meta.json", meta_empty_src);
+    try writeFile(a, old_empty_src, "transcript.jsonl", tr_empty_src);
+
+    const old_nonempty_src = try transcript.sessionDirForHash(a, .{ .path = old_root }, cwd_hash[0..], sid_nonempty_target);
+    defer a.free(old_nonempty_src);
+    const meta_old_nonempty = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":50,\"message_count\":1,\"title_guess\":\"older-source\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    try writeFile(a, old_nonempty_src, "meta.json", meta_old_nonempty);
+    try writeFile(a, old_nonempty_src, "transcript.jsonl", tr_empty_src);
+
+    const dst_proj = try std.fmt.allocPrint(a, "{s}/projects/{s}", .{ new_root, cwd_hash[0..] });
+    defer a.free(dst_proj);
+    const dst_empty_leftover = try transcript.sessionDirForHash(a, .{ .path = new_root }, cwd_hash[0..], sid_empty_target);
+    defer a.free(dst_empty_leftover);
+    try util_fs.mkdirParents(dst_empty_leftover);
+
+    const stale_staging = try std.fmt.allocPrint(a, "{s}/.migrating-{s}-99999-1", .{ dst_proj, sid_empty_target.asSlice() });
+    defer a.free(stale_staging);
+    try writeFile(a, stale_staging, "meta.json", "stale");
+
+    const dst_nonempty = try transcript.sessionDirForHash(a, .{ .path = new_root }, cwd_hash[0..], sid_nonempty_target);
+    defer a.free(dst_nonempty);
+    const meta_new_nonempty = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":999,\"message_count\":2,\"title_guess\":\"keep-new-nonempty\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    try writeFile(a, dst_nonempty, "meta.json", meta_new_nonempty);
+
+    var report = try session_migrate.migrate(a, old_root, new_root, .{});
+    defer report.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), report.cleaned_stale_staging);
+    try std.testing.expectEqual(@as(usize, 1), report.migrated.len);
+    try std.testing.expectEqualStrings(sid_empty_target.asSlice(), report.migrated[0].session_id);
+    try std.testing.expectEqual(@as(usize, 1), report.skipped_existing);
+    try std.testing.expect(!try pathExists(a, stale_staging));
+
+    const recovered_meta = try readFile(a, dst_empty_leftover, "meta.json");
+    defer a.free(recovered_meta);
+    try std.testing.expectEqualStrings(meta_empty_src, recovered_meta);
+    const recovered_tr = try readFile(a, dst_empty_leftover, "transcript.jsonl");
+    defer a.free(recovered_tr);
+    try std.testing.expectEqualStrings(tr_empty_src, recovered_tr);
+
+    const preserved_nonempty = try readFile(a, dst_nonempty, "meta.json");
+    defer a.free(preserved_nonempty);
+    try std.testing.expectEqualStrings(meta_new_nonempty, preserved_nonempty);
+
+    const old_single_src = try transcript.sessionDirForHash(a, .{ .path = old_root }, cwd_hash[0..], sid_single_empty);
+    defer a.free(old_single_src);
+    try writeFile(a, old_single_src, "meta.json", meta_empty_src);
+    try writeFile(a, old_single_src, "transcript.jsonl", tr_empty_src);
+    const dst_single_empty = try transcript.sessionDirForHash(a, .{ .path = new_root }, cwd_hash[0..], sid_single_empty);
+    defer a.free(dst_single_empty);
+    try util_fs.mkdirParents(dst_single_empty);
+
+    const single_res = try session_migrate.migrateSingleSession(a, old_single_src, new_root, cwd_hash[0..], sid_single_empty);
+    try std.testing.expectEqual(session_migrate.SingleMigrateResult.migrated, single_res);
+    const single_meta = try readFile(a, dst_single_empty, "meta.json");
+    defer a.free(single_meta);
+    try std.testing.expectEqualStrings(meta_empty_src, single_meta);
+
+    const nonempty_res = try session_migrate.migrateSingleSession(a, old_nonempty_src, new_root, cwd_hash[0..], sid_nonempty_target);
+    try std.testing.expectEqual(session_migrate.SingleMigrateResult.already_present, nonempty_res);
+    const preserved_again = try readFile(a, dst_nonempty, "meta.json");
+    defer a.free(preserved_again);
+    try std.testing.expectEqualStrings(meta_new_nonempty, preserved_again);
+}
