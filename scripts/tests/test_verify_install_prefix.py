@@ -87,6 +87,79 @@ def macho_image(symbol_types):
     return header + command + symbols + strings
 
 
+def encode_uleb128(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def macho_export_trie(names: tuple[str, ...]) -> bytes:
+    if not names:
+        return b""
+    nodes: list[bytes] = [encode_uleb128(2) + b"\x00\x00\x00" for _ in names]
+    offsets: list[int] = []
+    root_size = 2 + sum(len(name.encode("ascii")) + 1 + 4 for name in names)
+    while True:
+        pos = root_size
+        offsets = []
+        for node in nodes:
+            offsets.append(pos)
+            pos += len(node)
+        root = bytearray(b"\x00" + bytes([len(names)]))
+        for name, off in zip(names, offsets):
+            root.extend(name.encode("ascii") + b"\x00" + encode_uleb128(off))
+        if len(root) == root_size:
+            return bytes(root) + b"".join(nodes)
+        root_size = len(root)
+
+
+def pe_image(export_names: tuple[bytes, ...] = ()) -> bytes:
+    pe_off = 0x40
+    opt_size = 240
+    sec_off = pe_off + 24 + opt_size
+    raw_ptr = 0x200
+    exp_rva = 0x1000
+    if not export_names:
+        buf = bytearray(raw_ptr)
+        buf[0:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, pe_off)
+        buf[pe_off:pe_off + 4] = b"PE\x00\x00"
+        struct.pack_into("<H", buf, pe_off + 6, 0)
+        struct.pack_into("<H", buf, pe_off + 20, opt_size)
+        struct.pack_into("<H", buf, pe_off + 24, 0x20B)
+        return bytes(buf)
+    names_rva = exp_rva + 40
+    name_data = bytearray()
+    name_rvas = []
+    cursor = names_rva + 4 * len(export_names)
+    for name in export_names:
+        name_rvas.append(cursor)
+        encoded = name + b"\x00"
+        name_data.extend(encoded)
+        cursor += len(encoded)
+    exp_dir = bytearray(40)
+    struct.pack_into("<I", exp_dir, 24, len(export_names))
+    struct.pack_into("<I", exp_dir, 32, names_rva)
+    sec_data = bytes(exp_dir) + b"".join(struct.pack("<I", rva) for rva in name_rvas) + bytes(name_data)
+    buf = bytearray(raw_ptr + len(sec_data))
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, pe_off)
+    buf[pe_off:pe_off + 4] = b"PE\x00\x00"
+    struct.pack_into("<H", buf, pe_off + 6, 1)
+    struct.pack_into("<H", buf, pe_off + 20, opt_size)
+    struct.pack_into("<H", buf, pe_off + 24, 0x20B)
+    struct.pack_into("<II", buf, pe_off + 24 + 112, exp_rva, len(sec_data))
+    struct.pack_into("<IIII", buf, sec_off + 8, len(sec_data), exp_rva, len(sec_data), raw_ptr)
+    buf[raw_ptr:raw_ptr + len(sec_data)] = sec_data
+    return bytes(buf)
+
+
 class VerifyInstallPrefixTest(unittest.TestCase):
     def _make(self, names):
         directory = tempfile.TemporaryDirectory()
@@ -216,6 +289,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
 
     def test_release_prefix_carries_licences_docs_kernels_daemon_and_manifest(self):
         root = self._make(RELEASE_FILES)
+        (root / "bin/metacodes").write_bytes(macho_image((0x0F, 0x01, 0x3C)))
         self.assertEqual(check(root, release=True), [])
         self.assertIn("unexpected: share/licenses/metacodes-LICENSE", check(root))
         self.assertIn("unexpected: libexec/metacodes/metacodes-lean-kernel", check(root))
@@ -231,6 +305,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
 
     def test_a_prefix_with_the_rust_interface_needs_its_notices(self):
         root = self._make(RELEASE_FILES)
+        (root / "bin/metacodes").write_bytes(macho_image((0x0F, 0x01, 0x3C)))
         (root / "bin/metacodes-tui").write_bytes(b"tui")
         self.assertIn("missing: share/licenses/metacodes-tui-NOTICES.md", check(root, release=True))
         (root / "share/licenses/metacodes-tui-NOTICES.md").write_text("notices", encoding="utf-8")
@@ -255,53 +330,78 @@ class VerifyInstallPrefixTest(unittest.TestCase):
             struct.pack_into("<HHH", ehdr, 0x3A, 64, 3, 1)
             return bytes(ehdr) + strtab + sym + sh_null + sh_str + sh_sym
 
-        def make_macho(sym_name: bytes, n_type: int) -> bytes:
+        def make_macho(sym_name: bytes, n_type: int, trie_cmd: int | None = None, trie_bytes: bytes = b"") -> bytes:
             strtab = b"\x00" + sym_name + b"\x00"
             nlist = struct.pack("<IBBHQ", 1, n_type, 1, 0, 0x1000)
-            cmd = struct.pack("<IIIIII", 2, 24, 32 + 24, 1, 32 + 24 + 16, len(strtab))
-            hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
-            return hdr + cmd + nlist + strtab
-
-        def make_pe(export_name: bytes) -> bytes:
-            pe_off = 0x40
-            opt_size = 240
-            sec_off = pe_off + 24 + opt_size
-            raw_ptr = 0x200
-            exp_rva = 0x1000
-            name_rva = exp_rva + 44
-            names_rva = exp_rva + 40
-            exp_dir = bytearray(40)
-            struct.pack_into("<I", exp_dir, 24, 1)
-            struct.pack_into("<I", exp_dir, 32, names_rva)
-            sec_data = bytes(exp_dir) + struct.pack("<I", name_rva) + export_name + b"\x00"
-            buf = bytearray(raw_ptr + len(sec_data))
-            buf[0:2] = b"MZ"
-            struct.pack_into("<I", buf, 0x3C, pe_off)
-            buf[pe_off:pe_off + 4] = b"PE\x00\x00"
-            struct.pack_into("<H", buf, pe_off + 6, 1)
-            struct.pack_into("<H", buf, pe_off + 20, opt_size)
-            struct.pack_into("<H", buf, pe_off + 24, 0x20B)
-            struct.pack_into("<II", buf, pe_off + 24 + 112, exp_rva, len(sec_data))
-            struct.pack_into("<IIII", buf, sec_off + 8, len(sec_data), exp_rva, len(sec_data), raw_ptr)
-            buf[raw_ptr:raw_ptr + len(sec_data)] = sec_data
-            return bytes(buf)
+            cmds = []
+            symtab_size = 24
+            extra_size = 48 if trie_cmd in (0x22, 0x80000022) else (16 if trie_cmd == 0x80000033 else 0)
+            sizeofcmds = symtab_size + extra_size
+            symoff = 32 + sizeofcmds
+            stroff = symoff + len(nlist)
+            trie_off = stroff + len(strtab)
+            cmds.append(struct.pack("<IIIIII", 2, symtab_size, symoff, 1, stroff, len(strtab)))
+            if trie_cmd in (0x22, 0x80000022):
+                cmds.append(struct.pack("<IIIIIIIIIIII", trie_cmd, 48, 0, 0, 0, 0, 0, 0, 0, 0, trie_off, len(trie_bytes)))
+            elif trie_cmd == 0x80000033:
+                cmds.append(struct.pack("<IIII", trie_cmd, 16, trie_off, len(trie_bytes)))
+            hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, len(cmds), sizeofcmds, 0, 0)
+            return hdr + b"".join(cmds) + nlist + strtab + trie_bytes
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "bin").mkdir()
             (root / "bin/metacodes").write_bytes(make_elf(b"metacodes_tui_main", vis=0))
             self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: metacodes_tui_main"])
+            (root / "bin/metacodes").write_bytes(make_elf(b"metask_agentcore_custom", vis=0))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: metask_agentcore_custom"])
+            (root / "bin/metacodes").write_bytes(make_elf(b"rust_eh_personality", vis=0))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: rust_eh_personality"])
             (root / "bin/metacodes").write_bytes(make_elf(b"metacodes_tui_main", vis=2))
             self.assertEqual(check_hidden_symbols(root), [])
             (root / "bin/metacodes").write_bytes(make_macho(b"_metask_agentcore_get_api", 0x0F))
             self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: metask_agentcore_get_api"])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_metask_agentcore_extra", 0x03))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: metask_agentcore_extra"])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_rust_eh_personality", 0x0B))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: rust_eh_personality"])
             (root / "bin/metacodes").write_bytes(make_macho(b"_metask_agentcore_get_api", 0x1F))
             self.assertEqual(check_hidden_symbols(root), [])
-            (root / "bin/metacodes").unlink()
-            (root / "bin/metacodes.exe").write_bytes(make_pe(b"metask_agentcore_get_api"))
-            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes.exe: metask_agentcore_get_api"])
-            (root / "bin/metacodes.exe").write_bytes(make_pe(b"other_sym"))
+            leaked_trie = macho_export_trie(("_metacodes_tui_main", "_rust_eh_personality", "_metask_agentcore_foo", "_main"))
+            (root / "bin/metacodes").write_bytes(make_macho(b"_metacodes_tui_main", 0x0E, 0x80000022, leaked_trie))
+            self.assertEqual(check_hidden_symbols(root), [
+                "exported private symbol in bin/metacodes: metacodes_tui_main",
+                "exported private symbol in bin/metacodes: metask_agentcore_foo",
+                "exported private symbol in bin/metacodes: rust_eh_personality",
+            ])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_metacodes_tui_main", 0x0E, 0x80000033, leaked_trie))
+            self.assertEqual(check_hidden_symbols(root), [
+                "exported private symbol in bin/metacodes: metacodes_tui_main",
+                "exported private symbol in bin/metacodes: metask_agentcore_foo",
+                "exported private symbol in bin/metacodes: rust_eh_personality",
+            ])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_main", 0x0F, 0x80000033, macho_export_trie(("_main",))))
             self.assertEqual(check_hidden_symbols(root), [])
+            cyclic_trie = b"\x00\x01a\x00\x00"
+            (root / "bin/metacodes").write_bytes(make_macho(b"_main", 0x0F, 0x80000022, cyclic_trie))
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes"])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_main", 0x0F, 0x80000033, b"\x00\x01a"))
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes"])
+            (root / "bin/metacodes").write_bytes(b"NOT_A_BINARY")
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes"])
+            (root / "bin/metacodes").write_bytes(b"\x7fELF\x01\x01\x01" + b"\x00" * 57)
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes"])
+            (root / "bin/metacodes").write_bytes(b"\x7fELF\x02\x02\x01" + b"\x00" * 57)
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes"])
+            (root / "bin/metacodes").unlink()
+            (root / "bin/metacodes.exe").write_bytes(pe_image((b"metask_agentcore_get_api",)))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes.exe: metask_agentcore_get_api"])
+            (root / "bin/metacodes.exe").write_bytes(pe_image((b"_metask_agentcore_other",)))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes.exe: metask_agentcore_other"])
+            (root / "bin/metacodes.exe").write_bytes(pe_image((b"other_sym",)))
+            self.assertEqual(check_hidden_symbols(root), [])
+            (root / "bin/metacodes.exe").write_bytes(b"MZshort")
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes.exe"])
 
     def test_windows_release_prefix_names_exe_kernels_and_their_sidecars(self):
         renames = {
@@ -317,6 +417,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
                 name = name.replace(f"libexec/metacodes/{stem}", f"libexec/metacodes/{stem}.exe")
             files.append(name)
         root = self._make(files + ["bin/busybox.exe", "share/licenses/busybox-LICENSE"])
+        (root / "bin/metacodes.exe").write_bytes(pe_image())
         self.assertEqual(check(root, release=True), [])
 
     def _kernel_report(self, root, **kernel):

@@ -59,6 +59,11 @@ if [ "$staticlib" -eq 1 ]; then
   esac
   cargo rustc --lib --crate-type=staticlib --release --locked --features kernel --target "$rust_target" --target-dir "$work/target"
   cp "$work/target/$rust_target/release/$lib_name" "$out/$lib_name"
+  case "$rust_target" in
+    *-apple-darwin | *-linux-*)
+      python3 "$crate/scripts/hide_archive_symbols.py" "$out/$lib_name" metacodes_tui_main rust_eh_personality
+      ;;
+  esac
   python3 "$crate/scripts/notices.py" --target "$rust_target" "$out/metacodes-tui-NOTICES.md"
   exit 0
 fi

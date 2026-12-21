@@ -234,16 +234,6 @@ fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, tar
         strip_cmd.addArtifactArg(exe);
         const stripped = strip_cmd.addOutputFileArg(name);
         break :blk .{ .step = &b.addInstallBinFile(stripped, exe.out_filename).step, .debug_file = debug_file };
-    } else if (cli and tui_lib != null and target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) blk: {
-        const unexport_files = b.addWriteFiles();
-        const unexport_list = unexport_files.add("unexport.txt", "_metacodes_tui_main\n_rust_eh_personality\n");
-        const nmedit = b.addSystemCommand(&.{ "nmedit", "-R" });
-        nmedit.addFileArg(unexport_list);
-        nmedit.addArg("-o");
-        const hidden_exe = nmedit.addOutputFileArg(name);
-        nmedit.addArtifactArg(exe);
-        const install_hidden = b.addInstallBinFile(hidden_exe, exe.out_filename);
-        break :blk .{ .step = &install_hidden.step, .debug_file = null };
     } else .{ .step = &b.addInstallArtifact(exe, .{}).step, .debug_file = null };
     const stripped = if (release_symbols)
         target.result.os.tag == .linux
@@ -1518,7 +1508,7 @@ pub fn build(b: *std.Build) void {
     const project_harness_shadow_mod = b.createModule(.{
         .root_source_file = b.path("apps/metacodes/main.zig"),
         .target = target,
-        .optimize = .ReleaseSmall,
+        .optimize = .ReleaseSafe,
         .link_libc = true,
     });
     addLauncher(b, project_harness_shadow_mod, build_info, true);

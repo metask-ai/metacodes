@@ -1087,4 +1087,15 @@ test "a unit that carries the Rust interface lists it and its notices" {
     try testing.expectEqual(MAX_EXPECTED_FILES - 1, embedded.len);
     try testing.expect(indexOfPath(embedded, "bin/metacodes-tui") == null);
     try testing.expect(indexOfPath(embedded, tui_notices_path) != null);
+    try testing.expectError(error.UnexpectedFile, validateFiles(&files, embedded));
+    try testing.expectError(error.MissingFile, validateFiles(&linux_files, embedded));
+    var embedded_files: [linux_files.len + 1]FileEntry = undefined;
+    for (linux_files, 0..) |file, index| embedded_files[index] = file;
+    embedded_files[linux_files.len] = .{ .path = tui_notices_path, .sha256 = linux_files[0].sha256 };
+    std.mem.sort(FileEntry, &embedded_files, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+    try validateFiles(&embedded_files, embedded);
 }
