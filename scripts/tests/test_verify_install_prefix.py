@@ -1,5 +1,7 @@
 """The default install carries the CLI, filesystem helper and pinned tools;
 `verify_install_prefix.py` checks the complete prefix in CI."""
+from __future__ import annotations
+
 import json
 import struct
 import tempfile
