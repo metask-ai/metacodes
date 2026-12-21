@@ -452,6 +452,7 @@ fn the_sessions_root_prefers_the_flag_then_the_environment_then_none() {
             Err(SessionsRootError::NotAbsolute)
         );
     }
+    assert_eq!(resolve(None, some(""), None), Ok(None));
     assert_eq!(resolve(None, some(""), some("")), Ok(None));
     assert_eq!(resolve(None, None, None), Ok(None));
     assert_eq!(

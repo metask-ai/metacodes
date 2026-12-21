@@ -593,15 +593,24 @@ fn protectedTarget(ctx: *const Context, tool_name: []const u8, args: []const u8)
 pub fn isProtectedSessionTarget(gpa: std.mem.Allocator, sessions_root_abs: []const u8, path: []const u8) bool {
     if (sessions_root_abs.len == 0 or path.len == 0) return false;
     if (settings_mod.isProtectedSessionPath(sessions_root_abs, path)) return true;
-    const root_phys = rule_spec.physicalTarget(gpa, sessions_root_abs) catch return false;
+    const root_phys = rule_spec.physicalTarget(gpa, sessions_root_abs) catch return true;
     defer if (root_phys == .resolved) gpa.free(root_phys.resolved);
-    const root_resolved = if (root_phys == .resolved) root_phys.resolved else sessions_root_abs;
+    const root_resolved = switch (root_phys) {
+        .resolved => |resolved| resolved,
+        .unresolved => sessions_root_abs,
+        .dangling_link => return true,
+    };
     if (settings_mod.isProtectedSessionPath(root_resolved, path)) return true;
-    const target_phys = rule_spec.physicalTarget(gpa, path) catch return false;
-    if (target_phys != .resolved) return false;
-    defer gpa.free(target_phys.resolved);
-    return settings_mod.isProtectedSessionPath(sessions_root_abs, target_phys.resolved) or
-        settings_mod.isProtectedSessionPath(root_resolved, target_phys.resolved);
+    const target_phys = rule_spec.physicalTarget(gpa, path) catch return true;
+    return switch (target_phys) {
+        .resolved => |resolved| blk: {
+            defer gpa.free(resolved);
+            break :blk settings_mod.isProtectedSessionPath(sessions_root_abs, resolved) or
+                settings_mod.isProtectedSessionPath(root_resolved, resolved);
+        },
+        .dangling_link => true,
+        .unresolved => false,
+    };
 }
 
 fn isProtectedSessionWrite(ctx: *const Context, tool_name: []const u8, args: []const u8) bool {
@@ -1627,4 +1636,59 @@ test "Write, Edit, and NotebookEdit to session metadata or lock are denied in ev
         .path_check_allocator = a,
     };
     try std.testing.expectEqual(Decision.allow, check(&bypass, "Write", ordinary_json));
+}
+
+test "isProtectedSessionTarget fails closed on OOM and active_skill cannot bypass dangling symlink session write protection" {
+    const a = std.testing.allocator;
+    var fail_root = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expect(isProtectedSessionTarget(fail_root.allocator(), "/shared/sessions", "/work/ordinary.txt"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "sessions/projects/abcd/0001");
+    try tmp.dir.createDirPath(std.testing.io, "work");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const sessions = try std.fs.path.join(a, &.{ root, "sessions" });
+    defer a.free(sessions);
+    const ordinary = try std.fs.path.join(a, &.{ root, "work", "ordinary.txt" });
+    defer a.free(ordinary);
+
+    var fail_target = std.testing.FailingAllocator.init(a, .{ .fail_index = 2 });
+    try std.testing.expect(isProtectedSessionTarget(fail_target.allocator(), sessions, ordinary));
+
+    const future_meta = try std.fs.path.join(a, &.{ sessions, "projects", "abcd", "0001", "meta.json" });
+    defer a.free(future_meta);
+    try @import("metacodes-base").platform.test_support.symlinkOrSkip(tmp.dir, std.testing.io, future_meta, "work/dangling-meta.json", .{});
+    const dangling_link = try std.fs.path.join(a, &.{ root, "work", "dangling-meta.json" });
+    defer a.free(dangling_link);
+
+    try std.testing.expect(isProtectedSessionTarget(a, sessions, dangling_link));
+
+    const PolicyFrame = @import("../skills/runtime/policy_frame.zig").PolicyFrame;
+    const skill_tools = [_][]const u8{ "Write", "Edit", "NotebookEdit" };
+    const frame_root = try PolicyFrame.createRoot(a, &skill_tools, .unrestricted, .default, .{ .alloc = a });
+    defer frame_root.release();
+    const frame_child = try PolicyFrame.derive(frame_root, &.{ "Write", "Edit", "NotebookEdit" }, &.{});
+    defer frame_child.release();
+    const active_skill = @import("../skills/active.zig").ActiveSkillState.borrowFromPolicyFrame("writer", frame_child);
+
+    const write_json = try jsonPathObject(a, "file_path", dangling_link, "\"content\":\"x\"");
+    defer a.free(write_json);
+    const edit_json = try jsonPathObject(a, "file_path", dangling_link, "\"old_string\":\"a\",\"new_string\":\"b\"");
+    defer a.free(edit_json);
+    const notebook_json = try jsonPathObject(a, "notebook_path", dangling_link, "\"new_source\":\"x\",\"edit_mode\":\"insert\"");
+    defer a.free(notebook_json);
+
+    for ([_]Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
+        const ctx = Context{
+            .mode = mode,
+            .sessions_root_abs = sessions,
+            .active_skill = &active_skill,
+            .path_check_allocator = a,
+        };
+        try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", write_json));
+        try std.testing.expectEqual(Decision.deny, check(&ctx, "Edit", edit_json));
+        try std.testing.expectEqual(Decision.deny, check(&ctx, "NotebookEdit", notebook_json));
+    }
 }

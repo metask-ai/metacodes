@@ -279,20 +279,24 @@ pub fn isProtectedSessionPath(sessions_root: []const u8, path: []const u8) bool 
     const root_kind = sessionPathRootKind(sessions_root);
     const path_kind = sessionPathRootKind(path);
     if (root_kind == .relative or root_kind != path_kind) return false;
-    var root_segs: [64][]const u8 = undefined;
-    var path_segs: [128][]const u8 = undefined;
-    const root_len = collectSegments(sessions_root, &root_segs, root_kind == .drive) orelse return false;
-    const path_len = collectSegments(path, &path_segs, path_kind == .drive) orelse return false;
-    if (root_len == 0 or path_len < root_len + 3) return false;
-    for (root_segs[0..root_len], path_segs[0..root_len], 0..) |expected, got, i| {
+    var sfa = std.heap.stackFallback(4096, std.heap.page_allocator);
+    const alloc = sfa.get();
+    var root_segs = collectSessionSegments(alloc, sessions_root, root_kind) catch return true;
+    defer root_segs.deinit(alloc);
+    var path_segs = collectSessionSegments(alloc, path, path_kind) catch return true;
+    defer path_segs.deinit(alloc);
+    const root_items = root_segs.items;
+    const path_items = path_segs.items;
+    if (root_items.len == 0 or path_items.len < root_items.len + 3) return false;
+    for (root_items, path_items[0..root_items.len], 0..) |expected, got, i| {
         const matches = if (root_kind == .drive and i == 0)
             std.ascii.eqlIgnoreCase(got, expected)
         else
             segmentNames(got, expected);
         if (!matches) return false;
     }
-    if (!segmentNames(path_segs[root_len], "projects")) return false;
-    const leaf = path_segs[path_len - 1];
+    if (!segmentNames(path_items[root_items.len], "projects")) return false;
+    const leaf = path_items[path_items.len - 1];
     return segmentNames(leaf, "meta.json") or segmentNames(leaf, "session.lock");
 }
 
@@ -300,7 +304,7 @@ const SessionPathRootKind = enum { relative, posix, drive, unc };
 
 fn stripSessionVerbatim(path: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, path, "\\\\?\\")) return path;
-    if (path.len >= 8 and std.ascii.eqlIgnoreCase(path[4..8], "UNC\\")) return path[6..];
+    if (path.len >= 8 and std.ascii.eqlIgnoreCase(path[4..8], "UNC\\")) return path[8..];
     return path[4..];
 }
 
@@ -320,22 +324,29 @@ fn sessionPathRootKind(path: []const u8) SessionPathRootKind {
     return .relative;
 }
 
-fn collectSegments(path: []const u8, out: [][]const u8, has_drive: bool) ?usize {
+fn collectSessionSegments(
+    alloc: std.mem.Allocator,
+    path: []const u8,
+    root_kind: SessionPathRootKind,
+) error{OutOfMemory}!std.ArrayList([]const u8) {
     const trimmed = stripSessionVerbatim(path);
-    const min_pop: usize = if (has_drive) 1 else 0;
-    var count: usize = 0;
+    const min_pop: usize = switch (root_kind) {
+        .drive => 1,
+        .unc => 2,
+        .posix, .relative => 0,
+    };
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
     var it = std.mem.tokenizeAny(u8, trimmed, "/\\");
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, ".")) continue;
         if (std.mem.eql(u8, seg, "..")) {
-            if (count > min_pop) count -= 1;
+            if (out.items.len > min_pop) _ = out.pop();
             continue;
         }
-        if (count == out.len) return null;
-        out[count] = seg;
-        count += 1;
+        try out.append(alloc, seg);
     }
-    return count;
+    return out;
 }
 
 fn hasProtectedSegment(path: []const u8, name: []const u8) bool {
@@ -873,6 +884,46 @@ test "isProtectedSessionPath protects meta.json and session.lock under sessions_
     try testing.expect(!isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/meta.json"));
     try testing.expect(!isProtectedSessionPath("/shared/sessions", "/repo/meta.json"));
     try testing.expect(!isProtectedSessionPath("/shared/sessions", "/repo/session.lock"));
+}
+
+test "isProtectedSessionPath handles deep paths over 64/128 segments and clamps UNC .. at server/share" {
+    const a = testing.allocator;
+
+    var deep_root_buf: std.Io.Writer.Allocating = .init(a);
+    defer deep_root_buf.deinit();
+    for (0..70) |_| try deep_root_buf.writer.writeAll("/r");
+    const deep_root = deep_root_buf.written();
+    const deep_root_meta = try std.fmt.allocPrint(a, "{s}/projects/abcd/0001/meta.json", .{deep_root});
+    defer a.free(deep_root_meta);
+    try testing.expect(isProtectedSessionPath(deep_root, deep_root_meta));
+
+    var deep_path_buf: std.Io.Writer.Allocating = .init(a);
+    defer deep_path_buf.deinit();
+    try deep_path_buf.writer.writeAll("/shared/sessions/projects");
+    for (0..140) |_| try deep_path_buf.writer.writeAll("/d");
+    try deep_path_buf.writer.writeAll("/meta.json");
+    try testing.expect(isProtectedSessionPath("/shared/sessions", deep_path_buf.written()));
+
+    var deep_other_buf: std.Io.Writer.Allocating = .init(a);
+    defer deep_other_buf.deinit();
+    try deep_other_buf.writer.writeAll("/work");
+    for (0..140) |_| try deep_other_buf.writer.writeAll("/d");
+    try deep_other_buf.writer.writeAll("/meta.json");
+    try testing.expect(!isProtectedSessionPath("/shared/sessions", deep_other_buf.written()));
+
+    var osc_buf: std.Io.Writer.Allocating = .init(a);
+    defer osc_buf.deinit();
+    try osc_buf.writer.writeAll("/shared/sessions");
+    for (0..75) |_| try osc_buf.writer.writeAll("/tmp/..");
+    try osc_buf.writer.writeAll("/projects/abcd/0001/session.lock");
+    try testing.expect(isProtectedSessionPath("/shared/sessions", osc_buf.written()));
+
+    try testing.expect(isProtectedSessionPath("\\\\server\\share\\sessions", "\\\\server\\share\\sessions\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(isProtectedSessionPath("\\\\?\\UNC\\server\\share\\sessions", "\\\\server\\share\\sessions\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(isProtectedSessionPath("\\\\server\\share", "\\\\server\\share\\..\\..\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(isProtectedSessionPath("//server/share/sessions", "//server/share/a/../../../sessions/projects/abcd/0001/session.lock"));
+    try testing.expect(!isProtectedSessionPath("\\\\other\\share", "\\\\server\\share\\..\\..\\other\\share\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(!isProtectedSessionPath("\\\\server\\share", "\\\\server\\share\\..\\..\\other\\share\\projects\\abcd\\0001\\meta.json"));
 }
 
 test "parseLayer: permissions.allow/ask/deny arrays" {
