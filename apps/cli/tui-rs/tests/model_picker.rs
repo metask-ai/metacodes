@@ -287,11 +287,12 @@ fn the_picker_draws_rows_controls_and_keys() {
     );
     assert_eq!(lines[1], "  Search: ");
     assert_eq!(lines[2], format!("{}{}", " ".repeat(10), "─".repeat(24)));
-    assert_eq!(lines[3], "  metask");
-    assert!(lines[4].starts_with("  >* GLM-5"), "{lines:#?}");
-    assert!(lines[4].ends_with("  200K"), "{lines:#?}");
-    assert_eq!(lines[5], "   *   ├ cn");
-    assert_eq!(lines[6], "       └ global");
+    assert_eq!(lines[3], "");
+    assert_eq!(lines[4], "  metask");
+    assert!(lines[5].starts_with("  >* GLM-5"), "{lines:#?}");
+    assert!(lines[5].ends_with("  200K"), "{lines:#?}");
+    assert_eq!(lines[6], "   *   ├ cn");
+    assert_eq!(lines[7], "       └ global");
     let controls = lines
         .iter()
         .position(|l| l.starts_with("  Effort    ◀"))
@@ -321,17 +322,14 @@ fn the_picker_draws_rows_controls_and_keys() {
     assert_eq!(
         lines.last().unwrap(),
         &format!(
-            "  ↑/↓ navigate · ←/→ effort · enter select · tab scope · esc cancel{}1/6",
+            "  ↑/↓ navigate · enter select · tab scope · esc cancel · ←/→ effort{}1/6",
             " ".repeat(9)
         )
     );
     assert_eq!(lines.last().unwrap().width(), 79);
     let replying = text(&view::model_picker::lines(&p, 80, true));
-    assert_eq!(replying.len(), lines.len() + 1);
-    assert_eq!(
-        replying.last().unwrap(),
-        "  a change takes effect on the next turn"
-    );
+    assert_eq!(replying.len(), lines.len());
+    assert_eq!(replying[3], "  a change takes effect on the next turn");
     for _ in 0..4 {
         p.on_key(Key::Down);
     }
@@ -408,8 +406,42 @@ fn routes_open_only_where_the_site_differs_and_a_site_shows_its_route_in_use() {
         "one route per site, the one in use where there is one"
     );
     let lines = text(&view::model_picker::lines(&p, 80, false));
-    assert_eq!(lines[5], "   *   ├ cn");
-    assert_eq!(lines[6], "       └ global");
+    assert_eq!(lines[6], "   *   ├ cn");
+    assert_eq!(lines[7], "       └ global");
+}
+
+#[test]
+fn ctrl_c_closes_the_picker_and_keeps_the_draft_and_the_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user go\nassistant working\nend\n", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.offer_in_use = Some("o1".into());
+    d.state.offer_in_use = Some("o1".into());
+    d.event(Event::Paste("keep this".into()));
+    d.event(ctrl_o());
+    assert!(d.state.picker.is_some());
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(d.state.picker.is_none(), "Ctrl+C closes the picker");
+    assert_eq!(d.state.draft_text(), "keep this");
+    d.event(Event::Paste("x".into()));
+    assert_eq!(d.state.draft_text(), "keep thisx");
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.event(ctrl_o());
+    assert!(d.state.picker.is_some());
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(d.state.picker.is_none(), "Ctrl+C closes the picker first");
+    assert!(
+        d.state.is_generating(),
+        "Ctrl+C in the picker does not interrupt the reply"
+    );
+    assert_eq!(d.state.draft_text(), "keep thisx");
 }
 
 #[test]
@@ -475,10 +507,13 @@ fn slash_model_opens_the_picker_with_its_argument_as_the_filter() {
         .expect("a refused switch keeps the picker open");
     assert_eq!(
         p.notice.as_deref(),
-        Some("switch failed (NoCredential); the previous route is still active")
+        Some("previous route still active · switch failed: NoCredential")
     );
     let overlay = text(&view::overlay_lines(&d.state, 80).unwrap());
-    assert!(overlay[3].starts_with("  switch failed"), "{overlay:#?}");
+    assert_eq!(
+        overlay[3], "  previous route still active · switch failed: NoCredential",
+        "{overlay:#?}"
+    );
 }
 
 #[test]
@@ -571,7 +606,7 @@ fn a_scrolled_window_keeps_its_provider_heading_on_top() {
     assert_eq!(p.on_key(Key::Enter), Outcome::Redraw);
     p.on_key(Key::End);
     let lines = text(&view::model_picker::lines(&p, 80, false));
-    assert_eq!(lines[3], "  openrouter", "{lines:#?}");
+    assert_eq!(lines[4], "  openrouter", "{lines:#?}");
 }
 
 fn labels_long(p: &Picker) -> Vec<String> {
@@ -1190,6 +1225,18 @@ fn picker_keymap_routes_letters_and_modifiers_and_editing_chords() {
     )));
     assert_eq!(d.state.picker.as_ref().unwrap().filter, "");
 
+    d.event(Event::Paste("ab cd".into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Backspace,
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "ab ");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('w'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "");
+
     d.event(Event::Paste("anthropic/claude-4.6".into()));
     d.event(Event::Key(KeyEvent::new(
         KeyCode::Char('w'),
@@ -1618,7 +1665,7 @@ fn monochrome_and_no_color_render_without_color_dependency() {
                 assert!(screen.contains("Search:"), "{screen}");
                 assert!(
                     screen.contains(
-                        "^/v navigate | </> effort | enter select | tab scope | esc cancel"
+                        "^/v navigate | enter select | tab scope | esc cancel | </> effort"
                     ),
                     "{screen}"
                 );
@@ -1743,7 +1790,7 @@ fn replying_with_active_notice_fits_inside_80x24_without_clipping_footer() {
     assert!(d.state.is_generating());
     d.event(ctrl_o());
     d.state.picker.as_mut().unwrap().notice =
-        Some("switch failed (NoCredential); the previous route is still active".into());
+        Some("previous route still active · switch failed: NoCredential".into());
 
     let overlay = view::overlay_lines(&d.state, 80).unwrap();
     assert!(overlay.len() <= 23, "overlay too tall: {}", overlay.len());
@@ -1761,9 +1808,21 @@ fn replying_with_active_notice_fits_inside_80x24_without_clipping_footer() {
     assert!(screen.contains("↑/↓ navigate"), "{screen}");
     assert!(screen.contains("1/6"), "{screen}");
     assert!(
+        !screen.contains("a change takes effect on the next turn"),
+        "{screen}"
+    );
+
+    d.state.picker.as_mut().unwrap().notice = None;
+    let overlay = view::overlay_lines(&d.state, 80).unwrap();
+    assert!(overlay.len() <= 23, "overlay too tall: {}", overlay.len());
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| view::render(&d.state, f)).unwrap();
+    let screen = format!("{}", term.backend());
+    assert!(
         screen.contains("a change takes effect on the next turn"),
         "{screen}"
     );
+    assert!(screen.contains("1/6"), "{screen}");
 }
 
 fn mouse(kind: MouseEventKind, row: u16) -> Event {
@@ -1880,4 +1939,63 @@ fn the_search_underline_is_clamped_on_a_narrow_terminal() {
         assert_eq!(dashes, (cols as usize - 1).saturating_sub(10).min(24));
         assert!(underline.starts_with(&" ".repeat(10.min(cols as usize - 1))));
     }
+}
+
+fn numbered_catalog(n: usize) -> String {
+    let offers: Vec<String> = (0..n)
+        .map(|i| {
+            offer(
+                &format!("x{i:02}"),
+                "metask",
+                "cn",
+                &format!("model-{i:02}"),
+                &format!("Model {i:02}"),
+                "[]",
+            )
+        })
+        .collect();
+    format!(r#"{{"offers":[{}]}}"#, offers.join(","))
+}
+
+#[test]
+fn picker_home_end_and_up_wrap_reach_both_ends_of_a_long_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(numbered_catalog(24));
+    d.event(Event::Paste("/model".into()));
+    d.event(key(KeyCode::Enter));
+    let at = |d: &Driver, label: &str, place: &str| {
+        let p = d.state.picker.as_ref().expect("picker open");
+        assert_eq!(labels(p)[p.cursor], format!("{label} x1"));
+        let lines = text(&view::overlay_lines(&d.state, 80).unwrap());
+        assert!(
+            lines.last().unwrap().ends_with(&format!(" {place}")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(&format!("  >  {label} "))),
+            "{lines:#?}"
+        );
+        lines
+    };
+    let lines = at(&d, "Model 00", "1/24");
+    assert!(!lines.iter().any(|l| l.contains("Model 23")), "{lines:#?}");
+    d.event(key(KeyCode::End));
+    let lines = at(&d, "Model 23", "24/24");
+    assert!(!lines.iter().any(|l| l.contains("Model 00")), "{lines:#?}");
+    d.event(key(KeyCode::Home));
+    at(&d, "Model 00", "1/24");
+    d.event(key(KeyCode::Up));
+    at(&d, "Model 23", "24/24");
+    d.event(key(KeyCode::Down));
+    at(&d, "Model 00", "1/24");
+    d.event(key(KeyCode::End));
+    d.event(key(KeyCode::Up));
+    at(&d, "Model 22", "23/24");
+    d.event(key(KeyCode::Home));
+    d.event(key(KeyCode::Down));
+    at(&d, "Model 01", "2/24");
+    assert!(d.state.picker.is_some());
 }

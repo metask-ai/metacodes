@@ -9,6 +9,8 @@ mod text_element;
 #[allow(dead_code, clippy::all)]
 mod textarea;
 
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -25,6 +27,7 @@ use paste_burst::CharDecision;
 use paste_burst::EnterDecision;
 use paste_burst::FlushResult;
 use paste_burst::HeldEnter;
+use paste_burst::NewlineAt;
 use paste_burst::PasteBurst;
 use textarea::TextArea;
 use textarea::TextAreaState;
@@ -63,6 +66,8 @@ pub struct Composer {
     textarea: TextArea,
     state: std::cell::Cell<TextAreaState>,
     paste_burst: PasteBurst,
+    paste_root: Option<PathBuf>,
+    folded: Vec<usize>,
     undo: Vec<Snapshot>,
     last_op: LastOp,
     shell: bool,
@@ -81,6 +86,8 @@ impl Composer {
             textarea: TextArea::new(),
             state: std::cell::Cell::new(TextAreaState::default()),
             paste_burst: PasteBurst::default(),
+            paste_root: None,
+            folded: Vec::new(),
             undo: Vec::new(),
             last_op: LastOp::None,
             shell: false,
@@ -198,6 +205,10 @@ impl Composer {
         self.paste_burst.is_active() || self.paste_burst.holds_enter()
     }
 
+    pub fn burst_continues_at(&self, now: Instant) -> bool {
+        self.paste_burst.continues_at(now)
+    }
+
     pub fn flush_delay() -> Duration {
         PasteBurst::recommended_flush_delay()
     }
@@ -236,18 +247,32 @@ impl Composer {
     }
 
     fn insert_paste(&mut self, pasted: String) {
-        let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
-        self.textarea.insert_str(&normalized);
+        self.textarea
+            .insert_str(&paste::with_line_feeds(paste::without_escapes(pasted)));
         self.paste_burst.clear_after_explicit_paste();
+    }
+
+    pub fn fold_large_bursts_into(&mut self, root: Option<&Path>) {
+        if self.paste_root.as_deref() != root {
+            self.paste_root = root.map(Path::to_path_buf);
+        }
+    }
+
+    pub fn take_folded(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.folded)
     }
 
     pub fn flush_paste_burst_if_due(&mut self, now: Instant) -> Flushed {
         if self.paste_burst.held_enter_due(now) {
-            self.paste_burst.drop_held_enter();
-            return match self.release_held_enter() {
-                ComposerAction::Submitted(text) => Flushed::Submitted(text),
-                ComposerAction::None => Flushed::Changed,
-            };
+            match self.paste_burst.settle_held_enter(now) {
+                Some(HeldEnter::Newline) => self.insert_newline(now),
+                _ => {
+                    return match self.release_held_enter() {
+                        ComposerAction::Submitted(text) => Flushed::Submitted(text),
+                        ComposerAction::None => Flushed::Changed,
+                    };
+                }
+            }
         }
         match self.paste_burst.flush_if_due(now) {
             FlushResult::Paste(pasted) => {
@@ -266,7 +291,19 @@ impl Composer {
 
     fn insert_burst(&mut self, pasted: String) {
         let before = self.snapshot();
-        self.insert_paste(pasted);
+        let text = paste::with_line_feeds(paste::without_escapes(pasted));
+        let stored = match &self.paste_root {
+            Some(root) if paste::is_large(&text) => paste::store(root, &text),
+            _ => None,
+        };
+        match stored {
+            Some(placeholder) => {
+                self.folded.extend(paste::placeholder_id(&placeholder));
+                self.textarea.insert_element(&placeholder);
+            }
+            None => self.textarea.insert_str(&text),
+        }
+        self.paste_burst.clear_after_burst_flush();
         self.record(before, false);
     }
 
@@ -294,22 +331,18 @@ impl Composer {
     }
 
     fn insert_newline(&mut self, now: Instant) {
-        if let Some(pending) = self.paste_burst.flush_before_modified_input() {
-            self.insert_burst(pending);
+        if let NewlineAt::Buffer = self.paste_burst.take_newline(now) {
+            return;
         }
-        let _ = self.paste_burst.take_newline(now);
         let before = self.snapshot();
-        if self.backslash_before_cursor() {
-            let cursor = self.textarea.cursor();
-            self.textarea.replace_range(cursor - 1..cursor, "");
-        }
         self.textarea.insert_str("\n");
         self.record(before, false);
     }
 
-    fn backslash_before_cursor(&self) -> bool {
+    fn backslash_ends_cursor_line(&self) -> bool {
         let cursor = self.textarea.cursor();
-        cursor > 0 && self.textarea.text().as_bytes()[cursor - 1] == b'\\'
+        let bytes = self.textarea.text().as_bytes();
+        cursor > 0 && bytes[cursor - 1] == b'\\' && bytes.get(cursor).is_none_or(|&b| b == b'\n')
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> ComposerAction {
@@ -405,7 +438,7 @@ impl Composer {
     }
 
     fn submit_draft(&mut self) -> ComposerAction {
-        if self.backslash_before_cursor() {
+        if self.backslash_ends_cursor_line() {
             let cursor = self.textarea.cursor();
             self.textarea.replace_range(cursor - 1..cursor, "\n");
             return ComposerAction::None;
@@ -423,6 +456,9 @@ impl Composer {
         if !ch.is_ascii() {
             if self.paste_burst.try_append_char_if_active(ch, now) {
                 return true;
+            }
+            if let Some(held) = self.paste_burst.take_pending_first_char() {
+                self.textarea.insert_str(held.encode_utf8(&mut [0; 4]));
             }
             if let Some(decision) = self.paste_burst.on_plain_char_no_hold(now) {
                 match decision {
@@ -502,6 +538,18 @@ fn is_submit_key(key: &KeyEvent) -> bool {
 }
 
 pub fn normalize_key(mut key: KeyEvent) -> KeyEvent {
+    if key.modifiers == KeyModifiers::CONTROL {
+        let plain = match key.code {
+            KeyCode::Char('[') => Some(KeyCode::Esc),
+            KeyCode::Char('i') => Some(KeyCode::Tab),
+            _ => None,
+        };
+        if let Some(code) = plain {
+            key.code = code;
+            key.modifiers = KeyModifiers::NONE;
+            return key;
+        }
+    }
     if let KeyCode::Char(c) = key.code
         && c.is_ascii_uppercase()
         && key

@@ -126,6 +126,7 @@ pub const PermissionTool = struct {
     namespace: PermissionToolNamespace,
     name: []const u8,
     binding: []const u8,
+    server: ?[]const u8 = null,
 };
 
 /// How far a Session answer reaches. `exact_arguments`: the same Tool and the
@@ -144,8 +145,10 @@ pub const PermissionCandidate = struct {
     target: ?[]const u8,
 };
 
-/// Exact Revision 22 Permission callback request. Unlike AskUserQuestion this
-/// is a flat typed object, identified by `type == "permission"`.
+/// Exact Revision 36 Permission callback request. Unlike AskUserQuestion this
+/// is a flat typed object, identified by `type == "permission"`. `reason` is
+/// present only as "credential_to_file" for a call that writes a stored
+/// password out.
 pub const PermissionRequest = struct {
     type: []const u8,
     request_id: []const u8,
@@ -159,6 +162,7 @@ pub const PermissionRequest = struct {
     arguments_json: []const u8,
     responses: []const PermissionChoice,
     candidate: ?PermissionCandidate,
+    reason: ?[]const u8 = null,
 };
 
 /// The response echoes the request and policy generation. Session-scoped
@@ -606,6 +610,13 @@ pub const CoreEvent = union(enum) {
         change: struct { kind: []const u8, seat: ?[]const u8 = null, from: ?[]const u8, to: []const u8 },
         snapshot: TeamworkSnapshot,
     },
+    request_overrides_unsent: RequestOverridesUnsent,
+};
+
+pub const RequestOverridesUnsent = struct {
+    fields: []const []const u8,
+    protocol: []const u8,
+    message: []const u8,
 };
 
 /// A valid, single-tag observation event added after this SDK was shipped.
@@ -912,7 +923,38 @@ pub const SessionDescription = struct {
         /// The latest Run's system prompt; null before the first Run.
         manifest: ?PromptManifest,
     },
+    web_search: ?SessionWebSearch = null,
 };
+
+pub const WebSearchCredential = enum { own, route };
+
+pub const SessionWebSearch = struct {
+    base_url: []const u8,
+    model: ?[]const u8 = null,
+    auth_scheme: ?[]const u8 = null,
+    credential: WebSearchCredential,
+};
+
+pub const WebSearchBackend = struct {
+    base_url: []const u8,
+    model: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    auth_scheme: ?[]const u8 = null,
+};
+
+pub const SetRouteRequest = struct {
+    provider_kind_code: u32,
+    protocol_kind_code: u32 = 0,
+    base_url: ?[]const u8 = null,
+    api_key: []const u8,
+    model: []const u8,
+    auth_scheme: ?[]const u8 = null,
+    web_search: ?WebSearchBackend = null,
+};
+
+pub fn encodeSetRouteRequest(allocator: std.mem.Allocator, request: SetRouteRequest) error{OutOfMemory}![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, request, .{ .emit_null_optional_fields = false }) catch error.OutOfMemory;
+}
 
 pub const SkillRestoreDisposition = enum {
     not_bound,
@@ -1036,6 +1078,8 @@ pub fn decodeCoreEvent(allocator: std.mem.Allocator, encoded: []const u8) Decode
             .model_error => |value| if (value.run_id == 0 or value.message.len == 0 or value.attempts == 0)
                 return error.InvalidPayload,
             .notification => |value| if (value.message.len == 0) return error.InvalidPayload,
+            .request_overrides_unsent => |value| if (value.fields.len == 0 or value.protocol.len == 0 or value.message.len == 0)
+                return error.InvalidPayload,
             else => {},
         }
         return .{ .arena = arena, .value = .{ .known = known } };
@@ -2117,6 +2161,7 @@ test "CoreEvent decoder covers every ABI v1 tag" {
         "{\"prompt_manifest\":{\"sha256\":\"" ++ "a" ** 64 ++ "\",\"sections\":[{\"id\":\"metacodes:identity\",\"order\":-1000,\"origin\":\"host\",\"class\":\"replaceable\",\"sha256\":\"" ++ "b" ** 64 ++ "\"},{\"id\":\"metacodes:safety-policy\",\"order\":-900,\"origin\":\"kernel\",\"class\":\"locked\",\"sha256\":\"" ++ "c" ** 64 ++ "\"}]}}",
         "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"budget_limited\",\"token_budget\":100,\"tokens_used\":120,\"time_used_ms\":5,\"created_at_ms\":1,\"updated_at_ms\":2}}",
         "{\"notification\":{\"message\":\"done\"}}",
+        "{\"request_overrides_unsent\":{\"fields\":[\"temperature\",\"response_format\"],\"protocol\":\"anthropic_messages\",\"message\":\"Not sent on Anthropic Messages: temperature, response_format.\"}}",
         "{\"stream_done\":{}}",
         "{\"teamwork_snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}",
         "{\"teamwork_event\":{\"change\":{\"kind\":\"phase\",\"from\":\"approved\",\"to\":\"implementing\"},\"snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}}",
@@ -2416,6 +2461,7 @@ test "CoreEvent decoder normalizes malformed and invalid inputs" {
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"stream_done\":{},\"future_event\":{}}"));
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"stream_done\":{},\"stream_done\":{}}"));
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"retry_notice\":{\"attempt\":1,\"max\":2}}"));
+    try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"request_overrides_unsent\":{\"fields\":[],\"protocol\":\"anthropic_messages\",\"message\":\"Not sent.\"}}"));
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"retry_notice\":{\"attempt\":-1,\"max\":2,\"delay_ms\":3}}"));
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"retry_notice\":{\"attempt\":1,\"max\":2,\"delay_ms\":18446744073709551616}}"));
     {
@@ -2854,4 +2900,23 @@ test "decoder and encoder normalize allocation failure" {
         error.OutOfMemory,
         encodeSkillArguments(arguments_failing.allocator(), &.{"x"}),
     );
+}
+
+test "#1551 a set_route request writes the web_search backend and leaves out what it does not name" {
+    const a = std.testing.allocator;
+    const encoded = try encodeSetRouteRequest(a, .{
+        .provider_kind_code = 2,
+        .protocol_kind_code = 1,
+        .api_key = "route-key",
+        .model = "route-model",
+        .web_search = .{ .base_url = "https://search.example.com/v1/messages", .api_key = "search-key" },
+    });
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings(
+        "{\"provider_kind_code\":2,\"protocol_kind_code\":1,\"api_key\":\"route-key\",\"model\":\"route-model\",\"web_search\":{\"base_url\":\"https://search.example.com/v1/messages\",\"api_key\":\"search-key\"}}",
+        encoded,
+    );
+    const plain = try encodeSetRouteRequest(a, .{ .provider_kind_code = 1, .api_key = "k", .model = "m" });
+    defer a.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "web_search") == null);
 }

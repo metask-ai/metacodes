@@ -17,7 +17,7 @@ from typing import Optional
 
 ABI_V1 = 1
 ABI_V1_EXTENSIONS = 0x00010001
-ABI_REVISION = 35
+ABI_REVISION = 36
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -152,7 +152,8 @@ TRANSCRIPT_ERRORS = {
 RUN_INPUT_TEXT = 1
 CALLBACK_FLAG_DIAGNOSTIC_EVENTS = 1
 CALLBACK_FLAG_EXTENDED_EVENTS = 2
-CALLBACK_FLAGS_ALL = 3
+CALLBACK_FLAG_BACKGROUND_HOST_TOOLS = 4
+CALLBACK_FLAGS_ALL = 7
 
 EVENT_CONTINUE = 0
 EVENT_FATAL = 1
@@ -207,7 +208,7 @@ class RunContext(ctypes.Structure):
         ("session", ctypes.c_void_p),
         ("run_id", ctypes.c_uint64),
         ("session_id", BytesView),
-        ("reserved", ctypes.c_uint64 * 2),
+        ("job_id", BytesView),
     ]
 
 
@@ -606,7 +607,7 @@ class SessionControlApi(ctypes.Structure):
         ("set_run_policy", SessionJsonRequestFn),
         ("reload_hooks", ctypes.c_void_p),
         ("set_reasoning_effort", ctypes.c_void_p),
-        ("set_route", ctypes.c_void_p),
+        ("set_route", SessionJsonRequestFn),
         ("set_additional_directories", ctypes.c_void_p),
         ("poll_events", SessionPollEventsFn),
         ("append_input", SessionAppendInputFn),
@@ -888,7 +889,11 @@ def load(library: Optional[str] = None) -> Library:
         tried.append(str(path))
     raise FileNotFoundError(
         "AgentCore shared library not found. Install a wheel that bundles it, "
-        "install metacodes with its SDK, or set METACODES_AGENTCORE_LIB. Tried: "
+        "or set METACODES_AGENTCORE_LIB, or METACODES_AGENTCORE_SDK to an AgentCore bundle. "
+        "A metacodes install keeps the SDK under <prefix>/sdk/agentcore only when it is installed with one, "
+        "and an install or update without one removes it: install it again with "
+        "scripts/install.sh --sdk <AgentCore bundle> (or --dev --with-sdk from a checkout), "
+        "or install.ps1 -Sdk <AgentCore bundle> on Windows. Tried: "
         + ", ".join(tried)
     )
 

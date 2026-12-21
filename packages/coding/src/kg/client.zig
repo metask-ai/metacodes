@@ -22,6 +22,7 @@
 const std = @import("std");
 const jev_excerpt = @import("metacodes-jev").excerpt;
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const net = @import("platform").net;
 const time = @import("metacodes-base").util.time;
 const sync = @import("platform").sync;
@@ -460,7 +461,7 @@ pub const KgClient = struct {
             const configured = initDaemonTransport(allocator, io, opts) catch |err| {
                 unconfigured_kind = switch (err) {
                     error.ConfigUnsafe => .config_unsafe,
-                    error.FileNotFound => if (envGet("METACODES_KG_CONFIG") != null) .config_invalid else .unconfigured,
+                    error.FileNotFound => if (platform_paths.envIsSet("METACODES_KG_CONFIG")) .config_invalid else .unconfigured,
                     error.InvalidRemoteConfiguration, error.ConfigInvalid => .config_invalid,
                     else => blk: {
                         log.warn("kg", "daemon configuration probe failed: {s}", .{@errorName(err)});
@@ -821,7 +822,8 @@ pub const KgClient = struct {
             }, .kind = .unconfigured };
         }
 
-        const env_config_path = envGet("METACODES_KG_CONFIG");
+        const env_config_path = try platform_paths.envOwnedZ(allocator, "METACODES_KG_CONFIG");
+        defer if (env_config_path) |owned| allocator.free(owned);
         const file_path = try daemonConfigPath(allocator, opts.state_root);
         defer allocator.free(file_path);
         const file = readDaemonConfig(allocator, file_path) catch |err| {
@@ -846,7 +848,7 @@ pub const KgClient = struct {
     }
 
     fn daemonConfigPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
-        if (envGet("METACODES_KG_CONFIG")) |path| return allocator.dupe(u8, path);
+        if (try platform_paths.envOwned(allocator, "METACODES_KG_CONFIG")) |path| return path;
         return std.fmt.allocPrint(allocator, "{s}/kg/daemon.json", .{state_root});
     }
 
@@ -1327,7 +1329,7 @@ pub const KgClient = struct {
         const rebuilt = initDaemonTransport(self.allocator, io, .{ .state_root = root, .domain = self.domain, .io = io }) catch |err| blk: {
             self.unconfigured_kind = switch (err) {
                 error.ConfigUnsafe => .config_unsafe,
-                error.FileNotFound => if (envGet("METACODES_KG_CONFIG") != null) .config_invalid else .unconfigured,
+                error.FileNotFound => if (platform_paths.envIsSet("METACODES_KG_CONFIG")) .config_invalid else .unconfigured,
                 error.InvalidRemoteConfiguration, error.ConfigInvalid => .config_invalid,
                 else => .unconfigured,
             };
@@ -3759,4 +3761,17 @@ test "parseCliError reads the daemon's prefix, so its refusals are classified" {
     try testing.expectEqualStrings("Unsupported", KgClient.parseCliError("tinykgd: error: Unsupported\n"));
     try testing.expectEqual(KgClient.ErrClass.data, KgClient.classifyCliError(KgClient.parseCliError("tinykgd: error: Unsupported\n")));
     try testing.expectEqualStrings("Timeout", KgClient.parseCliError("tinykgd: error: Timeout"));
+}
+
+test "kg config path: an empty METACODES_KG_CONFIG is unset, the default daemon.json is used" {
+    const paths = @import("platform").paths;
+    paths.setEnv("METACODES_KG_CONFIG", "");
+    defer paths.unsetEnv("METACODES_KG_CONFIG");
+    const default_path = try KgClient.resolveDaemonConfigPath(std.testing.allocator, "/state");
+    defer std.testing.allocator.free(default_path);
+    try std.testing.expectEqualStrings("/state/kg/daemon.json", default_path);
+    paths.setEnv("METACODES_KG_CONFIG", "/custom/daemon.json");
+    const custom = try KgClient.resolveDaemonConfigPath(std.testing.allocator, "/state");
+    defer std.testing.allocator.free(custom);
+    try std.testing.expectEqualStrings("/custom/daemon.json", custom);
 }

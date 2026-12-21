@@ -169,7 +169,8 @@ fn teamwork_arguments_are_a_session_status_a_run_status_or_a_request() {
         ("status run-1", Invocation::RunStatus("run-1")),
         ("status run 1", Invocation::Request("status run 1")),
         ("status\t状态页", Invocation::Request("status\t状态页")),
-        ("status\nrun-1", Invocation::Request("status\nrun-1")),
+        ("status\nrun-1", Invocation::RunStatus("run-1")),
+        ("status\r\n", Invocation::SessionStatus),
         ("statuses run-1", Invocation::Request("statuses run-1")),
         (
             "fix the flaky test",
@@ -404,7 +405,13 @@ fn teamwork_run_prepares_interviews_in_the_background_and_starts_an_edited_task(
 #[test]
 fn teamwork_reject_and_failed_interviews_start_nothing() {
     let (mut d, home) = previewed();
-    let root = home.path().display().to_string();
+    let budget = home
+        .path()
+        .join("teamwork")
+        .join("run-7")
+        .join("budget.jsonl")
+        .display()
+        .to_string();
     d.kernel
         .json
         .insert(Slot::TeamworkInterview, Ok(DRAFTED.into()));
@@ -425,9 +432,7 @@ fn teamwork_reject_and_failed_interviews_start_nothing() {
         last(&d),
         (
             CellKind::CommandResult,
-            format!(
-                "Rejected. Nothing was started. Any interview spend is recorded in {root}/teamwork/run-7/budget.jsonl."
-            )
+            format!("Rejected. Nothing was started. Any interview spend is recorded in {budget}.")
         )
     );
     assert!(overlay(&d).is_empty());
@@ -459,9 +464,7 @@ fn teamwork_reject_and_failed_interviews_start_nothing() {
             last(&d),
             (
                 CellKind::CommandResult,
-                format!(
-                    "{what} Nothing was started. Any interview spend is recorded in {root}/teamwork/run-7/budget.jsonl."
-                )
+                format!("{what} Nothing was started. Any interview spend is recorded in {budget}.")
             )
         );
         assert!(d.state.teamwork.is_none());
@@ -487,7 +490,13 @@ fn teamwork_reject_and_failed_interviews_start_nothing() {
 #[test]
 fn teamwork_ctrl_c_during_the_interview_rejects_the_draft_when_it_returns() {
     let (mut d, home) = previewed();
-    let root = home.path().display().to_string();
+    let budget = home
+        .path()
+        .join("teamwork")
+        .join("run-7")
+        .join("budget.jsonl")
+        .display()
+        .to_string();
     send(&mut d, "/teamwork fix the flaky test");
     key(&mut d, KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(last(&d), (CellKind::ResultWarn, CANCEL_PENDING.into()));
@@ -506,7 +515,7 @@ fn teamwork_ctrl_c_during_the_interview_rejects_the_draft_when_it_returns() {
         (
             CellKind::CommandResult,
             format!(
-                "The interview was cancelled. Nothing was started. Any interview spend is recorded in {root}/teamwork/run-7/budget.jsonl."
+                "The interview was cancelled. Nothing was started. Any interview spend is recorded in {budget}."
             )
         )
     );

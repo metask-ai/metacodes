@@ -38,11 +38,12 @@ These rules apply to the entire repository.
   `std.Thread.spawn`: std's 16 MiB default stack is a 16 MiB commit per thread
   on Windows. Pick the `Stack` class by what the thread runs; outside test
   blocks `zig build test:thread-stack` enforces it.
-- The REPL's SIGWINCH handler has no SA_RESTART either. In `apps/cli/src/repl/`, read
-  keys through `input.readKey` or check `input.retryInterruptedRead` right
-  after a raw read, and write to the terminal through `pfs.writeAll`; a call
-  that cannot see EINTR says `// no EINTR: <reason>` on its line
-  (`zig build test:terminal-io` enforces it).
+- The interrupt and continue handlers have no SA_RESTART either. In
+  `packages/guard/src/permission/prompt.zig`, read the answer through
+  `platform_term.readInput` and check `readInterrupted` right after the read,
+  and write to the terminal through `pfs.writeAll`; a call that cannot see
+  EINTR says `// no EINTR: <reason>` on its line (`zig build test:terminal-io`
+  enforces it).
 - Stop a child process tree through the one shared stop routine in
   `platform.process`, never a new TERM/KILL sequence. It claims the job under
   the registry lock, sends TERM to the whole process group (Job Object on
@@ -52,13 +53,6 @@ These rules apply to the entire repository.
   timer thread, which must exist before the child is spawned; it never depends
   on the model polling for notifications, and expired jobs are stopped in
   parallel, not one grace period after another.
-- The TUI's scrollback has no undo: in `apps/cli/src/repl/`, only the Renderer
-  (`RenderRegion`) erases the screen or writes past the inline region. Erase
-  with ED 0, reset the screen only through `RenderRegion.resetScreen`, climb
-  with relative moves instead of saving the cursor, and send scrollback text
-  through the Renderer; any other direct terminal write is listed with its
-  reason ([doc/TUI_VIEWPORT_OWNERSHIP.md](doc/TUI_VIEWPORT_OWNERSHIP.md);
-  `zig build test:scrollback` enforces it).
 - Session state leaves the machine for a service only where the user named it.
   No built-in destination that is on by default is a non-loopback `http://`
   URL, and the CLI takes no built-in System-One advisor (`jev.BUILTIN_DEFAULT`
@@ -79,10 +73,10 @@ These rules apply to the entire repository.
 - Agents do not write comments, doc comments or docstrings. Let names, types
   and structure carry the meaning, and put the reasoning behind a change in
   its commit message or PR description. The exceptions are what this file or
-  a check requires (`// no EINTR: <reason>`, the stated reason for a listed
-  terminal write), tool directives (`# shellcheck disable=...`, `# noqa`,
-  `# type: ignore`) and shebangs. Leave existing comments alone unless the
-  code they describe changes; then correct or delete them.
+  a check requires (`// no EINTR: <reason>`), tool directives
+  (`# shellcheck disable=...`, `# noqa`, `# type: ignore`) and shebangs. Leave
+  existing comments alone unless the code they describe changes; then correct
+  or delete them.
 - Preserve the kernel boundaries: plugins cannot replace the AgentLoop or bypass
   permission, sandbox, budget, formal verdicts, TinyKG admission, or artifact CAS.
 - Packages depend downward only. `layers.zon` declares the packages from the
@@ -210,7 +204,9 @@ all ([doc/API.md](doc/API.md#preview-features)). When you add a preview feature:
 - Document it in the same change: the feature table in
   [doc/API.md](doc/API.md#preview-features), the feature list in
   [doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md#preview-features), the `--preview`
-  help text in `apps/cli/src/main.zig`, and `CHANGELOG.md`.
+  help text in `apps/cli/src/main.zig`, and a `changelog.d/<pr>.added.md`
+  fragment (plus `sdk/changelog.d/<pr>.<category>.md` when the change affects
+  the AgentCore ABI or Host-visible SDK surface).
 - The AgentCore ABI selects features one bit each: `RuntimeConfigV1.preview`
   has a `METASK_AGENTCORE_PREVIEW_<NAME>` bit per `PreviewFeature`, in enum
   order (`packages/agentcore/abi_v1.zig` fails to compile otherwise). Adding a

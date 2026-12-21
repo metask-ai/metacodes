@@ -2,11 +2,7 @@ const std = @import("std");
 const commands = @import("metacodes-base").app.session_commands;
 const PermissionMode = @import("metacodes-base").util.permission_mode.PermissionMode;
 const ReasoningEffort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
-const model_command = @import("repl/model_command.zig");
-const theme_mod = @import("repl/tui/theme.zig");
-const session_theme = @import("repl/tui/session_theme.zig");
 const session_intent = @import("session_intent.zig");
-const history_commands = @import("repl/history_commands.zig");
 
 pub const CommandOutcome = struct {
     kind: Kind,
@@ -18,7 +14,6 @@ pub const CommandOutcome = struct {
         model_changed,
         mode_changed,
         dirs_changed,
-        theme_changed,
         reasoning_changed,
         compacted,
         /// 非本命令面负责（纯展示命令 / 未知动词）→ caller 自渲染/兜底。
@@ -36,7 +31,6 @@ pub const CommandOutcome = struct {
         mode: PermissionMode,
         compact: commands.CompactResult,
         dir: []const u8, // 新增目录
-        theme: struct { variant: theme_mod.Variant, persisted: bool },
         err_name: []const u8, // 错误名（借 @errorName，静态）
         text: []const u8, // 通用静态串（提示/回显）
     };
@@ -56,7 +50,6 @@ pub const CommandOutcome = struct {
                 std.fmt.bufPrint(buf, "permission mode → {s}", .{@tagName(m)}) catch "mode changed",
             .compact => |c| std.fmt.bufPrint(buf, "compacted {d} messages ({d} → {d} active)", .{ c.dropped, c.before, c.after }) catch "compacted",
             .dir => |d| std.fmt.bufPrint(buf, "added directory: {s}", .{d}) catch "directory added",
-            .theme => |t| std.fmt.bufPrint(buf, "theme → {s}", .{theme_mod.variantName(t.variant)}) catch "theme changed",
             .err_name => |e| std.fmt.bufPrint(buf, "error: {s}", .{e}) catch "error",
             .text => |t| t,
         };
@@ -74,7 +67,7 @@ pub const SessionService = struct {
     /// （setModel 收集候选做 provider 守卫）;driver 线程的临时分配器。
     /// 只处理 **config 轴 mutation**，以及无参 `/mode`（报告当前模式、不改，.noop）；
     /// 纯展示命令 / 未知动词 / 其余缺参的展示子形式 → .unhandled，
-    /// caller 自渲染（如 /model 无参列候选、/theme 无参列变体）。
+    /// caller 自渲染（如 /model 无参列候选）。
     pub fn exec(self: *SessionService, alloc: std.mem.Allocator, verb: []const u8, args: []const u8) CommandOutcome {
         const eql = std.mem.eql;
         if (eql(u8, verb, "model")) {
@@ -97,10 +90,6 @@ pub const SessionService = struct {
         if (eql(u8, verb, "add-dir")) {
             if (args.len == 0) return .{ .kind = .noop, .ok = false, .data = .{ .text = "usage: /add-dir <path>" } };
             return self.addDirectory(args);
-        }
-        if (eql(u8, verb, "theme")) {
-            if (args.len == 0) return .{ .kind = .unhandled, .ok = true }; // 无参=列变体(展示)→caller
-            return self.setTheme(args);
         }
         return .{ .kind = .unhandled, .ok = true };
     }
@@ -131,7 +120,7 @@ pub const SessionService = struct {
     fn modelRefusal(err: commands.ModelError) CommandOutcome {
         const reason = switch (err) {
             error.OutOfMemory => "model catalog unavailable",
-            error.ModelUnavailable => model_command.unavailable_reason,
+            error.ModelUnavailable => "model not available for current provider",
         };
         return .{ .kind = .err, .ok = false, .data = .{ .text = reason } };
     }
@@ -200,17 +189,6 @@ pub const SessionService = struct {
         };
         return .{ .kind = .reasoning_changed, .ok = true, .data = .{ .text = if (effort) |level| level.name() else "default" } };
     }
-
-    pub fn setTheme(self: *SessionService, variant_name: []const u8) CommandOutcome {
-        const variant = theme_mod.parseVariant(variant_name) orelse {
-            return .{ .kind = .err, .ok = false, .data = .{ .text = "unknown theme (try: auto, dark, light, mono)" } };
-        };
-        const persisted = session_theme.set(variant, self.config.state_root(self.config.ctx)) catch |e| {
-            // theme 已切，仅持久化失败 → 仍算 changed，但 ok=false 带错误
-            return .{ .kind = .theme_changed, .ok = false, .data = .{ .err_name = @errorName(e) } };
-        };
-        return .{ .kind = .theme_changed, .ok = true, .data = .{ .theme = .{ .variant = variant, .persisted = persisted } } };
-    }
 };
 
 // ============================================================================
@@ -246,7 +224,7 @@ pub const REVIEW_PROMPT =
 
 pub const INIT_PROMPT =
     \\Please analyze this codebase and create a CLAUDE.md file in the repository root, which will be
-    \\provided to future Claude Code sessions as project memory.
+    \\provided to future metacodes sessions as project memory.
     \\
     \\What to do:
     \\  1) Explore the codebase (use Bash to find files and search code, then Read the relevant lines) to
@@ -259,7 +237,7 @@ pub const INIT_PROMPT =
     \\
     \\     # CLAUDE.md
     \\
-    \\     This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+    \\     This file provides guidance to metacodes when working with code in this repository.
     \\
     \\Keep it concise and high-signal: commands a developer actually runs, the architecture a newcomer needs,
     \\and conventions that are NOT obvious from reading a single file. Do not pad it with restated source code.
@@ -314,8 +292,22 @@ pub const EditArgs = struct {
     }
 };
 
-pub const EDIT_USAGE = history_commands.edit_usage;
-pub const editRefusal = history_commands.editRefusal;
+pub const EDIT_USAGE = "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)";
+
+pub const EditError = error{ MissingEditText, InvalidPosition, PositionOutOfRange, NotUserMessage, PositionCompacted, Busy, Refused, OutOfMemory };
+
+pub fn editRefusal(err: EditError) []const u8 {
+    return switch (err) {
+        error.MissingEditText => EDIT_USAGE,
+        error.InvalidPosition => "edit refused: the message number must be a positive whole number (InvalidPosition)",
+        error.PositionOutOfRange => "edit refused: there is no message at that position (PositionOutOfRange)",
+        error.NotUserMessage => "edit refused: that message is not one you wrote; only your own messages can be edited (NotUserMessage)",
+        error.PositionCompacted => "edit refused: that message was compacted into a summary, so the context before it cannot be reconstructed (PositionCompacted)",
+        error.Busy => "edit refused: the session is busy (Busy)",
+        error.Refused => "edit refused by the session (Refused)",
+        error.OutOfMemory => "edit refused: out of memory (OutOfMemory)",
+    };
+}
 
 pub const service_intent = session_intent;
 
@@ -340,6 +332,14 @@ pub fn configOutcome(svc: *SessionService, alloc: std.mem.Allocator, intent: ses
 // Tests
 // ============================================================================
 const testing = std.testing;
+
+test "INIT_PROMPT names metacodes as the product the CLAUDE.md is written for" {
+    try testing.expect(std.mem.indexOf(u8, INIT_PROMPT, "provided to future metacodes sessions as project memory.\n") != null);
+    try testing.expect(std.mem.indexOf(u8, INIT_PROMPT, "     This file provides guidance to metacodes when working with code in this repository.\n") != null);
+    for ([_][]const u8{ "Claude Code", "claude.ai" }) |other| {
+        try testing.expect(std.mem.indexOf(u8, INIT_PROMPT, other) == null);
+    }
+}
 
 test "SessionService.exec: 未知动词 → unhandled(caller 兜底)" {
     var svc = SessionService.init(undefined);

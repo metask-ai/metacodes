@@ -5,11 +5,12 @@
 //! see — "row N column M shows X", "the scrollback ends with exactly Y", "no
 //! frame was committed twice" — without a pty.
 //!
-//! Port of tests/tty/screen.py, which stays the pty suite's model. The two
-//! must give the same answers: tests/fixtures/vterm/screen_parity.jsonl holds
+//! Port of apps/cli/tui-rs/tests/support/screen.py, which stays the pty
+//! suite's model. The two must give the same answers:
+//! tests/fixtures/vterm/screen_parity.jsonl holds
 //! screen.py's state after a fixed corpus of byte streams (regenerate with
-//! `python tests/tty/vterm_parity.py --write`); vterm_test.zig replays it here
-//! and tests/tty/cases/test_vterm_parity.py checks it is still screen.py's.
+//! `python tests/cli_pty/vterm_parity.py --write`); vterm_test.zig replays it here
+//! and tests/cli_pty/cases/test_vterm_parity.py checks it is still screen.py's.
 //!
 //! Beyond screen.py: the scrollback keeps its cells up to `max_history` lines
 //! (older lines are dropped and counted in `history_dropped`), every cell

@@ -2,6 +2,7 @@ use std::sync::atomic::AtomicBool;
 
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use crossterm::event::MouseEventKind;
@@ -35,6 +36,41 @@ enum Stage {
 pub struct AnswerFilter {
     stage: Stage,
     held: Vec<Event>,
+}
+
+pub const BS: u8 = 0x08;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Erase {
+    Known(u8),
+    Unknown,
+    NoTermios,
+}
+
+impl Erase {
+    pub fn from_tty(saved: Option<u8>, controlling: impl FnOnce() -> Option<u8>) -> Self {
+        match saved.or_else(controlling) {
+            Some(erase) => Erase::Known(erase),
+            None => Erase::Unknown,
+        }
+    }
+
+    fn bs_is_backspace(self) -> bool {
+        matches!(self, Erase::Known(BS) | Erase::Unknown)
+    }
+}
+
+pub fn erase_key(key: KeyEvent, erase: Erase) -> KeyEvent {
+    if key.code != KeyCode::Backspace
+        || !erase.bs_is_backspace()
+        || !key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        return key;
+    }
+    KeyEvent {
+        modifiers: key.modifiers - KeyModifiers::CONTROL,
+        ..key
+    }
 }
 
 fn key_of(ev: &Event) -> Option<(KeyCode, KeyModifiers)> {
@@ -149,6 +185,17 @@ where
         }
         loop {
             if PAUSED.load(Ordering::SeqCst) {
+                if !IDLE.load(Ordering::SeqCst)
+                    && crossterm::event::release_held_escape()
+                    && let Ok(true) = crossterm::event::poll(Duration::ZERO)
+                    && let Ok(ev) = crossterm::event::read()
+                {
+                    for ev in taken(&mut filter, ev) {
+                        if !deliver(Read::Event(ev)) {
+                            return;
+                        }
+                    }
+                }
                 IDLE.store(true, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(5));
                 continue;

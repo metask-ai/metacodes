@@ -741,7 +741,7 @@ class BuildTestThroughputSensorTests(unittest.TestCase):
             'self.assertEqual(versions[0].stdout, versions[1].stdout)\n'
             'class FormalKernelArtifactIdentityReproducibilityTest:\n'
             '    def test_two_isolated_complete_builds_share_identity_and_bind_time_receipts(self):\n'
-            '        results = [run(["scripts/build-formal-kernel.sh"]) for artifact in artifacts]\n'
+            '        results = [run(["scripts/build-lean-kernel.sh"]) for artifact in artifacts]\n'
             '        self.assertEqual(payloads[0], payloads[1])\n'
             '        self.assertEqual(manifests[0], manifests[1])\n'
             '        self.assertEqual(identities[0]["artifact_fingerprint"], identities[1]["artifact_fingerprint"])\n',
@@ -764,9 +764,9 @@ class BuildTestThroughputSensorTests(unittest.TestCase):
             "validate_store_contract(probed, contract)\n",
             encoding="utf-8",
         )
-        (root / "scripts/build-formal-kernel.sh").write_text(
-            'manifest="metacodes-formal-artifact-v4"\n'
-            'receipt="metacodes-formal-build-receipt-v1"\n'
+        (root / "scripts/build-lean-kernel.sh").write_text(
+            'manifest="metacodes-lean-kernel-artifact-v1"\n'
+            'receipt="metacodes-lean-kernel-build-receipt-v1"\n'
             'artifact_manifest_sha256="$manifest_sha256"\n'
             'built_at_utc=$(date -u)\n',
             encoding="utf-8",

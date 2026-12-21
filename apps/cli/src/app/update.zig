@@ -131,6 +131,7 @@ pub const Error = error{
     InvalidVersion,
     InvalidReleaseBase,
     UpdateInProgress,
+    UpdateDirLinked,
     SessionsRunning,
     IgnoreRunningUnsupported,
     ServiceDidNotStop,
@@ -273,8 +274,11 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
     // One update of a prefix at a time. The lock is the OS's, so a crashed
     // run releases it.
     const update_dir = try std.fs.path.join(arena, &.{ prefix, ".update" });
+    try refuseLink(arena, update_dir);
     try std.Io.Dir.cwd().createDirPath(io, update_dir);
-    var lock = std.Io.Dir.cwd().createFile(io, try std.fs.path.join(arena, &.{ update_dir, "lock" }), .{
+    const lock_path = try std.fs.path.join(arena, &.{ update_dir, "lock" });
+    try refuseLink(arena, lock_path);
+    var lock = std.Io.Dir.cwd().createFile(io, lock_path, .{
         .lock = .exclusive,
         .lock_nonblocking = true,
         .truncate = false,
@@ -289,8 +293,56 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
     return runRelease(arena, io, options, measurement, update_dir, self_pid, log);
 }
 
+fn refuseLink(arena: std.mem.Allocator, path: []const u8) !void {
+    const stat = platform.fs.statNoFollow(try arena.dupeZ(u8, path)) catch return;
+    if (stat.kind == .symlink) return error.UpdateDirLinked;
+}
+
 /// Staging of runs that crashed, and (Windows) executables renamed aside by
 /// earlier runs that have exited since.
+const product_executable = @import("metacodes-base").util.product_executable;
+
+fn removeOldExecutables(io: std.Io, bin: []const u8) void {
+    var dir = std.Io.Dir.cwd().openDir(io, bin, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind == .file and product_executable.isOldExecutableName(entry.name))
+            dir.deleteFile(io, entry.name) catch {};
+    }
+}
+
+fn allDigits(slice: []const u8) bool {
+    if (slice.len == 0) return false;
+    for (slice) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
+fn isKernelOldLeftover(name: []const u8) bool {
+    if (!std.mem.endsWith(u8, name, ".old")) return false;
+    const without_old = name[0 .. name.len - ".old".len];
+    const last_dot = std.mem.lastIndexOfScalar(u8, without_old, '.') orelse return false;
+    const last_seg = without_old[last_dot + 1 ..];
+    if (!allDigits(last_seg)) return false;
+    const before_last = without_old[0..last_dot];
+    return std.mem.startsWith(u8, before_last, "metacodes-");
+}
+
+fn removeLibexecOldLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8) void {
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" })) |libexec| {
+        if (cwd.openDir(io, libexec, .{ .iterate = true })) |opened| {
+            var dir = opened;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (entry.kind == .file and isKernelOldLeftover(entry.name))
+                    dir.deleteFile(io, entry.name) catch {};
+            }
+        } else |_| {}
+    } else |_| {}
+}
+
 fn removeLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, update_dir: []const u8) void {
     const cwd = std.Io.Dir.cwd();
     if (cwd.openDir(io, update_dir, .{ .iterate = true })) |opened| {
@@ -302,14 +354,8 @@ fn removeLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, upd
         }
     } else |_| {}
     if (!is_windows) return;
-    const bin = std.fs.path.join(arena, &.{ prefix, "bin" }) catch return;
-    var dir = cwd.openDir(io, bin, .{ .iterate = true }) catch return;
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind == .file and std.mem.startsWith(u8, entry.name, "metacodes.exe.") and std.mem.endsWith(u8, entry.name, ".old"))
-            dir.deleteFile(io, entry.name) catch {}; // still running: next time
-    }
+    if (std.fs.path.join(arena, &.{ prefix, "bin" })) |bin| removeOldExecutables(io, bin) else |_| {}
+    removeLibexecOldLeftovers(arena, io, prefix);
 }
 
 fn stagingDir(arena: std.mem.Allocator, io: std.Io, update_dir: []const u8) ![]const u8 {
@@ -391,7 +437,6 @@ fn runRelease(
     const target_id = if (measurement.manifest) |manifest| (if (manifest.target.id.len > 0) manifest.target.id else hostTargetId()) else hostTargetId();
     const want_sdk = measurement.sdk != null and !options.no_sdk;
     const assets = try release_fetch.selectAssets(arena, sums, plan.tag, target_id, want_sdk);
-    if (assets.sdk_missing) log.detail("release {s} carries no AgentCore SDK for {s}; the installed SDK stays", .{ plan.tag, target_id });
 
     const staging = try stagingDir(arena, io, update_dir);
     defer std.Io.Dir.cwd().deleteTree(io, staging) catch {};
@@ -410,9 +455,16 @@ fn runRelease(
     const exe_name = if (is_windows) "metacodes.exe" else "metacodes";
     const unit_exe = try std.fs.path.join(arena, &.{ unit_root, "bin", exe_name });
     const help = try commandHelp(arena, unit_exe, &.{ "install", "--help" });
+    const drops_sdk = assets.sdk_missing and std.mem.indexOf(u8, help, "--no-sdk") != null;
+    if (assets.sdk_missing) log.detail("release {s} carries no AgentCore SDK for {s}; {s}", .{
+        plan.tag,
+        target_id,
+        if (drops_sdk) "the installed SDK is removed unless something still uses it" else "the installed SDK stays",
+    });
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ unit_exe, "install", "--prefix", prefix, "--upgrade" });
     if (sdk_root) |root| try argv.appendSlice(arena, &.{ "--sdk", root });
+    if (drops_sdk) try argv.append(arena, "--no-sdk");
     if (install.isOlder(plan.tag, first_unrecorded_base_release) and std.mem.indexOf(u8, help, "--release-base") != null)
         try argv.appendSlice(arena, &.{ "--release-base", release_source.cloudbase_release_base });
     const older_than_installed = install.isOlder(plan.tag, installed);
@@ -694,8 +746,22 @@ fn runInstaller(arena: std.mem.Allocator, argv: []const ?[*:0]const u8, log: Log
     if (captured.exit_code != 0) {
         log.w.writeAll(captured.stdout) catch {};
         log.w.writeAll(captured.stderr) catch {};
+    } else {
+        writeInstallerWarnings(log.w, captured.stdout);
+        writeInstallerWarnings(log.w, captured.stderr);
     }
     return captured.exit_code;
+}
+
+fn writeInstallerWarnings(w: *std.Io.Writer, text: []const u8) void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (!std.mem.startsWith(u8, line, "warning: ")) continue;
+        w.writeAll(line) catch return;
+        w.writeByte('\n') catch return;
+    }
+    w.flush() catch {};
 }
 
 fn renameZ(arena: std.mem.Allocator, from: []const u8, to: []const u8) !void {
@@ -717,11 +783,12 @@ fn repinTinyKg(arena: std.mem.Allocator, io: std.Io, options: Options, old: ?ins
     }
     const exe = try std.fs.path.join(arena, &.{ options.prefix, "bin", if (is_windows) "metacodes.exe" else "metacodes" });
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
     const resolved = state_root.resolveFrom(.{
         .flag = options.state_dir,
         .env = envValue(options.environ, state_root.env_variable),
         .exe_path = exe,
-        .home = envValue(options.environ, if (is_windows) "USERPROFILE" else "HOME"),
+        .home = homeValueFor(is_windows, options.environ, &home_buf),
     }, &root_buf) catch return;
     const daemon_config = try std.fmt.allocPrint(arena, "{s}/kg/daemon.json", .{resolved.path});
     std.Io.Dir.cwd().access(io, daemon_config, .{}) catch return; // never provisioned
@@ -777,6 +844,11 @@ fn envValue(environ: ?*const std.process.Environ.Map, name: []const u8) ?[]const
     const map = environ orelse return null;
     const value = map.get(name) orelse return null;
     return if (value.len == 0) null else value;
+}
+
+fn homeValueFor(comptime windows: bool, environ: ?*const std.process.Environ.Map, out: []u8) ?[]const u8 {
+    if (!windows) return envValue(environ, "HOME");
+    return @import("platform").paths.windowsHomeFrom(envValue(environ, "HOME"), envValue(environ, "USERPROFILE"), envValue(environ, "HOMEDRIVE"), envValue(environ, "HOMEPATH"), out);
 }
 
 fn envSet(environ: ?*const std.process.Environ.Map, name: []const u8) bool {
@@ -837,7 +909,7 @@ test "update classify: the service is tinykgd, the process that hosts it and on 
     const prefix = if (is_windows) "C:\\mc" else "/opt/mc";
     const cli = prefix ++ sep ++ "bin" ++ sep ++ "metacodes" ++ ext;
     const daemon = prefix ++ sep ++ "vendor" ++ sep ++ "tinykg" ++ sep ++ "tinykgd" ++ ext;
-    const kernel = prefix ++ sep ++ "libexec" ++ sep ++ "metacodes" ++ sep ++ "metacodes-formal-kernel" ++ ext;
+    const kernel = prefix ++ sep ++ "libexec" ++ sep ++ "metacodes" ++ sep ++ "metacodes-lean-kernel" ++ ext;
     const runner = prefix ++ sep ++ "bin" ++ sep ++ @import("build_info").runner_executable;
     const processes = [_]process_scan.Process{
         .{ .pid = 10, .ppid = 1, .exe = cli }, // kgd
@@ -867,6 +939,18 @@ test "update classify: the service is tinykgd, the process that hosts it and on 
     try testing.expectEqualSlices(Pid, sessions, session_pids[0..classes.sessions.len]);
 }
 
+test "update repin: the home is the shared Windows home rule, and HOME alone elsewhere" {
+    var map = std.process.Environ.Map.init(std.testing.allocator);
+    defer map.deinit();
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    try map.put("USERPROFILE", "C:\\profile\\u");
+    try std.testing.expectEqualStrings("C:\\profile\\u", homeValueFor(true, &map, &out).?);
+    try std.testing.expect(homeValueFor(false, &map, &out) == null);
+    try map.put("HOME", "/c/home/h");
+    try std.testing.expectEqualStrings("C:\\home\\h", homeValueFor(true, &map, &out).?);
+    try std.testing.expectEqualStrings("/c/home/h", homeValueFor(false, &map, &out).?);
+}
+
 test "update hostTargetId" {
     const id = hostTargetId();
     try testing.expect(std.mem.indexOf(u8, id, @tagName(builtin.cpu.arch)) != null);
@@ -874,4 +958,68 @@ test "update hostTargetId" {
 
 test "update: with no --release-base, every install reads CloudBase" {
     try testing.expectEqualStrings(release_source.cloudbase_release_base, (Hooks{}).release_base);
+}
+
+test "update removeLibexecOldLeftovers deletes only metacodes pid-suffixed .old files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const prefix = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try tmp.dir.createDirPath(testing.io, "libexec/metacodes");
+    const removed = [_][]const u8{
+        "libexec/metacodes/metacodes-formal-kernel.exe.1234.old",
+        "libexec/metacodes/metacodes-project-kernel.exe.1234.1.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe.99.old",
+    };
+    const kept = [_][]const u8{
+        "libexec/metacodes/custom.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe.abc.old",
+        "libexec/metacodes/metacodes-lean-kernel.exe",
+    };
+    for (removed) |rel| try tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "old" });
+    for (kept) |rel| try tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "keep" });
+    removeLibexecOldLeftovers(a, testing.io, prefix);
+    for (removed) |rel| try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, rel, .{}));
+    for (kept) |rel| try tmp.dir.access(testing.io, rel, .{});
+}
+
+test "update writeInstallerWarnings forwards only warning lines" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    writeInstallerWarnings(&out.writer, "installed metacodes\nwarning: lean kernel unavailable\r\nordinary line\nwarning: second\n");
+    try testing.expectEqualStrings("warning: lean kernel unavailable\nwarning: second\n", out.written());
+}
+
+test "update removeOldExecutables removes renamed product executables only" {
+    const old_runner = product_executable.names[1] ++ ".exe.22.old";
+    const live_runner = product_executable.names[1] ++ ".exe";
+    try testing.expect(product_executable.isOldExecutableName("metacodes.exe.123.old"));
+    try testing.expect(product_executable.isOldExecutableName(old_runner));
+    try testing.expect(!product_executable.isOldExecutableName("metacodes.exe"));
+    try testing.expect(!product_executable.isOldExecutableName(live_runner));
+    try testing.expect(!product_executable.isOldExecutableName("other.exe.789.old"));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "bin");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/metacodes.exe.11.old", .data = "old" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/" ++ old_runner, .data = "old" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/keep.exe.33.old", .data = "keep" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/metacodes.exe", .data = "live" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const bin = try std.fs.path.join(arena_state.allocator(), &.{ buf[0..len], "bin" });
+
+    removeOldExecutables(testing.io, bin);
+
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "bin/metacodes.exe.11.old", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "bin/" ++ old_runner, .{}));
+    _ = try tmp.dir.statFile(testing.io, "bin/keep.exe.33.old", .{});
+    _ = try tmp.dir.statFile(testing.io, "bin/metacodes.exe", .{});
 }

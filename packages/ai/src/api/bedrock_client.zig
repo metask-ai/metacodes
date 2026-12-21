@@ -31,6 +31,7 @@
 const std = @import("std");
 const http = std.http;
 const sync = @import("platform").sync;
+const name_lookup = @import("platform").name_lookup;
 const connection_gate = @import("connection_gate.zig");
 const ResponseStatus = @import("http_status.zig").ResponseStatus;
 const http_status = @import("http_status.zig");
@@ -95,6 +96,7 @@ pub const BedrockClient = struct {
     declared_dialect: dialect_mod.DialectDeclaration = .{},
     catalog: ?catalog_mod.Catalog = null,
     host_capabilities: image_capability.Declarations = .{},
+    web_search: ?types.WebSearchRoute = null,
     /// Numbers the last head-phase overflow body carried (cleared on the next
     /// accepted response), for the agent loop's context recovery.
     last_context_window_numbers: error_class.ContextWindowNumbers = .{},
@@ -105,7 +107,7 @@ pub const BedrockClient = struct {
             .credential = .{ .fixed = api_key },
             .base_url = base_url orelse DEFAULT_BEDROCK_BASE,
             .model = model,
-            .http_client = http.Client{ .allocator = allocator, .io = io },
+            .http_client = http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) },
             .stream_idle_timeout_ms = client_mod.streamIdleTimeoutMsFromEnv(),
             .stream_body_idle_timeout_ms = client_mod.streamBodyIdleTimeoutMsFromEnv(),
         };
@@ -135,6 +137,7 @@ pub const BedrockClient = struct {
             .setReasoningEffortFn = &pSetReasoningEffort,
             .requestOverridesFn = &pRequestOverrides,
             .setRequestOverridesFn = &pSetRequestOverrides,
+            .unsentOverridesFn = &pUnsentOverrides,
             .supportsFn = &pSupports,
             .supportsForModelFn = &pSupportsForModel,
             .imageInputFn = &pImageInput,
@@ -171,6 +174,27 @@ pub const BedrockClient = struct {
         var o = self.overrides;
         if (o.reasoning_effort == null) o.reasoning_effort = self.reasoning_effort;
         return o;
+    }
+    fn pUnsentOverrides(ctx: *anyopaque, o: request_overrides.RequestOverrides) request_overrides.OverrideFields {
+        const self = cast(ctx);
+        const sampling_kept = if (o.temperature != null or o.top_p != null) self.keepsSampling() else true;
+        return .{
+            .temperature = !sampling_kept,
+            .top_p = !sampling_kept,
+            .prompt_cache_key = true,
+            .parallel_tool_calls = true,
+            .response_format = true,
+        };
+    }
+    fn keepsSampling(self: *const BedrockClient) bool {
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(self.allocator);
+        const effort = self.overrides.reasoning_effort orelse self.reasoning_effort;
+        const plan = bedrock_dialect.serializeAdditionalFields(self.dialectFor(self.model), self.declared_dialect.vendorFor(self.model, self.model), self.model, effort, .{
+            .max_tokens = self.maxTokensFor(self.model),
+            .sampling = true,
+        }, &scratch, self.allocator) catch return true;
+        return plan.sampling;
     }
     fn pSetRequestOverrides(ctx: *anyopaque, o: request_overrides.RequestOverrides) void {
         cast(ctx).overrides = o;
@@ -292,6 +316,7 @@ pub const BedrockClient = struct {
             .image_input => self.dialectFor(model).profileFor(.bedrock, model).supports_image_input,
             .prompt_cache => bedrock_dialect.supportsCachePoints(declared, model),
             .extended_thinking => bedrock_dialect.supportsThinking(declared, model),
+            .web_search => if (self.web_search) |route| route.source == .backend else false,
             else => capability.supports(.bedrock, model, cap),
         };
     }
@@ -315,7 +340,7 @@ pub const BedrockClient = struct {
             return credential_mod.requestError(err);
         };
         defer secure.free(self.allocator, auth.value);
-        req_ptr.* = self.http_client.request(.POST, uri, .{
+        req_ptr.* = http_connection.openRequest(&self.http_client, .POST, uri, .{
             .keep_alive = false,
             .redirect_behavior = no_redirects,
             // The body is read raw (`response.reader`), so ask for it
@@ -328,9 +353,13 @@ pub const BedrockClient = struct {
                 .{ .name = "accept", .value = "application/vnd.amazon.eventstream" },
                 .{ .name = auth.name, .value = auth.value },
             },
-        }) catch |err| {
+        }, abort) catch |raw_err| {
+            if (raw_err == error.Aborted or client_mod.cancelled(abort)) {
+                log.warnId("bedrock", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
+                return error.Aborted;
+            }
             // errdefer destroys req_ptr; req_ptr.* was never initialized.
-            return client_mod.requestSetupFailure("bedrock", rid, err);
+            return client_mod.requestSetupFailure("bedrock", rid, raw_err);
         };
         // Ask the server to keep the connection open; `keep_alive = false`
         // still closes it once the answer is read (#573).
@@ -1249,4 +1278,59 @@ test "BedrockClient setReasoningEffort syncs overrides.reasoning_effort across n
     try testing.expectEqual(@as(?types.ReasoningEffort, null), client.reasoning_effort);
     try testing.expectEqual(@as(?types.ReasoningEffort, null), client.overrides.reasoning_effort);
     try testing.expectEqual(@as(?types.ReasoningEffort, null), prov.requestOverrides().reasoning_effort);
+}
+
+test "BedrockClient: aborting during stalled DNS resolution returns Aborted promptly without retrying or recording model_error" {
+    const platform = @import("platform");
+    const util_time = @import("metacodes-base").util.time;
+    const a = testing.allocator;
+    var stalled = platform.test_support.StalledNameLookup.install();
+    defer stalled.remove();
+
+    var io_rt = platform.signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = BedrockClient.init(a, io_rt.io(), "sk-loopback-test-only", "us.anthropic.claude-sonnet-4-6", "http://stalled.invalid");
+    defer client.deinit();
+
+    var err_capture: model_error.Capture = .{};
+    const err_scope = model_error.Scope.enter(&err_capture);
+    defer err_scope.exit();
+    var abort = AbortSignal.init();
+    const Aborter = struct {
+        stalled: *const platform.test_support.StalledNameLookup,
+        abort: *AbortSignal,
+        io: std.Io,
+        abort_sent_ms: std.atomic.Value(i64) = .init(0),
+        called: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            ctx.stalled.awaitAsked(ctx.io, 1) catch return;
+            ctx.abort_sent_ms.store(util_time.nowMs(), .release);
+            ctx.called.store(true, .release);
+            ctx.abort.abort(.user_interrupt);
+        }
+    };
+    var aborter = Aborter{ .stalled = &stalled, .abort = &abort, .io = io_rt.io() };
+    const thread = try std.Thread.spawn(.{}, Aborter.run, .{&aborter});
+
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+    };
+    try testing.expectError(
+        error.Aborted,
+        client.provider().sendStreamRetry(&msgs, null, null, &abort, null, null, 3, 10, null, ""),
+    );
+    const ended_ms = util_time.nowMs();
+    thread.join();
+    try testing.expect(aborter.called.load(.acquire));
+    try testing.expect(ended_ms - aborter.abort_sent_ms.load(.acquire) < 500);
+    try testing.expectEqual(@as(u32, 1), stalled.asked());
+    try testing.expect(!err_capture.has_failure);
+
+    stalled.release();
+    var waited_ms: u32 = 0;
+    while (name_lookup.inFlight() != 0) : (waited_ms += 5) {
+        if (waited_ms >= 10_000) return error.TestUnexpectedResult;
+        try io_rt.io().sleep(.fromMilliseconds(5), .awake);
+    }
 }

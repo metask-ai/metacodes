@@ -107,14 +107,15 @@ pub const MergedSettings = struct {
 
     /// Whether these settings let anything run in mode `m`.
     /// `disableBypassPermissionsMode` and `disableAutoMode` (any layer) are
-    /// hard constraints; historical aliases are judged by what they mean
+    /// hard constraints, and `disableBypassPermissionsMode` (or a broken
+    /// layer) refuses `auto` too; historical aliases are judged by what they mean
     /// (`bypass` is bypass_permissions). The single rule behind both
     /// `PermissionContext.modeAllowed` (setters refuse such a mode) and
     /// `decision.effectiveMode` (a decision never runs under it).
     pub fn allowsMode(self: *const MergedSettings, m: mode_mod.Mode) bool {
         return switch (mode_mod.canonical(m)) {
             .bypass_permissions => !self.isBypassDisabled(),
-            .auto => !self.isAutoModeDisabled(),
+            .auto => !self.isAutoModeDisabled() and !self.isBypassDisabled(),
             else => true,
         };
     }
@@ -325,28 +326,47 @@ fn openedNameMatches(segment: []const u8, name: []const u8) bool {
     const stream_start = std.mem.indexOfScalar(u8, segment, ':') orelse segment.len;
     const opened = std.mem.trimEnd(u8, segment[0..stream_start], ". ");
     var index: usize = 0;
-    for (name) |expected| {
-        if (index >= opened.len) return false;
-        const folded = foldedByte(opened[index..]);
-        if (folded.byte != std.ascii.toLower(expected)) return false;
+    var matched: usize = 0;
+    while (index < opened.len) {
+        const folded = foldedLetters(opened[index..]);
+        if (folded.ascii.len > name.len - matched) return false;
+        for (folded.ascii, name[matched..][0..folded.ascii.len]) |got, expected| {
+            if (got != std.ascii.toLower(expected)) return false;
+        }
+        matched += folded.ascii.len;
         index += folded.len;
     }
-    return index == opened.len;
+    return matched == name.len;
 }
 
-const FoldedByte = struct { byte: u8, len: usize };
+const FoldedLetters = struct { ascii: []const u8, len: usize };
 
-fn foldedByte(rest: []const u8) FoldedByte {
-    const lookalikes = [_]struct { utf8: []const u8, ascii: u8 }{
-        .{ .utf8 = "\u{130}", .ascii = 'i' },
-        .{ .utf8 = "\u{131}", .ascii = 'i' },
-        .{ .utf8 = "\u{17F}", .ascii = 's' },
-        .{ .utf8 = "\u{212A}", .ascii = 'k' },
+const lowered_bytes: [256]u8 = blk: {
+    var table: [256]u8 = undefined;
+    for (&table, 0..) |*byte, value| byte.* = std.ascii.toLower(@intCast(value));
+    break :blk table;
+};
+
+fn foldedLetters(rest: []const u8) FoldedLetters {
+    const lookalikes = [_]struct { utf8: []const u8, ascii: []const u8 }{
+        .{ .utf8 = "\u{130}", .ascii = "i" },
+        .{ .utf8 = "\u{131}", .ascii = "i" },
+        .{ .utf8 = "\u{17F}", .ascii = "s" },
+        .{ .utf8 = "\u{212A}", .ascii = "k" },
+        .{ .utf8 = "\u{DF}", .ascii = "ss" },
+        .{ .utf8 = "\u{1E9E}", .ascii = "ss" },
+        .{ .utf8 = "\u{FB00}", .ascii = "ff" },
+        .{ .utf8 = "\u{FB01}", .ascii = "fi" },
+        .{ .utf8 = "\u{FB02}", .ascii = "fl" },
+        .{ .utf8 = "\u{FB03}", .ascii = "ffi" },
+        .{ .utf8 = "\u{FB04}", .ascii = "ffl" },
+        .{ .utf8 = "\u{FB05}", .ascii = "st" },
+        .{ .utf8 = "\u{FB06}", .ascii = "st" },
     };
     for (lookalikes) |lookalike| {
-        if (std.mem.startsWith(u8, rest, lookalike.utf8)) return .{ .byte = lookalike.ascii, .len = lookalike.utf8.len };
+        if (std.mem.startsWith(u8, rest, lookalike.utf8)) return .{ .ascii = lookalike.ascii, .len = lookalike.utf8.len };
     }
-    return .{ .byte = std.ascii.toLower(rest[0]), .len = 1 };
+    return .{ .ascii = lowered_bytes[rest[0]..][0..1], .len = 1 };
 }
 
 // ============================================================================
@@ -456,6 +476,7 @@ pub fn brokenLayer(source: Source) Layer {
         .ask = &.{},
         .deny = &.{},
         .disable_bypass_permissions_mode = true,
+        .disable_auto_mode = true,
         .default_mode = .default,
     };
 }
@@ -732,6 +753,27 @@ test "#1558 isProtectedPath folds the non-ASCII letters whose case mapping is AS
     try expectProtected(false, "/proj/.g\u{EF}t/config");
 }
 
+test "isProtectedPath folds the letters a case-insensitive volume reads as several ASCII letters" {
+    for ([_][]const u8{
+        "/home/u/.pro\u{FB01}le",
+        "/home/u/.bash_pro\u{FB01}le",
+        "/home/u/.zpro\u{FB01}le",
+        "/home/u/.\u{DF}h/authorized_keys",
+        "/home/u/.\u{1E9E}H/id_rsa",
+        "/home/u/.kube/con\u{FB01}g",
+        "/home/u/.docker/con\u{FB01}g.json",
+        "/proj/.git/con\u{FB01}g",
+        "/home/u/.\u{17F}\u{17F}h/id_rsa",
+    }) |path| try expectProtected(true, path);
+    for ([_][]const u8{
+        "/home/u/.pro\u{FB02}le",
+        "/home/u/.\u{DF}sh/id_rsa",
+        "/home/u/.kube/con\u{FB01}gs",
+        "/home/u/.pro\u{FB01}",
+        "/proj/\u{FB06}uff",
+    }) |path| try expectProtected(false, path);
+}
+
 test "#1558 isProtectedPath matches a multi-segment entry by the path's trailing segments" {
     for ([_][]const u8{
         ".docker/config.json",
@@ -927,6 +969,52 @@ test "startupMode: disableBypassPermissionsMode in any layer falls back to defau
     defer clamped.deinit();
     try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&clamped));
     try std.testing.expect(!clamped.allowsMode(.bypass_permissions));
+}
+
+test "disableBypassPermissionsMode alone disables auto too; neither disable leaves auto allowed" {
+    const alloc = std.testing.allocator;
+    var disabled = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"auto\",\"disableBypassPermissionsMode\":true}}", .{});
+    defer disabled.deinit();
+    var bypass_off = try testMerged(alloc, &.{.user}, &.{disabled.value});
+    defer bypass_off.deinit();
+    try std.testing.expect(!bypass_off.allowsMode(.auto));
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&bypass_off));
+
+    var plain = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"auto\"}}", .{});
+    defer plain.deinit();
+    var neither = try testMerged(alloc, &.{.user}, &.{plain.value});
+    defer neither.deinit();
+    try std.testing.expect(neither.allowsMode(.auto));
+    try std.testing.expectEqual(mode_mod.Mode.auto, startupMode(&neither));
+}
+
+test "defaultMode full_access and full-access start in bypassPermissions; under disableBypassPermissionsMode neither bypass nor auto" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "{\"permissions\":{\"defaultMode\":\"full_access\"}}", "{\"permissions\":{\"defaultMode\":\"full-access\"}}" }) |src| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, src, .{});
+        defer parsed.deinit();
+        var merged = try testMerged(alloc, &.{.user}, &.{parsed.value});
+        defer merged.deinit();
+        try std.testing.expectEqual(mode_mod.Mode.bypass_permissions, startupMode(&merged));
+    }
+    var off = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"full_access\",\"disableBypassPermissionsMode\":true}}", .{});
+    defer off.deinit();
+    var clamped = try testMerged(alloc, &.{.user}, &.{off.value});
+    defer clamped.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&clamped));
+    try std.testing.expect(!clamped.allowsMode(.bypass_permissions));
+    try std.testing.expect(!clamped.allowsMode(.auto));
+    var spaced = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"full access\"}}", .{});
+    defer spaced.deinit();
+    var display = try testMerged(alloc, &.{.user}, &.{spaced.value});
+    defer display.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&display));
+}
+
+test "brokenLayer turns both bypass and auto off" {
+    const layer = brokenLayer(.user);
+    try std.testing.expect(layer.disable_bypass_permissions_mode);
+    try std.testing.expect(layer.disable_auto_mode);
 }
 
 test "startupMode: a disabled auto mode is not started either" {

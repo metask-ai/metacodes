@@ -10,6 +10,7 @@ const doctor = @import("metacodes-internal").core.doctor;
 const kgd_install = @import("metacodes-internal").kg.kgd.install;
 const kgd_runtime = @import("metacodes-internal").kg.kgd.runtime;
 const version_info = @import("metacodes-internal").version_info;
+const platform_paths = @import("metacodes-internal").platform.paths;
 const build_options = @import("build_info");
 
 const VERSION = @import("metacodes-internal").version.semver;
@@ -20,27 +21,44 @@ const localConfigAllowlist = configuration.localConfigAllowlist;
 const feedback_reproduce = @import("feedback_reproduce.zig");
 const KernelCommand = @import("metacodes-internal").kernel_command.KernelCommand;
 
+pub const Outcome = union(enum) {
+    not_kernel,
+    exit: u8,
+    resume_session: feedback_reproduce.RestoredSession,
+};
+
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, directories: launch.Directories) ?u8 {
+    return switch (runOutcome(init, allocator, directories, false)) {
+        .not_kernel => null,
+        .exit => |code| code,
+        .resume_session => 0,
+    };
+}
+
+pub fn runOutcome(init: std.process.Init, allocator: std.mem.Allocator, directories: launch.Directories, resume_reproduce: bool) Outcome {
     var args = launch.argsIter(init);
     defer args.deinit();
     _ = args.next();
     for (0..directories.consumed) |_| _ = args.next();
-    const cmd = args.next() orelse return null;
-    const command = std.meta.stringToEnum(KernelCommand, cmd) orelse return null;
-    const state_dir = if (command == .doctor) "" else launch.hostStateRoot() catch return 2;
-    const sessions_dir = if (command == .doctor) "" else launch.hostSessionsRoot() catch return 2;
+    const cmd = args.next() orelse return .not_kernel;
+    const command = std.meta.stringToEnum(KernelCommand, cmd) orelse return .not_kernel;
+    const state_dir = if (command == .doctor) "" else launch.hostStateRoot() catch return .{ .exit = 2 };
+    const sessions_dir = if (command == .doctor) "" else launch.hostSessionsRoot() catch return .{ .exit = 2 };
     const explicit_state_dir: ?[]const u8 = if (directories.state_dir != null) state_dir else null;
     const explicit_sessions_dir: ?[]const u8 = if (directories.sessions_dir != null) sessions_dir else null;
     const command_name = @import("metacodes-base").app.invocation.invokedCommand(allocator);
     startup.configureNativeKernel(state_dir);
     return switch (command) {
-        .doctor => runDoctor(&args, allocator, init.io),
-        .feedback => feedback_reproduce.run(&args, allocator, init.io, state_dir, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name),
-        .import => import_cli.run(&args, allocator, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name),
-        .kgd => runKgd(&args, allocator),
-        .kg => runKg(&args, allocator),
-        .sealed => sealed_cli.run(&args, allocator, init.io, state_dir),
-        .ledger => runLedger(&args, allocator, state_dir),
+        .doctor => .{ .exit = runDoctor(&args, allocator, init.io) },
+        .feedback => switch (feedback_reproduce.runWithOutcome(&args, allocator, init.io, state_dir, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name, resume_reproduce)) {
+            .exit => |code| .{ .exit = code },
+            .resume_session => |restored| .{ .resume_session = restored },
+        },
+        .import => .{ .exit = import_cli.run(&args, allocator, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name) },
+        .kgd => .{ .exit = runKgd(&args, allocator) },
+        .kg => .{ .exit = runKg(&args, allocator) },
+        .sealed => .{ .exit = sealed_cli.run(&args, allocator, init.io, state_dir) },
+        .ledger => .{ .exit = runLedger(&args, allocator, state_dir) },
     };
 }
 
@@ -78,7 +96,9 @@ pub fn kgDiagnosis(allocator: std.mem.Allocator, kg: ?*@import("metacodes-intern
     // `config` names what the daemon binding was read from: the explicit
     // METACODES_KG_CONFIG file, the METACODES_KG_* triple ("env"), or the
     // default daemon.json (whether or not it exists yet).
-    const env_config_path: ?[]const u8 = if (std.c.getenv("METACODES_KG_CONFIG")) |p| std.mem.span(p) else null;
+    const env_config_path_owned = try platform_paths.envOwnedZ(allocator, "METACODES_KG_CONFIG");
+    defer if (env_config_path_owned) |p| allocator.free(p);
+    const env_config_path: ?[]const u8 = env_config_path_owned;
     const env_triple = std.c.getenv("METACODES_KG_URL") != null or std.c.getenv("METACODES_KG_API_KEY") != null or
         std.c.getenv("METACODES_KG_EXPECTED_BUILD_ID") != null;
     const default_path: ?[]u8 = if (!is_cli and !env_triple and env_config_path == null and state_root.len > 0)
@@ -273,8 +293,8 @@ fn runDoctor(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io:
         .ripgrep_sha256 = build_options.ripgrep_expected_sha256,
         .tinykg_sha256 = build_options.tinykg_expected_sha256,
         .tinykgd_sha256 = build_options.tinykgd_expected_sha256,
-        .formal_kernel_sha256 = build_options.formal_kernel_expected_sha256,
-        .project_kernel_sha256 = build_options.project_kernel_expected_sha256,
+        .formal_kernel_sha256 = build_options.lean_kernel_expected_sha256,
+        .project_kernel_sha256 = build_options.lean_kernel_expected_sha256,
     }) catch |err| {
         std.debug.print("error: doctor could not resolve the runtime binaries ({s})\n", .{@errorName(err)});
         return 1;
@@ -322,7 +342,7 @@ fn runDoctor(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io:
     else if (human)
         doctor.writeHuman(&out.writer, &report, .{
             .color = std.c.getenv("NO_COLOR") == null and !std.mem.eql(u8, if (std.c.getenv("TERM")) |t| std.mem.span(t) else "", "dumb"),
-            .home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else null,
+            .home = platform_paths.homeDir(),
         })
     else
         doctor.writeText(&out.writer, &report);

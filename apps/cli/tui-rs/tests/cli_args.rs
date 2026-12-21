@@ -9,6 +9,19 @@ use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
 
+fn abs(name: &str) -> String {
+    if cfg!(windows) {
+        format!(r"C:\{name}")
+    } else {
+        format!("/{name}")
+    }
+}
+
+fn with_trailing_separators(path: &str) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    format!("{path}{sep}{sep}")
+}
+
 fn run(args: &[&str]) -> (i32, String, String) {
     let home = tempfile::tempdir().expect("home");
     run_with_home(Some(home.path().as_os_str()), args)
@@ -98,6 +111,22 @@ fn flag_values_are_checked_with_the_zig_wording() {
             vec!["--max-tokens", "-3"],
             "invalid value '-3' for --max-tokens",
         ),
+        (
+            vec!["--openai-protocol"],
+            "missing value for --openai-protocol",
+        ),
+        (
+            vec!["--openai-protocol", "completions"],
+            "invalid value 'completions' for --openai-protocol (chat|chat_completions|responses)",
+        ),
+        (
+            vec!["--auth-precedence"],
+            "missing value for --auth-precedence",
+        ),
+        (
+            vec!["--auth-precedence", "token-first"],
+            "invalid value 'token-first' for --auth-precedence (api-key-first|oauth-first)",
+        ),
     ] {
         let (code, _, err) = run(&args);
         assert_eq!(code, 2, "{args:?}");
@@ -153,6 +182,8 @@ fn help_lists_the_zig_flags() {
         "--temperature",
         "--top-p",
         "--max-tokens",
+        "--openai-protocol",
+        "--auth-precedence",
         "--version",
         "--demo",
     ] {
@@ -257,21 +288,20 @@ fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_ho
             },
         )
     };
+    let (f, e, h) = (abs("f"), abs("e"), abs("h"));
     assert_eq!(
-        resolve(Some("/f//"), some("/e"), some("/h")).map(PathBuf::into_os_string),
-        Ok(std::ffi::OsString::from("/f"))
+        resolve(Some(&with_trailing_separators(&f)), some(&e), some(&h))
+            .map(PathBuf::into_os_string),
+        Ok(std::ffi::OsString::from(&f))
     );
+    assert_eq!(resolve(Some(""), some(&e), some(&h)), Ok(PathBuf::from(&e)));
     assert_eq!(
-        resolve(Some(""), some("/e"), some("/h")),
-        Ok(PathBuf::from("/e"))
-    );
-    assert_eq!(
-        resolve(None, some("relative"), some("/h")),
+        resolve(None, some("relative"), some(&h)),
         Err(StateRootError::NotAbsolute)
     );
     assert_eq!(
-        resolve(None, some(""), some("/h")),
-        Ok(PathBuf::from("/h/.metacodes"))
+        resolve(None, some(""), some(&h)),
+        Ok(Path::new(&h).join(".metacodes"))
     );
     assert_eq!(
         resolve(None, None, some("")),
@@ -286,23 +316,22 @@ fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_ho
     )
     .unwrap();
     assert_eq!(
-        resolve(None, None, some("/h")),
+        resolve(None, None, some(&h)),
         Ok(prefix.path().join("state"))
     );
     assert_eq!(
-        resolve(None, some("/e"), some("/h")),
-        Ok(PathBuf::from("/e")),
+        resolve(None, some(&e), some(&h)),
+        Ok(PathBuf::from(&e)),
         "the environment outranks the install"
     );
+    let shared = Path::new(&abs("shared")).join(".metacodes");
     std::fs::write(
         &manifest,
-        r#"{"schema_version":"metacodes-install-v1","state_root":"/shared/.metacodes"}"#,
+        serde_json::json!({"schema_version": "metacodes-install-v1", "state_root": shared})
+            .to_string(),
     )
     .unwrap();
-    assert_eq!(
-        resolve(None, None, some("/h")),
-        Ok(PathBuf::from("/shared/.metacodes"))
-    );
+    assert_eq!(resolve(None, None, some(&h)), Ok(shared));
     for broken in [
         "not json",
         r#"{"schema_version":"metacodes-install-v2","state_root":"state"}"#,
@@ -311,14 +340,14 @@ fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_ho
     ] {
         std::fs::write(&manifest, broken).unwrap();
         assert_eq!(
-            resolve(None, None, some("/h")),
+            resolve(None, None, some(&h)),
             Err(StateRootError::ManifestInvalid),
             "{broken}"
         );
     }
     std::fs::write(&manifest, vec![b' '; 16 * 1024]).unwrap();
     assert_eq!(
-        resolve(None, None, some("/h")),
+        resolve(None, None, some(&h)),
         Err(StateRootError::ManifestInvalid)
     );
     #[cfg(unix)]
@@ -331,7 +360,7 @@ fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_ho
         .unwrap();
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
         let unreadable = std::fs::File::open(&manifest).is_err();
-        let result = resolve(None, None, some("/h"));
+        let result = resolve(None, None, some(&h));
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
         if unreadable {
             assert_eq!(result, Err(StateRootError::ManifestUnreadable));
@@ -352,17 +381,18 @@ fn the_sessions_root_prefers_the_flag_then_the_environment_then_none() {
     let some = |s: &str| Some(std::ffi::OsString::from(s));
     let resolve = |flag: Option<&str>, env| resolve_sessions_root(flag.map(Path::new), env);
 
+    let (f, e) = (abs("f"), abs("e"));
     assert_eq!(
-        resolve(Some("/f//"), some("/e")),
-        Ok(Some(PathBuf::from("/f")))
+        resolve(Some(&with_trailing_separators(&f)), some(&e)),
+        Ok(Some(PathBuf::from(&f)))
     );
-    assert_eq!(resolve(Some(""), some("/e")), Ok(Some(PathBuf::from("/e"))));
+    assert_eq!(resolve(Some(""), some(&e)), Ok(Some(PathBuf::from(&e))));
     assert_eq!(
         resolve(None, some("relative")),
         Err(SessionsRootError::NotAbsolute)
     );
     assert_eq!(
-        resolve(Some("relative"), some("/e")),
+        resolve(Some("relative"), some(&e)),
         Err(SessionsRootError::NotAbsolute)
     );
     assert_eq!(resolve(None, some("")), Ok(None));
@@ -430,6 +460,38 @@ fn version_prints_the_zig_first_line_and_needs_no_state_root() {
 }
 
 #[test]
+fn the_permission_flag_takes_full_access_and_full_access_with_a_hyphen() {
+    for name in ["full_access", "full-access", "bypassPermissions", "bypass"] {
+        let (code, _, err) = run(&["--permission", name, "--kernel"]);
+        assert_eq!(code, 2, "{name}");
+        assert_eq!(
+            err, "error: unknown flag '--kernel' (use --help to list supported flags)\n",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_permission_flag_does_not_take_the_other_mode_display_names() {
+    for name in [
+        "full access",
+        "fullaccess",
+        "Full_Access",
+        "allow rules only",
+        "accept edits",
+    ] {
+        let (code, _, err) = run(&["--permission", name]);
+        assert_eq!(code, 2, "{name}");
+        assert_eq!(
+            err,
+            format!(
+                "error: invalid permission mode '{name}' (use --help to list supported flags)\n"
+            )
+        );
+    }
+}
+
+#[test]
 fn the_zig_name_for_the_permission_flag_is_accepted() {
     let (code, _, err) = run(&["--permission", "yolo"]);
     assert_eq!(code, 2);
@@ -437,4 +499,40 @@ fn the_zig_name_for_the_permission_flag_is_accepted() {
         err,
         "error: invalid permission mode 'yolo' (use --help to list supported flags)\n"
     );
+}
+
+#[cfg(feature = "kernel")]
+#[test]
+fn an_openai_protocol_on_a_provider_without_an_openai_route_stops_the_start_with_exit_2() {
+    let state = tempfile::tempdir().expect("state");
+    std::fs::write(
+        state.path().join("config.json"),
+        r#"{"custom_providers": {"house-messages": {
+  "display_name": "House messages",
+  "credential_kinds": ["api_key"],
+  "env_aliases": [{"name": "HOUSE_MESSAGES_KEY", "kind": "api_key", "canonical": true}],
+  "channels": [{"id": "anthropic", "base_url": "http://127.0.0.1:9", "protocol": "anthropic_messages"}],
+  "models": [{"request_model_id": "house-model", "display_name": "House model"}]}}}"#,
+    )
+    .expect("config.json");
+    let dir = state.path().display().to_string();
+    let (code, out, err) = run(&[
+        "--state-dir",
+        &dir,
+        "--provider",
+        "house-messages",
+        "--model",
+        "house-model",
+        "--openai-protocol",
+        "chat",
+    ]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert_eq!(
+        err.lines().last(),
+        Some(
+            "error: the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and House messages has none: its route speaks Anthropic Messages. Drop the protocol, or choose a provider with an OpenAI route."
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("built-in interface"), "{err}");
 }

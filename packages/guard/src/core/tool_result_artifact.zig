@@ -746,6 +746,17 @@ pub fn sealFileCopy(allocator: std.mem.Allocator, session_root: []const u8, sour
     const fd = pfs.open(source_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
     if (fd < 0) return error.ArtifactSourceOpenFailed;
     defer _ = pfs.close(fd);
+    return sealFdCopy(allocator, session_root, fd, expected);
+}
+
+pub fn sealFileCopyAt(allocator: std.mem.Allocator, session_root: []const u8, source: pfs.FileRef, expected: FileSnapshot) !SealedSpool {
+    const fd = source.openAt(.{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    if (fd < 0) return error.ArtifactSourceOpenFailed;
+    defer _ = pfs.close(fd);
+    return sealFdCopy(allocator, session_root, fd, expected);
+}
+
+fn sealFdCopy(allocator: std.mem.Allocator, session_root: []const u8, fd: pfs.Fd, expected: FileSnapshot) !SealedSpool {
     try pfs.makeCloseOnExec(fd);
     const before = pfs.fileInfo(fd) catch return error.ArtifactStatFailed;
     if (!safeArtifactInfo(before) or before.size != expected.bytes) return error.ArtifactSourceChanged;
@@ -1086,6 +1097,17 @@ pub fn inspectFile(allocator: std.mem.Allocator, source_path: []const u8) !FileS
     const fd = pfs.open(source_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
     if (fd < 0) return error.ArtifactSourceOpenFailed;
     defer _ = pfs.close(fd);
+    return inspectFd(fd);
+}
+
+pub fn inspectFileAt(source: pfs.FileRef) !FileSnapshot {
+    const fd = source.openAt(.{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    if (fd < 0) return error.ArtifactSourceOpenFailed;
+    defer _ = pfs.close(fd);
+    return inspectFd(fd);
+}
+
+fn inspectFd(fd: pfs.Fd) !FileSnapshot {
     try pfs.makeCloseOnExec(fd);
     const before = pfs.fileInfo(fd) catch return error.ArtifactStatFailed;
     if (!safeArtifactInfo(before)) return error.ArtifactUnsafeFile;
@@ -1105,6 +1127,17 @@ pub fn observeFileBytes(allocator: std.mem.Allocator, source_path: []const u8) !
     const fd = pfs.open(source_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
     if (fd < 0) return error.ArtifactSourceOpenFailed;
     defer _ = pfs.close(fd);
+    return observeFd(fd);
+}
+
+pub fn observeFileBytesAt(source: pfs.FileRef) !u64 {
+    const fd = source.openAt(.{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    if (fd < 0) return error.ArtifactSourceOpenFailed;
+    defer _ = pfs.close(fd);
+    return observeFd(fd);
+}
+
+fn observeFd(fd: pfs.Fd) !u64 {
     try pfs.makeCloseOnExec(fd);
     const info = pfs.fileInfo(fd) catch return error.ArtifactStatFailed;
     if (!safeArtifactInfo(info)) return error.ArtifactUnsafeFile;

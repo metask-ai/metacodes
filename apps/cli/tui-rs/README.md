@@ -10,8 +10,7 @@ through its C ABI; without it, it only runs against a scripted fake kernel.
 
 | Module | Role |
 |---|---|
-| `src/main.rs` | Argument parsing, the hand-back to the built-in interface, and the start of a `RealKernel` (feature `kernel`) or `FakeKernel` |
-| `src/zig_interface.rs` | Hand-back to the `metacodes` beside the TUI: the command, its environment and the notes it prints |
+| `src/main.rs` | Argument parsing, the refusals of what it does not take, and the start of a `RealKernel` (feature `kernel`) or `FakeKernel` |
 | `src/app/mod.rs` | `UiState`, `Event`, `Effect` and the pure `dispatch(state, event, now)` |
 | `src/app/run.rs` | Run loop: terminal events, kernel messages, frame pacing, effects, exit; picks line mode when stdin is no terminal, `TERM=dumb` or the full screen cannot start |
 | `src/app/lines.rs` | Line mode: a `> ` prompt read a line at a time, plain output |
@@ -37,27 +36,31 @@ by the run loop.
 
 ## Arguments
 
-`metacodes-tui --help` prints the flags it takes. They are the built-in
-interface's flags of the same names: `--provider`, `--channel`, `--offer`,
+`metacodes-tui --help` prints the flags it takes. They are the `metacodes`
+flags of the same names: `--provider`, `--channel`, `--offer`,
 `--preset`, `--model`, `--base-url`, `--api-key`, `--reasoning-effort`,
-`--temperature`, `--top-p`, `--max-tokens`, `--permission`, `--settings`,
+`--temperature`, `--top-p`, `--max-tokens`, `--openai-protocol`,
+`--auth-precedence`, `--permission`, `--settings`,
 `--allowedTools`, `--disallowedTools`, `--add-dir`, `--state-dir`,
 `--resume`, the stall-gate and preview switches, `--no-theme`, `--verbose`
 and `--version`. A flag without its value, or with a bad one, exits 2 with
 `error: ... (use --help to list supported flags)`.
 
-Any other argument hands the session back: the TUI prints `note:
-metacodes-tui does not take '<argument>'; using the built-in interface` and
-runs the `metacodes` beside it with the same arguments and `METACODES_TUI=zig`.
-`METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR` and
-`METACODES_LONG_HORIZON_ARM` do the same when set, since only the built-in
-interface reads them. With no `metacodes` beside the TUI, both exit 2.
+Any other argument exits 2 with `error: unknown flag '<argument>' (use
+--help to list supported flags)`, and so does an argument that is not UTF-8.
+`METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` and
+`METACODES_LONG_HORIZON_ARM` exit 2 when set, even to an empty value, with
+`error: an interactive session does not read <name>; unset it, or pass
+-p/--print to run headless`: only a headless run reads them. The TUI starts
+nothing else in either case. `METACODES_OPENAI_PROTOCOL` and
+`METACODES_AUTH_PRECEDENCE` are read here and apply when their flag is not
+given, as in `metacodes -p`.
 
 The state root is `--state-dir`, else `METACODES_HOME`, else the one the
 install's `etc/metacodes/install.json` records, else `~/.metacodes`. The
 route and its credential come from the flags, the provider environment
-variables, `config.json` and the stored logins, by the built-in interface's
-rules ([doc/LOCAL_CONFIG.md](../../../doc/LOCAL_CONFIG.md)).
+variables, `config.json` and the stored logins, by the rules `metacodes -p`
+follows ([doc/LOCAL_CONFIG.md](../../../doc/LOCAL_CONFIG.md)).
 
 On Windows the home directory is `HOME` when it is a drive path (`X:\...` or
 `X:/...`), a UNC path, or an MSYS path (`/c/home/name`, `/cygdrive/c/...`),
@@ -90,7 +93,7 @@ When stdin is not a terminal, `TERM` is `dumb`, or the full screen cannot start
 (a Windows console without VT processing, for example), the TUI draws nothing
 and reads a line at a time. Permission requests and questions are then refused,
 unless `METACODES_ANSWERS` names a file of answers, one per line, which they
-take in order as in the built-in REPL.
+take in order.
 
 ## Running
 
@@ -116,6 +119,10 @@ cargo run --features kernel -- --state-dir /absolute/state/dir
 
 Without the feature the crate builds and tests without any bundle.
 `scripts/release-build.sh` builds the release executable for a target.
+`scripts/first-frame.sh <metacodes-tui>` starts the given executable in a
+pseudo terminal with a fake kernel, waits for its first frame and exits it
+with `exit`; the release job runs it on the installed executable, and the
+`TUI (Rust, …)` jobs of `ci.yml` on the one `cargo test` built.
 
 ### Fake script format
 

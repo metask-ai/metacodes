@@ -51,12 +51,11 @@ fn check1_reading_position_survives_streaming_and_resize() {
 
     s.send(CTRL_END);
     s.wait_for("follow again", |s| s.status().contains("follow"));
-    let rows = transcript_rows(&s);
-    assert!(
-        rows.iter().any(|l| l.trim_start().starts_with("L076")),
-        "bottom should show the newest line\n{}",
-        s.dump()
-    );
+    let newest =
+        "  L076 第76行：中文 mixed English 内容，测试阅读位置 reading anchor 76".to_string();
+    s.wait_to_show("the newest line at the bottom", true, |s| {
+        transcript_rows(s).contains(&newest)
+    });
 }
 
 fn assert_box_at_bottom(s: &Session, draft_rows: usize) {
@@ -146,6 +145,15 @@ fn cursor_char(s: &Session) -> String {
         .cell(row, col)
         .map(|c| c.contents().to_string())
         .unwrap_or_default()
+}
+
+#[test]
+fn the_screen_parser_takes_a_write_over_a_wide_character_cut_off_by_a_narrower_screen() {
+    let mut parser = vt100::Parser::new(2, 61, 0);
+    parser.process("\x1b[1;60H你".as_bytes());
+    parser.screen_mut().set_size(2, 60);
+    parser.process(b"\x1b[1;60H ");
+    assert_eq!(parser.screen().contents(), " ".repeat(60));
 }
 
 #[test]
@@ -278,10 +286,24 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
     s.wait_for("scrolled", |s| s.status().contains("scrolled"));
     s.send(PGDN);
     s.wait_for("follow", |s| s.status().contains("follow"));
+    let expected = expected_rows(RICH, 70, 22, steps, s.dir.path());
+    let cjk_rows = |rows: Vec<(usize, String, String)>| {
+        rows.into_iter()
+            .filter(|(_, a, b)| {
+                let emoji = |t: &str| t.chars().any(|c| (c as u32) >= 0x1F000 || c == '\u{200d}');
+                !emoji(a) && !emoji(b)
+            })
+            .collect::<Vec<_>>()
+    };
+    let cjk_only = |rows: &[(usize, String, String)]| cjk_rows(rows.to_vec()).len();
+    s.wait_to_show(
+        "every row without emoji as the model draws it",
+        Vec::new(),
+        |s| cjk_rows(diff_rows(&s.lines(), &expected)),
+    );
     let incremental = s.lines();
     let redrawn = full_redraw(&mut s);
     let ghosts = diff_rows(&incremental, &redrawn);
-    let expected = expected_rows(RICH, 70, 22, steps, s.dir.path());
     let model_diff = diff_rows(&redrawn, &expected);
     s.save_raw("check4-emoji.bytes");
     let report = format!(
@@ -289,14 +311,6 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
         s.dump()
     );
     println!("{report}");
-    let cjk_only = |rows: &[(usize, String, String)]| {
-        rows.iter()
-            .filter(|(_, a, b)| {
-                let emoji = |t: &str| t.chars().any(|c| (c as u32) >= 0x1F000 || c == '\u{200d}');
-                !emoji(a) && !emoji(b)
-            })
-            .count()
-    };
     assert!(ghosts.is_empty(), "{report}");
     assert_eq!(cjk_only(&model_diff), 0, "{report}");
     assert_eq!(moves_after_joined_emoji(&s.raw), Vec::<String>::new());
@@ -305,7 +319,8 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
     }
 }
 
-fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
+#[cfg(unix)]
+fn typed_around(s: &mut Session, bytes: &[u8]) -> &'static str {
     s.send(b"a");
     s.wait_for("draft a", |s| {
         s.draft_lines().first().is_some_and(|l| l == "a")
@@ -317,7 +332,7 @@ fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
     s.settle(Duration::from_millis(120));
     let draft = s.draft_lines();
     let echoed = s.lines().iter().any(|l| l == "❯ a");
-    let outcome = if draft == ["a", "b"] {
+    if draft == ["a", "b"] {
         "newline"
     } else if echoed {
         "submitted"
@@ -325,25 +340,80 @@ fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
         "dropped"
     } else {
         "other"
-    };
+    }
+}
+
+#[cfg(unix)]
+fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
+    let outcome = typed_around(s, bytes);
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
     s.settle(Duration::from_millis(40));
     outcome
 }
 
+#[cfg(unix)]
+const ESC_CR_ATTEMPTS: usize = 5;
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum Arrival {
+    OneRead,
+    Split,
+}
+
+#[cfg(unix)]
+fn esc_cr_attempt() -> (Arrival, &'static str, Vec<String>) {
+    let mut s = start("user hi\n", 80, 24);
+    let from = s.raw.len();
+    let outcome = typed_around(&mut s, b"\x1b\r");
+    let b_seen = |s: &Session| s.keys_since(from).iter().any(|k| k == "Char('b')");
+    s.wait_for("key b reported", b_seen);
+    let keys = s.keys_since(from);
+    let a = keys.iter().position(|k| k == "Char('a')");
+    let b = keys.iter().position(|k| k == "Char('b')");
+    let between = match (a, b) {
+        (Some(a), Some(b)) if a < b => &keys[a + 1..b],
+        _ => panic!("keys a and b not reported in order: {keys:?}"),
+    };
+    let arrival = match between {
+        [only] if only == "alt+Enter" => Arrival::OneRead,
+        [esc, enter] if esc == "Esc" && enter == "Enter" => Arrival::Split,
+        _ => panic!("ESC CR reached the TUI as {between:?}"),
+    };
+    (arrival, outcome, keys)
+}
+
+#[cfg(unix)]
+fn esc_cr_in_one_read() -> (&'static str, Vec<Vec<String>>) {
+    let mut splits = Vec::new();
+    for _ in 0..ESC_CR_ATTEMPTS {
+        let (arrival, outcome, keys) = esc_cr_attempt();
+        match arrival {
+            Arrival::OneRead => return (outcome, splits),
+            Arrival::Split => splits.push(keys),
+        }
+    }
+    panic!("the pty split ESC CR across two reads in all {ESC_CR_ATTEMPTS} attempts: {splits:?}");
+}
+
+#[cfg(unix)]
 #[test]
 fn check5_shift_enter_bytes_written_straight_to_the_pty() {
     let mut s = start("user hi\n", 80, 24);
     let kitty = shift_enter_outcome(&mut s, b"\x1b[13;2u");
     let xterm = shift_enter_outcome(&mut s, b"\x1b[27;2;13~");
-    let esc_cr = shift_enter_outcome(&mut s, b"\x1b\r");
-    println!("CSI 13;2u -> {kitty}; CSI 27;2;13~ -> {xterm}; ESC CR -> {esc_cr}");
+    let (esc_cr, splits) = esc_cr_in_one_read();
+    println!(
+        "CSI 13;2u -> {kitty}; CSI 27;2;13~ -> {xterm}; ESC CR -> {esc_cr} after {} split reads",
+        splits.len()
+    );
     assert_eq!(kitty, "newline");
     assert_eq!(esc_cr, "newline");
     assert_eq!(xterm, "newline");
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_modify_other_keys_ctrl_letters_reach_the_tui() {
     let mut s = start("user hi\n", 80, 24);
@@ -361,11 +431,13 @@ fn check5_modify_other_keys_ctrl_letters_reach_the_tui() {
     s.wait_for("Ctrl+C cleared the draft", |s| s.draft_lines() == [""]);
 }
 
+#[cfg(unix)]
 struct Tmux {
     socket: String,
     tmpdir: std::path::PathBuf,
 }
 
+#[cfg(unix)]
 impl Drop for Tmux {
     fn drop(&mut self) {
         let _ = std::process::Command::new("tmux")
@@ -376,6 +448,7 @@ impl Drop for Tmux {
     }
 }
 
+#[cfg(unix)]
 fn tmux_outcomes(
     conf: &str,
     label: &str,
@@ -427,6 +500,7 @@ fn tmux_outcomes(
     Some(results)
 }
 
+#[cfg(unix)]
 fn tmux_draft(s: &Session) -> Vec<String> {
     let lines = s.lines();
     let is_rule = |l: &String| !l.is_empty() && l.chars().all(|c| c == '─');
@@ -444,6 +518,7 @@ fn tmux_draft(s: &Session) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn tmux_shift_enter(s: &mut Session, bytes: &[u8]) -> &'static str {
     s.send(b"a");
     s.wait_for("draft a", |s| {
@@ -476,6 +551,7 @@ fn tmux_shift_enter(s: &mut Session, bytes: &[u8]) -> &'static str {
     outcome
 }
 
+#[cfg(unix)]
 fn tmux_case(i: usize, name: &str, conf: &str, prefix: &str) {
     let Some(outcomes) = tmux_outcomes(conf, &format!("c{i}"), prefix) else {
         println!("tmux not found; skipped");
@@ -489,19 +565,24 @@ fn tmux_case(i: usize, name: &str, conf: &str, prefix: &str) {
     assert!(outcomes.contains(&("ESC CR", "newline")), "{line}");
 }
 
+#[cfg(unix)]
 const REQUEST_MOK: &str = "printf '\\033[>4;1m'; ";
+#[cfg(unix)]
 const EK_ON_CSIU: &str = "set -g extended-keys on\nset -g extended-keys-format csi-u\n";
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_default() {
     tmux_case(0, "default", "", "");
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_extended_keys_on_csi_u() {
     tmux_case(1, "on + csi-u", EK_ON_CSIU, "");
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_extended_keys_always_csi_u() {
     tmux_case(
@@ -512,6 +593,7 @@ fn check5_tmux_extended_keys_always_csi_u() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_csi_u_with_modify_other_keys_request() {
     tmux_case(
@@ -522,6 +604,7 @@ fn check5_tmux_csi_u_with_modify_other_keys_request() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_xterm_format_when_the_tui_asks_for_modified_keys() {
     let Some(outcomes) = tmux_outcomes("set -g extended-keys on\n", "c5", "") else {
@@ -539,6 +622,7 @@ fn check5_tmux_xterm_format_when_the_tui_asks_for_modified_keys() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn check5_tmux_xterm_format_with_modify_other_keys_request() {
     tmux_case(
@@ -549,12 +633,26 @@ fn check5_tmux_xterm_format_with_modify_other_keys_request() {
     );
 }
 
+fn sent_from(s: &Session, first: &str, rows: usize) -> Vec<String> {
+    let lines = transcript_rows(s);
+    lines
+        .iter()
+        .position(|l| l == first)
+        .map(|at| lines[at..].iter().take(rows).cloned().collect())
+        .unwrap_or_default()
+}
+
 #[test]
 fn check7_multiline_paste_arrives_in_one_piece() {
     let mut s = start("user hi\n", 80, 24);
-    s.send(b"\x1b[200~line one\nline two\nline three\x1b[201~");
-    s.wait_for("bracketed paste", |s| s.draft_lines().len() == 3);
-    assert_eq!(s.draft_lines(), ["line one", "line two", "line three"]);
+    s.send(&bracketed_paste("line one\nline two\nline three"));
+    s.wait_to_show(
+        "the whole paste in the draft",
+        ["line one", "line two", "line three"]
+            .map(String::from)
+            .to_vec(),
+        |s| s.draft_lines(),
+    );
     assert!(
         !transcript_rows(&s).iter().any(|l| l == "❯ line one"),
         "{}",
@@ -564,8 +662,14 @@ fn check7_multiline_paste_arrives_in_one_piece() {
     s.wait_for("cleared", |s| s.draft_lines() == [""]);
     s.settle(Duration::from_millis(50));
 
-    s.send(b"burst alpha\rburst beta\rburst gamma");
-    s.wait_for("unbracketed burst", |s| s.draft_lines().len() == 3);
+    s.send(&burst("burst alpha\rburst beta\rburst gamma"));
+    s.wait_to_show(
+        "the whole burst in the draft",
+        ["burst alpha", "burst beta", "burst gamma"]
+            .map(String::from)
+            .to_vec(),
+        |s| s.draft_lines(),
+    );
     s.settle(Duration::from_millis(100));
     assert_eq!(
         s.draft_lines(),
@@ -578,21 +682,27 @@ fn check7_multiline_paste_arrives_in_one_piece() {
     );
 
     s.send(ENTER);
-    s.wait_for("submitted as one message", |s| {
-        transcript_rows(s).iter().any(|l| l == "❯ burst alpha")
-    });
-    let lines = transcript_rows(&s);
-    let at = lines.iter().position(|l| l == "❯ burst alpha").unwrap();
-    assert_eq!(lines[at + 1], "  burst beta");
-    assert_eq!(lines[at + 2], "  burst gamma");
+    s.wait_to_show(
+        "submitted as one message",
+        ["❯ burst alpha", "  burst beta", "  burst gamma"]
+            .map(String::from)
+            .to_vec(),
+        |s| sent_from(s, "❯ burst alpha", 3),
+    );
     assert_eq!(s.draft_lines(), [""]);
 }
 
 #[test]
 fn check7_line_feeds_pasted_without_markers_stay_one_draft() {
     let mut s = start("user hi\n", 80, 24);
-    s.send(b"lf alpha\nlf beta\nlf gamma\n");
-    s.wait_for("unbracketed line feeds", |s| s.draft_lines().len() == 4);
+    s.send(&burst("lf alpha\nlf beta\nlf gamma\n"));
+    s.wait_to_show(
+        "the whole paste in the draft",
+        ["lf alpha", "lf beta", "lf gamma", ""]
+            .map(String::from)
+            .to_vec(),
+        |s| s.draft_lines(),
+    );
     s.settle(Duration::from_millis(150));
     assert_eq!(s.draft_lines(), ["lf alpha", "lf beta", "lf gamma", ""]);
     assert!(
@@ -602,13 +712,13 @@ fn check7_line_feeds_pasted_without_markers_stay_one_draft() {
     );
 
     s.send(ENTER);
-    s.wait_for("submitted as one message", |s| {
-        transcript_rows(s).iter().any(|l| l == "❯ lf alpha")
-    });
-    let lines = transcript_rows(&s);
-    let at = lines.iter().position(|l| l == "❯ lf alpha").unwrap();
-    assert_eq!(lines[at + 1], "  lf beta");
-    assert_eq!(lines[at + 2], "  lf gamma");
+    s.wait_to_show(
+        "submitted as one message",
+        ["❯ lf alpha", "  lf beta", "  lf gamma"]
+            .map(String::from)
+            .to_vec(),
+        |s| sent_from(s, "❯ lf alpha", 3),
+    );
     assert_eq!(s.draft_lines(), [""]);
 }
 
@@ -649,6 +759,7 @@ fn strip_escapes(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(unix)]
 fn python_replay(
     raw: &[u8],
     rows: u16,
@@ -656,15 +767,17 @@ fn python_replay(
     dir: &std::path::Path,
 ) -> Option<(Vec<String>, String)> {
     let python = which("python3")?;
-    let tty_dir = repo_root().join("tests").join("tty");
-    if !tty_dir.join("screen.py").is_file() {
+    let support_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support");
+    if !support_dir.join("screen.py").is_file() {
         return None;
     }
     let bytes_path = dir.join("frames.bytes");
     std::fs::write(&bytes_path, raw).unwrap();
     let code = format!(
-        "import sys, json\nsys.path.insert(0, {tty:?})\nfrom screen import Screen\ns = Screen({rows}, {cols})\ns.feed(open({path:?}, 'rb').read())\nprint(json.dumps(s.lines()))\ntry:\n    s.resize({rows}, {cols2})\n    print('resize ok')\nexcept NotImplementedError as e:\n    print('NotImplementedError: ' + str(e))\n",
-        tty = tty_dir.to_string_lossy(),
+        "import sys, json\nsys.path.insert(0, {support:?})\nfrom screen import Screen\ns = Screen({rows}, {cols})\ns.feed(open({path:?}, 'rb').read())\nprint(json.dumps(s.lines()))\ntry:\n    s.resize({rows}, {cols2})\n    print('resize ok')\nexcept NotImplementedError as e:\n    print('NotImplementedError: ' + str(e))\n",
+        support = support_dir.to_string_lossy(),
         path = bytes_path.to_string_lossy(),
         cols2 = cols - 10,
     );
@@ -688,6 +801,7 @@ fn python_replay(
     Some((lines, it.collect::<Vec<_>>().join("\n")))
 }
 
+#[cfg(unix)]
 const NO_EMOJI: &str = r"user 同步输出测试
 assistant 终端界面分成三块：
 stream 上面是对话区，下面是多行输入框，最下面一行是状态行。
@@ -696,6 +810,7 @@ table ┌────────┬──────────┐\n│ 名�
 assistant Mixed 中英混排 line that is long enough to wrap 宽字符 at the right edge of an eighty column screen 再多写一点
 ";
 
+#[cfg(unix)]
 #[test]
 fn check8_every_frame_is_synchronized_and_hides_cursor_first() {
     let steps = NO_EMOJI.lines().count();
@@ -747,9 +862,9 @@ fn check8_every_frame_is_synchronized_and_hides_cursor_first() {
     let Some((py, resize_note)) = python_replay(&raw, 12, 80, dir.path()) else {
         assert!(
             std::env::var_os("CI").is_none(),
-            "CI screen replay requires python3 and tests/tty/screen.py"
+            "CI screen replay requires python3 and tests/support/screen.py"
         );
-        println!("python3 or tests/tty/screen.py not available; replay skipped");
+        println!("python3 or tests/support/screen.py not available; replay skipped");
         return;
     };
     println!("frames: {frames}; screen.py resize: {resize_note}");
@@ -771,6 +886,7 @@ fn exit_restores_terminal_and_prints_transcript() {
     s.wait_step(0);
     s.advance(3, 3);
     assert!(s.screen().alternate_screen());
+    #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {
         assert_eq!(
             lflag & libc::ICANON as libc::tcflag_t,
@@ -791,10 +907,12 @@ fn exit_restores_terminal_and_prints_transcript() {
     );
     assert!(!s.screen().hide_cursor(), "cursor left hidden");
     assert!(!s.screen().bracketed_paste(), "bracketed paste left on");
+    #[cfg(unix)]
     assert!(s.count(b"\x1b[<1u") >= 1, "kitty flags not popped");
     let text = s.screen().contents();
     assert!(text.contains("❯ 退出前的最后一句"), "{text}");
     assert!(text.contains("再见 goodbye"), "{text}");
+    #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {
         let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
         assert_eq!(lflag & mask, mask, "raw mode not undone");
@@ -833,12 +951,14 @@ fn panic_restores_terminal() {
         echoed < message,
         "the conversation comes before the panic message"
     );
+    #[cfg(unix)]
     if let Some(lflag) = s.termios_lflag() {
         let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
         assert_eq!(lflag & mask, mask, "raw mode not undone after panic");
     }
 }
 
+#[cfg(unix)]
 fn banner_rows(s: &Session) -> (String, String) {
     let lines = s.lines();
     let bottom = lines
@@ -849,6 +969,7 @@ fn banner_rows(s: &Session) -> (String, String) {
     (lines[0].clone(), bottom)
 }
 
+#[cfg(unix)]
 fn assert_banner_whole(s: &Session) {
     let (top, bottom) = banner_rows(s);
     let width = s.cols as usize - 1;
@@ -868,6 +989,7 @@ fn assert_banner_whole(s: &Session) {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_resize_that_brings_no_event_still_lays_the_screen_out_again() {
     let Some(perl) = which("perl") else {
@@ -897,4 +1019,394 @@ fn a_resize_that_brings_no_event_still_lays_the_screen_out_again() {
     s.resize(80, 24);
     assert_banner_whole(&s);
     assert_box_after_transcript(&s, 1);
+}
+
+fn word_fg(s: &Session, row_text: &str, word: &str) -> vt100::Color {
+    let lines = s.lines();
+    let row = lines
+        .iter()
+        .position(|l| l.contains(row_text))
+        .unwrap_or_else(|| panic!("no row with {row_text:?}\n{}", s.dump()));
+    let line = &lines[row];
+    let byte = line
+        .find(&format!("{word} "))
+        .or_else(|| line.rfind(word))
+        .unwrap_or_else(|| panic!("{word:?} not in {line:?}"));
+    let col = line[..byte].chars().count() as u16;
+    s.screen()
+        .cell(row as u16, col)
+        .unwrap_or_else(|| panic!("no cell at {row},{col}"))
+        .fgcolor()
+}
+
+fn assert_one_whole_box(s: &Session) {
+    let lines = s.lines();
+    let h = lines.len();
+    let cols = s.cols as usize;
+    let footer = &lines[h - 1];
+    assert!(
+        !footer.starts_with('─') && unicode_width::UnicodeWidthStr::width(footer.as_str()) <= cols,
+        "footer row\n{}",
+        s.dump()
+    );
+    let borders: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.chars().count() >= cols - 1 && l.chars().all(|c| c == '─'))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(borders.len(), 2, "two box borders\n{}", s.dump());
+    assert_eq!(
+        borders[1],
+        h - 2,
+        "the box sits on the footer\n{}",
+        s.dump()
+    );
+    assert!(
+        lines[borders[0] + 1].starts_with("❯"),
+        "prompt row\n{}",
+        s.dump()
+    );
+}
+
+const FENCED_STREAM: &str = "user code please
+assistant Here:\\n
+stream ```python\\n
+stream lambda_marker = 1\\n
+stream if f: return lambda y: y\\n
+stream ```\\n
+stream ```rust\\n
+stream let mut rust_marker = 1;\\n
+stream ```\\n
+stream line 00 of the reply\\nline 01 of the reply\\n
+stream line 02 of the reply\\nline 03 of the reply\\n
+stream line 04 of the reply\\nline 05 of the reply\\n
+stream line 06 of the reply\\nline 07 of the reply\\n
+stream Done.\\n
+end
+";
+
+#[test]
+fn streamed_fenced_code_highlights_language_and_narrow_footer_holds() {
+    let mut s = start(FENCED_STREAM, 40, 12);
+    s.send(b"\x1b[Z");
+    s.wait_for("accept edits mode", |s| s.footer().contains("⏵⏵"));
+    let mut step = 0;
+    let mut next = |s: &mut Session| {
+        step += 1;
+        s.advance(1, step);
+        assert_one_whole_box(s);
+    };
+    for _ in 0..5 {
+        next(&mut s);
+    }
+    assert_eq!(
+        s.footer(),
+        " ⏵⏵ accept edits on · esc to interrupt",
+        "\n{}",
+        s.dump()
+    );
+    let keyword = word_fg(&s, "return lambda", "return");
+    assert_ne!(keyword, vt100::Color::Default, "\n{}", s.dump());
+    assert_eq!(
+        word_fg(&s, "return lambda", "lambda"),
+        keyword,
+        "lambda is not highlighted like return: the fence language was lost\n{}",
+        s.dump()
+    );
+    assert_ne!(word_fg(&s, "lambda_marker", "lambda_marker"), keyword);
+    for _ in 0..3 {
+        next(&mut s);
+    }
+    let rust_keyword = word_fg(&s, "rust_marker", "let");
+    assert_ne!(rust_keyword, vt100::Color::Default, "\n{}", s.dump());
+    assert_eq!(
+        word_fg(&s, "rust_marker", "mut"),
+        rust_keyword,
+        "mut is not highlighted like let: the fence language was lost\n{}",
+        s.dump()
+    );
+    assert_ne!(word_fg(&s, "rust_marker", "rust_marker"), rust_keyword);
+    for _ in 0..7 {
+        next(&mut s);
+    }
+    s.wait_for("back to input", |s| s.status().contains("input"));
+    assert_one_whole_box(&s);
+    assert!(
+        s.footer().starts_with(" ⏵⏵ accept edits on "),
+        "\n{}",
+        s.dump()
+    );
+    let shown = s.lines();
+    assert!(shown.iter().any(|l| l.trim() == "Done."), "\n{}", s.dump());
+}
+
+fn steps_run(s: &Session) -> usize {
+    s.mark()
+        .split(';')
+        .find_map(|f| f.strip_prefix("steps=").and_then(|v| v.parse().ok()))
+        .unwrap_or(0)
+}
+
+fn burst_rows(text: &str) -> Vec<usize> {
+    text.lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("row ")?;
+            let n = rest.strip_suffix(" of the burst")?;
+            n.parse().ok()
+        })
+        .collect()
+}
+
+#[test]
+fn burst_stream_coalesces_redraws_and_keeps_every_line_through_resize_and_esc() {
+    let chunks = 3000;
+    let mut script = String::from("pace auto 4\nuser go\nassistant burst begins\\n\n");
+    for i in 0..chunks {
+        script.push_str(&format!(
+            "stream row {:04} of the burst\\nrow {:04} of the burst\\n\n",
+            2 * i,
+            2 * i + 1
+        ));
+    }
+    script.push_str("end\n");
+    let (spec, dir) = Spawn::demo(&script, 80, 24);
+    let mut s = Session::start(spec, dir);
+    s.wait_for("the burst", |s| {
+        s.lines().iter().any(|l| l.contains("of the burst"))
+    });
+    let frames_before = s.count(b"\x1b[?2026h");
+    let since = std::time::Instant::now();
+    let steps_before = steps_run(&s);
+    s.wait_for("25 more chunks", |s| steps_run(s) >= steps_before + 25);
+    assert!(s.status().contains("generating"), "\n{}", s.dump());
+    assert_one_whole_box(&s);
+    s.resize(60, 24);
+    assert!(s.status().contains("generating"), "\n{}", s.dump());
+    assert_one_whole_box(&s);
+    s.wait_for("50 more chunks", |s| steps_run(s) >= steps_before + 50);
+
+    let frames = s.count(b"\x1b[?2026h") - frames_before;
+    let windows = since.elapsed().as_millis() as usize / 16;
+    let steps = steps_run(&s) - steps_before;
+    assert!(steps >= 50, "only {steps} chunks streamed\n{}", s.dump());
+    assert!(
+        frames <= windows + 8,
+        "{frames} frames for {steps} streamed chunks in {windows} merge windows: the stream was not coalesced"
+    );
+
+    s.send(b"\x1b");
+    s.wait_for("the interrupt", |s| s.status().contains("input"));
+    s.settle(Duration::from_millis(150));
+    assert_one_whole_box(&s);
+    assert!(
+        !s.lines().iter().any(|l| l.contains("esc to interrupt")),
+        "\n{}",
+        s.dump()
+    );
+
+    s.send(CTRL_C);
+    s.wait_for("the exit hint", |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
+    s.send(CTRL_C);
+    assert_eq!(s.wait_exit(), 0);
+    let left = s
+        .raw
+        .windows(8)
+        .rposition(|w| w == b"\x1b[?1049l")
+        .expect("left the alternate screen");
+    let printed = String::from_utf8_lossy(&strip_escapes(&s.raw[left..])).into_owned();
+    let rows = burst_rows(&printed);
+    let last = *rows.last().expect("the printed transcript has the burst");
+    assert!(last + 1 < 2 * chunks, "the burst was not interrupted");
+    assert_eq!(
+        rows,
+        (0..=last).collect::<Vec<_>>(),
+        "every streamed row once, in order"
+    );
+}
+
+const DIALOGS: &str = "user q\npermission Bash {\"command\":\"ls -la /tmp\"}\nask [{\"question\":\"Which sizes?\",\"header\":\"Size\",\"multi\":true,\"options\":[{\"label\":\"Small\",\"description\":\"\",\"preview\":\"\"},{\"label\":\"Medium\",\"description\":\"\",\"preview\":\"\"},{\"label\":\"Large\",\"description\":\"\",\"preview\":\"\"}]}]\nend\n";
+
+fn permission_box(s: &Session) -> Vec<String> {
+    let lines = s.lines();
+    let top = lines
+        .iter()
+        .position(|l| l.starts_with("╭─ Permission required"))
+        .unwrap_or_else(|| panic!("no permission box\n{}", s.dump()));
+    let bottom = top
+        + lines[top..]
+            .iter()
+            .position(|l| l.starts_with('╰'))
+            .unwrap_or_else(|| panic!("an open box\n{}", s.dump()));
+    let width = lines[top].chars().count();
+    for l in &lines[top + 1..bottom] {
+        assert!(l.starts_with('│') && l.ends_with('│'), "{}", s.dump());
+        assert_eq!(l.chars().count(), width, "{}", s.dump());
+    }
+    assert!(lines[top].ends_with('╮') && lines[bottom].ends_with('╯'));
+    assert_eq!(lines[bottom].chars().count(), width, "{}", s.dump());
+    assert!(
+        lines[bottom + 1..].iter().all(|l| l.is_empty()),
+        "{}",
+        s.dump()
+    );
+    lines[top..=bottom].to_vec()
+}
+
+fn still_asking(s: &Session, step: usize) {
+    let status = s.status();
+    assert!(status.contains(&format!("steps={step};")), "{status}");
+    assert!(status.ends_with(";dialog;"), "{status}");
+}
+
+fn ask_rows(s: &Session) -> Vec<String> {
+    let lines = s.lines();
+    let from = lines
+        .iter()
+        .position(|l| l == "Which sizes?")
+        .unwrap_or_else(|| panic!("no question\n{}", s.dump()));
+    lines[from..from + 9].to_vec()
+}
+
+#[test]
+fn resizing_pty_during_permission_and_ask_dialogs_preserves_state_and_layout() {
+    let mut s = start(DIALOGS, 80, 24);
+    s.advance(2, 2);
+    s.wait_for("permission dialog", |s| s.status().contains("dialog"));
+    let before = permission_box(&s);
+    assert!(before.iter().any(|l| l.contains("[y] Yes, once")));
+    for (cols, rows) in [(50, 20), (100, 30), (44, 18), (80, 24)] {
+        s.resize(cols, rows);
+        still_asking(&s, 2);
+        let rows = permission_box(&s);
+        assert!(rows[0].chars().count() <= cols as usize, "{}", s.dump());
+        assert!(
+            rows.iter().any(|l| l.contains("[y] Yes, once")),
+            "{}",
+            s.dump()
+        );
+    }
+    assert_eq!(permission_box(&s), before);
+    s.settle(Duration::from_millis(450));
+    s.send(b"y");
+    s.wait_for("answered", |s| s.status().contains("generating"));
+
+    s.advance(1, 3);
+    s.wait_for("ask dialog", |s| s.status().contains("dialog"));
+    s.settle(Duration::from_millis(450));
+    s.send(b" ");
+    for _ in 0..3 {
+        s.settle(Duration::from_millis(450));
+        s.send(b"\x1b[B");
+    }
+    s.settle(Duration::from_millis(450));
+    s.send(b"draft-other");
+    s.wait_for("the other answer", |s| {
+        s.lines().iter().any(|l| l == "❯ 4. [✔] draft-other▏")
+    });
+    let before = ask_rows(&s);
+    assert_eq!(before[2], "  1. [✔] Small");
+    for (cols, rows) in [(50, 20), (100, 30), (44, 18), (80, 24)] {
+        s.resize(cols, rows);
+        still_asking(&s, 3);
+        let rows = ask_rows(&s);
+        assert_eq!(rows[2], "  1. [✔] Small", "{}", s.dump());
+        assert_eq!(rows[5], "❯ 4. [✔] draft-other▏", "{}", s.dump());
+        assert!(
+            rows[8].starts_with("Type your answer · Enter to submit"),
+            "{}",
+            s.dump()
+        );
+    }
+    assert_eq!(ask_rows(&s), before);
+    s.send(b"!");
+    s.wait_for("typing after the resizes", |s| {
+        s.lines().iter().any(|l| l == "❯ 4. [✔] draft-other!▏")
+    });
+    s.settle(Duration::from_millis(450));
+    s.send(ENTER);
+    s.wait_for("answered", |s| !s.status().contains("dialog"));
+}
+
+fn pasted_with(separator: &str, filler: usize) -> (Vec<String>, String) {
+    let (mut spec, dir) = Spawn::demo("user hi\n", 80, 24);
+    let state = dir.path().join("state");
+    spec.args.push("--state-dir".into());
+    spec.args.push(state.to_string_lossy().into_owned());
+    let mut s = Session::start(spec, dir);
+    s.wait_step(0);
+    let lines: Vec<String> = (0..80)
+        .map(|i| format!("pasted line {i:02}{}", "x".repeat(filler)))
+        .collect();
+    s.send(&bracketed_paste(&lines.join(separator)));
+    s.wait_for("the placeholder", |s| {
+        s.draft_lines()
+            .iter()
+            .any(|l| l.starts_with("[Pasted text #1"))
+    });
+    let stored =
+        std::fs::read_to_string(s.dir.path().join("state").join("pastes").join("1.txt")).unwrap();
+    (
+        s.draft_lines(),
+        stored.replace(&lines.join("\n"), "<the lines joined by LF>"),
+    )
+}
+
+#[test]
+fn a_large_paste_with_carriage_returns_counts_its_lines_and_stores_line_feeds() {
+    for (separator, filler) in [("\r", 0), ("\r\n", 0), ("\r", 60), ("\r\n", 60)] {
+        let (draft, stored) = pasted_with(separator, filler);
+        assert_eq!(
+            draft,
+            ["[Pasted text #1 +79 lines]"],
+            "{separator:?} {filler}"
+        );
+        assert_eq!(stored, "<the lines joined by LF>", "{separator:?} {filler}");
+    }
+}
+
+#[cfg(unix)]
+fn screen_at_first_mark(s: &Session, step: usize) -> Vec<String> {
+    let needle = format!("steps={step};");
+    let at = s
+        .raw
+        .windows(needle.len())
+        .position(|w| w == needle.as_bytes())
+        .unwrap_or_else(|| panic!("no mark {needle}"));
+    let mut p = vt100::Parser::new(s.rows, s.cols, 0);
+    p.process(&s.raw[..at]);
+    p.screen()
+        .rows(0, s.cols)
+        .map(|r| r.trim_end().to_string())
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn the_frame_marked_with_a_step_shows_what_the_step_streamed() {
+    let mut s = start(FENCED_STREAM, 40, 12);
+    for step in 1..=14 {
+        s.advance(1, step);
+        s.settle(Duration::from_millis(60));
+    }
+    let missing: Vec<String> = [
+        (4, "lambda_marker"),
+        (5, "return lambda"),
+        (8, "rust_marker"),
+        (10, "line 01"),
+        (11, "line 03"),
+        (12, "line 05"),
+        (13, "line 07"),
+        (14, "Done."),
+    ]
+    .into_iter()
+    .filter_map(|(step, want)| {
+        let shown = screen_at_first_mark(&s, step);
+        (!shown.iter().any(|l| l.contains(want)))
+            .then(|| format!("steps={step} without {want:?}\n{}", shown.join("\n")))
+    })
+    .collect();
+    assert!(missing.is_empty(), "{}", missing.join("\n\n"));
 }

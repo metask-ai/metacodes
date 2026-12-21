@@ -41,7 +41,7 @@ pub fn initializeProcess(argv: []const [:0]const u8, release_layout: ?bool, prin
     }
     if (argv.len > 1 and (std.mem.eql(u8, argv[1], "--help") or std.mem.eql(u8, argv[1], "-h"))) {
         print_help();
-        std.process.exit(0);
+        platform.terminal.exitProcess(0);
     }
 }
 
@@ -104,7 +104,7 @@ pub const Directories = struct {
 
 fn missingDirectory(flag: []const u8) noreturn {
     std.debug.print("error: {s} needs a directory (metacodes {s} <dir> [command ...])\n", .{ flag, flag });
-    std.process.exit(2);
+    platform.terminal.exitProcess(2);
 }
 
 fn applyDirectory(kind: enum { state, sessions }, dir: []const u8) void {
@@ -114,12 +114,12 @@ fn applyDirectory(kind: enum { state, sessions }, dir: []const u8) void {
     const absolute = if (std.fs.path.isAbsolute(dir)) dir else blk: {
         const cwd = platform.fs.getCwd(&cwd_buf) orelse {
             std.debug.print("error: {s} {s}: cannot read the current directory\n", .{ flag, dir });
-            std.process.exit(2);
+            platform.terminal.exitProcess(2);
         };
         var fba = std.heap.FixedBufferAllocator.init(&join_buf);
         break :blk std.fs.path.join(fba.allocator(), &.{ cwd, dir }) catch {
             std.debug.print("error: {s} {s}: path too long\n", .{ flag, dir });
-            std.process.exit(2);
+            platform.terminal.exitProcess(2);
         };
     };
     const result = switch (kind) {
@@ -128,7 +128,7 @@ fn applyDirectory(kind: enum { state, sessions }, dir: []const u8) void {
     };
     result catch |err| {
         std.debug.print("error: {s} {s}: {s}\n", .{ flag, dir, @errorName(err) });
-        std.process.exit(2);
+        platform.terminal.exitProcess(2);
     };
 }
 
@@ -171,7 +171,6 @@ const keys = @import("provider_keys.zig");
 const session_host = @import("session_host.zig");
 
 pub const Service = union(enum) {
-    web: session_host.Session,
     daemon: session_host.Session,
     multi: struct {
         pool: session_host.Pool,
@@ -181,7 +180,7 @@ pub const Service = union(enum) {
     },
 };
 
-pub const SessionMode = enum { interactive, web, serve };
+pub const SessionMode = enum { interactive, serve };
 
 pub const KernelStart = struct {
     state_dir: []const u8,
@@ -216,7 +215,7 @@ pub const Frontend = struct {
 
     pub const Terminal = struct {
         command: *const fn (std.process.Init, std.mem.Allocator, Directories, Commands) anyerror!?u8,
-        offerUpdate: *const fn (std.process.Init, std.mem.Allocator, []const u8) void,
+        offerUpdate: *const fn (std.process.Init, std.mem.Allocator, []const u8, ?[:0]const u8) void,
         ctx: *anyopaque,
         startKernel: *const fn (KernelStart) void,
         interrupt: *const fn () void,

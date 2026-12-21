@@ -9,7 +9,7 @@ const std = @import("std");
 
 /// 内建动词表(loop.zig 按它生成的 Verb 穷举派发;新增命令必须先登记于此)。
 /// 分类只描述"谁负责":`.service` 由宿主处理会话命令,
-/// `.local` 是纯展示/终端专属(渲染归各 UI;web/daemon 对 .local 报 unsupported)。
+/// `.local` 是纯展示/终端专属(渲染归各 UI;web/daemon 对 .local 报 unsupported,repl_only 的除外:它们按 TUI 未注册的名字原样发给模型)。
 pub const VerbClass = enum { service, local };
 
 pub const VerbSpec = struct {
@@ -22,6 +22,7 @@ pub const VerbSpec = struct {
     hidden: bool = false,
     test_only: bool = false,
     terminal: bool = true,
+    repl_only: bool = false,
 };
 
 /// 完整动词表。**次序无关**(精确匹配);展示类动词的渲染留在各 UI,但解析归一。
@@ -31,38 +32,38 @@ pub const BUILTIN_VERBS = [_]VerbSpec{
     .{ .name = "mode", .class = .service, .takes_args = true },
     .{ .name = "compact", .class = .service },
     .{ .name = "add-dir", .class = .service, .takes_args = true },
-    .{ .name = "theme", .class = .service, .takes_args = true },
     .{ .name = "effort", .class = .service, .takes_args = true },
     .{ .name = "retry", .class = .service },
     .{ .name = "edit", .class = .service, .takes_args = true }, // edit user message n and rerun from it (issue #432)
     .{ .name = "commit", .class = .service },
     .{ .name = "review", .class = .service },
     .{ .name = "init", .class = .service },
-    // ── local:纯展示 / 终端专属(TUI 渲染;web/daemon → unsupported) ──
+    // ── local:纯展示 / 终端专属(TUI 渲染;web/daemon → unsupported;repl_only → 原样发给模型) ──
     .{ .name = "exit", .class = .local },
     .{ .name = "help", .class = .local },
     .{ .name = "clear", .class = .local },
-    .{ .name = "tools", .class = .local, .hidden = true },
+    .{ .name = "tools", .class = .local, .hidden = true, .repl_only = true },
     .{ .name = "skills", .class = .local },
     .{ .name = "hooks", .class = .local },
     .{ .name = "goal", .class = .local, .takes_args = true }, // 状态迁移 + 调度耦合,迁移列 deferred(issue #3 回复)
-    .{ .name = "loop", .class = .local, .takes_args = true, .hidden = true },
-    .{ .name = "kg", .class = .local, .takes_args = true },
+    .{ .name = "loop", .class = .local, .takes_args = true, .hidden = true, .repl_only = true },
+    .{ .name = "kg", .class = .local, .takes_args = true, .repl_only = true },
     .{ .name = "status", .class = .local },
-    .{ .name = "cost", .class = .local },
-    .{ .name = "models", .class = .local },
+    .{ .name = "theme", .class = .local, .takes_args = true, .repl_only = true },
+    .{ .name = "cost", .class = .local, .repl_only = true },
+    .{ .name = "models", .class = .local, .repl_only = true },
     .{ .name = "login", .class = .local, .takes_args = true },
     .{ .name = "logout", .class = .local, .takes_args = true },
-    .{ .name = "providers", .class = .local, .takes_args = true, .hidden = true },
-    .{ .name = "alias", .class = .local, .takes_args = true, .hidden = true },
+    .{ .name = "providers", .class = .local, .takes_args = true, .hidden = true, .repl_only = true },
+    .{ .name = "alias", .class = .local, .takes_args = true, .hidden = true, .repl_only = true },
     .{ .name = "transcript", .class = .local },
     .{ .name = "resume", .class = .local, .takes_args = true }, // 会话轴(U5/U8),显式排除见 U2 §1.5
-    .{ .name = "doctor", .class = .local },
-    .{ .name = "config", .class = .local, .takes_args = true, .hidden = true },
+    .{ .name = "doctor", .class = .local, .repl_only = true },
+    .{ .name = "config", .class = .local, .takes_args = true, .hidden = true, .repl_only = true },
     .{ .name = "mcp", .class = .local, .takes_args = true },
     .{ .name = "teamwork", .class = .local, .takes_args = true },
-    .{ .name = "btw", .class = .local, .takes_args = true },
-    .{ .name = "recap", .class = .local },
+    .{ .name = "btw", .class = .local, .takes_args = true, .repl_only = true },
+    .{ .name = "recap", .class = .local, .repl_only = true },
     .{ .name = "agents", .class = .local },
     .{ .name = "feedback", .class = .local, .takes_args = true },
     .{ .name = "bug", .class = .local, .takes_args = true },
@@ -70,13 +71,13 @@ pub const BUILTIN_VERBS = [_]VerbSpec{
     .{ .name = "memory", .class = .local, .takes_args = true }, // edit 走 $EDITOR(tty),终端宏
     .{ .name = "terminal-setup", .class = .local, .takes_args = true }, // 改的是本机终端的配置,只对终端前端有意义
     // 离线渲染测试钩子(终端专属)
-    .{ .name = "task-test", .class = .local, .colon_payload = true, .test_only = true },
-    .{ .name = "task-test-done", .class = .local, .colon_payload = true, .test_only = true },
-    .{ .name = "agent-test", .class = .local, .colon_payload = true, .test_only = true },
-    .{ .name = "agent-test-multi", .class = .local, .test_only = true },
-    .{ .name = "agent-churn-test", .class = .local, .test_only = true },
-    .{ .name = "md-test", .class = .local, .test_only = true },
-    .{ .name = "compact-stress-test", .class = .local, .test_only = true },
+    .{ .name = "task-test", .class = .local, .colon_payload = true, .test_only = true, .repl_only = true },
+    .{ .name = "task-test-done", .class = .local, .colon_payload = true, .test_only = true, .repl_only = true },
+    .{ .name = "agent-test", .class = .local, .colon_payload = true, .test_only = true, .repl_only = true },
+    .{ .name = "agent-test-multi", .class = .local, .test_only = true, .repl_only = true },
+    .{ .name = "agent-churn-test", .class = .local, .test_only = true, .repl_only = true },
+    .{ .name = "md-test", .class = .local, .test_only = true, .repl_only = true },
+    .{ .name = "compact-stress-test", .class = .local, .test_only = true, .repl_only = true },
 };
 
 pub const Verb = blk: {
@@ -170,6 +171,52 @@ pub fn parse(raw: []const u8) InputIntent {
     return .{ .skill = .{ .head = head, .rest = args } };
 }
 
+pub const Unregistered = union(enum) {
+    text,
+    name: []const u8,
+};
+
+pub fn unregistered(raw: []const u8) ?Unregistered {
+    const line = std.mem.trim(u8, raw, name_end);
+    if (line.len == 0 or line[0] != '/') return null;
+    const rest = line[1..];
+    const name = rest[0 .. std.mem.indexOfAny(u8, rest, name_end) orelse rest.len];
+    if (!invocationName(name)) return .text;
+    for (BUILTIN_VERBS) |spec| {
+        if (!spec.repl_only and std.mem.eql(u8, spec.name, name)) return null;
+    }
+    return .{ .name = name };
+}
+
+pub fn unregisteredNote(buffer: []u8, name: []const u8) []const u8 {
+    return std.fmt.bufPrint(buffer, "/{s} is not a registered command or skill, so it was sent as a message.", .{name}) catch "";
+}
+
+pub const max_invocation_name = 128;
+const name_end = " \t\r\n";
+
+fn invocationName(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_invocation_name) return false;
+    const view = std.unicode.Utf8View.init(name) catch return false;
+    var it = view.iterator();
+    var index: usize = 0;
+    while (it.nextCodepoint()) |c| : (index += 1) {
+        const allowed = if (c < 0x80)
+            std.ascii.isAlphanumeric(@intCast(c)) or c == '_' or (index > 0 and (c == ':' or c == '-'))
+        else
+            c > 0x9f and !unicodeSpaceOrFormat(c);
+        if (!allowed) return false;
+    }
+    return true;
+}
+
+fn unicodeSpaceOrFormat(c: u21) bool {
+    return switch (c) {
+        0xa0, 0xad, 0x1680, 0x180e, 0x2000...0x200f, 0x2028...0x202f, 0x205f...0x206f, 0x3000, 0xfeff => true,
+        else => false,
+    };
+}
+
 // ============================================================================
 // Tests(纯解析,零依赖)
 // ============================================================================
@@ -249,4 +296,33 @@ test "Command.id 与 verbSpec 回到登记的那一项" {
         const command: InputIntent.Command = .{ .verb = spec.name, .args = "", .class = spec.class };
         try testing.expectEqualStrings(spec.name, verbSpec(command.id()).name);
     }
+}
+
+test "unregistered: a name metacodes-tui does not register, read as it reads one" {
+    try testing.expectEqualStrings("vim", unregistered("/vim").?.name);
+    try testing.expectEqualStrings("theme", unregistered("  /theme light\n").?.name);
+    try testing.expectEqualStrings("task-test:a", unregistered("/task-test:a label").?.name);
+    try testing.expectEqualStrings("model:deploy", unregistered("/model:deploy prod").?.name);
+    try testing.expectEqualStrings("中文", unregistered("/中文 x").?.name);
+    try testing.expectEqualStrings("a_b-c:d", unregistered("/a_b-c:d").?.name);
+    for ([_][]const u8{ "/login", "/status", "/help", "/model", "/mode plan", "/edit 1 x", "/retry", "/teamwork\nbuild" }) |line| {
+        try testing.expect(unregistered(line) == null);
+    }
+    for ([_][]const u8{ "hello", "exit", "?", "!ls", "", "  " }) |line| try testing.expect(unregistered(line) == null);
+}
+
+test "unregistered: a / line whose name is no command name is plain text" {
+    for ([_][]const u8{ "/", "/ spaced", "/-dash", "/:colon", "/a.b", "/usr/local/bin/tool", "/a\u{00a0}b", "/a\u{200b}b", "/\x80", "/\xff" }) |line| {
+        try testing.expect(unregistered(line).? == .text);
+    }
+    const longest = "/" ++ "n" ** max_invocation_name;
+    try testing.expectEqualStrings(longest[1..], unregistered(longest).?.name);
+    try testing.expect(unregistered(longest ++ "n").? == .text);
+}
+
+test "unregisteredNote: the words metacodes-tui shows" {
+    var buffer: [256]u8 = undefined;
+    try testing.expectEqualStrings("/vim is not a registered command or skill, so it was sent as a message.", unregisteredNote(&buffer, "vim"));
+    const longest = "n" ** max_invocation_name;
+    try testing.expect(unregisteredNote(&buffer, longest).len > longest.len);
 }

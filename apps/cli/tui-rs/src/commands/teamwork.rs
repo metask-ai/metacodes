@@ -34,8 +34,8 @@ pub enum Invocation<'a> {
 
 pub fn parse(args: &str) -> Invocation<'_> {
     let named = match args.strip_prefix("status") {
-        Some(rest) if rest.is_empty() || rest.starts_with([' ', '\t']) => {
-            rest.trim_matches([' ', '\t'])
+        Some(rest) if rest.is_empty() || rest.starts_with(super::NAME_END) => {
+            rest.trim_matches(super::NAME_END)
         }
         _ => return Invocation::Request(args),
     };

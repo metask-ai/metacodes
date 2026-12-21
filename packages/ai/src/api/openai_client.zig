@@ -38,6 +38,7 @@
 const std = @import("std");
 const token_refresh_mod = @import("token_refresh.zig");
 const http = std.http;
+const name_lookup = @import("platform").name_lookup;
 const connection_gate = @import("connection_gate.zig");
 const ResponseStatus = @import("http_status.zig").ResponseStatus;
 const http_status = @import("http_status.zig");
@@ -133,7 +134,7 @@ pub const OpenAIClient = struct {
             .credential = .{ .fixed = api_key },
             .base_url = base_url,
             .model = model,
-            .http_client = http.Client{ .allocator = allocator, .io = io },
+            .http_client = http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) },
             .stream_idle_timeout_ms = client_mod.streamIdleTimeoutMsFromEnv(),
             .stream_body_idle_timeout_ms = client_mod.streamBodyIdleTimeoutMsFromEnv(),
         };
@@ -181,6 +182,7 @@ pub const OpenAIClient = struct {
             .routeFn = &pRoute,
             .requestOverridesFn = &pRequestOverrides,
             .setRequestOverridesFn = &pSetRequestOverrides,
+            .unsentOverridesFn = &pUnsentOverrides,
             .supportsFn = &pSupports,
             .supportsForModelFn = &pSupportsForModel,
             .imageInputFn = &pImageInput,
@@ -225,6 +227,13 @@ pub const OpenAIClient = struct {
         var o = self.overrides;
         if (o.reasoning_effort == null) o.reasoning_effort = self.reasoning_effort;
         return o;
+    }
+    fn pUnsentOverrides(ctx: *anyopaque, o: request_overrides.RequestOverrides) request_overrides.OverrideFields {
+        const self = cast(ctx);
+        return switch (self.protocol) {
+            .responses => .{},
+            .chat_completions => chatUnsentOverrides(self.allocator, self.dialectFor(self.model), self.model, o),
+        };
     }
     fn pSetRequestOverrides(ctx: *anyopaque, o: request_overrides.RequestOverrides) void {
         cast(ctx).overrides = o;
@@ -287,7 +296,10 @@ pub const OpenAIClient = struct {
     pub fn supportsForModel(self: *const OpenAIClient, cap: provider_mod.Capability, model: []const u8) bool {
         return switch (cap) {
             .image_input => self.dialectFor(model).profileFor(.openai, model).supports_image_input,
-            .web_search => if (self.web_search) |route| std.mem.eql(u8, route.model, model) else false,
+            .web_search => if (self.web_search) |route| switch (route.source) {
+                .backend => true,
+                .same_offer => std.mem.eql(u8, route.model, model),
+            } else false,
             else => capability.supports(.openai, model, cap),
         };
     }
@@ -471,7 +483,7 @@ pub const OpenAIClient = struct {
         const manager = try http_connection.managerClient(&self.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
         const transport = manager orelse &self.http_client;
-        req_ptr.* = transport.request(.POST, uri, .{
+        req_ptr.* = http_connection.openRequest(transport, .POST, uri, .{
             // 保持禁用陈旧池连接；跨 provider 的 process-wide connection_gate 限制并发握手。
             .keep_alive = false,
             // The key rides in a header; a 3xx is reported, not followed.
@@ -482,9 +494,13 @@ pub const OpenAIClient = struct {
             // cannot read.
             .headers = .{ .accept_encoding = .omit },
             .extra_headers = extra_headers,
-        }) catch |err| {
+        }, abort) catch |raw_err| {
+            if (raw_err == error.Aborted or client_mod.cancelled(abort)) {
+                log.warnId("openai", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
+                return error.Aborted;
+            }
             // req_ptr.* 未初始化, errdefer destroy 即可
-            return client_mod.requestSetupFailure("openai", rid, err);
+            return client_mod.requestSetupFailure("openai", rid, raw_err);
         };
         // Ask the server to keep the connection open; `keep_alive = false`
         // still closes it once the answer is read (#573).
@@ -1532,6 +1548,19 @@ fn responsesUsageReport(usage_obj: []const u8) api_stream.UsageReport {
 /// 中立 Conversation/tools → OpenAI chat/completions 请求 body。caller free。
 /// 按 model 查 ModelProfile 决定 thinking wire 格式(GLM prompt 标签 / K3 extra_body / DeepSeek 顶层 / OpenAI effort)。
 /// tool_choice 由 dialect.serializeToolChoice 翻译成 OpenAI wire(Anthropic 语义→OpenAI 语义)。
+fn chatUnsentOverrides(allocator: std.mem.Allocator, dialect: dialect_mod.Dialect, model: []const u8, o: request_overrides.RequestOverrides) request_overrides.OverrideFields {
+    const profile = dialect.profileFor(.openai, model);
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(allocator);
+    return .{
+        .temperature = o.temperature != null and profile.fixed_sampling,
+        .top_p = o.top_p != null and profile.fixed_sampling,
+        .response_format = if (o.response_format) |format| !(dialect.serializeResponseFormat(profile, format, &scratch, allocator) catch true) else false,
+        .prompt_cache_key = if (o.prompt_cache_key) |key| !(dialect.serializePromptCacheKey(profile, key, &scratch, allocator) catch true) else false,
+        .parallel_tool_calls = if (o.parallel_tool_calls) |enabled| !(dialect.serializeParallelToolCalls(profile, enabled, &scratch, allocator) catch true) else false,
+    };
+}
+
 pub fn serializeOpenAIRequest(allocator: std.mem.Allocator, model: []const u8, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, reasoning_effort: ?types.ReasoningEffort, tool_choice: ?json_mod.ToolChoice) ![]u8 {
     // Legacy 签名 wrapper:把散落的 reasoning_effort + tool_choice 包成 RequestOverrides
     // 转给 serializeOpenAIRequestWithOverrides。保留向后兼容(既有测试/调用方不动)。
@@ -3615,4 +3644,66 @@ test "OpenAIClient setReasoningEffort syncs overrides.reasoning_effort across no
     try provider.setReasoningEffort(null);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, null), client.reasoning_effort);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, null), client.overrides.reasoning_effort);
+}
+
+test "OpenAIClient: aborting during stalled DNS resolution returns Aborted promptly for chat_completions and responses" {
+    const platform = @import("platform");
+    const util_time = @import("metacodes-base").util.time;
+    const a = std.testing.allocator;
+
+    for ([_]struct { protocol: types.OpenAIProtocol, url: []const u8 }{
+        .{ .protocol = .chat_completions, .url = "http://stalled.invalid/v1/chat/completions" },
+        .{ .protocol = .responses, .url = "http://stalled.invalid/v1/responses" },
+    }) |case| {
+        var stalled = platform.test_support.StalledNameLookup.install();
+        defer stalled.remove();
+
+        var io_rt = platform.signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = OpenAIClient.init(a, io_rt.io(), "sk-loopback-test-only", "gpt-4o", case.url);
+        defer client.deinit();
+        client.protocol = case.protocol;
+
+        var err_capture: model_error.Capture = .{};
+        const err_scope = model_error.Scope.enter(&err_capture);
+        defer err_scope.exit();
+        var abort = AbortSignal.init();
+        const Aborter = struct {
+            stalled: *const platform.test_support.StalledNameLookup,
+            abort: *AbortSignal,
+            io: std.Io,
+            abort_sent_ms: std.atomic.Value(i64) = .init(0),
+            called: std.atomic.Value(bool) = .init(false),
+
+            fn run(ctx: *@This()) void {
+                ctx.stalled.awaitAsked(ctx.io, 1) catch return;
+                ctx.abort_sent_ms.store(util_time.nowMs(), .release);
+                ctx.called.store(true, .release);
+                ctx.abort.abort(.user_interrupt);
+            }
+        };
+        var aborter = Aborter{ .stalled = &stalled, .abort = &abort, .io = io_rt.io() };
+        const thread = try std.Thread.spawn(.{}, Aborter.run, .{&aborter});
+
+        const msgs = [_]types.ApiMessage{
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+        };
+        try std.testing.expectError(
+            error.Aborted,
+            client.provider().sendStreamRetry(&msgs, null, null, &abort, null, null, 3, 10, null, ""),
+        );
+        const ended_ms = util_time.nowMs();
+        thread.join();
+        try std.testing.expect(aborter.called.load(.acquire));
+        try std.testing.expect(ended_ms - aborter.abort_sent_ms.load(.acquire) < 500);
+        try std.testing.expectEqual(@as(u32, 1), stalled.asked());
+        try std.testing.expect(!err_capture.has_failure);
+
+        stalled.release();
+        var waited_ms: u32 = 0;
+        while (name_lookup.inFlight() != 0) : (waited_ms += 5) {
+            if (waited_ms >= 10_000) return error.TestUnexpectedResult;
+            try io_rt.io().sleep(.fromMilliseconds(5), .awake);
+        }
+    }
 }

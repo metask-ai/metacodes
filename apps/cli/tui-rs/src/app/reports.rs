@@ -29,10 +29,6 @@ pub enum Purpose {
         previous: Option<String>,
     },
     AddDir(String),
-    Kg,
-    KgPlanRoot,
-    KgPlan,
-    KgSync,
     SkillCatalog,
     SkillStates(super::skills::Catalog),
     SkillSaved(usize),
@@ -753,9 +749,11 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
     let pending = config["pending"].as_array().cloned().unwrap_or_default();
     let disabled = strings(&config, "disabled");
     let problems = config["problems"].as_array().cloned().unwrap_or_default();
+    let config_json = Path::new(state_root).join("config.json");
+    let config_json = config_json.display();
     if servers.is_empty() && pending.is_empty() && problems.is_empty() {
         out.plain(&format!(
-            "MCP servers: (none configured)\n\nmetacodes reads, highest precedence first:\n  {state_root}/config.json  {{\"mcpServers\": {{\"name\": {{\"command\": \"npx\", \"args\": [\"-y\", \"pkg\"]}}}}}}\n  ~/.claude.json (Claude Code user/local), <project>/.mcp.json (needs approval)\n  ~/.codex/config.toml [mcp_servers.<name>] (Codex)"
+            "MCP servers: (none configured)\n\nmetacodes reads, highest precedence first:\n  {config_json}  {{\"mcpServers\": {{\"name\": {{\"command\": \"npx\", \"args\": [\"-y\", \"pkg\"]}}}}}}\n  ~/.claude.json (Claude Code user/local), <project>/.mcp.json (needs approval)\n  ~/.codex/config.toml [mcp_servers.<name>] (Codex)"
         ));
         return out;
     }
@@ -829,8 +827,9 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
             ],
         };
         out.line(line);
-        let log = std::path::Path::new(state_root)
-            .join("logs/mcp")
+        let log = Path::new(state_root)
+            .join("logs")
+            .join("mcp")
             .join(format!("{name}.log"));
         let log = if !state_root.is_empty() && log.is_file() {
             format!("  log: {}", log.display())
@@ -856,7 +855,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s(" "),
                 accented(name),
                 s(format!(
-                    "  awaiting approval (project {}); add \"{name}\" to \"enabledMcpjsonServers\" in {state_root}/config.json",
+                    "  awaiting approval (project {}); add \"{name}\" to \"enabledMcpjsonServers\" in {config_json}",
                     str_of(p, "origin_path")
                 )),
             ]);
@@ -890,8 +889,10 @@ pub fn mcp_not_configured(config: &Value, name: &str, state_root: &str) -> Strin
         if str_of(p, "reason") == "rejected" {
             return format!("'{name}' is rejected by disabledMcpjsonServers.");
         }
+        let config_json = Path::new(state_root).join("config.json");
         return format!(
-            "'{name}' is a project server awaiting approval; add \"{name}\" to \"enabledMcpjsonServers\" in {state_root}/config.json, then reconnect."
+            "'{name}' is a project server awaiting approval; add \"{name}\" to \"enabledMcpjsonServers\" in {}, then reconnect.",
+            config_json.display()
         );
     }
     if strings(config, "disabled").iter().any(|d| d == name) {
@@ -985,7 +986,12 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
     };
     out.plain("Status");
     if state.info.unbound.is_some() {
-        out.plain(&format!("  Model:       {}", super::startup::NOT_SET_LINE));
+        let line = if state.info.model_choice_pending {
+            super::startup::MODEL_UNCHOSEN_LINE
+        } else {
+            super::startup::NOT_SET_LINE
+        };
+        out.plain(&format!("  Model:       {line}"));
     } else {
         route_status(&mut out, state, &model, value);
     }
@@ -997,7 +1003,10 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
             m.to_string()
         }
     };
-    out.plain(&format!("  Permissions: {}", canonical_mode(&mode)));
+    out.plain(&format!(
+        "  Permissions: {}",
+        crate::permission_mode::title(&mode)
+    ));
     out.plain(&format!(
         "  Skills:      {}",
         state.skill_count.unwrap_or(0)
@@ -1061,62 +1070,14 @@ pub fn parse_mode(name: &str) -> Option<&'static str> {
             "acceptEdits" | "accept_edits" => "acceptEdits",
             "auto" => "auto",
             "dontAsk" | "dont_ask" => "dontAsk",
-            "bypassPermissions" | "bypass_permissions" | "bypass" => "bypassPermissions",
+            "bypassPermissions" | "bypass_permissions" | "bypass" | "full_access" => {
+                "bypassPermissions"
+            }
             _ => continue,
         };
         return Some(mode);
     }
     None
-}
-
-pub const KG_USAGE: &str = "Usage: /kg [plan | sync]";
-
-pub fn kg_unavailable(v: &Value) -> Option<String> {
-    if v["ready"].as_bool() == Some(true) {
-        return None;
-    }
-    let degraded = &v["degraded"];
-    let kind = {
-        let k = str_of(degraded, "kind");
-        if k.is_empty() { "unconfigured" } else { k }
-    };
-    Some(format!(
-        "KG unavailable: {kind}\nReason: {}\nFix: {}",
-        str_of(degraded, "message"),
-        str_of(degraded, "hint")
-    ))
-}
-
-pub fn kg_report(json: &str) -> Styled {
-    let mut out = Styled::default();
-    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
-    if let Some(text) = kg_unavailable(&v) {
-        out.plain(&text);
-        return out;
-    }
-    out.plain(&format!(
-        "KG store: {}\ndomain:   {}",
-        str_of(&v, "transport"),
-        str_of(&v, "domain")
-    ));
-    if v["plan_root_id"].is_null() {
-        out.plain("No active plan or inbox for this project. One appears after a plan is approved or a task is created.");
-    }
-    out
-}
-
-fn cwd_request(state: &UiState) -> String {
-    serde_json::json!({ "cwd": state.info.cwd }).to_string()
-}
-
-pub fn kg_command(state: &mut UiState, args: &str) -> Vec<Effect> {
-    let arg = args.trim_matches([' ', '\t']);
-    match arg {
-        "" => vec![ask(Purpose::Kg, Slot::KgStatus, cwd_request(state))],
-        "plan" => vec![ask(Purpose::KgPlanRoot, Slot::KgStatus, cwd_request(state))],
-        "sync" => vec![ask(Purpose::KgSync, Slot::KgSync, cwd_request(state))],
-        _ => say(state, CellKind::CommandResult, KG_USAGE),
-    }
 }
 
 pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, String>) -> Vec<Effect> {
@@ -1505,57 +1466,6 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             }
             Vec::new()
         }
-        Purpose::Kg => match json {
-            Ok(json) => kg_report(&json).push(state),
-            Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
-        },
-        Purpose::KgPlanRoot => match json {
-            Ok(json) => {
-                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
-                if let Some(text) = kg_unavailable(&v) {
-                    return say(state, CellKind::CommandResult, &text);
-                }
-                match v["plan_root_id"].as_u64() {
-                    Some(root) => {
-                        let request = serde_json::json!({ "cwd": state.info.cwd, "root_id": root })
-                            .to_string();
-                        vec![ask(Purpose::KgPlan, Slot::KgPlan, request)]
-                    }
-                    None => say(
-                        state,
-                        CellKind::CommandResult,
-                        "This project has no kg_root, so there is no plan to show.",
-                    ),
-                }
-            }
-            Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
-        },
-        Purpose::KgPlan => match json {
-            Ok(json) => {
-                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
-                let md = str_of(&v, "markdown").trim_end_matches('\n').to_string();
-                say(state, CellKind::CommandResult, &md)
-            }
-            Err(err) => say(
-                state,
-                CellKind::CommandResult,
-                &format!("Could not render the plan: {err}"),
-            ),
-        },
-        Purpose::KgSync => match json {
-            Ok(json) => {
-                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
-                let n = |k: &str| v[k].as_u64().unwrap_or(0);
-                let text = format!(
-                    "Memory sync done: {} imported, {} failed, {} skipped (index or invalid path).",
-                    n("synced"),
-                    n("failed"),
-                    n("skipped")
-                );
-                say(state, CellKind::CommandResult, &text)
-            }
-            Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
-        },
     }
 }
 

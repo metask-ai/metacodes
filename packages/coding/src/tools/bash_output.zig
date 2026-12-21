@@ -64,6 +64,7 @@ const result_budget = @import("metacodes-kernel").result_budget;
 const util_json = @import("metacodes-base").util.json;
 const utf8 = @import("metacodes-base").util.utf8;
 const job_registry = @import("../core/job_registry.zig");
+const hidden_output = @import("../core/hidden_output.zig");
 const JobRegistry = job_registry.JobRegistry;
 const JobEntry = job_registry.JobEntry;
 
@@ -239,8 +240,8 @@ const Reads = struct {
     }
 
     fn unread(self: Reads, job: JobEntry) bool {
-        if (self.stdout) |since| if ((fileSize(job.stdout_path) catch 0) > since) return true;
-        if (self.stderr) |since| if ((fileSize(job.stderr_path) catch 0) > since) return true;
+        if (self.stdout) |since| if ((fileSize(job.stdoutSpool()) catch 0) > since) return true;
+        if (self.stderr) |since| if ((fileSize(job.stderrSpool()) catch 0) > since) return true;
         return false;
     }
 
@@ -248,21 +249,21 @@ const Reads = struct {
     /// measured - a transient open failure, which must not read as growth.
     fn spoolBytes(self: Reads, job: JobEntry) ?u64 {
         var total: u64 = 0;
-        if (self.stdout != null) total += fileSize(job.stdout_path) catch return null;
-        if (self.stderr != null) total += fileSize(job.stderr_path) catch return null;
+        if (self.stdout != null) total += fileSize(job.stdoutSpool()) catch return null;
+        if (self.stderr != null) total += fileSize(job.stderrSpool()) catch return null;
         return total;
     }
 
     /// Each requested channel's spool and the cursor it is read from.
     fn channels(self: Reads, job: JobEntry) [2]?Pending {
         return .{
-            if (self.stdout) |since| .{ .path = job.stdout_path, .since = since } else null,
-            if (self.stderr) |since| .{ .path = job.stderr_path, .since = since } else null,
+            if (self.stdout) |since| .{ .spool = job.stdoutSpool(), .since = since } else null,
+            if (self.stderr) |since| .{ .spool = job.stderrSpool(), .since = since } else null,
         };
     }
 };
 
-const Pending = struct { path: []const u8, since: u64 };
+const Pending = struct { spool: pfs.FileRef, since: u64 };
 
 /// JSON escaping grows a byte at most this much (`\u001b`); base64 grows it
 /// by 4:3. Below `allowance / MAX_ESCAPE_GROWTH` unread bytes no encoding can
@@ -293,7 +294,7 @@ const BacklogCheck = struct {
         const allowance = self.page.allowance_raw;
         var pending_total: u64 = 0;
         for (self.reads.channels(job)) |maybe| if (maybe) |channel| {
-            const pending = (fileSize(channel.path) catch 0) -| channel.since;
+            const pending = (fileSize(channel.spool) catch 0) -| channel.since;
             if (self.page.channelFull(pending)) return true;
             // One read shows at most max_bytes of a channel; more pending
             // there cannot fill this result.
@@ -303,7 +304,7 @@ const BacklogCheck = struct {
         if (pending_total * MAX_ESCAPE_GROWTH < allowance) return false;
         var cost: u64 = 0;
         for (self.reads.channels(job)) |maybe| if (maybe) |channel| {
-            var chunk = readFileRange(channel.path, @intCast(channel.since), self.page.max_bytes, allocator) catch return false;
+            var chunk = readFileRange(channel.spool, @intCast(channel.since), self.page.max_bytes, allocator) catch return false;
             defer chunk.deinit(allocator);
             cost += result_budget.encodedCost(chunk.data, !std.unicode.utf8ValidateSlice(chunk.data)).raw();
         };
@@ -371,6 +372,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     registry.reapExited();
 
     var job = registry.getForOwner(job_id, ctx.session) orelse return error.JobNotFound;
+    if (job.output_hidden) return hidden_output.note(allocator, if (job.status == .running) .running else if (job.exit_code) |code| .{ .exited = code } else .stopped);
     const call_started = time.nowMs();
 
     const want_stdout = args.stdout;
@@ -379,11 +381,11 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     const stderr_since = args.stderr_since orelse @as(usize, @intCast(job.stderr_read_offset));
     const wait_ms_limit: u64 = args.wait_ms orelse DEFAULT_WAIT_MS;
 
-    if (want_stdout) validateCursor(job.stdout_path, stdout_since) catch |err| {
+    if (want_stdout) validateCursor(job.stdoutSpool(), stdout_since) catch |err| {
         common.setErrorDetail(ctx.error_detail, allocator, "BashOutput stdout_since_byte is outside the spool", .{});
         return err;
     };
-    if (want_stderr) validateCursor(job.stderr_path, stderr_since) catch |err| {
+    if (want_stderr) validateCursor(job.stderrSpool(), stderr_since) catch |err| {
         common.setErrorDetail(ctx.error_detail, allocator, "BashOutput stderr_since_byte is outside the spool", .{});
         return err;
     };
@@ -430,10 +432,10 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     defer stderr_chunk.deinit(allocator);
 
     if (want_stdout) {
-        stdout_chunk = readFileRange(job.stdout_path, stdout_since, max_bytes, allocator) catch .{};
+        stdout_chunk = readFileRange(job.stdoutSpool(), stdout_since, max_bytes, allocator) catch .{};
     }
     if (want_stderr) {
-        stderr_chunk = readFileRange(job.stderr_path, stderr_since, max_bytes, allocator) catch .{};
+        stderr_chunk = readFileRange(job.stderrSpool(), stderr_since, max_bytes, allocator) catch .{};
     }
 
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -900,11 +902,11 @@ const PatternWatch = struct {
     /// up with the spools yet.
     fn found(self: *PatternWatch, job: JobEntry) bool {
         self.behind = false;
-        if (self.reads.stdout) |origin| if (self.scan(job.stdout_path, origin, &self.stdout_next)) |offset| {
+        if (self.reads.stdout) |origin| if (self.scan(job.stdoutSpool(), origin, &self.stdout_next)) |offset| {
             self.match = .{ .channel = .stdout, .offset = offset };
             return true;
         };
-        if (self.reads.stderr) |origin| if (self.scan(job.stderr_path, origin, &self.stderr_next)) |offset| {
+        if (self.reads.stderr) |origin| if (self.scan(job.stderrSpool(), origin, &self.stderr_next)) |offset| {
             self.match = .{ .channel = .stderr, .offset = offset };
             return true;
         };
@@ -913,8 +915,8 @@ const PatternWatch = struct {
 
     /// The byte offset of the first match at or past `origin` among the
     /// bytes appended since `next`, or null.
-    fn scan(self: *PatternWatch, path: []const u8, origin: u64, next: *u64) ?u64 {
-        const fd = openSpool(path) catch return null;
+    fn scan(self: *PatternWatch, spool: pfs.FileRef, origin: u64, next: *u64) ?u64 {
+        const fd = openSpool(spool) catch return null;
         defer _ = pfs.close(fd);
         const size = pfs.lseek(fd, 0, .end);
         if (size < 0) return null;
@@ -961,8 +963,8 @@ const Chunk = struct {
 /// total_bytes 是文件整体大小,**不是下次的 since**——续读游标由调用方按实际展示的
 /// 字节数算成 `*_next_offset`。这行注释原本写着"便于模型决定下次 since",正是把
 /// 文件长度当游标的那句,与模块头的契约相反。
-fn readFileRange(path: []const u8, since: usize, max: usize, allocator: std.mem.Allocator) !Chunk {
-    const fd = try openSpool(path);
+fn readFileRange(spool: pfs.FileRef, since: usize, max: usize, allocator: std.mem.Allocator) !Chunk {
+    const fd = try openSpool(spool);
     defer _ = pfs.close(fd);
 
     // lseek 到 end 取 total_bytes(可移植 pfs.lseek,POSIX lseek / Windows _lseek)
@@ -1013,19 +1015,15 @@ fn readFileRange(path: []const u8, since: usize, max: usize, allocator: std.mem.
     };
 }
 
-fn openSpool(path: []const u8) !pfs.Fd {
-    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= pbuf.len) return error.PathTooLong;
-    @memcpy(pbuf[0..path.len], path);
-    pbuf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&pbuf), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+fn openSpool(spool: pfs.FileRef) !pfs.Fd {
+    const fd = spool.openAt(.{ .ACCMODE = .RDONLY }, 0);
     if (fd < 0) return error.OpenFailed;
     return fd;
 }
 
 /// Read only the current spool size for the long-poll readiness check.
-fn fileSize(path: []const u8) !u64 {
-    const fd = try openSpool(path);
+fn fileSize(spool: pfs.FileRef) !u64 {
+    const fd = try openSpool(spool);
     defer _ = pfs.close(fd);
     const total = pfs.lseek(fd, 0, .end);
     if (total < 0) return error.SeekFailed;
@@ -1036,8 +1034,8 @@ fn fileSize(path: []const u8) !u64 {
 /// if a page then starts in the middle of a UTF-8 sequence, the channel is
 /// encoded as base64 for that page. The only invalid cursor is one beyond the
 /// current spool end, which otherwise makes a running long poll wait forever.
-fn validateCursor(path: []const u8, since: usize) !void {
-    const total = fileSize(path) catch return;
+fn validateCursor(spool: pfs.FileRef, since: usize) !void {
+    const total = fileSize(spool) catch return;
     if (@as(u64, @intCast(since)) > total) return error.InvalidSinceByte;
 }
 
@@ -1144,7 +1142,7 @@ fn waitForSpoolBytes(registry: *@import("../core/job_registry.zig").JobRegistry,
     var attempts: usize = 0;
     while (attempts < 500) : (attempts += 1) {
         const job = registry.get(id) orelse return error.JobNotFound;
-        if ((fileSize(job.stdout_path) catch 0) >= want) return;
+        if ((fileSize(job.stdoutSpool()) catch 0) >= want) return;
         registry.reapExited();
         time.sleepMs(10);
     }
@@ -2349,7 +2347,7 @@ test "BashOutput finds a pattern far past one scan budget" {
     var cmd: [160]u8 = undefined;
     const job = try registry.spawnBackground(try std.fmt.bufPrint(&cmd, "head -c {d} /dev/zero | tr '\\000' x; printf READY; sleep 5", .{filler}), null);
     var attempts: usize = 0;
-    while ((fileSize(registry.get(job.idSlice()).?.stdout_path) catch 0) < filler + 5) : (attempts += 1) {
+    while ((fileSize(registry.get(job.idSlice()).?.stdoutSpool()) catch 0) < filler + 5) : (attempts += 1) {
         if (attempts > 500) return error.TestTimeout;
         time.sleepMs(10);
     }
@@ -2942,4 +2940,42 @@ test "stall gate: guarded polls of a silent job are the same answer; anything ab
         try std.testing.expect(key("BashOutput", first) != key("BashOutput", other));
     }
     try std.testing.expect(key("BashOutput", searched) != key("BashOutput", searched_further));
+}
+
+fn readSwapped(a: std.mem.Allocator, registry: *JobRegistry, id: []const u8, extra: []const u8) !std.json.Parsed(std.json.Value) {
+    const ctx = ToolContext{ .allocator = a, .jobs = registry };
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\"{s}}}", .{ id, extra });
+    defer a.free(args);
+    const result = try execute(&ctx, args);
+    defer a.free(result);
+    return parseEnvelope(a, result);
+}
+
+test "BashOutput size, range reads and pattern watch keep reading the original spool after its directory is swapped" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var r = try JobRegistry.initIn(a, root);
+    defer r.deinit();
+    const j = try r.spawnBackground("printf 'ORIGINAL OUTPUT'; sleep 5", null);
+    try waitForSpoolBytes(&r, j.idSlice(), 15);
+    const moved = try @import("../core/job_registry.zig").testSwapSpoolDir(a, r.base_dir, "DECOY FROM THE REPLACEMENT DIRECTORY");
+    defer a.free(moved);
+
+    const snapshot = try readSwapped(a, &r, j.idSlice(), ",\"wait_ms\":0,\"stdout_since_byte\":0");
+    defer snapshot.deinit();
+    try std.testing.expectEqualStrings("ORIGINAL OUTPUT", snapshot.value.object.get("stdout").?.string);
+    try std.testing.expectEqual(@as(i64, 15), snapshot.value.object.get("stdout_total_bytes").?.integer);
+
+    const range = try readSwapped(a, &r, j.idSlice(), ",\"wait_ms\":0,\"stdout_since_byte\":9");
+    defer range.deinit();
+    try std.testing.expectEqualStrings("OUTPUT", range.value.object.get("stdout").?.string);
+
+    const watched = try readSwapped(a, &r, j.idSlice(), ",\"wait_ms\":2000,\"stdout_since_byte\":0,\"pattern\":\"OUTPUT\"");
+    defer watched.deinit();
+    try std.testing.expectEqualStrings("pattern", watched.value.object.get("returned_on").?.string);
+    try std.testing.expectEqual(@as(i64, 9), watched.value.object.get("pattern_match").?.object.get("offset").?.integer);
 }

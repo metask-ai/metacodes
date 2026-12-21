@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const ABI_REVISION = 35;
+const ABI_REVISION = 36;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -48,6 +48,7 @@ const STOP_REASONS = {
   6: 'tool_loop', 7: 'checkpoint_budget_exhausted', 8: 'checkpoint_resource_limit',
   9: 'budget', 10: 'backgrounded',
 };
+const STOP_ABORTED = 3;
 const TRANSCRIPT_OUTCOMES = { 0: 'none', 1: 'written', 2: 'failed' };
 const TRANSCRIPT_ERRORS = {
   0: null, 1: 'permission_denied', 2: 'no_space', 3: 'path_not_found',
@@ -114,8 +115,11 @@ function loadNative(explicit) {
     tried.push(candidate);
   }
   const error = new Error(
-    'metacodes: AgentCore shared library not found. Set METACODES_AGENTCORE_LIB or install ' +
-      `metacodes with its SDK. Tried: ${tried.join(', ')}`,
+    'metacodes: AgentCore shared library not found. Set METACODES_AGENTCORE_LIB, or ' +
+      'METACODES_AGENTCORE_SDK to an AgentCore bundle. A metacodes install keeps the SDK under ' +
+      '<prefix>/sdk/agentcore only when it is installed with one, and an install or update without one ' +
+      'removes it: install it again with scripts/install.sh --sdk <AgentCore bundle> (or --dev --with-sdk ' +
+      `from a checkout), or install.ps1 -Sdk <AgentCore bundle> on Windows. Tried: ${tried.join(', ')}`,
   );
   error.code = 'LIBRARY_NOT_FOUND';
   throw error;
@@ -147,6 +151,23 @@ function copyCapabilities(entries) {
   });
 }
 
+function webSearchBackend(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new TypeError('webSearch must be an object');
+  for (const name of Object.keys(value)) {
+    if (!['baseUrl', 'model', 'apiKey', 'authScheme'].includes(name)) throw new TypeError(`webSearch has no option ${name}`);
+  }
+  const { baseUrl, model, apiKey, authScheme } = value;
+  if (typeof baseUrl !== 'string' || baseUrl === '') throw new TypeError('webSearch.baseUrl must be a non-empty string');
+  const backend = { base_url: baseUrl };
+  for (const [name, field, text] of [['model', 'model', model], ['apiKey', 'api_key', apiKey], ['authScheme', 'auth_scheme', authScheme]]) {
+    if (text === undefined) continue;
+    if (typeof text !== 'string' || text === '') throw new TypeError(`webSearch.${name} must be a non-empty string`);
+    backend[field] = text;
+  }
+  return backend;
+}
+
 function toJson(value, what) {
   const text = JSON.stringify(value ?? null);
   if (typeof text !== 'string') throw new TypeError(`${what} is not JSON-serializable`);
@@ -173,7 +194,7 @@ function once(handle, fallbackStatus) {
   };
 }
 
-/** Define a tool implemented in JavaScript. `handler(args)` may be async. */
+/** Define a tool implemented in JavaScript. `handler(args, context)` may be async; context is { sessionId, runId, jobId }, jobId null unless a background sub-agent made the call. */
 function tool({ name, description, inputSchema, handler }) {
   if (!name || typeof handler !== 'function') throw new TypeError('tool needs a name and a handler');
   return {
@@ -188,6 +209,14 @@ class UiRequest {
   constructor(kind, data) {
     this.kind = kind;
     this.data = data;
+  }
+
+  get reason() {
+    return this.data.reason;
+  }
+
+  get toolServer() {
+    return this.data.tool ? this.data.tool.server : undefined;
   }
 
   _permission(choice) {
@@ -286,16 +315,21 @@ class Runtime {
       description: hostTool.description,
       schema: JSON.stringify(hostTool.inputSchema),
     }));
-    this._handle = this._native.runtimeCreate(this.tools, specs, (kind, handle, index, args) => {
-      this._dispatchTool(handle, index, args);
+    this._handle = this._native.runtimeCreate(this.tools, specs, (kind, handle, index, args, sessionId, runId, jobId) => {
+      this._dispatchTool(handle, index, args, { sessionId, runId, jobId: jobId === '' ? null : jobId });
     }, preview, resolvedSessionsDir);
   }
 
-  _dispatchTool(handle, index, args) {
+  _dispatchTool(handle, index, args, context) {
     const finish = once(handle, HOST_FAILED);
     const hostTool = this.hostTools[index];
-    Promise.resolve()
-      .then(() => hostTool.handler(args ? JSON.parse(args) : {}))
+    let started;
+    try {
+      started = Promise.resolve(hostTool.handler(args ? JSON.parse(args) : {}, context));
+    } catch (error) {
+      started = Promise.reject(error);
+    }
+    started
       .then((value) => (typeof value === 'string' ? value : toJson(value, `${hostTool.name} result`)))
       .then(
         (text) => finish(HOST_OK, text),
@@ -342,6 +376,7 @@ class Session {
       persistTranscript = false,
       diagnosticEvents = false,
       extendedEvents = false,
+      backgroundHostTools = true,
       hasPendingInput,
       tools,
       permissionMode = 'default',
@@ -351,15 +386,20 @@ class Session {
       ask = [],
       deny = [],
       modelCapabilities = [],
+      webSearch,
       onEvent,
       onUiRequest,
     } = options;
     const capabilities = copyCapabilities(modelCapabilities);
+    const backend = webSearchBackend(webSearch);
     if (typeof persistTranscript !== 'boolean') {
       throw new TypeError('persistTranscript must be a boolean');
     }
     if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
       throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
+    }
+    if (typeof backgroundHostTools !== 'boolean') {
+      throw new TypeError('backgroundHostTools must be a boolean');
     }
     if (hasPendingInput !== undefined && typeof hasPendingInput !== 'function') {
       throw new TypeError('hasPendingInput must be a function');
@@ -382,6 +422,7 @@ class Session {
         if (process.env[name]) { key = process.env[name]; break; }
       }
     }
+    if (backend && !key) throw new Error("webSearch needs the Session's apiKey");
     let selected = tools;
     if (!selected) {
       selected = [...runtime.tools, ...runtime.hostTools.map((hostTool) => hostTool.name)];
@@ -411,7 +452,7 @@ class Session {
         newSessionId,
         initialGoalJson,
         persistTranscript: persistTranscript ? 1 : 0,
-        callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0),
+        callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0) | (backgroundHostTools ? 4 : 0),
         pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,
         tools: selected,
@@ -422,6 +463,22 @@ class Session {
       },
       (kind, a, b) => this._dispatch(kind, a, b),
     );
+    if (backend) {
+      try {
+        this._native.sessionSetRoute(this._handle, JSON.stringify({
+          provider_kind_code: PROVIDERS[provider],
+          protocol_kind_code: protocol,
+          base_url: baseUrl,
+          api_key: key,
+          model,
+          web_search: backend,
+        }));
+      } catch (error) {
+        this._native.sessionDestroy(this._handle);
+        this._handle = null;
+        throw error;
+      }
+    }
   }
 
   _dispatch(kind, a, b) {
@@ -449,6 +506,13 @@ class Session {
         else this._idleCallbackError = this._idleCallbackError || error;
         finish(2, '');
       }
+    } else if (kind === 'run_thread_hold') {
+      try {
+        this._runThreadHook(b);
+      } catch (error) {
+        if (this._active && !this._active.error) this._active.error = error;
+      }
+      once(a, 0)(0, '');
     } else if (kind === 'pending_input') {
       const finish = once(a, 2);
       try {
@@ -547,47 +611,79 @@ class Session {
    * @returns {Promise<{text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
    */
   run(prompt, options = {}) {
-    return this._runInput(prompt, 1, options);
+    return this._runInput(prompt, 1, options).result;
   }
 
   continueHistory(options = {}) {
-    return this._runInput('', 5, options);
+    return this._runInput('', 5, options).result;
   }
 
   _runInput(prompt, kindCode, { maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate } = {}) {
+    const refuse = (error) => ({ run: null, result: Promise.reject(error) });
     if (this._idleCallbackError) {
       const error = this._idleCallbackError; this._idleCallbackError = null;
-      return Promise.reject(error);
+      return refuse(error);
     }
-    if (!this._handle) return Promise.reject(new Error('session is closed'));
-    if (this._active) return Promise.reject(new Error('a Run is already active on this session'));
+    if (!this._handle) return refuse(new Error('session is closed'));
+    if (this._active) return refuse(new Error('a Run is already active on this session'));
     const turns = maxTurns === undefined ? DEFAULT_MAX_TURNS : Number(maxTurns);
     if (!Number.isInteger(turns) || turns < 1 || turns > MAX_TURNS) {
-      return Promise.reject(new RangeError(`maxTurns must be between 1 and ${MAX_TURNS}`));
+      return refuse(new RangeError(`maxTurns must be between 1 and ${MAX_TURNS}`));
     }
     const budget = Number(streamRetryBudget);
     if (!Number.isInteger(budget) || budget < 0 || budget > MAX_STREAM_RETRY_BUDGET) {
-      return Promise.reject(new RangeError(`streamRetryBudget must be between 0 and ${MAX_STREAM_RETRY_BUDGET}`));
+      return refuse(new RangeError(`streamRetryBudget must be between 0 and ${MAX_STREAM_RETRY_BUDGET}`));
     }
-    return new Promise((resolve, reject) => {
-      const runId = this._nextRunId++;
-      this._active = { runId, state: new RunState(), onEvent, resolve, reject, error: null };
+    let run = null;
+    const result = new Promise((resolve, reject) => {
+      const record = {
+        runId: this._nextRunId++, state: new RunState(), onEvent, resolve, reject, error: null,
+        abortRequested: false, started: false,
+      };
+      let json;
+      let token = 0;
       try {
-        let json;
-        let token = 0;
         if (constraints != null || requestGate != null) {
           if (constraints != null && (typeof constraints !== 'object' || Array.isArray(constraints))) throw new TypeError('constraints must be an object');
           if (requestGate != null && typeof requestGate !== 'function') throw new TypeError('requestGate must be a function');
           json = JSON.stringify(constraints || {});
-          if (requestGate) { token = this._nextConstraintId++; this._constraintCallbacks.set(token, requestGate); }
         }
-        try { this._native.sessionRun(this._handle, runId, String(prompt), turns, budget, kindCode, json, token, requestGate ? 1 : 0); }
-        catch (error) { if (token) this._constraintCallbacks.delete(token); throw error; }
       } catch (error) {
-        this._active = null;
         reject(error);
+        return;
       }
+      if (requestGate) { token = this._nextConstraintId++; this._constraintCallbacks.set(token, requestGate); }
+      run = record;
+      this._active = record;
+      const text = String(prompt);
+      queueMicrotask(() => this._startRun(record, [text, turns, budget, kindCode, json, token, requestGate ? 1 : 0]));
     });
+    return { run, result };
+  }
+
+  _startRun(record, args) {
+    const token = args[5];
+    if (record.abortRequested || !this._handle) {
+      if (token) this._constraintCallbacks.delete(token);
+      if (!this._handle) {
+        this._active = null;
+        record.reject(new Error('session is closed'));
+        return;
+      }
+      this._done({
+        status: 0, statusName: 'OK', stopReasonCode: STOP_ABORTED, turns: 0, toolCalls: 0, inputAccepted: 0,
+        inputAdopted: 0, transcriptOutcomeCode: 0, transcriptErrorCode: 0, diagnostic: '',
+      });
+      return;
+    }
+    record.started = true;
+    try {
+      this._native.sessionRun(this._handle, record.runId, ...args, typeof this._runThreadHook === 'function' ? 1 : 0);
+    } catch (error) {
+      if (token) this._constraintCallbacks.delete(token);
+      this._active = null;
+      record.reject(error);
+    }
   }
 
   /** Run `prompt` and iterate over its events; `stream.result` resolves to the RunResult. */
@@ -600,14 +696,15 @@ class Session {
       queue.push(event);
       if (wake) { wake(); wake = null; }
     };
-    const result = this.run(prompt, { ...options, onEvent: push }).then(
+    const started = this._runInput(prompt, 1, { ...options, onEvent: push });
+    const result = started.result.then(
       (value) => { finished = true; if (wake) wake(); return value; },
       (error) => { finished = true; failure = error; if (wake) wake(); throw error; },
     );
     result.catch(() => {});
     return {
       result,
-      abort: () => this.abort(),
+      abort: () => this._abortRun(started.run),
       async *[Symbol.asyncIterator]() {
         while (true) {
           if (queue.length) { yield queue.shift(); continue; }
@@ -621,7 +718,13 @@ class Session {
 
   /** Ask the active Run to stop; it settles with stopReason 'aborted'. */
   abort() {
-    if (this._active && this._handle) this._native.sessionAbort(this._handle, this._active.runId);
+    this._abortRun(this._active);
+  }
+
+  _abortRun(run) {
+    if (!run || run !== this._active || !this._handle) return;
+    run.abortRequested = true;
+    if (run.started) this._native.sessionAbort(this._handle, run.runId);
   }
 
   abortShell(operationId) {
@@ -717,6 +820,7 @@ class Session {
 
   async closeAsync() {
     if (!this._handle) return;
+    if (this._active && !this._active.started) throw new Error('a Run is active on this session');
     await this._native.sessionDestroyAsync(this._handle);
     this._handle = null;
     this._constraintCallbacks.clear();
@@ -725,6 +829,7 @@ class Session {
 
   close() {
     if (!this._handle) return;
+    if (this._active && !this._active.started) throw new Error('a Run is active on this session');
     this._native.sessionDestroy(this._handle);
     this._constraintCallbacks.clear();
     this._handle = null;

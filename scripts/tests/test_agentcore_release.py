@@ -35,11 +35,9 @@ DIGEST = "a" * 64
 CHANGES = """# AgentCore changelog
 
 ## Unreleased
-
-### Added
-
-- a Host-visible feature.
 """
+SDK_FRAGMENT = f"{contract.SDK_FRAGMENTS_DIR}/1.added.md"
+SDK_FRAGMENT_BODY = "- a Host-visible feature.\n"
 TARGET = "riscv64-linux-gnu"  # no host can load it, so nothing tries to
 TAG = "manylinux_2_28_riscv64"
 
@@ -55,6 +53,8 @@ def write_tree(root: Path, version: str = "0.13.0-dev", revision: int = 26, main
         contract.PY_INIT: f'__version__ = "{contract.python_version(version)}"\n',
         contract.NODE_PACKAGE: json.dumps({"name": "metacodes", "version": contract.node_version(version)}, indent=2) + "\n",
         contract.SDK_CHANGELOG: CHANGES,
+        f"{contract.SDK_FRAGMENTS_DIR}/README.md": "# readme\n",
+        SDK_FRAGMENT: SDK_FRAGMENT_BODY,
         contract.LEDGER: contract.dump_ledger(contract.Ledger()),
         contract.ABI_AUTHORITY: f"pub const ABI_VERSION_V1: u32 = 1;\npub const ABI_REVISION: u32 = {revision};\n",
         "sdk/metask/agentcore.h": f"#define METASK_AGENTCORE_ABI_REVISION {revision}u\n",
@@ -145,8 +145,9 @@ class Tree(unittest.TestCase):
 
     def change_input(self, text: str = "pub const x = 2;\n") -> None:
         (self.root / "src" / "lib.zig").write_text(text, encoding="utf-8")
-        changes = (self.root / contract.SDK_CHANGELOG).read_text(encoding="utf-8")
-        (self.root / contract.SDK_CHANGELOG).write_text(changes + "\n### Fixed\n\n- a fix.\n", encoding="utf-8")
+        frag = self.root / contract.SDK_FRAGMENTS_DIR / "2.fixed.md"
+        frag.parent.mkdir(parents=True, exist_ok=True)
+        frag.write_bytes(b"- a fix.\n")
 
 
 class VersionMappingTest(unittest.TestCase):
@@ -230,8 +231,15 @@ class InputDigestTest(Tree):
         contract.set_sdk_version(self.root, "0.13.0")
         rc.apply_version(self.root, "0.10.0")
         (self.root / contract.SDK_CHANGELOG).write_text("# changed\n", encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "extra.added.md").write_bytes(b"- extra.\n")
+        git(self.root, "add", f"{contract.SDK_FRAGMENTS_DIR}/extra.added.md")
         (self.root / contract.LEDGER).write_text(contract.dump_ledger(contract.Ledger()) + "\n", encoding="utf-8")
         (self.root / "doc" / "note.md").write_text("changed\n", encoding="utf-8")
+        self.assertEqual(release.input_digest(self.root), before)
+        (self.root / contract.SDK_FRAGMENTS_DIR / "extra.added.md").write_bytes(b"- modified.\n")
+        self.assertEqual(release.input_digest(self.root), before)
+        (self.root / contract.SDK_FRAGMENTS_DIR / "extra.added.md").unlink()
+        git(self.root, "rm", "-q", f"{contract.SDK_FRAGMENTS_DIR}/extra.added.md")
         self.assertEqual(release.input_digest(self.root), before)
 
     def test_inputs_are(self) -> None:
@@ -282,6 +290,8 @@ class InputDigestTest(Tree):
             self.assertIn(expected, paths)
         for version_record in (contract.SDK_VERSION, contract.LEDGER, contract.SDK_CHANGELOG, common.VERSION_ZIG):
             self.assertNotIn(version_record, paths)
+        for path in paths:
+            self.assertFalse(path.startswith(f"{contract.SDK_FRAGMENTS_DIR}/"), path)
 
     def test_runner_runtime_bytes_and_staging_change_the_release_input_digest(self) -> None:
         for rel in ("vendor/tinykg/manifest.json", "vendor/tinykg/bin/tinykg", "vendor/tinykg/LICENSE",
@@ -386,13 +396,17 @@ class AbiBumpTest(Tree):
 
     def test_the_cut_records_the_new_mapping_and_needs_migration(self) -> None:
         self.bump()
-        (self.root / contract.SDK_CHANGELOG).write_text(CHANGES, encoding="utf-8")
-        with self.assertRaisesRegex(common.CutError, "### Migration"):
+        (self.root / contract.SDK_FRAGMENTS_DIR / "9.added.md").write_bytes(b"- added note.\n")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "9.security.md").write_bytes(b"- security note.\n")
+        with self.assertRaisesRegex(common.CutError, r"\*\.migration\.md"):
             release.apply_cut(self.root, "0.14.0", "2026-11-02")
-        (self.root / contract.SDK_CHANGELOG).write_text(CHANGES + "\n### Migration\n\n- rebuild against 27.\n", encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "9.migration.md").write_bytes(b"- rebuild against 27.\n")
         with self.assertRaisesRegex(common.CutError, "needs at least a minor"):
             release.apply_cut(self.root, "0.13.1", "2026-11-02")
         release.apply_cut(self.root, "0.14.0", "2026-11-02")
+        section = common.release_section(common.read(self.root, contract.SDK_CHANGELOG), "0.14.0", contract.SDK_CHANGELOG)
+        self.assertLess(section.index("### Security"), section.index("### Added"))
+        self.assertLess(section.index("### Added"), section.index("### Migration"))
         latest = contract.load_ledger(self.root).latest
         self.assertEqual((latest.version, latest.abi_revision), ("0.14.0", 27))
         self.assertEqual(contract.load_ledger(self.root).by_version("0.13.0").abi_revision, 26)
@@ -427,8 +441,17 @@ class ApplyCutTest(Tree):
             release.apply_cut(self.root, "0.12.0", "2026-11-01")
 
     def test_an_empty_changelog_is_refused(self) -> None:
-        (self.root / contract.SDK_CHANGELOG).write_text("# x\n\n## Unreleased\n", encoding="utf-8")
+        (self.root / SDK_FRAGMENT).unlink()
         with self.assertRaisesRegex(common.CutError, "a release needs release notes"):
+            release.apply_cut(self.root, "0.13.0", "2026-11-01")
+
+    def test_sdk_cut_rejects_nonempty_unreleased_and_unknown_suffix(self) -> None:
+        (self.root / contract.SDK_CHANGELOG).write_text(CHANGES + "\n### Added\n\n- leftover.\n", encoding="utf-8")
+        with self.assertRaisesRegex(common.CutError, "must be empty"):
+            release.apply_cut(self.root, "0.13.0", "2026-11-01")
+        (self.root / contract.SDK_CHANGELOG).write_text(CHANGES, encoding="utf-8")
+        (self.root / contract.SDK_FRAGMENTS_DIR / "1.bogus.md").write_bytes(b"- bad.\n")
+        with self.assertRaisesRegex(common.CutError, "invalid fragment name"):
             release.apply_cut(self.root, "0.13.0", "2026-11-01")
 
     def test_unchanged_inputs_have_nothing_to_release(self) -> None:
@@ -856,8 +879,7 @@ class DoorTest(Tree):
     def test_an_archive_without_lean_kernels_is_refused(self) -> None:
         self.replace_sdk(include_lean_kernels=False)
         found = self.findings()
-        self.assertIn("missing Lean governance kernel asset libexec/metacodes/metacodes-formal-kernel", found)
-        self.assertIn("missing Lean governance kernel asset libexec/metacodes/metacodes-project-kernel", found)
+        self.assertIn("missing Lean governance kernel asset libexec/metacodes/metacodes-lean-kernel", found)
         self.assertIn("missing Lean governance kernel asset licenses/lean4-LICENSE", found)
 
     def test_a_missing_base_archive_is_refused(self) -> None:
@@ -999,10 +1021,10 @@ class DoorTest(Tree):
 
     def test_an_archive_with_mismatched_kernel_provenance_is_refused(self) -> None:
         self.replace_sdk(overrides={
-            "libexec/metacodes/metacodes-formal-kernel.provenance.json": json.dumps({"binary_sha256": "0" * 64}) + "\n",
+            "libexec/metacodes/metacodes-lean-kernel.provenance.json": json.dumps({"binary_sha256": "0" * 64}) + "\n",
         })
         found = self.findings()
-        self.assertIn("metacodes-formal-kernel.provenance.json records binary_sha256=", found)
+        self.assertIn("metacodes-lean-kernel.provenance.json records binary_sha256=", found)
 
     def test_no_agentcore_archive_is_refused(self) -> None:
         for path in self.dist.glob("metask-agentcore-*"):
@@ -1120,6 +1142,31 @@ class MainDoorTest(Tree):
         self.make_unit(revision=25)
         self.assertIn("states ABI revision 25", self.findings())
 
+    def test_a_tar_xz_holds_the_files_of_the_tar_gz_beside_it(self) -> None:
+        xz = self.dist / f"metacodes-0.10.0-{TARGET}.tar.xz"
+        gz = self.dist / f"metacodes-0.10.0-{TARGET}.tar.gz"
+        self.assertTrue(xz.is_file() and gz.is_file())
+        with tarfile.open(gz, "r:gz") as source, tarfile.open(xz, "w:xz") as rewritten:
+            for member in source.getmembers():
+                data = source.extractfile(member).read() if member.isfile() else None
+                if data is not None and member.name.endswith("/bin/metacodes"):
+                    data += b"changed"
+                    member.size = len(data)
+                rewritten.addfile(member, io.BytesIO(data) if data is not None else None)
+        self.assertIn(f"{xz.name} does not hold the files of {gz.name}", self.findings())
+        gz.unlink()
+        self.assertIn(f"{xz.name} has no {gz.name} beside it", self.findings())
+
+    def test_a_tar_xz_of_another_abi_is_refused(self) -> None:
+        xz = self.dist / f"metacodes-0.10.0-{TARGET}.tar.xz"
+        coordinate = f"metacodes-0.10.0-{TARGET}"
+        manifest = json.dumps({"contract": {"binary_abi_revision": 25}}).encode("utf-8")
+        with tarfile.open(xz, "w:xz") as rewritten:
+            info = tarfile.TarInfo(f"{coordinate}/manifest.json")
+            info.size = len(manifest)
+            rewritten.addfile(info, io.BytesIO(manifest))
+        self.assertIn(f"{xz.name} states ABI revision 25", self.findings())
+
     def test_no_unit_is_refused(self) -> None:
         for path in self.dist.glob("metacodes-0.10.0-*"):
             path.unlink()
@@ -1197,7 +1244,7 @@ class NotesTest(Tree):
         (self.root / common.CHANGELOG).write_text("# Changelog\n\n## Unreleased\n\n## 0.10.0 — 2026-11-01\n\n### Fixed\n\n- main fix.\n\n## 0.10.1 — 2026-11-02\n\n### Fixed\n\n- main fix 2.\n", encoding="utf-8")
 
     def test_agentcore_notes_name_version_abi_changes_and_migration(self) -> None:
-        common.write(self.root, contract.SDK_CHANGELOG, CHANGES + "\n### Migration\n\n- do this.\n")
+        common.write(self.root, f"{contract.SDK_FRAGMENTS_DIR}/2.migration.md", "- do this.\n")
         release.apply_cut(self.root, "0.13.0", "2026-11-01")
         notes = release_notes.release_notes(self.root, "agentcore-v0.13.0")
         self.assertTrue(notes.startswith("## AgentCore 0.13.0\n"))
@@ -1226,8 +1273,8 @@ class NotesTest(Tree):
             release_notes.release_notes(self.root, "agentcore-v0.13.0")
 
     def test_long_agentcore_notes_fit_a_release(self) -> None:
-        long = "## Unreleased\n\n### Added\n\n" + "".join(f"- entry {i} {'x' * 200}\n" for i in range(2000))
-        common.write(self.root, contract.SDK_CHANGELOG, long)
+        long = "".join(f"- entry {i} {'x' * 200}\n" for i in range(2000))
+        common.write(self.root, SDK_FRAGMENT, long)
         release.apply_cut(self.root, "0.13.0", "2026-11-01")
         notes = release_notes.release_notes(self.root, "agentcore-v0.13.0")
         self.assertLessEqual(len(notes.encode("utf-8")), release_notes.RELEASE_BODY_LIMIT)
@@ -1239,7 +1286,9 @@ class CutCommandTest(Tree):
 
     def setUp(self) -> None:
         super().setUp()
-        common.write(self.root, common.CHANGELOG, "# Changelog\n\n## Unreleased\n\n### Added\n\n- main feature.\n")
+        common.write(self.root, common.CHANGELOG, "# Changelog\n\n## Unreleased\n")
+        (self.root / rc.FRAGMENTS_DIR).mkdir(exist_ok=True)
+        common.write(self.root, f"{rc.FRAGMENTS_DIR}/1.added.md", "- main feature.\n")
         (self.root / rc.PROTOCOL).parent.mkdir(parents=True)
         common.write(self.root, rc.PROTOCOL, "{}\n")
         self.commit("feat: a feature")
@@ -1252,7 +1301,7 @@ class CutCommandTest(Tree):
             patcher = mock.patch.object(rc, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = mock.patch.object(rc, "open_pr", side_effect=lambda root, branch, title, body, label, dry_run: self.opened.update(branch=branch, title=title, body=body, label=label))
+        patcher = mock.patch.object(rc, "open_pr", side_effect=lambda root, branch, title, body, label, dry_run, removed_fragments=(): self.opened.update(branch=branch, title=title, body=body, label=label, removed_fragments=list(removed_fragments)))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -1345,7 +1394,7 @@ class RehearseTest(Tree):
                 return subprocess.CompletedProcess(argv, 0)
             return real_run(argv, *args, **kwargs)
 
-        fake_pins = [f"-Dformal-kernel-sha256={'a' * 64}", f"-Dproject-kernel-sha256={'b' * 64}"]
+        fake_pins = [f"-Dlean-kernel-sha256={'a' * 64}"]
         with (
             mock.patch.object(release.subprocess, "run", side_effect=fake_run),
             mock.patch.object(release.kernel_pins, "pins", return_value=fake_pins),
@@ -1366,8 +1415,7 @@ class RehearseTest(Tree):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0][:4], ["zig", "build", "kernels:stage", "-Dlean-kernels=on"])
         self.assertEqual(calls[1][:3], ["zig", "build", "agentcore:archive"])
-        self.assertIn(f"-Dformal-kernel-sha256={'a' * 64}", calls[1])
-        self.assertIn(f"-Dproject-kernel-sha256={'b' * 64}", calls[1])
+        self.assertIn(f"-Dlean-kernel-sha256={'a' * 64}", calls[1])
 
     def test_rehearse_runs_strict_doctor_on_unpacked_bundle(self) -> None:
         self.release_built()
@@ -1383,7 +1431,7 @@ class RehearseTest(Tree):
                 return subprocess.CompletedProcess(argv, 0)
             return real_run(argv, *args, **kwargs)
 
-        fake_pins = [f"-Dformal-kernel-sha256={'a' * 64}", f"-Dproject-kernel-sha256={'b' * 64}"]
+        fake_pins = [f"-Dlean-kernel-sha256={'a' * 64}"]
         archive_stub = work / "dist" / f"metask-agentcore-0.13.1-{TARGET}.tar.gz"
         unpacked_stub = work / "unpacked" / f"metask-agentcore-0.13.1-{TARGET}"
         with (
@@ -1415,7 +1463,7 @@ class RehearseTest(Tree):
                 return subprocess.CompletedProcess(argv, 0)
             return real_run(argv, *args, **kwargs)
 
-        fake_pins = [f"-Dformal-kernel-sha256={'a' * 64}", f"-Dproject-kernel-sha256={'b' * 64}"]
+        fake_pins = [f"-Dlean-kernel-sha256={'a' * 64}"]
         base_stub = work / "dist" / "metacodes_base-0.13.1.tar.gz"
         with (
             mock.patch.object(release.subprocess, "run", side_effect=fake_run),
@@ -1468,24 +1516,24 @@ class RehearseTest(Tree):
         outcome = self.run_rehearse()
         self.assertIn("rehearsed a formal AgentCore 0.14.0", outcome)
 
-        # Also covers an already-present but empty `### Migration` heading.
-        common.write(self.root, contract.SDK_CHANGELOG, CHANGES + "\n### Migration\n")
-        self.commit("docs: empty migration heading")
+        common.write(self.root, SDK_FRAGMENT, SDK_FRAGMENT_BODY)
+        self.commit("docs: non-migration fragment only")
         outcome = self.run_rehearse()
         self.assertIn("rehearsed a formal AgentCore 0.14.0", outcome)
 
-        with self.assertRaisesRegex(common.CutError, "### Migration"):
+        with self.assertRaisesRegex(common.CutError, r"\*\.migration\.md"):
             release.apply_cut(self.root, "0.14.0", "2026-11-02")
 
     def test_malformed_changelog_is_still_refused_by_rehearse(self) -> None:
         self.release_built()
         rc.apply_version(self.root, "0.10.1-dev")
         (self.root / "src" / "lib.zig").write_text("pub const x = 2;\n", encoding="utf-8")
-        common.write(self.root, contract.SDK_CHANGELOG, "# AgentCore changelog\n\n## Unreleased\n\n### Bogus\n")
-        self.commit("fix: bogus subsection")
-        with self.assertRaisesRegex(common.CutError, "### Bogus"):
+        common.write(self.root, f"{contract.SDK_FRAGMENTS_DIR}/1.bogus.md", "- bad.\n")
+        self.commit("fix: bogus fragment")
+        with self.assertRaisesRegex(common.CutError, "invalid fragment name"):
             self.run_rehearse()
 
+        (self.root / contract.SDK_FRAGMENTS_DIR / "1.bogus.md").unlink()
         common.write(self.root, contract.SDK_CHANGELOG, "# AgentCore changelog\n")
         self.commit("fix: missing unreleased")
         with self.assertRaisesRegex(common.CutError, "expected exactly one '## Unreleased'"):
@@ -1536,8 +1584,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.text.count("agentcore_release.py package-base"), 1)
         self.assertIn('agentcore_release.py package-base --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --verify-consumer', self.text)
         self.assertIn('base_archive="metacodes_base-${RELEASE_REF#agentcore-v}.tar.gz"', self.text)
-        self.assertEqual(self.text.count("agentcore:archive -Dtarget"), 4)
-        self.assertEqual(self.text.count('-Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"'), 2)
+        self.assertEqual(self.text.count("agentcore:archive -Dtarget"), 2)
+        self.assertEqual(self.text.count('-Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"'), 0)
         self.assertNotIn("fetch-reused", self.text)
         self.assertIn('verify-dist --product "$RELEASE_PRODUCT"', self.text)
         self.assertIn("zig build agentcore:gate -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --test-timeout 5m $KERNEL_PINS", self.text)
@@ -1931,13 +1979,13 @@ class DevelopmentWorkflowTest(unittest.TestCase):
         names = [step.get("name", step.get("uses", "")) for step in steps]
         tools = next(i for i, step in enumerate(steps) if step.get("with", {}).get("path") == ".agentcore-tools")
         self.assertEqual(steps[tools]["with"]["ref"], "${{ github.event.repository.default_branch }}")
-        self.assertLess(names.index("Build the Lean kernels and their pins"), names.index("Build the AgentCore archive"))
+        self.assertLess(names.index("Build the Lean kernel and its pin"), names.index("Build the AgentCore archive"))
         self.assertLess(names.index("Build the AgentCore archive"), tools)
         self.assertLess(tools, names.index("Lock entry"))
         archive_step = steps[names.index("Build the AgentCore archive")]
         self.assertIn("-Dlean-kernels=on", archive_step["run"])
         self.assertIn("$KERNEL_PINS", archive_step["run"])
-        pins_step = steps[names.index("Build the Lean kernels and their pins")]
+        pins_step = steps[names.index("Build the Lean kernel and its pin")]
         self.assertIn("set -euo pipefail", pins_step["run"])
         self.assertIn("pins=$(", pins_step["run"])
         self.assertNotIn("KERNEL_PINS=$(", pins_step["run"])
@@ -1961,7 +2009,7 @@ class DevelopmentWorkflowTest(unittest.TestCase):
     def test_kernel_pins_step_fails_closed_when_kernels_are_missing_or_mismatched(self) -> None:
         pins_step = next(
             step for step in self.job["steps"]
-            if step.get("name") == "Build the Lean kernels and their pins"
+            if step.get("name") == "Build the Lean kernel and its pin"
         )
         script = pins_step["run"].replace("${{ matrix.python }}", sys.executable)
         with tempfile.TemporaryDirectory() as directory:
@@ -1994,7 +2042,7 @@ class DevelopmentWorkflowTest(unittest.TestCase):
             libexec = runner_temp / "kernels" / "libexec" / "metacodes"
             libexec.mkdir(parents=True)
             expected_pins = []
-            for option, stem in (("formal-kernel-sha256", "metacodes-formal-kernel"), ("project-kernel-sha256", "metacodes-project-kernel")):
+            for option, stem in (("lean-kernel-sha256", "metacodes-lean-kernel"),):
                 binary = libexec / stem
                 payload = f"payload-{stem}\n".encode("utf-8")
                 binary.write_bytes(payload)
@@ -2005,7 +2053,7 @@ class DevelopmentWorkflowTest(unittest.TestCase):
                 )
                 expected_pins.append(f"-D{option}={digest}")
 
-            bad_sidecar = libexec / "metacodes-project-kernel.provenance.json"
+            bad_sidecar = libexec / "metacodes-lean-kernel.provenance.json"
             good_sidecar_text = bad_sidecar.read_text(encoding="utf-8")
             bad_sidecar.write_text(json.dumps({"binary_sha256": "0" * 64}), encoding="utf-8")
             mismatched = subprocess.run(
@@ -2156,6 +2204,8 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
                 dist.mkdir()
                 env = dict(os.environ, RUNNER_TEMP=tmp, RELEASE_REF=ref, RELEASE_PRODUCT=product)
                 archives = [dist / f"{prefix}-{target}" for target in targets]
+                if product == "metacodes":
+                    archives += [dist / f"{prefix}-{target[: -len('.tar.gz')]}.tar.xz" for target in targets]
                 abi = "msvc" if product == "agentcore" else "gnu"
                 archives.append(dist / f"{prefix}-x86_64-windows-{abi}.zip")
                 if product == "agentcore":
@@ -2465,7 +2515,8 @@ class InstalledTuiStartsWorkflowTest(unittest.TestCase):
     STEP = "The installed terminal interface starts"
     CASES = (
         ("0.17.0", "metacodes 0.17.0", 0, True),
-        ("0.17.1-dev+0123456789ab", "metacodes 0.17.1-dev", 0, True),
+        ("0.17.1-dev+0123456789ab", "metacodes 0.17.1-dev+0123456789ab", 0, True),
+        ("0.17.1-dev+0123456789ab", "metacodes 0.17.1-dev", 0, False),
         ("0.17.0", "metacodes 0.16.0", 0, False),
         ("0.17.0", "metacodes 0.17.0", 3, False),
         ("0.17.0", None, 0, False),
@@ -2513,12 +2564,82 @@ class InstalledTuiStartsWorkflowTest(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "the POSIX units run it in bash")
     def test_the_posix_step_requires_the_release_version(self) -> None:
         script = self.step("build-posix")["run"]
-        self.check(["bash", "-c", script], "metacodes-tui")
+        self.check(["bash", "-c", script], "metacodes")
 
     @unittest.skipIf(os.name == "nt" or shutil.which("pwsh") is None, "needs pwsh and a shell script standing in for the .exe")
     def test_the_windows_step_requires_the_release_version(self) -> None:
         script = "$ErrorActionPreference = 'stop'\n" + self.step("build-windows")["run"]
-        self.check(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], "metacodes-tui.exe")
+        self.check(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], "metacodes.exe")
+
+
+class InstalledTuiFirstFrameWorkflowTest(unittest.TestCase):
+    STEP = "The installed terminal interface draws its first frame"
+    SCRIPT = ROOT / "apps/cli/tui-rs/scripts/first-frame.sh"
+    NAME = "the_installed_tui_draws_its_first_frame_and_exits"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import yaml
+
+        cls.jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+
+    def test_every_native_cli_job_draws_the_installed_interface_after_it_starts(self) -> None:
+        for job, exe in (("build-posix", "metacodes"), ("build-windows", "metacodes.exe")):
+            with self.subTest(job=job):
+                steps = self.jobs[job]["steps"]
+                names = [step.get("name") for step in steps]
+                at = names.index(self.STEP)
+                self.assertEqual(names[at - 1], "The installed terminal interface starts")
+                step = steps[at]
+                self.assertEqual(step["if"], "env.RELEASE_PRODUCT != 'agentcore'")
+                self.assertEqual(step["shell"], "bash")
+                self.assertEqual(step["timeout-minutes"], 20)
+                self.assertNotIn("continue-on-error", step)
+                self.assertIn('rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal', step["run"])
+                self.assertEqual(step["env"]["RUSTUP_TOOLCHAIN"], "${{ env.TUI_RUST_TOOLCHAIN }}")
+                self.assertEqual(step["env"]["CARGO_TARGET_DIR"], "${{ runner.temp }}/tui-first-frame")
+                self.assertIn(f'apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/{exe}"', step["run"])
+
+    def test_the_script_names_the_test_the_crate_has(self) -> None:
+        script = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(f"name={self.NAME}\n", script)
+        test = (ROOT / "apps/cli/tui-rs/tests/installed_first_frame.rs").read_text(encoding="utf-8")
+        self.assertIn(f"fn {self.NAME}()", test)
+
+    @unittest.skipIf(os.name == "nt", "a shell script stands in for cargo")
+    def test_the_script_passes_only_when_the_test_ran_and_passed_on_that_binary(self) -> None:
+        cases = (
+            ("ok", True, True),
+            ("ok", False, False),
+            ("fail", True, False),
+            ("none", True, False),
+            ("wrong-binary", True, False),
+        )
+        for mode, exists, passes in cases:
+            with self.subTest(mode=mode, exists=exists), tempfile.TemporaryDirectory() as tmp:
+                bindir = Path(tmp) / "bin"
+                bindir.mkdir()
+                cargo = bindir / "cargo"
+                cargo.write_text(
+                    "#!/bin/sh\n"
+                    "[ \"$TTY_SKIP_MODEL\" = 1 ] || exit 7\n"
+                    "case \"$FAKE_MODE\" in\n"
+                    f"  ok) [ \"$METACODES_TUI_INSTALLED\" = \"$FAKE_TUI\" ] && echo 'test {self.NAME} ... ok' && exit 0; exit 8 ;;\n"
+                    f"  wrong-binary) [ \"$METACODES_TUI_INSTALLED\" = \"$FAKE_TUI\" ] || exit 8; echo 'test other ... ok'; exit 0 ;;\n"
+                    f"  fail) echo 'test {self.NAME} ... FAILED'; exit 101 ;;\n"
+                    "  none) echo 'running 0 tests'; exit 0 ;;\n"
+                    "esac\n",
+                    encoding="utf-8")
+                cargo.chmod(0o755)
+                tui = Path(tmp) / "installed" / "bin" / "metacodes-tui"
+                tui.parent.mkdir(parents=True)
+                if exists:
+                    tui.write_text("", encoding="utf-8")
+                env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", FAKE_MODE=mode, FAKE_TUI=str(tui))
+                env.pop("TTY_SKIP_MODEL", None)
+                env.pop("METACODES_TUI_INSTALLED", None)
+                proc = subprocess.run(["bash", str(self.SCRIPT), str(tui)], env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode == 0, passes, proc.stdout + proc.stderr)
 
 
 class BasePackageArchiveTest(Tree):

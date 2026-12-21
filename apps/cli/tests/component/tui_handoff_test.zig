@@ -8,7 +8,7 @@ const ZIG = if (is_windows) "metacodes.exe" else "metacodes";
 const TUI = if (is_windows) "metacodes-tui.exe" else "metacodes-tui";
 const UNKNOWN_PROVIDER = "error: unknown provider 'nobody'; run with a registered provider id or alias\n";
 
-const Tui = enum { stub, unrunnable };
+const Tui = enum { stub, unrunnable, missing };
 const Console = enum { no_console, this_console };
 const Probing = enum { no_probe, probing };
 
@@ -43,6 +43,7 @@ const Install = struct {
                 return err;
             },
             .unrunnable => try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/" ++ TUI, .data = "not a program\n" }),
+            .missing => {},
         }
     }
 
@@ -114,56 +115,70 @@ test "an interactive start hands the TUI the arguments as given, with the comman
     var install: Install = undefined;
     try install.init(.stub);
     defer install.deinit();
-    const out = try install.run(&.{.{ "METACODES_TUI_STUB_EXIT", "7" }}, &.{ "--harnessmm", "--model", "two words" });
+    const out = try install.run(&.{.{ "METACODES_TUI_STUB_EXIT", "7" }}, &.{ "--no-stall-gate", "--model", "two words" });
     errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
     try testing.expectEqual(@as(u8, 7), out.code);
-    try expectHandedOverOnce(&install, "[--harnessmm] [--model] [two words]");
+    try expectHandedOverOnce(&install, "[--no-stall-gate] [--model] [two words]");
 }
 
-test "a flag the TUI hands back ends in the built-in interface, which never hands over again" {
-    var install: Install = undefined;
-    try install.init(.stub);
-    defer install.deinit();
-    const out = try install.run(&.{}, &.{ "--harnessmm", "--provider", "nobody" });
+fn expectRefused(out: Run, want: []const u8) !void {
     errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
     try testing.expectEqual(@as(u8, 2), out.code);
-    try testing.expectEqualStrings(UNKNOWN_PROVIDER, out.stderr);
-    try expectHandedOverOnce(&install, "[--harnessmm] [--provider] [nobody]");
+    try testing.expectEqualStrings("", out.stdout);
+    try testing.expectEqualStrings(want, out.stderr);
 }
 
-test "--zig-tui and METACODES_TUI=zig keep the built-in interface" {
+test "--zig-tui and METACODES_TUI=zig stop the start with exit 2 and say what to drop" {
     var install: Install = undefined;
     try install.init(.stub);
     defer install.deinit();
-    const flagged = try install.run(&.{.{ "METACODES_TUI_STUB_EXIT", "7" }}, &.{ "--harnessmm", "--zig-tui", "--provider", "nobody" });
-    try testing.expectEqual(@as(u8, 2), flagged.code);
-    try testing.expectEqualStrings(UNKNOWN_PROVIDER, flagged.stderr);
-    const chosen = try install.run(&.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_TUI", "zig" } }, &.{ "--harnessmm", "--provider", "nobody" });
-    try testing.expectEqual(@as(u8, 2), chosen.code);
-    try testing.expectEqualStrings(UNKNOWN_PROVIDER, chosen.stderr);
+    const flag_removed = "error: --zig-tui was removed along with the built-in interface; metacodes-tui is the terminal interface now\nFix: drop --zig-tui\n";
+    try expectRefused(try install.run(&.{.{ "METACODES_TUI_STUB_EXIT", "7" }}, &.{ "--no-stall-gate", "--zig-tui", "--provider", "nobody" }), flag_removed);
+    try expectRefused(try install.run(&.{.{ "METACODES_TUI_STUB_EXIT", "7" }}, &.{ "-p", "hi", "--zig-tui" }), flag_removed);
+    const variable_removed = "error: METACODES_TUI=zig chose the built-in interface, which was removed; metacodes-tui is the terminal interface now\nFix: unset METACODES_TUI\n";
+    try expectRefused(try install.run(&.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_TUI", "zig" } }, &.{ "--no-stall-gate", "--provider", "nobody" }), variable_removed);
+    try expectRefused(try install.run(&.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_TUI", " Zig " } }, &.{}), variable_removed);
     try testing.expectEqualStrings("", install.handedOver());
 }
 
-test "a TUI that cannot start leaves the session in the built-in interface" {
+test "a missing TUI stops an interactive start with exit 2 and says where it belongs" {
+    var install: Install = undefined;
+    try install.init(.missing);
+    defer install.deinit();
+    const out = try install.run(&.{}, &.{ "--no-stall-gate", "--provider", "nobody" });
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
+    const a = install.arena_state.allocator();
+    const bin = try std.fs.path.join(a, &.{ install.root, "bin" });
+    const want = try std.fmt.allocPrint(a, "error: an interactive session runs in {s}, which is missing\nFix: reinstall so that {s} from the same release sits next to {s}; in a source checkout, scripts/install.sh --dev builds it. -p/--print runs a headless session without it\n", .{
+        try std.fs.path.join(a, &.{ bin, TUI }),
+        TUI,
+        try std.fs.path.join(a, &.{ bin, ZIG }),
+    });
+    try expectRefused(out, want);
+}
+
+test "a TUI that cannot start stops the start with exit 2 and names it" {
     var install: Install = undefined;
     try install.init(.unrunnable);
     defer install.deinit();
-    const out = try install.run(&.{}, &.{ "--harnessmm", "--provider", "nobody" });
+    const out = try install.run(&.{}, &.{ "--no-stall-gate", "--provider", "nobody" });
     errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
     try testing.expectEqual(@as(u8, 2), out.code);
-    try testing.expect(std.mem.startsWith(u8, out.stderr, "warning: cannot start "));
-    try testing.expect(std.mem.indexOf(u8, out.stderr, "; using the built-in interface\n" ++ UNKNOWN_PROVIDER) != null);
+    const a = install.arena_state.allocator();
+    const tui = try std.fs.path.join(a, &.{ install.root, "bin", TUI });
+    try testing.expect(std.mem.startsWith(u8, out.stderr, try std.fmt.allocPrint(a, "error: cannot start {s}: ", .{tui})));
+    try testing.expect(std.mem.endsWith(u8, out.stderr, "\nFix: reinstall metacodes from the release built for this machine. -p/--print runs a headless session without it\n"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.stderr, "\n"));
 }
 
-test "a key passed on METACODES_API_KEY_FD keeps the session in the built-in interface, which reads it" {
+test "a key passed on METACODES_API_KEY_FD no longer keeps the session out of the TUI" {
     var install: Install = undefined;
     try install.init(.stub);
     defer install.deinit();
     const out = try install.run(&.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_API_KEY_FD", "3" } }, &.{ "--provider", "nobody" });
     errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
-    try testing.expectEqual(@as(u8, 2), out.code);
-    try testing.expectEqualStrings(UNKNOWN_PROVIDER, out.stderr);
-    try testing.expectEqualStrings("", install.handedOver());
+    try testing.expectEqual(@as(u8, 7), out.code);
+    try expectHandedOverOnce(&install, "[--provider] [nobody]");
 }
 
 fn expectNewlineHandedOver(install: *Install, want: []const u8) !void {
@@ -201,7 +216,7 @@ test "the TUI is handed the newline key in METACODES_TUI_NEWLINE: backslash when
     var install: Install = undefined;
     try install.init(.stub);
     defer install.deinit();
-    const out = try install.run(try newlineStub(&install, &.{.{ "TERM_PROGRAM", "Hyper" }}), &.{"--harnessmm"});
+    const out = try install.run(try newlineStub(&install, &.{.{ "TERM_PROGRAM", "Hyper" }}), &.{"--no-stall-gate"});
     errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
     try testing.expectEqual(@as(u8, 7), out.code);
     try expectNewlineHandedOver(&install, "backslash");
@@ -215,7 +230,7 @@ test "the TUI is handed what the terminal's settings give: a VS Code binding mad
     const vscode = try newlineStub(&install, &.{.{ "TERM_PROGRAM", "vscode" }});
     const unbound = if (builtin.os.tag == .macos) "ctrl-j:setup-available" else "backslash:setup-available";
 
-    const before = try install.runProbing(vscode, &.{"--harnessmm"});
+    const before = try install.runProbing(vscode, &.{"--no-stall-gate"});
     errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ before.code, before.stdout, before.stderr });
     try testing.expectEqual(@as(u8, 7), before.code);
     try expectNewlineHandedOver(&install, unbound);
@@ -225,7 +240,7 @@ test "the TUI is handed what the terminal's settings give: a VS Code binding mad
     try testing.expectEqual(@as(u8, 0), setup.code);
     try expectOneLine("shift-enter", (try install.runProbing(vscode, &.{ "terminal-setup", "--newline-state" })).stdout);
 
-    const after = try install.runProbing(vscode, &.{"--harnessmm"});
+    const after = try install.runProbing(vscode, &.{"--no-stall-gate"});
     try testing.expectEqual(@as(u8, 7), after.code);
     try expectNewlineHandedOver(&install, "shift-enter");
 
@@ -255,7 +270,7 @@ test "a start that is not at a terminal is handed over without the setup questio
     const vscode = try newlineStub(&install, &.{.{ "TERM_PROGRAM", "vscode" }});
     const unbound = if (builtin.os.tag == .macos) "ctrl-j:setup-available" else "backslash:setup-available";
 
-    const piped = try install.runProbing(vscode, &.{"--harnessmm"});
+    const piped = try install.runProbing(vscode, &.{"--no-stall-gate"});
     errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ piped.code, piped.stdout, piped.stderr });
     try testing.expectEqual(@as(u8, 7), piped.code);
     try testing.expectEqualStrings("", piped.stdout);
@@ -287,12 +302,12 @@ test "the TUI is handed ctrl-j in a terminal with no setup, and the reason insid
     var install: Install = undefined;
     try install.init(.stub);
     defer install.deinit();
-    const elsewhere = try install.runProbing(try newlineStub(&install, &.{ .{ "TERM_PROGRAM", "Hyper" }, .{ "TERM", "xterm-256color" } }), &.{"--harnessmm"});
+    const elsewhere = try install.runProbing(try newlineStub(&install, &.{ .{ "TERM_PROGRAM", "Hyper" }, .{ "TERM", "xterm-256color" } }), &.{"--no-stall-gate"});
     errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ elsewhere.code, elsewhere.stdout, elsewhere.stderr });
     try testing.expectEqual(@as(u8, 7), elsewhere.code);
     try expectNewlineHandedOver(&install, "ctrl-j");
 
-    const tmux = try install.runProbing(try newlineStub(&install, &.{ .{ "TERM_PROGRAM", "vscode" }, .{ "TMUX", "/tmp/tmux-0/default,1,0" }, .{ "TERM", "tmux-256color" } }), &.{"--harnessmm"});
+    const tmux = try install.runProbing(try newlineStub(&install, &.{ .{ "TERM_PROGRAM", "vscode" }, .{ "TMUX", "/tmp/tmux-0/default,1,0" }, .{ "TERM", "tmux-256color" } }), &.{"--no-stall-gate"});
     try testing.expectEqual(@as(u8, 7), tmux.code);
     try expectNewlineHandedOver(&install, "ctrl-j:tmux");
 }
@@ -333,11 +348,11 @@ test "the TUI gets the console with the code page the user had, and it is still 
     var install: Install = undefined;
     try install.init(.stub);
     defer install.deinit();
-    const out = try install.runIn(.this_console, &.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_TUI_STUB_CP", "1" } }, &.{"--harnessmm"});
+    const out = try install.runIn(.this_console, &.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_TUI_STUB_CP", "1" } }, &.{"--no-stall-gate"});
     errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
     try testing.expectEqual(@as(u8, 7), out.code);
     const a = install.arena_state.allocator();
-    const want = try std.fmt.allocPrint(a, "invoked=metacodes tui=- cp={d} [--state-dir] [{s}] [--harnessmm]\n", .{ users, install.statePath() });
+    const want = try std.fmt.allocPrint(a, "invoked=metacodes tui=- cp={d} [--state-dir] [{s}] [--no-stall-gate]\n", .{ users, install.statePath() });
     try testing.expectEqualStrings(want, install.handedOver());
     try testing.expectEqual(@as(c_uint, users), GetConsoleOutputCP());
 }
@@ -352,6 +367,10 @@ test "rejected flags fail with exit 2 before handing over to metacodes-tui" {
         .{ .args = &.{"--teammate"}, .needle = "unknown flag '--teammate'" },
         .{ .args = &.{ "--parallel-tool-calls", "maybe" }, .needle = "invalid value 'maybe' for --parallel-tool-calls" },
         .{ .args = &.{"-p"}, .needle = "missing value for -p" },
+        .{ .args = &.{"--harnessmm"}, .needle = "error: --harnessmm is not taken by an interactive session; pass -p/--print to run headless (use --help to list supported flags)\n" },
+        .{ .args = &.{ "--plugin-dir", "plugins" }, .needle = "error: --plugin-dir is not taken by an interactive session; pass -p/--print to run headless" },
+        .{ .args = &.{ "--record", "cassettes" }, .needle = "error: --record is not taken by an interactive session; pass -p/--print to run headless" },
+        .{ .args = &.{ "--team-name", "crew" }, .needle = "error: --team-name is only for a teammate process, which --agent-name starts" },
     };
     for (cases) |c| {
         const out = try install.run(&.{.{ "METACODES_TUI_STUB_EXIT", "7" }}, c.args);

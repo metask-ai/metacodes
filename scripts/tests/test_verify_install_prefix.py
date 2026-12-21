@@ -1,10 +1,22 @@
 """The default install carries the CLI, filesystem helper and pinned tools;
 `verify_install_prefix.py` checks the complete prefix in CI."""
+from __future__ import annotations
+
+import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.verify_install_prefix import check, evaluate_daemon, evaluate_doctor, evaluate_kernels
+from scripts.verify_install_prefix import (
+    check,
+    check_build_strip,
+    evaluate_daemon,
+    evaluate_doctor,
+    evaluate_kernels,
+    macho_has_local_symbols,
+    macho_unstripped,
+)
 
 # The doctor always reports both kernels and the daemon; unpinned and absent is
 # the development-install shape.
@@ -16,20 +28,19 @@ KERNELS_ABSENT = [
 
 
 DEFAULT_FILES = (
-    "bin/metacodes", "bin/metacodes-fs-helper", "bin/metacodes-runner", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT",
+    "bin/metacodes", "bin/metacodes-fs-helper", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT",
     "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.provenance.json",
 )
 
 RELEASE_FILES = (
-    "bin/metacodes", "bin/metacodes-fs-helper", "bin/metacodes-runner", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT", "share/licenses/metacodes-LICENSE",
+    "bin/metacodes", "bin/metacodes-fs-helper", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT", "share/licenses/metacodes-LICENSE",
     "share/licenses/tinykg-LICENSE", "share/licenses/THIRD_PARTY_NOTICES.md", "share/doc/README.md",
     "share/licenses/lean4-LICENSE", "share/licenses/gmp-COPYING.LESSERv3", "share/licenses/gmp-COPYINGv3",
     "share/licenses/gmp-COPYINGv2", "share/licenses/libuv-LICENSE", "share/licenses/libuv-LICENSE-extra",
     "share/doc/CHANGELOG-0.2.0-dev.md", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.provenance.json",
     "vendor/tinykg/tinykgd", "vendor/tinykg/tinykgd.provenance.json",
-    "libexec/metacodes/metacodes-formal-kernel", "libexec/metacodes/metacodes-formal-kernel.provenance.json",
-    "libexec/metacodes/metacodes-formal-kernel.build-receipt.json",
-    "libexec/metacodes/metacodes-project-kernel", "libexec/metacodes/metacodes-project-kernel.provenance.json",
+    "libexec/metacodes/metacodes-lean-kernel", "libexec/metacodes/metacodes-lean-kernel.provenance.json",
+    "libexec/metacodes/metacodes-lean-kernel.build-receipt.json",
 )
 
 
@@ -40,8 +51,8 @@ def release_report(root, **overrides):
         "ripgrep": "bin/rg",
         "tinykg": "vendor/tinykg/tinykg",
         "tinykgd": "vendor/tinykg/tinykgd",
-        "formal_kernel": "libexec/metacodes/metacodes-formal-kernel",
-        "project_kernel": "libexec/metacodes/metacodes-project-kernel",
+        "formal_kernel": "libexec/metacodes/metacodes-lean-kernel",
+        "project_kernel": "libexec/metacodes/metacodes-lean-kernel",
     }
     checks = []
     for name, path in shipped.items():
@@ -50,6 +61,105 @@ def release_report(root, **overrides):
         check.update(overrides.get(name, {}))
         checks.append(check)
     return {"checks": checks}
+
+
+def elf_image(section_names):
+    names = [".shstrtab", *section_names]
+    table = b"\0"
+    name_offsets = []
+    for name in names:
+        name_offsets.append(len(table))
+        table += name.encode() + b"\0"
+    table += b"\0" * (-len(table) % 8)
+    section_offset = 64 + len(table)
+    header = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + struct.pack(
+        "<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, section_offset, 0, 64, 0, 0, 64, len(names) + 1, 1)
+    sections = b"\0" * 64 + struct.pack("<IIQQQQIIQQ", name_offsets[0], 3, 0, 0, 64, len(table), 0, 0, 1, 0)
+    for offset in name_offsets[1:]:
+        sections += struct.pack("<IIQQQQIIQQ", offset, 1, 0, 0, 0, 0, 0, 0, 1, 0)
+    return header + table + sections
+
+
+def macho_image(symbol_types):
+    symtab_offset = 32 + 24
+    symbols = b"".join(struct.pack("<IBBHQ", 1, kind, 1, 0, 0) for kind in symbol_types)
+    strings = b"\0_s\0"
+    header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+    command = struct.pack("<IIIIII", 2, 24, symtab_offset, len(symbol_types), symtab_offset + len(symbols), len(strings))
+    return header + command + symbols + strings
+
+
+def encode_uleb128(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def macho_export_trie(names: tuple[str, ...]) -> bytes:
+    if not names:
+        return b""
+    nodes: list[bytes] = [encode_uleb128(2) + b"\x00\x00\x00" for _ in names]
+    offsets: list[int] = []
+    root_size = 2 + sum(len(name.encode("ascii")) + 1 + 4 for name in names)
+    while True:
+        pos = root_size
+        offsets = []
+        for node in nodes:
+            offsets.append(pos)
+            pos += len(node)
+        root = bytearray(b"\x00" + bytes([len(names)]))
+        for name, off in zip(names, offsets):
+            root.extend(name.encode("ascii") + b"\x00" + encode_uleb128(off))
+        if len(root) == root_size:
+            return bytes(root) + b"".join(nodes)
+        root_size = len(root)
+
+
+def pe_image(export_names: tuple[bytes, ...] = ()) -> bytes:
+    pe_off = 0x40
+    opt_size = 240
+    sec_off = pe_off + 24 + opt_size
+    raw_ptr = 0x200
+    exp_rva = 0x1000
+    if not export_names:
+        buf = bytearray(raw_ptr)
+        buf[0:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, pe_off)
+        buf[pe_off:pe_off + 4] = b"PE\x00\x00"
+        struct.pack_into("<H", buf, pe_off + 6, 0)
+        struct.pack_into("<H", buf, pe_off + 20, opt_size)
+        struct.pack_into("<H", buf, pe_off + 24, 0x20B)
+        return bytes(buf)
+    names_rva = exp_rva + 40
+    name_data = bytearray()
+    name_rvas = []
+    cursor = names_rva + 4 * len(export_names)
+    for name in export_names:
+        name_rvas.append(cursor)
+        encoded = name + b"\x00"
+        name_data.extend(encoded)
+        cursor += len(encoded)
+    exp_dir = bytearray(40)
+    struct.pack_into("<I", exp_dir, 24, len(export_names))
+    struct.pack_into("<I", exp_dir, 32, names_rva)
+    sec_data = bytes(exp_dir) + b"".join(struct.pack("<I", rva) for rva in name_rvas) + bytes(name_data)
+    buf = bytearray(raw_ptr + len(sec_data))
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, pe_off)
+    buf[pe_off:pe_off + 4] = b"PE\x00\x00"
+    struct.pack_into("<H", buf, pe_off + 6, 1)
+    struct.pack_into("<H", buf, pe_off + 20, opt_size)
+    struct.pack_into("<H", buf, pe_off + 24, 0x20B)
+    struct.pack_into("<II", buf, pe_off + 24 + 112, exp_rva, len(sec_data))
+    struct.pack_into("<IIII", buf, sec_off + 8, len(sec_data), exp_rva, len(sec_data), raw_ptr)
+    buf[raw_ptr:raw_ptr + len(sec_data)] = sec_data
+    return bytes(buf)
 
 
 class VerifyInstallPrefixTest(unittest.TestCase):
@@ -72,8 +182,28 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         (root / "bin/metacodes-fs-helper").unlink()
         self.assertEqual(check(root), ["missing: bin/metacodes-fs-helper"])
 
+    def test_an_elf_sandbox_helper_with_debug_sections_or_a_symbol_table_is_named(self):
+        root = self._make(DEFAULT_FILES)
+        helper = root / "bin/metacodes-fs-helper"
+        helper.write_bytes(elf_image((".text", ".rodata")))
+        self.assertEqual(check(root), [])
+        helper.write_bytes(elf_image((".text", ".debug_info", ".debug_line")))
+        self.assertEqual(check(root), ["unstripped: bin/metacodes-fs-helper"])
+        helper.write_bytes(elf_image((".text", ".symtab", ".strtab")))
+        self.assertEqual(check(root), ["unstripped: bin/metacodes-fs-helper"])
+
+    def test_a_mach_o_sandbox_helper_with_debugging_symbols_is_named(self):
+        root = self._make(DEFAULT_FILES)
+        helper = root / "bin/metacodes-fs-helper"
+        helper.write_bytes(macho_image((0x0F, 0x0E, 0x01)))
+        self.assertEqual(check(root), [])
+        helper.write_bytes(macho_image((0x64, 0x0E, 0x0F)))
+        self.assertEqual(check(root), ["unstripped: bin/metacodes-fs-helper"])
+        helper.write_bytes(macho_image((0x0F, 0x24)))
+        self.assertEqual(check(root), ["unstripped: bin/metacodes-fs-helper"])
+
     def test_prefix_without_vendored_ripgrep_is_accepted_only_when_asked(self):
-        root = self._make(("bin/metacodes", "bin/metacodes-fs-helper", "bin/metacodes-runner", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.provenance.json"))
+        root = self._make(("bin/metacodes", "bin/metacodes-fs-helper", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.provenance.json"))
         self.assertIn("missing: bin/rg", check(root))
         self.assertIn("missing: share/licenses/ripgrep-LICENSE-MIT", check(root))
         self.assertEqual(check(root, ripgrep=False), [])
@@ -88,7 +218,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertEqual(check(root), ["unexpected: bin/busybox", "unexpected: share/licenses/busybox-LICENSE"])
 
     def test_a_windows_unit_ships_busybox_exe(self):
-        root = self._make(("bin/metacodes.exe", "bin/metacodes-fs-helper.exe", "bin/metacodes-runner.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
+        root = self._make(("bin/metacodes.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
         self.assertEqual(check(root), ["missing: bin/busybox.exe", "missing: share/licenses/busybox-LICENSE"])
 
     def _make_in(self, root, names):
@@ -98,16 +228,19 @@ class VerifyInstallPrefixTest(unittest.TestCase):
             path.touch()
 
     def test_extra_and_missing_are_named(self):
-        root = self._make(("bin/metacodes", "bin/metacodes-fs-helper", "bin/metacodes-runner", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg", "extra.txt"))
+        root = self._make(("bin/metacodes", "bin/metacodes-fs-helper", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg", "extra.txt"))
         findings = check(root)
         self.assertIn("missing: vendor/tinykg/tinykg.provenance.json", findings)
         self.assertIn("unexpected: extra.txt", findings)
 
-    def test_windows_names(self):
-        root = self._make(("bin/metacodes.exe", "bin/metacodes-fs-helper.exe", "bin/metacodes-runner.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "bin/busybox.exe", "share/licenses/busybox-LICENSE", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
+    def test_windows_names_and_ships_no_sandbox_helper(self):
+        root = self._make(("bin/metacodes.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "bin/busybox.exe", "share/licenses/busybox-LICENSE", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
         self.assertEqual(check(root), [])
+        self._make_in(root, ("bin/metacodes-fs-helper.exe",))
+        self.assertEqual(check(root), ["unexpected: bin/metacodes-fs-helper.exe"])
         (root / "bin/metacodes-fs-helper.exe").unlink()
-        self.assertEqual(check(root), ["missing: bin/metacodes-fs-helper.exe"])
+        self._make_in(root, ("bin/metacodes-fs-helper",))
+        self.assertEqual(check(root), ["unexpected: bin/metacodes-fs-helper"])
 
     def test_a_missing_ripgrep_is_named(self):
         root = self._make(DEFAULT_FILES)
@@ -158,42 +291,135 @@ class VerifyInstallPrefixTest(unittest.TestCase):
 
     def test_release_prefix_carries_licences_docs_kernels_daemon_and_manifest(self):
         root = self._make(RELEASE_FILES)
+        (root / "bin/metacodes").write_bytes(macho_image((0x0F, 0x01, 0x3C)))
         self.assertEqual(check(root, release=True), [])
         self.assertIn("unexpected: share/licenses/metacodes-LICENSE", check(root))
-        self.assertIn("unexpected: libexec/metacodes/metacodes-project-kernel", check(root))
+        self.assertIn("unexpected: libexec/metacodes/metacodes-lean-kernel", check(root))
         (root / "manifest.json").write_text("{}", encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
         (root / "share/doc/CHANGELOG-0.2.0-dev.md").unlink()
         self.assertIn("missing: share/doc/CHANGELOG-<version>.md", check(root, release=True))
         (root / "vendor/tinykg/tinykgd").unlink()
-        (root / "libexec/metacodes/metacodes-formal-kernel.build-receipt.json").unlink()
+        (root / "libexec/metacodes/metacodes-lean-kernel.build-receipt.json").unlink()
         findings = check(root, release=True)
         self.assertIn("missing: vendor/tinykg/tinykgd", findings)
-        self.assertIn("missing: libexec/metacodes/metacodes-formal-kernel.build-receipt.json", findings)
+        self.assertIn("missing: libexec/metacodes/metacodes-lean-kernel.build-receipt.json", findings)
 
     def test_a_prefix_with_the_rust_interface_needs_its_notices(self):
         root = self._make(RELEASE_FILES)
+        (root / "bin/metacodes").write_bytes(macho_image((0x0F, 0x01, 0x3C)))
         (root / "bin/metacodes-tui").write_bytes(b"tui")
         self.assertIn("missing: share/licenses/metacodes-tui-NOTICES.md", check(root, release=True))
         (root / "share/licenses/metacodes-tui-NOTICES.md").write_text("notices", encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
         (root / "bin/metacodes-tui").unlink()
-        self.assertIn("unexpected: share/licenses/metacodes-tui-NOTICES.md", check(root, release=True))
+        self.assertEqual(check(root, release=True), [])
+
+    def test_hidden_private_symbols_detects_leaks_across_elf_macho_and_pe(self):
+        import struct
+        from scripts.verify_install_prefix import check_hidden_symbols
+
+        def make_elf(sym_name: bytes, bind: int = 1, vis: int = 0) -> bytes:
+            strtab = b"\x00" + sym_name + b"\x00"
+            sym = struct.pack("<IBBHQQ", 1, (bind << 4) | 2, vis, 1, 0x1000, 16)
+            sh_null = b"\x00" * 64
+            sh_str = struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, 64, len(strtab), 0, 0, 1, 0)
+            sh_sym = struct.pack("<IIQQQQIIQQ", 0, 11, 0, 0, 64 + len(strtab), len(sym), 1, 0, 8, 24)
+            shoff = 64 + len(strtab) + len(sym)
+            ehdr = bytearray(64)
+            ehdr[0:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<Q", ehdr, 0x28, shoff)
+            struct.pack_into("<HHH", ehdr, 0x3A, 64, 3, 1)
+            return bytes(ehdr) + strtab + sym + sh_null + sh_str + sh_sym
+
+        def make_macho(sym_name: bytes, n_type: int, trie_cmd: int | None = None, trie_bytes: bytes = b"") -> bytes:
+            strtab = b"\x00" + sym_name + b"\x00"
+            nlist = struct.pack("<IBBHQ", 1, n_type, 1, 0, 0x1000)
+            cmds = []
+            symtab_size = 24
+            extra_size = 48 if trie_cmd in (0x22, 0x80000022) else (16 if trie_cmd == 0x80000033 else 0)
+            sizeofcmds = symtab_size + extra_size
+            symoff = 32 + sizeofcmds
+            stroff = symoff + len(nlist)
+            trie_off = stroff + len(strtab)
+            cmds.append(struct.pack("<IIIIII", 2, symtab_size, symoff, 1, stroff, len(strtab)))
+            if trie_cmd in (0x22, 0x80000022):
+                cmds.append(struct.pack("<IIIIIIIIIIII", trie_cmd, 48, 0, 0, 0, 0, 0, 0, 0, 0, trie_off, len(trie_bytes)))
+            elif trie_cmd == 0x80000033:
+                cmds.append(struct.pack("<IIII", trie_cmd, 16, trie_off, len(trie_bytes)))
+            hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, len(cmds), sizeofcmds, 0, 0)
+            return hdr + b"".join(cmds) + nlist + strtab + trie_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin/metacodes").write_bytes(make_elf(b"metacodes_tui_main", vis=0))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: metacodes_tui_main"])
+            (root / "bin/metacodes").write_bytes(make_elf(b"metask_agentcore_custom", vis=0))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: metask_agentcore_custom"])
+            (root / "bin/metacodes").write_bytes(make_elf(b"rust_eh_personality", vis=0))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: rust_eh_personality"])
+            (root / "bin/metacodes").write_bytes(make_elf(b"metacodes_tui_main", vis=2))
+            self.assertEqual(check_hidden_symbols(root), [])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_metask_agentcore_get_api", 0x0F))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: metask_agentcore_get_api"])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_metask_agentcore_extra", 0x03))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: metask_agentcore_extra"])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_rust_eh_personality", 0x0B))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes: rust_eh_personality"])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_metask_agentcore_get_api", 0x1F))
+            self.assertEqual(check_hidden_symbols(root), [])
+            leaked_trie = macho_export_trie(("_metacodes_tui_main", "_rust_eh_personality", "_metask_agentcore_foo", "_main"))
+            (root / "bin/metacodes").write_bytes(make_macho(b"_metacodes_tui_main", 0x0E, 0x80000022, leaked_trie))
+            self.assertEqual(check_hidden_symbols(root), [
+                "exported private symbol in bin/metacodes: metacodes_tui_main",
+                "exported private symbol in bin/metacodes: metask_agentcore_foo",
+                "exported private symbol in bin/metacodes: rust_eh_personality",
+            ])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_metacodes_tui_main", 0x0E, 0x80000033, leaked_trie))
+            self.assertEqual(check_hidden_symbols(root), [
+                "exported private symbol in bin/metacodes: metacodes_tui_main",
+                "exported private symbol in bin/metacodes: metask_agentcore_foo",
+                "exported private symbol in bin/metacodes: rust_eh_personality",
+            ])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_main", 0x0F, 0x80000033, macho_export_trie(("_main",))))
+            self.assertEqual(check_hidden_symbols(root), [])
+            cyclic_trie = b"\x00\x01a\x00\x00"
+            (root / "bin/metacodes").write_bytes(make_macho(b"_main", 0x0F, 0x80000022, cyclic_trie))
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes"])
+            (root / "bin/metacodes").write_bytes(make_macho(b"_main", 0x0F, 0x80000033, b"\x00\x01a"))
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes"])
+            (root / "bin/metacodes").write_bytes(b"NOT_A_BINARY")
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes"])
+            (root / "bin/metacodes").write_bytes(b"\x7fELF\x01\x01\x01" + b"\x00" * 57)
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes"])
+            (root / "bin/metacodes").write_bytes(b"\x7fELF\x02\x02\x01" + b"\x00" * 57)
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes"])
+            (root / "bin/metacodes").unlink()
+            (root / "bin/metacodes.exe").write_bytes(pe_image((b"metask_agentcore_get_api",)))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes.exe: metask_agentcore_get_api"])
+            (root / "bin/metacodes.exe").write_bytes(pe_image((b"_metask_agentcore_other",)))
+            self.assertEqual(check_hidden_symbols(root), ["exported private symbol in bin/metacodes.exe: metask_agentcore_other"])
+            (root / "bin/metacodes.exe").write_bytes(pe_image((b"other_sym",)))
+            self.assertEqual(check_hidden_symbols(root), [])
+            (root / "bin/metacodes.exe").write_bytes(b"MZshort")
+            self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes.exe"])
 
     def test_windows_release_prefix_names_exe_kernels_and_their_sidecars(self):
         renames = {
             "bin/metacodes": "bin/metacodes.exe", "bin/rg": "bin/rg.exe", "vendor/tinykg/tinykg": "vendor/tinykg/tinykg.exe",
-            "bin/metacodes-fs-helper": "bin/metacodes-fs-helper.exe",
-            "bin/metacodes-runner": "bin/metacodes-runner.exe",
             "vendor/tinykg/tinykgd": "vendor/tinykg/tinykgd.exe",
         }
         files = []
         for name in RELEASE_FILES:
+            if name == "bin/metacodes-fs-helper":
+                continue
             name = renames.get(name, name)
-            for stem in ("metacodes-formal-kernel", "metacodes-project-kernel"):
+            for stem in ("metacodes-lean-kernel",):
                 name = name.replace(f"libexec/metacodes/{stem}", f"libexec/metacodes/{stem}.exe")
             files.append(name)
         root = self._make(files + ["bin/busybox.exe", "share/licenses/busybox-LICENSE"])
+        (root / "bin/metacodes.exe").write_bytes(pe_image())
         self.assertEqual(check(root, release=True), [])
 
     def _kernel_report(self, root, **kernel):
@@ -221,8 +447,8 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertTrue(any("does not pin the tinykgd it ships" in finding for finding in findings))
 
     def test_a_shipped_kernel_needs_a_matching_digest_and_an_accepted_sidecar(self):
-        root = self._make(DEFAULT_FILES + ("libexec/metacodes/metacodes-project-kernel",))
-        shipped = dict(resolved_path=str(root / "libexec/metacodes/metacodes-project-kernel"), sha256="ab" * 32, expected_sha256="ab" * 32, match=True, source="adjacent", provenance=True)
+        root = self._make(DEFAULT_FILES + ("libexec/metacodes/metacodes-lean-kernel",))
+        shipped = dict(resolved_path=str(root / "libexec/metacodes/metacodes-lean-kernel"), sha256="ab" * 32, expected_sha256="ab" * 32, match=True, source="adjacent", provenance=True)
         self.assertEqual(evaluate_doctor(self._kernel_report(root, **shipped), root), [])
         # The 2026-09-21 failure shape: everything matches, the sidecar was
         # read with the wrong kernel's loader.
@@ -231,7 +457,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertIn("project_kernel provenance is False", findings[0])
         self.assertIn("project_kernel loader", findings[0])
         # Every deviation is named, not just the first.
-        findings = evaluate_doctor(self._kernel_report(root, **dict(shipped, resolved_path="/elsewhere/metacodes-project-kernel", source="env", match=False, provenance=None)), root)
+        findings = evaluate_doctor(self._kernel_report(root, **dict(shipped, resolved_path="/elsewhere/metacodes-lean-kernel", source="env", match=False, provenance=None)), root)
         self.assertEqual(len(findings), 4)
         self.assertTrue(any("expected 'adjacent'" in f for f in findings))
         self.assertTrue(any("not under" in f for f in findings))
@@ -266,3 +492,104 @@ class VerifyInstallPrefixTest(unittest.TestCase):
             self.assertIn("staging receipt must describe this binary", findings[0])
         findings = evaluate_daemon({"tinykgd": dict(shipped, resolved_path="/elsewhere/tinykgd", source="env", match=False)}, root)
         self.assertEqual(len(findings), 3)
+
+    def test_mach_o_n_opt_marker_is_not_flagged_unstripped(self):
+        self.assertFalse(macho_unstripped(macho_image((0x0F, 0x01, 0x3C))))
+        root = self._make(DEFAULT_FILES)
+        helper = root / "bin/metacodes-fs-helper"
+        helper.write_bytes(macho_image((0x0F, 0x01, 0x3C)))
+        self.assertEqual(check(root), [])
+
+    def test_mach_o_n_opt_with_real_stab_is_still_flagged_unstripped(self):
+        self.assertTrue(macho_unstripped(macho_image((0x3C, 0x24))))
+        self.assertTrue(macho_unstripped(macho_image((0x3C, 0x64, 0x0F))))
+        root = self._make(DEFAULT_FILES)
+        helper = root / "bin/metacodes-fs-helper"
+        helper.write_bytes(macho_image((0x3C, 0x64, 0x0F)))
+        self.assertEqual(check(root), ["unstripped: bin/metacodes-fs-helper"])
+
+    def test_mach_o_has_local_symbols_distinguishes_local_n_sect_from_stripped_and_n_opt(self):
+        self.assertFalse(macho_has_local_symbols(macho_image((0x0F, 0x01, 0x3C))))
+        self.assertFalse(macho_has_local_symbols(macho_image((0x0F, 0x01, 0x1E))))
+        self.assertFalse(macho_has_local_symbols(macho_image((0x00, 0x03, 0x0B, 0x0D))))
+        self.assertTrue(macho_has_local_symbols(macho_image((0x0F, 0x01, 0x0E))))
+        self.assertTrue(macho_has_local_symbols(macho_image((0x0F, 0x0E, 0x3C))))
+        self.assertTrue(macho_has_local_symbols(macho_image((0x02,))))
+        self.assertTrue(macho_has_local_symbols(macho_image((0x0A,))))
+        self.assertTrue(macho_has_local_symbols(macho_image((0x0C,))))
+
+    def test_mach_o_truncated_symtab_command_returns_false(self):
+        header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 12, 0, 0)
+        truncated = header + struct.pack("<III", 2, 12, 0)
+        self.assertFalse(macho_unstripped(truncated))
+        self.assertFalse(macho_has_local_symbols(truncated))
+
+    def test_mach_o_short_symtab_cmdsize_does_not_read_past_command_boundary(self):
+        symtab_offset = 32 + 24
+        symbols = struct.pack("<IBBHQ", 1, 0x24, 1, 0, 0) + struct.pack("<IBBHQ", 1, 0x0E, 1, 0, 0)
+        strings = b"\0_s\0"
+        header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+        short_command = struct.pack("<IIIIII", 2, 12, symtab_offset, 2, symtab_offset + len(symbols), len(strings))
+        image = header + short_command + symbols + strings
+        self.assertFalse(macho_unstripped(image))
+        self.assertFalse(macho_has_local_symbols(image))
+
+    def test_mach_o_malformed_load_command_size_returns_false(self):
+        header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+        too_small = header + struct.pack("<II", 0x1, 4) + b"\0" * 16
+        past_end = header + struct.pack("<II", 0x1, 64) + b"\0" * 16
+        self.assertFalse(macho_unstripped(too_small))
+        self.assertFalse(macho_has_local_symbols(too_small))
+        self.assertFalse(macho_unstripped(past_end))
+        self.assertFalse(macho_has_local_symbols(past_end))
+
+    def test_build_strip_matches_elf_and_mach_o_manifest_expectations(self):
+        root = self._make(RELEASE_FILES + ("bin/busybox", "share/licenses/busybox-LICENSE"))
+        cli = root / "bin/metacodes"
+        manifest_path = root / "manifest.json"
+
+        cli.write_bytes(elf_image((".text", ".rodata")))
+        manifest_path.write_text(json.dumps({"build": {"strip": True}}), encoding="utf-8")
+        self.assertEqual(check(root, release=True), [])
+
+        cli.write_bytes(elf_image((".text", ".symtab")))
+        self.assertEqual(
+            check(root, release=True),
+            ["build.strip mismatch for bin/metacodes: manifest says true, binary is unstripped"],
+        )
+
+        manifest_path.write_text(json.dumps({"build": {"strip": False}}), encoding="utf-8")
+        self.assertEqual(check(root, release=True), [])
+
+        cli.write_bytes(elf_image((".text", ".rodata")))
+        self.assertEqual(
+            check(root, release=True),
+            ["build.strip mismatch for bin/metacodes: manifest says false, binary is stripped"],
+        )
+
+        cli.write_bytes(elf_image((".text", ".debug_info")))
+        self.assertEqual(check(root, release=True), [])
+
+        (root / "bin/busybox").unlink()
+        (root / "share/licenses/busybox-LICENSE").unlink()
+        cli.write_bytes(macho_image((0x0F, 0x01, 0x3C)))
+        manifest_path.write_text(json.dumps({"build": {"strip": True}}), encoding="utf-8")
+        self.assertEqual(check(root, release=True), [])
+
+        cli.write_bytes(macho_image((0x0F, 0x24, 0x3C)))
+        self.assertEqual(
+            check(root, release=True),
+            ["build.strip mismatch for bin/metacodes: manifest says true, binary is unstripped"],
+        )
+
+        cli.write_bytes(macho_image((0x0F, 0x64, 0x3C)))
+        manifest_path.write_text(json.dumps({"build": {"strip": False}}), encoding="utf-8")
+        self.assertEqual(check(root, release=True), [])
+
+    def test_build_strip_skips_pe_and_non_elf_mach_o_files(self):
+        root = self._make(("bin/metacodes.exe", "bin/metacodes"))
+        (root / "bin/metacodes").write_bytes(b"MZstub")
+        self.assertEqual(check_build_strip(root, {"build": {"strip": True}}), [])
+        self.assertEqual(check_build_strip(root, {"build": {"strip": False}}), [])
+        self.assertEqual(check_build_strip(root, {}), [])
+        self.assertEqual(check_build_strip(root, {"build": {"strip": "true"}}), [])

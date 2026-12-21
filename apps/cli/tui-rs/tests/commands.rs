@@ -312,65 +312,6 @@ fn retry_reruns_the_last_message() {
 }
 
 #[test]
-fn edit_lists_messages_and_reruns_from_the_chosen_one() {
-    let mut d = driver(
-        "await-input\nassistant one\nend\nawait-input\nassistant two\nend\nawait-input\nassistant three\nend\n",
-    );
-    send(&mut d, "/edit ");
-    assert_eq!(last(&d).1, "No messages of yours to edit yet.");
-    send(&mut d, "first question\nwith a second line");
-    d.advance(2);
-    send(&mut d, "second question");
-    d.advance(2);
-    send(&mut d, "/edit ");
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::CommandResult,
-            "     1  first question …\n     3  second question\nusage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)".into()
-        )
-    );
-
-    send(&mut d, "/edit 2 nope");
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::ResultWarn,
-            "edit refused: that message is not one you wrote; only your own messages can be edited (NotUserMessage)".into()
-        )
-    );
-    send(&mut d, "/edit 9 nope");
-    assert_eq!(
-        last(&d).1,
-        "edit refused: there is no message at that position (PositionOutOfRange)"
-    );
-    send(&mut d, "/edit 0 nope");
-    assert_eq!(
-        last(&d).1,
-        "edit refused: the message number must be a positive whole number (InvalidPosition)"
-    );
-    send(&mut d, "/edit 3");
-    assert_eq!(
-        last(&d).1,
-        "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)"
-    );
-
-    send(&mut d, "/edit 3 better question");
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::ResultDim,
-            "Rewound to your message 3; rerunning with the edited text.".into()
-        )
-    );
-    assert!(d.state.is_generating());
-    assert_eq!(d.kernel.inputs.last().unwrap(), "better question");
-    assert!(d.kernel.calls.contains(&Call::Rewind(3)));
-    assert_eq!(d.kernel.history.len(), 3);
-    assert_eq!(d.kernel.history[2].blocks[0].text, "better question");
-}
-
-#[test]
 fn compact_reports_the_kernel_result_in_the_zig_words() {
     let mut d = driver("");
     d.kernel.compact_report = Some(CompactReport {
@@ -451,12 +392,8 @@ fn saved(role: &str, text: &str) -> SavedMessage {
 }
 
 #[test]
-fn resume_lists_sessions_and_loads_one_by_number_or_prefix() {
+fn resume_loads_a_session_by_number_or_prefix() {
     let mut d = driver("");
-    d.kernel.sessions_json = Some(r#"{"project_dir":"/p","sessions":[]}"#.into());
-    send(&mut d, "/resume");
-    assert_eq!(last(&d).1, "No previous sessions in this project.");
-
     d.kernel.sessions_json = Some(
         r#"{"project_dir":"/p","sessions":[
             {"session_id":"aaaa00000000000000000001","title":"fix the build","model":"m1","last_modified_ns":2,"message_count":4},
@@ -470,26 +407,6 @@ fn resume_lists_sessions_and_loads_one_by_number_or_prefix() {
             saved("assistant", "old answer"),
         ],
     );
-    send(&mut d, "/resume");
-    let text: Vec<String> = d.state.transcript.plain_lines(80);
-    let joined = text.join("\n");
-    assert!(
-        joined.contains("  ⎿  Recent sessions (most recent first):"),
-        "{joined}"
-    );
-    assert!(
-        joined.contains("       1) aaaa00000000000000000001  fix the build  (4 msgs, model=m1)"),
-        "{joined}"
-    );
-    assert!(
-        joined.contains("       2) bbbb00000000000000000002  (no title)  (2 msgs, model=m2)"),
-        "{joined}"
-    );
-    assert!(
-        joined.contains("     Use /resume <id> (or /resume <N>) to load a session."),
-        "{joined}"
-    );
-
     send(&mut d, "/resume zzz");
     assert_eq!(last(&d).1, "No session matching 'zzz'");
 
@@ -508,7 +425,7 @@ fn resume_lists_sessions_and_loads_one_by_number_or_prefix() {
         last(&d).1,
         "Resumed session (2 messages). Continue by sending a message."
     );
-    assert!(!screen(&d).contains("Recent sessions"));
+    assert!(!screen(&d).contains("Resume a session"));
 
     send(&mut d, "/resume 9");
     assert_eq!(last(&d).1, "No session matching '9'");
@@ -629,6 +546,7 @@ fn test_run_options() -> metacodes_tui::app::run::RunOptions {
         add_dirs: Vec::new(),
         newline: None,
         first_choice_allowed: false,
+        recovered: None,
     }
 }
 
@@ -1065,7 +983,7 @@ fn permissions_shows_canonical_mode_and_session_rules() {
     send(&mut d, "/permissions");
     assert_eq!(
         last(&d).1,
-        "Permission mode: acceptEdits · Shift+Tab to cycle\nRules: none · add permissions.allow/ask/deny to .claude/settings.json\nSession rules (2):\n  allow: Bash(git status)\n  deny:  Write(.env)"
+        "Permission mode: accept edits · Shift+Tab to cycle\nRules: none · add permissions.allow/ask/deny to .claude/settings.json\nSession rules (2):\n  allow: Bash(git status)\n  deny:  Write(.env)"
     );
     d.state.info.permission_mode = "full_access".into();
     d.state.session_rules.allow.clear();
@@ -1074,16 +992,14 @@ fn permissions_shows_canonical_mode_and_session_rules() {
     assert!(
         last(&d)
             .1
-            .starts_with("Permission mode: bypassPermissions · Shift+Tab to cycle\n"),
+            .starts_with("Permission mode: full access · Shift+Tab to cycle\n"),
         "{}",
         last(&d).1
     );
 }
 
 #[test]
-fn cost_uses_configured_prices_before_the_builtin_table() {
-    use metacodes_tui::app::model_picker::Offer;
-    use metacodes_tui::app::model_picker::OfferPrice;
+fn configured_model_prices_parse_for_the_kernel() {
     use metacodes_tui::app::pricing;
     let prices = pricing::parse_configured(
         r#"{"model_prices":{"fake-model":{"input":2,"output":10},"x/other":{"input":1,"output":1,"cached_input":0.5,"cache_write":0.25}}}"#,
@@ -1091,87 +1007,13 @@ fn cost_uses_configured_prices_before_the_builtin_table() {
     .unwrap();
     assert_eq!(prices.len(), 2);
     assert_eq!(prices[0].rates.cache_read_per_mtok, 2.0);
+    assert_eq!(prices[1].rates.cache_write_per_mtok, 0.25);
     assert!(pricing::parse_configured(r#"{"model_prices":{"m":{"input":1}}}"#).is_none());
     assert!(
         pricing::parse_configured(r#"{"model_prices":{"m":{"input":1,"output":1,"x":1}}}"#)
             .is_none()
     );
     assert!(pricing::parse_configured(r#"{}"#).unwrap().is_empty());
-    assert_eq!(
-        pricing::rate_for("claude-opus-4").unwrap().input_per_mtok,
-        15.0
-    );
-    assert_eq!(
-        pricing::rate_for("claude-3-haiku").unwrap().output_per_mtok,
-        5.0
-    );
-    assert_eq!(
-        pricing::rate_for("claude-sonnet-4").unwrap().input_per_mtok,
-        3.0
-    );
-    assert_eq!(
-        pricing::rate_for("meta-llama/llama-3:free")
-            .unwrap()
-            .input_per_mtok,
-        0.0
-    );
-    for unknown in [
-        "gpt-4o",
-        "gemini-2.5-pro",
-        "deepseek-chat",
-        "kimi-k2.5",
-        "glm-5.2",
-        "fake-model",
-    ] {
-        assert_eq!(pricing::rate_for(unknown), None, "{unknown}");
-    }
-    assert_eq!(
-        pricing::effective_rates(&prices, "anthropic/fake-model")
-            .unwrap()
-            .input_per_mtok,
-        2.0
-    );
-
-    let mut d = driver("user q\nusage 1000000 100000\nend\n");
-    d.state.model_prices = prices;
-    d.advance(3);
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  $3.0000\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       fake-model"
-    );
-
-    d.state.model_prices.clear();
-    d.state.info.model = "deepseek-chat".into();
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  unknown (no rate configured; set model_prices in config.json)\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       deepseek-chat"
-    );
-
-    d.state.current_offer = Some(Offer {
-        model: "deepseek-chat".into(),
-        price: Some(OfferPrice {
-            input_micros: 500_000,
-            output_micros: 2_000_000,
-            cached_input_micros: Some(100_000),
-            cache_write_micros: None,
-        }),
-        ..Default::default()
-    });
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  $0.7000\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       deepseek-chat"
-    );
-
-    d.state.current_offer = None;
-    d.state.info.model = "openrouter/model:free".into();
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  $0.0000\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       openrouter/model:free"
-    );
 }
 
 #[test]
@@ -1210,11 +1052,6 @@ fn clear_and_resume_reset_usage_tasks_and_agents() {
     );
     assert!(d.state.tasks.is_empty());
     assert!(d.state.agents.is_empty());
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  $0.0000\nUsage:       0 input, 0 output, 0 cache read, 0 cache write\nModel:       claude-sonnet-4"
-    );
 
     let mut d = driver("user q\nusage 500000 100000\nend\n");
     d.state.info.model = "claude-sonnet-4".into();
@@ -1249,11 +1086,6 @@ fn clear_and_resume_reset_usage_tasks_and_agents() {
     );
     assert!(d.state.tasks.is_empty());
     assert!(d.state.agents.is_empty());
-    send(&mut d, "/cost");
-    assert_eq!(
-        last(&d).1,
-        "Total cost:  $0.0000\nUsage:       0 input, 0 output, 0 cache read, 0 cache write\nModel:       claude-sonnet-4"
-    );
 }
 
 #[test]
@@ -1406,4 +1238,488 @@ fn the_wheel_scrolls_the_open_viewer_and_leaves_the_transcript_where_it_was() {
     assert_eq!(d.state.transcript.top_index(80, body), anchored);
     d.event(wheel(MouseEventKind::ScrollUp));
     assert_eq!(d.state.transcript.top_index(80, body), anchored - 1);
+}
+
+#[test]
+fn a_slash_command_followed_by_a_newline_parses_its_verb_instead_of_sending_a_prompt() {
+    use metacodes_tui::app::feedback;
+    let mut d = driver("");
+    d.event(Event::Paste("/status".into()));
+    d.event(ctrl('j'));
+    d.event(Event::Paste("extra".into()));
+    d.event(key(KeyCode::Enter));
+    assert_eq!(last(&d).1, "/status takes no arguments");
+    assert!(d.kernel.inputs.is_empty(), "{:?}", d.kernel.inputs);
+
+    d.event(Event::Paste("/bug".into()));
+    d.event(ctrl('j'));
+    d.event(Event::Paste("details".into()));
+    d.event(key(KeyCode::Enter));
+    assert!(d.kernel.inputs.is_empty(), "{:?}", d.kernel.inputs);
+    assert_eq!(
+        d.state
+            .feedback
+            .flow
+            .as_ref()
+            .map(|f| f.description.as_str()),
+        Some("details")
+    );
+    assert_eq!(last(&d).1, feedback::ASK_ATTACH);
+    send(&mut d, "/cancel");
+    assert!(!feedback::active(&d.state));
+
+    send(&mut d, "/help\r\nme");
+    assert_eq!(last(&d).1, "/help takes no arguments");
+    assert!(d.state.help_dialog.is_none());
+    assert!(d.kernel.inputs.is_empty(), "{:?}", d.kernel.inputs);
+}
+
+fn resumed_conversation() -> Vec<SavedMessage> {
+    let shell = format!(
+        "[shell] $ echo SHELL_IN_SESSION\n{}",
+        r#"{"schema_version":"metacodes.bash-result.v2","stdout":"SHELL_IN_SESSION\n","stderr":"","exit_code":0}"#
+    );
+    vec![
+        saved("user", "explain demo"),
+        saved("user", &shell),
+        SavedMessage {
+            role: "assistant".into(),
+            origin: "participant".into(),
+            blocks: vec![
+                SavedBlock {
+                    kind: "thinking".into(),
+                    thinking: "weighing the demo".into(),
+                    ..Default::default()
+                },
+                SavedBlock {
+                    kind: "text".into(),
+                    text: "Final **answer** here.".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    ]
+}
+
+fn kinds_and_texts(cells: &[metacodes_tui::transcript::Cell]) -> Vec<(CellKind, String)> {
+    cells.iter().map(|c| (c.kind, c.text.clone())).collect()
+}
+
+#[test]
+fn startup_resume_replays_shell_records_and_thinking_after_the_setup_notice() {
+    use metacodes_tui::app::run::RunOptions;
+    use metacodes_tui::app::run::prepare_state;
+    use metacodes_tui::app::settings::CliPermissions;
+    use metacodes_tui::app::startup::SuggestionGit;
+    use metacodes_tui::kernel::fake::FakeKernel;
+    use metacodes_tui::kernel::fake::Pace;
+    use metacodes_tui::kernel::fake::Script;
+
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Manual,
+        std::sync::Arc::new(|_| {}),
+    );
+    kernel.saved_messages = resumed_conversation();
+    kernel.resume_id = Some("aaaa00000000000000000001".into());
+    kernel.first_start = true;
+    let options = RunOptions {
+        auto_interval: None,
+        probe_kitty: false,
+        debug_keys: false,
+        verbose: false,
+        state_dir: None,
+        sessions_dir: None,
+        state_root: None,
+        preview: 0,
+        no_theme: true,
+        cli_permissions: CliPermissions::default(),
+        add_dirs: Vec::new(),
+        newline: None,
+        first_choice_allowed: false,
+        recovered: None,
+    };
+    let state = prepare_state(&mut kernel, &options, 100, 30, &mut SuggestionGit::off());
+    let cells = kinds_and_texts(state.transcript.cells());
+    let setup = cells
+        .iter()
+        .position(|(_, text)| text.starts_with("To start: /login"))
+        .expect("the setup notice");
+    let first_prompt = cells
+        .iter()
+        .position(|(kind, _)| *kind == CellKind::User)
+        .expect("a replayed prompt");
+    assert!(setup < first_prompt, "{cells:#?}");
+    assert_eq!(
+        cells[first_prompt..].to_vec(),
+        vec![
+            (CellKind::User, "explain demo".to_string()),
+            (CellKind::User, "!echo SHELL_IN_SESSION".to_string()),
+            (CellKind::CommandResult, "SHELL_IN_SESSION".to_string()),
+            (CellKind::Thinking, "✻ Thought".to_string()),
+            (CellKind::Assistant, "Final **answer** here.".to_string()),
+            (
+                CellKind::Notice,
+                "Resumed session (3 messages). Continue by sending a message.".to_string()
+            ),
+        ]
+    );
+    let rows = state.transcript.plain_lines(100).join("\n");
+    assert!(rows.contains("❯ !echo SHELL_IN_SESSION"), "{rows}");
+    assert!(rows.contains("⎿  SHELL_IN_SESSION"), "{rows}");
+    assert!(rows.contains("✻ Thought"), "{rows}");
+    assert!(!rows.contains("bash-result"), "{rows}");
+    assert!(!rows.contains("[shell]"), "{rows}");
+    assert!(!rows.contains("weighing the demo"), "{rows}");
+}
+
+#[test]
+fn slash_resume_replays_shell_records_and_thinking_then_reports_the_count() {
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        r#"{"project_dir":"/p","sessions":[
+            {"session_id":"aaaa00000000000000000001","title":"demo","model":"m1","last_modified_ns":2,"message_count":3}]}"#
+            .into(),
+    );
+    d.kernel
+        .saved_sessions
+        .insert("aaaa00000000000000000001".into(), resumed_conversation());
+    send(&mut d, "/resume aaaa00000000000000000001");
+    let cells = kinds_and_texts(d.state.transcript.cells());
+    let first_prompt = cells
+        .iter()
+        .position(|(kind, _)| *kind == CellKind::User)
+        .expect("a replayed prompt");
+    assert_eq!(
+        cells[first_prompt..].to_vec(),
+        vec![
+            (CellKind::User, "explain demo".to_string()),
+            (CellKind::User, "!echo SHELL_IN_SESSION".to_string()),
+            (CellKind::CommandResult, "SHELL_IN_SESSION".to_string()),
+            (CellKind::Thinking, "✻ Thought".to_string()),
+            (CellKind::Assistant, "Final **answer** here.".to_string()),
+            (
+                CellKind::User,
+                "/resume aaaa00000000000000000001".to_string()
+            ),
+            (
+                CellKind::CommandResult,
+                "Resumed session (3 messages). Continue by sending a message.".to_string()
+            ),
+        ]
+    );
+}
+
+fn printable(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| (c < ' ' && c != '\n' && c != '\t') || ('\u{7f}'..'\u{a0}').contains(&c))
+}
+
+#[test]
+fn replayed_shell_output_has_its_control_sequences_replaced() {
+    let stdout = "\u{1b}[31mred\u{1b}[0m\r\nline\u{1b}]52;c;aGk=\u{7}\r\u{9b}2J\n";
+    let result = serde_json::json!({
+        "schema_version": "metacodes.bash-result.v2",
+        "stdout": stdout,
+        "stderr": "warn\u{1b}[2K\n",
+        "exit_code": 3,
+    });
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        r#"{"project_dir":"/p","sessions":[
+            {"session_id":"aaaa00000000000000000001","title":"demo","model":"m1","last_modified_ns":2,"message_count":1}]}"#
+            .into(),
+    );
+    d.kernel.saved_sessions.insert(
+        "aaaa00000000000000000001".into(),
+        vec![saved(
+            "user",
+            &format!("[shell] $ printf '\u{1b}]52;c;aGk=\u{7}'\n{result}"),
+        )],
+    );
+    send(&mut d, "/resume aaaa00000000000000000001");
+    let cells = kinds_and_texts(d.state.transcript.cells());
+    let first = cells
+        .iter()
+        .position(|(kind, _)| *kind == CellKind::User)
+        .expect("the replayed shell echo");
+    assert_eq!(
+        cells[first..first + 2].to_vec(),
+        vec![
+            (CellKind::User, "!printf '\u{fffd}]52;c;aGk=\u{fffd}'".to_string()),
+            (
+                CellKind::CommandResult,
+                "\u{fffd}[31mred\u{fffd}[0m\nline\u{fffd}]52;c;aGk=\u{fffd}\u{fffd}\u{fffd}2J\nwarn\u{fffd}[2K"
+                    .to_string()
+            ),
+        ]
+    );
+    for (_, text) in &cells {
+        assert!(printable(text), "{text:?}");
+    }
+}
+
+#[test]
+fn live_shell_output_has_its_control_sequences_replaced() {
+    let mut d = driver("");
+    let inner = serde_json::json!({
+        "stdout": "ok\u{1b}]52;c;aGk=\u{7}\r\nnext\u{1b}[1A",
+        "stderr": "",
+        "exit_code": 0,
+    })
+    .to_string();
+    d.event(Event::ShellDone(Ok(
+        serde_json::json!({"result": inner}).to_string()
+    )));
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "ok\u{fffd}]52;c;aGk=\u{fffd}\nnext\u{fffd}[1A".to_string()
+        )
+    );
+}
+
+#[test]
+fn a_user_message_that_starts_like_a_shell_record_replays_as_typed() {
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        r#"{"project_dir":"/p","sessions":[
+            {"session_id":"aaaa00000000000000000001","title":"demo","model":"m1","last_modified_ns":2,"message_count":3}]}"#
+            .into(),
+    );
+    let typed = [
+        "[shell] $ ls\nwhat does this print?",
+        "[shell] $ ls\n[1, 2]",
+        "[shell] $ ls\n{\"note\": \"not a shell result\"}",
+    ];
+    d.kernel.saved_sessions.insert(
+        "aaaa00000000000000000001".into(),
+        typed.iter().map(|t| saved("user", t)).collect(),
+    );
+    send(&mut d, "/resume aaaa00000000000000000001");
+    let users: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::User)
+        .map(|c| c.text.clone())
+        .collect();
+    let mut expected: Vec<String> = typed.iter().map(|t| t.to_string()).collect();
+    expected.push("/resume aaaa00000000000000000001".into());
+    assert_eq!(users, expected);
+    assert!(
+        !d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.text == "(No output)")
+    );
+}
+
+#[test]
+fn a_resumed_session_with_no_messages_reports_zero() {
+    use metacodes_tui::app::run::RunOptions;
+    use metacodes_tui::app::run::prepare_state;
+    use metacodes_tui::app::settings::CliPermissions;
+    use metacodes_tui::app::startup::SuggestionGit;
+    use metacodes_tui::kernel::fake::FakeKernel;
+    use metacodes_tui::kernel::fake::Pace;
+    use metacodes_tui::kernel::fake::Script;
+
+    let mut kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Manual,
+        std::sync::Arc::new(|_| {}),
+    );
+    kernel.resume_id = Some("aaaa00000000000000000001".into());
+    let options = RunOptions {
+        auto_interval: None,
+        probe_kitty: false,
+        debug_keys: false,
+        verbose: false,
+        state_dir: None,
+        sessions_dir: None,
+        state_root: None,
+        preview: 0,
+        no_theme: true,
+        cli_permissions: CliPermissions::default(),
+        add_dirs: Vec::new(),
+        newline: None,
+        first_choice_allowed: false,
+        recovered: None,
+    };
+    let state = prepare_state(&mut kernel, &options, 100, 30, &mut SuggestionGit::off());
+    let cells = state.transcript.cells();
+    assert!(!cells.iter().any(|c| c.kind == CellKind::User));
+    let last = cells.last().expect("the summary");
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (
+            CellKind::Notice,
+            "Resumed session (0 messages). Continue by sending a message."
+        )
+    );
+}
+
+#[test]
+fn interrupted_and_backgrounded_shell_records_replay_as_shell_runs() {
+    let interrupted = r#"{"interrupted":true}"#;
+    let backgrounded = serde_json::json!({
+        "auto_backgrounded": true,
+        "job_id": "bash_7",
+        "partial_stdout": "building\u{1b}[1m\r\nstep 1\n",
+        "partial_stderr": "warn\u{7}\n",
+        "note": "Command exceeded 15s; moved to background.",
+    })
+    .to_string();
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        r#"{"project_dir":"/p","sessions":[
+            {"session_id":"aaaa00000000000000000001","title":"demo","model":"m1","last_modified_ns":2,"message_count":2}]}"#
+            .into(),
+    );
+    d.kernel.saved_sessions.insert(
+        "aaaa00000000000000000001".into(),
+        vec![
+            saved("user", &format!("[shell] $ sleep 100\n{interrupted}")),
+            saved("user", &format!("[shell] $ make\n{backgrounded}")),
+        ],
+    );
+    send(&mut d, "/resume aaaa00000000000000000001");
+    let cells = kinds_and_texts(d.state.transcript.cells());
+    let first = cells
+        .iter()
+        .position(|(kind, _)| *kind == CellKind::User)
+        .expect("the replayed shell echo");
+    assert_eq!(
+        cells[first..first + 4].to_vec(),
+        vec![
+            (CellKind::User, "!sleep 100".to_string()),
+            (CellKind::CommandResult, "Interrupted".to_string()),
+            (CellKind::User, "!make".to_string()),
+            (
+                CellKind::CommandResult,
+                "building\u{fffd}[1m\nstep 1\nwarn\u{fffd}\nStill running in the background as bash_7."
+                    .to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_live_shell_run_that_was_interrupted_or_backgrounded_says_so() {
+    let mut d = driver("");
+    d.event(Event::ShellDone(Ok(
+        serde_json::json!({"result": r#"{"interrupted":true}"#}).to_string(),
+    )));
+    assert_eq!(
+        last(&d),
+        (CellKind::CommandResult, "Interrupted".to_string())
+    );
+    let inner = serde_json::json!({
+        "auto_backgrounded": true,
+        "job_id": "bash_8",
+        "partial_stdout": "",
+        "partial_stderr": "",
+    })
+    .to_string();
+    d.event(Event::ShellDone(Ok(
+        serde_json::json!({"result": inner}).to_string()
+    )));
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Still running in the background as bash_8.".to_string()
+        )
+    );
+}
+
+#[test]
+fn a_live_shell_echo_has_its_control_characters_replaced() {
+    let mut d = driver("");
+    d.state.composer.set_text("!echo \u{1b}]52;c;aGk=\u{7}");
+    d.event(key(KeyCode::Enter));
+    let echo = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .find(|c| c.kind == CellKind::User)
+        .map(|c| c.text.clone());
+    assert_eq!(echo.as_deref(), Some("!echo \u{fffd}]52;c;aGk=\u{fffd}"));
+}
+
+#[test]
+fn a_backgrounded_shell_run_without_a_job_id_says_it_is_still_running() {
+    let mut d = driver("");
+    for inner in [
+        serde_json::json!({"auto_backgrounded": true, "partial_stdout": "half\n"}),
+        serde_json::json!({"auto_backgrounded": true, "job_id": ""}),
+    ] {
+        d.event(Event::ShellDone(Ok(
+            serde_json::json!({"result": inner.to_string()}).to_string(),
+        )));
+        let expected = if inner.get("partial_stdout").is_some() {
+            "half\nStill running in the background."
+        } else {
+            "Still running in the background."
+        };
+        assert_eq!(last(&d), (CellKind::CommandResult, expected.to_string()));
+    }
+}
+
+#[test]
+fn a_saved_skill_call_reads_as_the_typed_line_and_hides_its_body() {
+    use metacodes_tui::kernel::event::show_skill_calls;
+    let record = r#"{"type":"metask.skill-invocation/v1","catalog_revision":"ab","skill_id":"s1","invocation_name":"alpha-skill","arguments":{"values":["one","two words","","a\"b","\u001b[2Jx"]}}"#;
+    let odd_name = r#"{"type":"metask.skill-invocation/v1","invocation_name":"x\u001b]0;T\u0007"}"#;
+    let mut messages = vec![
+        saved("user", record),
+        saved("user", "# Skill: alpha-skill\nALPHA-BODY"),
+        saved("assistant", "SKILL-DONE"),
+        saved("user", "is metask.skill-invocation/v1 a record?"),
+        saved("assistant", "no"),
+        saved("user", odd_name),
+    ];
+    for (i, m) in messages.iter_mut().enumerate() {
+        m.index = i;
+    }
+    show_skill_calls(&mut messages);
+    let line = format!(
+        r#"/alpha-skill one "two words" "" "a\"b" {}"#,
+        metacodes_tui::transcript::tool_card::printable_text("\u{1b}[2Jx")
+    );
+    assert_eq!(messages[0].blocks[0].text, line);
+    assert!(!line.contains('\x1b'));
+    assert!(messages[1].blocks[0].host_injected);
+    assert!(!messages[3].blocks[0].host_injected);
+    assert_eq!(
+        messages[3].blocks[0].text,
+        "is metask.skill-invocation/v1 a record?"
+    );
+    assert!(!messages[5].blocks[0].text.contains('\x1b'));
+    assert!(messages[5].blocks[0].text.starts_with("/x"));
+
+    let mut d = driver("");
+    metacodes_tui::app::replay(&mut d.state, &messages);
+    let users: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::User)
+        .map(|c| c.text.clone())
+        .collect();
+    assert_eq!(users.len(), 3, "{users:#?}");
+    assert_eq!(users[0], line);
+    assert!(
+        users.iter().all(|u| !u.contains("ALPHA-BODY")),
+        "{users:#?}"
+    );
 }

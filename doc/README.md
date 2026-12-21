@@ -28,8 +28,9 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 - [API overview](API.md) — supported entry points, ownership, and compatibility.
 - [Source-level embedding](LIB_API.md) — Zig Runtime/Session and native delivery.
 - [AgentCore binary ABI](AGENTCORE_BINARY_ABI.md) — normative revisioned C ABI.
-- [Headless runner](HEADLESS_RUNNER.md) — `metacodes-runner`, the kernel's
-  print-mode executable, its command line and output contract.
+- [Headless runner](HEADLESS_RUNNER.md) — `metacodes runner`, the CLI's
+  print-mode entry (with standalone `metacodes-runner` retained in the
+  AgentCore bundle), its command line and output contract.
 - [Wire protocol v1](WIRE_PROTOCOL.md) — versioned JSON lines for cross-process
   frontends, the capability exchange, and the additive/breaking change policy.
 - [Observability](OBSERVABILITY.md) — OpenTelemetry span tree per Run (GenAI
@@ -78,11 +79,6 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
   adopts, defers or rejects point by point; not the current behaviour.
 - [Performance and memory principles](PERF_MEMORY_PRINCIPLES.md)
 - [UI/backend boundary](UI_DECOUPLE_BACKEND_FRAMEWORK.md)
-- [TUI state architecture](TUI_STATE_ARCHITECTURE.md)
-- [TUI viewport ownership](TUI_VIEWPORT_OWNERSHIP.md) — ADR: only the
-  Renderer erases the screen or writes past the inline region; ED 0 only,
-  no saved cursor, the half-line snapshot; enforced by
-  `zig build test:scrollback`.
 - [Swarm design](SWARM_DESIGN.md)
 - [Teamwork design](TEAMWORK_DESIGN.md) — harness-agnostic multi-agent runs:
   runtime vs seat, the worker contract, configuration, run directory and
@@ -136,6 +132,8 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 - `doc/history/DEEPSEEK_HARNESS_ANALYSIS.md` — DeepSeek harness analysis.
 - `doc/history/U2_SESSIONSERVICE_DESIGN.md` — U2 session service design.
 - `doc/history/U9_U10_DAEMON_TIER_DESIGN.md` — U9/U10 daemon tier design.
+- `doc/history/TUI_STATE_ARCHITECTURE.md` — state model of the removed built-in Zig interface.
+- `doc/history/TUI_VIEWPORT_OWNERSHIP.md` — screen ownership ADR of the removed built-in Zig interface.
 - `doc/history/inbound/` — inbound consumer requirements (formerly `doc/frommetawork/`)
   behind the shipped `output_semantics`/`file_change` contracts.
 

@@ -1459,6 +1459,7 @@ pub const App = struct {
             },
             .dialect_resolver = app_dialect_resolver,
             .limits = model_limits,
+            .request_overrides = buildOverridesFromConfig(config),
             .token_renewal = app.childTokenRenewal(),
         }) catch |err| blk: {
             @import("metacodes-internal").util.log.warn("agent", "agent_jobs registry init failed: {s}", .{@errorName(err)});
@@ -1482,6 +1483,7 @@ pub const App = struct {
             .dialect_resolver = app_dialect_resolver,
             .limits = model_limits,
             .token_renewal = app.childTokenRenewal(),
+            .agent_jobs = if (app.agent_jobs) |*jobs| jobs else null,
             .out_of_process = config.teammate_out_of_process, // SW6:--teammate-mode process
             .teammate_args = .{ .ctx = app, .appendFn = appendTeammateArgs, .handedKeyFn = handedTeammateKey },
         };
@@ -1938,7 +1940,12 @@ pub const App = struct {
             .env_path = (try app.credentialGuide(arena)).path,
             .metask_site_url = @import("metacodes-internal").core.auth.METASK_SITE_URL,
             .metask_signed_in = app.config.metask_oauth_selected,
+            .metask_sent_to_messages = app.sendsToMessages(),
         }, surface);
+    }
+
+    pub fn sendsToMessages(app: *const App) bool {
+        return app.config.provider_kind == .anthropic;
     }
 
     pub const CredentialGuide = struct {
@@ -6278,12 +6285,8 @@ pub const App = struct {
         // 而当前正处于该模式,降级到 default + 警告(对齐官方:这两个开关是硬约束)。
         // U2 S2:读走 permMode()(单一源),降级只写 ctx。init 时 ctx 已由 createContext 播种。
         const canon = @import("metacodes-internal").permission.mode.canonical(app.permMode());
-        if (app.settings.?.isBypassDisabled() and canon == .bypass_permissions) {
-            @import("metacodes-internal").util.log.warn("permission", "bypassPermissions disabled by settings → downgraded to default", .{});
-            app.permission_ctx.setMode(.default);
-        }
-        if (app.settings.?.isAutoModeDisabled() and canon == .auto) {
-            @import("metacodes-internal").util.log.warn("permission", "auto mode disabled by settings → downgraded to default", .{});
+        if (!app.settings.?.allowsMode(canon)) {
+            @import("metacodes-internal").util.log.warn("permission", "{s} → downgraded to default", .{@import("metacodes-internal").permission.mode.disabledReason(canon)});
             app.permission_ctx.setMode(.default);
         }
 
@@ -7690,7 +7693,7 @@ var g_terminate_requested = std.atomic.Value(bool).init(false);
 /// How long a requested termination may take before the process is ended
 /// outright. A stopped Run with project rules re-attests its bundle before it
 /// gives its lease up, and the project kernel may take up to 30 s
-/// (`METACODES_PROJECT_KERNEL_TIMEOUT_MS`); ending the process inside that
+/// (`METACODES_LEAN_KERNEL_TIMEOUT_MS`); ending the process inside that
 /// would leave the session closed. Usually the process is gone in well under
 /// a second. (Windows ends a process ~5 s after its console closes.)
 const terminate_grace_s: c_uint = 45;

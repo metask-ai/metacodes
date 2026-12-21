@@ -313,7 +313,7 @@ when the change can affect the SDK. What is reused is the Zig cache.
 | Rule | Enforced by |
 |---|---|
 | A patch version keeps the ABI revision, so a consumer upgrades by changing only its lock | `contract.validated` refuses a ledger in which the revision moves without at least a minor (`LedgerTest.test_refusals`, `AbiBumpTest.test_the_cut_records_the_new_mapping_and_needs_migration`); `plan_cut` raises a moved revision to at least a minor |
-| A minor version may move the ABI revision and then carries migration notes | `apply_cut` refuses a moved revision without a `### Migration` entry in `sdk/CHANGELOG.md`, and the release notes print it (`AbiBumpTest.test_the_cut_records_the_new_mapping_and_needs_migration`, `NotesTest`) |
+| A minor version may move the ABI revision and then carries migration notes | `apply_cut` refuses a moved revision without a `sdk/changelog.d/*.migration.md` fragment, folds it into `### Migration` in `sdk/CHANGELOG.md`, and the release notes print it (`AbiBumpTest.test_the_cut_records_the_new_mapping_and_needs_migration`, `NotesTest`) |
 | While ABI v1 is experimental a consumer matches exactly: the bundle by SHA-256, the revision by equality | `fetch-bundle` (`LockedBundleTest`); at load time the Zig, Rust, Python and Node bindings refuse a library whose revision differs from theirs. A C or C++ consumer must call `metask_agentcore_api_v1_is_compatible` itself: nothing enforces that it does |
 | Every commit of `main` and of `release/X.Y` has a lockable bundle | `agentcore-dev.yml` (`DevelopmentWorkflowTest`) |
 | A `release/X.Y` branch takes fixes and publishes their bundles | `release_cut.py --maintenance X.Y` reopens it at the next patch `-dev` with `agentcore-dev.yml` (`MaintenanceLineTest`) |
@@ -353,12 +353,16 @@ month. The script (Python 3.9, stdlib only, tested under `scripts/tests/`):
 2. Rewrites, in one commit on branch `release/<version>`:
    - `build.zig.zon` `.version = "<version>"`, `packages/base/src/version.zig`
      `pub const semver = "<version>";`
-   - `CHANGELOG.md`: the `## Unreleased` block becomes `## <version> — <UTC
-     date>` with its `### Added/Changed/Fixed/…` subsections; an empty
-     `## Unreleased` is reinserted above it. The parser fails closed: exactly
-     one `## Unreleased` heading, at least one `- ` entry under it, no existing
-     `## <version>` heading, headings only from the Keep-a-Changelog set;
-     anything else refuses the cut with the offending line.
+   - `CHANGELOG.md`: collects `changelog.d/*.md` fragments (skipping
+     `README.md`), orders categories `Security`, `Added`, `Changed`,
+     `Deprecated`, `Removed`, `Fixed` (sorted by filename within each
+     category), writes `## <version> — <UTC date>` below an empty
+     `## Unreleased`, and removes the consumed fragments. The parser fails
+     closed: exactly one `## Unreleased` heading and it must be empty, at
+     least one valid fragment, no existing `## <version>` heading, valid
+     lowercase fragment filenames with allowed category suffixes, UTF-8 LF
+     bodies starting with `- ` and no heading lines, no symlinks or
+     subdirectories; anything else refuses the cut.
    - `evals/plugin-v1/protocol.json` implementation fingerprint via
      `python3 scripts/eval/plugin_release_gate.py
      --refresh-implementation-fingerprint` (last, as always).
@@ -382,7 +386,8 @@ scripts/release_cut.py --agentcore [--level ...] [--dry-run]` refuses unless
 `sdk/VERSION` carries `-dev` and AgentCore's inputs changed since its latest
 release, then rewrites `sdk/VERSION`, `sdk/python/pyproject.toml`,
 `sdk/python/src/metacodes/__init__.py`, `sdk/node/package.json`,
-`sdk/agentcore-releases.json` and `sdk/CHANGELOG.md` and the fingerprint on
+`sdk/agentcore-releases.json`, `sdk/CHANGELOG.md` (deleting consumed
+`sdk/changelog.d/*.md` fragments) and the fingerprint on
 branch `release/agentcore-<version>`, and opens `release(agentcore): <version>`
 with the `release` label. The main project's version files are left alone, as the
 main-project cut leaves AgentCore's alone. One release PR is in flight at a time.
@@ -475,10 +480,11 @@ Add `on: push: tags: ["[0-9]+.[0-9]+.[0-9]+", "agentcore-v[0-9]+.[0-9]+.[0-9]+"]
 `doc/RELEASE_RUNNER.md` "Enabling the tag trigger") for tags a maintainer
 pushes by hand; stage B reaches the same workflow through `workflow_dispatch`.
 The matrix, the seven-point `release:verify`, the double-archive comparison and
-the `publish` job stay. `share/doc/CHANGELOG-<version>.md` is the whole
-`CHANGELOG.md` copied at stage time (`build.zig` release extras), so the cut's
-changelog rewrite imposes no parser contract on the bundle. Two changes to
-`publish`:
+the `publish` job stay. `share/doc/CHANGELOG-<version>.md` is the
+`## <version> — <date>` section of `CHANGELOG.md` (`## Unreleased` for an
+`X.Y.Z-dev` build), cut at stage time (`build.zig` release extras, selected by
+`"section": "version"` in `release/documents.json`), the same heading
+`scripts/release_notes.py` reads. Two changes to `publish`:
 
 - one event-aware pair of values replaces every `inputs.tag` use (today it
   appears in the concurrency group, both checkouts and the publish job, and is
@@ -563,7 +569,7 @@ For the CLI, `--tag X.Y.Z` and `--product metacodes`.
 
 ### Stage C″ — CDN publish (`scripts/cdn_publish.py`, run by the owner)
 
-`release.yml` stages the CloudBase bundle in the `publish` job, after `verify-dist` and `release_sums.py` and before the draft is created. `cdn_publish.py stage` checks the five CLI archives, their `.sha256` sidecars and `SHA256SUMS`, copies `scripts/install.sh` and `scripts/install.ps1` at the tag (LF only), writes `v<version>/` (exactly 13 files) and `metacodes/latest.txt`, and uploads both as the workflow artifact `metacodes-cdn-<version>` (90 days). On every nightly `schedule` run and every `workflow_dispatch` dry run whose `product != 'agentcore'` (including pre-tag branches, `main`, commit SHAs and bare release tags), the read-only `cdn-rehearsal` job (placed after `publish` and uploading no artifact) runs `cdn_publish.py rehearse`: it copies only the five CLI archives and sidecars into a scratch directory, runs `fetch-published-sums` and `verify-dist --product metacodes` first when the built version is a release coordinate (or normalizes `-dev+<sha12>` archive names and sidecars in scratch only), then runs `release_sums.py` and `cdn_publish.py stage` against the bare `X.Y.Z` base version. GitHub holds no cloud credential; the upload happens only on the owner's Mac.
+`release.yml` stages the CloudBase bundle in the `publish` job, after `verify-dist` and `release_sums.py` and before the draft is created. `cdn_publish.py stage` checks the nine CLI archives (a `.tar.gz` and a `.tar.xz` for each macOS and Linux target, the Windows `.zip`), their `.sha256` sidecars and `SHA256SUMS`, copies `scripts/install.sh` and `scripts/install.ps1` at the tag (LF only), writes `v<version>/` (exactly 21 files) and `metacodes/latest.txt`, and uploads both as the workflow artifact `metacodes-cdn-<version>` (90 days). On every nightly `schedule` run and every `workflow_dispatch` dry run whose `product != 'agentcore'` (including pre-tag branches, `main`, commit SHAs and bare release tags), the read-only `cdn-rehearsal` job (placed after `publish` and uploading no artifact) runs `cdn_publish.py rehearse`: it copies only the nine CLI archives and sidecars into a scratch directory, runs `fetch-published-sums` and `verify-dist --product metacodes` first when the built version is a release coordinate (or normalizes `-dev+<sha12>` archive names and sidecars in scratch only), then runs `release_sums.py` and `cdn_publish.py stage` against the bare `X.Y.Z` base version. GitHub holds no cloud credential; the upload happens only on the owner's Mac.
 
 The release job's summary prints the owner's one-line command. The owner publishes the GitHub draft first, then runs, from a metacodes checkout:
 
@@ -575,10 +581,10 @@ Options: `--site-repo <checkout of metacode-site>` (required; there is no defaul
 
 1. **GitHub**: the Release for the tag exists, is neither a draft nor a prerelease, its tag is the version, and the tag peels to a commit.
 2. **Live CDN**: `metacode.metask-ai.com/metacodes/latest.txt` is `format=1`. A version older than the live one is refused (`OlderThanLiveCdn`) unless `--allow-rollback`; the same version is an idempotent rerun.
-3. **Bundle**: the artifact of a `release.yml` run on that commit (or `--from-release`). Every archive, `SHA256SUMS`, sidecar and installer must match the published Release's assets and the tag's `scripts/install.{sh,ps1}`. `latest.txt` takes the Release's UTC publish date.
+3. **Bundle**: the artifact of a `release.yml` run on that commit (or `--from-release`). Every archive, `SHA256SUMS`, sidecar and installer must match the published Release's assets and the tag's `scripts/install.{sh,ps1}`. `latest.txt` takes the Release's UTC publish date. Its rows keep the order and keys installed versions know (`installer-sh`, `installer-ps1`, then one `.tar.gz` or `.zip` row per target) and add a `<target>-xz` row per `.tar.xz` after them; every row's URL is under the same `v<version>/` root, which is all an installed `metacodes update` reads from it.
 4. **Site checkout**, before anything is uploaded: a clean git checkout with `.release/` git-ignored, whose HEAD after a read-only `git fetch origin` either equals `origin/main` or is the tip of `cdn-publish/<version>` one commit on top of `origin/main` changing only `metacodes/latest.txt` and `index.html` with the exact content this run would write (otherwise it refuses and says how to update). The `cloudbaserc.json` of the site must be the metacode app with `app.root` `.release/staging`, `outputDir` `.`, and empty `installCommand` and `buildCommand`. Only the five metacodes-owned files (`index.html`, `favicon.svg`, `metacodes/install.sh`, `metacodes/install.ps1`, `metacodes/latest.txt`) are checked and staged; legacy MetaCode files and the root `install.sh` / `install.ps1` are never compared or deployed, so their live copies stay untouched (`tcb app deploy` overwrites staged paths without deleting unstaged remote files). The four non-`latest.txt` metacodes-owned files must equal the live site, file by file, with the three `data-release` markers and the `data-release-notes` element (and its contents) of `index.html` masked; any other difference refuses unless `--allow-site-drift`. When a change is needed, no `cdn-publish/<version>` branch may already exist.
-5. **Phase 1, CDN downloads**: `npx -y -p @cloudbase/cli@3.8.3 tcb hosting deploy` uploads `v<version>/` to `downloads/metacodes/v<version>`. Every file is then read back from `downloads.metask-ai.com` and must match byte for byte; an HTML fallback page or any mismatch stops here, before `latest.txt` is touched.
-6. **Phase 2, `latest.txt` last**: `metacodes/latest.txt` and the `data-release` version, date and link markers of `index.html` are committed on a new local branch `cdn-publish/<version>` (`data-release-notes` is left alone; the Chinese 本次更新 text is written by a person). The five metacodes-owned files are staged under `.release/staging` and deployed with `tcb --config-file <site>/cloudbaserc.json app deploy --cwd . --force --yes`. The live `latest.txt`, homepage and installers are then checked, three tries five seconds apart.
+5. **Phase 1, CDN downloads**: `npx -y -p @cloudbase/cli@3.8.3 tcb hosting deploy` uploads `v<version>/` to `downloads/metacodes/v<version>`. Every file is then read back from `downloads.metask-ai.com` and must match the bundle's SHA-256, whatever its first byte (`install.ps1` starts with `<#`). A file that does not is fetched again, up to three tries five seconds apart while the CDN cache refreshes; a mismatch that remains stops here, before `latest.txt` is touched, and the error calls the body an HTML page when it starts with `<`.
+6. **Phase 2, `latest.txt` last**: `metacodes/latest.txt` and the `data-release` version, date and link markers of `index.html` are committed on a new local branch `cdn-publish/<version>` (`data-release-notes` is left alone; the Chinese 本次更新 text is written by a person). The five metacodes-owned files are staged under `.release/staging` and deployed with `tcb --config-file <site>/cloudbaserc.json app deploy --cwd . --force --yes`. The live `latest.txt`, homepage and installers are then checked, three tries five seconds apart, each request with a `?t=` cache-busting parameter; each live installer must match the site checkout's `metacodes/` copy byte for byte, and one that does not is called an HTML page in the error when it starts with `<`.
 
 The script never pushes the site repository. It prints the next steps: push `cdn-publish/<version>`, open the PR to `shuzuan-org/metacode-site`, write the 本次更新 text, and after the site PR merges pull `main` and run `publish <version>` again to put the summary live. A rerun after any failure is safe with the same command: if a previous run already committed `cdn-publish/<version>` on top of `origin/main` before failing to deploy, the rerun accepts that exact commit without making a second commit and overwrites the uploads with the same bytes.
 
@@ -627,10 +633,13 @@ Two facts must both hold:
 
 1. **Content.** The paths that differ between the merge commit's base
    (`HEAD^1`) and the merge commit are among `build.zig.zon`,
-   `packages/base/src/version.zig`, `CHANGELOG.md`, `evals/plugin-v1/protocol.json` and
-   AgentCore's generated files (`agentcore_contract.GENERATED`), and
-   regenerating those files from the base in a scratch worktree with
-   `release_cut.py`'s own functions reproduces them byte for byte: a bare
+   `packages/base/src/version.zig`, `CHANGELOG.md`, `evals/plugin-v1/protocol.json`,
+   AgentCore's generated files (`agentcore_contract.GENERATED`), and (for a cut
+   only) deletions of consumed fragments in `changelog.d/` (main cut) or
+   `sdk/changelog.d/` (AgentCore cut). Regenerating those files from the base
+   in a scratch worktree with `release_cut.py`'s own functions reproduces
+   them byte for byte, and both fragment directories match the regenerated
+   file sets and contents exactly: a bare
    version over a `-dev` base is checked as a cut (with the date in its
    heading), a `-dev` version over a bare base as a reopen, and the
    fingerprint and the ledger's input digest are recomputed, not trusted.
@@ -650,10 +659,13 @@ Two facts must both hold:
    expired or mismatched proof takes the full path immediately. The optional
    wait is bounded and defaults to zero; no main push run is awaited.
 
-On the fast path the required `Gates (Linux|macOS|Windows)` and `TTY (Linux)`
-checks still run and report: every step of their legs and shards checks
+On the fast path the required `Gates (Linux|macOS|Windows)` checks and
+`CLI PTY (Linux)` still run and report: every step of their legs checks
 `FAST_PATH`, except the checkouts and the version state gate in the POSIX
-`checks` legs, which runs without `--rehearse`. The script never fails its job (an error decides the full
+`checks` legs, which runs without `--rehearse`. `TUI (Rust, Linux)`, `TUI (Rust,
+macOS)` and `TUI (Rust, Windows)` also report from `ubuntu-latest` with
+every step skipped (their steps check `FAST_PATH` as well), so the bump
+does not wait for the Rust TUI's Cargo checks. The script never fails its job (an error decides the full
 path), and the required jobs run in full when the decision job itself fails,
 so a doubt costs time, never coverage. Ordinary pushes to main do not run
 CI. The workflows retain the legacy merge-group handler only to let the
@@ -731,9 +743,9 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
   rule blocks the merge; re-running the cut on the same branch recomputes the
   level and rewrites the changelog section (idempotent by construction: it
   always regenerates from `<last tag>..HEAD`).
-- **CHANGELOG drift**: PR authors forget the `## Unreleased` entry. The cut
-  script's body lists every commit without a changelog line so the reviewer
-  can add them in the release PR; the doc gate does not need a new rule.
+- **CHANGELOG drift**: PR authors forget to add a `changelog.d/` fragment. The
+  cut script's body lists every commit without a changelog line so the reviewer
+  can add them before cutting; the doc gate does not need a new rule.
 - **Tag exists but build failed**: re-run `release.yml` for the tag; nothing
   is republished automatically because the draft is human-published.
 - **Fingerprint race**: the cut PR repins last; if `main` moves after, the
@@ -743,7 +755,8 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
   build through the `push: tags` trigger and the same publish rules.
 - **Draft exists / artifacts expired**: rerun rebuilds from the tag and updates
   the existing draft (§3 C).
-- **Malformed changelog**: the cut refuses with the line; nothing is pushed.
+- **Malformed changelog**: the cut refuses malformed fragments or a non-empty
+  `## Unreleased` block; nothing is pushed.
 - **The `opened` event lacks the release label** (0.2.1): `gh pr create
   --label` labels the PR after creating it, so the event payload can predate
   the label and the version state gate would refuse the release PR. `ci.yml`
@@ -782,7 +795,7 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
 | `release/LAYOUT.md` | fix "ReleaseSafe" (the executable is `ReleaseSmall`, `build.zig`), publish flow with stages A–D |
 | `README.md` | Lean kernels are not in the release unit (matches `release/LAYOUT.md`) |
 | `doc/RELEASE_RUNNER.md` | replace "Enabling the tag trigger" TODO with the stage C description |
-| `CHANGELOG.md` | keep; the `## Unreleased` block becomes a hard requirement for a cut |
+| `CHANGELOG.md`, `changelog.d/`, `sdk/changelog.d/` | keep `## Unreleased` empty between cuts; per-PR fragments live under `changelog.d/` and `sdk/changelog.d/` and are folded and deleted by `release_cut.py` |
 | `.github/workflows/agentcore-dev.yml` (new, §2b) | a development bundle for every `main` and `release/X.Y` commit, fetched back by its lock and linked |
 | `scripts/release_cut.py --maintenance` (§4) | open a `release/X.Y` maintenance line, reopened and carrying `agentcore-dev.yml` |
 | `scripts/agentcore_release.py` `lock`, `fetch-bundle` (§2b) | the lock entry; download, verify and unpack a locked bundle, then optionally link the consumer fixture |

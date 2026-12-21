@@ -9,7 +9,7 @@
 #error "revision 28 must not retain historical callback aliases"
 #endif
 
-#if METASK_AGENTCORE_ABI_REVISION != 35u || \
+#if METASK_AGENTCORE_ABI_REVISION != 36u || \
     METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 != 16384u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1 != 64u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 != 16777216u || \
@@ -534,7 +534,7 @@ static int accept_run_context(const metask_agentcore_run_context_v1 *run) {
         run->session != registered_session || run->run_id != active_run_id ||
         run->session_id.ptr == NULL || run->session_id.len == 0 ||
         run->session_id.len > METASK_AGENTCORE_MAX_SESSION_ID_BYTES_V1 ||
-        run->reserved[0] != 0 || run->reserved[1] != 0) {
+        (run->job_id.len == 0) != (run->job_id.ptr == NULL)) {
         return 0;
     }
     size_t len = (size_t)run->session_id.len;
@@ -547,11 +547,18 @@ static int accept_run_context(const metask_agentcore_run_context_v1 *run) {
            memcmp(bound_session_id, run->session_id.ptr, len) == 0;
 }
 
+static unsigned unhandled_tag_calls = 0;
+
 static uint32_t on_event(void *ctx, const metask_agentcore_run_context_v1 *run,
                          metask_agentcore_bytes_view_v1 event_json) {
     (void)ctx;
     if (accept_run_context(run) && event_json.ptr != NULL && event_json.len != 0) {
         event_calls++;
+        static const char unhandled_tag[] = "{\"" METASK_AGENTCORE_EVENT_TAG_REQUEST_OVERRIDES_UNSENT "\"";
+        if (event_json.len >= sizeof(unhandled_tag) - 1 &&
+            memcmp(event_json.ptr, unhandled_tag, sizeof(unhandled_tag) - 1) == 0) {
+            unhandled_tag_calls++;
+        }
         static const char text_chunk_tag[] = "{\"text_chunk\"";
         if (submit_on_event && callback_api != NULL &&
             event_json.len >= sizeof(text_chunk_tag) - 1 &&
@@ -1506,6 +1513,22 @@ int main(int argc, char **argv) {
     metask_agentcore_run_options_v1 context_options = options;
     context_options.context_blocks = &context_block;
     context_options.context_block_count = 1;
+    {
+        metask_agentcore_owned_bytes_v1 policy = {0};
+        uint32_t policy_status = api->session_control->set_run_policy(
+            session, view("{\"request_overrides\":{\"response_format\":\"json_object\"}}"),
+            &policy, &diagnostic);
+        api->buffer_release(&policy);
+        if (policy_status != METASK_AGENTCORE_STATUS_OK) {
+            api->buffer_release(&diagnostic);
+            stop_server(&server);
+            api->session->destroy(session, &diagnostic);
+            api->buffer_release(&diagnostic);
+            api->runtime->destroy(runtime, &diagnostic);
+            return release_error(api, &diagnostic, 93);
+        }
+        api->buffer_release(&diagnostic);
+    }
     active_run_id = 1;
     callback_api = api;
     submit_on_event = 1;
@@ -1521,6 +1544,14 @@ int main(int argc, char **argv) {
         api->buffer_release(&diagnostic);
         api->runtime->destroy(runtime, &diagnostic);
         return release_error(api, &diagnostic, 18);
+    }
+    if (unhandled_tag_calls != 1 ||
+        !description_contains(api, session, "\"lifecycle\":\"idle\"")) {
+        stop_server(&server);
+        api->session->destroy(session, &diagnostic);
+        api->buffer_release(&diagnostic);
+        api->runtime->destroy(runtime, &diagnostic);
+        return release_error(api, &diagnostic, 94);
     }
     /* Accepted from the callback, never adopted: the single turn ended the
      * Run first. After the Run its id is too late and an unknown id stale. */

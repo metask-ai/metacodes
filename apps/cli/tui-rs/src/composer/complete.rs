@@ -65,6 +65,13 @@ pub fn slash_query(line: &str) -> Option<&str> {
     Some(trimmed)
 }
 
+pub fn fold(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !is_ws(c) && c != '-' && c != '_')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 fn match_tier(cmd: &SlashCmd, query: &str) -> u8 {
     if !cmd.arg_of.is_empty() {
         let Some(rest) = query.strip_prefix(cmd.arg_of) else {
@@ -76,26 +83,12 @@ fn match_tier(cmd: &SlashCmd, query: &str) -> u8 {
         if !rest.starts_with(is_ws) {
             return 0;
         }
-        let arg_query = rest.trim_start_matches(is_ws);
-        if arg_query.contains(is_ws) {
-            return 0;
-        }
-        let cmd_arg = cmd
-            .name
-            .strip_prefix(cmd.arg_of)
-            .unwrap_or("")
-            .trim_start_matches(is_ws);
-        if cmd_arg
-            .to_ascii_lowercase()
-            .starts_with(&arg_query.to_ascii_lowercase())
-        {
+        let arg_query = fold(rest);
+        let cmd_arg = fold(cmd.name.strip_prefix(cmd.arg_of).unwrap_or(""));
+        if cmd_arg.starts_with(&arg_query) {
             return 1;
         }
-        if arg_query.len() >= 2
-            && cmd_arg
-                .to_ascii_lowercase()
-                .contains(&arg_query.to_ascii_lowercase())
-        {
+        if arg_query.len() >= 2 && cmd_arg.contains(&arg_query) {
             return 2;
         }
         return 0;
@@ -158,7 +151,7 @@ pub fn mode_argument_matches(line: &str) -> Vec<SlashCmd> {
     let mut out = Vec::new();
     for tier in [1, 2] {
         out.extend(
-            super::catalog::MODE_ARGS
+            crate::permission_mode::MODE_ARGS
                 .iter()
                 .filter(|c| match_tier(c, query) == tier)
                 .copied(),
@@ -349,12 +342,84 @@ pub fn common_prefix(candidates: &[String]) -> &str {
     &first[..len]
 }
 
-pub fn menu_window(len: usize, selected: usize, rows: usize) -> (usize, usize) {
+pub fn scroll_top(top: usize, len: usize, selected: usize, rows: usize) -> usize {
     if len == 0 {
-        return (0, 0);
+        return 0;
     }
     let page = rows.max(1);
     let current = selected.min(len - 1);
-    let top = (current + 1).saturating_sub(page);
-    (top, (top + page).min(len))
+    let top = if current < top {
+        current
+    } else if current >= top + page {
+        current + 1 - page
+    } else {
+        top
+    };
+    top.min(len.saturating_sub(page))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    Slash,
+    At,
+}
+
+impl MenuKind {
+    pub const fn max_rows(self) -> usize {
+        match self {
+            Self::Slash => SLASH_MENU_MAX_ROWS,
+            Self::At => AT_MENU_MAX_ROWS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuWindow {
+    pub top: usize,
+    pub end: usize,
+    pub rows: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuFrame {
+    #[default]
+    Closed,
+    Open {
+        kind: MenuKind,
+        rows: usize,
+        top: usize,
+    },
+}
+
+impl MenuFrame {
+    pub fn follow(self, kind: MenuKind, len: usize, selected: usize) -> Self {
+        if len == 0 {
+            return Self::Closed;
+        }
+        let window = self.window(kind, len, selected);
+        Self::Open {
+            kind,
+            rows: window.rows,
+            top: window.top,
+        }
+    }
+
+    pub fn window(self, kind: MenuKind, len: usize, selected: usize) -> MenuWindow {
+        let page = kind.max_rows();
+        let (held, top) = match self {
+            Self::Open {
+                kind: open,
+                rows,
+                top,
+            } if open == kind => (rows, top),
+            _ => (0, 0),
+        };
+        let top = scroll_top(top, len, selected, page);
+        let end = (top + page).min(len);
+        MenuWindow {
+            top,
+            end,
+            rows: held.max(end - top),
+        }
+    }
 }

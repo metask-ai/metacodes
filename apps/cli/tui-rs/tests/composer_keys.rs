@@ -242,14 +242,14 @@ fn shell_mode_tab_completes_an_absolute_path() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("zzfile.txt"), "x").unwrap();
     let mut d = driver(dir.path());
-    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let base = metacodes_tui::kernel::real_path(dir.path()).unwrap();
     type_str(&mut d.state, "!");
-    let typed = format!("{}/zz", base.display());
+    let typed = base.join("zz").display().to_string();
     type_str(&mut d.state, &typed);
     tap(&mut d.state, KeyCode::Tab);
     assert_eq!(
         d.state.composer.text(),
-        format!("{}/zzfile.txt", base.display())
+        base.join("zzfile.txt").display().to_string()
     );
 }
 
@@ -371,6 +371,83 @@ fn uppercase_ctrl_letter_from_caps_lock_still_clears_the_draft() {
 }
 
 #[test]
+fn ctrl_i_completes_an_at_reference_like_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "@al");
+    press(&mut d.state, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    assert_eq!(d.state.composer.text(), "@alpha.txt");
+}
+
+#[test]
+fn an_i_typed_plain_or_with_alt_or_shift_is_never_taken_for_tab() {
+    use metacodes_tui::composer::normalize_key;
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::SUPER,
+    ] {
+        let key = KeyEvent::new(KeyCode::Char('i'), mods);
+        assert_eq!(normalize_key(key), key, "{mods:?}");
+    }
+    for mods in [
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ] {
+        let key = KeyEvent::new(KeyCode::Char('I'), mods);
+        assert_ne!(normalize_key(key).code, KeyCode::Tab, "{mods:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "@al");
+    press(&mut d.state, KeyCode::Char('i'), KeyModifiers::ALT);
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "@al");
+    press(&mut d.state, KeyCode::Char('i'), KeyModifiers::NONE);
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "@ali");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bracket_typed_plain_or_with_alt_or_shift_is_never_taken_for_esc() {
+    use metacodes_tui::composer::normalize_key;
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::SUPER,
+    ] {
+        let key = KeyEvent::new(KeyCode::Char('['), mods);
+        assert_eq!(normalize_key(key), key, "{mods:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "a[b");
+    assert_eq!(d.state.composer.text(), "a[b");
+    for mods in [
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ] {
+        press(&mut d.state, KeyCode::Char('['), mods);
+        assert!(d.state.above_box_notice().is_none(), "{mods:?}");
+        assert_eq!(d.state.composer.text(), "a[b", "{mods:?}");
+    }
+    press(&mut d.state, KeyCode::Char('['), KeyModifiers::SHIFT);
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "a[b[");
+}
+
+#[test]
 fn alt_shift_letter_moves_by_word_like_alt_letter() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = driver(dir.path());
@@ -430,7 +507,7 @@ fn undo_after_leaving_shell_mode_restores_the_shell_mode() {
 }
 
 #[test]
-fn quick_backslash_enter_then_text_continues_the_line() {
+fn quick_backslash_enter_then_text_is_pasted_text_and_keeps_the_backslash() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = driver(dir.path());
     press(&mut d.state, KeyCode::Char('a'), KeyModifiers::NONE);
@@ -438,6 +515,17 @@ fn quick_backslash_enter_then_text_continues_the_line() {
     tap(&mut d.state, KeyCode::Enter);
     press(&mut d.state, KeyCode::Char('b'), KeyModifiers::NONE);
     settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "a\\\nb");
+}
+
+#[test]
+fn a_typed_backslash_then_a_later_enter_continues_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "a\\");
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx), None);
+    type_str(&mut d.state, "b");
     assert_eq!(d.state.composer.text(), "a\nb");
 }
 
@@ -529,19 +617,39 @@ fn ctrl_delete_deletes_a_word_forward() {
 }
 
 #[test]
-fn backslash_enter_mid_line_turns_the_backslash_into_a_line_break() {
+fn backslash_enter_mid_line_keeps_the_backslash_and_submits() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = driver(dir.path());
     type_str(&mut d.state, "C:\\dir");
     press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
     press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
     press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
-    tap(&mut d.state, KeyCode::Enter);
-    assert_eq!(
-        d.state.composer.text(),
-        "C:\ndir",
-        "the backslash before the cursor should become a line break, not submit"
-    );
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx).as_deref(), Some("C:\\dir"));
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn backslash_enter_at_the_end_of_an_inner_line_continues_only_that_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    paste(&mut d.state, "one\\\ntwo");
+    settle(&mut d.state);
+    tap(&mut d.state, KeyCode::Up);
+    press(&mut d.state, KeyCode::End, KeyModifiers::NONE);
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx), None);
+    assert_eq!(d.state.composer.text(), "one\n\ntwo");
+}
+
+#[test]
+fn ctrl_j_after_a_mid_line_backslash_keeps_the_backslash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "a\\b");
+    press(&mut d.state, KeyCode::Left, KeyModifiers::NONE);
+    press(&mut d.state, KeyCode::Char('j'), KeyModifiers::CONTROL);
+    assert_eq!(d.state.composer.text(), "a\\\nb");
 }
 
 #[test]
@@ -749,4 +857,128 @@ fn a_blocked_menu_enter_keeps_the_selected_row_and_the_menu_open() {
     assert_eq!(d.state.composer.cursor(), cursor);
     assert_eq!(d.state.composer.undo_depth(), depth);
     assert!(effects.iter().all(|fx| matches!(fx, Effect::Redraw)));
+}
+
+#[test]
+fn a_bracketed_paste_keeps_a_backslash_at_the_end_of_its_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    paste(&mut d.state, "one \\\ntwo \\\nthree");
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "one \\\ntwo \\\nthree");
+}
+
+#[test]
+fn an_unbracketed_paste_keeps_a_backslash_at_the_end_of_its_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    let mut submitted = Vec::new();
+    for (i, line) in ["one \\", "two \\", "three"].iter().enumerate() {
+        for ch in line.chars() {
+            press(&mut d.state, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        if i < 2 {
+            submitted.extend(tap(&mut d.state, KeyCode::Enter));
+        }
+    }
+    settle(&mut d.state);
+    assert!(sent(&submitted).is_none());
+    assert_eq!(d.state.composer.text(), "one \\\ntwo \\\nthree");
+}
+
+#[test]
+fn a_quick_backslash_enter_that_settles_alone_continues_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    press(&mut d.state, KeyCode::Char('a'), KeyModifiers::NONE);
+    press(&mut d.state, KeyCode::Char('\\'), KeyModifiers::NONE);
+    let fx = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&fx), None);
+    settle(&mut d.state);
+    press(&mut d.state, KeyCode::Char('b'), KeyModifiers::NONE);
+    settle(&mut d.state);
+    assert_eq!(d.state.composer.text(), "a\nb");
+}
+
+fn handed(effects: &[Effect]) -> Option<String> {
+    effects.iter().find_map(|fx| match fx {
+        Effect::RunInput(text) | Effect::SubmitInput { text, .. } => Some(text.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_second_session_paste_claims_next_number_and_history_recall_stays_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let session = |root: &Path| {
+        let mut d = driver(dir.path());
+        d.state.state_root = Some(root.to_path_buf());
+        d
+    };
+    let first: String = (0..5)
+        .map(|i| format!("FIRST_SESSION_LINE_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let second: String = (0..6)
+        .map(|i| format!("SECOND_SESSION_LINE_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut a = session(root.path());
+    paste(&mut a.state, &first);
+    assert_eq!(a.state.composer.text(), "[Pasted text #1 +4 lines]");
+
+    let mut b = session(root.path());
+    paste(&mut b.state, &second);
+    assert_eq!(b.state.composer.text(), "[Pasted text #2 +5 lines]");
+    let effects = tap(&mut b.state, KeyCode::Enter);
+    assert_eq!(handed(&effects).as_deref(), Some(second.as_str()));
+
+    let pastes = root.path().join("pastes");
+    assert_eq!(
+        std::fs::read_to_string(pastes.join("1.txt")).unwrap(),
+        first
+    );
+    assert_eq!(
+        std::fs::read_to_string(pastes.join("2.txt")).unwrap(),
+        second
+    );
+    let effects = tap(&mut a.state, KeyCode::Enter);
+    assert_eq!(handed(&effects).as_deref(), Some(first.as_str()));
+    assert_eq!(
+        a.state.history.last().map(String::as_str),
+        Some("[Pasted text #1 +4 lines]")
+    );
+
+    tap(&mut a.state, KeyCode::Up);
+    assert_eq!(a.state.composer.text(), "[Pasted text #1 +4 lines]");
+    let effects = tap(&mut a.state, KeyCode::Enter);
+    assert_eq!(handed(&effects).as_deref(), Some(first.as_str()));
+
+    let mut c = session(root.path());
+    c.state.history = vec![
+        "[Pasted text #1 +4 lines]".to_string(),
+        "[Pasted text #2 +5 lines]".to_string(),
+    ];
+    tap(&mut c.state, KeyCode::Up);
+    tap(&mut c.state, KeyCode::Up);
+    assert_eq!(c.state.composer.text(), "[Pasted text #1 +4 lines]");
+    let effects = tap(&mut c.state, KeyCode::Enter);
+    assert_eq!(
+        handed(&effects).as_deref(),
+        Some("[Pasted text #1 +4 lines]")
+    );
+    paste(&mut c.state, &first);
+    assert_eq!(c.state.composer.text(), "[Pasted text #3 +4 lines]");
+    let effects = tap(&mut c.state, KeyCode::Enter);
+    assert_eq!(handed(&effects).as_deref(), Some(first.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(pastes.join("1.txt")).unwrap(),
+        first
+    );
+    assert_eq!(
+        std::fs::read_to_string(pastes.join("2.txt")).unwrap(),
+        second
+    );
 }

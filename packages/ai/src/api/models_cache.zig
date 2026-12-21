@@ -158,7 +158,7 @@ pub fn store(
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z, .{ .ACCMODE = .RDONLY }, 0);
+    const fd = pfs.openReadShared(path_z);
     if (fd < 0) return error.NotFound;
     defer pfs.close(fd);
     var out: std.ArrayList(u8) = .empty;
@@ -314,6 +314,26 @@ test "models cache: a stored answer comes back for the same endpoint and credent
     const body = load(testing.allocator, root, key, URL, 1000 + TTL_SECONDS, TTL_SECONDS).?;
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("{\"data\":[]}", body);
+}
+
+test "models cache: a reader holding the cache file does not block a refresh (Windows share modes)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &root_buf);
+    const key = Key.of(URL, AUTH);
+    try store(testing.allocator, root, key, URL, "{\"data\":[1]}", 1000);
+    const cache_path = try pathFor(testing.allocator, root, key);
+    defer testing.allocator.free(cache_path);
+    const cache_path_z = try testing.allocator.dupeZ(u8, cache_path);
+    defer testing.allocator.free(cache_path_z);
+    const reader = pfs.openReadShared(cache_path_z);
+    try testing.expect(reader >= 0);
+    defer pfs.close(reader);
+    try store(testing.allocator, root, key, URL, "{\"data\":[2]}", 2000);
+    const body = load(testing.allocator, root, key, URL, 2000, TTL_SECONDS).?;
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("{\"data\":[2]}", body);
 }
 
 test "models cache: a miss: expired, from the future, another credential, another endpoint, another schema" {

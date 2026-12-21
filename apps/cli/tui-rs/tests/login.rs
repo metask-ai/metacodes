@@ -794,3 +794,61 @@ fn an_openrouter_sign_in_downloads_the_account_listing_and_model_shows_it_when_i
     assert!(!shown.contains("Probe Beta"), "{shown}");
     assert!(!shown.contains("Downloading the models"), "{shown}");
 }
+
+const RELAY: &str = r#"{"metask":{"session":null},"providers":[
+{"id":"deepseek","label":"DeepSeek","aliases":[],"key":null,"oauth":false,"oauth_support":"documented","key_grant":null,"key_setup":{"note":null,"default_page":"platform","pages":[{"id":"platform","label":"DeepSeek Platform","url":"https://platform.deepseek.com/api_keys"}]},"methods":["api_key"]},
+{"id":"relay","label":"House relay","aliases":[],"key":null,"oauth":false,"oauth_support":"documented","key_grant":null,"key_setup":{"note":null,"default_page":"key","pages":[{"id":"key","label":"House relay","url":null}]},"methods":["api_key"]}]}"#;
+
+#[test]
+fn custom_provider_login_skips_method_choice_straight_to_key_paste() {
+    for pasted in ["sk-relay-7731", "none"] {
+        let mut d = driver();
+        d.kernel.json.insert(Slot::AuthStatus, Ok(RELAY.into()));
+        send(&mut d, "/login relay");
+        assert_eq!(stage(&d), Some(Stage::KeyEntry));
+        let rows = screen(&d);
+        assert!(rows.contains("  Login\n"), "{rows}");
+        assert!(
+            rows.contains("  Key: (paste it; it is not shown)"),
+            "{rows}"
+        );
+        for absent in [
+            "Which plan",
+            "How do you want to sign in",
+            "❯ 1.",
+            "https://",
+        ] {
+            assert!(!rows.contains(absent), "{absent}\n{rows}");
+        }
+        d.event(Event::Paste(pasted.into()));
+        let rows = screen(&d);
+        assert!(
+            rows.contains(&format!(
+                "  Key: {}  ({} characters)",
+                "•".repeat(pasted.len()),
+                pasted.len()
+            )),
+            "{rows}"
+        );
+        assert!(!rows.contains(pasted), "{rows}");
+        assert!(calls(&d, Slot::LoginBegin).is_empty());
+        key(&mut d, KeyCode::Enter);
+        let begin: serde_json::Value =
+            serde_json::from_str(&calls(&d, Slot::LoginBegin)[0]).unwrap();
+        assert_eq!(begin["provider"], "relay");
+        assert_eq!(begin["method"], "api_key");
+        assert_eq!(begin["key_page"], "key");
+        assert_eq!(begin["check"], true);
+        assert_eq!(calls(&d, Slot::LoginSubmit), vec![pasted.to_string()]);
+        assert_eq!(stage(&d), Some(Stage::SigningIn));
+        poll(&mut d, r#"{"state":"succeeded","transcript":""}"#);
+        assert!(d.state.login_dialog.is_none());
+        assert_eq!(
+            last(&d),
+            (
+                CellKind::CommandResult,
+                "Stored the key for House relay · /model to choose a model".into()
+            )
+        );
+    }
+}

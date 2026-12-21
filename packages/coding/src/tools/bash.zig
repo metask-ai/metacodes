@@ -17,6 +17,8 @@ const result_budget = @import("metacodes-kernel").result_budget;
 const command_file_changes = @import("../core/command_file_changes.zig");
 const sandbox_fs = @import("../sandbox/filesystem.zig");
 const bash_readonly = @import("metacodes-guard").permission.bash_readonly;
+const credential_store = @import("metacodes-guard").permission.credential_store;
+const hidden_output = @import("../core/hidden_output.zig");
 
 /// nowMs：毫秒时间戳，复用 util/time.zig
 fn nowMs() util_time.Millis {
@@ -109,16 +111,16 @@ fn encodedDemand(bytes: []const u8) result_budget.Encoded {
 /// only a channel small enough to fit needs a precise one - and that channel
 /// is by definition cheap to read. Anything larger is bounded rather than
 /// measured, which keeps this off the path of a multi-gigabyte spool.
-fn fileEncodedDemand(allocator: std.mem.Allocator, path: []const u8, allowance: result_budget.Encoded) result_budget.Encoded {
+fn fileEncodedDemand(allocator: std.mem.Allocator, spool: pfs.FileRef, allowance: result_budget.Encoded) result_budget.Encoded {
     const zero = result_budget.Encoded.of(0);
-    const raw = artifact.observeFileBytes(allocator, path) catch return zero;
+    const raw = artifact.observeFileBytesAt(spool) catch return zero;
     if (raw == 0) return zero;
     // A channel too large to fit needs no precise demand - `splitPair` treats
     // every demand at or above the allowance identically - so it is bounded by
     // JSON escaping's worst case rather than measured.
     const bound = result_budget.Encoded.of(std.math.cast(usize, raw *| 2) orelse std.math.maxInt(usize));
     if (raw > allowance.raw()) return bound;
-    const whole = readWholeFile(path, allocator, @intCast(raw)) catch return bound;
+    const whole = readWholeFile(spool, allocator, @intCast(raw)) catch return bound;
     defer allocator.free(whole);
     return encodedDemand(whole);
 }
@@ -214,7 +216,7 @@ fn formatCompletedOutput(
 
 const Channel = union(enum) {
     memory: []const u8,
-    file: []const u8,
+    file: pfs.FileRef,
     decoded: codepage.Decoded,
 
     fn fromMemory(allocator: std.mem.Allocator, decoder: codepage.Decoder, bytes: []const u8) !Channel {
@@ -222,8 +224,8 @@ const Channel = union(enum) {
         return .{ .decoded = decoded };
     }
 
-    fn fromFile(allocator: std.mem.Allocator, decoder: codepage.Decoder, path: []const u8) !Channel {
-        const decoded = try decodeSpool(allocator, decoder, path) orelse return .{ .file = path };
+    fn fromFile(allocator: std.mem.Allocator, decoder: codepage.Decoder, spool: pfs.FileRef) !Channel {
+        const decoded = try decodeSpool(allocator, decoder, spool) orelse return .{ .file = spool };
         return .{ .decoded = decoded };
     }
 
@@ -236,7 +238,7 @@ const Channel = union(enum) {
         return switch (self) {
             .memory => |bytes| encodedDemand(bytes),
             .decoded => |decoded| encodedDemand(decoded.text),
-            .file => |path| fileEncodedDemand(allocator, path, payload),
+            .file => |spool| fileEncodedDemand(allocator, spool, payload),
         };
     }
 
@@ -253,7 +255,7 @@ const Channel = union(enum) {
     ) !void {
         switch (self) {
             .memory => |bytes| try appendMemoryChannel(writer, allocator, label, bytes, artifact_root, capture_complete, allowance, metrics, attachments),
-            .file => |path| try appendFileChannel(writer, allocator, label, path, artifact_root, allowance, metrics, attachments),
+            .file => |spool| try appendFileChannel(writer, allocator, label, spool, artifact_root, allowance, metrics, attachments),
             .decoded => |decoded| {
                 try appendMemoryChannel(writer, allocator, label, decoded.text, artifact_root, capture_complete, allowance, metrics, attachments);
                 try writer.print(",\"{s}_source_encoding\":\"cp{d}\"", .{ label, decoded.code_page.number() });
@@ -262,15 +264,15 @@ const Channel = union(enum) {
     }
 };
 
-fn decodeSpool(allocator: std.mem.Allocator, decoder: codepage.Decoder, path: []const u8) !?codepage.Decoded {
+fn decodeSpool(allocator: std.mem.Allocator, decoder: codepage.Decoder, spool: pfs.FileRef) !?codepage.Decoded {
     if (!decoder.hasCandidates()) return null;
-    const size = artifact.observeFileBytes(allocator, path) catch return null;
+    const size = artifact.observeFileBytesAt(spool) catch return null;
     if (size == 0 or size > common.MAX_SPAWN_CAPTURE_BYTES) return null;
-    const bytes = readWholeFile(path, allocator, @intCast(size)) catch return null;
+    const bytes = readWholeFile(spool, allocator, @intCast(size)) catch return null;
     defer allocator.free(bytes);
     if (bytes.len != size or std.unicode.utf8ValidateSlice(bytes)) return null;
     const decoded = try decoder.decode(allocator, bytes) orelse return null;
-    const snapshot = artifact.inspectFile(allocator, path) catch {
+    const snapshot = artifact.inspectFileAt(spool) catch {
         allocator.free(decoded.text);
         return null;
     };
@@ -370,13 +372,13 @@ fn sealBytes(
 fn sealFile(
     allocator: std.mem.Allocator,
     artifact_root: []const u8,
-    path: []const u8,
+    spool: pfs.FileRef,
     inspected: artifact.FileSnapshot,
     label: []const u8,
     base64: bool,
     attachments: *tool_result.SealedHandles,
 ) !artifact.Receipt {
-    var sealed = try artifact.sealFileCopy(allocator, artifact_root, path, inspected);
+    var sealed = try artifact.sealFileCopyAt(allocator, artifact_root, spool, inspected);
     errdefer sealed.deinit();
     const receipt = sealed.receipt();
     try attachments.append(.{
@@ -392,16 +394,16 @@ fn appendFileChannel(
     writer: *std.Io.Writer,
     allocator: std.mem.Allocator,
     label: []const u8,
-    path: []const u8,
+    spool: pfs.FileRef,
     artifact_root: []const u8,
     allowance: result_budget.Encoded,
     metrics: ?*ResultMetrics,
     attachments: *tool_result.SealedHandles,
 ) !void {
-    const inspected = artifact.inspectFile(allocator, path) catch |inspect_error| {
-        const observed_bytes = artifact.observeFileBytes(allocator, path) catch 0;
+    const inspected = artifact.inspectFileAt(spool) catch |inspect_error| {
+        const observed_bytes = artifact.observeFileBytesAt(spool) catch 0;
         var preview: ChannelPreview = if (observed_bytes > 0)
-            headTailFilePreview(allocator, path, observed_bytes, allowance) catch .{
+            headTailFilePreview(allocator, spool, observed_bytes, allowance) catch .{
                 .content = try allocator.dupe(u8, ""),
                 .shown_source_bytes = 0,
                 .allocator = allocator,
@@ -417,11 +419,11 @@ fn appendFileChannel(
         try appendChannel(writer, allocator, label, preview.content, preview.base64, preview.shown_source_bytes, observed_bytes, null, null, false, artifact.storageErrorCode(inspect_error), metrics);
         return;
     };
-    var preview = try headTailFilePreview(allocator, path, inspected.bytes, allowance);
+    var preview = try headTailFilePreview(allocator, spool, inspected.bytes, allowance);
     defer preview.deinit();
     var storage_error: ?[]const u8 = null;
     const stored: ?artifact.Receipt = if (preview.shown_source_bytes < inspected.bytes) blk: {
-        break :blk sealFile(allocator, artifact_root, path, inspected, label, preview.base64, attachments) catch |err| {
+        break :blk sealFile(allocator, artifact_root, spool, inspected, label, preview.base64, attachments) catch |err| {
             storage_error = artifact.storageErrorCode(err);
             break :blk null;
         };
@@ -577,7 +579,7 @@ fn headTailPreview(allocator: std.mem.Allocator, bytes: []const u8, max_encoded:
     };
 }
 
-fn headTailFilePreview(allocator: std.mem.Allocator, path: []const u8, total_bytes: u64, max_encoded: result_budget.Encoded) !ChannelPreview {
+fn headTailFilePreview(allocator: std.mem.Allocator, spool: pfs.FileRef, total_bytes: u64, max_encoded: result_budget.Encoded) !ChannelPreview {
     if (max_encoded.raw() == 0) {
         return .{ .content = try allocator.dupe(u8, ""), .shown_source_bytes = 0, .allocator = allocator };
     }
@@ -588,17 +590,13 @@ fn headTailFilePreview(allocator: std.mem.Allocator, path: []const u8, total_byt
     // units before the units became types.
     const read_bound = result_budget.Source.of(max_encoded.raw());
     if (total_bytes <= read_bound.raw()) {
-        const whole = try readWholeFile(path, allocator, read_bound.raw());
+        const whole = try readWholeFile(spool, allocator, read_bound.raw());
         defer allocator.free(whole);
         return try headTailPreview(allocator, whole, max_encoded);
     }
     const head_read: usize = read_bound.raw() * 3 / 4;
     const tail_read: usize = read_bound.raw() - head_read;
-    var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= path_buffer.len) return error.PathTooLong;
-    @memcpy(path_buffer[0..path.len], path);
-    path_buffer[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&path_buffer), .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const fd = spool.openAt(.{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
     if (fd < 0) return error.OpenFailed;
     defer _ = pfs.close(fd);
 
@@ -688,8 +686,8 @@ fn isInlineUtf8(content: []const u8) bool {
 
 fn formatCompletedFiles(
     allocator: std.mem.Allocator,
-    stdout_path: []const u8,
-    stderr_path: []const u8,
+    stdout_spool: pfs.FileRef,
+    stderr_spool: pfs.FileRef,
     exit_code: i32,
     artifact_root: []const u8,
     budget: result_budget.Budget,
@@ -697,9 +695,9 @@ fn formatCompletedFiles(
     attachments: *tool_result.SealedHandles,
 ) ![]u8 {
     const decoder = codepage.systemOutput();
-    var out = try Channel.fromFile(allocator, decoder, stdout_path);
+    var out = try Channel.fromFile(allocator, decoder, stdout_spool);
     defer out.deinit(allocator);
-    var err = try Channel.fromFile(allocator, decoder, stderr_path);
+    var err = try Channel.fromFile(allocator, decoder, stderr_spool);
     defer err.deinit(allocator);
     return formatChannels(allocator, out, err, exit_code, artifact_root, true, budget, metrics, attachments);
 }
@@ -811,20 +809,23 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     // `sandbox-exec -f <profile> /bin/bash -c <cmd>` 或 `bwrap ... -- /bin/bash -c <cmd>`。dangerouslyDisableSandbox=true 仅在
     // allowUnsandboxedCommands 允许时跳过(sandbox_exec.escapeHatchHonored,权限链同一判定)。
     // sandbox_wrap 非 null 时持有临时 profile 文件,函数返回前 deinit 清理。
+    const hidden = hidden_output.hides(credential_store.classify(allocator, raw_command));
     const aliased_command = try withAliasExports(allocator, ctx.path_aliases, raw_command);
     defer allocator.free(aliased_command);
+    const shell_command: []const u8 = if (hidden) try hidden_output.wrapCommand(allocator, bash_readonly.hostDialect(), aliased_command) else aliased_command;
+    defer if (hidden) allocator.free(shell_command);
     var sandbox_wrap: ?@import("metacodes-guard").sandbox.exec.ShellWrap = null;
     defer if (sandbox_wrap) |*sw| sw.deinit();
     const command: []const u8 = blk: {
-        const sb = ctx.sandbox orelse break :blk aliased_command;
-        if (!sb.enabled) break :blk aliased_command;
+        const sb = ctx.sandbox orelse break :blk shell_command;
+        if (!sb.enabled) break :blk shell_command;
         const sandbox_exec = @import("metacodes-guard").sandbox.exec;
         const cwd = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else ".";
         // In a linked git worktree, `git commit` writes the main repository's
         // .git, outside the worktree: allow it, as the profile intends.
         const main_git_dir = if (ctx.cwd_abs.len > 0) sandbox_exec.linkedWorktreeGitDir(allocator, ctx.cwd_abs) else null;
         defer if (main_git_dir) |g| allocator.free(g);
-        const maybe = sandbox_exec.wrapAsShellString(allocator, aliased_command, .{
+        const maybe = sandbox_exec.wrapAsShellString(allocator, shell_command, .{
             .cwd = cwd,
             .home = ctx.home_dir,
             .sandbox = sb,
@@ -843,7 +844,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
             sandbox_wrap = sw;
             break :blk sw.command;
         }
-        break :blk aliased_command;
+        break :blk shell_command;
     };
 
     // 显式 run_in_background=true：直接丢 job 表立刻返
@@ -858,6 +859,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
                 else
                     registry.spawnBackgroundOwned(command, cwd_opt, ctx.session);
                 const j = spawned catch |e| return describeSpawnFailure(ctx, e, cwd_opt);
+                if (hidden) registry.hideOutput(j.id[0..]);
                 // Nothing watches what a detached command writes. Say so on
                 // the file-change contract instead of reporting no changes.
                 if (observesFileChanges(ctx, args)) ctx.file_change_sink.?.noteIncomplete();
@@ -887,7 +889,8 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     // writable), and git here runs outside the sandbox. It lists and opens
     // files through the sandbox instead, so what `denyRead` hides from the
     // command is not reported either.
-    var observation: ?command_file_changes.Observation = if (observesFileChanges(ctx, args)) blk: {
+    if (hidden and observesFileChanges(ctx, args)) ctx.file_change_sink.?.noteIncomplete();
+    var observation: ?command_file_changes.Observation = if (observesFileChanges(ctx, args) and !hidden) blk: {
         const options: command_file_changes.Options = .{
             .git_baselines = !sandbox_fs.enabled(ctx),
             .confined = if (sandbox_fs.enabled(ctx)) ctx else null,
@@ -910,6 +913,14 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
         }
         break :blk DEFAULT_TIMEOUT_MS;
     };
+
+    if (hidden) {
+        const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
+        if (ctx.jobs) |registry| return runHidden(ctx, command, cwd_opt, timeout_ms, registry);
+        var transient_jobs = try @import("../core/job_registry.zig").JobRegistry.init(allocator);
+        defer transient_jobs.deinit();
+        return runHidden(ctx, command, cwd_opt, timeout_ms, &transient_jobs);
+    }
 
     // 同步路径 + 自动转后台：
     // 短命令（常态）走原 pipe 捕获；长命令达到 AUTO_BACKGROUND_MS 时转为后台 job。
@@ -976,6 +987,39 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
 
     // 无 JobRegistry 也无 artifact root 的兜底路径:管道捕获后按预算做头尾预览。
     return try formatCompletedOutput(allocator, out.stdout, out.stderr, out.exit_code, ctx.artifact_root, out.capture_complete, ctx.result_budget, ctx.tool_result_metrics, attachments);
+}
+
+fn runHidden(
+    ctx: *const ToolContext,
+    command: []const u8,
+    cwd: ?[]const u8,
+    timeout_ms: u64,
+    registry: *@import("../core/job_registry.zig").JobRegistry,
+) anyerror![]u8 {
+    const job = registry.spawnSynchronousOwned(command, cwd, ctx.session) catch |e| return describeSpawnFailure(ctx, e, cwd);
+    const job_id = job.id;
+    const start = nowMs();
+    var polls: u32 = 0;
+    while (true) : (polls +|= 1) {
+        if (ctx.abort) |a| if (a.isAborted()) {
+            registry.kill(job_id[0..]) catch {};
+            registry.releaseSpool(job_id[0..]);
+            return error.Aborted;
+        };
+        registry.reapExited();
+        const j = registry.get(job_id[0..]) orelse return error.JobNotFound;
+        if (j.status != .running) {
+            defer registry.releaseSpool(job_id[0..]);
+            return hidden_output.note(ctx.allocator, if (j.exit_code) |code| .{ .exited = code } else .stopped);
+        }
+        const elapsed: u64 = @intCast(nowMs() - start);
+        if (elapsed >= timeout_ms) {
+            registry.kill(job_id[0..]) catch {};
+            registry.releaseSpool(job_id[0..]);
+            return error.Timeout;
+        }
+        util_time.sleepMs(foregroundPollDelayMs(polls));
+    }
 }
 
 /// Bash already redirects stdout/stderr to JobRegistry files before the child
@@ -1077,7 +1121,7 @@ fn foregroundPollDelayMs(polls: u32) u64 {
 }
 
 fn readJobAsSync(allocator: std.mem.Allocator, j: *const @import("../core/job_registry.zig").JobEntry, artifact_root: []const u8, budget: result_budget.Budget, metrics: ?*ResultMetrics, attachments: *tool_result.SealedHandles) ![]u8 {
-    return try formatCompletedFiles(allocator, j.stdout_path, j.stderr_path, j.exit_code orelse 0, artifact_root, budget, metrics, attachments);
+    return try formatCompletedFiles(allocator, j.stdoutSpool(), j.stderrSpool(), j.exit_code orelse 0, artifact_root, budget, metrics, attachments);
 }
 
 fn formatAutoBackgrounded(allocator: std.mem.Allocator, j: *const @import("../core/job_registry.zig").JobEntry) ![]u8 {
@@ -1089,9 +1133,9 @@ fn formatAutoBackgroundedAndRemember(
     j: *const @import("../core/job_registry.zig").JobEntry,
     registry: ?*@import("../core/job_registry.zig").JobRegistry,
 ) ![]u8 {
-    const out_bytes = readWholeFile(j.stdout_path, allocator, common.MAX_SPAWN_CAPTURE_BYTES) catch try allocator.dupe(u8, "");
+    const out_bytes = readWholeFile(j.stdoutSpool(), allocator, common.MAX_SPAWN_CAPTURE_BYTES) catch try allocator.dupe(u8, "");
     defer allocator.free(out_bytes);
-    const err_bytes = readWholeFile(j.stderr_path, allocator, common.MAX_SPAWN_CAPTURE_BYTES) catch try allocator.dupe(u8, "");
+    const err_bytes = readWholeFile(j.stderrSpool(), allocator, common.MAX_SPAWN_CAPTURE_BYTES) catch try allocator.dupe(u8, "");
     defer allocator.free(err_bytes);
 
     const decoder = codepage.systemOutput();
@@ -1169,12 +1213,8 @@ const SnapshotChannel = struct {
 /// 而调用方要的只是一个有界前缀 → 读够 cap 就停,防整读 OOM。max_bytes=0 不限。
 /// cap 由调用方按各自预算给(preview 给 `max_encoded`、demand 测量给文件真实大小、
 /// 部分快照给 `common.MAX_SPAWN_CAPTURE_BYTES`),这里不再钉死某一个常量。
-fn readWholeFile(path: []const u8, allocator: std.mem.Allocator, max_bytes: usize) ![]u8 {
-    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= pbuf.len) return error.PathTooLong;
-    @memcpy(pbuf[0..path.len], path);
-    pbuf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&pbuf), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+fn readWholeFile(spool: pfs.FileRef, allocator: std.mem.Allocator, max_bytes: usize) ![]u8 {
+    const fd = spool.openAt(.{ .ACCMODE = .RDONLY }, 0);
     if (fd < 0) return error.OpenFailed;
     defer _ = pfs.close(fd);
 
@@ -1649,10 +1689,10 @@ test "formatAutoBackgrounded 交出稳定的 job_id,而不是 staging 路径" {
     try std.testing.expect(std.mem.indexOf(u8, result, "BashOutput") != null);
 }
 
-fn testWaitForSpool(path: []const u8, want: usize) !void {
+fn testWaitForSpool(spool: pfs.FileRef, want: usize) !void {
     var attempts: usize = 0;
     while (attempts < 500) : (attempts += 1) {
-        const bytes = readWholeFile(path, std.testing.allocator, 0) catch &.{};
+        const bytes = readWholeFile(spool, std.testing.allocator, 0) catch &.{};
         defer if (bytes.len > 0) std.testing.allocator.free(bytes);
         if (bytes.len >= want) return;
         util_time.sleepMs(10);
@@ -1669,7 +1709,7 @@ test "the auto-background snapshot decodes code-page output and carries a split 
     defer codepage.test_system_output = null;
     const j = try registry.spawnBackground("printf '\\261\\261\\276\\251\\276'; sleep 30", null);
     defer registry.kill(j.idSlice()) catch {};
-    try testWaitForSpool(j.stdout_path, 5);
+    try testWaitForSpool(j.stdoutSpool(), 5);
     const result = try formatAutoBackgroundedAndRemember(a, &j, &registry);
     defer a.free(result);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, result, .{});
@@ -1689,7 +1729,7 @@ test "the auto-background snapshot holds back a GBK lead byte that looks like a 
     defer codepage.test_system_output = null;
     const j = try registry.spawnBackground("printf 'abc\\326'; sleep 30", null);
     defer registry.kill(j.idSlice()) catch {};
-    try testWaitForSpool(j.stdout_path, 4);
+    try testWaitForSpool(j.stdoutSpool(), 4);
     const result = try formatAutoBackgroundedAndRemember(a, &j, &registry);
     defer a.free(result);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, result, .{});
@@ -1707,7 +1747,7 @@ test "a long code-page snapshot stays within the snapshot limit and resumes on a
     defer codepage.test_system_output = null;
     const j = try registry.spawnBackground("awk 'BEGIN { for(i=0;i<20000;i++) printf \"\\261\\261\\276\\251\" }'; sleep 30", null);
     defer registry.kill(j.idSlice()) catch {};
-    try testWaitForSpool(j.stdout_path, 80_000);
+    try testWaitForSpool(j.stdoutSpool(), 80_000);
     const result = try formatAutoBackgroundedAndRemember(a, &j, &registry);
     defer a.free(result);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, result, .{});
@@ -1924,9 +1964,13 @@ test "over-limit completed spool reports true size without a false commitment" {
     if (stderr_fd < 0) return error.OpenFailed;
     _ = pfs.close(stderr_fd);
 
+    const root_z = try allocator.dupeZ(u8, root);
+    defer allocator.free(root_z);
+    const pinned = try pfs.pinDir(root_z.ptr);
+    defer pinned.close();
     var attachments = tool_result.SealedHandles{};
     defer attachments.discard();
-    const result = try formatCompletedFiles(allocator, stdout_path, stderr_path, 0, root, .floor, null, &attachments);
+    const result = try formatCompletedFiles(allocator, .{ .dir = pinned.ref(), .path = stdout_path }, .{ .dir = pinned.ref(), .path = stderr_path }, 0, root, .floor, null, &attachments);
     try testPublishAttachments(&attachments);
     defer allocator.free(result);
     try std.testing.expect(result.len < 8 * 1024);
@@ -2227,7 +2271,7 @@ test "显式 run_in_background 也不交出 staging 路径" {
     // 句柄够用(BashOutput 按 job_id 读),但路径一个字节都不出现。
     try std.testing.expect(parsed.value.object.get("stdout_path") == null);
     try std.testing.expect(parsed.value.object.get("stderr_path") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result, "/metacodes-jobs/") == null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "metacodes-jobs") == null);
 }
 
 // ── #73: the channel spills are sealed attachments of the inline body ────────
@@ -2341,4 +2385,53 @@ test "withAliasExports: every alias is exported, single-quoted, ahead of the com
     const plain = try withAliasExports(a, &.{}, "ls");
     defer a.free(plain);
     try std.testing.expectEqualStrings("ls", plain);
+}
+
+fn runSwappingItsSpool(allocator: std.mem.Allocator, ctx: *const ToolContext, base_dir: []const u8, output: []const u8) ![]u8 {
+    const command = try std.fmt.allocPrint(
+        allocator,
+        "{s}; d='{s}'; mv \"$d\" \"$d.moved\" && mkdir -m 700 \"$d\" && for f in \"$d.moved\"/*; do printf DECOY > \"$d/${{f##*/}}\"; done",
+        .{ output, base_dir },
+    );
+    defer allocator.free(command);
+    const args = try std.fmt.allocPrint(allocator, "{{\"command\":{f}}}", .{std.json.fmt(command, .{})});
+    defer allocator.free(args);
+    return execute(ctx, args);
+}
+
+fn restoreSwappedSpool(allocator: std.mem.Allocator, base_dir: []const u8) !void {
+    var tmp_dir = try std.Io.Dir.openDirAbsolute(std.testing.io, std.fs.path.dirname(base_dir).?, .{});
+    defer tmp_dir.close(std.testing.io);
+    const name = std.fs.path.basename(base_dir);
+    try tmp_dir.deleteTree(std.testing.io, name);
+    const moved = try std.fmt.allocPrint(allocator, "{s}.moved", .{name});
+    defer allocator.free(moved);
+    try tmp_dir.rename(moved, tmp_dir, name, std.testing.io);
+}
+
+test "a Bash result is read from the original spool even when the command swaps the spool directory" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var registry = try @import("../core/job_registry.zig").JobRegistry.initIn(allocator, root);
+    defer registry.deinit();
+    var ctx = ToolContext{ .allocator = allocator, .jobs = &registry };
+    ctx.cwd_abs = root;
+
+    const small = try runSwappingItsSpool(allocator, &ctx, registry.base_dir, "printf 'ORIGINAL OUTPUT'");
+    defer allocator.free(small);
+    try std.testing.expect(std.mem.indexOf(u8, small, "ORIGINAL OUTPUT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, small, "DECOY") == null);
+    try restoreSwappedSpool(allocator, registry.base_dir);
+
+    const large = try runSwappingItsSpool(allocator, &ctx, registry.base_dir, "head -c 200000 /dev/zero | tr '\\0' 'O'");
+    defer allocator.free(large);
+    try std.testing.expect(std.mem.indexOf(u8, large, "DECOY") == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, large, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 200000), parsed.value.object.get("stdout_captured_bytes").?.integer);
+    try std.testing.expect(std.mem.startsWith(u8, parsed.value.object.get("stdout").?.string, "OOOOOOOOOOOOOOOO"));
 }

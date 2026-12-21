@@ -13,8 +13,11 @@ use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::Slot;
 use metacodes_tui::kernel::event::SavedBlock;
 use metacodes_tui::kernel::event::SavedMessage;
+#[cfg(unix)]
 use metacodes_tui::term::newline::Fallback;
+#[cfg(unix)]
 use metacodes_tui::term::newline::Newline;
+#[cfg(unix)]
 use metacodes_tui::term::newline::Reason;
 use metacodes_tui::transcript::CellKind;
 
@@ -82,10 +85,16 @@ fn macro_commands_run_their_prompt_and_replay_as_the_command() {
     assert!(macros::COMMIT_PROMPT.starts_with(
         "Please help create a git commit for the current working tree.\n\nSteps you should follow:\n"
     ));
+    assert!(macros::INIT_PROMPT.contains(
+        "     This file provides guidance to metacodes when working with code in this repository.\n"
+    ));
     assert!(
         macros::INIT_PROMPT
-            .contains("     This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.\n")
+            .contains("create a CLAUDE.md file in the repository root, which will be\nprovided to future metacodes sessions as project memory.\n")
     );
+    for other in ["Claude Code", "claude.ai"] {
+        assert!(!macros::INIT_PROMPT.contains(other), "{other}");
+    }
 
     let mut d = driver("");
     let saved = vec![SavedMessage {
@@ -119,22 +128,22 @@ fn mode_shows_and_sets_the_permission_mode() {
         (CellKind::CommandResult, "permission mode: default".into())
     );
     send(&mut d, "/mode accept-edits");
-    assert_eq!(last(&d).1, "permission mode → acceptEdits");
+    assert_eq!(last(&d).1, "permission mode → accept edits");
     assert_eq!(d.kernel.modes, vec!["acceptEdits".to_string()]);
     assert_eq!(d.state.info.permission_mode, "accept_edits");
     send(&mut d, "/mode");
-    assert_eq!(last(&d).1, "permission mode: acceptEdits");
+    assert_eq!(last(&d).1, "permission mode: accept edits");
     send(&mut d, "/mode yolo");
     assert_eq!(
         last(&d).1,
-        "unknown mode (try: default, acceptEdits, auto, dontAsk, bypassPermissions)"
+        "unknown mode (try: default, accept edits, full access, auto, allow rules only)"
     );
     d.kernel.json.insert(
         Slot::Describe,
         Ok(r#"{"permission_mode":"dont_ask"}"#.into()),
     );
     send(&mut d, "/mode");
-    assert_eq!(last(&d).1, "permission mode: dontAsk");
+    assert_eq!(last(&d).1, "permission mode: allow rules only");
 }
 
 #[test]
@@ -354,7 +363,10 @@ fn add_dir_sends_the_absolute_directory_list() {
     assert_eq!(last(&d).1, "Usage: /add-dir <path>");
     d.kernel.json.insert(
         Slot::SetAdditionalDirectories,
-        Ok(serde_json::json!({"directories": [extra.canonicalize().unwrap()]}).to_string()),
+        Ok(
+            serde_json::json!({"directories": [metacodes_tui::kernel::real_path(&extra).unwrap()]})
+                .to_string(),
+        ),
     );
     send(&mut d, "/add-dir extra");
     assert_eq!(
@@ -368,7 +380,10 @@ fn add_dir_sends_the_absolute_directory_list() {
     assert_eq!(slot, Slot::SetAdditionalDirectories);
     assert_eq!(
         request["directories"][0].as_str().unwrap(),
-        extra.canonicalize().unwrap().display().to_string()
+        metacodes_tui::kernel::real_path(&extra)
+            .unwrap()
+            .display()
+            .to_string()
     );
     assert_eq!(d.state.additional_dirs.len(), 1);
 
@@ -403,7 +418,7 @@ fn status_and_config_show_the_session_status() {
     );
     send(&mut d, "/status");
     let expected = format!(
-        "Status\n  Model:       claude-x\n  Provider:    metask\n  Route:       default · anthropic_messages\n  Credential:  unknown\n  Context:     about 50.0K of 200.0K tokens (25%)\n  Permissions: acceptEdits\n  Skills:      0\n  MCP servers: 2\n  Config file: {} (not created yet)",
+        "Status\n  Model:       claude-x\n  Provider:    metask\n  Route:       default · anthropic_messages\n  Credential:  unknown\n  Context:     about 50.0K of 200.0K tokens (25%)\n  Permissions: accept edits\n  Skills:      0\n  MCP servers: 2\n  Config file: {} (not created yet)",
         dir.path().join("config.json").display()
     );
     assert_eq!(last(&d).1, expected);
@@ -499,11 +514,12 @@ fn mcp_lists_configured_servers_with_their_state() {
         Slot::McpConfiguration,
         Ok(r#"{"servers":[],"pending":[],"disabled":[],"problems":[]}"#.into()),
     );
+    let config_json = Path::new("/st").join("config.json").display().to_string();
     send(&mut d, "/mcp");
     assert!(
         last(&d)
             .1
-            .starts_with("MCP servers: (none configured)\n\nmetacodes reads, highest precedence first:\n  /st/config.json  {\"mcpServers\""),
+            .starts_with(&format!("MCP servers: (none configured)\n\nmetacodes reads, highest precedence first:\n  {config_json}  {{\"mcpServers\"")),
         "{}",
         last(&d).1
     );
@@ -518,7 +534,9 @@ fn mcp_lists_configured_servers_with_their_state() {
     send(&mut d, "/mcp");
     assert_eq!(
         last(&d).1,
-        "MCP servers (2):\n  ● files  3 tools as mcp__files__*  (metacodes config)\n      /st/config.json\n  ✗ web  spawn failed  (Claude Code user)\n      /h/.claude.json\n  ○ proj  awaiting approval (project /p/.mcp.json); add \"proj\" to \"enabledMcpjsonServers\" in /st/config.json\n  ○ old  disabled\n  ! /h/.claude.json / x: bad url"
+        format!(
+            "MCP servers (2):\n  ● files  3 tools as mcp__files__*  (metacodes config)\n      /st/config.json\n  ✗ web  spawn failed  (Claude Code user)\n      /h/.claude.json\n  ○ proj  awaiting approval (project /p/.mcp.json); add \"proj\" to \"enabledMcpjsonServers\" in {config_json}\n  ○ old  disabled\n  ! /h/.claude.json / x: bad url"
+        )
     );
     send(&mut d, "/mcp reconnect a b");
     assert_eq!(last(&d).1, "usage: /mcp [reconnect [<server>]]");
@@ -666,9 +684,11 @@ fn no_configured_mcp_servers_stops_the_footer_from_asking() {
 fn mcp_names_why_a_reconnect_target_is_refused_and_shows_unloaded_servers() {
     let mut d = driver("");
     let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(home.path().join("logs/mcp")).unwrap();
-    std::fs::write(home.path().join("logs/mcp/files.log"), "started\n").unwrap();
-    let root = home.path().display().to_string();
+    let logs = home.path().join("logs").join("mcp");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("files.log"), "started\n").unwrap();
+    let log = logs.join("files.log").display().to_string();
+    let config_json = home.path().join("config.json").display().to_string();
     d.state.state_root = Some(home.path().to_path_buf());
     d.kernel.json.insert(
         Slot::McpConfiguration,
@@ -681,7 +701,7 @@ fn mcp_names_why_a_reconnect_target_is_refused_and_shows_unloaded_servers() {
     send(&mut d, "/mcp");
     let text = last(&d).1;
     assert!(
-        text.contains(&format!("  ○ files  not connected (/mcp reconnect)  (metacodes config)\n      /st/config.json  log: {root}/logs/mcp/files.log\n")),
+        text.contains(&format!("  ○ files  not connected (/mcp reconnect)  (metacodes config)\n      /st/config.json  log: {log}\n")),
         "{text}"
     );
     d.kernel.json.insert(
@@ -697,7 +717,7 @@ fn mcp_names_why_a_reconnect_target_is_refused_and_shows_unloaded_servers() {
         (
             "proj",
             format!(
-                "'proj' is a project server awaiting approval; add \"proj\" to \"enabledMcpjsonServers\" in {root}/config.json, then reconnect."
+                "'proj' is a project server awaiting approval; add \"proj\" to \"enabledMcpjsonServers\" in {config_json}, then reconnect."
             ),
         ),
         (
@@ -715,64 +735,6 @@ fn mcp_names_why_a_reconnect_target_is_refused_and_shows_unloaded_servers() {
 }
 
 #[test]
-fn kg_shows_status_plan_and_sync() {
-    let mut d = driver("");
-    d.kernel.json.insert(
-        Slot::KgStatus,
-        Ok(r#"{"domain":"work-1","transport":"unconfigured","ready":false,"plan_root_id":null,"degraded":{"kind":"unconfigured","message":"not configured","hint":"metacodes kg install"}}"#.into()),
-    );
-    send(&mut d, "/kg");
-    assert_eq!(
-        last(&d).1,
-        "KG unavailable: unconfigured\nReason: not configured\nFix: metacodes kg install"
-    );
-    d.kernel.json.insert(
-        Slot::KgStatus,
-        Ok(r#"{"domain":"work-1","transport":"daemon","ready":true,"plan_root_id":7,"degraded":null}"#.into()),
-    );
-    send(&mut d, "/kg");
-    assert_eq!(last(&d).1, "KG store: daemon\ndomain:   work-1");
-    d.kernel.json.insert(
-        Slot::KgPlan,
-        Ok(r##"{"root_id":7,"markdown":"# Plan\n- [ ] step\n"}"##.into()),
-    );
-    send(&mut d, "/kg plan");
-    assert_eq!(last(&d).1, "# Plan\n- [ ] step");
-    let (slot, request) = json_calls(&d).pop().unwrap();
-    assert_eq!(slot, Slot::KgPlan);
-    assert_eq!(request["root_id"], 7);
-    d.kernel.json.insert(
-        Slot::KgSync,
-        Ok(r#"{"memory_dir":"/m","synced":2,"failed":0,"skipped":1}"#.into()),
-    );
-    send(&mut d, "/kg sync");
-    assert_eq!(
-        last(&d).1,
-        "Memory sync done: 2 imported, 0 failed, 1 skipped (index or invalid path)."
-    );
-    for stubbed in [
-        "mem",
-        "projects",
-        "gc",
-        "gc!",
-        "merge 1 2",
-        "forget 3",
-        "forget! 3",
-        "refs 4",
-        "confirm 4 uses 5",
-        "correct 4 uses 5 x",
-        "frob",
-    ] {
-        send(&mut d, &format!("/kg {stubbed}"));
-        assert_eq!(
-            last(&d),
-            (CellKind::CommandResult, reports::KG_USAGE.into())
-        );
-    }
-    assert_eq!(reports::KG_USAGE, "Usage: /kg [plan | sync]");
-}
-
-#[test]
 fn memory_lists_slots_and_resolves_edit_targets() {
     use metacodes_tui::commands::memory as memory_slots;
     let dir = tempfile::tempdir().unwrap();
@@ -781,22 +743,26 @@ fn memory_lists_slots_and_resolves_edit_targets() {
     std::fs::create_dir_all(home.join(".claude")).unwrap();
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(cwd.join("CLAUDE.md"), "x").unwrap();
-    let listing = memory_slots::listing(Some(&home), &cwd.display().to_string());
+    let listing = memory_slots::listing(Some(&home), None, &cwd.display().to_string())
+        .text()
+        .to_string();
+    let head = format!(
+        "Memory files (edit with: /memory edit <slot>):\n  user     (new)  {}\n    your global instructions for all projects\n",
+        home.join(".claude").join("CLAUDE.md").display()
+    );
+    let tail = format!(
+        "\n  project         {}\n    project instructions, checked into the repo\n  local    (new)  {}\n    private project instructions, gitignored",
+        cwd.join("CLAUDE.md").display(),
+        cwd.join("CLAUDE.local.md").display()
+    );
+    assert!(listing.starts_with(&head), "{listing}");
+    assert!(listing.ends_with(&tail), "{listing}");
     assert_eq!(
-        listing.text(),
-        format!(
-            "Memory files (edit with: /memory edit <slot>):\n  user     (new)  {}\n    your global instructions for all projects\n  project         {}\n    project instructions, checked into the repo\n  local    (new)  {}\n    private project instructions, gitignored",
-            home.join(".claude/CLAUDE.md").display(),
-            cwd.join("CLAUDE.md").display(),
-            cwd.join("CLAUDE.local.md").display()
-        )
+        memory_slots::edit_target(Some(&home), None, "/c", "local").unwrap(),
+        Path::new("/c").join("CLAUDE.local.md")
     );
     assert_eq!(
-        memory_slots::edit_target(Some(&home), "/c", "local").unwrap(),
-        Path::new("/c/CLAUDE.local.md")
-    );
-    assert_eq!(
-        memory_slots::edit_target(None, "/c", "user").unwrap_err(),
+        memory_slots::edit_target(None, None, "/c", "user").unwrap_err(),
         "HOME not set"
     );
     let mut d = driver("");
@@ -810,6 +776,208 @@ fn memory_lists_slots_and_resolves_edit_targets() {
     assert_eq!(last(&d).1, "Usage: /memory [edit <user|project|local>]");
 }
 
+struct MemoryTree {
+    dir: tempfile::TempDir,
+}
+
+impl MemoryTree {
+    fn new() -> Self {
+        let tree = MemoryTree {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        for sub in [
+            "home/.claude",
+            "state",
+            "outer/proj/.claude",
+            "outer/proj/.metacodes",
+        ] {
+            std::fs::create_dir_all(tree.dir.path().join(sub)).unwrap();
+        }
+        tree
+    }
+
+    fn path(&self, rel: &str) -> std::path::PathBuf {
+        self.dir.path().join(rel)
+    }
+
+    fn write(&self, rel: &str, body: &str) {
+        std::fs::write(self.path(rel), body).unwrap();
+    }
+
+    fn cwd(&self) -> String {
+        self.path("outer/proj").display().to_string()
+    }
+
+    fn rows(&self) -> Vec<(Option<&'static str>, String, bool)> {
+        use metacodes_tui::commands::memory as memory_slots;
+        let home = self.path("home");
+        let state = self.path("state");
+        memory_slots::rows(Some(&home), Some(&state), &self.cwd())
+            .into_iter()
+            .filter_map(|r| {
+                let rel = r.path.strip_prefix(self.dir.path()).ok()?;
+                Some((
+                    r.slot,
+                    rel.display().to_string().replace('\\', "/"),
+                    r.exists,
+                ))
+            })
+            .collect()
+    }
+
+    fn target(&self, slot: &str) -> String {
+        use metacodes_tui::commands::memory as memory_slots;
+        let home = self.path("home");
+        let state = self.path("state");
+        memory_slots::edit_target(Some(&home), Some(&state), &self.cwd(), slot)
+            .unwrap()
+            .strip_prefix(self.dir.path())
+            .unwrap()
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    }
+}
+
+fn row(
+    slot: Option<&'static str>,
+    rel: &str,
+    exists: bool,
+) -> (Option<&'static str>, String, bool) {
+    (slot, rel.to_string(), exists)
+}
+
+#[test]
+fn memory_lists_only_agents_md_without_a_new_claude_md() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/AGENTS.md", "agents");
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "home/.claude/CLAUDE.md", false),
+            row(Some("project"), "outer/proj/AGENTS.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", false),
+        ]
+    );
+    assert_eq!(t.target("project"), "outer/proj/AGENTS.md");
+}
+
+#[test]
+fn memory_lists_only_claude_md() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/CLAUDE.md", "claude");
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "home/.claude/CLAUDE.md", false),
+            row(Some("project"), "outer/proj/CLAUDE.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", false),
+        ]
+    );
+    assert_eq!(t.target("project"), "outer/proj/CLAUDE.md");
+}
+
+#[test]
+fn memory_lists_every_project_file_in_load_order() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/AGENTS.md", "agents");
+    t.write("outer/proj/CLAUDE.md", "claude");
+    t.write("outer/proj/.claude/CLAUDE.md", "dot claude");
+    t.write("outer/proj/.metacodes/AGENTS.md", "native");
+    t.write("outer/AGENTS.md", "outer agents");
+    t.write("outer/CLAUDE.local.md", "outer local");
+    t.write("outer/proj/CLAUDE.local.md", "local");
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "home/.claude/CLAUDE.md", false),
+            row(None, "outer/AGENTS.md", true),
+            row(Some("project"), "outer/proj/CLAUDE.md", true),
+            row(None, "outer/proj/.claude/CLAUDE.md", true),
+            row(None, "outer/proj/AGENTS.md", true),
+            row(None, "outer/proj/.metacodes/AGENTS.md", true),
+            row(None, "outer/CLAUDE.local.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", true),
+        ]
+    );
+    let home = t.path("home");
+    let state = t.path("state");
+    let listing = metacodes_tui::commands::memory::listing(Some(&home), Some(&state), &t.cwd())
+        .text()
+        .to_string();
+    let unlabeled = format!(
+        "\n                  {}\n    project instructions, checked into the repo\n",
+        t.path("outer").join("AGENTS.md").display()
+    );
+    assert!(listing.contains(&unlabeled), "{listing}");
+}
+
+#[test]
+fn memory_lists_the_native_project_and_user_files() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/.metacodes/AGENTS.md", "native");
+    t.write("state/AGENTS.md", "state agents");
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "state/AGENTS.md", true),
+            row(Some("project"), "outer/proj/.metacodes/AGENTS.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", false),
+        ]
+    );
+    assert_eq!(t.target("user"), "state/AGENTS.md");
+    assert_eq!(t.target("project"), "outer/proj/.metacodes/AGENTS.md");
+
+    t.write("home/.claude/CLAUDE.md", "home claude");
+    assert_eq!(
+        t.rows()[..2],
+        [
+            row(Some("user"), "home/.claude/CLAUDE.md", true),
+            row(None, "state/AGENTS.md", true),
+        ]
+    );
+}
+
+#[test]
+fn memory_leaves_out_files_the_loader_skips() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/AGENTS.md", " \n\t\r\n");
+    t.write("outer/proj/.claude/CLAUDE.md", "dot claude");
+    t.write("outer/CLAUDE.md", "\n");
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "home/.claude/CLAUDE.md", false),
+            row(Some("project"), "outer/proj/.claude/CLAUDE.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", false),
+        ]
+    );
+
+    let t = MemoryTree::new();
+    t.write("outer/proj/AGENTS.md", "\n");
+    assert_eq!(
+        t.rows()[1],
+        row(Some("project"), "outer/proj/AGENTS.md", true)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn memory_lists_a_claude_md_linked_to_agents_md_once() {
+    let t = MemoryTree::new();
+    t.write("outer/proj/AGENTS.md", "agents");
+    std::os::unix::fs::symlink("AGENTS.md", t.path("outer/proj/CLAUDE.md")).unwrap();
+    assert_eq!(
+        t.rows(),
+        vec![
+            row(Some("user"), "home/.claude/CLAUDE.md", false),
+            row(Some("project"), "outer/proj/AGENTS.md", true),
+            row(Some("local"), "outer/proj/CLAUDE.local.md", false),
+        ]
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn terminal_setup_runs_the_cli_subcommand() {
     let dir = tempfile::tempdir().unwrap();
@@ -879,12 +1047,27 @@ fn terminal_setup_runs_the_cli_subcommand() {
 fn vim_and_test_hooks_are_unknown_commands() {
     let mut d = driver("");
     send(&mut d, "/vim");
-    assert_eq!(
-        last(&d),
-        (CellKind::WarnMark, "Unknown command: /vim".into())
-    );
     send(&mut d, "/md-test");
-    assert_eq!(last(&d).0, CellKind::WarnMark);
+    let hints: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::WarnMark)
+        .map(|c| c.text.clone())
+        .collect();
+    assert_eq!(
+        hints,
+        vec![
+            "/vim is not a registered command or skill, so it was sent as a message.".to_string(),
+            "/md-test is not a registered command or skill, so it was sent as a message."
+                .to_string(),
+        ]
+    );
+    assert_eq!(
+        d.kernel.inputs,
+        vec!["/vim".to_string(), "/md-test".to_string()]
+    );
 }
 
 fn key(d: &mut Driver, code: KeyCode) {
@@ -1004,7 +1187,7 @@ fn skills_dialog_cycles_searches_and_saves_overrides() {
 #[test]
 fn skill_sources_keep_existing_directories_by_priority() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = metacodes_tui::kernel::real_path(dir.path()).unwrap();
     let work = root.join("work");
     let home = root.join("home");
     let state = root.join("state");
@@ -1211,7 +1394,7 @@ fn logout_names_the_key_variables_and_unbinds_a_session_left_without_a_key() {
 }
 
 #[test]
-fn commands_this_interface_does_not_list_answer_as_unknown() {
+fn commands_this_interface_does_not_list_go_to_the_model_with_a_hint() {
     for line in [
         "/btw what is this file for",
         "/recap",
@@ -1228,44 +1411,39 @@ fn commands_this_interface_does_not_list_answer_as_unknown() {
         "/providers refresh",
     ] {
         let mut d = driver("");
-        let before = d.state.transcript.cells().len();
         send(&mut d, line);
         let head = line.split_whitespace().next().unwrap();
-        assert_eq!(
-            d.state.transcript.cells().len(),
-            before + 1,
-            "{line}: {:?}",
-            texts(&d)
-        );
-        let (kind, text) = last(&d);
-        assert_eq!(kind, CellKind::WarnMark, "{line}");
+        assert_eq!(d.kernel.inputs, vec![line.to_string()], "{line}");
+        let hints: Vec<String> = d
+            .state
+            .transcript
+            .cells()
+            .iter()
+            .filter(|c| c.kind == CellKind::WarnMark)
+            .map(|c| c.text.clone())
+            .collect();
+        assert_eq!(hints.len(), 1, "{line}: {:?}", texts(&d));
         assert!(
-            text.starts_with(&format!("Unknown command: {head}")),
-            "{line}: {text}"
+            hints[0].starts_with(&format!(
+                "{head} is not a registered command or skill, so it was sent as a message."
+            )),
+            "{line}: {}",
+            hints[0]
         );
     }
 }
 
 #[test]
-fn resume_lists_at_most_ten_sessions() {
+fn resume_lists_at_most_ten_sessions_without_a_terminal() {
     let mut d = driver("");
     let sessions: Vec<serde_json::Value> = (1..=12)
         .map(|i| serde_json::json!({"session_id": format!("s-{i:02}"), "title": format!("t{i}")}))
         .collect();
     let json = serde_json::json!({ "sessions": sessions }).to_string();
     metacodes_tui::app::sessions::listed(&mut d.state, "", &json);
-    let cell = d.state.transcript.cells().last().unwrap();
-    let text: String = cell
-        .lines
-        .iter()
-        .map(|l| {
-            l.spans
-                .iter()
-                .map(|s| s.content.to_string())
-                .collect::<String>()
-                + "\n"
-        })
-        .collect();
+    let picker = d.state.resume_picker.as_ref().expect("picker");
+    assert_eq!(picker.sessions.len(), 12);
+    let text = metacodes_tui::app::sessions::report(picker);
     assert!(text.contains("10) "), "{text}");
     assert!(!text.contains("11) "), "{text}");
 }
@@ -1285,7 +1463,10 @@ fn a_skill_steps_from_name_only_to_user_only() {
 #[test]
 fn add_dir_expands_a_home_relative_path() {
     let home = std::env::var("HOME").expect("HOME");
-    let want = std::fs::canonicalize(&home).unwrap().display().to_string();
+    let want = metacodes_tui::kernel::real_path(std::path::Path::new(&home))
+        .unwrap()
+        .display()
+        .to_string();
     assert_eq!(
         metacodes_tui::commands::add_dir::resolve("/nowhere", "~/"),
         want
@@ -1427,6 +1608,7 @@ fn a_cron_prompt_taken_while_a_reply_streams_runs_after_it() {
     assert!(d.state.pending_cron.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_cli_beside_the_installed_program_comes_before_the_path() {
     use metacodes_tui::kernel::cli_program_in;

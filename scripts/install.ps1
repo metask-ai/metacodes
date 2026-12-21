@@ -26,6 +26,9 @@ script to keep the install on the old root; afterwards
 (once moved, <Prefix>\state is removed and the state lives in
 %USERPROFILE%\.metacodes, or %HOME%\.metacodes when HOME is set). Other
 installs keep their state root.
+Without -Sdk, the SDK an earlier install left in <Prefix>\sdk\agentcore is
+removed, unless a link or a running process still uses it (-Verbose says so);
+-Sdk installs one again.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 metacodes-<version>-x86_64-windows-gnu.zip
@@ -186,8 +189,8 @@ try {
     if (-not $unitGuards -and (Test-Path -LiteralPath $record -PathType Leaf)) {
         $unitVersion = $null
         $installedVersion = $null
-        try { $unitVersion = (Get-Content -Raw -LiteralPath (Join-Path $root 'manifest.json') | ConvertFrom-Json).release.version } catch { }
-        try { $installedVersion = (Get-Content -Raw -LiteralPath $record | ConvertFrom-Json).version } catch { }
+        try { $unitVersion = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $root 'manifest.json') | ConvertFrom-Json).release.version } catch { }
+        try { $installedVersion = (Get-Content -Raw -Encoding UTF8 -LiteralPath $record | ConvertFrom-Json).version } catch { }
         if ($unitVersion -and $installedVersion -and (Test-OlderVersion $unitVersion $installedVersion)) {
             if (-not $AllowDowngrade -and -not $Force) {
                 throw "install.ps1: $Prefix holds metacodes $installedVersion, newer than $unitVersion; pass -AllowDowngrade to replace it with this older one, or choose another -Prefix"
@@ -204,6 +207,7 @@ try {
         $installArgs += '--shared-state'
     }
     if ($Sdk) { $installArgs += @('--sdk', (Expand-Unit $Sdk 'sdk' $work)) }
+    elseif ($help -match '--no-sdk') { $installArgs += '--no-sdk' }
     if ($LinkDir) { $installArgs += @('--link', $LinkDir, '--link-name', $LinkName) }
     if ($Force) { $installArgs += '--force' }
     # Only a unit that knows the option gets it; an earlier one rejects it as

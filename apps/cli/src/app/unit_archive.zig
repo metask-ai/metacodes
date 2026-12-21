@@ -1,6 +1,7 @@
 //! Unpack a release archive for `metacodes update` (doc/UPDATE_DESIGN.md §4.2
-//! step 6): a `.tar.gz` (macOS, Linux) or `.zip` (Windows) that holds one
-//! top-level directory of regular files and directories, nothing else.
+//! step 6): a `.tar.gz` or `.tar.xz` (macOS, Linux) or `.zip` (Windows) that
+//! holds one top-level directory of regular files and directories, nothing
+//! else.
 //!
 //! `std.tar.extract` is not used: it creates symlink members with any target,
 //! so a member `a -> /x` followed by `a/y` writes outside the destination.
@@ -16,11 +17,13 @@ const builtin = @import("builtin");
 
 pub const Format = enum {
     tar_gz,
+    tar_xz,
     zip,
 
     /// The format a release asset's name says it is.
     pub fn of(name: []const u8) ?Format {
         if (std.mem.endsWith(u8, name, ".tar.gz") or std.mem.endsWith(u8, name, ".tgz")) return .tar_gz;
+        if (std.mem.endsWith(u8, name, ".tar.xz") or std.mem.endsWith(u8, name, ".txz")) return .tar_xz;
         if (std.mem.endsWith(u8, name, ".zip")) return .zip;
         return null;
     }
@@ -59,9 +62,10 @@ pub const Report = struct {
 /// unit.
 ///
 /// Precondition: the archive's SHA-256 matched the release's sums. std's
-/// inflater (Zig 0.16) is not hardened against damaged input — a truncated
-/// gzip stream trips a safety check in `Decompress.decodeLength` instead of
-/// returning an error — so only bytes the release vouches for may reach it.
+/// inflater and xz decoder (Zig 0.16) are not hardened against damaged input
+/// — a truncated gzip stream trips a safety check in `Decompress.decodeLength`
+/// instead of returning an error — so only bytes the release vouches for may
+/// reach them.
 pub fn extract(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -77,6 +81,7 @@ pub fn extract(
     var state: State = .{ .arena = arena, .limits = limits, .expected_root = expected_root, .report = report };
     switch (format) {
         .tar_gz => try extractTarGz(io, archive_path, dest_dir, &state),
+        .tar_xz => try extractTarXz(io, archive_path, dest_dir, &state),
         .zip => try extractZip(io, archive_path, dest_dir, &state),
     }
     return state.root orelse error.EmptyArchive;
@@ -142,13 +147,52 @@ fn extractTarGz(io: std.Io, archive_path: []const u8, dest: std.Io.Dir, state: *
     var file_reader = file.reader(io, &file_buffer);
     var window: [std.compress.flate.max_window_len]u8 = undefined;
     var gzip: std.compress.flate.Decompress = .init(&file_reader.interface, .gzip, &window);
+    try extractTar(io, &gzip.reader, &file_reader, dest, state);
+    // Read the gzip stream to its end, so its length and CRC-32 are checked.
+    _ = gzip.reader.discardRemaining() catch |err| return tarError(err, &file_reader);
+}
 
+fn extractTarXz(io: std.Io, archive_path: []const u8, dest: std.Io.Dir, state: *State) !void {
+    var file = try std.Io.Dir.cwd().openFile(io, archive_path, .{});
+    defer file.close(io);
+    var file_buffer: [64 * 1024]u8 = undefined;
+    var file_reader = file.reader(io, &file_buffer);
+    const gpa = std.heap.page_allocator;
+    const buffer = try gpa.alloc(u8, 64 * 1024);
+    var xz = std.compress.xz.Decompress.init(&file_reader.interface, gpa, buffer) catch |err| {
+        gpa.free(buffer);
+        return tarError(err, &file_reader);
+    };
+    defer xz.deinit();
+    var stream_buffer: [64 * 1024]u8 = undefined;
+    var unpacked: XzStream = .{ .xz = &xz, .interface = .{ .vtable = &.{ .stream = XzStream.stream }, .buffer = &stream_buffer, .seek = 0, .end = 0 } };
+    try extractTar(io, &unpacked.interface, &file_reader, dest, state);
+    while (true) {
+        xz.reader.tossBuffered();
+        xz.reader.fillMore() catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return tarError(err, &file_reader),
+        };
+    }
+}
+
+const XzStream = struct {
+    xz: *std.compress.xz.Decompress,
+    interface: std.Io.Reader,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *XzStream = @alignCast(@fieldParentPtr("interface", r));
+        return self.xz.reader.stream(w, limit);
+    }
+};
+
+fn extractTar(io: std.Io, reader: *std.Io.Reader, file_reader: *std.Io.File.Reader, dest: std.Io.Dir, state: *State) !void {
     var name_buffer: [std.fs.max_path_bytes]u8 = undefined;
     var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var it: std.tar.Iterator = .init(&gzip.reader, .{ .file_name_buffer = &name_buffer, .link_name_buffer = &link_buffer });
+    var it: std.tar.Iterator = .init(reader, .{ .file_name_buffer = &name_buffer, .link_name_buffer = &link_buffer });
     var copy_buffer: [64 * 1024]u8 = undefined;
     while (true) {
-        const member = it.next() catch |err| return tarError(err, &file_reader, &gzip);
+        const member = it.next() catch |err| return tarError(err, file_reader);
         const entry = member orelse break;
         switch (entry.kind) {
             .directory => {
@@ -166,7 +210,7 @@ fn extractTarGz(io: std.Io, archive_path: []const u8, dest: std.Io.Dir, state: *
                 defer out.close(io);
                 var writer = out.writer(io, &copy_buffer);
                 it.streamRemaining(entry, &writer.interface) catch |err| switch (err) {
-                    error.ReadFailed => return tarError(error.ReadFailed, &file_reader, &gzip),
+                    error.ReadFailed => return tarError(error.ReadFailed, file_reader),
                     error.WriteFailed => return writer.err.?,
                     error.EndOfStream => return error.CorruptArchive,
                 };
@@ -178,17 +222,15 @@ fn extractTarGz(io: std.Io, archive_path: []const u8, dest: std.Io.Dir, state: *
             },
         }
     }
-    // Read the gzip stream to its end, so its length and CRC-32 are checked.
-    _ = gzip.reader.discardRemaining() catch |err| return tarError(err, &file_reader, &gzip);
 }
 
-/// A tar or gzip failure, as this module names it: an I/O error of the file
+/// A tar, gzip or xz failure, as this module names it: an I/O error of the file
 /// stays what it is, a header std does not support is an unsupported member,
 /// and anything else in the stream is corruption.
-fn tarError(err: anyerror, file_reader: *std.Io.File.Reader, gzip: *std.compress.flate.Decompress) anyerror {
+fn tarError(err: anyerror, file_reader: *std.Io.File.Reader) anyerror {
     return switch (err) {
         error.TarUnsupportedHeader => error.UnsupportedMember,
-        error.ReadFailed => if (file_reader.err) |io_err| io_err else if (gzip.err != null) error.CorruptArchive else error.CorruptArchive,
+        error.ReadFailed => if (file_reader.err) |io_err| io_err else error.CorruptArchive,
         error.OutOfMemory => error.OutOfMemory,
         else => error.CorruptArchive,
     };
@@ -263,7 +305,7 @@ const Scratch = struct {
     fn unpack(self: *Scratch, arena: std.mem.Allocator, format: Format, bytes: []const u8, expected_root: ?[]const u8, report: *Report) ![]const u8 {
         self.next += 1;
         const n = self.next;
-        const archive_rel = try std.fmt.allocPrint(arena, "archive-{d}.{s}", .{ n, if (format == .zip) "zip" else "tar.gz" });
+        const archive_rel = try std.fmt.allocPrint(arena, "archive-{d}.{s}", .{ n, extension(format) });
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = archive_rel, .data = bytes });
         const out_rel = try std.fmt.allocPrint(arena, "out-{d}", .{n});
         try self.tmp.dir.createDirPath(testing.io, out_rel);
@@ -283,11 +325,20 @@ const Scratch = struct {
 fn build(arena: std.mem.Allocator, format: Format, members: []const fixture.Member) ![]u8 {
     return switch (format) {
         .tar_gz => fixture.tarGz(arena, members),
+        .tar_xz => fixture.tarXz(arena, members),
         .zip => fixture.zip(arena, members),
     };
 }
 
-test "a release archive unpacks under its one root, keeping the executable bit (tar.gz and zip)" {
+fn extension(format: Format) []const u8 {
+    return switch (format) {
+        .tar_gz => "tar.gz",
+        .tar_xz => "tar.xz",
+        .zip => "zip",
+    };
+}
+
+test "a release archive unpacks under its one root, keeping the executable bit (tar.gz, tar.xz and zip)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -295,8 +346,8 @@ test "a release archive unpacks under its one root, keeping the executable bit (
     try scratch.init();
     defer scratch.tmp.cleanup();
 
-    var tar_root: []const u8 = "";
-    for ([_]Format{ .tar_gz, .zip }) |format| {
+    var tar_roots: std.ArrayList([]const u8) = .empty;
+    for ([_]Format{ .tar_gz, .tar_xz, .zip }) |format| {
         const bytes = try build(arena, format, &.{
             .{ .name = "metacodes-1.2.3-x/", .kind = .directory },
             .{ .name = "metacodes-1.2.3-x/bin/", .kind = .directory },
@@ -307,7 +358,7 @@ test "a release archive unpacks under its one root, keeping the executable bit (
         var report: Report = .{};
         const root = try scratch.unpack(arena, format, bytes, "metacodes-1.2.3-x", &report);
         try testing.expectEqualStrings("metacodes-1.2.3-x", root);
-        if (format == .tar_gz) tar_root = try std.fmt.allocPrint(arena, "out-{d}/{s}", .{ scratch.next, root });
+        if (format != .zip) try tar_roots.append(arena, try std.fmt.allocPrint(arena, "out-{d}/{s}", .{ scratch.next, root }));
     }
     // Look inside the tar one.
     var dir = try scratch.tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
@@ -321,12 +372,69 @@ test "a release archive unpacks under its one root, keeping the executable bit (
     }
     // The tar member's mode carries the executable bit (zip is unpacked on
     // Windows only, where there is none).
-    if (builtin.os.tag != .windows) {
+    if (builtin.os.tag != .windows) for (tar_roots.items) |tar_root| {
         const stat = try scratch.tmp.dir.statFile(testing.io, try std.fmt.allocPrint(arena, "{s}/bin/metacodes", .{tar_root}), .{});
         const manifest_stat = try scratch.tmp.dir.statFile(testing.io, try std.fmt.allocPrint(arena, "{s}/manifest.json", .{tar_root}), .{});
         try testing.expect(stat.permissions.toMode() & 0o100 != 0);
         try testing.expect(manifest_stat.permissions.toMode() & 0o100 == 0);
+    };
+    try testing.expectEqual(@as(usize, 2), tar_roots.items.len);
+}
+
+const lzma_tar_xz =
+    "\xfd\x37\x7a\x58\x5a\x00\x00\x04\xe6\xd6\xb4\x46\x02\x00\x21\x01\x1c\x00\x00\x00\x10\xcf\x58\xcc" ++
+    "\xe0\x27\xff\x00\xbb\x5d\x00\x36\x99\x4a\xee\x97\x93\xa9\x6f\xa8\x04\x81\x35\x6c\xf3\x87\x7d\xd4" ++
+    "\x34\x52\xc2\x53\x0f\xd0\xa9\x13\x41\xff\x43\xae\x3c\x55\x3c\x0d\x7b\xc3\x9f\x5a\x61\x39\x42\x14" ++
+    "\x93\xe0\x47\x6b\x02\x15\x2e\x5f\x15\xb8\x53\xad\xea\xaa\x3e\xa9\x67\xb2\x0d\x22\x82\xe9\xc0\x19" ++
+    "\x24\x4f\xce\x15\xaf\x78\x1f\xa5\xd4\x61\xa0\x1d\x04\x57\xd9\xa2\x38\x12\xad\x49\x2b\x06\x3c\xd9" ++
+    "\xb2\x00\x8f\x0e\x0c\x8e\xd9\x58\xc8\xa1\x08\xff\x76\x57\x3b\x3d\x92\xcf\x73\x46\x5a\xf3\x77\x3f" ++
+    "\xbf\x70\xc3\x0c\x61\x28\x86\x50\x41\x43\xdb\xac\xc0\xb3\x3f\x90\x5d\xb0\xa0\xad\x68\xc8\x29\xbe" ++
+    "\x1b\xe9\x6c\xb8\x97\xf5\x87\xfc\xdf\xae\xa5\xc2\x6b\xc5\x42\x70\x71\x78\xf5\xc8\xd9\x01\xc7\xe0" ++
+    "\x11\x7d\x5b\x72\xce\xc7\x4a\x93\x3f\xf0\x60\x67\xa4\x0e\x8d\x56\x7d\x95\x5c\x3e\x35\x76\x75\x91" ++
+    "\x77\xe0\x00\x00\x3f\xfb\x1f\xf2\xc9\xca\x18\x1a\x00\x01\xd7\x01\x80\x50\x00\x00\x71\x49\xeb\x70" ++
+    "\xb1\xc4\x67\xfb\x02\x00\x00\x00\x00\x04\x59\x5a";
+
+test "a tar.xz that liblzma wrote at preset 9e, as release_archive.py does, unpacks" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var scratch: Scratch = .{ .tmp = undefined };
+    try scratch.init();
+    defer scratch.tmp.cleanup();
+
+    var report: Report = .{};
+    const root = try scratch.unpack(arena, .tar_xz, lzma_tar_xz, "metacodes-1.2.3-x", &report);
+    const out = try std.fmt.allocPrint(arena, "out-{d}/{s}", .{ scratch.next, root });
+    const script = try scratch.tmp.dir.readFileAlloc(testing.io, try std.fmt.allocPrint(arena, "{s}/bin/metacodes", .{out}), arena, .limited(1 << 20));
+    try testing.expect(std.mem.startsWith(u8, script, "#!/bin/sh\necho metacodes\n"));
+    try testing.expectEqual(@as(usize, 10 + 15 * 400), script.len);
+    const manifest = try scratch.tmp.dir.readFileAlloc(testing.io, try std.fmt.allocPrint(arena, "{s}/manifest.json", .{out}), arena, .limited(64));
+    try testing.expectEqualStrings("{\"schema_version\":2}\n", manifest);
+    if (builtin.os.tag != .windows) {
+        const stat = try scratch.tmp.dir.statFile(testing.io, try std.fmt.allocPrint(arena, "{s}/bin/metacodes", .{out}), .{});
+        try testing.expect(stat.permissions.toMode() & 0o100 != 0);
     }
+}
+
+test "a tar.xz of several blocks unpacks, a block ending inside a member's padding or header" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var scratch: Scratch = .{ .tmp = undefined };
+    try scratch.init();
+    defer scratch.tmp.cleanup();
+
+    const members = [_]fixture.Member{
+        .{ .name = "r/", .kind = .directory },
+        .{ .name = "r/a", .data = "a" ** 100 },
+        .{ .name = "r/b", .kind = .executable, .data = "b" ** 700 },
+    };
+    const bytes = try fixture.tarXzBlocks(arena, &members, &.{ 512 + 512 + 150, 512 + 1024 + 200, 512 + 1024 + 512 + 1024 + 10 });
+    var report: Report = .{};
+    const root = try scratch.unpack(arena, .tar_xz, bytes, "r", &report);
+    const out = try std.fmt.allocPrint(arena, "out-{d}/{s}", .{ scratch.next, root });
+    try testing.expectEqualStrings("a" ** 100, try scratch.tmp.dir.readFileAlloc(testing.io, try std.fmt.allocPrint(arena, "{s}/a", .{out}), arena, .limited(1024)));
+    try testing.expectEqualStrings("b" ** 700, try scratch.tmp.dir.readFileAlloc(testing.io, try std.fmt.allocPrint(arena, "{s}/b", .{out}), arena, .limited(1024)));
 }
 
 test "a release archive with a member that could leave the destination is refused" {
@@ -341,12 +449,12 @@ test "a release archive with a member that could leave the destination is refuse
         members: []const fixture.Member,
         err: anyerror,
         expected_root: ?[]const u8 = null,
-        formats: []const Format = &.{ .tar_gz, .zip },
+        formats: []const Format = &.{ .tar_gz, .tar_xz, .zip },
     };
     const cases = [_]Case{
         .{ .members = &.{ .{ .name = "r/", .kind = .directory }, .{ .name = "r/a", .kind = .symlink, .link = "/etc" } }, .err = error.UnsupportedMember },
-        .{ .members = &.{ .{ .name = "r/", .kind = .directory }, .{ .name = "r/a", .kind = .hard_link, .link = "r/b" } }, .err = error.UnsupportedMember, .formats = &.{.tar_gz} },
-        .{ .members = &.{ .{ .name = "r/", .kind = .directory }, .{ .name = "r/tty", .kind = .char_device } }, .err = error.UnsupportedMember, .formats = &.{.tar_gz} },
+        .{ .members = &.{ .{ .name = "r/", .kind = .directory }, .{ .name = "r/a", .kind = .hard_link, .link = "r/b" } }, .err = error.UnsupportedMember, .formats = &.{ .tar_gz, .tar_xz } },
+        .{ .members = &.{ .{ .name = "r/", .kind = .directory }, .{ .name = "r/tty", .kind = .char_device } }, .err = error.UnsupportedMember, .formats = &.{ .tar_gz, .tar_xz } },
         .{ .members = &.{.{ .name = "r/../escape", .data = "x" }}, .err = error.UnsafeMember },
         .{ .members = &.{.{ .name = "/abs/file", .data = "x" }}, .err = error.UnsafeMember },
         .{ .members = &.{.{ .name = "r/C:/x", .data = "x" }}, .err = error.UnsafeMember },
@@ -387,9 +495,9 @@ test "a release archive past the member or size limits, or a truncated zip, is r
         .{ .name = "r/b", .data = "67890" },
         .{ .name = "r/c", .data = "abcde" },
     };
-    for ([_]Format{ .tar_gz, .zip }) |format| {
+    for ([_]Format{ .tar_gz, .tar_xz, .zip }) |format| {
         const bytes = try build(arena, format, &members);
-        const archive = try std.fs.path.join(arena, &.{ scratch.root, if (format == .zip) "limits.zip" else "limits.tar.gz" });
+        const archive = try std.fs.path.join(arena, &.{ scratch.root, try std.fmt.allocPrint(arena, "limits.{s}", .{extension(format)}) });
         try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = archive, .data = bytes });
         var report: Report = .{};
         try scratch.tmp.dir.createDirPath(testing.io, "lim-a");
@@ -410,6 +518,7 @@ test "a release archive past the member or size limits, or a truncated zip, is r
 
 test "Format.of names the release archive formats" {
     try testing.expectEqual(Format.tar_gz, Format.of("metacodes-1.0.0-aarch64-macos.tar.gz").?);
+    try testing.expectEqual(Format.tar_xz, Format.of("metacodes-1.0.0-aarch64-macos.tar.xz").?);
     try testing.expectEqual(Format.zip, Format.of("metacodes-1.0.0-x86_64-windows-gnu.zip").?);
     try testing.expect(Format.of("metacodes-1.0.0-SHA256SUMS") == null);
 }

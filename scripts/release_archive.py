@@ -10,9 +10,8 @@ manifest identity:
   cli        `metacodes-<version>-<target-id>`        from the CLI release manifest
              (release/manifest.schema.json)
   symbols    `metacodes-<version>-<target-id>-debug`  a Linux CLI unit's debug
-             symbols (`--debug-file` and `--runner-debug-file`, from
-             `-Drelease-symbols`), held as `bin/metacodes.debug` and
-             `bin/metacodes-runner.debug`. Each executable must name its file:
+             symbols (`--debug-file`, from `-Drelease-symbols`), held as
+             `bin/metacodes.debug`. The executable must name its file:
              the same GNU build ID, and a `.gnu_debuglink` whose file name
              and CRC-32 match. The symbols are never part of the unit itself.
 
@@ -37,7 +36,7 @@ import argparse
 import gzip
 import hashlib
 import json
-import os
+import lzma
 import re
 import shutil
 import struct
@@ -55,6 +54,7 @@ from pathlib import Path, PurePosixPath
 SAFE_COORDINATE = re.compile(r"^[0-9A-Za-z._+-]+$")
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 ZIP_COMPRESSION_LEVEL = 9
+XZ_PRESET = 9 | lzma.PRESET_EXTREME
 KINDS = ("agentcore", "cli")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -295,7 +295,7 @@ def write_archive(bundle_root: Path, output_dir: Path, kind: str, git_facts: Git
         )
     enforce_channel(bundle, git_facts)
     members = [(bundle_root.joinpath(*PurePosixPath(relative).parts), relative) for relative in bundle.archive_paths]
-    return write_immutable(output_dir, bundle.coordinate, members, as_zip=bundle.target_os == "windows")
+    return write_immutable(output_dir, bundle.coordinate, members, as_zip=bundle.target_os == "windows", also_xz=kind == "cli")
 
 
 # ── Debug symbols (`--kind symbols`) ─────────────────────────────────────────
@@ -330,8 +330,7 @@ def gnu_build_id(sections: dict[str, bytes], label: str) -> str:
     return note[name_end:name_end + descsz].hex()
 
 
-def write_symbols_archive(bundle_root: Path, debug_file: Path, output_dir: Path, git_facts: GitFacts | None,
-                          runner_debug_file: Path | None = None) -> tuple[Path, Path]:
+def write_symbols_archive(bundle_root: Path, debug_file: Path, output_dir: Path, git_facts: GitFacts | None) -> tuple[Path, Path]:
     bundle_root = bundle_root.resolve()
     output_dir = output_dir.resolve()
     if output_dir == bundle_root or bundle_root in output_dir.parents:
@@ -340,11 +339,9 @@ def write_symbols_archive(bundle_root: Path, debug_file: Path, output_dir: Path,
     if bundle.target_os != "linux":
         raise ValueError(f"debug symbols are archived for Linux units only, not {bundle.target_os}")
     enforce_channel(bundle, git_facts)
-    files = [("metacodes", debug_file), ("metacodes-runner", runner_debug_file or debug_file.with_name("metacodes-runner.debug"))]
-    for name, symbols in files:
-        validate_symbols(bundle_root, name, symbols)
+    validate_symbols(bundle_root, "metacodes", debug_file)
     return write_immutable(output_dir, f"{bundle.coordinate}-debug",
-                           [(symbols, f"bin/{name}.debug") for name, symbols in files], as_zip=False, file_mode=0o644)
+                           [(debug_file, "bin/metacodes.debug")], as_zip=False, file_mode=0o644)
 
 
 def validate_symbols(bundle_root: Path, name: str, debug_file: Path) -> None:
@@ -372,65 +369,72 @@ def validate_symbols(bundle_root: Path, name: str, debug_file: Path) -> None:
 
 
 def write_immutable(output_dir: Path, coordinate: str, members: list[tuple[Path, str]], as_zip: bool,
-                    file_mode: int | None = None) -> tuple[Path, Path]:
+                    file_mode: int | None = None, also_xz: bool = False) -> tuple[Path, Path]:
     """`<coordinate>.zip|.tar.gz` holding each (file, path) under
     `<coordinate>/`, plus its `.sha256` sidecar; never replaced once written."""
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_path = output_dir / f"{coordinate}{'.zip' if as_zip else '.tar.gz'}"
-    checksum_path = output_dir / f"{archive_path.name}.sha256"
+    outputs = [archive_path] + ([output_dir / f"{coordinate}.tar.xz"] if also_xz and not as_zip else [])
 
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{coordinate}.", suffix=".tmp", dir=output_dir)
-    os.close(descriptor)
-    temporary = Path(temporary_name)
-    try:
+    with tempfile.TemporaryDirectory(prefix=f".{coordinate}.", dir=output_dir) as scratch:
+        scratch_dir = Path(scratch)
+        built: dict[Path, Path] = {}
         if as_zip:
-            with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=ZIP_COMPRESSION_LEVEL) as archive:
+            built[archive_path] = scratch_dir / "archive.zip"
+            with zipfile.ZipFile(built[archive_path], "w", zipfile.ZIP_DEFLATED, compresslevel=ZIP_COMPRESSION_LEVEL) as archive:
                 for path, relative in members:
                     write_zip_file(archive, path, f"{coordinate}/{relative}")
         else:
-            # A gzip header carries a file name and an mtime; `tarfile`'s "w:gz"
-            # would write the temporary's name and the current time, and two
-            # runs would differ. Fixed empty name, epoch mtime.
-            with temporary.open("wb") as raw, gzip.GzipFile(
-                filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=ZIP_COMPRESSION_LEVEL
-            ) as compressed, tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            tar_path = scratch_dir / "archive.tar"
+            with tarfile.open(tar_path, mode="w", format=tarfile.PAX_FORMAT) as archive:
                 for path, relative in members:
                     mode = file_mode if file_mode is not None else (0o755 if path.is_file() and is_program(path) else 0o644)
                     archive.add(path, arcname=f"{coordinate}/{relative}", recursive=False, filter=partial(sanitized_tar_info, mode=mode))
+            built[archive_path] = scratch_dir / "archive.tar.gz"
+            # A gzip header carries a file name and an mtime; `tarfile`'s "w:gz"
+            # would write the temporary's name and the current time, and two
+            # runs would differ. Fixed empty name, epoch mtime.
+            with tar_path.open("rb") as source, built[archive_path].open("wb") as raw, gzip.GzipFile(
+                filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=ZIP_COMPRESSION_LEVEL
+            ) as compressed:
+                shutil.copyfileobj(source, compressed, 1024 * 1024)
+            for xz_path in outputs[1:]:
+                built[xz_path] = scratch_dir / "archive.tar.xz"
+                with tar_path.open("rb") as source, lzma.open(
+                    built[xz_path], "wb", format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=XZ_PRESET
+                ) as compressed:
+                    shutil.copyfileobj(source, compressed, 1024 * 1024)
 
-        digest = sha256_file(temporary)
-        if archive_path.exists() or checksum_path.exists():
+        digests = {final: sha256_file(temporary) for final, temporary in built.items()}
+        sidecars = {final: final.with_name(f"{final.name}.sha256") for final in built}
+        if any(final.exists() or sidecars[final].exists() for final in built):
             # Immutable, not merely write-once: the build graph re-runs this
             # step (release:sums depends on it), so an existing archive is
             # accepted when it is byte-identical to what would be written now
             # — a reproducibility check for free — and never replaced.
-            expected_sidecar = f"{digest}  {archive_path.name}\n"
-            if (
-                archive_path.is_file()
-                and checksum_path.is_file()
-                and sha256_file(archive_path) == digest
-                and checksum_path.read_text(encoding="ascii") == expected_sidecar
+            if all(
+                final.is_file()
+                and sidecars[final].is_file()
+                and sha256_file(final) == digests[final]
+                and sidecars[final].read_text(encoding="ascii") == f"{digests[final]}  {final.name}\n"
+                for final in built
             ):
-                return archive_path, checksum_path
+                return archive_path, sidecars[archive_path]
             raise FileExistsError(f"archive coordinate already exists with different bytes: {coordinate}")
-        archive_created = False
-        checksum_created = False
+        created: list[Path] = []
         try:
-            with archive_path.open("xb") as destination, temporary.open("rb") as source:
-                archive_created = True
-                shutil.copyfileobj(source, destination, 1024 * 1024)
-            with checksum_path.open("x", encoding="ascii", newline="\n") as checksum:
-                checksum_created = True
-                checksum.write(f"{digest}  {archive_path.name}\n")
+            for final, temporary in built.items():
+                with final.open("xb") as destination, temporary.open("rb") as source:
+                    created.append(final)
+                    shutil.copyfileobj(source, destination, 1024 * 1024)
+                with sidecars[final].open("x", encoding="ascii", newline="\n") as checksum:
+                    created.append(sidecars[final])
+                    checksum.write(f"{digests[final]}  {final.name}\n")
         except BaseException:
-            if archive_created:
-                archive_path.unlink(missing_ok=True)
-            if checksum_created:
-                checksum_path.unlink(missing_ok=True)
+            for path in created:
+                path.unlink(missing_ok=True)
             raise
-    finally:
-        temporary.unlink(missing_ok=True)
-    return archive_path, checksum_path
+    return archive_path, sidecars[archive_path]
 
 
 # ── self-test ─────────────────────────────────────────────────────────────────
@@ -459,16 +463,12 @@ def _sdk_fixture(root: Path, target_os: str, target_id: str, version: str = "0.1
     }
     if include_lean_kernels:
         suffix = ".exe" if target_os == "windows" else ""
-        formal_bin = _program_fixture(target_os)
-        project_bin = _program_fixture(target_os) + b"\x00"
-        formal_hash = hashlib.sha256(formal_bin).hexdigest()
-        project_hash = hashlib.sha256(project_bin).hexdigest()
+        kernel_bin = _program_fixture(target_os)
+        kernel_hash = hashlib.sha256(kernel_bin).hexdigest()
         members.update({
-            f"libexec/metacodes/metacodes-formal-kernel{suffix}": formal_bin,
-            f"libexec/metacodes/metacodes-formal-kernel{suffix}.provenance.json": json.dumps({"binary_sha256": formal_hash}) + "\n",
-            f"libexec/metacodes/metacodes-formal-kernel{suffix}.build-receipt.json": '{"schema_version": 1}\n',
-            f"libexec/metacodes/metacodes-project-kernel{suffix}": project_bin,
-            f"libexec/metacodes/metacodes-project-kernel{suffix}.provenance.json": json.dumps({"binary_sha256": project_hash}) + "\n",
+            f"libexec/metacodes/metacodes-lean-kernel{suffix}": kernel_bin,
+            f"libexec/metacodes/metacodes-lean-kernel{suffix}.provenance.json": json.dumps({"binary_sha256": kernel_hash}) + "\n",
+            f"libexec/metacodes/metacodes-lean-kernel{suffix}.build-receipt.json": '{"schema_version": 1}\n',
             "licenses/lean4-LICENSE": "Apache-2.0\n",
             "licenses/gmp-COPYINGv2": "GPL-2.0\n",
             "licenses/gmp-COPYINGv3": "GPL-3.0\n",
@@ -571,14 +571,6 @@ def _symbols_fixture(root: Path, target_os: str = "linux", channel: str = "pre",
     debug_file = root / "split" / "metacodes.debug"
     debug_file.parent.mkdir(parents=True)
     debug_file.write_bytes(debug)
-    runner_debug = debug_file.with_name("metacodes-runner.debug")
-    runner_id = b"\x33" * 20
-    runner_symbols = _elf({".note.gnu.build-id": _build_id_note(runner_id), ".debug_info": b"runner dwarf"})
-    runner_debug.write_bytes(runner_symbols)
-    (bundle / "bin" / "metacodes-runner").write_bytes(_elf({
-        ".note.gnu.build-id": _build_id_note(runner_id),
-        ".gnu_debuglink": _debuglink(runner_debug.name, zlib.crc32(runner_symbols)),
-    }))
     return bundle, debug_file
 
 
@@ -650,8 +642,7 @@ class ArchiveTests(unittest.TestCase):
                     f"bin/metacodes-runner{suffix}",
                     f"vendor/tinykg/tinykg{suffix}",
                     f"vendor/tinykg/tinykgd{suffix}",
-                    f"libexec/metacodes/metacodes-formal-kernel{suffix}",
-                    f"libexec/metacodes/metacodes-project-kernel{suffix}",
+                    f"libexec/metacodes/metacodes-lean-kernel{suffix}",
                     f"lib/{library}",
                 ]
                 members = {name: _program_fixture(target_os, shared=name.startswith("lib/")) for name in binaries}
@@ -659,13 +650,10 @@ class ArchiveTests(unittest.TestCase):
                     "vendor/tinykg/tinykg.provenance.json": "client receipt\n",
                     "vendor/tinykg/tinykgd.provenance.json": "daemon receipt\n",
                     "licenses/tinykg-LICENSE": "license\n",
-                    f"libexec/metacodes/metacodes-formal-kernel{suffix}.provenance.json": json.dumps(
-                        {"binary_sha256": hashlib.sha256(members[f"libexec/metacodes/metacodes-formal-kernel{suffix}"]).hexdigest()}
+                    f"libexec/metacodes/metacodes-lean-kernel{suffix}.provenance.json": json.dumps(
+                        {"binary_sha256": hashlib.sha256(members[f"libexec/metacodes/metacodes-lean-kernel{suffix}"]).hexdigest()}
                     ) + "\n",
-                    f"libexec/metacodes/metacodes-formal-kernel{suffix}.build-receipt.json": '{"schema_version": 1}\n',
-                    f"libexec/metacodes/metacodes-project-kernel{suffix}.provenance.json": json.dumps(
-                        {"binary_sha256": hashlib.sha256(members[f"libexec/metacodes/metacodes-project-kernel{suffix}"]).hexdigest()}
-                    ) + "\n",
+                    f"libexec/metacodes/metacodes-lean-kernel{suffix}.build-receipt.json": '{"schema_version": 1}\n',
                     "licenses/lean4-LICENSE": "Apache-2.0\n",
                     "licenses/gmp-COPYINGv2": "GPL-2.0\n",
                     "licenses/gmp-COPYINGv3": "GPL-3.0\n",
@@ -711,9 +699,9 @@ class ArchiveTests(unittest.TestCase):
             self.assertEqual(first.name, "metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu-debug.tar.gz")
             self.assertEqual(first.read_bytes(), second.read_bytes())
             self.assertEqual(checksum.read_text(encoding="ascii"), f"{sha256_file(first)}  {first.name}\n")
+            self.assertEqual(sorted(path.name for path in (root / "one").iterdir()), sorted([first.name, checksum.name]))
             with tarfile.open(first, "r:gz") as opened:
-                self.assertEqual(opened.getnames(), [f"metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu-debug/bin/{name}.debug"
-                                                     for name in ("metacodes", "metacodes-runner")])
+                self.assertEqual(opened.getnames(), ["metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu-debug/bin/metacodes.debug"])
                 member = opened.getmembers()[0]
                 self.assertEqual(member.mode, 0o644)
                 self.assertEqual((member.uid, member.gid, member.uname, member.gname, member.mtime), (0, 0, "", "", 0))
@@ -723,30 +711,12 @@ class ArchiveTests(unittest.TestCase):
             with tarfile.open(cli, "r:gz") as opened:
                 self.assertFalse(any(name.endswith(".debug") for name in opened.getnames()))
 
-    def test_symbols_archive_requires_both_debug_files(self) -> None:
-        for name in ("metacodes", "metacodes-runner"):
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                bundle, debug_file = _symbols_fixture(root)
-                debug_file.with_name(f"{name}.debug").unlink()
-                with self.assertRaises(OSError):
-                    write_symbols_archive(bundle, debug_file, root / "out", None)
-
-    def test_symbols_archive_checks_runner_crc(self) -> None:
+    def test_symbols_archive_requires_debug_file(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             bundle, debug_file = _symbols_fixture(root)
-            runner = debug_file.with_name("metacodes-runner.debug")
-            runner.write_bytes(runner.read_bytes() + b"changed")
-            with self.assertRaisesRegex(ValueError, "CRC-32"):
-                write_symbols_archive(bundle, debug_file, root / "out", None)
-
-    def test_symbols_archive_rejects_cli_symbols_for_runner(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            bundle, debug_file = _symbols_fixture(root)
-            debug_file.with_name("metacodes-runner.debug").write_bytes(debug_file.read_bytes())
-            with self.assertRaisesRegex(ValueError, "build ID mismatch: bin/metacodes-runner"):
+            debug_file.unlink()
+            with self.assertRaises(OSError):
                 write_symbols_archive(bundle, debug_file, root / "out", None)
 
     def test_symbols_archive_refuses_a_debug_file_the_executable_does_not_name(self) -> None:
@@ -822,6 +792,38 @@ class ArchiveTests(unittest.TestCase):
                 for member in opened.getmembers():
                     self.assertEqual((member.uid, member.gid, member.uname, member.gname, member.mtime), (0, 0, "", "", 0))
 
+    def test_cli_tar_xz_beside_the_tar_gz_holds_the_same_members_reproducibly(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for target_os, target in (("linux", "x86_64-linux-gnu"), ("macos", "aarch64-macos")):
+                with self.subTest(target=target):
+                    bundle = _cli_fixture(root / target, target_os, target, "0.2.0-dev+0123456789ab", "pre")
+                    gz, gz_sidecar = write_archive(bundle, root / target / "one", "cli", None)
+                    xz = gz.with_name(f"metacodes-0.2.0-dev+0123456789ab-{target}.tar.xz")
+                    xz_sidecar = xz.with_name(xz.name + ".sha256")
+                    self.assertEqual(sorted(path.name for path in gz.parent.iterdir()), sorted([gz.name, gz_sidecar.name, xz.name, xz_sidecar.name]))
+                    self.assertEqual(xz_sidecar.read_text(encoding="ascii"), f"{sha256_file(xz)}  {xz.name}\n")
+                    self.assertEqual(xz.read_bytes()[:6], b"\xfd7zXZ\x00")
+                    write_archive(bundle, root / target / "two", "cli", None)
+                    self.assertEqual(xz.read_bytes(), (root / target / "two" / xz.name).read_bytes())
+
+                    def members(path: Path, mode: str) -> list:
+                        with tarfile.open(path, mode) as opened:
+                            return [(member.name, member.type, member.mode, member.uid, member.mtime,
+                                     opened.extractfile(member).read() if member.isfile() else None) for member in opened.getmembers()]
+
+                    self.assertEqual(members(gz, "r:gz"), members(xz, "r:xz"))
+                    self.assertEqual(write_archive(bundle, root / target / "one", "cli", None), (gz, gz_sidecar))
+                    xz.write_bytes(b"other bytes")
+                    with self.assertRaisesRegex(FileExistsError, "different bytes"):
+                        write_archive(bundle, root / target / "one", "cli", None)
+            windows = _cli_fixture(root / "windows", "windows", "x86_64-windows-gnu", "0.2.0-dev+0123456789ab", "pre")
+            archive, sidecar = write_archive(windows, root / "windows" / "out", "cli", None)
+            self.assertEqual(sorted(path.name for path in archive.parent.iterdir()), sorted([archive.name, sidecar.name]))
+            sdk = _sdk_fixture(root / "sdk", "linux", "x86_64-linux-gnu")
+            archive, sidecar = write_archive(sdk, root / "sdk" / "out", "agentcore", None)
+            self.assertEqual(sorted(path.name for path in archive.parent.iterdir()), sorted([archive.name, sidecar.name]))
+
     def test_stable_cli_requires_clean_tree_and_head_tag(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -881,7 +883,6 @@ def main() -> int:
     parser.add_argument("output_dir", nargs="?", type=Path)
     parser.add_argument("--kind", choices=KINDS + ("symbols",), default="cli")
     parser.add_argument("--debug-file", type=Path, help="--kind symbols: the unit's split symbol file (metacodes.debug)")
-    parser.add_argument("--runner-debug-file", type=Path, help="--kind symbols: metacodes-runner.debug")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1], help="repository the channel gate asks git about")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -892,13 +893,11 @@ def main() -> int:
         parser.error("bundle_root and output_dir are required")
     if (args.kind == "symbols") != (args.debug_file is not None):
         parser.error("--debug-file goes with --kind symbols, and only with it")
-    if args.runner_debug_file is not None and args.kind != "symbols":
-        parser.error("--runner-debug-file goes with --kind symbols only")
     try:
         bundle = load_bundle(args.bundle_root.resolve(), "cli" if args.kind == "symbols" else args.kind)
         git_facts = collect_git_facts(args.repo_root, bundle.version if args.kind == "agentcore" and bundle.channel == "stable" else None)
         if args.kind == "symbols":
-            archive, checksum = write_symbols_archive(args.bundle_root.resolve(), args.debug_file.resolve(), args.output_dir.resolve(), git_facts, args.runner_debug_file)
+            archive, checksum = write_symbols_archive(args.bundle_root.resolve(), args.debug_file.resolve(), args.output_dir.resolve(), git_facts)
         else:
             archive, checksum = write_archive(args.bundle_root.resolve(), args.output_dir.resolve(), args.kind, git_facts)
     except (FileExistsError, OSError, ValueError) as error:
@@ -906,6 +905,10 @@ def main() -> int:
         return 1
     print(archive)
     print(checksum)
+    if args.kind == "cli" and archive.name.endswith(".tar.gz"):
+        xz = archive.with_name(archive.name[: -len(".tar.gz")] + ".tar.xz")
+        print(xz)
+        print(xz.with_name(f"{xz.name}.sha256"))
     return 0
 
 

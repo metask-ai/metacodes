@@ -29,6 +29,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Debug, Clone)]
 pub enum Step {
     Text(String),
+    Usage(u64, String),
     Tool(String, Value),
     Tools(Vec<(String, Value)>),
     Json(String),
@@ -37,6 +38,7 @@ pub enum Step {
     Status(u16, String),
     StatusWith(u16, String, String),
     Cut(String),
+    Thinking(String, String),
     After(std::time::Duration, Box<Step>),
 }
 
@@ -145,6 +147,9 @@ fn serve(
         };
         match step {
             Step::After(..) => {}
+            Step::Usage(input, text) => {
+                write_sse(&mut writer, &usage_text_events(index, input, &text));
+            }
             Step::Text(text) => {
                 if is_chat_completions {
                     write_sse(&mut writer, &openai_text_events(index, &text));
@@ -196,6 +201,9 @@ fn serve(
                 let _ = writer.write_all(head.as_bytes());
                 let _ = writer.write_all(body.as_bytes());
                 let _ = writer.flush();
+            }
+            Step::Thinking(thinking, text) => {
+                write_sse(&mut writer, &thinking_events(index, &thinking, &text))
             }
             Step::Cut(text) => {
                 let mut events = vec![start(index)];
@@ -270,12 +278,16 @@ fn sse(events: &[(&str, Value)]) -> String {
 }
 
 fn start(index: usize) -> (&'static str, Value) {
+    start_with(index, 11)
+}
+
+fn start_with(index: usize, input_tokens: u64) -> (&'static str, Value) {
     (
         "message_start",
         json!({"type": "message_start", "message": {
             "id": format!("msg_{index}"), "type": "message", "role": "assistant",
             "model": "mock-model", "content": [], "stop_reason": null,
-            "stop_sequence": null, "usage": {"input_tokens": 11, "output_tokens": 1}}}),
+            "stop_sequence": null, "usage": {"input_tokens": input_tokens, "output_tokens": 1}}}),
     )
 }
 
@@ -302,6 +314,17 @@ fn finish(stop_reason: &str) -> Vec<(&'static str, Value)> {
     ]
 }
 
+fn usage_text_events(index: usize, input_tokens: u64, text: &str) -> String {
+    let mut events = vec![start_with(index, input_tokens)];
+    events.extend(text_block(text));
+    events.push((
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": 0}),
+    ));
+    events.extend(finish("end_turn"));
+    sse(&events)
+}
+
 fn text_events(index: usize, text: &str) -> String {
     let mut events = vec![start(index)];
     events.extend(text_block(text));
@@ -309,6 +332,42 @@ fn text_events(index: usize, text: &str) -> String {
         "content_block_stop",
         json!({"type": "content_block_stop", "index": 0}),
     ));
+    events.extend(finish("end_turn"));
+    sse(&events)
+}
+
+fn thinking_events(index: usize, thinking: &str, text: &str) -> String {
+    let mut events = vec![
+        start(index),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": thinking}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "c2lnbmVk"}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": text}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 1}),
+        ),
+    ];
     events.extend(finish("end_turn"));
     sse(&events)
 }
@@ -411,6 +470,13 @@ pub fn channel_sink() -> (KernelSink, Inbox) {
 }
 
 impl Inbox {
+    pub fn drain(&mut self) -> &[KernelMsg] {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.seen.push(msg);
+        }
+        &self.seen
+    }
+
     pub fn wait_for<F: Fn(&KernelMsg) -> bool>(&mut self, pred: F) -> KernelMsg {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -506,6 +572,28 @@ fn process_root() -> &'static ProcessRoot {
         }
         ProcessRoot { _dir: dir, state }
     })
+}
+
+pub fn skip_below_abi_revision(revision: u32) -> bool {
+    let linked = metacodes_tui::kernel::real::ABI_REVISION;
+    if linked < revision {
+        eprintln!(
+            "skipped: the linked kernel has ABI revision {linked}, this test needs {revision}"
+        );
+        return true;
+    }
+    false
+}
+
+pub fn skip_below_kernel_version(min: (u32, u32, u32), needs: &str) -> bool {
+    let version = metacodes_tui::kernel::real::BUNDLE_VERSION;
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let parts: Vec<u32> = core.split('.').filter_map(|s| s.parse().ok()).collect();
+    if matches!(parts.as_slice(), [maj, minor, patch] if (*maj, *minor, *patch) >= min) {
+        return false;
+    }
+    eprintln!("skipped: AgentCore {version} predates {needs}");
+    true
 }
 
 pub fn sandbox() -> Sandbox {

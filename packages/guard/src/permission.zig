@@ -21,6 +21,24 @@ pub const PermissionResult = decision_mod.Decision;
 pub const ImportedPermissionDecision = decision_mod.ImportedDecision;
 pub const ImportedPermissionSource = decision_mod.ImportedSource;
 pub const PermissionDecisionOverride = decision_mod.DecisionOverride;
+pub const DecisionContext = decision_mod.Context;
+pub const effectiveMode = decision_mod.effectiveMode;
+
+threadlocal var active_publishes_policy_decision: ?bool = null;
+threadlocal var active_decision_context: ?*const DecisionContext = null;
+
+/// Returns whether the active `checkPermission` / `checkPermissionClassified`
+/// call on the current thread belongs to a loop that publishes `policy_decision`
+/// events to the Session's Run stream, or null outside a check.
+pub fn currentPublishesPolicyDecision() ?bool {
+    return active_publishes_policy_decision;
+}
+
+/// Returns the decision context active on the current thread inside
+/// `checkPermission` / `checkPermissionClassified`, or null outside a check.
+pub fn currentDecisionContext() ?*const DecisionContext {
+    return active_decision_context;
+}
 pub const ToolCategory = category_mod.ToolCategory;
 pub const RiskLevel = category_mod.RiskLevel;
 pub const getToolCategory = category_mod.getToolCategory;
@@ -73,6 +91,11 @@ pub const PermissionContext = struct {
     /// at each decision; see permission/lent.zig for the locking rule.
     /// `scopedDerive` copies it, so a member's scoped copies follow too.
     inherited: ?*LentPermissions = null,
+    /// When true, `checkPermissionClassified` keeps `match_ctx.additional_dirs`
+    /// as configured on this context instead of replacing it with
+    /// `inherited.additional_dirs` (for isolated teamwork seats and auditors
+    /// derived from a borrower Session).
+    isolate_additional_dirs: bool = false,
     /// Where an "allow always" answer is remembered beyond `session_rules`.
     /// The default keeps it in the Session: an embedding Host owns its
     /// permission store and imports rules through
@@ -84,6 +107,13 @@ pub const PermissionContext = struct {
     /// it null so their existing Permission behavior is unchanged.
     decision_override: ?PermissionDecisionOverride = null,
     tool_call_id: ?[]const u8 = null,
+    /// Whether decisions on this context will be followed by an authoritative
+    /// `policy_decision` event on the Session's Run EventSink. True only for
+    /// root Run (`agent_depth == 0`) and projected fork Skills
+    /// (`event_projection != .legacy`); false for legacy subagents
+    /// (`agent_depth > 0`), speculative prefetch, and internal tool sub-checks
+    /// (e.g. `apply_patch`).
+    publishes_policy_decision: bool = false,
     /// UI 请求 runner(权限框经它让前端渲染)。重构前是 prompt.zig 的 g_ui_runner 全局
     /// (多 Session 会串台 + 指向已失效 TuiBackend 的 UAF)。现挂 per-session ctx。
     /// null = 无 runner → ask 退回文字 prompt。见 UiRequester。
@@ -161,6 +191,8 @@ pub const PermissionContext = struct {
     pub fn scopedDerive(self: *const PermissionContext, mode_override: ?types.PermissionMode) PermissionContext {
         var derived = self.*;
         derived.event_sink = null; // scoped 拷贝绝不 emit 到 session sink
+        derived.publishes_policy_decision = false;
+        derived.tool_call_id = null;
         if (mode_override) |m| derived.mode = std.atomic.Value(types.PermissionMode).init(m);
         return derived;
     }
@@ -194,7 +226,9 @@ pub fn checkPermissionClassified(
     if (lender) |lent| {
         lent.mutex.lock();
         settings = lent.borrowedSettings();
-        mctx.additional_dirs = lent.additional_dirs;
+        if (!ctx.isolate_additional_dirs) {
+            mctx.additional_dirs = lent.additional_dirs;
+        }
     }
     defer if (lender) |lent| lent.mutex.unlock();
     const d_ctx = decision_mod.Context{
@@ -213,6 +247,12 @@ pub fn checkPermissionClassified(
         .memdir_allocator = ctx.allocator,
         .path_check_allocator = ctx.allocator,
     };
+    const previous_publishes = active_publishes_policy_decision;
+    active_publishes_policy_decision = ctx.publishes_policy_decision;
+    defer active_publishes_policy_decision = previous_publishes;
+    const previous_decision = active_decision_context;
+    active_decision_context = &d_ctx;
+    defer active_decision_context = previous_decision;
     return decision_mod.checkClassified(&d_ctx, tool_name, args, category);
 }
 
@@ -407,7 +447,7 @@ test "modeAllowed: disableBypassPermissionsMode / disableAutoMode, aliases, no s
     ctx.settings = &bypass_off;
     try std.testing.expect(!ctx.modeAllowed(.bypass_permissions));
     try std.testing.expect(!ctx.modeAllowed(.bypass)); // historical alias of the same mode
-    try std.testing.expect(ctx.modeAllowed(.auto));
+    try std.testing.expect(!ctx.modeAllowed(.auto));
     try std.testing.expect(ctx.modeAllowed(.default));
     try std.testing.expect(ctx.modeAllowed(.prompt));
     try std.testing.expect(ctx.modeAllowed(.accept_edits));

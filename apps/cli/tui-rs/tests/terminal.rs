@@ -3,6 +3,7 @@ mod common;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use common::Driver;
@@ -251,7 +252,10 @@ fn ssh_sessions_name_the_host_in_file_links_and_skip_the_native_clipboard() {
     let local = env_of(&[("SSH_TTY", "")]);
     assert!(!local.ssh);
     assert_eq!(local.link_host(), None);
-    assert_eq!(local.copies_natively(), cfg!(target_os = "macos"));
+    assert_eq!(
+        local.copies_natively(),
+        cfg!(target_os = "macos") || cfg!(windows)
+    );
     assert_eq!(
         metacodes_tui::text::markdown::file_url_on(Some("box"), "/srv/a b.rs").as_deref(),
         Some("file://box/srv/a%20b.rs")
@@ -298,6 +302,19 @@ fn probe_answers_are_taken_out_and_typed_keys_kept() {
 fn startup_typing_becomes_text_and_the_settle_wait_follows_the_round_trip() {
     assert_eq!(probe::startup_text(b"ab\rcd\x7fe\x1b[A\tz"), "ab\nce\tz");
     assert_eq!(probe::startup_text("中文\r\n".as_bytes()), "中文\n");
+    assert_eq!(probe::startup_text(b"first\x1b\rsecond"), "first\nsecond");
+    assert_eq!(probe::startup_text(b"first\x1b\r\nsecond"), "first\nsecond");
+    assert_eq!(probe::startup_text(b"first\x1b\nsecond"), "first\nsecond");
+    assert_eq!(
+        probe::startup_text(b"hello \x1b[31\nworld"),
+        "hello [31\nworld"
+    );
+    assert_eq!(
+        probe::startup_text("hi \x1b[31中文\n后面".as_bytes()),
+        "hi [31中文\n后面"
+    );
+    assert_eq!(probe::startup_text(b"up\x1bOAok"), "upok");
+    assert_eq!(probe::startup_text(b"end \x1bO"), "end O");
     assert_eq!(probe::settle_for(None), Duration::from_millis(50));
     assert_eq!(
         probe::settle_for(Some(Duration::from_millis(10))),
@@ -311,6 +328,18 @@ fn startup_typing_becomes_text_and_the_settle_wait_follows_the_round_trip() {
         probe::settle_for(Some(Duration::from_secs(2))),
         Duration::from_millis(500)
     );
+}
+
+#[cfg(unix)]
+fn exit_status_programs() -> (PathBuf, PathBuf) {
+    ("/usr/bin/true".into(), "/usr/bin/false".into())
+}
+
+#[cfg(windows)]
+fn exit_status_programs() -> (PathBuf, PathBuf) {
+    let system =
+        PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32");
+    (system.join("whoami.exe"), system.join("findstr.exe"))
 }
 
 #[test]
@@ -358,8 +387,9 @@ fn copy_sends_osc52_and_the_notice_says_where_it_went() {
         CopyNotice::TmuxDropped.text(),
         "! tmux did not pass it on: set-clipboard on"
     );
-    assert!(clipboard::pipe_to(Path::new("/usr/bin/true"), "x"));
-    assert!(!clipboard::pipe_to(Path::new("/usr/bin/false"), "x"));
+    let (succeeds, fails) = exit_status_programs();
+    assert!(clipboard::pipe_to(&succeeds, "x"));
+    assert!(!clipboard::pipe_to(&fails, "x"));
     assert!(!clipboard::pipe_to(Path::new("/no/such/pbcopy"), "x"));
     let mut out = Vec::new();
     let notice = clipboard::copy("hi", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
@@ -373,6 +403,51 @@ fn copy_sends_osc52_and_the_notice_says_where_it_went() {
     let notice = clipboard::copy("", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
     assert_eq!(out, b"\x1b]52;c;\x07");
     assert_eq!(notice, None);
+}
+
+#[test]
+fn a_native_copy_that_succeeds_sends_no_osc52_and_a_failed_one_falls_back_to_it() {
+    let two = NonZeroUsize::new(2).unwrap();
+    let mut asked = None;
+    let mut out = Vec::new();
+    let notice = clipboard::copy_with(
+        "hi",
+        Some(|text: &str| {
+            asked = Some(text.to_string());
+            true
+        }),
+        TmuxClipboard::Drops,
+        &mut out,
+    );
+    assert_eq!(asked.as_deref(), Some("hi"));
+    assert_eq!(String::from_utf8_lossy(&out), "");
+    assert_eq!(notice, Some(CopyNotice::SystemClipboard { chars: two }));
+    assert_eq!(notice.unwrap().text(), "✓ Copied 2 chars");
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_with(
+        "hi",
+        Some(|_: &str| false),
+        TmuxClipboard::Unknown,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_with("hi", Some(|_: &str| false), TmuxClipboard::Drops, &mut out);
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TmuxDropped));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_with(
+        "hi",
+        None::<fn(&str) -> bool>,
+        TmuxClipboard::Unknown,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
 }
 
 #[test]
@@ -632,6 +707,7 @@ fn selection_and_soft_wrap_joints_follow_the_moved_box() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_z_suspends_in_both_phases() {
     let dir = tempfile::tempdir().unwrap();
@@ -1395,11 +1471,13 @@ fn incoming_transcript_stream_and_modal_open_clear_kept_selection() {
                 namespace: String::new(),
                 name: "Bash".into(),
                 binding: String::new(),
+                server: None,
             },
             policy_generation: 1,
             arguments_json: r#"{"command":"ls"}"#.into(),
             responses: vec![PermissionChoice::AllowOnce, PermissionChoice::DenyOnce],
             candidate: None,
+            reason: None,
         }),
     ))));
     assert!(d.state.dialog.is_some());
@@ -1414,4 +1492,154 @@ fn incoming_transcript_stream_and_modal_open_clear_kept_selection() {
     d.event(Event::SessionCleared(Ok(())));
     assert!(d.state.selection.is_none());
     assert_reversed_matches(&drawn(&d), None);
+}
+
+#[test]
+fn linux_desktops_list_their_clipboard_programs_in_order() {
+    use metacodes_tui::term::env::WL_COPY;
+    use metacodes_tui::term::env::XCLIP;
+    use metacodes_tui::term::env::XSEL;
+    let both = env_of(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]);
+    assert_eq!(both.clipboard_programs(), vec![WL_COPY, XCLIP, XSEL]);
+    assert_eq!(
+        env_of(&[("WAYLAND_DISPLAY", "wayland-0")]).clipboard_programs(),
+        vec![WL_COPY]
+    );
+    assert_eq!(
+        env_of(&[("DISPLAY", ":0")]).clipboard_programs(),
+        vec![XCLIP, XSEL]
+    );
+    assert!(
+        env_of(&[("DISPLAY", ""), ("WAYLAND_DISPLAY", "")])
+            .clipboard_programs()
+            .is_empty()
+    );
+    assert!(env_of(&[]).clipboard_programs().is_empty());
+    assert!(
+        env_of(&[("DISPLAY", ":0"), ("SSH_CONNECTION", "1 2 3 4")])
+            .clipboard_programs()
+            .is_empty()
+    );
+    let mut windows = both.clone();
+    windows.windows = true;
+    assert!(windows.clipboard_programs().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn osc52_goes_out_first_and_the_first_clipboard_program_that_works_wins() {
+    let two = NonZeroUsize::new(2).unwrap();
+    let mut out = Vec::new();
+    let notice = clipboard::copy_then_programs(
+        "hi",
+        &[&["/usr/bin/false"], &["/no/such/xclip"], &["/usr/bin/true"]],
+        TmuxClipboard::Drops,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::SystemClipboard { chars: two }));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_then_programs(
+        "hi",
+        &[&["/usr/bin/false"], &[]],
+        TmuxClipboard::Unknown,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_then_programs("hi", &[], TmuxClipboard::Drops, &mut out);
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TmuxDropped));
+
+    let mut out = Vec::new();
+    let notice =
+        clipboard::copy_then_programs("", &[&["/usr/bin/true"]], TmuxClipboard::Unknown, &mut out);
+    assert_eq!(out, b"\x1b]52;c;\x07");
+    assert_eq!(notice, None);
+}
+
+#[test]
+fn ctrl_backspace_is_a_plain_backspace_only_where_the_terminal_erases_with_bs() {
+    use metacodes_tui::term::input::BS;
+    use metacodes_tui::term::input::Erase;
+    use metacodes_tui::term::input::erase_key;
+    let ctrl = KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL);
+    let ctrl_alt = KeyEvent::new(
+        KeyCode::Backspace,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    let plain = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+    let alt = KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT);
+    for bs_erases in [Erase::Known(BS), Erase::Unknown] {
+        assert_eq!(erase_key(ctrl, bs_erases), plain, "{bs_erases:?}");
+        assert_eq!(erase_key(ctrl_alt, bs_erases), alt, "{bs_erases:?}");
+    }
+    let released = KeyEvent::new_with_kind(
+        KeyCode::Backspace,
+        KeyModifiers::CONTROL,
+        KeyEventKind::Release,
+    );
+    assert_eq!(
+        erase_key(released, Erase::Known(BS)).kind,
+        KeyEventKind::Release
+    );
+    for keeps in [Erase::Known(0x7f), Erase::Known(0x15), Erase::NoTermios] {
+        assert_eq!(erase_key(ctrl, keeps), ctrl, "{keeps:?}");
+        assert_eq!(erase_key(ctrl_alt, keeps), ctrl_alt, "{keeps:?}");
+    }
+    for other in [
+        KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
+        plain,
+        alt,
+        KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+    ] {
+        for erase in [
+            Erase::Known(BS),
+            Erase::Known(0x7f),
+            Erase::Unknown,
+            Erase::NoTermios,
+        ] {
+            assert_eq!(erase_key(other, erase), other);
+        }
+    }
+}
+
+#[test]
+fn the_erase_character_comes_from_stdin_then_the_controlling_terminal() {
+    use metacodes_tui::term::input::BS;
+    use metacodes_tui::term::input::Erase;
+    assert_eq!(
+        Erase::from_tty(Some(0x7f), || panic!("stdin was enough")),
+        Erase::Known(0x7f)
+    );
+    assert_eq!(Erase::from_tty(None, || Some(BS)), Erase::Known(BS));
+    assert_eq!(Erase::from_tty(None, || None), Erase::Unknown);
+}
+
+#[test]
+fn the_rescue_bytes_give_the_title_back_only_when_titles_are_on() {
+    let restore = metacodes_tui::term::title::RESTORE;
+    for (mouse, kitty) in [(false, false), (true, true)] {
+        let with = metacodes_tui::term::undo::rescue_bytes(mouse, kitty, true);
+        let without = metacodes_tui::term::undo::rescue_bytes(mouse, kitty, false);
+        let modes = metacodes_tui::term::undo::sequence(mouse, kitty);
+        assert_eq!(with, format!("{modes}{restore}"));
+        assert_eq!(without, modes);
+    }
+    assert!(metacodes_tui::term::undo::rescue_bytes(true, true, true).len() <= 128);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unknown_erase_character_on_unix_reads_bs_as_a_plain_backspace() {
+    use metacodes_tui::term::input::Erase;
+    use metacodes_tui::term::input::erase_key;
+    let ctrl = KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL);
+    assert_eq!(
+        erase_key(ctrl, Erase::from_tty(None, || None)),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+    );
 }

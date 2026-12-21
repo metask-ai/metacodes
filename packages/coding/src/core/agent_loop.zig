@@ -1349,6 +1349,35 @@ fn adoptRunInputs(
     }
 }
 
+fn invalidToolCallIdJson(id_len: usize, allocator: std.mem.Allocator) ![]u8 {
+    if (id_len == 0) {
+        return tool_error.errorToJson(
+            "InvalidToolCallId",
+            "InvalidToolCallId: the tool_call_id is empty; send the call again with a non-empty id of at most {d} bytes",
+            .{tools_common.MAX_TOOL_CALL_ID_BYTES},
+            allocator,
+        );
+    }
+    return tool_error.errorToJson(
+        "InvalidToolCallId",
+        "InvalidToolCallId: the tool_call_id is {d} bytes, exceeding the maximum of {d} bytes; send the call again with a shorter id",
+        .{ id_len, tools_common.MAX_TOOL_CALL_ID_BYTES },
+        allocator,
+    );
+}
+
+fn admitToolCallId(requested: msg.ToolUse, allocator: std.mem.Allocator) !?tool_exec_mod.Slot {
+    if (tools_common.validToolCallId(requested.id)) return null;
+    return .{
+        .decision = .denied,
+        .name = requested.name,
+        .id = requested.id,
+        .input = requested.input,
+        .content = try invalidToolCallIdJson(requested.id.len, allocator),
+        .is_error = true,
+    };
+}
+
 const ArgsAdmission = union(enum) {
     /// Canonical arguments, owned by the admitted slot.
     admitted: []u8,
@@ -1400,9 +1429,16 @@ fn unansweredPromptJson(cause: permission_mod.PromptUnanswered, tool: []const u8
     };
 }
 
-fn legacyToolCategory(registry: ?*const @import("../tools/dynamic.zig").DynRegistry, canonical_name: []const u8) ?permission_mod.ToolCategory {
+fn legacyToolCategory(
+    registry: ?*const @import("../tools/dynamic.zig").DynRegistry,
+    host_run: ?tools_mod.HostRunIdentity,
+    canonical_name: []const u8,
+) ?permission_mod.ToolCategory {
     if (registry) |dynamic| {
         if (dynamic.category(canonical_name)) |category| return category;
+    }
+    if (host_run) |host| {
+        if (host.hostMeta(canonical_name)) |meta| return meta.category;
     }
     return tools_mod.builtinCategory(canonical_name);
 }
@@ -1412,8 +1448,8 @@ test "CLI permission classification uses builtin metadata after dynamic lookup" 
     defer registry.deinit();
     for (tools_mod.registry) |entry| {
         if (!entry.registered()) continue;
-        try std.testing.expectEqual(entry.category, legacyToolCategory(null, entry.name).?);
-        try std.testing.expectEqual(entry.category, legacyToolCategory(&registry, entry.name).?);
+        try std.testing.expectEqual(entry.category, legacyToolCategory(null, null, entry.name).?);
+        try std.testing.expectEqual(entry.category, legacyToolCategory(&registry, null, entry.name).?);
         inline for (@typeInfo(types.PermissionMode).@"enum".fields) |field| {
             const pc = permission_mod.PermissionContext{
                 .allocator = std.testing.allocator,
@@ -1421,24 +1457,24 @@ test "CLI permission classification uses builtin metadata after dynamic lookup" 
             };
             try std.testing.expectEqual(
                 permission_mod.checkPermissionClassified(&pc, entry.name, "{}", null),
-                permission_mod.checkPermissionClassified(&pc, entry.name, "{}", legacyToolCategory(&registry, entry.name)),
+                permission_mod.checkPermissionClassified(&pc, entry.name, "{}", legacyToolCategory(&registry, null, entry.name)),
             );
         }
     }
-    try std.testing.expectEqual(@as(?permission_mod.ToolCategory, null), legacyToolCategory(&registry, "UnknownTool"));
+    try std.testing.expectEqual(@as(?permission_mod.ToolCategory, null), legacyToolCategory(&registry, null, "UnknownTool"));
     const Probe = struct {
         fn execute(ctx: *const tools_mod.ToolContext, _: []const u8, _: ?*anyopaque) anyerror![]u8 {
             return ctx.allocator.dupe(u8, "{}");
         }
     };
     try registry.register("Write", "unclassified dynamic tool", &.{}, Probe.execute, null, false);
-    try std.testing.expectEqual(permission_mod.ToolCategory.write, legacyToolCategory(&registry, "Write").?);
+    try std.testing.expectEqual(permission_mod.ToolCategory.write, legacyToolCategory(&registry, null, "Write").?);
     try registry.registerBorrowedDefinition(.{
         .name = "Read",
         .description = "dynamic override",
         .input_schema = .{ .type = "object" },
     }, Probe.execute, null, .execute);
-    try std.testing.expectEqual(permission_mod.ToolCategory.execute, legacyToolCategory(&registry, "Read").?);
+    try std.testing.expectEqual(permission_mod.ToolCategory.execute, legacyToolCategory(&registry, null, "Read").?);
 }
 
 /// 一次用户请求的完整 agent 运行：发送当前 conversation 到 API，
@@ -1463,6 +1499,7 @@ const ToolAdmission = struct {
     verifier_leads: bool,
 
     fn admit(self: *const ToolAdmission, requested: msg.ToolUse, allocator: std.mem.Allocator) !tool_exec_mod.Slot {
+        if (try admitToolCallId(requested, allocator)) |rejected| return rejected;
         const tu = if (@import("../tools/call_tool.zig").resolve(requested)) |resolution| switch (resolution) {
             .call => |call| call,
             .invalid => |reason| return .{
@@ -1485,6 +1522,7 @@ const ToolAdmission = struct {
         var pc_nohooks = permission_ctx.scopedDerive(null);
         pc_nohooks.hooks = null;
         pc_nohooks.tool_call_id = tu.id;
+        pc_nohooks.publishes_policy_decision = self.depth == 0 or opts.event_projection != .legacy;
         const tool_exec = tool_exec_mod;
         // 权限侧真名(review round 2 / R2-3):hook 匹配、分类、规则与 ask 记忆都必须
         // 看**将被执行的名字**。dispatcher 宇宙 exact-name 不修;遗留分支用与 executeOne
@@ -1580,8 +1618,16 @@ const ToolAdmission = struct {
                     },
                 }
             }
-            if (pre.decision == .block) {
+            if (pre.decision() == .block) {
                 log.warnId("permission", rid, "PreToolUse hook blocked tool={s}", .{tu.name});
+                switch (pre.outcome) {
+                    .lost => |lost| {
+                        const notice = try std.fmt.allocPrint(allocator, "{f}", .{lost});
+                        defer allocator.free(notice);
+                        backend.emitEvent(sess, .{ .notification = .{ .message = notice } });
+                    },
+                    .proceed, .block => {},
+                }
                 backend.emitEvent(sess, .{ .policy_decision = .{
                     .trace_id = trace_id,
                     .depth = depth,
@@ -1606,7 +1652,7 @@ const ToolAdmission = struct {
         const classified = if (opts.tool_dispatcher != null)
             offered_category orelse .execute
         else
-            legacyToolCategory(opts.dyn_registry, canonical_name);
+            legacyToolCategory(opts.dyn_registry, opts.host_run, canonical_name);
         var perm_result: permission_mod.PermissionResult = if (not_offered)
             .deny
         else
@@ -3865,8 +3911,9 @@ const TurnDriver = struct {
                         } else false;
                         // A call the confirm gate marks must wait for its prompt;
                         // started here it would run before the user answered.
-                        const needs_confirm = if (permission_ctx.confirm_gate) |gate| gate.requires(tu.id, tu.name) else false;
-                        if (prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
+                        const id_valid = tools_common.validToolCallId(tu.id);
+                        const needs_confirm = id_valid and if (permission_ctx.confirm_gate) |gate| gate.requires(tu.id, tu.name) else false;
+                        if (id_valid and prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
                             prefetch_ctx.isPrefetchSafe(tu.name))
                         prefetch: {
                             // The same argument admission as the authoritative path
@@ -4825,6 +4872,12 @@ const TurnDriver = struct {
                 else => continue,
             };
             total_tool_calls += 1;
+            if (try admitToolCallId(tu, allocator)) |rejected| {
+                var denied = rejected;
+                errdefer denied.deinit(allocator);
+                try slots.append(allocator, denied);
+                continue;
+            }
             if (required_first_pending) {
                 const route = required_first_route.?;
                 const exact_required_call = dialect_mod.matchesRequiredFirst(

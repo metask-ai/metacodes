@@ -225,7 +225,7 @@ pub const State = struct {
 
         const bytes = try encodeLine(self.allocator, self.current.?);
         defer self.allocator.free(bytes);
-        const fd = pfs.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        const fd = @import("metacodes-base").util.fs.openFreshTemp(tmp_z.ptr, 0o600);
         if (fd < 0) return error.OpenFailed;
         const n = pfs.write(fd, bytes);
         pfs.close(fd); // **rename 前必须关**:Windows MoveFileEx 遇源文件仍打开会共享冲突失败(POSIX 容忍)。
@@ -740,4 +740,29 @@ fn ensureTestDir(path: []const u8) !void {
     if (pfs.mkdir(@ptrCast(&buf), 0o700) != 0) {
         if (!pfs.lastErrnoIs(.EXIST)) return error.MkdirFailed;
     }
+}
+
+test "persisting a goal never writes through a link planted at its temporary path" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "victim", .data = "keep me" });
+    const victim = try std.fs.path.join(a, &.{ dir, "victim" });
+    defer a.free(victim);
+    try tmp.dir.symLink(std.testing.io, victim, "goal.json.tmp", .{});
+
+    var st = State.init(a);
+    defer st.deinit();
+    try st.setNew("linked", null);
+    try st.persistToDir(dir);
+
+    var read_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("keep me", try tmp.dir.readFile(std.testing.io, "victim", &read_buf));
+    var loaded = State.init(a);
+    defer loaded.deinit();
+    try loaded.loadFromDir(dir);
+    try std.testing.expectEqualStrings("linked", loaded.current.?.objective);
 }

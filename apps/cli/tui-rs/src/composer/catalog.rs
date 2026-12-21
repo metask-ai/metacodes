@@ -1,54 +1,6 @@
 use super::complete::Args;
 use super::complete::SlashCmd;
 
-pub const MODE_ARGS: &[SlashCmd] = &[
-    SlashCmd {
-        name: "/mode default",
-        desc: "Ask before edits and commands",
-        hint: "",
-        args: Args::None,
-        hidden: false,
-        arg_of: "/mode",
-        needs_preview: 0,
-    },
-    SlashCmd {
-        name: "/mode acceptEdits",
-        desc: "Accept edits in the working directories without asking",
-        hint: "",
-        args: Args::None,
-        hidden: false,
-        arg_of: "/mode",
-        needs_preview: 0,
-    },
-    SlashCmd {
-        name: "/mode auto",
-        desc: "Run without asking; deny/ask rules and protected paths still apply",
-        hint: "",
-        args: Args::None,
-        hidden: false,
-        arg_of: "/mode",
-        needs_preview: 0,
-    },
-    SlashCmd {
-        name: "/mode dontAsk",
-        desc: "Deny anything not pre-approved by permissions.allow",
-        hint: "",
-        args: Args::None,
-        hidden: false,
-        arg_of: "/mode",
-        needs_preview: 0,
-    },
-    SlashCmd {
-        name: "/mode bypassPermissions",
-        desc: "Run without asking; deny/ask rules and credential guards still apply",
-        hint: "",
-        args: Args::None,
-        hidden: false,
-        arg_of: "/mode",
-        needs_preview: 0,
-    },
-];
-
 pub const TABLE: &[SlashCmd] = &[
     SlashCmd {
         name: "/add-dir",
@@ -100,24 +52,6 @@ pub const TABLE: &[SlashCmd] = &[
         desc: "Free up context by dropping the oldest messages",
         hint: "",
         args: Args::None,
-        hidden: false,
-        arg_of: "",
-        needs_preview: 0,
-    },
-    SlashCmd {
-        name: "/cost",
-        desc: "Show token usage and cost",
-        hint: "",
-        args: Args::None,
-        hidden: false,
-        arg_of: "",
-        needs_preview: 0,
-    },
-    SlashCmd {
-        name: "/edit",
-        desc: "Edit one of your messages and rerun from it",
-        hint: "<n> <text>",
-        args: Args::Required,
         hidden: false,
         arg_of: "",
         needs_preview: 0,
@@ -186,15 +120,6 @@ pub const TABLE: &[SlashCmd] = &[
         needs_preview: 0,
     },
     SlashCmd {
-        name: "/kg",
-        desc: "Knowledge graph: status, plan, sync",
-        hint: "",
-        args: Args::Optional,
-        hidden: false,
-        arg_of: "",
-        needs_preview: 0,
-    },
-    SlashCmd {
         name: "/login",
         desc: "Sign in to Metask, or to a provider: /login <provider>",
         hint: "",
@@ -232,7 +157,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/mode",
-        desc: "Show or set the permission mode: /mode [name]",
+        desc: "Show or set the permission mode; /mode and a space lists the five modes",
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -314,15 +239,6 @@ pub const TABLE: &[SlashCmd] = &[
     SlashCmd {
         name: "/terminal-setup",
         desc: "Make Shift+Enter insert a newline in this terminal",
-        hint: "",
-        args: Args::Optional,
-        hidden: false,
-        arg_of: "",
-        needs_preview: 0,
-    },
-    SlashCmd {
-        name: "/theme",
-        desc: "Show or switch the color theme",
         hint: "",
         args: Args::Optional,
         hidden: false,

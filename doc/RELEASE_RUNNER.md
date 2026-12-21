@@ -101,7 +101,13 @@ the installed `bin/metacodes-tui --version`: the job fails unless it exits 0
 and prints `metacodes <version>`, the manifest's release version without its
 `+<commit12>` build metadata. An interactive start hands over to that
 executable, so one that cannot start (a missing library, say) would fail every
-interactive session on the platform (#1239). On macOS and Linux,
+interactive session on the platform (#1239). The job then starts it once more
+in a pseudo terminal (ConPTY on Windows) with a fake kernel script and
+`TTY_SKIP_MODEL=1`, waits for the first frame (the banner with that version
+and an empty input box), types `exit` and requires exit code 0
+(`apps/cli/tui-rs/scripts/first-frame.sh <installed metacodes-tui>`, which runs
+the crate's `installed_first_frame` test against that file and fails unless
+the test ran). On macOS and Linux,
 `scripts/install.sh` then installs the job's own archives as a published
 release, from a loopback mirror that holds only that unit, so it must pick the
 archive by the host's target. The
@@ -117,15 +123,12 @@ A Linux unit ships both executables stripped and their debug symbols as a separa
 release asset, `metacodes-<version>-<target-id>-debug.tar.gz`.
 
 **How they are built.** `release.yml`'s Linux units, and the `release` leg of
-`ci.yml` on Linux, build with `-Drelease-symbols=true`. Each release executable
+`ci.yml` on Linux, build with `-Drelease-symbols=true`. The release executable
 is linked once, with DWARF and a GNU build ID. Then binutils splits it:
 `objcopy --only-keep-debug` writes `metacodes.debug`, and `objcopy --strip-all
 --add-gnu-debuglink=metacodes.debug` writes the `bin/metacodes` the unit ships.
 Zig 0.16's own `objcopy --extract-to` reports "unimplemented" for this
 executable.
-
-The same build function splits `metacodes-runner` into its stripped executable
-and `metacodes-runner.debug`.
 
 `packages/runner/src/startup.zig` keeps stack tracing off in every ReleaseSmall build. Without
 that, DWARF would link in about 100 KB of unwinding code; with it, a stripped
@@ -137,10 +140,10 @@ the debug link's CRC-32 prove it.
 
 **What the asset holds.** `release:archive` writes it beside the unit's
 archive. Under `metacodes-<version>-<target-id>-debug/bin/`, it holds
-`metacodes.debug` and `metacodes-runner.debug`.
+`metacodes.debug`.
 
 **How it is checked.** `scripts/release_archive.py --kind symbols` refuses to
-write it unless each executable names its own symbol file: the same
+write it unless the executable names its symbol file: the same
 build ID, and a `.gnu_debuglink` whose name and CRC-32 match. Two runs produce
 the same bytes, and the reproducibility step compares the symbols archive with
 the unit's archive.

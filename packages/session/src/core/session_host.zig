@@ -144,6 +144,8 @@ const idempotency_ledger = @import("metacodes-coding").core.idempotency_ledger;
 const permission_settings = @import("metacodes-guard").permission.settings;
 const model_tiers = @import("metacodes-ai").api.model_tiers;
 const model_availability = @import("metacodes-ai").api.model_availability;
+const provider_factory = @import("metacodes-ai").api.provider_factory;
+const AuthScheme = @import("metacodes-ai").provider.credential.AuthScheme;
 const model_name = @import("metacodes-base").api.model_name;
 const permission_mode = @import("metacodes-guard").permission.mode;
 const util_time = @import("metacodes-base").util.time;
@@ -398,7 +400,8 @@ pub const Command = union(enum) {
 /// committed `/model` selection the same way (`App.bindCommittedSelection`):
 /// `binding` comes from the binding's transport, protocol, scheme, dialect,
 /// endpoint, secret and request model id, the rest from its identity.
-/// A refused route (`AgentSession.RouteMutationError`) changes nothing and
+/// A refused route (`AgentSession.RouteMutationError`, or `invalid_base_url`
+/// for a `base_url` at another protocol's endpoint) changes nothing and
 /// journals no `config_changed`. Members a lead opens afterwards inherit it
 /// (`TeammateSpawn.lead_route`).
 pub const Route = struct {
@@ -675,6 +678,7 @@ pub const InheritLead = struct {
             config.dialect = route.dialect.rebind(route.model, spawn.lead_model);
             config.api_key = route.api_key;
             config.base_url = route.base_url;
+            config.web_search = route.web_search;
         }
         config.permission_mode = spawn.lead_permission_mode;
         config.reasoning_effort = if (spawn.effort) |name|
@@ -852,6 +856,7 @@ pub const SessionHost = struct {
         if (self.options.ui_request_expiry == .re_announce and (self.options.ui_request_timeout_ms orelse 1) == 0) return error.InvalidUiRequestTimeout;
         if (spec.config.ui_requester != null or spec.config.run_ui_requester != null) return error.UiRequesterNotAllowed;
         if (spec.mode == .@"resume" and spec.id == null) return error.IdRequiredForResume;
+        if (spec.config.base_url) |url| if (provider_factory.protocolMismatch(spec.config.provider_kind, spec.config.openai_protocol, url) != null) return error.InvalidBaseUrl;
         if (spec.submission_template) |template| try typed_submission.checkTemplate(template);
         if (spec.id) |id| {
             self.mutex.lock();
@@ -1836,7 +1841,7 @@ pub const HostedSession = struct {
         switch (work.item) {
             // The copy `copyCommand` made in the arena: erased, not just freed.
             .command => |cmd| switch (cmd) {
-                .set_route => |route| secure.zero(@constCast(route.binding.api_key)),
+                .set_route => |route| eraseRoute(route.binding),
                 else => {},
             },
             else => {},
@@ -2079,6 +2084,18 @@ pub const HostedSession = struct {
 
     fn applyCommand(self: *HostedSession, cmd: Command) void {
         self.session.awaitProviderCancelsDrained();
+        switch (cmd) {
+            .set_route => |route| if (provider_factory.protocolMismatch(route.binding.provider_kind, route.binding.openai_protocol, route.binding.base_url orelse "")) |mismatch| {
+                self.emitHost(.{ .command_result = .{
+                    .command = @tagName(cmd),
+                    .ok = false,
+                    .error_name = "invalid_base_url",
+                    .message = mismatch.message("provider_kind and openai_protocol"),
+                } });
+                return;
+            },
+            else => {},
+        }
         // A change a `config_changed` line can say is journaled as one before
         // the `command_result`, as the bundled daemon's config sink journals
         // `/model`, `/mode`, `/effort` and `/add-dir` (#445). The mode goes
@@ -3189,7 +3206,7 @@ const HeldRoute = struct {
 
     fn deinit(self: *HeldRoute) void {
         // Allocated by `copyRoute`, so writable.
-        secure.zero(@constCast(self.route.api_key));
+        eraseRoute(self.route);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -3201,7 +3218,18 @@ fn copyRoute(a: std.mem.Allocator, route: agent_session.Route) error{OutOfMemory
     copy.api_key = try a.dupe(u8, route.api_key);
     copy.model = try a.dupe(u8, route.model);
     copy.base_url = if (route.base_url) |url| try a.dupe(u8, url) else null;
-    copy.auth_scheme = if (route.auth_scheme) |scheme| switch (scheme) {
+    copy.auth_scheme = try copyAuthScheme(a, route.auth_scheme);
+    copy.web_search = if (route.web_search) |backend| .{
+        .base_url = try a.dupe(u8, backend.base_url),
+        .model = if (backend.model) |name| try a.dupe(u8, name) else null,
+        .api_key = if (backend.api_key) |key| try a.dupe(u8, key) else null,
+        .auth_scheme = try copyAuthScheme(a, backend.auth_scheme),
+    } else null;
+    return copy;
+}
+
+fn copyAuthScheme(a: std.mem.Allocator, scheme: ?AuthScheme) error{OutOfMemory}!?AuthScheme {
+    return switch (scheme orelse return null) {
         .bearer => .bearer,
         .api_key_header => |name| .{ .api_key_header = try a.dupe(u8, name) },
         .signed_adapter => |name| .{ .signed_adapter = try a.dupe(u8, name) },
@@ -3209,8 +3237,12 @@ fn copyRoute(a: std.mem.Allocator, route: agent_session.Route) error{OutOfMemory
             .name = try a.dupe(u8, custom.name),
             .value_prefix = try a.dupe(u8, custom.value_prefix),
         } },
-    } else null;
-    return copy;
+    };
+}
+
+fn eraseRoute(route: agent_session.Route) void {
+    secure.zero(@constCast(route.api_key));
+    if (route.web_search) |backend| if (backend.api_key) |key| secure.zero(@constCast(key));
 }
 
 fn copyCommand(a: std.mem.Allocator, cmd: Command) error{OutOfMemory}!Command {

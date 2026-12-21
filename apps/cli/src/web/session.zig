@@ -1,4 +1,4 @@
-//! Web 会话驱动 —— `metacodes --web [port]` 的主循环。
+//! Web 会话驱动 —— `metacodes serve` 每个 session 的主循环(daemon/app_driver.zig 调 drive)。
 //!
 //! 角色对照:repl/loop.zig 的 web 等价物,但**只做编排不做表达**:
 //!   等 inbox 消息(POST /message 入队)→ startAbiSubmission(应用该消息的 model/
@@ -9,8 +9,8 @@
 //! 生成期入队的消息天然排队(inbox 是 SubmissionQueue,线程安全),本轮结束逐条续跑——
 //! 对齐 TUI 的 commandQueue 语义,但不需要 watcher 线程:HTTP 线程就是输入线程。
 //!
-//! 退出:空闲期收到 AbortSignal(终端 Ctrl+C / SIGINT)→ 优雅收尾(close journal →
-//! SSE 连接收到 session_closed → stop server)。生成期的 abort 只中断当前 run(对齐 TUI)。
+//! 退出:宿主置 stop flag → drive 返回,宿主收尾(close journal → SSE 连接收到
+//! session_closed → stop server)。生成期的 user_interrupt 只中断当前 run(对齐 TUI)。
 
 const std = @import("std");
 const session_inputs = @import("metacodes-base").app.session_inputs;
@@ -328,6 +328,12 @@ fn journalShellResult(wb: *WebBackend, web_alloc: std.mem.Allocator, command: []
     defer msg_buf.deinit(web_alloc);
     msg_buf.appendSlice(web_alloc, "$ ") catch return;
     msg_buf.appendSlice(web_alloc, command) catch return;
+    if (std.mem.startsWith(u8, result, "Output hidden:")) {
+        msg_buf.appendSlice(web_alloc, "\n") catch return;
+        msg_buf.appendSlice(web_alloc, result) catch return;
+        wb.journalHost(.{ .command_result = .{ .command = "shell", .ok = true, .message = msg_buf.items } });
+        return;
+    }
     inline for (.{ "stdout", "stderr" }) |stream| {
         // parity-correct 提取 + 一次解码(util/json 单源;旧 extractJsonArg 的闭引号
         // 扫描对结尾反斜杠的内容会误判边界)。
@@ -618,6 +624,16 @@ pub const WebAbi = struct {
         log.warn("skill", "the session keeps its earlier Skills: the changed ones were not bound ({s})", .{if (reason.len > 0) reason.text() else "refused"});
     }
 
+    fn invocableSkill(self: *WebAbi, name: []const u8) bool {
+        self.followSkills();
+        const update = self.updates.poll_skills(self.updates.ctx, true) orelse return false;
+        const kernel = kernel_runtime.started() orelse return false;
+        const catalog = session_open.resolveSkills(update.skills, self.gpa, kernel, self.session.workspace_root, update.home) catch return false;
+        defer catalog.destroy(self.gpa);
+        const skill = catalog.find(name) orelse return false;
+        return skill.user_invocable;
+    }
+
     fn follow(self: *WebAbi) abi_session.Error!void {
         const routing = self.updates.refresh_route(self.updates.ctx);
         if (routing.refresh_error) |err| log.warn("web", "the provider credential was not refreshed ({s}); continuing with the current one", .{@errorName(err)});
@@ -798,7 +814,15 @@ pub fn startAbiSubmission(abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allo
 
 pub fn execAbiCommand(abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, cmd: []const u8, batch: *CommandBatch) void {
     const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
-    const intent = session_service_mod.service_intent.parse(trimmed);
+    const service_intent = session_service_mod.service_intent;
+    if (service_intent.unregistered(trimmed)) |line| switch (line) {
+        .text => return queuePrompt(wb, web_alloc, trimmed, batch, "prompt", "queued for run"),
+        .name => |name| if (!abi.invocableSkill(name)) {
+            var note_buffer: [256]u8 = undefined;
+            return queuePrompt(wb, web_alloc, trimmed, batch, name, service_intent.unregisteredNote(&note_buffer, name));
+        },
+    };
+    const intent = service_intent.parse(trimmed);
     switch (intent) {
         .shell => |command| if (command.len > 0) {
             batch.appendInputs(abi.session, web_alloc) catch |err| {
@@ -818,21 +842,7 @@ pub fn execAbiCommand(abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocato
             journalShellResult(wb, web_alloc, command, parsed.value.result);
             return;
         },
-        .prompt => {
-            const input = web_alloc.dupe(u8, trimmed) catch {
-                wb.journalHost(.{ .command_result = .{ .command = "prompt", .ok = false, .error_name = "OutOfMemory" } });
-                return;
-            };
-            batch.inputs.append(web_alloc, input) catch {
-                web_alloc.free(input);
-                wb.journalHost(.{ .command_result = .{ .command = "prompt", .ok = false, .error_name = "OutOfMemory" } });
-                return;
-            };
-            batch.run_planned = true;
-            batch.addEcho(web_alloc, trimmed, null);
-            wb.journalHost(.{ .command_result = .{ .command = "prompt", .ok = true, .message = "queued for run" } });
-            return;
-        },
+        .prompt => return queuePrompt(wb, web_alloc, trimmed, batch, "prompt", "queued for run"),
         .command => |command| {
             if (std.mem.eql(u8, command.verb, "mode")) {
                 const svc = &abi.service;
@@ -905,6 +915,21 @@ pub fn execAbiCommand(abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocato
     }
     execConfigCommand(&abi.service, web_alloc, wb, trimmed, intent);
     abi.follow() catch |err| log.err("web", "the ABI session did not follow {s}: {s}: {s}", .{ trimmed, @errorName(err), abi.session.lastRefusal() });
+}
+
+fn queuePrompt(wb: *WebBackend, web_alloc: std.mem.Allocator, text: []const u8, batch: *CommandBatch, command: []const u8, message: []const u8) void {
+    const input = web_alloc.dupe(u8, text) catch {
+        wb.journalHost(.{ .command_result = .{ .command = command, .ok = false, .error_name = "OutOfMemory" } });
+        return;
+    };
+    batch.inputs.append(web_alloc, input) catch {
+        web_alloc.free(input);
+        wb.journalHost(.{ .command_result = .{ .command = command, .ok = false, .error_name = "OutOfMemory" } });
+        return;
+    };
+    batch.run_planned = true;
+    batch.addEcho(web_alloc, text, null);
+    wb.journalHost(.{ .command_result = .{ .command = command, .ok = true, .message = message } });
 }
 
 fn nonEmpty(text: []const u8) ?[]const u8 {
@@ -1098,26 +1123,14 @@ fn runAbiInput(session: *abi_session.Session, abort: *const AbortSignal, run_id:
     };
 }
 
-pub const DriverMode = union(enum) {
-    web,
-    daemon: *const std.atomic.Value(bool),
-
-    fn stopRequested(self: DriverMode) bool {
-        return switch (self) {
-            .web => false,
-            .daemon => |flag| flag.load(.seq_cst),
-        };
-    }
-};
-
-pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode: DriverMode) u8 {
+pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, stop_flag: *const std.atomic.Value(bool)) u8 {
     const state = &binding.state;
     const wb = state.wb;
     const abi = state.abi;
     const signal = abi.abort;
-    const module = @tagName(mode);
+    const module = "daemon";
     var exit_code: u8 = 0;
-    while (!mode.stopRequested()) {
+    while (!stop_flag.load(.seq_cst)) {
         abi.pollEvents() catch |err| {
             log.err(module, "ABI idle events failed: {s}: {s}", .{ @errorName(err), abi.session.lastRefusal() });
             return 1;
@@ -1126,12 +1139,12 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
         defer batch.deinit(allocator);
         while (state.inbox.popCommand()) |command| {
             defer allocator.free(command);
-            if (mode.stopRequested()) return exit_code;
+            if (stop_flag.load(.seq_cst)) return exit_code;
             state.generating.store(true, .release);
             defer state.generating.store(false, .release);
             execAbiCommand(abi, wb, allocator, command, &batch);
         }
-        if (mode.stopRequested()) break;
+        if (stop_flag.load(.seq_cst)) break;
         if (signal.isAborted() and signal.reason() == .user_interrupt) signal.reset();
 
         var submission: ?Submission = null;
@@ -1140,10 +1153,6 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
             if (!startAbiPlannedRun(abi, wb, allocator, &batch)) continue;
         } else {
             submission = state.inbox.popFront() orelse abi.takeLeadSubmission(allocator) orelse {
-                if (mode == .web and signal.isAborted()) {
-                    if (signal.reason() == .user_ctrl_c) break;
-                    signal.reset();
-                }
                 time.sleepMs(50);
                 continue;
             };
@@ -1175,13 +1184,7 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
         const failure = abi.session.lastModelError(arena.allocator());
         wb.endRun(.{ .stop_reason = @tagName(stop), .model_error = failure });
         abi.startTeammates();
-        if (stop == .aborted) switch (mode) {
-            .web => {
-                if (signal.reason() == .user_ctrl_c) break;
-                signal.reset();
-            },
-            .daemon => if (signal.reason() == .user_interrupt and !mode.stopRequested()) signal.reset(),
-        };
+        if (stop == .aborted and signal.reason() == .user_interrupt and !stop_flag.load(.seq_cst)) signal.reset();
     }
     return exit_code;
 }
@@ -1345,37 +1348,6 @@ pub const SessionBinding = struct {
         };
     }
 };
-
-/// 跑 web 会话直到退出(空闲期 SIGINT)。返回进程退出码。`surface` = bind 地址/端口、
-/// token、/health 版本(main 解析 flag+env,#251-#253)。
-pub fn run(product: session_host.Session, surface: server_mod.Surface) !u8 {
-    const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
-    // web 侧资源统一 c_allocator:emit/journal/HTTP 连接线程并发分配,必须线程安全,
-    // 不依赖调用方传入的 allocator 是否线程安全。生命周期 = 本函数,deinit 成对。
-    const web_alloc = std.heap.c_allocator;
-
-    var binding = SessionBinding{ .product = product };
-    var generating = std.atomic.Value(bool).init(false);
-    const resources = try abi_host.OwnedBackend.create(web_alloc);
-    try binding.open(web_alloc, kernel, resources, &generating);
-    defer binding.deinit();
-
-    const journal = binding.state.journal;
-    journalSessionLifecycle(journal, web_alloc, .{ .created = binding.abi.session_id });
-    const srv = try binding.startServer(web_alloc, surface);
-    // 关停顺序契约(见 WebServer.stop doc):先 close journal 唤醒 SSE,再 stop。
-    defer srv.stop();
-    defer journal.close();
-    // U5 B2:closed 在 journal.close() **之前** emit(LIFO:此 defer 后注册→先运行)——
-    // SSE 客户端在 session_closed 传输帧前先收到 journal 里的 lifecycle.closed 事件。
-    defer journalSessionLifecycle(journal, web_alloc, .{ .closed = binding.abi.session_id });
-
-    srv.announce("metacodes web UI");
-
-    const exit_code = drive(&binding, web_alloc, .web);
-    std.debug.print("\nweb session closed.\n", .{});
-    return exit_code;
-}
 
 /// Ends the Run in progress as failed (it never returned): `run_done` names the
 /// error in `error_name`, with no `stop_reason`, as SessionHost writes it.

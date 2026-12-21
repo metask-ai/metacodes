@@ -5,8 +5,10 @@ Implements the fail-closed checks of the release review (#47 §5.4). The static
 checks run anywhere, for any target:
 
   1. manifest self-consistency — the document matches release/manifest.schema.json,
-     every listed file exists as a regular file with the listed SHA-256, and the
-     prefix holds nothing the manifest does not name (symlinks are refused);
+     every listed file exists as a regular file with the listed SHA-256, the
+     prefix holds nothing the manifest does not name (symlinks are refused),
+     and ELF/Mach-O `bin/metacodes` matches `manifest.build.strip` (PE and
+     non-ELF/Mach-O files are skipped);
   7. licences — every component's license_path exists and is non-empty, and the
      third-party notices name every runtime asset.
 
@@ -15,7 +17,7 @@ working directory outside the prefix (check 5: nothing may depend on a
 repository-relative path) and with `RG_BIN` / `METACODES_KG_BIN` removed:
 
   2. `bin/metacodes --version --json` agrees with the manifest field by field,
-     and `bin/metacodes-runner --version --json` prints the same bytes;
+     and `bin/metacodes runner --version --json` prints the same bytes;
   3. `vendor/tinykg/tinykg version` names the declared version and a fresh store
      reports the declared storage format and store schema;
   4. `bin/metacodes doctor --json --strict` exits 0 and resolves every runtime
@@ -38,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -47,6 +50,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = PROJECT_ROOT / "release" / "manifest.schema.json"
 sys.path.insert(0, str(PROJECT_ROOT))
 from scripts.stage_tinykg_binary import _parse_store_info  # noqa: E402
+from scripts.verify_install_prefix import check_build_strip as _check_build_strip_findings  # noqa: E402
 
 
 class BundleError(Exception):
@@ -185,7 +189,7 @@ def check_licenses(prefix: Path, manifest: dict) -> None:
         if component["role"] != "runtime_asset":
             continue
         # A component is named either by its manifest name or by its file
-        # (`tinykgd`, `metacodes-formal-kernel`), as a person reads the notices.
+        # (`tinykgd`, `metacodes-lean-kernel`), as a person reads the notices.
         stem = Path(component["path"]).name.lower()
         if stem.endswith(".exe"):
             stem = stem[: -len(".exe")]
@@ -212,6 +216,9 @@ NEUTRALIZED_ENV = (
     "RG_BIN",
     "METACODES_KG_BIN",
     "METACODES_KGD_BIN",
+    "METACODES_LEAN_KERNEL_PATH",
+    "METACODES_LEAN_KERNEL_SHA256",
+    "METACODES_LEAN_KERNEL_TIMEOUT_MS",
     "METACODES_FORMAL_KERNEL_PATH",
     "METACODES_FORMAL_KERNEL_SHA256",
     "METACODES_FORMAL_KERNEL_TIMEOUT_MS",
@@ -254,15 +261,14 @@ def check_version_identity(prefix: Path, manifest: dict, cwd: Path) -> None:
             raise BundleError(f"--version --json contract.{key}={contract.get(key)!r}, manifest says {manifest['contract'][key]!r}")
     assets = {asset["name"]: asset for asset in identity.get("expected_runtime_assets") or []}
     for name in ("ripgrep", "tinykg"):
-        component = _component(manifest, name)
+        component = _component(manifest, "lean_kernel" if name in KERNEL_CHECKS else name)
         if assets.get(name, {}).get("sha256") != component["sha256"]:
             raise BundleError(f"--version --json expects {name} {assets.get(name, {}).get('sha256')!r}, manifest ships {component['sha256']}")
         if assets.get(name, {}).get("version") != component["version"]:
             raise BundleError(f"--version --json expects {name} {assets.get(name, {}).get('version')!r}, manifest ships {component['version']}")
-    runner = executable.with_name("metacodes-runner" + executable.suffix)
-    ran = _run([str(runner), "--version", "--json"], cwd)
+    ran = _run([str(executable), "runner", "--version", "--json"], cwd)
     if ran.returncode != 0 or ran.stdout != completed.stdout:
-        raise BundleError(f"{runner.name} --version --json exited {ran.returncode} and differs from {executable.name}'s: {ran.stdout[:200]!r}")
+        raise BundleError(f"{executable.name} runner --version --json exited {ran.returncode} and differs from {executable.name}'s: {ran.stdout[:200]!r}")
 
 
 def check_tinykg(prefix: Path, manifest: dict, cwd: Path) -> None:
@@ -325,7 +331,7 @@ def evaluate_doctor_report(report: object, prefix: Path, manifest: dict) -> None
         check = checks.get(name)
         if check is None:
             raise BundleError(f"doctor reports no {name} check")
-        component = _component(manifest, name)
+        component = _component(manifest, "lean_kernel" if name in KERNEL_CHECKS else name)
         resolved = check.get("resolved_path")
         if not isinstance(resolved, str):
             raise BundleError(f"doctor did not resolve {name}; the bundle ships it at {component['path']}")
@@ -344,6 +350,12 @@ def evaluate_doctor_report(report: object, prefix: Path, manifest: dict) -> None
             raise BundleError(f"doctor does not accept the {name} staging receipt (provenance={check.get('provenance')!r}); the bundle ships one that must describe this binary")
 
 
+def check_build_strip(prefix: Path, manifest: dict) -> None:
+    findings = _check_build_strip_findings(prefix, manifest)
+    if findings:
+        raise BundleError("; ".join(findings))
+
+
 def verify(prefix: Path, native: bool) -> list[str]:
     """Every finding, in check order; an empty list is a verified bundle."""
     findings: list[str] = []
@@ -351,7 +363,7 @@ def verify(prefix: Path, native: bool) -> list[str]:
         manifest = load_manifest(prefix)
     except BundleError as exc:
         return [f"check 1 (manifest): {exc}"]
-    for label, check in (("check 1 (files)", check_files), ("check 7 (licences)", check_licenses)):
+    for label, check in (("check 1 (files)", check_files), ("check 1 (build.strip)", check_build_strip), ("check 7 (licences)", check_licenses)):
         try:
             check(prefix, manifest)
         except BundleError as exc:
@@ -385,7 +397,7 @@ KERNEL_LICENSE = "MIT AND Apache-2.0 AND (LGPL-3.0-or-later OR GPL-2.0-or-later)
 LEAN_RUNTIME_LICENSES = (
     "gmp-COPYING.LESSERv3", "gmp-COPYINGv2", "gmp-COPYINGv3", "lean4-LICENSE", "libuv-LICENSE", "libuv-LICENSE-extra",
 )
-NOTICES = b"ripgrep, BusyBox, TinyKG (tinykg CLI and tinykgd daemon), metacodes-formal-kernel and metacodes-project-kernel"
+NOTICES = b"ripgrep, BusyBox, TinyKG (tinykg CLI and tinykgd daemon), metacodes-lean-kernel"
 
 
 def _fixture(root: Path) -> dict:
@@ -393,14 +405,11 @@ def _fixture(root: Path) -> dict:
     contents = {
         "bin/metacodes": b"metacodes",
         "bin/metacodes-fs-helper": b"sandbox-helper",
-        "bin/metacodes-runner": b"metacodes-runner",
         "bin/rg": b"rg",
         "bin/busybox": b"busybox",
-        "libexec/metacodes/metacodes-formal-kernel": b"formal",
-        "libexec/metacodes/metacodes-formal-kernel.provenance.json": b"{}",
-        "libexec/metacodes/metacodes-formal-kernel.build-receipt.json": b"{}",
-        "libexec/metacodes/metacodes-project-kernel": b"project",
-        "libexec/metacodes/metacodes-project-kernel.provenance.json": b"{}",
+        "libexec/metacodes/metacodes-lean-kernel": b"lean-kernel",
+        "libexec/metacodes/metacodes-lean-kernel.provenance.json": b"{}",
+        "libexec/metacodes/metacodes-lean-kernel.build-receipt.json": b"{}",
         "vendor/tinykg/tinykg": b"tinykg",
         "vendor/tinykg/tinykg.provenance.json": b"{}",
         "vendor/tinykg/tinykgd": b"tinykgd",
@@ -443,17 +452,11 @@ def _fixture(root: Path) -> dict:
             dict(tinykg_common, role="runtime_asset", name="tinykgd", path="vendor/tinykg/tinykgd", sha256=digests["vendor/tinykg/tinykgd"],
                  provenance_path="vendor/tinykg/tinykgd.provenance.json", purpose="shared TinyKG store service"),
             {
-                "role": "runtime_asset", "name": "formal_kernel", "path": "libexec/metacodes/metacodes-formal-kernel",
-                "sha256": digests["libexec/metacodes/metacodes-formal-kernel"], "version": "metacodes-formal-kernel-v2",
+                "role": "runtime_asset", "name": "lean_kernel", "path": "libexec/metacodes/metacodes-lean-kernel",
+                "sha256": digests["libexec/metacodes/metacodes-lean-kernel"], "version": "metacodes-lean-kernel-artifact-v1",
                 "license": KERNEL_LICENSE, "license_path": "share/licenses/THIRD_PARTY_NOTICES.md",
-                "provenance_path": "libexec/metacodes/metacodes-formal-kernel.provenance.json",
-                "purpose": "Lean task-audit / memory-migration / artifact-verification checker",
-            },
-            {
-                "role": "runtime_asset", "name": "project_kernel", "path": "libexec/metacodes/metacodes-project-kernel",
-                "sha256": digests["libexec/metacodes/metacodes-project-kernel"], "version": "metacodes-project-harness-kernel-v3",
-                "license": KERNEL_LICENSE, "license_path": "share/licenses/THIRD_PARTY_NOTICES.md",
-                "provenance_path": "libexec/metacodes/metacodes-project-kernel.provenance.json", "purpose": "Lean project-rule gate",
+                "provenance_path": "libexec/metacodes/metacodes-lean-kernel.provenance.json",
+                "purpose": "Lean formal and project-harness governance kernel",
             },
             {
                 "role": "runtime_asset", "name": "busybox", "path": "bin/busybox", "sha256": digests["bin/busybox"], "version": "1.37.0",
@@ -467,8 +470,7 @@ def _fixture(root: Path) -> dict:
             "degraded_without": [
                 {"component": "tinykg", "effect": "KG memory/task degrade; agent loop unaffected"},
                 {"component": "tinykgd", "effect": "no shared KG service; sessions use the exclusive TinyKG CLI store"},
-                {"component": "formal_kernel", "effect": "formal task audit and governed memory migration fail closed"},
-                {"component": "project_kernel", "effect": "promoted project rules fail closed before dispatch"},
+                {"component": "lean_kernel", "effect": "formal task audit, governed memory migration, and promoted project rules fail closed"},
             ],
         },
         "files": [{"path": path, "sha256": digest} for path, digest in sorted(digests.items())],
@@ -499,7 +501,7 @@ def _doctor_report(root: Path, manifest: dict) -> dict:
     """The `doctor --json` document a healthy v2 bundle produces."""
     checks = []
     for name in RUNTIME_ASSET_CHECKS:
-        component = _component(manifest, name)
+        component = _component(manifest, "lean_kernel" if name in KERNEL_CHECKS else name)
         checks.append({
             "name": name, "resolved_path": str(root / component["path"]), "sha256": component["sha256"],
             "expected_sha256": component["sha256"], "match": True, "source": "adjacent",
@@ -571,8 +573,8 @@ def self_test() -> int:
         _write_manifest(root, manifest)
         _write(root, "share/licenses/THIRD_PARTY_NOTICES.md", b"ripgrep and TinyKG")
         _expect(verify(root, native=False), "third-party notices do not mention tinykgd")
-        _write(root, "share/licenses/THIRD_PARTY_NOTICES.md", b"ripgrep, TinyKG, tinykgd and metacodes-formal-kernel")
-        _expect(verify(root, native=False), "third-party notices do not mention project_kernel")
+        _write(root, "share/licenses/THIRD_PARTY_NOTICES.md", b"ripgrep, TinyKG and tinykgd")
+        _expect(verify(root, native=False), "third-party notices do not mention lean_kernel")
         _write(root, "share/licenses/THIRD_PARTY_NOTICES.md", NOTICES)
 
         # Check 4's judgement over the report shape doctor prints: every
@@ -584,7 +586,7 @@ def self_test() -> int:
         without_kernels["checks"] = [check for check in without_kernels["checks"] if check["name"] not in KERNEL_CHECKS]
         _expect_bundle_error(lambda: evaluate_doctor_report(without_kernels, root, manifest), "no formal_kernel check")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "project_kernel", resolved_path=None), root, manifest), "did not resolve project_kernel")
-        _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "project_kernel", resolved_path="/elsewhere/metacodes-project-kernel"), root, manifest), "outside the bundle")
+        _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "project_kernel", resolved_path="/elsewhere/metacodes-lean-kernel"), root, manifest), "outside the bundle")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "project_kernel", provenance=False), root, manifest), "rejects the project_kernel provenance sidecar")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "tinykgd", provenance=False), root, manifest), "does not accept the tinykgd staging receipt")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "tinykg", provenance=None), root, manifest), "does not accept the tinykg staging receipt")
@@ -592,6 +594,70 @@ def self_test() -> int:
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "tinykgd", expected_sha256=None), root, manifest), "the executable pins tinykgd None")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "tinykgd", source="env"), root, manifest), "expected the adjacent bundle copy")
         _expect_bundle_error(lambda: evaluate_doctor_report(_with(healthy, "tinykg", sha256="ab" * 32), root, manifest), "doctor sees tinykg digest")
+
+        def _elf(section_names: tuple[str, ...]) -> bytes:
+            names = [".shstrtab", *section_names]
+            table = b"\0"
+            offsets = []
+            for item in names:
+                offsets.append(len(table))
+                table += item.encode() + b"\0"
+            table += b"\0" * (-len(table) % 8)
+            section_offset = 64 + len(table)
+            header = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + struct.pack(
+                "<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, section_offset, 0, 64, 0, 0, 64, len(names) + 1, 1)
+            sections = b"\0" * 64 + struct.pack("<IIQQQQIIQQ", offsets[0], 3, 0, 0, 64, len(table), 0, 0, 1, 0)
+            for off in offsets[1:]:
+                sections += struct.pack("<IIQQQQIIQQ", off, 1, 0, 0, 0, 0, 0, 0, 1, 0)
+            return header + table + sections
+
+        def _macho(symbol_types: tuple[int, ...]) -> bytes:
+            symtab_offset = 32 + 24
+            symbols = b"".join(struct.pack("<IBBHQ", 1, kind, 1, 0, 0) for kind in symbol_types)
+            strings = b"\0_s\0"
+            header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+            command = struct.pack("<IIIIII", 2, 24, symtab_offset, len(symbol_types), symtab_offset + len(symbols), len(strings))
+            return header + command + symbols + strings
+
+        def _with_bins(entries: dict[str, bytes], strip_flag: bool) -> dict:
+            updated = json.loads(json.dumps(manifest))
+            updated["build"]["strip"] = strip_flag
+            for rel, data in entries.items():
+                digest = _write(root, rel, data)
+                for entry in updated["files"]:
+                    if entry["path"] == rel:
+                        entry["sha256"] = digest
+                for comp in updated["components"]:
+                    if comp["path"] == rel:
+                        comp["sha256"] = digest
+            _write_manifest(root, updated)
+            return updated
+
+        elf_stripped = _elf((".text", ".rodata"))
+        elf_unstripped_img = _elf((".text", ".symtab"))
+        macho_stripped = _macho((0x0F, 0x01, 0x3C))
+        macho_unstripped_img = _macho((0x0F, 0x24, 0x3C))
+
+        _with_bins({"bin/metacodes": elf_stripped}, True)
+        if verify(root, native=False):
+            raise SystemExit("self-test: stripped ELF with build.strip=true must verify")
+        _with_bins({"bin/metacodes": elf_unstripped_img}, True)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes: manifest says true, binary is unstripped")
+        _with_bins({"bin/metacodes": elf_unstripped_img}, False)
+        if verify(root, native=False):
+            raise SystemExit("self-test: unstripped ELF with build.strip=false must verify")
+        _with_bins({"bin/metacodes": elf_stripped}, False)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes: manifest says false, binary is stripped")
+        _with_bins({"bin/metacodes": macho_stripped}, True)
+        if verify(root, native=False):
+            raise SystemExit("self-test: Mach-O with N_OPT (0x3c) and build.strip=true must verify")
+        _with_bins({"bin/metacodes": macho_stripped}, False)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes: manifest says false, binary is stripped")
+        _with_bins({"bin/metacodes": macho_unstripped_img}, True)
+        _expect(verify(root, native=False), "build.strip mismatch for bin/metacodes: manifest says true, binary is unstripped")
+        _with_bins({"bin/metacodes": macho_unstripped_img}, False)
+        if verify(root, native=False):
+            raise SystemExit("self-test: Mach-O with STAB and build.strip=false must verify")
     print("verify_release_bundle: self-test ok")
     return 0
 

@@ -22,16 +22,13 @@ This documents-only prefix is a CI fixture, not a runnable release unit.
 metacodes-<version>-<target-id>/
 ├── bin/
 │   ├── metacodes[.exe]                 role=primary_executable
-│   ├── metacodes-fs-helper[.exe]       trusted native filesystem executor
+│   ├── metacodes-fs-helper             trusted native filesystem executor (Linux and macOS units only)
 │   ├── busybox[.exe]                   role=runtime_asset (fallback shell; Linux and Windows units only)
-│   ├── metacodes-runner[.exe]          headless runner (doc/HEADLESS_RUNNER.md)
 │   ├── metacodes-tui[.exe]             terminal interface in Rust (release workflow units, install.sh --dev with cargo)
 │   └── rg[.exe]                        role=runtime_asset (ripgrep, Glob/Grep)
 ├── libexec/metacodes/
-│   ├── metacodes-formal-kernel[.exe]   role=runtime_asset (formal_kernel)
-│   │   + .provenance.json, .build-receipt.json
-│   └── metacodes-project-kernel[.exe]  role=runtime_asset (project_kernel)
-│       + .provenance.json
+│   └── metacodes-lean-kernel[.exe]     role=runtime_asset (lean_kernel)
+│       + .provenance.json, .build-receipt.json
 ├── vendor/tinykg/
 │   ├── tinykg[.exe]                    role=runtime_asset (memory / task control plane)
 │   ├── tinykg.provenance.json          staging receipt (scripts/stage_tinykg_binary.py)
@@ -48,16 +45,15 @@ metacodes-<version>-<target-id>/
 │   └── THIRD_PARTY_NOTICES.md          rendered by scripts/gen_third_party_notices.py
 ├── share/doc/
 │   ├── README.md                       the repository README
-│   └── CHANGELOG-<version>.md          the repository CHANGELOG at this version
+│   └── CHANGELOG-<version>.md          this version's section of the repository CHANGELOG
 └── manifest.json                       release/manifest.schema.json; not listed in its own files[]
 ```
 
 | Path | Role | Where it comes from | Who checks it |
 |---|---|---|---|
 | `bin/metacodes[.exe]` | the product | `zig build` (the executable is always `ReleaseSmall`, see `build.zig`; `-Doptimize` only affects the test binaries) | `--version --json` must be a strict subset of the manifest (`release:verify`) |
-| `bin/metacodes-fs-helper[.exe]` | native sandbox executor | built from the same source revision with `zig build sandbox:helper` | required by the file whitelist and digest in `files[]`; native tool L2 tests exercise the real helper |
-| `bin/metacodes-runner[.exe]` | headless runner: print mode without the terminal UI ([HEADLESS_RUNNER.md](../doc/HEADLESS_RUNNER.md)) | `zig build`, from the same source revision and with the same build options as `bin/metacodes` | digest in `files[]`; `--version --json` prints the same bytes as `bin/metacodes` (`release:verify`) |
-| `bin/metacodes-tui[.exe]` + `share/licenses/metacodes-tui-NOTICES.md` | the terminal interface: `bin/metacodes` hands an interactive session to it, and `--zig-tui` or `METACODES_TUI=zig` keeps the built-in one | the release workflow builds `apps/cli/tui-rs` with `cargo build --release --locked --features kernel` against the AgentCore bundle of the same revision and passes it to `release:stage` with `-Dtui-bin` and `-Dtui-notices`, and `scripts/install.sh --dev` does the same through `apps/cli/tui-rs/scripts/release-build.sh` when `cargo` is on `PATH` and that build works; units built without them carry neither file | listed in `files[]` with its notices when present (`release/manifest_contract.zig`); `bin/metacodes` falls back to its built-in interface when the file is absent |
+| `bin/metacodes-fs-helper` | native sandbox executor, Linux and macOS units only (Windows has no sandbox backend) | built stripped from the same source revision with `zig build sandbox:helper` | required by the file whitelist and digest in `files[]`; `scripts/verify_install_prefix.py` names it `unstripped` when it carries ELF `.debug_*` or `.symtab` sections or Mach-O debugging symbols, and `unexpected` in a Windows prefix; native tool L2 tests exercise the real helper |
+| `bin/metacodes-tui[.exe]` + `share/licenses/metacodes-tui-NOTICES.md` | the terminal interface: `bin/metacodes` hands every interactive session to it | the release workflow builds `apps/cli/tui-rs` with `cargo build --release --locked --features kernel` against the AgentCore bundle of the same revision and passes it to `release:stage` with `-Dtui-bin` and `-Dtui-notices`, and `scripts/install.sh --dev` does the same through `apps/cli/tui-rs/scripts/release-build.sh` and stops when `cargo` is missing or that build fails; units built without them carry neither file | listed in `files[]` with its notices when present (`release/manifest_contract.zig`); `scripts/release_manifest.zig` refuses a stable release without it, and without it `bin/metacodes` refuses an interactive start with exit 2 (`-p`, `serve` and the subcommands still run) |
 | `bin/rg[.exe]` | runtime asset | `scripts/stage_ripgrep_binary.py` from `vendor/ripgrep/manifest.json` | digest in `files[]` and `components[]`; `doctor --strict` resolves it here under the release layout |
 | `bin/busybox[.exe]` | runtime asset (Linux and Windows units) | `scripts/stage_busybox_binary.py` from `vendor/busybox/manifest.json` | digest in `files[]` and `components[]` (`release/manifest_contract.zig` requires it exactly on Linux and Windows); the Bash tool's shell after Git Bash on Windows and when `/bin/sh` is missing on Linux, found only beside the physical executable |
 | `vendor/tinykg/tinykg[.exe]` | runtime asset | `scripts/stage_tinykg_binary.py` from `vendor/tinykg/manifest.json` | digest; `doctor --strict`; `tinykg version` equals `components[tinykg].version` (`release:verify`) |
@@ -112,7 +108,12 @@ missing `share/licenses/metacodes-LICENSE` is a warning rather than an error.
 `zig build release:archive` (after `release:verify`, or `release:check` for a
 cross target) writes `metacodes-<version>-<target-id>.tar.gz` (`.zip` on
 Windows) plus `<archive>.sha256` into `-Drelease-archive-dir` (default `dist/`,
-never inside the prefix). The archive holds exactly the manifest's files plus
+never inside the prefix). On macOS and Linux it also writes
+`metacodes-<version>-<target-id>.tar.xz` and its `.sha256`: the same tar,
+compressed with xz `-9e` (CRC64 check). `metacodes update` and `install.sh`
+take the `.tar.xz` when the release lists it and the machine can unpack it;
+installed versions before it, and machines without xz, read the `.tar.gz`,
+which every release keeps. The archive holds exactly the manifest's files plus
 `manifest.json` under a `metacodes-<version>-<target-id>/` root; members carry
 no owner, group, timestamp or host name, so two runs over the same prefix are
 byte-identical — CI compares them, and re-running `release:archive` into a
@@ -123,9 +124,8 @@ same (it never replaces an archive). `zig build release:sums` joins every
 
 On Linux, `-Drelease-symbols=true` also makes `release:archive` write
 `metacodes-<version>-<target-id>-debug.tar.gz`. That archive holds the
-executables' split debug symbols as `bin/metacodes.debug` and
-`bin/metacodes-runner.debug`, and it is refused
-unless each executable names its own symbol file by build ID and
+executable's split debug symbols as `bin/metacodes.debug`, and it is refused
+unless the executable names its symbol file by build ID and
 `.gnu_debuglink`. It sits beside the unit's archive and is never part of it;
 `doc/RELEASE_RUNNER.md`, "Debug symbols", covers how it is built and how to
 read a core dump with it.

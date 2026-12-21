@@ -15,6 +15,7 @@ const std = @import("std");
 const rng = @import("platform").rng;
 const process = @import("platform").process;
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const net = @import("platform").net;
 const sync = @import("platform").sync;
 const builtin = @import("builtin");
@@ -267,7 +268,7 @@ pub const StoredCredentials = struct {
 /// `METACODES_AUTH_FILE`, else `<state_root>/auth.json`. An empty state root
 /// (the host has none) is `error.NoHome`.
 pub fn authFilePath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
-    if (std.c.getenv(AUTH_FILE_ENV)) |p| return allocator.dupe(u8, std.mem.span(p));
+    if (try platform_paths.envOwned(allocator, AUTH_FILE_ENV)) |p| return p;
     if (state_root.len == 0) return error.NoHome;
     return std.fs.path.join(allocator, &.{ state_root, "auth.json" });
 }
@@ -499,7 +500,7 @@ pub fn saveToPath(allocator: std.mem.Allocator, path: []const u8, creds: StoredC
     defer secureFree(allocator, json);
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    const fd = fs_util.openPrivateWrite(path_z.ptr);
     if (fd < 0) return error.OpenFailed;
     defer _ = pfs.close(fd);
     _ = pfs.chmod(path_z.ptr, 0o600);
@@ -1193,7 +1194,7 @@ fn serializeStoredCredentials(allocator: std.mem.Allocator, creds: StoredCredent
 fn checkFilePrivate(path: []const u8) !void {
     const path_z = try std.heap.c_allocator.dupeZ(u8, path);
     defer std.heap.c_allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = fs_util.openPrivateRead(path_z.ptr);
     if (fd < 0) {
         if (pfs.lastErrnoIs(.NOENT)) return error.NotFound;
         return error.OpenFailed;
@@ -1340,7 +1341,7 @@ fn parseOAuthErrorCode(body: []const u8) ?[]u8 {
 fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = fs_util.openPrivateRead(path_z.ptr);
     if (fd < 0) return error.NotFound;
     defer _ = pfs.close(fd);
     var out = std.ArrayList(u8).empty;

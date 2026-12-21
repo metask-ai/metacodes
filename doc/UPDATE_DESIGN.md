@@ -18,8 +18,9 @@ Goals:
     it was installed from. A development install is replaced by that release;
     `scripts/install.sh --dev` brings the development build back. `--release-base`
     names another base for one run and records nothing (§3, §15).
-- The prefix, the state root, the launcher and the SDK, if one is installed,
-  all stay as they are.
+- The prefix, the state root and the launcher stay as they are. An installed
+  SDK is refreshed when the release carries one; when it carries none, the
+  SDK is removed unless something still uses it (step 8).
 - Nothing new is trusted, and no install logic is written a second time. A
   release is checked the way `install.sh` checks it, and a checkout is built
   by `install.sh --dev`. Both are installed by the same `metacodes install`
@@ -34,7 +35,7 @@ Non-goals:
 
 - **Automatic updates.** Nothing is installed unless the user runs `update`
   or picks it at the interactive notice (§13). Only the interactive TUI checks
-  for a newer release; `-p`, `serve`, `--web`, evaluation runs and
+  for a newer release; `-p`, `serve`, evaluation runs and
   provider-visible bytes stay as they are.
 - **Replacing the prefix in one transaction.** The installer copies file by
   file. Update makes up for this by converging (§8).
@@ -63,7 +64,7 @@ metacodes [--state-dir DIR] update [--check] [--version X.Y.Z]
 | `--release-base URL` | a releases base for this run only: `https://github.com/metask-ai/metacodes/releases` (the same `latest` and `download/<tag>/<asset>` layout), or CloudBase's `latest.txt` layout (§4.2 step 2, §14, §15). Nothing is recorded: the next update reads CloudBase again. `scripts/install.sh --release-base` downloads only from the releases-page layout |
 | `--pull` | refused (exit 2): a checkout is rebuilt by its own `sh <checkout>/scripts/install.sh --dev` (§4.3) |
 | `--allow-downgrade` | let `--version` name an older release than the one installed (a development install is replaced without it, §4.3) |
-| `--no-sdk` | do not refresh the AgentCore SDK even though the install has one; the installed SDK stays |
+| `--no-sdk` | do not refresh or remove the AgentCore SDK even though the install has one; the installed SDK stays |
 | `--ignore-running` | update while sessions run from this install (§6). Refused on Windows |
 | `--verbose` | show the details. A release update otherwise prints only `metacodes <from> → <to>`, then `metacodes <to> is updated.` and `run: <command>` (and sessions left running); with `--verbose` it also prints the release base it checks, each download and its digest check, the TinyKG service it stops and repins, the installer's own output and the path of the changelog. A development install is replaced by the release and the update says so, with how to go back (§4.3). Passed on as `--verbose` only to an installer whose `--help` names it |
 | `--json` | one result document on stdout: `{action, source, from, to, prefix, origin, sdk, checked_only, stopped_services[], running_sessions[], sessions[], services[], notes[]}`; a failure prints `{action: "refused", error}`. `stopped_services` and `running_sessions` are what a real run did: the service pids it stopped and the sessions it left running (`--ignore-running`); they are always empty under `--check`. `sessions` and `services` are what `--check` found: the session pids that would refuse the update and the service pids a real run would stop; they are always empty without `--check` |
@@ -165,7 +166,9 @@ member, `update_source`, and only a development install writes it:
    treats a lock older than 10 s as abandoned, and a development rebuild holds
    this one for minutes. Under the lock, remove `<prefix>/.update/run-*` left
    by runs that crashed, and (Windows) executables renamed aside by earlier
-   runs that have exited.
+   runs that have exited. A symbolic link or junction at `<prefix>/.update`
+   or at its `lock` stops the update with `UpdateDirLinked` before anything
+   is created or removed: the lock and the staging stay inside the install.
 3. **Measure the install.** It is `intact` when the record version equals
    the manifest version, every file the manifest lists is present with its
    digest, and so is every file of `sdk/agentcore/manifest.json` when that
@@ -241,12 +244,24 @@ member, `update_source`, and only a development install writes it:
 4. **Fetch `metacodes-<tag>-SHA256SUMS`** (at most 64 KiB) from the
    release's files (step 2). Parse it
    strictly: `<64 lowercase hex>  <name>` lines, no duplicate names. Select:
-   - the CLI asset `metacodes-<tag>-<target.id>.tar.gz` (`.zip` on Windows),
-     which is required;
+   - the CLI asset, which is required: `metacodes-<tag>-<target.id>.tar.xz`
+     when the sums list it (macOS and Linux releases from 0.18.3 on; Zig's
+     `std.compress.xz` unpacks it), else `metacodes-<tag>-<target.id>.tar.gz`
+     (`.zip` on Windows). The choice is made from the sums, before anything is
+     downloaded; a release keeps its `.tar.gz` for installed versions that
+     read only that one. Unpacking the `.tar.xz` peaks at about twice the
+     unpacked size in memory, because std's decoder reads a whole xz block
+     into memory (about 122 MiB for the 0.18.2 aarch64-macos unit), while
+     the `.tar.gz` is decoded as a stream in nearly constant memory. If the
+     units keep growing, give xz a size threshold or move it to a streaming
+     decoder;
    - the SDK asset, only if `<prefix>/sdk/agentcore/manifest.json` exists and
      `--no-sdk` is absent: exactly one `metask-agentcore-*-<target.id>.<ext>`
-     entry. If there is none, warn and keep the installed SDK (the installer
-     replaces the SDK only when it is given `--sdk`). More than one is
+     entry. If there is none, the release carries no SDK: say so under
+     `--verbose`, and pass `--no-sdk` in step 8 when the staged unit's
+     `install --help` names it, so the installer removes the installed SDK
+     unless something still uses it ([INSTALL_DESIGN.md](INSTALL_DESIGN.md)
+     §4 step 4). A unit that does not name it keeps the SDK. More than one is
      refused as ambiguous.
 5. **Download** each asset into the run's staging directory. Hash it with
    SHA-256 while it streams. Bytes and time are capped (§5). On a mismatch,
@@ -267,12 +282,18 @@ member, `update_source`, and only a development install writes it:
    at the destination. The SDK bundle is checked the same way against its
    own manifest.
 8. **Delegate** to the staged unit's installer:
-   `<unit>/bin/metacodes install --prefix <prefix> --upgrade [--sdk <bundle>]
+   `<unit>/bin/metacodes install --prefix <prefix> --upgrade [--sdk <bundle> | --no-sdk]
    [--release-base <base>] [--allow-downgrade] [--verbose]`, with stdin
    closed and the environment inherited. Its output is captured and shown
    only when it fails, because the update prints its own two lines;
    `--verbose` relays it as it runs. `--verbose` is passed only with
    update's `--verbose` and only when the unit's `install --help` names it.
+   - **The SDK is removed one update late.** The installed version runs the
+     update and builds this command line, so a version that predates
+     `--no-sdk` never passes it: the update to the first version that knows
+     the option keeps the SDK, and the update after it removes it. An
+     install that is replaced with `scripts/install.sh` or `install.ps1`
+     removes it at once.
    - **No `--state-dir` and no `--shared-state`:** the installer keeps the
      recorded root (`install.zig` `previousStateRoot`), including the
      relative `state` that `scripts/install.sh` and `install.ps1` would
@@ -330,7 +351,7 @@ Zig.
 The cost is a cross-version contract. Every future release must accept
 `install --prefix --upgrade --sdk --allow-downgrade --release-base
 --checkout` with today's meaning, and every future `install.sh` must accept
-`--dev --source --prefix --no-link --no-sdk --allow-downgrade`.
+`--dev --source --prefix --no-link --no-sdk --with-sdk --allow-downgrade`.
 `apps/cli/tests/component/update_test.zig` asserts the first list against
 `install --help`, and `scripts/tests/test_install_scripts.py` asserts the
 second. The installer documentation names the contract, so removing a flag
@@ -405,7 +426,7 @@ inode, but it reaches the runtime assets again by path:
 |---|---|---|
 | `bin/metacodes` | — | keeps running the old image |
 | formal kernel | hashed against the compiled pin on **every** invocation (`packages/guard/src/formal/runtime.zig:324`) | next formal check fails closed: `checker_hash_mismatch` |
-| project kernel | hashed on every invocation; an active rule bundle re-attests it **every turn** (`packages/coding/src/core/project_rule_bundle.zig:489`) | the next turn is refused: "The project rules refused to start this turn" (`apps/cli/src/repl/loop.zig:985`) |
+| project kernel | hashed on every invocation; an active rule bundle re-attests it **every turn** (`packages/coding/src/core/project_rule_bundle.zig:489`) | the next Run is refused before any provider request or tool action (`packages/session/src/core/agent_session.zig`, `RunControlOpening.refused`) |
 | tinykg CLI, rg | path resolved once, not hash-checked | silently runs the new binary |
 | kgd + tinykgd | hashed once, at service start | keeps serving the old binaries |
 
@@ -430,13 +451,11 @@ has them open.
   `ps` command lines instead. The update process itself is excluded.
   Processes of other users may be invisible; the scan is best effort.
 - **Classes.** A process is this install's **TinyKG service** if it is
-  `vendor/tinykg/tinykgd` from the prefix, a `bin/metacodes` or
-  `bin/metacodes-runner` from the prefix that is the parent of one, or, on
-  Windows, a `bin/metacodes` from the prefix that is the parent of such a
-  runner. `metacodes kgd` hands itself to the runner: on POSIX the runner
-  replaces it and is the parent of tinykgd; on Windows `metacodes kgd` waits
-  on its runner child. Only these two levels count, so the REPL whose TinyKG
-  autostart started the service stays a session. Everything else from the prefix is a
+  `vendor/tinykg/tinykgd` from the prefix, a `bin/metacodes` or (for upgrades
+  from 0.18.x installs that shipped a separate runner) `bin/metacodes-runner`
+  from the prefix that is the parent of one, or, on Windows, a
+  `bin/metacodes` from the prefix that is the parent of such a runner.
+  Everything else from the prefix is a
   **session**: the REPLs and headless runs, and the kernels, rg and tinykg
   CLI they spawn. Classifying by parentage needs no access to another
   process's argv. A kgd that has not spawned its tinykgd yet counts as a
@@ -578,15 +597,15 @@ under the lock.
 |---|---|
 | `apps/cli/src/app/update.zig` | options, `planRelease`, `planCheckout`, orchestration. The prefix is injected, so tests need no installed executable |
 | `apps/cli/src/app/release_fetch.zig` | the curl invocations (latest tag, SHA256SUMS, archives) with their policy, the exit-code mapping, SHA256SUMS parsing and asset selection |
-| `apps/cli/src/app/unit_archive.zig` | the restricted tar.gz and zip extractor |
+| `apps/cli/src/app/unit_archive.zig` | the restricted tar.gz, tar.xz and zip extractor |
 | `packages/base/src/platform/process_scan.zig` | the scan from §6.2 on macOS, Linux and Windows, and the stop from §6.2 |
 | `apps/cli/src/app/install.zig` | `update_source` with `--release-base` and `--checkout`; make `isOlder`, the manifest readers and the `intact` measurement public |
 | `apps/cli/src/main.zig` | the subcommand, its usage text and error hints, and the new install options |
 | `scripts/install.sh`, `scripts/install.ps1` | pass `--release-base`, `--checkout` and `-ReleaseBase` to units that know them |
-| `apps/cli/src/app/archive_fixture.zig` | test-only `.tar.gz` and `.zip` writers (and raw tar headers for hard links and devices) |
+| `apps/cli/src/app/archive_fixture.zig` | test-only `.tar.gz`, `.tar.xz` (stored LZMA2 chunks) and `.zip` writers (and raw tar headers for hard links and devices) |
 | `apps/cli/tests/_harness/update_unit_probe.zig`, `apps/cli/src/install_root.zig` | the fixture unit executable of §11 and the module root that gives it the installer |
 | `apps/cli/tests/component/update_test.zig`, `tests/component/kgd_e2e_test.zig`, `tests/component/kgd_e2e_runner_test.zig` | the L2 evidence of §11 |
-| `doc/INSTALL_DESIGN.md`, `doc/API.md` (CLI surface), `doc/GETTING_STARTED.md`, `README.md`, `CHANGELOG.md` | document `update` and `update_source`; correct the §4 sentence (§6.1) |
+| `doc/INSTALL_DESIGN.md`, `doc/API.md` (CLI surface), `doc/GETTING_STARTED.md`, `README.md`, `changelog.d/` | document `update` and `update_source`; correct the §4 sentence (§6.1) |
 
 ## 11. Evidence
 
@@ -679,7 +698,7 @@ checked by hand against GitHub once two releases that ship `update` exist
 ## 13. The update notice (2026-11-21)
 
 An interactive TUI start of a release install offers a newer release, the way
-Codex does. Nothing else checks: `-p`, `-`, `serve`, `--web`, teammates and a
+Codex does. Nothing else checks: `-p`, `-`, `serve`, teammates and a
 start whose stdin or stderr is not a terminal skip it, and so do a
 development install (`update_source.kind = checkout`), an installed version
 with a pre-release part, `METACODES_NO_PROBE` and `METACODES_NO_UPDATE_CHECK`.

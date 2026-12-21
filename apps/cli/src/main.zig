@@ -2,6 +2,7 @@ const std = @import("std");
 const model_name = @import("metacodes-base").api.model_name;
 const builtin = @import("builtin");
 const platform_term = @import("platform").terminal;
+const platform_paths = @import("platform").paths;
 const terminal_prompt = @import("app/terminal_prompt.zig");
 const pfs = @import("platform").fs;
 const process_startup = @import("metacodes-base").app.startup;
@@ -13,9 +14,8 @@ const hostStateRoot = process_startup.hostStateRoot;
 const http_surface = @import("metacodes-base").util.http_surface;
 pub const WebEnv = http_surface.Env;
 pub const resolveWebSurface = http_surface.resolve;
-const repl = @import("repl/loop.zig");
 const auth_sdk = @import("agentcore-sdk");
-const sign_in = @import("repl/sign_in.zig");
+const sign_in = @import("app/sign_in.zig");
 const SignIns = sign_in.Read;
 const SignInProvider = sign_in.Provider;
 const StoredKey = sign_in.StoredKey;
@@ -32,18 +32,15 @@ pub const session_checkpoint = @import("session_checkpoint.zig");
 pub const wire_line = @import("wire_line.zig");
 pub const host_tools = @import("host_tools.zig");
 pub const web_abi_host = @import("web/abi_host.zig");
-pub const repl_abi_host = @import("repl/abi_host.zig");
 pub const permission_rules = @import("permission_rules.zig");
 pub const session_open = @import("session_open.zig");
-pub const repl_run_inputs = @import("repl/run_inputs.zig");
 pub const transcript = @import("transcript.zig");
-pub const repl_foreground = @import("repl/foreground.zig");
-pub const repl_skill_catalog = @import("skill_catalog.zig");
+pub const skill_catalog = @import("skill_catalog.zig");
 pub const teammates = @import("teammates.zig");
-pub const tui_agent_tree = @import("repl/tui/widget/agent_tree.zig");
-const runner_forward = @import("runner_forward.zig");
 const tui_handoff = @import("tui_handoff.zig");
-const host_shutdown = @import("host_shutdown.zig");
+const tui_entry = @import("metacodes-base").app.tui_entry;
+const state_recovery = @import("metacodes-base").app.state_recovery;
+pub const host_shutdown = @import("host_shutdown.zig");
 pub const permission_names = @import("permission_names.zig");
 const kernel_auth = @import("kernel_auth.zig");
 
@@ -51,22 +48,8 @@ const VERSION = @import("metacodes-base").version.semver;
 
 pub const std_options = process_startup.std_options;
 
-/// Panics go through the default handler (message, stack trace, abort), after
-/// the TUI writes the reply text its merge window still holds (#328) and turns
-/// off the terminal modes it turned on.
-pub const panic = std.debug.FullPanic(panicAfterPendingOutput);
-
-fn panicAfterPendingOutput(msg: []const u8, first_trace_addr: ?usize) noreturn {
-    @branchHint(.cold);
-    _ = tui_render_region.flushPendingOnPanic();
-    @import("repl/input.zig").rescueTerminal();
-    std.debug.defaultPanic(msg, first_trace_addr);
-}
-
 const util_time = @import("metacodes-base").util.time;
 const platform_fs = @import("platform").fs;
-pub const repl_loop = @import("repl/loop.zig");
-pub const repl_cmd_output = @import("repl/cmd_output.zig");
 // Integration binds the MCP server here; all preparation and lifecycle
 // ownership remain in teamwork_command (stdin/stdout belong to the callback).
 pub const app_install = @import("app/install.zig");
@@ -74,12 +57,8 @@ pub const app_update = @import("app/update.zig");
 pub const app_uninstall = @import("app/uninstall.zig");
 pub const app_release_source = @import("app/release_source.zig");
 pub const app_archive_fixture = @import("app/archive_fixture.zig");
-pub const tui_render_region = @import("repl/tui/render_region.zig");
-pub const tui_backend = @import("repl/tui/tui_backend.zig");
-pub const repl_msg_queue = @import("repl/msg_queue.zig");
-pub const repl_history = @import("repl/history.zig");
-pub const repl_user_echo = @import("repl/user_echo.zig");
-pub const repl_replay = @import("repl/replay.zig");
+pub const app_run_policy = @import("app/run_policy.zig");
+pub const mcp_status = @import("mcp_status.zig");
 pub const web_backend = @import("web/backend.zig");
 pub const web_server = @import("web/server.zig");
 pub const web_session = @import("web/session.zig");
@@ -91,63 +70,64 @@ pub const daemon_app_driver = @import("daemon/app_driver.zig"); // U10-D:真 App
 pub const daemon_serve = @import("daemon/serve.zig"); // U10-D:serve(单 session daemon MVP)
 pub const daemon_serve_multi = @import("daemon/serve_multi.zig"); // U10-C/#254:multi-session daemon (component tests drive it)
 pub const daemon_uds = @import("daemon/uds.zig"); // U10-B:UDS+NDJSON 绑定(组件测试驱动 message op)
-pub const tui_status_bar = @import("repl/tui/widget/status_bar.zig");
-pub const tui_verbs = @import("repl/tui/verbs.zig");
-pub const tui_ui_state = @import("repl/tui/ui_state.zig");
-pub const tui_ui = @import("repl/tui/ui.zig");
-pub const tui_event = @import("repl/tui/event.zig");
-pub const tui_theme = @import("repl/tui/theme.zig");
-pub const session_theme = @import("repl/tui/session_theme.zig");
-pub const tui_term = @import("repl/tui/term.zig");
-pub const tool_card = @import("repl/tui/widget/tool_card.zig");
-pub const tui_test_capture = @import("repl/tui/test_capture.zig");
-pub const repl_input = @import("repl/input.zig");
-pub const tui_copy_select = @import("repl/tui/copy_select.zig");
-pub const repl_complete = @import("repl/complete.zig");
-pub const repl_model_picker = @import("repl/picker_catalog.zig").model;
-pub const repl_model_picker_view = @import("repl/model_picker_view.zig");
-pub const repl_picker_host = @import("repl/picker_host.zig");
+
+var configured_tui_mode: tui_entry.Mode = .external;
+var configured_tui_entry: ?tui_entry.Entry = null;
+var saved_cli_argv: []const [:0]const u8 = &.{};
+
+pub fn configureTui(mode: tui_entry.Mode, entry: ?tui_entry.Entry) void {
+    configured_tui_mode = mode;
+    configured_tui_entry = entry;
+}
 
 pub fn prepare(init: std.process.Init) !process_startup.Directories {
     const allocator = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(allocator);
-    tui_handoff.begin(allocator, argv);
+    saved_cli_argv = argv;
+    tui_handoff.begin(argv);
     const directories = process_startup.Directories.parse(argv);
     invocation.recordInvocation(argv);
-    forwardKernelCommand(argv, directories.consumed, allocator);
     process_startup.initializeProcess(argv, null, printHelp);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "--help-all")) {
         printHelpAll();
-        std.process.exit(0);
+        platform_term.exitProcess(0);
     }
     return directories;
 }
 
-pub fn frontend(terminal: *repl.Terminal) process_startup.Frontend {
+var no_interface: u8 = 0;
+
+pub fn frontend() process_startup.Frontend {
     return .{
         .printHelp = printHelp,
         .printHelpAll = printHelpAll,
         .host = .{ .terminal = .{
             .command = maybeRunCommand,
             .offerUpdate = offerUpdateThenHandOver,
-            .ctx = terminal,
+            .ctx = &no_interface,
             .startKernel = startKernel,
             .interrupt = host_shutdown.request,
-            .beforeApp = repl.Terminal.beforeApp,
-            .afterApp = repl.Terminal.afterApp,
-            .abandon = repl.Terminal.abandon,
+            .beforeApp = NoInterface.beforeApp,
+            .afterApp = NoInterface.afterApp,
+            .abandon = NoInterface.abandon,
             .host = host,
-            .interact = repl.Terminal.interact,
+            .interact = NoInterface.interact,
         } },
     };
 }
 
-fn forwardKernelCommand(argv: []const [:0]const u8, leading: usize, allocator: std.mem.Allocator) void {
-    const subcommand = runner_forward.forwardedCommand(argv, leading) orelse return;
-    const command_name = invokedCommand(allocator);
-    if (runner_forward.opensRestoredSession(argv, leading)) runner_forward.reproduceThenOpen(allocator, argv, command_name);
-    runner_forward.run(allocator, argv, subcommand, command_name);
-}
+const NoInterface = struct {
+    fn beforeApp(_: *anyopaque, _: std.mem.Allocator, _: std.mem.Allocator, _: []const u8, _: bool, _: bool) void {}
+
+    fn afterApp(_: *anyopaque, _: std.mem.Allocator, _: []const u8) void {}
+
+    fn abandon(_: *anyopaque) void {}
+
+    fn interact(_: *anyopaque, _: @import("metacodes-base").app.session_host.Terminal, _: std.mem.Allocator, _: ?@import("metacodes-base").app.session_host.ResumedConversation) !void {
+        std.debug.print("error: interactive sessions run in {s}, which this start did not hand over to\nFix: reinstall so that {s} from the same release sits next to this executable, or run one prompt with -p\n", .{ tui_handoff.tui_file, tui_handoff.tui_file });
+        return error.InteractiveInterfaceMissing;
+    }
+};
 
 fn startKernel(input: process_startup.KernelStart) void {
     const uses_session = input.session != null;
@@ -163,13 +143,12 @@ fn startKernel(input: process_startup.KernelStart) void {
         .enable_teams = if (input.session) |session| session.enable_teams else false,
         .progress_updates = if (input.session) |session| session.progress_updates else false,
         .telemetry_on = uses_session,
-        .kg_service_executable = if (uses_session) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
-    }) catch std.process.exit(2);
+        .kg_service_executable = if (uses_session) kernel_runtime.ownServiceExecutable(&exe_buf) else "",
+    }) catch platform_term.exitProcess(2);
 }
 
 fn host(service: process_startup.Service, surface: http_surface.Surface) !u8 {
     switch (service) {
-        .web => |session| return web_session.run(session, surface),
         .daemon => |session| {
             var binding = web_session.SessionBinding{ .product = session };
             return daemon_serve.serve(&binding, surface);
@@ -193,17 +172,21 @@ fn metaskUsesDeviceFlow(mode: LoginMode) bool {
 /// too, so every later argument was already ignored.
 const install_usage =
     \\usage: metacodes install --prefix <dir> [--state-dir <dir>] [--shared-state]
-    \\                         [--sdk <agentcore-bundle-dir>]
+    \\                         [--sdk <agentcore-bundle-dir> | --no-sdk]
     \\                         [--link <bin-dir> [--link-name <name>]] [--upgrade]
     \\                         [--allow-downgrade] [--force]
     \\                         [--release-base <url> | --checkout <dir>] [--verbose]
     \\
     \\Installs the release unit this executable belongs to at <dir> as one isolated
     \\install: its own state root (default <dir>/state), kernels, TinyKG and, with
-    \\--sdk, the AgentCore SDK under <dir>/sdk/agentcore. --link writes a launcher
-    \\into a directory on PATH. Ends with the installed `doctor --strict`.
+    \\--sdk, the AgentCore SDK under <dir>/sdk/agentcore. --no-sdk removes the SDK
+    \\a previous install left there, unless a link or a running process uses it.
+    \\--link writes a launcher into a directory on PATH. Ends with the installed
+    \\`doctor --strict`.
     \\A release install prints only its version, how to run it, whether
-    \\--shared-state moved earlier state, and on a failed self-check the file
+    \\--shared-state moved earlier state, what it copied back from <dir>/state
+    \\into the home .metacodes directory an earlier script switched to (one line;
+    \\--verbose lists the entries), and on a failed self-check the file
     \\holding the doctor's report. An install from a
     \\checkout (--checkout) also prints the files, state root, update source,
     \\launcher and "doctor: ok"; --verbose prints all of that and the doctor's
@@ -241,8 +224,15 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
             options.state_dir = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
         } else if (std.mem.eql(u8, arg, "--shared-state")) {
             options.shared_state = true;
-        } else if (std.mem.eql(u8, arg, "--sdk")) {
-            options.sdk = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
+        } else if (std.mem.eql(u8, arg, "--sdk") or std.mem.eql(u8, arg, "--no-sdk")) {
+            if (options.sdk != .keep) {
+                std.debug.print("error: give --sdk or --no-sdk once\n{s}", .{install_usage});
+                return 2;
+            }
+            options.sdk = if (std.mem.eql(u8, arg, "--no-sdk"))
+                .drop
+            else
+                .{ .install = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2 };
         } else if (std.mem.eql(u8, arg, "--link")) {
             options.link_dir = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
         } else if (std.mem.eql(u8, arg, "--link-name")) {
@@ -306,24 +296,7 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
     defer log.deinit();
     const outcome = install.run(allocator, io, source_root, options, &log.writer) catch |err| {
         dumpWrite(log.written());
-        const hint: []const u8 = switch (err) {
-            error.NotAReleaseUnit => "run `metacodes install` from an unpacked release archive, or stage one from source: `zig build kernels:stage --prefix <u>` then `zig build release:verify -Drelease-layout=true --prefix <u> $(python3 scripts/kernel_pins.py <u>)`",
-            error.UnsupportedManifest => "the unit's manifest.json is not a metacodes-cli schema 2 release manifest",
-            error.PrefixOccupied => "the prefix holds files that are not a metacodes install; choose another or pass --force",
-            error.DifferentVersionInstalled => "another metacodes version is installed there; pass --upgrade to replace it (its state is kept), or choose another prefix",
-            error.NewerVersionInstalled => "a newer metacodes version is installed there (above); pass --allow-downgrade to replace it with this older one (install.sh --allow-downgrade, install.ps1 -AllowDowngrade), or choose another prefix",
-            error.DigestMismatch => "a file does not match the release manifest; the unit is damaged",
-            error.InvalidSdkBundle => "--sdk must name an unpacked AgentCore bundle (its manifest.json says \"agentcore\")",
-            error.LinkOccupied => "the launcher name is taken by something else; pass --link-name or --force",
-            error.LinkOwnedByAnotherInstall => "that launcher belongs to another metacodes install (above). Update that install instead (a development install: scripts/install.sh --dev from its checkout; a release: --prefix <its prefix>), install this one beside it with --link-name <another name>, or pass --force to point the launcher here",
-            error.NoHomeDirectory => "--shared-state needs an absolute home directory; set HOME (or USERPROFILE on Windows) or pass --state-dir",
-            error.SelfCheckFailed => "the installed metacodes failed its self-check (details above); run the installer again, and if it fails again, report it with those details",
-            error.ReplaceRefused => if (builtin.os.tag == .windows)
-                "metacodes is still running from this install, so its files cannot be replaced; close every metacodes window and run the installer again, and if it still fails, restart Windows first"
-            else
-                "a file in the install folder could not be replaced; make sure you may write to it, then run the installer again",
-            else => "",
-        };
+        const hint = install.failureHint(err);
         std.debug.print("error: install failed ({s}){s}{s}\n", .{ @errorName(err), if (hint.len > 0) ": " else "", hint });
         return 1;
     };
@@ -512,15 +485,54 @@ fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, alloca
     return 0;
 }
 
-fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
-    const tui = tui_handoff.target(allocator);
-    offerUpdate(init, allocator, state_root, tui != null);
-    const newline_state = offerTerminalSetup(init, allocator, state_root, tui != null) orelse return;
-    const path = tui orelse return;
-    tui_handoff.handOver(allocator, path, invokedCommand(allocator), newline_state.text());
+fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, recovered_state: ?[:0]const u8) void {
+    switch (configured_tui_mode) {
+        .staticlib => {
+            const environment = platform_paths.environment(allocator) catch platform_term.exitProcess(2);
+            if (tui_handoff.asksForZig(environment)) {
+                std.debug.print("error: {s}=zig chose the built-in interface, which was removed; metacodes-tui is the terminal interface now\nFix: unset {s}\n", .{ tui_handoff.choice_env_name, tui_handoff.choice_env_name });
+                platform_term.exitProcess(2);
+            }
+            const entry = configured_tui_entry orelse {
+                std.debug.print("error: embedded terminal interface is missing\n", .{});
+                platform_term.exitProcess(2);
+            };
+            offerUpdate(init, allocator, state_root);
+            const newline_state = offerTerminalSetup(init, allocator, state_root);
+            const raw_args = if (saved_cli_argv.len > 0) saved_cli_argv[1..] else saved_cli_argv;
+            const args = allocator.alloc([]const u8, raw_args.len) catch platform_term.exitProcess(2);
+            for (raw_args, args) |arg, *slot| slot.* = arg;
+            const opts = tui_entry.buildOptions(
+                allocator,
+                args,
+                invokedCommand(allocator),
+                newline_state.text(),
+                if (recovered_state) |text| text else null,
+            ) catch platform_term.exitProcess(2);
+            platform_term.restoreConsoleCp();
+            const code = entry(&opts);
+            platform_term.exitProcess(tui_entry.exitCodeFromC(code));
+        },
+        .off => {
+            const environment = platform_paths.environment(allocator) catch platform_term.exitProcess(2);
+            if (tui_handoff.asksForZig(environment)) {
+                std.debug.print("error: {s}=zig chose the built-in interface, which was removed; metacodes-tui is the terminal interface now\nFix: unset {s}\n", .{ tui_handoff.choice_env_name, tui_handoff.choice_env_name });
+                platform_term.exitProcess(2);
+            }
+            std.debug.print("error: this metacodes binary was built without a terminal interface (-Dtui=off)\nFix: use a release binary with the terminal interface, or run one prompt with -p/--print\n", .{});
+            platform_term.exitProcess(2);
+        },
+        .external => {
+            const tui = tui_handoff.target(allocator);
+            offerUpdate(init, allocator, state_root);
+            const newline_state = offerTerminalSetup(init, allocator, state_root);
+            if (recovered_state) |text| platform_paths.setEnv(state_recovery.notice_env, text.ptr);
+            tui_handoff.handOver(allocator, tui, invokedCommand(allocator), newline_state.text());
+        },
+    }
 }
 
-fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) ?@import("app/terminal_setup/newline.zig").State {
+fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) @import("app/terminal_setup/newline.zig").State {
     const offer = @import("app/terminal_setup/offer.zig");
     const launch: offer.Launch = .{
         .start = .{
@@ -533,12 +545,11 @@ fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, stat
         .ssh_session = terminal_prompt.sshSession(),
         .opted_out = std.c.getenv(offer.opt_out_env) != null,
     };
-    if (!handing_over and !offer.wanted(launch)) return null;
     const session = offer.Session.here(allocator, init.io, state_root, invokedCommand(allocator)) catch return .{ .backslash = null };
     return offer.atStart(allocator, launch, session, .{}).state;
 }
 
-fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) void {
+fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
     const update_notice = @import("app/update_notice.zig");
     if (state_root.len == 0 or !terminal_prompt.interactive()) return;
     if (std.c.getenv("METACODES_NO_PROBE") != null or std.c.getenv(update_notice.opt_out_env) != null) return;
@@ -552,7 +563,7 @@ fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root:
         var answer_buf: [16]u8 = undefined;
         const len = terminal_prompt.readLine(&answer_buf) catch 0;
         switch (update_notice.parseChoice(answer_buf[0..len])) {
-            .update => if (installOfferedUpdate(init, allocator, found.prefix, state_root)) std.process.exit(0),
+            .update => if (installOfferedUpdate(init, allocator, found.prefix, state_root)) platform_term.exitProcess(0),
             .skip_version => {
                 cache.skipped = latest;
                 update_notice.writeCache(allocator, state_root, cache);
@@ -561,7 +572,7 @@ fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root:
         }
     }
     if (!update_notice.due(found, cache, util_time.nowUnix())) return;
-    if (handing_over) update_notice.startCheckOutliving(found, state_root, cache) else update_notice.startCheck(found, state_root, cache);
+    update_notice.startCheckOutliving(found, state_root, cache);
 }
 
 fn installOfferedUpdate(init: std.process.Init, allocator: std.mem.Allocator, prefix: []const u8, state_root: []const u8) bool {
@@ -587,6 +598,7 @@ fn updateHint(err: anyerror) []const u8 {
         error.InvalidVersion => "--version takes a bare published release, X.Y.Z",
         error.InvalidReleaseBase => "--release-base must be an https:// URL (http:// only to a loopback host) without user-info, query or fragment",
         error.UpdateInProgress => "another `metacodes update` of this install is running",
+        error.UpdateDirLinked => "<prefix>/.update or its lock file is a link, and update writes only inside the install; remove the link and rerun",
         error.SessionsRunning => "processes still run from this install (above)",
         error.IgnoreRunningUnsupported => "on Windows a file in use cannot be replaced, so every process from the install must exit first",
         error.ServiceDidNotStop => "this install's TinyKG service did not stop; end it (`metacodes kgd`) and rerun",
@@ -1715,8 +1727,8 @@ const readLine = terminal_prompt.readLine;
 fn logoutThroughKernel(account: AccountCommand, provider: []const u8) u8 {
     const allocator = account.allocator;
     const state_dir = account.state_dir;
-    if (std.ascii.eqlIgnoreCase(provider, "metask") and state_dir.len == 0 and std.c.getenv("METACODES_AUTH_FILE") == null and std.c.getenv("METACODES_OAUTH_DIR") == null) {
-        std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
+    if (metaskStateRootMissing(provider, state_dir)) {
+        std.debug.print("{s}", .{noStateRootMessage(builtin.os.tag == .windows)});
         return 1;
     }
     const gateway_default = account.services.prepare_logout(allocator, account.io, state_dir, provider);
@@ -1726,7 +1738,7 @@ fn logoutThroughKernel(account: AccountCommand, provider: []const u8) u8 {
     };
     defer answer.deinit();
     if (answer.lacksStateRoot()) {
-        std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
+        std.debug.print("{s}", .{noStateRootMessage(builtin.os.tag == .windows)});
         return 1;
     }
     if (!answer.ok()) {
@@ -2046,6 +2058,7 @@ const core_help =
     \\  import                    Import a saved session from another coding agent
     \\  teamwork                  Run or inspect an approved Teamwork SWE loop
     \\  feedback                  Send, export, or reproduce a feedback report
+    \\  runner                    Run one prompt or kernel subcommand without a terminal UI
     \\
     \\Options:
     \\  -h, --help                Show this help and exit
@@ -2059,7 +2072,7 @@ const core_help =
     \\  --base-url <url>          Override API endpoint (must end with /v1/messages)
     \\  --resume <id>             Resume a stored session of this directory in the REPL
     \\  --add-dir <path>          Extra read/write directory (repeatable)
-    \\  --permission <mode>       default|acceptEdits|auto|dontAsk|bypassPermissions (default: bypassPermissions, or settings defaultMode)
+    \\  --permission <mode>       default|acceptEdits|auto|dontAsk|bypassPermissions|full_access (default: bypassPermissions, or settings defaultMode)
     \\  --allowedTools <list>     Comma-separated allow rules, e.g. "Bash(git *),Read"
     \\  --disallowedTools <list>  Comma-separated deny rules
     \\  --settings <path>         Extra settings JSON (CLI layer)
@@ -2096,38 +2109,36 @@ const extended_help =
     \\  --top-p <f>                   Override nucleus sampling top_p
     \\  --openai-protocol <p>         OpenAI wire protocol: chat_completions (alias "chat") | responses (env METACODES_OPENAI_PROTOCOL)
     \\  --auth-precedence <p>         api-key-first | oauth-first
-    \\  --prompt-cache-key <k>        Kimi K2.6 cache hint (dialect-gated)
-    \\  --parallel-tool-calls <bool>  Explicit parallel tools: true|false|1|0 (dialect-gated)
-    \\  --response-format <fmt>       Structured output: json_object | json_schema (dialect-gated)
+    \\  --prompt-cache-key <k>        Kimi K2.6 cache hint (dialect-gated; not interactive)
+    \\  --parallel-tool-calls <bool>  Explicit parallel tools: true|false|1|0 (dialect-gated; not interactive)
+    \\  --response-format <fmt>       Structured output: json_object | json_schema (dialect-gated; not interactive)
     \\
     \\Web & daemon server:
-    \\  --web [port]                  Serve a web UI (HTTP+SSE) instead of the TUI (default port 7777)
-    \\  --web-bind <addr>             --web/serve: IPv4 or IPv6 literal to bind (default 127.0.0.1; env METACODES_WEB_BIND)
-    \\  --web-token <token>           --web/serve: require Bearer token (prefer env METACODES_WEB_TOKEN)
-    \\  --web-allow-unauth            --web/serve: allow a non-loopback --web-bind without a token
+    \\  --web-bind <addr>             serve: IPv4 or IPv6 literal to bind (default 127.0.0.1; env METACODES_WEB_BIND)
+    \\  --web-token <token>           serve: require Bearer token (prefer env METACODES_WEB_TOKEN)
+    \\  --web-allow-unauth            serve: allow a non-loopback --web-bind without a token
     \\  serve [port]                  Daemon mode (HTTP; default port 7777; GET /health is unauthenticated)
     \\  --sessions <n>                Daemon: multi-session mode with n initial sessions under /s/<id>/
     \\  --max-sessions <m>            Daemon: cap on live sessions in multi-session mode (default 32)
     \\  --uds <path>                  Daemon: additional UDS+NDJSON binding (implies multi-session mode)
     \\
     \\Plugins, debugging & headless tools:
-    \\  --plugin-dir <path>           Enable a manifest-based data plugin package (repeatable)
+    \\  --plugin-dir <path>           Enable a manifest-based data plugin package (repeatable; not interactive)
     \\  --process-plugin-dir <path>   Enable a pinned executable plugin package (repeatable; headless or --dump-plugins)
     \\  --dump-prompt                 Print the assembled system prompt and exit
     \\  --sections                    With --dump-prompt: list named prompt sections (id, order, class, digest)
     \\  --dump-plugins                Print the immutable plugin inventory JSON and exit
     \\  --check-providers             Validate provider configuration and list every route, then exit (no network)
-    \\  --record <dir>                Record requests + SSE responses to dir (cassette)
-    \\  --session <id>                Explicit 24-hex session id (resume a suspended session directory)
+    \\  --record <dir>                Record requests + SSE responses to dir (cassette; not interactive)
+    \\  --session <id>                Explicit 24-hex session id (resume a suspended session directory; not interactive)
     \\  --suspendable                 Headless: suspend on UI tools (write suspend.json) instead of failing
     \\  --resume-response <json>      Resume a suspended session with a late tool response (@file to read from file)
     \\  --answers-file <path>         Headless: preset answers for AskUserQuestion (non-tty)
     \\  --model-display-name <name>   Stable actor-visible model identity (headless or --dump-prompt)
     \\  --lsp                         Enable language server integration in headless mode (default; overrides --no-lsp)
     \\  --no-lsp                      Disable language server integration in headless mode
-    \\  --agent-teams                 Enable teams/teammates (TeamCreate/SendMessage; parallel teammate agents)
-    \\  --teammate-mode <mode>        Teammate isolation: "process" (git worktree) or "thread" (default, shared dir)
-    \\  --zig-tui                     Use the built-in terminal UI instead of metacodes-tui (env METACODES_TUI=zig)
+    \\  --agent-teams                 Enable teams/teammates (TeamCreate/SendMessage; parallel teammate agents; not interactive)
+    \\  --teammate-mode <mode>        Teammate isolation: "process" (git worktree) or "thread" (default, shared dir; not interactive)
     \\
     \\Evaluation & harness gates (headless -p):
     \\  --verification-checkpoint              Enable the experimental post-test checkpoint
@@ -2189,8 +2200,6 @@ test "Metask login dispatch uses JSON device flow except token import" {
 }
 
 test {
-    _ = &@import("repl/teamwork.zig");
-    _ = &@import("repl/teamwork_board.zig");
     _ = &@import("app/install.zig");
     _ = &@import("app/release_source.zig");
     _ = &@import("app/unit_archive.zig");
@@ -2198,7 +2207,6 @@ test {
     _ = &@import("app/update.zig");
     _ = &@import("app/uninstall.zig");
     _ = &@import("app/update_notice.zig");
-    _ = &@import("repl/feedback_flow.zig");
     _ = &@import("app/terminal_setup/jsonc.zig");
     _ = &@import("app/terminal_setup/files.zig");
     _ = &@import("app/terminal_setup/vscode.zig");
@@ -2208,57 +2216,17 @@ test {
     _ = &@import("app/terminal_setup/plist_xml.zig");
     _ = &@import("app/terminal_setup/setup.zig");
     _ = &@import("app/terminal_setup/cli.zig");
+    _ = &@import("app/terminal_setup/env.zig");
+    _ = &@import("app/sign_in.zig");
     _ = &@import("session_service.zig");
     _ = &@import("kernel_runtime.zig");
     _ = &@import("abi_session.zig");
     _ = &@import("wire_line.zig");
     _ = &@import("web/abi_host.zig");
     _ = &@import("kernel_auth.zig");
-    _ = &@import("runner_forward.zig");
     _ = &@import("tui_handoff.zig");
     _ = &@import("host_shutdown.zig");
     _ = &@import("permission_names.zig");
-    _ = &@import("repl/loop.zig");
-    _ = &@import("repl/replay.zig");
-    _ = &@import("repl/input.zig");
-    _ = &@import("repl/model_command.zig");
-    _ = &@import("repl/model_picker_view.zig");
-    _ = &@import("repl/picker_host.zig");
-    _ = &@import("repl/msg_queue.zig");
-    _ = &@import("repl/history.zig");
-    _ = &@import("repl/user_echo.zig");
-    _ = &@import("repl/cmd_output.zig");
-    _ = &@import("repl/dialogs.zig");
-    _ = &@import("repl/tui/dialog/pane.zig");
-    _ = &@import("repl/multiline.zig");
-    _ = &@import("repl/render.zig");
-    _ = &@import("repl/complete.zig");
-    _ = &@import("repl/paste.zig");
-    _ = &@import("repl/transcript_viewer.zig");
-    _ = &@import("repl/tui/ansi.zig");
-    _ = &@import("repl/tui/term.zig");
-    _ = &@import("repl/tui/overlay.zig");
-    _ = &@import("repl/tui/screen_mirror.zig");
-    _ = &@import("repl/tui/zero_width.zig");
-    _ = &@import("repl/tui/copy_select.zig");
-    _ = &@import("repl/tui/theme.zig");
-    _ = &@import("repl/tui/bg_probe.zig");
-    _ = &@import("repl/tui/splash.zig");
-    _ = &@import("repl/tui/splash_player.zig");
-    _ = &@import("repl/tui/layout.zig");
-    _ = &@import("repl/tui/test_capture.zig");
-    _ = &@import("repl/tui/render_region.zig");
-    _ = &@import("repl/tui/resize_wake.zig");
-    _ = &@import("repl/tui/tui_backend.zig");
-    _ = &@import("repl/tui/ui_state.zig");
-    _ = &@import("repl/tui/ui.zig");
-    _ = &@import("repl/tui/event.zig");
-    _ = &@import("repl/tui/dialog/permission.zig");
-    _ = &@import("repl/tui/widget/tool_card.zig");
-    _ = &@import("repl/tui/widget/agent_tree.zig");
-    _ = &@import("repl/tui/widget/thinking.zig");
-    _ = &@import("repl/tui/widget/pager.zig");
-    _ = &@import("repl/tui/config.zig");
     _ = &@import("app/mcp_cli.zig");
     _ = &@import("app/terminal_prompt.zig");
     _ = &@import("app/providers_cli.zig");
@@ -2271,4 +2239,31 @@ test {
     _ = &@import("daemon/serve.zig"); // U10-D
     _ = &@import("daemon/serve_multi.zig"); // U10-C:强制编译分析(否则死代码藏编译错)
     _ = &@import("daemon/uds.zig"); // U10-B:UDS+NDJSON 绑定
+}
+
+fn noStateRootMessage(comptime windows: bool) []const u8 {
+    return if (windows)
+        "No state root (set HOME or USERPROFILE, or --state-dir); no credentials cleared.\n"
+    else
+        "No state root (set HOME or --state-dir); no credentials cleared.\n";
+}
+
+fn metaskStateRootMissing(provider: []const u8, state_dir: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(provider, "metask") and state_dir.len == 0 and !platform_paths.envIsSet("METACODES_AUTH_FILE") and !platform_paths.envIsSet("METACODES_OAUTH_DIR");
+}
+
+test "logout: an empty METACODES_AUTH_FILE or METACODES_OAUTH_DIR is unset, a set one names a credential location" {
+    const paths = @import("platform").paths;
+    try paths.setEnvUtf8("METACODES_AUTH_FILE", "");
+    try paths.setEnvUtf8("METACODES_OAUTH_DIR", "");
+    defer paths.unsetEnv("METACODES_AUTH_FILE");
+    defer paths.unsetEnv("METACODES_OAUTH_DIR");
+    try std.testing.expect(metaskStateRootMissing("metask", ""));
+    try paths.setEnvUtf8("METACODES_AUTH_FILE", "/custom/auth.json");
+    try std.testing.expect(!metaskStateRootMissing("metask", ""));
+}
+
+test "logout: the no-state-root hint names USERPROFILE on Windows and HOME elsewhere" {
+    try std.testing.expect(std.mem.indexOf(u8, noStateRootMessage(true), "USERPROFILE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, noStateRootMessage(false), "USERPROFILE") == null);
 }

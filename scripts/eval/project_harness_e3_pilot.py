@@ -738,8 +738,8 @@ def _run_one(
                 if factorial_treatment is not None
                 else E3_LONG_HORIZON_ARM
             ),
-            "METACODES_PROJECT_KERNEL_PATH": str(kernel),
-            "METACODES_PROJECT_KERNEL_SHA256": kernel_sha256,
+            "METACODES_LEAN_KERNEL_PATH": str(kernel),
+            "METACODES_LEAN_KERNEL_SHA256": kernel_sha256,
             "RG_BIN": str(pinned_ripgrep),
         }
     )

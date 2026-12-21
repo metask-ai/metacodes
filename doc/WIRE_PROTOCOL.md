@@ -1,7 +1,7 @@
 # metacodes wire protocol v1
 
 Status: implemented contract. Normative for every Host that carries a Session
-across a process or network boundary: the bundled `--web`/`serve` HTTP
+across a process or network boundary: the bundled `serve` HTTP
 surface (`apps/cli/src/web/`), `SessionHost` behind an embedder's transport
 (`packages/session/src/core/session_host.zig`), and any Host in another language. The
 shared UI request, answer, capability and host event codecs are in
@@ -56,7 +56,7 @@ malformed answer is never a grant), which may name who gave it (`"by"`,
 `wire.zig`'s module comment and pinned by the fixtures. `ui_request_closed`
 carries `by` only when the answer it closed on named someone (§1.5).
 
-A Host journals these lines and nothing else. The bundled `--web`/`serve`
+A Host journals these lines and nothing else. The bundled `serve`
 host uses the shared v1 writers for UI request lines and the event writers
 for host events and `session_lifecycle` (#444). Two tests refuse any line that is not
 one of these: `apps/cli/tests/component/web_message_config_test.zig` reads a whole
@@ -79,22 +79,35 @@ What a Host adds around the kernel's events, as
 | `run_resumed` | `run_id`, `trace_id`, `request_id` | `SessionHost`: the first line of a Run that resumes a suspended one (§1.5) |
 
 - `run_done` has `stop_reason` when the Run returned and `error_name` when it
-  failed without returning (a refused rewind, a run the `--web`/`serve` run
+  failed without returning (a refused rewind, a run the `serve` run
   control refused). A Run that stopped on the model (`api_error`,
   `max_tokens_exhausted`) carries the detail in `model_error`, whose
   `message` is the text to show; otherwise `model_error` is `null`.
 - `command_result.command` names the command: `SessionHost`'s `Command` tag
-  (`set_model`, …), or the verb of a `--web`/`serve` `/command` line (`mode`,
-  `edit`, `compact`, …; the name of a skill, `shell` for `!cmd`, `prompt` for
-  plain text). `error_name` is set exactly when `ok` is false. On
-  `--web`/`serve` it is the error the command failed with, if it has one;
+  (`set_model`, …), or the verb of a `serve` `/command` line (`mode`,
+  `edit`, `compact`, …; the name of a skill or of a line sent to the model as
+  typed, `shell` for `!cmd`, `prompt` for plain text). `error_name` is set
+  exactly when `ok` is false. On
+  `serve` it is the error the command failed with, if it has one;
   `CommandUnsupported` for a line that surface does not run (a terminal verb
   such as `/help`, a skill, a listing such as `/model` alone); and
   `CommandRefused` for a refusal stated only in words. `message` holds those
   words, or the outcome (`queued for run`, a shell command's output) for a
-  person. `SessionHost` writes `null` there. `message` was appended under
+  person. `SessionHost` writes `null` there, except for a `set_route` whose
+  `base_url` ends in the endpoint path of another protocol than the route's
+  provider kind and OpenAI protocol select: `error_name` is
+  `invalid_base_url` and `message` names both protocols (`base_url ends in
+  the OpenAI Chat Completions endpoint path, but provider_kind and
+  openai_protocol select OpenAI Responses`). `message` was appended under
   §4's additive rule 2.
-- `message_rejected` (added under §4's rule 1) is a `--web`/`serve` message,
+- A `serve` `/command` line whose name `metacodes-tui` does not register
+  (`/vim`, `/theme`) and no Skill has is sent to the model as typed, as the
+  TUI sends it: its `command_result` has `ok` true, `command` the name, and
+  `message` the TUI's note, `/<name> is not a registered command or skill, so
+  it was sent as a message.`, then the Run's `user_message` carries the line.
+  A line whose name is not a command name (`/usr/local/bin/tool`) is plain
+  text, `prompt` and `queued for run`.
+- `message_rejected` (added under §4's rule 1) is a `serve` message,
   or a `SessionHost` submission (#445), whose `model` or `permission_mode`
   was refused. Neither is applied, its `text` stays out of the
   conversation, no Run starts, and the line takes the place of the
@@ -131,8 +144,8 @@ keeps its bytes; a reader takes an absent field as not given. `attributes`
 is one JSON object of string values, in the order submitted. `text` stays
 the submitted text when a submission template shaped what the provider saw
 ([API.md](API.md#sessionhost-a-multi-session-service-for-network-hosts)).
-Only `SessionHost` takes typed submissions so far: `--web` and `serve`
-refuse an `idempotency_key` and never write these fields.
+Only `SessionHost` takes typed submissions so far: `serve`
+refuses an `idempotency_key` and never write these fields.
 
 ```text
 {"v":1,"type":"user_message","data":{"run_id":8,"trace_id":null,"text":"heart rate high","replaces":null,"source":"device:hr-01","kind":"telemetry","idempotency_key":"hr-01:seq-42","attributes":{"bpm":"132","unit":"bpm"}}}
@@ -170,15 +183,15 @@ the legacy App transcript starts at 1 in a new journal. A Run's lines run from i
 - UI request and capability lines carry no `run_id`. A request belongs to
   the Run in progress when it is announced.
 - No other host line falls inside a Run: `command_result` and
-  `message_rejected` are journaled between Runs. A `--web`/`serve`
+  `message_rejected` are journaled between Runs. A `serve`
   `/command` that plans a Run (a prompt, `/edit`, `/retry`, `/commit`, …)
   journals its `command_result` first. The Run begins once every queued
   command has run, so commands queued together that plan a Run share one,
   and its `user_message` lines follow. A macro or `/retry` journals none, so
   its Run starts with a kernel event.
 - `trace_id` is the opaque ID the caller attached to the submission
-  (`SessionHost`'s `Submission.trace_id`). `--web` and `serve` take none:
-  their host lines say `null` and their kernel events omit it. Where the two
+  (`SessionHost`'s `Submission.trace_id`). `serve` takes none:
+  its host lines say `null` and its kernel events omit it. Where the two
   Hosts overlap they write the same bytes.
 
 - A Run that resumes a suspended one (`SessionHost`'s suspend mode, §1.5)
@@ -275,8 +288,8 @@ approver takes the identity from its own authentication (an HTTP token, a UDS
 peer credential, an IM platform's user id), and either fills `by` itself
 instead of passing the client's through, or records the verified identity
 separately; it never trusts `by` from an answer body for authorization. `SessionHost.respond` refuses a `by` that is not such a
-string (`error.InvalidApprover`) and the request stays open. `--web` and
-`serve`, whose `respond` has only the 409, record a valid `by` and ignore
+string (`error.InvalidApprover`) and the request stays open. `serve`,
+whose `respond` has only the 409, records a valid `by` and ignores
 another, applying the answer as before.
 
 ```text
@@ -284,8 +297,8 @@ another, applying the answer as before.
 ```
 
 **Ids across restarts.** An answer names its request by id alone, so an id
-must not come back. `--web` and `serve` never hand one out twice, across
-their restarts and across a session destroyed and restored. An answer to an
+must not come back. `serve` never hands one out twice, across
+its restarts and across a session destroyed and restored. An answer to an
 earlier request, delivered again (a webhook that retries, a client that
 reconnects), is refused as stale (409, or the UDS `no pending request with
 this id`). It never answers a newer request. Their ids come from one counter
@@ -514,7 +527,7 @@ already announced stays pending and is answered or cancelled as before.
 
 | Host | Frame in | Reply |
 |---|---|---|
-| `--web`, `serve` | `POST /capabilities` | `200` `capabilities_accepted`, `400` `capabilities_refused` |
+| `serve` | `POST /capabilities` | `200` `capabilities_accepted`, `400` `capabilities_refused` |
 | `serve --sessions N` | `POST /s/<id>/capabilities` | the same, per Session |
 | `SessionHost` | `HostedSession.declareCapabilities(allocator, frame)` | the acknowledgement line, or a `DeclareError` |
 | UDS (`serve --uds`) | the frame itself as one NDJSON line, with the routing fields beside it: `{"op":"capabilities","session":"<id>","v":1,"type":"capabilities",...}` | the acknowledgement line, or the `capabilities_refused` line |
@@ -529,9 +542,7 @@ Evidence: `apps/cli/tests/component/serve_sessions_test.zig` (the `uds respond` 
 `tests/e2e/daemon_serve_multi_e2e.sh`.
 
 `GET /state` reports the declaration in force as `frontend_capabilities`: the
-last `capabilities_accepted` object, or `null` while undeclared. The bundled
-browser UI declares `permission` and `ask_question` (no custom kinds) when it
-loads.
+last `capabilities_accepted` object, or `null` while undeclared.
 
 ### 2.4 Compatibility
 
@@ -581,7 +592,7 @@ version its kind.
 **additive** — no bump, existing v1 frontends keep working — when it is one of:
 
 1. A new `CoreEvent` or `HostEvent` tag, or a new line `type`. Frontends must
-   ignore a `type` they do not know (the bundled UI does).
+   ignore a `type` they do not know.
 2. A new optional field appended to an object payload or frame. Readers must
    ignore unknown fields; core ignores unknown frame fields.
 3. A new named `UiRequest` kind, with its answer grammar in `parseResponse`

@@ -7,13 +7,14 @@
 const std = @import("std");
 const core = @import("core_imports.zig");
 const hard_to_undo = @import("metacodes-guard").permission.hard_to_undo;
+const credential_store = @import("metacodes-guard").permission.credential_store;
 
 pub const ARGUMENT_DIGEST_BYTES: usize = 32;
 pub const REQUEST_ID_BYTES: usize = 32;
 pub const RULE_ID_BYTES: usize = 32;
 pub const MAX_SESSION_RULES: usize = 128;
 pub const MAX_AUDIT_RECORDS: usize = 64;
-pub const MAX_TOOL_CALL_ID_BYTES: usize = 1024;
+pub const MAX_TOOL_CALL_ID_BYTES: usize = core.tool_args.MAX_TOOL_CALL_ID_BYTES;
 pub const DEFAULT_MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_JSON_DEPTH: u16 = 64;
 pub const DEFAULT_MAX_JSON_NODES: u32 = 65_536;
@@ -89,6 +90,7 @@ pub const ToolIdentity = struct {
     namespace: ToolNamespace,
     name: []const u8,
     binding: [32]u8 = [_]u8{0} ** 32,
+    server: ?[]const u8 = null,
 
     pub fn validate(self: ToolIdentity) Error!void {
         if (self.name.len == 0 or
@@ -97,6 +99,15 @@ pub const ToolIdentity = struct {
             return error.InvalidIdentity;
         for (self.name) |byte| {
             if (byte < 0x20 or byte == 0x7f) return error.InvalidIdentity;
+        }
+        if (self.server) |server| {
+            if (self.namespace != .mcp or server.len == 0 or
+                server.len > MAX_TOOL_IDENTITY_BYTES or
+                !std.unicode.utf8ValidateSlice(server))
+                return error.InvalidIdentity;
+            for (server) |byte| {
+                if (byte < 0x20 or byte == 0x7f) return error.InvalidIdentity;
+            }
         }
         if (self.namespace == .builtin and !allZero(&self.binding))
             return error.InvalidIdentity;
@@ -1454,6 +1465,8 @@ pub fn encodeCallbackRequest(
         }
     }
 
+    const writes_secret = request.tool.namespace == .builtin and
+        credential_store.classifyCall(allocator, request.tool.name, arguments_json) == .writes_secret;
     const dto = CallbackRequestDto{
         .request_id = &request_hex,
         .session_id = request.session_id.asSlice(),
@@ -1475,8 +1488,28 @@ pub fn encodeCallbackRequest(
     // tool_call_id, and arguments_json). The remaining fields are generated
     // hex/enums/constants, so the standalone ABI module can use its own JSON
     // stringifier without importing a core-only utility module.
-    return std.json.Stringify.valueAlloc(allocator, dto, .{}) catch
+    const plain = std.json.Stringify.valueAlloc(allocator, dto, .{}) catch
         return error.OutOfMemory;
+    defer allocator.free(plain);
+    const with_server = try withToolServer(allocator, plain, &binding_hex, request.tool);
+    defer allocator.free(with_server);
+    if (!writes_secret) return allocator.dupe(u8, with_server) catch error.OutOfMemory;
+    return std.fmt.allocPrint(allocator, "{s},\"reason\":\"{s}\"}}", .{ with_server[0 .. with_server.len - 1], CREDENTIAL_TO_FILE_REASON }) catch
+        return error.OutOfMemory;
+}
+
+const CREDENTIAL_TO_FILE_REASON = "credential_to_file";
+
+fn withToolServer(allocator: std.mem.Allocator, json: []const u8, binding_hex: []const u8, tool: ToolIdentity) Error![]u8 {
+    const server = tool.server orelse return allocator.dupe(u8, json) catch error.OutOfMemory;
+    if (tool.namespace != .mcp) return allocator.dupe(u8, json) catch error.OutOfMemory;
+    const needle = std.fmt.allocPrint(allocator, "\"binding\":\"{s}\"}}", .{binding_hex}) catch return error.OutOfMemory;
+    defer allocator.free(needle);
+    const at = std.mem.indexOf(u8, json, needle) orelse return error.InvalidIdentity;
+    const close = at + needle.len - 1;
+    const quoted = std.json.Stringify.valueAlloc(allocator, server, .{}) catch return error.OutOfMemory;
+    defer allocator.free(quoted);
+    return std.fmt.allocPrint(allocator, "{s},\"server\":{s}{s}", .{ json[0..close], quoted, json[close..] }) catch error.OutOfMemory;
 }
 
 /// Parse and bind a Host response to the exact pending request. Session-scoped
@@ -2648,4 +2681,78 @@ test "Permission rule documentation syntax limits refuse the whole set" {
         .{ .allow = too_many },
         .{},
     ));
+}
+
+test "Revision 36 Permission callback carries reason only for a credential-to-file write" {
+    const allocator = std.testing.allocator;
+    const session_id = core.session_id.SessionId.fromSlice("0000000000000000000000ac").?;
+    const digest = [_]u8{0x62} ** ARGUMENT_DIGEST_BYTES;
+    const tool = ToolIdentity{ .namespace = .builtin, .name = "Bash" };
+    const request_id = try deriveRequestId(session_id, 9, "tool-call-reason", tool, digest, 4, 1);
+    const request = PermissionRequest{
+        .session_id = session_id,
+        .run_id = 9,
+        .tool_call_id = "tool-call-reason",
+        .model_tool_name = "Bash",
+        .request_id = request_id,
+        .tool = tool,
+        .arguments_digest = digest,
+        .policy_generation = 4,
+        .candidate = null,
+    };
+
+    const write = try encodeCallbackRequest(allocator, request, "{\"command\":\"security find-generic-password -s x -w > pw.txt\"}", .{});
+    defer allocator.free(write);
+    var parsed_write = try std.json.parseFromSlice(std.json.Value, allocator, write, .{});
+    defer parsed_write.deinit();
+    try std.testing.expectEqualStrings("credential_to_file", parsed_write.value.object.get("reason").?.string);
+    try std.testing.expectEqual(true, parsed_write.value.object.get("hard_to_undo").?.bool);
+
+    const read = try encodeCallbackRequest(allocator, request, "{\"command\":\"security find-generic-password -s x -w\"}", .{});
+    defer allocator.free(read);
+    var parsed_read = try std.json.parseFromSlice(std.json.Value, allocator, read, .{});
+    defer parsed_read.deinit();
+    try std.testing.expect(parsed_read.value.object.get("reason") == null);
+}
+
+test "an MCP tool's permission callback names its server, a builtin's does not, and the server leaves the binding and request id alone" {
+    const allocator = std.testing.allocator;
+    const session_id = core.session_id.SessionId.fromSlice("0000000000000000000000ae").?;
+    const digest = [_]u8{0x64} ** ARGUMENT_DIGEST_BYTES;
+    const binding = [_]u8{0x11} ** 32;
+    const named = ToolIdentity{ .namespace = .mcp, .name = "ping_7q", .binding = binding, .server = "srv" };
+    const unnamed = ToolIdentity{ .namespace = .mcp, .name = "ping_7q", .binding = binding };
+    const id_named = try deriveRequestId(session_id, 11, "tool-call-mcp", named, digest, 6, 1);
+    const id_unnamed = try deriveRequestId(session_id, 11, "tool-call-mcp", unnamed, digest, 6, 1);
+    try std.testing.expectEqualSlices(u8, &id_unnamed, &id_named);
+    var named_binding_hex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&named_binding_hex, "{x}", .{&binding}) catch unreachable;
+
+    const request = PermissionRequest{
+        .session_id = session_id,
+        .run_id = 11,
+        .tool_call_id = "tool-call-mcp",
+        .model_tool_name = "mcp__srv__ping_7q",
+        .request_id = id_named,
+        .tool = named,
+        .arguments_digest = digest,
+        .policy_generation = 6,
+        .candidate = null,
+    };
+    const encoded = try encodeCallbackRequest(allocator, request, "{}", .{});
+    defer allocator.free(encoded);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, encoded, .{});
+    defer parsed.deinit();
+    const tool = parsed.value.object.get("tool").?.object;
+    try std.testing.expectEqualStrings("mcp", tool.get("namespace").?.string);
+    try std.testing.expectEqualStrings("srv", tool.get("server").?.string);
+
+    var builtin_request = request;
+    builtin_request.tool = .{ .namespace = .builtin, .name = "Bash" };
+    builtin_request.request_id = try deriveRequestId(session_id, 11, "tool-call-mcp", builtin_request.tool, digest, 6, 1);
+    const plain = try encodeCallbackRequest(allocator, builtin_request, "{\"command\":\"ls\"}", .{});
+    defer allocator.free(plain);
+    var parsed_plain = try std.json.parseFromSlice(std.json.Value, allocator, plain, .{});
+    defer parsed_plain.deinit();
+    try std.testing.expect(parsed_plain.value.object.get("tool").?.object.get("server") == null);
 }

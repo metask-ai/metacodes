@@ -83,10 +83,21 @@ fn slot_commands_against_the_real_kernel() {
         );
         assert!(text.contains("\n  Permissions: default\n"), "{text}");
 
-        let (_, text) = run(&mut state, &mut kernel, "/mode acceptEdits");
-        assert_eq!(text, "permission mode → acceptEdits");
+        let (_, text) = run(&mut state, &mut kernel, "/mode Accept-Edits");
+        assert_eq!(text, "permission mode → accept edits");
+        assert_eq!(kernel.session_info().permission_mode, "accept_edits");
         let (_, text) = run(&mut state, &mut kernel, "/mode");
-        assert_eq!(text, "permission mode: acceptEdits");
+        assert_eq!(text, "permission mode: accept edits");
+        let (_, text) = run(&mut state, &mut kernel, "/mode allow rules only");
+        assert_eq!(text, "permission mode → allow rules only");
+        assert_eq!(kernel.session_info().permission_mode, "dont_ask");
+        let (_, text) = run(&mut state, &mut kernel, "/mode full access");
+        assert_eq!(text, "permission mode → full access");
+        assert_eq!(kernel.session_info().permission_mode, "full_access");
+        let (_, text) = run(&mut state, &mut kernel, "/status");
+        assert!(text.contains("\n  Permissions: full access\n"), "{text}");
+        let (_, text) = run(&mut state, &mut kernel, "/mode acceptEdits");
+        assert_eq!(text, "permission mode → accept edits");
 
         let (_, text) = run(&mut state, &mut kernel, "/effort high");
         assert_eq!(text, "reasoning effort set to high");
@@ -118,8 +129,18 @@ fn slot_commands_against_the_real_kernel() {
         let (_, text) = run(&mut state, &mut kernel, "/mcp");
         assert!(text.starts_with("MCP servers: (none configured)"), "{text}");
 
-        let (_, text) = run(&mut state, &mut kernel, "/kg");
-        assert!(text.starts_with("KG unavailable: "), "{text}");
+        assert!(metacodes_tui::commands::dispatch(&mut state, "/kg").is_none());
+        let Ok(metacodes_tui::kernel::Reply::Json(kg)) =
+            kernel.call(&metacodes_tui::kernel::Call::Json(
+                metacodes_tui::kernel::Slot::KgStatus,
+                serde_json::json!({ "cwd": state.info.cwd }).to_string(),
+            ))
+        else {
+            panic!("the kernel's KG status slot answers");
+        };
+        let kg: serde_json::Value = serde_json::from_str(&kg).unwrap();
+        assert_ne!(kg["ready"], true, "{kg}");
+        assert!(kg["degraded"].is_object(), "{kg}");
 
         let (_, text) = run(&mut state, &mut kernel, "/skills");
         let dialog = state.skills_dialog.clone().expect("skills dialog");

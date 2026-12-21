@@ -508,11 +508,21 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     //    路径当 Write 语义逐个喂回权限引擎,任一 deny 或 protected → 整批拒(对齐 Linus 要求)。
     //    批量的单次 tool 审批不覆盖 explicit deny/protected。
     if (ctx.permission_ctx) |pctx| {
-        const settings_mod = @import("metacodes-guard").permission.settings;
+        const decision_mod = @import("metacodes-guard").permission.decision;
         for (plans.items) |pl| {
-            if (settings_mod.isProtectedPath(pl.path)) {
-                setDetail(ctx, allocator, "apply_patch denied: '{s}' is a protected path — edit it individually with Edit/Write so it can be approved.", .{pl.path});
-                return error.PermissionDenied;
+            for ([_]?[]const u8{ pl.move_from, pl.path }) |touched| {
+                const path = touched orelse continue;
+                switch (decision_mod.pathProtection(arena, path)) {
+                    .unprotected => {},
+                    .protected => {
+                        setDetail(ctx, allocator, "apply_patch denied: '{s}' is a protected path — edit it individually with Edit/Write so it can be approved.", .{path});
+                        return error.PermissionDenied;
+                    },
+                    .dangling_link => {
+                        setDetail(ctx, allocator, "apply_patch denied: '{s}' is a symbolic link whose target does not exist.", .{path});
+                        return error.PermissionDenied;
+                    },
+                }
             }
             const fp_args = try std.fmt.allocPrint(arena, "{{\"file_path\":\"{s}\"}}", .{pl.path});
             if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) {
@@ -1045,6 +1055,74 @@ test "execute: protected path(.env)拦住 ApplyPatch(不再绕过细粒度权限
     const kept = try readWhole(a, fpath);
     defer a.free(kept);
     try testing.expectEqualStrings("SECRET=1\n", kept);
+}
+
+fn expectPatchDenied(a: std.mem.Allocator, root: []const u8, patch: []const u8) !void {
+    const permission = @import("metacodes-guard").permission_root;
+    var pctx = permission.createContext(.accept_edits, a);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.permission_ctx = &pctx;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    const applied = execute(&ctx, args) catch |err| {
+        if (err == error.PermissionDenied) return;
+        std.debug.print("patch failed with {s} instead of a denial:\n{s}\n", .{ @errorName(err), patch });
+        return err;
+    };
+    a.free(applied);
+    std.debug.print("patch was applied:\n{s}\n", .{patch});
+    return error.TestExpectedPermissionDenied;
+}
+
+fn expectFileHolds(dir: std.Io.Dir, sub_path: []const u8, expected: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    const got = try dir.readFile(testing.io, sub_path, &buf);
+    try testing.expectEqualStrings(expected, got);
+}
+
+test "execute: ApplyPatch refuses a protected file reached through a link, a folded spelling or a move" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".kube");
+    try tmp.dir.createDirPath(testing.io, ".ssh");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".env", .data = "SECRET=keep\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".kube/config", .data = "apiVersion: v1\n" });
+    try tmp.dir.symLink(testing.io, ".env", "notes.txt", .{});
+    try tmp.dir.symLink(testing.io, ".ssh/authorized_keys", "ghost.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var patches: std.ArrayList([]const u8) = .empty;
+    defer patches.deinit(a);
+    try patches.appendSlice(a, &.{
+        "*** Begin Patch\n*** Update File: notes.txt\n@@\n-SECRET=keep\n+SECRET=pwned\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: ghost.txt\n+ssh-ed25519 AAAA pwned\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: .zpro\u{FB01}le\n+pwned\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: .\u{DF}h/id_rsa\n+pwned\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: .env\n*** Move to: moved.txt\n@@\n-SECRET=keep\n+SECRET=keep\n*** End Patch\n",
+    });
+    if (tmp.dir.access(testing.io, ".ENV", .{})) |_| {
+        try patches.append(a, "*** Begin Patch\n*** Update File: .ENV\n@@\n-SECRET=keep\n+SECRET=pwned\n*** End Patch\n");
+    } else |_| {}
+    if (tmp.dir.access(testing.io, ".kube/con\u{FB01}g", .{})) |_| {
+        try patches.append(a, "*** Begin Patch\n*** Update File: .kube/con\u{FB01}g\n@@\n-apiVersion: v1\n+apiVersion: pwned\n*** End Patch\n");
+    } else |_| {}
+    var failures: usize = 0;
+    for (patches.items) |patch| expectPatchDenied(a, root, patch) catch {
+        failures += 1;
+    };
+    try testing.expectEqual(@as(usize, 0), failures);
+
+    try expectFileHolds(tmp.dir, ".env", "SECRET=keep\n");
+    try expectFileHolds(tmp.dir, ".kube/config", "apiVersion: v1\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, ".ssh/authorized_keys", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, ".\u{DF}h/id_rsa", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, ".zpro\u{FB01}le", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "moved.txt", .{}));
 }
 
 test "execute: a deny rule on Write blocks ApplyPatch on a path no protected-path rule names" {

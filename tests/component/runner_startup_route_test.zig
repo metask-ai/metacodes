@@ -87,7 +87,21 @@ const Case = struct {
         return self.runWith(cli, self.work, env, args, no_probe);
     }
 
+    fn runCliBriefly(self: *Case, env: []const []const u8, args: []const []const u8, timeout_ms: u64, stderr_path: []const u8) !?Run {
+        const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
+        const cli = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, std.mem.span(raw_cli), self.arena());
+        const wrap = [_][]const u8{ "/bin/sh", "-c", "exec \"$@\" 2>\"$0\"", stderr_path };
+        return self.runTimed(&wrap, cli, self.work, env, args, false, timeout_ms) catch |err| switch (err) {
+            error.Timeout => null,
+            else => err,
+        };
+    }
+
     fn runWith(self: *Case, binary: []const u8, cwd: []const u8, env: []const []const u8, args: []const []const u8, no_probe: bool) !Run {
+        return self.runTimed(&.{}, binary, cwd, env, args, no_probe, 60_000);
+    }
+
+    fn runTimed(self: *Case, wrap: []const []const u8, binary: []const u8, cwd: []const u8, env: []const []const u8, args: []const []const u8, no_probe: bool, timeout_ms: u64) !Run {
         const a = self.arena();
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
         const base = [_][]const u8{
@@ -108,10 +122,11 @@ const Case = struct {
             try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         }
         for (env) |assignment| try argv.append(a, (try a.dupeZ(u8, assignment)).ptr);
+        for (wrap) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for ([_][]const u8{ binary, "--state-dir", self.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
-        const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, cwd);
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, timeout_ms, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, cwd);
         return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
     }
 
@@ -550,7 +565,7 @@ fn keptSessionListing(case: *Case, gateway: []const u8) ?[]u8 {
     return core.api_metask_listing.kept(testing.allocator, case.state, .{ .session = .{ .gateway = gateway, .bearer = "" } });
 }
 
-test "runner start #1276: a Metask session with no chosen model stops -p, with and without --provider metask, before any request" {
+test "runner start #1276: a Metask session with no chosen model and no DeepSeek model listed stops -p, with and without --provider metask, after the listing and before any turn" {
     for ([_][]const []const u8{ &.{ "-p", "hi" }, &.{ "--provider", "metask", "-p", "hi" } }) |args| {
         var case: Case = undefined;
         try case.init();
@@ -564,7 +579,116 @@ test "runner start #1276: a Metask session with no chosen model stops -p, with a
         try testing.expectEqual(@as(i32, 2), out.exit_code);
         try expectContains(out.stderr, UNCHOSEN);
         try expectAbsent(out.stderr, SESSION_TOKEN);
-        try testing.expectEqual(@as(usize, 0), gateway.requestCount());
+        try testing.expectEqual(@as(usize, 1), gateway.requestCount());
+        try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+    }
+}
+
+const DEEPSEEK_V4_PRO_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"deepseek-v3.2\",\"max_input_tokens\":128000,\"max_tokens\":8000},{\"id\":\"deepseek-v4-pro\",\"max_input_tokens\":128000,\"max_tokens\":8000}]}";
+const OTHER_DEEPSEEK_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"deepseek-v3.2\",\"max_input_tokens\":128000,\"max_tokens\":8000},{\"id\":\"deepseek-r2\",\"max_input_tokens\":128000,\"max_tokens\":8000}]}";
+
+test "runner start: a Metask session with no chosen model binds deepseek-v4-pro for -p, with and without --provider metask, when the gateway lists it" {
+    for ([_][]const []const u8{ &.{ "-p", "hi" }, &.{ "--provider", "metask", "-p", "hi" } }) |args| {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var gateway = try harness.MockServer.startCassette(&.{ DEEPSEEK_V4_PRO_MODELS, ANTHROPIC_SSE }, 0);
+        defer gateway.stop();
+        try case.storeSession(try originOf(a, gateway));
+
+        const out = try case.runProbing(&.{}, args);
+        try expectListingThenTurn(out, gateway, SESSION_TOKEN, "deepseek-v4-pro");
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "No model was chosen; started on deepseek-v4-pro. /model chooses another.\n"));
+        try expectAbsent(out.stderr, UNCHOSEN);
+        try expectAbsent(out.stderr, SESSION_TOKEN);
+    }
+}
+
+test "runner start: a Metask session with no chosen model binds the first listed deepseek model for -p when deepseek-v4-pro is not listed" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ OTHER_DEEPSEEK_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+
+    const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    try expectListingThenTurn(out, gateway, SESSION_TOKEN, "deepseek-v3.2");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "No model was chosen; started on deepseek-v3.2. /model chooses another.\n"));
+    try expectAbsent(out.stderr, UNCHOSEN);
+}
+
+const MIXED_CASE_DEEPSEEK_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"DeepSeek-V3.2\",\"max_input_tokens\":128000,\"max_tokens\":8000},{\"id\":\"deepseek-r2\",\"max_input_tokens\":128000,\"max_tokens\":8000}]}";
+
+test "runner start: a Metask session with no chosen model matches the deepseek prefix in any case for -p" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ MIXED_CASE_DEEPSEEK_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+
+    const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    try expectListingThenTurn(out, gateway, SESSION_TOKEN, "DeepSeek-V3.2");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "No model was chosen; started on DeepSeek-V3.2. /model chooses another.\n"));
+}
+
+test "runner start: a Metask session with no chosen model leaves the chosen model to a later start" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ DEEPSEEK_V4_PRO_MODELS, ANTHROPIC_SSE, OTHER_DEEPSEEK_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+
+    const first = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    try testing.expectEqual(@as(i32, 0), first.exit_code);
+    try testing.expectEqualStrings("\"deepseek-v4-pro\"", (gateway.requestAt(1) orelse return error.NoRequestCaptured).jsonField("model") orelse "");
+    const second = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ second.exit_code, second.stderr });
+    try testing.expectEqual(@as(i32, 0), second.exit_code);
+    try testing.expectEqual(@as(usize, 4), gateway.requestCount());
+    try testing.expectEqualStrings("\"deepseek-v3.2\"", (gateway.requestAt(3) orelse return error.NoRequestCaptured).jsonField("model") orelse "");
+}
+
+test "runner start: serve on a Metask session with no chosen model lists the gateway and keeps serving on a DeepSeek model, and stops with exit 2 when none is listed" {
+    {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var gateway = try harness.MockServer.startCassette(&.{DEEPSEEK_V4_PRO_MODELS}, 0);
+        defer gateway.stop();
+        try case.storeSession(try originOf(a, gateway));
+        const stderr_path = try case.path("serve.stderr");
+        if (try case.runCliBriefly(&.{"METACODES_TUI=zig"}, &.{ "serve", "0" }, 8_000, stderr_path)) |out| {
+            std.debug.print("serve exited {d}\n", .{out.exit_code});
+            return error.ServeExited;
+        }
+        try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+        const stderr = try case.tmp.dir.readFileAlloc(testing.io, "serve.stderr", a, .limited(1 << 20));
+        errdefer std.debug.print("serve stderr:\n{s}\n", .{stderr});
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, stderr, "No model was chosen; started on deepseek-v4-pro. /model chooses another.\n"));
+    }
+    {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var gateway = try harness.MockServer.startCassette(&.{GATEWAY_MODELS}, 0);
+        defer gateway.stop();
+        try case.storeSession(try originOf(a, gateway));
+        const out = (try case.runCliBriefly(&.{"METACODES_TUI=zig"}, &.{ "serve", "0" }, 60_000, try case.path("serve.stderr"))) orelse return error.ServeKeptRunning;
+        const stderr = try case.tmp.dir.readFileAlloc(testing.io, "serve.stderr", a, .limited(1 << 20));
+        errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, stderr });
+        try testing.expectEqual(@as(i32, 2), out.exit_code);
+        try expectContains(stderr, UNCHOSEN);
+        try expectAbsent(stderr, "No model was chosen");
+        try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
     }
 }
 test "runner start #1276: --provider metask with a Metask key and no model lists the key's gateway with the key, once, and binds its first model" {
@@ -671,7 +795,7 @@ test "runner start #1276: --provider metask with a key on a gateway and no model
     try expectListingThenTurn(out, gateway, LISTING_KEY, "glm-5");
 }
 
-test "runner start #1276: a Metask session started with --provider metask --base-url and no chosen model stops -p before any request, and names no address" {
+test "runner start #1276: a Metask session started with --provider metask --base-url and no chosen model lists only the named address and stops -p when it lists no DeepSeek model" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
@@ -686,7 +810,8 @@ test "runner start #1276: a Metask session started with --provider metask --base
     try testing.expectEqual(@as(i32, 2), out.exit_code);
     try expectContains(out.stderr, UNCHOSEN);
     try testing.expectEqual(@as(usize, 0), stored.requestCount());
-    try testing.expectEqual(@as(usize, 0), named.requestCount());
+    try testing.expectEqual(@as(usize, 1), named.requestCount());
+    try testing.expectEqual(@as(usize, 1), listingRequests(named));
 }
 test "runner start #1276: a Metask session whose gateway does not list uses the list kept on this machine, and METACODES_NO_PROBE uses it without asking" {
     var case: Case = undefined;
@@ -720,13 +845,13 @@ test "runner start #1276: a Metask session whose gateway does not list uses the 
     try testing.expect(std.mem.startsWith(u8, requestLine(quiet.requestAt(0).?), "GET /v1/models"));
 }
 
-test "runner start #1276: with no model list and no kept copy, -p, serve and --web stop with exit 2 and send nothing" {
+test "runner start #1276: with no model list and no kept copy, -p and serve stop with exit 2 and send nothing" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
     const a = case.arena();
     try case.storeSession(try closedOrigin(a));
-    for ([_][]const []const u8{ &.{ "-p", "hi" }, &.{ "serve", "0" }, &.{ "--web", "0" } }) |args| {
+    for ([_][]const []const u8{ &.{ "-p", "hi" }, &.{ "serve", "0" } }) |args| {
         const out = if (std.mem.eql(u8, args[0], "-p")) try case.runProbing(&.{}, args) else try case.runCli(&.{"METACODES_TUI=zig"}, args, false);
         errdefer std.debug.print("{s}: exit {d}; stderr:\n{s}\n", .{ args[0], out.exit_code, out.stderr });
         try testing.expectEqual(@as(i32, 2), out.exit_code);
@@ -759,7 +884,7 @@ test "runner start #1276: a chosen model makes no listing request of the start's
     try testing.expectEqualStrings("\"glm-5-air\"", (gateway.lastRequest() orelse return error.NoRequestCaptured).jsonField("model") orelse "");
 }
 
-test "runner start #1276: signing out deletes the kept list, and the next start with no chosen model stops before any listing" {
+test "runner start #1276: signing out deletes the kept list, and the next start with no chosen model lists again and stops" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
@@ -783,7 +908,8 @@ test "runner start #1276: signing out deletes the kept list, and the next start 
     const again = try case.runProbing(&.{}, &.{ "-p", "hi" });
     try testing.expectEqual(@as(i32, 2), again.exit_code);
     try expectContains(again.stderr, UNCHOSEN);
-    try testing.expectEqual(@as(usize, 2), gateway.requestCount());
+    try testing.expectEqual(@as(usize, 3), gateway.requestCount());
+    try testing.expectEqual(@as(usize, 2), listingRequests(gateway));
 }
 test "runner start #1276: an expired session with a chosen model is renewed once and the turn carries the renewed token" {
     var case: Case = undefined;
@@ -1237,6 +1363,129 @@ test "runner -p #1559: on the Metask key route a chat-only model still goes to /
     try expectAbsent(out.stderr, METASK_KEY);
 }
 
+const UNSUPPORTED_CHAT_BODY = "{\"error\":{\"code\":\"unsupported_endpoint\",\"message\":\"该模型不支持接口 /v1/chat/completions: glm-5.3\",\"type\":\"invalid_request_error\"}}";
+const CHAT_NEXT_STEP = "Send it to Chat Completions";
+
+fn expectChatRefusedWithoutChatNextStep(out: Run, gateway: *harness.MockServer, turns: usize) !void {
+    errdefer {
+        std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+        for (0..gateway.requestCount()) |index| std.debug.print("request {d}: {s}\n", .{ index, requestLine(gateway.requestAt(index).?) });
+    }
+    try testing.expectEqual(@as(i32, 1), out.exit_code);
+    try testing.expectEqual(@as(usize, 0), messagesRequests(gateway));
+    try testing.expectEqual(turns, chatTurns(gateway));
+    try expectContains(out.stderr, "HTTP 400");
+    try expectAbsent(out.stderr, CHAT_NEXT_STEP);
+    try expectAbsent(out.stderr, "--openai-protocol chat_completions");
+}
+
+test "runner -p #1572: an explicit --openai-protocol chat_completions on the Metask key route that the gateway refuses with unsupported_endpoint is not told to send it to Chat Completions" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var refused = try harness.MockServer.startRepeatingStatus(UNSUPPORTED_CHAT_BODY, "HTTP/1.1 400 Bad Request", "");
+    defer refused.stop();
+    const out = try case.run(&.{
+        "METASK_API_KEY=" ++ METASK_KEY,
+        try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}", .{try originOf(a, refused)}),
+    }, &.{ "--provider", "metask", "--openai-protocol", "chat_completions", "--model", "glm-5.3", "-p", "hi" });
+    try expectChatRefusedWithoutChatNextStep(out, refused, 1);
+    try expectAbsent(out.stderr, METASK_KEY);
+}
+
+test "runner -p #1572: an explicit --openai-protocol chat_completions on the Metask session route that the gateway refuses with unsupported_endpoint is not told to send it to Chat Completions, though the chosen offer is the Messages one" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startHttpCassette(
+        &.{ MESSAGES_FALSE, UNSUPPORTED_CHAT_BODY },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request" },
+    );
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    const out = try case.runProbing(&.{}, &.{ "--provider", "metask", "--openai-protocol", "chat_completions", "--model", "glm-5.3", "-p", "hi" });
+    try expectChatRefusedWithoutChatNextStep(out, gateway, 1);
+    try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+}
+
+test "runner -p #1572: a Metask session turn the gateway refuses on /v1/messages with unsupported_endpoint is still told to send it to Chat Completions" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startHttpCassette(
+        &.{ MESSAGES_STALE, UNSUPPORTED_ENDPOINT_BODY },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request" },
+    );
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    const out = try case.runProbing(&.{}, &.{ "--model", GLM_FLASH_NICE, "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 1), out.exit_code);
+    try testing.expectEqual(@as(usize, 1), messagesRequests(gateway));
+    try testing.expect(std.mem.startsWith(u8, lastLine(out.stderr), "Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions"));
+}
+
+const KeyRouteBinary = enum { runner, cli };
+
+fn expectKeyRoutePaths(binary: KeyRouteBinary) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    for ([_][]const u8{ "", "/v1/messages", "/v1/messages/" }) |suffix| {
+        for ([_]bool{ false, true }) |chat| {
+            var gateway = try harness.MockServer.startRepeatingStatus(UNSUPPORTED_ENDPOINT_BODY, "HTTP/1.1 400 Bad Request", "");
+            defer gateway.stop();
+            const env = [_][]const u8{
+                "METASK_API_KEY=" ++ METASK_KEY,
+                try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}{s}", .{ try originOf(a, gateway), suffix }),
+            };
+            const args: []const []const u8 = if (chat)
+                &.{ "--provider", "metask", "--openai-protocol", "chat_completions", "--model", "glm-5.3", "-p", "hi" }
+            else
+                &.{ "--provider", "metask", "--model", "glm-5.3", "-p", "hi" };
+            const out = switch (binary) {
+                .runner => try case.run(&env, args),
+                .cli => try case.runCli(&env, args, true),
+            };
+            const expected = if (chat) "POST /v1/chat/completions HTTP/1.1" else "POST /v1/messages HTTP/1.1";
+            errdefer {
+                std.debug.print("{s} METACODES_BASE_URL=<origin>{s} chat={}: exit {d}; stderr:\n{s}\n", .{ @tagName(binary), suffix, chat, out.exit_code, out.stderr });
+                for (0..gateway.requestCount()) |index| std.debug.print("request {d}: {s}\n", .{ index, requestLine(gateway.requestAt(index).?) });
+            }
+            try testing.expectEqual(@as(usize, 1), gateway.requestCount());
+            try testing.expectEqualStrings(expected, requestLine(gateway.lastRequest().?));
+            try expectAbsent(out.stderr, METASK_KEY);
+        }
+        var alias_gateway = try harness.MockServer.startRepeatingStatus(UNSUPPORTED_ENDPOINT_BODY, "HTTP/1.1 400 Bad Request", "");
+        defer alias_gateway.stop();
+        const alias_env = [_][]const u8{"METASK_API_KEY=" ++ METASK_KEY};
+        const alias_args = [_][]const u8{ "--provider", "anthropic", "--base-url", try std.fmt.allocPrint(a, "{s}{s}", .{ try originOf(a, alias_gateway), suffix }), "--model", "glm-5.3", "-p", "hi" };
+        const alias_out = switch (binary) {
+            .runner => try case.run(&alias_env, &alias_args),
+            .cli => try case.runCli(&alias_env, &alias_args, true),
+        };
+        errdefer {
+            std.debug.print("{s} --provider anthropic --base-url <origin>{s}: exit {d}; stderr:\n{s}\n", .{ @tagName(binary), suffix, alias_out.exit_code, alias_out.stderr });
+            for (0..alias_gateway.requestCount()) |index| std.debug.print("request {d}: {s}\n", .{ index, requestLine(alias_gateway.requestAt(index).?) });
+        }
+        try testing.expectEqual(@as(usize, 1), alias_gateway.requestCount());
+        try testing.expectEqualStrings("POST /v1/messages HTTP/1.1", requestLine(alias_gateway.lastRequest().?));
+        try expectAbsent(alias_out.stderr, METASK_KEY);
+    }
+}
+
+test "runner -p #1605: metacodes-runner --provider metask or its alias anthropic with the base URL at the origin or the Messages URL sends to /v1/messages, and metask with --openai-protocol chat_completions to /v1/chat/completions" {
+    try expectKeyRoutePaths(.runner);
+}
+
+test "runner -p #1605: metacodes --provider metask or its alias anthropic with the base URL at the origin or the Messages URL sends to /v1/messages, and metask with --openai-protocol chat_completions to /v1/chat/completions" {
+    try expectKeyRoutePaths(.cli);
+}
+
 const TASK_CALL_SSE =
     "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_task\",\"type\":\"function\",\"function\":{\"name\":\"Task\",\"arguments\":\"{\\\"subagent_type\\\":\\\"general-purpose\\\",\\\"prompt\\\":\\\"say ok\\\",\\\"description\\\":\\\"probe\\\"}\"}}]}}]}\n\n" ++
     "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
@@ -1334,4 +1583,376 @@ test "runner start #1559: a subagent of a session on a model the list serves on 
     try testing.expectEqual(@as(i32, 0), out.exit_code);
     try testing.expectEqual(@as(usize, 0), chatTurns(gateway));
     try testing.expectEqual(@as(usize, 3), messagesTurns(gateway));
+}
+
+test "runner -p: --openai-protocol wins over METACODES_OPENAI_PROTOCOL, and the variable applies without the flag" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var flagged = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer flagged.stop();
+    const flagged_url = try std.fmt.allocPrint(a, "{s}/v1/chat/completions", .{try originOf(a, flagged)});
+    const out = try case.run(&.{"METACODES_OPENAI_PROTOCOL=responses"}, &.{ "--api-key", "sk-openai-test", "--base-url", flagged_url, "--openai-protocol", "chat", "--model", "gpt-5.3-codex", "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    const chat_turn = flagged.requestAt(0) orelse return error.NoRequestCaptured;
+    try testing.expect(chat_turn.jsonField("messages") != null);
+    try testing.expect(chat_turn.jsonField("input") == null);
+
+    var by_variable = try harness.MockServer.startCassette(&.{RESPONSES_SSE}, 0);
+    defer by_variable.stop();
+    const variable_url = try std.fmt.allocPrint(a, "{s}/v1/chat/completions", .{try originOf(a, by_variable)});
+    const variable_out = try case.run(&.{"METACODES_OPENAI_PROTOCOL=responses"}, &.{ "--api-key", "sk-openai-test", "--base-url", variable_url, "--model", "gpt-5.3-codex", "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ variable_out.exit_code, variable_out.stderr });
+    try testing.expectEqual(@as(i32, 0), variable_out.exit_code);
+    const responses_turn = by_variable.requestAt(0) orelse return error.NoRequestCaptured;
+    try testing.expect(responses_turn.jsonField("input") != null);
+    try testing.expect(responses_turn.jsonField("messages") == null);
+}
+
+test "runner -p: --auth-precedence wins over METACODES_AUTH_PRECEDENCE, and the variable applies without the flag" {
+    const shell_key = "sk-metask-shell-precedence";
+    const stored_token = "at-auth-json-precedence";
+    const Row = struct { flag: ?[]const u8, variable: []const u8, shell_key_sent: bool };
+    for ([_]Row{
+        .{ .flag = "api-key-first", .variable = "oauth-first", .shell_key_sent = true },
+        .{ .flag = "oauth-first", .variable = "api-key-first", .shell_key_sent = false },
+        .{ .flag = null, .variable = "oauth-first", .shell_key_sent = false },
+        .{ .flag = null, .variable = "api-key-first", .shell_key_sent = true },
+    }) |row| {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var creds = core.core_auth.StoredCredentials{ .oauth = .{
+            .access_token = try testing.allocator.dupe(u8, stored_token),
+            .refresh_token = try testing.allocator.dupe(u8, "rt-auth-json-precedence"),
+            .expires_at = 4102444800,
+        } };
+        defer creds.deinit(testing.allocator);
+        try core.core_auth.saveToPath(testing.allocator, try std.fs.path.join(a, &.{ case.state, "auth.json" }), creds);
+        var server = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+        defer server.stop();
+        const env = [_][]const u8{
+            "METASK_API_KEY=" ++ shell_key,
+            try std.fmt.allocPrint(a, "METACODES_AUTH_PRECEDENCE={s}", .{row.variable}),
+            try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}/v1/messages", .{try originOf(a, server)}),
+        };
+        const with_flag = [_][]const u8{ "--auth-precedence", row.flag orelse "", "--model", "glm-5", "-p", "hi" };
+        const args: []const []const u8 = if (row.flag != null) &with_flag else with_flag[2..];
+        const out = try case.run(&env, args);
+        errdefer std.debug.print("flag {?s} variable {s}\n", .{ row.flag, row.variable });
+        if (row.shell_key_sent) {
+            try expectRequest(out, server, 1, "/v1/messages", shell_key, "glm-5");
+        } else {
+            errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+            try testing.expectEqual(@as(i32, 1), out.exit_code);
+            try expectContains(out.stderr, "Metask login is incomplete.");
+            try testing.expectEqual(@as(usize, 0), server.requestCount());
+        }
+        try expectAbsent(out.stderr, shell_key);
+        try expectAbsent(out.stderr, stored_token);
+    }
+}
+
+const HOUSE_KEY_ENV = "HOUSE_MESSAGES_KEY";
+const HOUSE_KEY = "sk-placeholder-house-messages-key";
+
+fn houseConfig(a: std.mem.Allocator, origin: []const u8, messages_base: []const u8, with_openai: bool) ![]const u8 {
+    const openai_channel = if (with_openai)
+        try std.fmt.allocPrint(a, ", {{\"id\": \"openai\", \"base_url\": \"{s}/relay/v1\", \"protocol\": \"openai_chat\"}}", .{origin})
+    else
+        "";
+    return std.fmt.allocPrint(a,
+        \\{{"custom_providers": {{"house-messages": {{
+        \\  "display_name": "House messages",
+        \\  "credential_kinds": ["api_key"],
+        \\  "env_aliases": [{{"name": "{s}", "kind": "api_key", "canonical": true}}],
+        \\  "channels": [{{"id": "anthropic", "base_url": "{s}{s}", "protocol": "anthropic_messages"}}{s}],
+        \\  "models": [{{"request_model_id": "house-model", "display_name": "House model"}}]}}}}}}
+    , .{ HOUSE_KEY_ENV, origin, messages_base, openai_channel });
+}
+
+fn runBinary(case: *Case, binary: KeyRouteBinary, env: []const []const u8, args: []const []const u8) !Run {
+    return switch (binary) {
+        .runner => try case.run(env, args),
+        .cli => try case.runCli(env, args, true),
+    };
+}
+
+fn expectMessagesBaseDropsV1(binary: KeyRouteBinary) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+
+    var deepseek = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer deepseek.stop();
+    const deepseek_base = try std.fmt.allocPrint(a, "{s}/anthropic/v1", .{try originOf(a, deepseek)});
+    const flag = try runBinary(&case, binary, &.{"DEEPSEEK_API_KEY=" ++ DEEPSEEK_KEY}, &.{ "--provider", "deepseek", "--channel", "anthropic", "--model", "deepseek-flash", "--base-url", deepseek_base, "-p", "hi" });
+    try expectRequest(flag, deepseek, 1, "/anthropic/v1/messages", DEEPSEEK_KEY, "deepseek-flash");
+    try expectAbsent(flag.stderr, DEEPSEEK_KEY);
+
+    var metask = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer metask.stop();
+    const metask_base = try std.fmt.allocPrint(a, "{s}/v1", .{try originOf(a, metask)});
+    const metask_run = try runBinary(&case, binary, &.{"METASK_API_KEY=" ++ METASK_KEY}, &.{ "--provider", "metask", "--model", "glm-5.3", "--base-url", metask_base, "-p", "hi" });
+    try expectRequest(metask_run, metask, 1, "/v1/messages", METASK_KEY, "glm-5.3");
+    try expectAbsent(metask_run.stderr, METASK_KEY);
+
+    var relay = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try houseConfig(a, try originOf(a, relay), "/relay/v1/", false));
+    const config_run = try runBinary(&case, binary, &.{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY}, &.{ "--provider", "house-messages", "--model", "house-model", "-p", "hi" });
+    try expectRequest(config_run, relay, 1, "/relay/v1/messages", HOUSE_KEY, "house-model");
+    try expectAbsent(config_run.stderr, HOUSE_KEY);
+}
+
+test "runner -p protocol route: metacodes-runner sends a Messages base ending in /v1 to <base>/messages: --base-url on a built-in channel, a Metask --base-url, and a hand-written config.json channel" {
+    try expectMessagesBaseDropsV1(.runner);
+}
+
+test "runner -p protocol route: metacodes sends a Messages base ending in /v1 to <base>/messages: --base-url on a built-in channel, a Metask --base-url, and a hand-written config.json channel" {
+    try expectMessagesBaseDropsV1(.cli);
+}
+
+fn expectChatBody(captured: harness.CapturedRequest) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, captured.body(), .{});
+    defer parsed.deinit();
+    const body = parsed.value.object;
+    try testing.expect(body.get("messages") != null);
+    try testing.expect(body.get("stream_options") != null);
+    try testing.expect(body.get("input") == null);
+}
+
+const PROTOCOL_MOVE_NOTE = "note: the OpenAI protocol chat_completions moves House messages from its Anthropic Messages route to its OpenAI route: ";
+
+fn expectExplicitProtocolMoves(binary: KeyRouteBinary) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{ OPENAI_SSE, OPENAI_SSE }, 0);
+    defer relay.stop();
+    const origin = try originOf(a, relay);
+    try case.write("state/config.json", try houseConfig(a, origin, "/relay", true));
+    const note = try std.fmt.allocPrint(a, "{s}{s}/relay/v1/chat/completions\n", .{ PROTOCOL_MOVE_NOTE, origin });
+
+    const flag = try runBinary(&case, binary, &.{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY}, &.{ "--provider", "house-messages", "--model", "house-model", "--openai-protocol", "chat_completions", "-p", "hi" });
+    try expectRequest(flag, relay, 1, "/relay/v1/chat/completions", HOUSE_KEY, "house-model");
+    try testing.expect(headerValue(relay.lastRequest().?, "anthropic-version") == null);
+    try expectChatBody(relay.lastRequest().?);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, flag.stderr, note));
+
+    const env = try runBinary(&case, binary, &.{ HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY, "METACODES_OPENAI_PROTOCOL=chat" }, &.{ "--provider", "house-messages", "--model", "house-model", "-p", "hi" });
+    try expectRequest(env, relay, 2, "/relay/v1/chat/completions", HOUSE_KEY, "house-model");
+    try expectChatBody(relay.lastRequest().?);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, env.stderr, note));
+    try expectAbsent(env.stderr, HOUSE_KEY);
+}
+
+test "runner -p protocol route: metacodes-runner with an explicit OpenAI protocol on a provider whose default route is Messages moves to its OpenAI route and says so in one line" {
+    try expectExplicitProtocolMoves(.runner);
+}
+
+test "runner -p protocol route: metacodes with an explicit OpenAI protocol on a provider whose default route is Messages moves to its OpenAI route and says so in one line" {
+    try expectExplicitProtocolMoves(.cli);
+}
+
+test "runner -p protocol route: an explicit OpenAI protocol on a provider with only a Messages route, or with --channel naming its Messages route, exits 2 before any request and says why" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{ ANTHROPIC_SSE, ANTHROPIC_SSE }, 0);
+    defer relay.stop();
+    const origin = try originOf(a, relay);
+
+    try case.write("state/config.json", try houseConfig(a, origin, "/relay", false));
+    const only_messages = try case.run(&.{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY}, &.{ "--provider", "house-messages", "--model", "house-model", "--openai-protocol", "chat_completions", "-p", "hi" });
+    errdefer std.debug.print("only Messages: exit {d}; stderr:\n{s}\n", .{ only_messages.exit_code, only_messages.stderr });
+    try testing.expectEqual(@as(i32, 2), only_messages.exit_code);
+    try testing.expectEqual(@as(usize, 0), relay.requestCount());
+    try testing.expectEqualStrings("error: the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and House messages has none: its route speaks Anthropic Messages. Drop the protocol, or choose a provider with an OpenAI route.", lastLine(only_messages.stderr));
+
+    try case.write("state/config.json", try houseConfig(a, origin, "/relay", true));
+    const named_channel = try case.run(&.{ HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY, "METACODES_OPENAI_PROTOCOL=chat_completions" }, &.{ "--provider", "house-messages", "--channel", "anthropic", "--model", "house-model", "-p", "hi" });
+    errdefer std.debug.print("--channel anthropic: exit {d}; stderr:\n{s}\n", .{ named_channel.exit_code, named_channel.stderr });
+    try testing.expectEqual(@as(i32, 2), named_channel.exit_code);
+    try testing.expectEqual(@as(usize, 0), relay.requestCount());
+    try testing.expectEqualStrings("error: --channel or --offer chose the Anthropic Messages route of House messages, and the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route. Drop one of them, or choose its OpenAI route: --channel openai", lastLine(named_channel.stderr));
+}
+
+const RESPONSE_FORMAT_WARNING = "warning: --response-format json_object is not sent: Anthropic Messages has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).\n";
+
+test "runner -p protocol route: --response-format on a Messages route is left out of the request with one warning; without it, or on an OpenAI route, there is none" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{ ANTHROPIC_SSE, ANTHROPIC_SSE, OPENAI_SSE }, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try houseConfig(a, try originOf(a, relay), "/relay", true));
+    const env = [_][]const u8{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY};
+
+    const asked = try case.run(&env, &.{ "--provider", "house-messages", "--model", "house-model", "--response-format", "json_object", "-p", "hi" });
+    try expectRequest(asked, relay, 1, "/relay/v1/messages", HOUSE_KEY, "house-model");
+    try testing.expect(relay.lastRequest().?.jsonField("response_format") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, asked.stderr, RESPONSE_FORMAT_WARNING));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, asked.stderr, "response_format"));
+
+    const plain = try case.run(&env, &.{ "--provider", "house-messages", "--model", "house-model", "-p", "hi" });
+    try expectRequest(plain, relay, 2, "/relay/v1/messages", HOUSE_KEY, "house-model");
+    try expectAbsent(plain.stderr, "response_format");
+
+    const chat = try case.run(&env, &.{ "--provider", "house-messages", "--channel", "openai", "--model", "house-model", "--response-format", "json_object", "-p", "hi" });
+    try expectRequest(chat, relay, 3, "/relay/v1/chat/completions", HOUSE_KEY, "house-model");
+    try testing.expectEqualStrings("{\"type\":\"json_object\"}", relay.lastRequest().?.jsonField("response_format") orelse "");
+    try expectAbsent(chat.stderr, "response_format");
+}
+
+test "runner -p protocol route: --response-format on a Bedrock Converse route is left out of the request with one warning that names Bedrock Converse" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    const es = core.api_aws_event_stream;
+    var reply: std.ArrayList(u8) = .empty;
+    for ([_][2][]const u8{
+        .{ "messageStart", "{\"role\":\"assistant\"}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"done\"}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+        .{ "messageStop", "{\"stopReason\":\"end_turn\"}" },
+        .{ "metadata", "{\"usage\":{\"inputTokens\":3,\"outputTokens\":1}}" },
+    }) |event| try reply.appendSlice(a, try es.encodeEvent(a, event[0], event[1]));
+    var relay = try harness.MockServer.startCassette(&.{reply.items}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try std.fmt.allocPrint(a,
+        \\{{"custom_providers": {{"house-bedrock": {{
+        \\  "display_name": "House Bedrock",
+        \\  "credential_kinds": ["api_key"],
+        \\  "env_aliases": [{{"name": "{s}", "kind": "api_key", "canonical": true}}],
+        \\  "channels": [{{"id": "bedrock", "base_url": "{s}/relay", "protocol": "bedrock_converse"}}],
+        \\  "models": [{{"request_model_id": "house-model", "display_name": "House model"}}]}}}}}}
+    , .{ HOUSE_KEY_ENV, try originOf(a, relay) }));
+
+    const asked = try case.run(&.{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY}, &.{ "--provider", "house-bedrock", "--model", "house-model", "--response-format", "json_object", "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ asked.exit_code, asked.stderr });
+    try testing.expectEqual(@as(i32, 0), asked.exit_code);
+    try testing.expectEqual(@as(usize, 1), relay.requestCount());
+    const captured = relay.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("POST /relay/model/house-model/converse-stream HTTP/1.1", requestLine(captured));
+    try testing.expect(std.mem.indexOf(u8, captured.body(), "response_format") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, asked.stderr, "warning: --response-format json_object is not sent: Bedrock Converse has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, asked.stderr, "response_format"));
+}
+
+const RESPONSES_SSE =
+    "event: response.output_text.delta\n" ++
+    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"ok\"}\n\n" ++
+    "event: response.completed\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":1}}}\n\n";
+
+const OpenAiWire = enum { chat_completions, responses };
+
+fn expectOpenAiTurn(run: Run, server: *harness.MockServer, request_path: []const u8, wire: OpenAiWire) !void {
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ run.exit_code, run.stderr });
+    const captured = server.lastRequest() orelse return error.NoRequestCaptured;
+    var line_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&line_buf, "POST {s} HTTP/1.1", .{request_path}), requestLine(captured));
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, captured.body(), .{});
+    defer parsed.deinit();
+    const body = parsed.value.object;
+    const own_field, const other_field = switch (wire) {
+        .chat_completions => .{ "messages", "input" },
+        .responses => .{ "input", "messages" },
+    };
+    try testing.expect(body.get(own_field) != null);
+    try testing.expect(body.get(other_field) == null);
+    try testing.expectEqual(@as(i32, 0), run.exit_code);
+}
+
+test "runner -p: --provider openai --openai-protocol chat sends a Chat Completions body to /v1/chat/completions" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var openai = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer openai.stop();
+    const base = try std.fmt.allocPrint(a, "{s}/v1", .{try originOf(a, openai)});
+
+    const out = try case.run(&.{"OPENAI_API_KEY=sk-openai-test"}, &.{ "--provider", "openai", "--base-url", base, "--model", "gpt-4o", "--openai-protocol", "chat", "-p", "hi" });
+    try expectOpenAiTurn(out, openai, "/v1/chat/completions", .chat_completions);
+}
+
+test "runner -p: METACODES_OPENAI_PROTOCOL=chat with --provider openai sends a Chat Completions body to /v1/chat/completions" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var openai = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer openai.stop();
+    const base = try std.fmt.allocPrint(a, "{s}/v1", .{try originOf(a, openai)});
+
+    const out = try case.run(&.{ "OPENAI_API_KEY=sk-openai-test", "METACODES_OPENAI_PROTOCOL=chat" }, &.{ "--provider", "openai", "--base-url", base, "--model", "gpt-4o", "-p", "hi" });
+    try expectOpenAiTurn(out, openai, "/v1/chat/completions", .chat_completions);
+}
+
+test "runner -p: --openai-protocol responses on a provider that lists only Chat Completions sends a Responses body to /responses" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{RESPONSES_SSE}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try relayConfig(a, try originOf(a, relay)));
+
+    const out = try case.run(&.{RELAY_ENV ++ "=" ++ RELAY_KEY}, &.{ "--provider", "house-relay", "--model", "relay-model", "--openai-protocol", "responses", "-p", "hi" });
+    try expectOpenAiTurn(out, relay, "/relay/v1/responses", .responses);
+}
+
+test "runner -p: --openai-protocol responses with --provider openai keeps a Responses body on /v1/responses" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var openai = try harness.MockServer.startCassette(&.{RESPONSES_SSE}, 0);
+    defer openai.stop();
+    const base = try std.fmt.allocPrint(a, "{s}/v1", .{try originOf(a, openai)});
+
+    const out = try case.run(&.{"OPENAI_API_KEY=sk-openai-test"}, &.{ "--provider", "openai", "--base-url", base, "--model", "gpt-4o", "--openai-protocol", "responses", "-p", "hi" });
+    try expectOpenAiTurn(out, openai, "/v1/responses", .responses);
+}
+
+test "runner -p: --openai-protocol chat on a provider that lists only Chat Completions keeps a Chat Completions body on /chat/completions" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try relayConfig(a, try originOf(a, relay)));
+
+    const out = try case.run(&.{RELAY_ENV ++ "=" ++ RELAY_KEY}, &.{ "--provider", "house-relay", "--model", "relay-model", "--openai-protocol", "chat", "-p", "hi" });
+    try expectOpenAiTurn(out, relay, "/relay/v1/chat/completions", .chat_completions);
+}
+
+test "runner -p protocol route: an explicit responses protocol on a provider whose only OpenAI channel speaks Chat Completions moves there, sends to /responses, and the note names /responses" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{RESPONSES_SSE}, 0);
+    defer relay.stop();
+    const origin = try originOf(a, relay);
+    try case.write("state/config.json", try houseConfig(a, origin, "/relay", true));
+    const note = try std.fmt.allocPrint(a, "note: the OpenAI protocol responses moves House messages from its Anthropic Messages route to its OpenAI route: {s}/relay/v1/responses\n", .{origin});
+
+    const out = try case.run(&.{HOUSE_KEY_ENV ++ "=" ++ HOUSE_KEY}, &.{ "--provider", "house-messages", "--model", "house-model", "--openai-protocol", "responses", "-p", "hi" });
+    try expectOpenAiTurn(out, relay, "/relay/v1/responses", .responses);
+    try testing.expectEqual(@as(usize, 1), relay.requestCount());
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, note));
+    try expectAbsent(out.stderr, "/relay/v1/chat/completions");
+    try expectAbsent(out.stderr, HOUSE_KEY);
 }

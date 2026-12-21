@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #if !defined(UINTPTR_MAX) || !defined(UINT64_MAX) || UINTPTR_MAX != UINT64_MAX
-#error "AgentCore ABI v1 revision 35 requires a 64-bit pointer ABI"
+#error "AgentCore ABI v1 revision 36 requires a 64-bit pointer ABI"
 #endif
 
 #ifdef __cplusplus
@@ -13,12 +13,12 @@ extern "C" {
 #endif
 
 /* sdk/zig/types.zig is the normative fixed-layout schema. This header is its
- * Revision 35 C projection; sdk/rust/src/raw.rs is generated from this file.
+ * Revision 36 C projection; sdk/rust/src/raw.rs is generated from this file.
  * AgentCore ABI v1 remains experimental. Consumers pin an exact bundle and
  * must validate the exact root and mandatory child-table layouts together. */
 #define METASK_AGENTCORE_ABI_V1 1u
 #define METASK_AGENTCORE_ABI_V1_EXTENSIONS 0x00010001u
-#define METASK_AGENTCORE_ABI_REVISION 35u
+#define METASK_AGENTCORE_ABI_REVISION 36u
 
 #define METASK_AGENTCORE_STATUS_OK 0u
 #define METASK_AGENTCORE_STATUS_INVALID_ARGUMENT 1u
@@ -92,7 +92,8 @@ extern "C" {
  * its canonical spelling, as snake_case ("accept_edits", "dont_ask",
  * "bypass_permissions") and with hyphens for the underscores
  * ("accept-edits", "dont-ask", "bypass-permissions"); the historical names
- * "prompt" and "bypass" mean DEFAULT and FULL_ACCESS. Matching is exact and
+ * "prompt" and "bypass" mean DEFAULT and FULL_ACCESS, and "full_access"
+ * ("full-access") means FULL_ACCESS. Matching is exact and
  * case-sensitive; any other name, "plan" included, is not a mode. */
 
 /* Revision 30: RuntimeSettingsV1 codes. */
@@ -154,6 +155,7 @@ extern "C" {
 #define METASK_AGENTCORE_MAX_MCP_TOOL_RESPONSE_BYTES_V1 135266304ULL
 #define METASK_AGENTCORE_MAX_TOOL_ERROR_PAYLOAD_BYTES_V1 1048576ULL
 #define METASK_AGENTCORE_MAX_SESSION_ID_BYTES_V1 64ULL
+#define METASK_AGENTCORE_MAX_JOB_ID_BYTES_V1 32ULL
 #define METASK_AGENTCORE_MAX_METADATA_STRING_BYTES_V1 1048576ULL
 #define METASK_AGENTCORE_MAX_RUNTIME_METADATA_BYTES_V1 16777216ULL
 #define METASK_AGENTCORE_MAX_SESSION_METADATA_BYTES_V1 4194304ULL
@@ -354,9 +356,11 @@ extern "C" {
 
 #define METASK_AGENTCORE_CALLBACK_FLAG_DIAGNOSTIC_EVENTS UINT64_C(1)
 #define METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS UINT64_C(2)
-#define METASK_AGENTCORE_CALLBACK_FLAGS_ALL UINT64_C(3)
+#define METASK_AGENTCORE_CALLBACK_FLAG_BACKGROUND_HOST_TOOLS UINT64_C(4)
+#define METASK_AGENTCORE_CALLBACK_FLAGS_ALL UINT64_C(7)
 #define METASK_AGENTCORE_EVENT_TAG_TEAMWORK_SNAPSHOT "teamwork_snapshot"
 #define METASK_AGENTCORE_EVENT_TAG_TEAMWORK_EVENT "teamwork_event"
+#define METASK_AGENTCORE_EVENT_TAG_REQUEST_OVERRIDES_UNSENT "request_overrides_unsent"
 
 #define METASK_AGENTCORE_EVENT_CONTINUE 0u
 #define METASK_AGENTCORE_EVENT_FATAL 1u
@@ -400,7 +404,7 @@ typedef struct {
     metask_agentcore_session *session;
     uint64_t run_id;
     metask_agentcore_bytes_view_v1 session_id;
-    uint64_t reserved[2];
+    metask_agentcore_bytes_view_v1 job_id;
 } metask_agentcore_run_context_v1;
 
 typedef uint32_t (*metask_agentcore_host_execute_fn_v1)(
@@ -723,7 +727,14 @@ typedef uint32_t (*metask_agentcore_on_pending_input_fn_v1)(
     void *, const metask_agentcore_run_context_v1 *);
 
 /* Permission UI requests are the exact flat agentcore Permission v1 JSON
- * shape. Responses echo request_id and policy_generation; Session choices
+ * shape. Revision 36 adds to "tool" one optional member, "server": the MCP
+ * server's name, present only for namespace "mcp" (the Tool's model name is
+ * mcp__<server>__<name>). It is not part of the binding. Revision 36 adds one
+ * optional member, "reason": it is present only
+ * as "credential_to_file" for a Bash or Monitor call that writes a stored
+ * password to a file or exports a keychain (that request also has
+ * hard_to_undo true and offers no always answer); every other request omits
+ * it. Responses echo request_id and policy_generation; Session choices
  * additionally echo candidate.rule_id. CoreEvent permission_provenance carries
  * identities and digests but never raw Tool arguments or credentials. */
 typedef struct {
@@ -1403,7 +1414,7 @@ typedef uint32_t (*metask_agentcore_json_keyed_request_fn_v1)(
 typedef void (*metask_agentcore_buffer_release_fn_v1)(
     metask_agentcore_owned_bytes_v1 *);
 
-/* Function-table order is fixed within Revision 35. No earlier revision layout
+/* Function-table order is fixed within Revision 36. No earlier revision layout
  * is accepted, probed, aliased, or dispatched. */
 typedef struct metask_agentcore_runtime_api_v1 {
     uint32_t struct_size;
@@ -1886,8 +1897,8 @@ metask_agentcore_owned_bytes_v1_release(
 #define METASK_AGENTCORE_ASSERT_OFFSET(type, field, offset) \
     METASK_AGENTCORE_STATIC_ASSERT(offsetof(type, field) == (offset), #type "." #field " offset")
 
-METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 35u,
-                               "AgentCore revision 35");
+METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 36u,
+                               "AgentCore revision 36");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_AUTO == 1u,
                                "MCP auto code");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_MODERN_ONLY == 2u,
@@ -2000,6 +2011,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_api_v1, 144);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, session, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, run_id, 16);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, session_id, 24);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, job_id, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_host_tool_v1, ctx, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_host_result_sink_v1, ctx, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_host_stream_tool_v1, ctx, 8);

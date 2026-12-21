@@ -181,6 +181,7 @@ pub(crate) struct PasteBurst {
     pending_first_char: Option<(char, Instant)>,
     held_enter: Option<Instant>,
     newline_confirmed: bool,
+    pasted_newlines_until: Option<Instant>,
 }
 
 pub(crate) enum EnterDecision {
@@ -295,6 +296,10 @@ impl PasteBurst {
     }
 
     fn note_plain_char(&mut self, now: Instant) {
+        let continues = |until: Option<Instant>| until.is_some_and(|until| now <= until);
+        if !continues(self.burst_window_until) && !continues(self.pasted_newlines_until) {
+            self.newline_confirmed = false;
+        }
         match self.last_plain_char_time {
             Some(prev) if now.duration_since(prev) <= PASTE_BURST_CHAR_INTERVAL => {
                 self.consecutive_plain_char_burst =
@@ -374,13 +379,34 @@ impl PasteBurst {
         EnterDecision::Submit
     }
 
+    pub fn continues_at(&self, now: Instant) -> bool {
+        let within = |at: Instant, limit: Duration| now.saturating_duration_since(at) <= limit;
+        if self
+            .held_enter
+            .is_some_and(|at| within(at, PASTE_BURST_CHAR_INTERVAL))
+        {
+            return true;
+        }
+        let limit = if self.is_active_internal() {
+            PASTE_BURST_ACTIVE_IDLE_TIMEOUT
+        } else {
+            PASTE_BURST_CHAR_INTERVAL
+        };
+        self.is_active()
+            && self
+                .last_plain_char_time
+                .is_some_and(|at| within(at, limit))
+    }
+
     pub fn holds_enter(&self) -> bool {
         self.held_enter.is_some()
     }
 
     pub fn settle_held_enter(&mut self, now: Instant) -> Option<HeldEnter> {
         let at = self.held_enter.take()?;
-        if now.saturating_duration_since(at) <= PASTE_BURST_CHAR_INTERVAL {
+        if now.saturating_duration_since(at) <= PASTE_BURST_CHAR_INTERVAL
+            || super::paste::is_large(&self.buffer)
+        {
             Some(HeldEnter::Newline)
         } else {
             Some(HeldEnter::Submit)
@@ -420,6 +446,10 @@ impl PasteBurst {
         self.burst_window_until = Some(now + PASTE_ENTER_SUPPRESS_WINDOW);
     }
 
+    pub fn take_pending_first_char(&mut self) -> Option<char> {
+        self.pending_first_char.take().map(|(ch, _)| ch)
+    }
+
     /// Append a char into the burst buffer.
     pub fn append_char_to_buffer(&mut self, ch: char, now: Instant) {
         self.buffer.push(ch);
@@ -431,6 +461,7 @@ impl PasteBurst {
     /// Returns true when the char was captured into the existing burst, false otherwise.
     pub fn try_append_char_if_active(&mut self, ch: char, now: Instant) -> bool {
         if self.active || !self.buffer.is_empty() {
+            self.note_plain_char(now);
             self.append_char_to_buffer(ch, now);
             true
         } else {
@@ -508,8 +539,18 @@ impl PasteBurst {
         self.active || !self.buffer.is_empty()
     }
 
+    pub fn clear_after_burst_flush(&mut self) {
+        self.pasted_newlines_until = self.burst_window_until.take();
+        self.last_plain_char_time = None;
+        self.consecutive_plain_char_burst = 0;
+        self.active = false;
+        self.buffer.clear();
+        self.pending_first_char = None;
+    }
+
     pub fn clear_after_explicit_paste(&mut self) {
         self.newline_confirmed = false;
+        self.pasted_newlines_until = None;
         self.last_plain_char_time = None;
         self.consecutive_plain_char_burst = 0;
         self.burst_window_until = None;
@@ -640,5 +681,77 @@ mod tests {
         assert!(matches!(burst.on_enter(t2), EnterDecision::Newline));
         let t3 = t2 + PASTE_ENTER_SUPPRESS_WINDOW + Duration::from_millis(1);
         assert!(matches!(burst.on_enter(t3), EnterDecision::Submit));
+    }
+
+    fn buffered(text: &str, t0: Instant) -> PasteBurst {
+        let mut burst = PasteBurst::default();
+        let mut at = t0;
+        for ch in text.chars() {
+            match burst.on_plain_char(ch, at) {
+                CharDecision::BeginBufferFromPending | CharDecision::BufferAppend => {
+                    burst.append_char_to_buffer(ch, at)
+                }
+                _ => {}
+            }
+            at += Duration::from_micros(10);
+        }
+        burst
+    }
+
+    #[test]
+    fn a_held_enter_after_a_paste_too_large_to_type_is_a_newline_even_in_silence() {
+        let t0 = Instant::now();
+        let mut burst = buffered(&"y".repeat(1700), t0);
+        let enter = t0 + Duration::from_millis(20);
+        assert!(matches!(burst.on_enter(enter), EnterDecision::Hold));
+        let silence = enter + Duration::from_secs(1);
+        assert!(burst.held_enter_due(silence));
+        assert!(matches!(
+            burst.settle_held_enter(silence),
+            Some(HeldEnter::Newline)
+        ));
+    }
+
+    #[test]
+    fn a_held_enter_after_a_short_burst_submits_in_silence() {
+        let t0 = Instant::now();
+        let mut burst = buffered("hello", t0);
+        let enter = t0 + Duration::from_millis(1);
+        assert!(matches!(burst.on_enter(enter), EnterDecision::Hold));
+        let silence = enter + Duration::from_secs(1);
+        assert!(matches!(
+            burst.settle_held_enter(silence),
+            Some(HeldEnter::Submit)
+        ));
+    }
+
+    #[test]
+    fn a_flushed_burst_keeps_its_pasted_newlines_for_the_rest_of_its_window() {
+        let t0 = Instant::now();
+        let flushed = t0 + Duration::from_millis(70);
+        let flushed_after_a_newline = || {
+            let mut burst = buffered("ab", t0);
+            assert!(matches!(burst.take_newline(t0), NewlineAt::Buffer));
+            assert!(matches!(
+                burst.flush_if_due(flushed),
+                FlushResult::Paste(ref s) if s == "ab\n"
+            ));
+            burst.clear_after_burst_flush();
+            burst
+        };
+
+        let mut burst = flushed_after_a_newline();
+        assert!(matches!(burst.on_enter(flushed), EnterDecision::Submit));
+
+        let mut burst = flushed_after_a_newline();
+        let _ = burst.on_plain_char('c', flushed);
+        let _ = burst.on_plain_char('d', flushed);
+        assert!(matches!(burst.on_enter(flushed), EnterDecision::Newline));
+
+        let mut burst = flushed_after_a_newline();
+        let later = t0 + Duration::from_secs(1);
+        let _ = burst.on_plain_char('c', later);
+        let _ = burst.on_plain_char('d', later);
+        assert!(matches!(burst.on_enter(later), EnterDecision::Hold));
     }
 }

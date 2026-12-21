@@ -25,7 +25,10 @@ verbatim), `message` (safe to display), `http_status`, `request_id`, `retry`
 The API key comes from `apiKey`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `baseUrl` is the full endpoint; empty means the
-provider's official one.
+provider's official one. A `baseUrl` ending in another protocol's endpoint
+path than the one `provider` and `openaiProtocol` select, such as
+`openaiProtocol: 'responses'` with `.../v1/chat/completions`, throws an
+`Error` with `code` `INVALID_ARGUMENT` whose message names both protocols.
 
 Preview features default to disabled. `new metacodes.Runtime({ preview: true })`
 opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
@@ -49,6 +52,28 @@ const session = runtime.session('my-model', {
 });
 ```
 
+`webSearch` gives the built-in `WebSearch` tool a search backend of its own,
+`{ baseUrl, model, apiKey, authScheme }`: `baseUrl` is the full Anthropic
+Messages endpoint (https, or http on loopback). With it an OpenAI Chat
+Completions, Responses, Gemini or Bedrock Session offers `WebSearch` too, and
+every search goes to the backend; without it only an Anthropic Session offers
+`WebSearch`. On the Session's own origin `model` and `apiKey` may be left out,
+and the search follows the Session's model and credential; on another origin
+both are required. `authScheme` takes the values `set_route`'s `auth_scheme`
+takes; without it an own key is sent as `authorization: Bearer`. The Session
+passes it to AgentCore with `set_route` right after creation, so it needs
+`apiKey`. `describe().web_search` reports it without the key. Sub-agents
+(`Task`, `Agent`, `TaskBatch`) search at the same backend; without `model`
+they search with their own model.
+
+```js
+const session = runtime.session('gpt-5', {
+  provider: 'openai',
+  apiKey: process.env.OPENAI_API_KEY,
+  webSearch: { baseUrl: 'https://search.example.com/v1/messages', model: 'search-model', apiKey: process.env.SEARCH_API_KEY },
+});
+```
+
 ## Tools written in JavaScript
 
 ```js
@@ -60,6 +85,11 @@ const lookupOrder = metacodes.tool({
 });
 const runtime = new metacodes.Runtime({ tools: ['Read'], hostTools: [lookupOrder] });
 ```
+
+A handler gets a second argument, the call's context `{ sessionId, runId, jobId }`:
+`jobId` is the background sub-agent job that made the call, and `null` on the
+Run's own path. A background sub-agent's call needs the Session's
+`backgroundHostTools: true` (the default).
 
 Handlers may be async. A thrown error or rejected promise is returned to the
 model as an ordinary tool error, and the run goes on. So is a result
@@ -86,8 +116,15 @@ Call `session.pollEvents()` while idle to deliver worker changes in order.
 every event of a Run arrives before its promise settles. `result.text` is the
 final answer rebuilt from the `output_segment_*` events. The event vocabulary
 is listed in [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
-`session.abort()` stops the active run; `session.submit(text)` adds user input
-to it. `session.updateCredential(apiKey)` replaces the provider key in place,
+`session.abort()` stops the active run; a stream's `abort()` stops only the run
+that stream started and does nothing once that run has ended or when the
+session refused to start it. A run starts natively at the next turn of the
+event loop, so an abort in the same synchronous code as `run()` or `stream()`
+ends it `aborted` before it starts: it has no events (no `run_state`), `turns`
+is 0 and `transcriptOutcome` is `none`. An abort that arrives later but before
+the run's first request still ends it `aborted` without a request, after its
+`run_state` `starting` event. `session.submit(text)` adds
+user input to the active run. `session.updateCredential(apiKey)` replaces the provider key in place,
 also during a run and from inside a tool or handler: every request sent
 afterwards (the run's next turn, a retry) carries it, and a request already
 sent keeps the old one. `session.rewindToUserMessage(position)` edits and
@@ -97,7 +134,14 @@ everything after it, and the next `run()` takes its place; a refused position
 throws with code `NOT_USER_MESSAGE`, `MESSAGE_POSITION_OUT_OF_RANGE` or
 `MESSAGE_POSITION_COMPACTED` and changes nothing. Separate sessions run concurrently; one session runs one prompt at a
 time. `session.close()` throws while a run is active, and the session stays
-open; await the run, or `abort()` it, first.
+open; await the run, or `abort()` it, first. Host tool calls still waiting for a
+handler, such as a background sub-agent's, are answered `session closing` before
+the Session is destroyed, so `close()` returns even if a handler never does; a
+handler's late answer is ignored. A call still open when the process exits gets
+`runtime closed`. A handler that calls `session.close()` or
+`stopBackgroundWork()` synchronously, before it returns, gets a `BUSY` error
+instead; its own call still answers with its result. A call made after an
+`await` in the handler is an ordinary close while a call is pending.
 
 A gateway stream sometimes breaks off mid-answer, and a reasoning model has
 usually shown thinking by then. Every request is sent again once by itself when
@@ -111,6 +155,13 @@ that showed output the run tells you what to take back: the attempt's
 `result.text`), a `thinking_discarded` event `{ index, turn, group, bytes }`
 names the thinking shown while that segment was open, and a `retry_notice`
 follows before a short wait.
+
+`session.setRunPolicy({ request_overrides: {...} })` sets `temperature`,
+`top_p`, `prompt_cache_key`, `parallel_tool_calls` and `response_format`. Those
+the Session's route leaves out (Anthropic Messages takes none of them) are named
+once, before the next run's first request, in a `request_overrides_unsent`
+event `{ fields, protocol, message }`; it comes again only when that set
+changes. Event tags this package does not know reach `onEvent` unchanged.
 
 ## Permissions
 
@@ -133,7 +184,10 @@ const session = runtime.session('…', {
 AgentCore library and ripgrep, which the `Grep` and `Glob` tools use even when
 another is on `PATH`, unless `RG_BIN` names a different one. The library is otherwise looked up through the
 `library` option, `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`,
-and the SDK of a metacodes install under `~/.local/opt/metacodes`.
+and the SDK of a metacodes install under `~/.local/opt/metacodes` or
+`metacodes-dev`, which holds one only when it was installed with
+`scripts/install.sh --sdk <AgentCore bundle>` or `--dev --with-sdk`; an install
+or update without one removes it.
 
 ## Linking AgentCore from C, Zig or Rust
 

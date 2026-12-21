@@ -210,6 +210,7 @@ pub struct Generating {
     pub waiting: Option<&'static str>,
     pub thinking: Option<Thinking>,
     pub current_tool: Option<String>,
+    pub activity_reach: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -308,7 +309,6 @@ pub enum Event {
         result: Result<(), String>,
     },
     AllowRulePersisted(Result<String, String>),
-    ThemeSaved(Result<(), String>),
     AgentOutput {
         id: String,
         text: Result<String, String>,
@@ -331,6 +331,7 @@ pub enum Event {
     },
     RunReverted {
         reverted: Option<String>,
+        notices: Vec<String>,
         context: Option<calls::ContextReading>,
     },
     KernelReply {
@@ -388,10 +389,6 @@ pub enum Effect {
     KernelAdvance,
     RefreshTasks,
     WriteStderr(String),
-    SaveTheme {
-        root: std::path::PathBuf,
-        variant: crate::view::theme::Variant,
-    },
     Panic,
     Suspend,
     ExternalEdit {
@@ -469,6 +466,7 @@ pub struct UiState {
     pub in_tmux: bool,
     pub hyperlinks: bool,
     pub menu_sel: usize,
+    pub menu_frame: complete::MenuFrame,
     pub menu_dismissed: Option<String>,
     pub paste_hint: bool,
     pub help_open: bool,
@@ -485,6 +483,7 @@ pub struct UiState {
     pub offer_in_use: Option<String>,
     pub help_dialog: Option<help::HelpDialog>,
     pub skills_dialog: Option<skills::SkillsDialog>,
+    pub resume_picker: Option<sessions::Picker>,
     pub login_dialog: Option<login::LoginDialog>,
     pub metask_dialog: Option<metask::MetaskDialog>,
     pub metask_kept: Option<metask::KeptBox>,
@@ -500,7 +499,6 @@ pub struct UiState {
     pub loop_remaining: Option<u32>,
     pub goal_status: Option<String>,
     pub session_epoch: u64,
-    pub model_prices: Vec<pricing::ModelPrice>,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
     pub remembered_efforts: BTreeMap<model_picker::ModelKey, String>,
@@ -582,6 +580,7 @@ impl UiState {
             in_tmux: false,
             hyperlinks: false,
             menu_sel: 0,
+            menu_frame: complete::MenuFrame::Closed,
             menu_dismissed: None,
             paste_hint: false,
             help_open: false,
@@ -598,6 +597,7 @@ impl UiState {
             offer_in_use: None,
             help_dialog: None,
             skills_dialog: None,
+            resume_picker: None,
             login_dialog: None,
             metask_dialog: None,
             metask_kept: None,
@@ -613,7 +613,6 @@ impl UiState {
             loop_remaining: None,
             goal_status: None,
             session_epoch: 0,
-            model_prices: Vec::new(),
             effort: None,
             effort_levels: None,
             remembered_efforts: BTreeMap::new(),
@@ -657,6 +656,7 @@ impl UiState {
         }
         self.info.unbound = reminder;
         self.info.started_without_metask_sign_in = false;
+        self.info.model_choice_pending = false;
     }
 
     fn forget_route(&mut self) {
@@ -845,7 +845,37 @@ impl UiState {
             waiting: None,
             thinking: None,
             current_tool: None,
+            activity_reach: 0,
         });
+    }
+
+    fn activity_reach_now(&self) -> usize {
+        self.transcript.display_lines(self.width) + usize::from(view::activity_rows(self))
+    }
+
+    pub fn hold_activity(&mut self) {
+        if !self.is_generating() {
+            return;
+        }
+        let reach = self.activity_reach_now();
+        if let Some(g) = self.generating_mut() {
+            g.activity_reach = g.activity_reach.max(reach);
+        }
+    }
+
+    fn release_activity(&mut self) {
+        let reach = self.activity_reach_now();
+        if let Some(g) = self.generating_mut() {
+            g.activity_reach = reach;
+        }
+    }
+
+    fn panels(&self) -> (agents::AgentView, bool, bool) {
+        (
+            self.switcher.view,
+            self.task_list_visible,
+            self.teamwork_board.is_some(),
+        )
     }
 
     fn generating_mut(&mut self) -> Option<&mut Generating> {
@@ -932,6 +962,9 @@ impl UiState {
         if self.skills_dialog.is_some() {
             return OverlaySignature::Skills;
         }
+        if let Some(picker) = &self.resume_picker {
+            return OverlaySignature::Resume(picker.sessions.len());
+        }
         if self.teamwork.as_ref().is_some_and(|p| p.shows_dialog()) {
             return OverlaySignature::Teamwork;
         }
@@ -1011,6 +1044,7 @@ enum OverlaySignature {
         offers: usize,
     },
     Skills,
+    Resume(usize),
     Teamwork,
     Picker {
         status: model_picker::Status,
@@ -1053,8 +1087,20 @@ fn redraws(fx: &[Effect]) -> bool {
 pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     state.clock = now;
     let before = state.selection_screen_signature();
+    let shown = (state.is_generating()
+        && matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)))
+    .then(|| (state.panels(), view::activity_rows(state)));
     let fx = dispatch_inner(state, event, now);
+    fit_page_rows(state);
     state.normalize_shell();
+    state.settle_menu();
+    if let Some((panels, rows)) = shown
+        && state.panels() != panels
+        && view::activity_rows(state) < rows
+    {
+        state.release_activity();
+    }
+    state.hold_activity();
     let mut fx = settle_offers_first(state, fx);
     if let Some(before) = before
         && state.selection_screen_signature() != Some(before)
@@ -1064,6 +1110,24 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
         fx.push(Effect::Redraw);
     }
     fx
+}
+
+pub fn fit_page_rows(state: &mut UiState) {
+    use crate::view::model_picker::Options;
+    use crate::view::model_picker::page_rows;
+    let (width, height) = (state.width, state.height);
+    if let Some(picker) = &mut state.picker {
+        let rows = page_rows(picker, width, height, Options::standard(false, true));
+        if rows != picker.page_rows {
+            picker.set_page_rows(rows);
+        }
+    }
+    if let Some(dialog) = &mut state.metask_dialog {
+        let rows = page_rows(&dialog.picker, width, height, Options::login("", true));
+        if rows != dialog.picker.page_rows {
+            dialog.set_page_rows(rows);
+        }
+    }
 }
 
 fn waits_for_offers(effect: &Effect) -> bool {
@@ -1156,7 +1220,8 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Mouse(ev) => terminal::mouse(state, ev),
         Event::Copied(notice) => terminal::copied(state, notice),
         Event::Edited { target, outcome } => terminal::edited(state, target, outcome),
-        Event::Paste(mut text) => {
+        Event::Paste(text) => {
+            let mut text = paste::without_escapes(text);
             state.press = None;
             let cleared = state.clear_kept_selection();
             if state.viewer.is_some() {
@@ -1164,7 +1229,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 if !dialog.paste(&text) {
                     state.gate.close(now);
                 }
-            } else if state.help_dialog.is_some() {
+            } else if state.help_dialog.is_some() || state.resume_picker.is_some() {
             } else if let Some(dialog) = &mut state.login_dialog {
                 let action = dialog.paste(&text);
                 calls::scrub(&mut text);
@@ -1192,6 +1257,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 search_append(state, &text);
             } else if state.switcher.view != agents::AgentView::Closed {
             } else {
+                let text = paste::with_line_feeds(text);
                 let stored = match &state.state_root {
                     Some(root) if paste::is_large(&text) => paste::store(root, &text),
                     _ => None,
@@ -1201,8 +1267,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 }
                 let mut fx = settle_burst(state, now);
                 match stored {
-                    Some(placeholder) => state.composer.handle_placeholder(placeholder, now),
-                    None => state.composer.handle_paste(text, now),
+                    Some(placeholder) => {
+                        composer_step(state, |c| c.handle_placeholder(placeholder, now))
+                    }
+                    None => composer_step(state, |c| c.handle_paste(text, now)),
                 }
                 state.menu_sel = 0;
                 fx.push(Effect::Redraw);
@@ -1212,20 +1280,21 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         }
         Event::Resize(width, height) => {
             state.clear_kept_selection();
+            let content_was = state.transcript.display_lines(state.width);
             state.width = width;
             state.height = height;
+            let room = usize::from(view::activity_room(state));
+            let content = state.transcript.display_lines(width);
+            if let Some(g) = state.generating_mut() {
+                g.activity_reach = content + g.activity_reach.saturating_sub(content_was).min(room);
+            }
             if let Some(viewer) = &mut state.viewer {
                 viewer.resize(width);
             }
             if state.dialog.is_some() {
                 state.gate.close(now);
             }
-            if let Some(dialog) = &mut state.metask_dialog {
-                dialog.set_page_rows(crate::view::model_picker::page_rows(height));
-            }
-            if let Some(picker) = &mut state.picker {
-                picker.set_page_rows(crate::view::model_picker::page_rows(height));
-            }
+            fit_page_rows(state);
             vec![Effect::Redraw]
         }
         Event::KernelReply { ask, result } => {
@@ -1278,9 +1347,12 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 fx.push(Effect::TakeDue);
             }
             fx.extend(mcp::tick(state, now));
-            match state.composer.flush_paste_burst_if_due(now) {
+            match composer_step(state, |c| c.flush_paste_burst_if_due(now)) {
                 Flushed::Idle => {}
-                Flushed::Changed => fx.push(Effect::Redraw),
+                Flushed::Changed => {
+                    state.menu_sel = 0;
+                    fx.push(Effect::Redraw);
+                }
                 Flushed::Submitted(text) => fx.extend(submit_composed(state, text)),
             }
             if let Some(p) = state.press
@@ -1364,7 +1436,18 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         }
         Event::OpenRouterStarted(result) => openrouter::started(state, result),
         Event::ModelSelected { commit, result } => model_selected(state, commit, result),
-        Event::RunReverted { reverted, context } => run_reverted(state, reverted, context),
+        Event::RunReverted {
+            reverted,
+            notices,
+            context,
+        } => {
+            for notice in &notices {
+                state
+                    .transcript
+                    .push(CellKind::Warning, &lines::inert(notice));
+            }
+            run_reverted(state, reverted, context)
+        }
         Event::AgentStopped { desc, result } => {
             let (kind, text) = match result {
                 Err(err) if !err.contains("already ended") => (
@@ -1415,15 +1498,6 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 state
                     .transcript
                     .push(CellKind::Notice, &format!("(persisted to {path})"));
-                return vec![Effect::Redraw];
-            }
-            Vec::new()
-        }
-        Event::ThemeSaved(result) => {
-            if let Err(err) = result {
-                state
-                    .transcript
-                    .push(CellKind::ResultWarn, &format!("Not saved: {err}"));
                 return vec![Effect::Redraw];
             }
             Vec::new()
@@ -1615,7 +1689,9 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::Warning(text) => {
-            state.transcript.push(CellKind::Warning, &text);
+            state
+                .transcript
+                .push(CellKind::Warning, &lines::inert(&text));
             vec![Effect::Redraw]
         }
         KernelMsg::Script(action) => match action {
@@ -1814,6 +1890,11 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
                 return Vec::new();
             }
         }
+        CoreEvent::Notification(n) => {
+            state
+                .transcript
+                .push(CellKind::Warning, &lines::inert(&n.message));
+        }
         CoreEvent::AutoCompact(c) => {
             let text = if c.cause.starts_with("context_window_exceeded") {
                 format!(
@@ -1869,6 +1950,7 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
                 state.collapse_thinking();
                 state.close_segment();
                 state.echo_user(&q.text);
+                note_unregistered(state, &q.text);
                 state.push_history(&q.text);
             }
         }
@@ -1976,12 +2058,10 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
         )),
         StopReason::Budget => Some((
             CellKind::Warning,
-            match crate::commands::cost::session_cost(state) {
-                Some(cost) => format!(
-                    "Cost budget reached (${cost:.4} this session); the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET."
-                ),
-                None => "Cost budget reached; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.".to_string(),
-            },
+            format!(
+                "Cost budget reached after {} input and {} output tokens this session; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
+                state.usage.input_tokens, state.usage.output_tokens
+            ),
         )),
         StopReason::CheckpointBudgetExhausted | StopReason::CheckpointResourceLimit => {
             Some((CellKind::Error, format!("Error: {}", stop.name())))
@@ -2003,6 +2083,10 @@ fn fire_cron(state: &mut UiState, prompt: String) -> Vec<Effect> {
 }
 
 fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
+    if state.switcher.view != agents::AgentView::Closed {
+        state.switcher.close();
+    }
+    state.help_open = false;
     state.collapse_thinking();
     state.close_segment();
     state.continue_cell = None;
@@ -2199,12 +2283,8 @@ fn cancel_held_commands(state: &mut UiState) {
     }
 }
 
-fn runs_alone(text: &str) -> bool {
-    let trimmed = commands::trim_line(text);
-    trimmed == "exit"
-        || trimmed == "?"
-        || shell_command(text).is_some()
-        || commands::is_command_line(text)
+fn runs_alone(state: &UiState, text: &str) -> bool {
+    shell_command(text).is_some() || during_reply(state, text).is_some()
 }
 
 fn takes_queued(state: &UiState) -> bool {
@@ -2215,6 +2295,7 @@ fn takes_queued(state: &UiState) -> bool {
         && state.picker.is_none()
         && state.help_dialog.is_none()
         && state.skills_dialog.is_none()
+        && state.resume_picker.is_none()
         && state.login_dialog.is_none()
         && state.metask_dialog.is_none()
         && state.metask_kept.is_none()
@@ -2227,22 +2308,17 @@ fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
     let Some(first) = state.queued.first() else {
         return Vec::new();
     };
-    let count = if runs_alone(&first.text) {
+    let count = if runs_alone(state, &first.text) {
         1
     } else {
         state
             .queued
             .iter()
-            .take_while(|q| !runs_alone(&q.text))
+            .take_while(|q| !runs_alone(state, &q.text))
             .count()
     };
-    let next = state
-        .queued
-        .drain(..count)
-        .map(|q| q.text)
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    submit(state, next)
+    let parts = state.queued.drain(..count).map(|q| q.text).collect();
+    submit_parts(state, parts)
 }
 
 pub const MAX_REPLAYED_MESSAGES: usize = 200;
@@ -2289,6 +2365,29 @@ pub fn strip_host_context(text: &str) -> &str {
     }
 }
 
+const REPLAYED_THOUGHT: &str = "✻ Thought";
+const SHELL_RECORD_PREFIX: &str = "[shell] $ ";
+
+fn shell_record(text: &str) -> Option<(&str, &str)> {
+    let (command, result) = text.strip_prefix(SHELL_RECORD_PREFIX)?.split_once('\n')?;
+    let value: serde_json::Value = serde_json::from_str(result).ok()?;
+    let fields = value.as_object()?;
+    let text_field = |name: &str| fields.get(name).is_some_and(serde_json::Value::is_string);
+    let flag = |name: &str| fields.get(name) == Some(&serde_json::Value::Bool(true));
+    (text_field("stdout")
+        || text_field("stderr")
+        || fields
+            .get("exit_code")
+            .is_some_and(serde_json::Value::is_i64)
+        || flag("interrupted")
+        || flag("auto_backgrounded"))
+    .then_some((command, result))
+}
+
+pub fn resumed_summary(messages: usize) -> String {
+    format!("Resumed session ({messages} messages). Continue by sending a message.")
+}
+
 pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
     let calls: HashMap<&str, (&str, &str)> = messages
         .iter()
@@ -2311,12 +2410,25 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
             continue;
         }
         if m.role == "assistant" {
-            let text: Vec<&str> = m
-                .blocks
-                .iter()
-                .filter(|b| b.kind == "text")
-                .map(|b| b.text.as_str())
-                .collect();
+            let mut text: Vec<&str> = Vec::new();
+            let mut thought = false;
+            for b in &m.blocks {
+                match b.kind.as_str() {
+                    "text" => {
+                        text.push(b.text.as_str());
+                        thought = false;
+                    }
+                    "thinking" if !thought => {
+                        if !text.is_empty() {
+                            state.transcript.push(CellKind::Assistant, &text.join("\n"));
+                            text.clear();
+                        }
+                        state.transcript.push(CellKind::Thinking, REPLAYED_THOUGHT);
+                        thought = true;
+                    }
+                    _ => {}
+                }
+            }
             if !text.is_empty() {
                 state.transcript.push(CellKind::Assistant, &text.join("\n"));
             }
@@ -2353,6 +2465,16 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
             continue;
         }
         if m.blocks.len() == 1 && m.blocks[0].kind == "text" && m.blocks[0].host_injected {
+            continue;
+        }
+        if let [only] = m.blocks.as_slice()
+            && only.kind == "text"
+            && let Some((command, result)) = shell_record(&only.text)
+        {
+            let mut echo = String::from("!");
+            crate::transcript::tool_card::append_printable(&mut echo, command);
+            state.echo_user(&echo);
+            state.push_result(&shell_output_text(result));
             continue;
         }
         let mut text = String::new();
@@ -2427,6 +2549,11 @@ fn forget_blocked(state: &mut UiState, text: &str) -> bool {
 }
 
 pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
+    submit_parts(state, vec![text])
+}
+
+fn submit_parts(state: &mut UiState, parts: Vec<String>) -> Vec<Effect> {
+    let text = parts.join("\n\n");
     if forget_blocked(state, &text) {
         state.set_draft(&text);
         return vec![Effect::Redraw];
@@ -2438,11 +2565,11 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
             feedback::Answered::PassOn(fx) => answered = fx,
         }
     }
-    answered.extend(submit_input(state, text));
+    answered.extend(submit_input(state, text, &parts));
     answered
 }
 
-fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
+fn submit_input(state: &mut UiState, text: String, parts: &[String]) -> Vec<Effect> {
     if state.is_generating() {
         let class = during_reply(state, &text);
         if class.is_some() {
@@ -2459,7 +2586,8 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
         }
         let local = state.next_local;
         state.next_local += 1;
-        let send = steerable(&text) && state.queued.iter().all(|q| q.sent);
+        let send =
+            steerable(&text, |name| registered(state, name)) && state.queued.iter().all(|q| q.sent);
         state.queued.push(Queued {
             local,
             text: text.clone(),
@@ -2476,7 +2604,9 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
     state.paste_hint = false;
     let expanded = paste::expand(state.state_root.as_deref(), &text, &state.session_pastes);
     if let Some(command) = shell_command(&expanded) {
-        state.echo_user(&text);
+        let mut echo = String::new();
+        crate::transcript::tool_card::append_printable(&mut echo, &text);
+        state.echo_user(&echo);
         return vec![Effect::RunShell(command), Effect::RedrawNow];
     }
     if let Some(fx) = skills::dispatch(state, &text) {
@@ -2499,6 +2629,9 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
         return fx;
     }
     state.echo_user(&text);
+    for part in parts {
+        note_unregistered(state, part);
+    }
     state.agents.retain(AgentJob::running);
     let viewed_gone = state
         .switcher
@@ -2586,6 +2719,15 @@ pub fn shell_command(text: &str) -> Option<String> {
 
 pub fn shell_output_text(json: &str) -> String {
     let outer: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    let hidden = |text: &str| text.starts_with(crate::transcript::tool_card::HIDDEN_OUTPUT_PREFIX);
+    if let Some(serde_json::Value::String(text)) = outer.get("result")
+        && hidden(text)
+    {
+        return text.clone();
+    }
+    if hidden(json) {
+        return json.to_string();
+    }
     let inner: serde_json::Value = match outer.get("result") {
         Some(serde_json::Value::String(s)) => {
             serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
@@ -2600,20 +2742,60 @@ pub fn shell_output_text(json: &str) -> String {
             .unwrap_or("")
             .to_string()
     };
-    let mut out = field("stdout");
-    out.push_str(&field("stderr"));
+    let flag = |name: &str| inner.get(name) == Some(&serde_json::Value::Bool(true));
+    if flag("interrupted") {
+        return SHELL_INTERRUPTED.to_string();
+    }
+    let backgrounded = flag("auto_backgrounded");
+    let (stdout, stderr) = if backgrounded {
+        ("partial_stdout", "partial_stderr")
+    } else {
+        ("stdout", "stderr")
+    };
+    let mut out = String::new();
+    crate::transcript::tool_card::append_printable(&mut out, &field(stdout));
+    crate::transcript::tool_card::append_printable(&mut out, &field(stderr));
+    let mut out = out.trim_end_matches('\n').to_string();
+    if backgrounded {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("Still running in the background");
+        let job = field("job_id");
+        if !job.is_empty() {
+            out.push_str(" as ");
+            crate::transcript::tool_card::append_printable(&mut out, &job);
+        }
+        out.push('.');
+    }
     if out.is_empty() {
         return "(No output)".to_string();
     }
-    out.trim_end_matches('\n').to_string()
+    out
 }
 
-pub fn steerable(text: &str) -> bool {
+const SHELL_INTERRUPTED: &str = "Interrupted";
+
+pub fn steerable(text: &str, registered: impl FnOnce(&str) -> bool) -> bool {
     let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
     if trimmed == "exit" || trimmed == "?" || trimmed.starts_with('!') {
         return false;
     }
-    !trimmed.starts_with('/') || trimmed == "/"
+    commands::slash(trimmed).is_none_or(|slash| !registered(slash.name))
+}
+
+fn registered(state: &UiState, name: &str) -> bool {
+    commands::find(name).is_some() || skills::invocable(state, name)
+}
+
+fn note_unregistered(state: &mut UiState, text: &str) {
+    let Some(hint) =
+        commands::unregistered_hint(text, state.preview, |name| skills::invocable(state, name))
+    else {
+        return;
+    };
+    state.transcript.push(CellKind::WarnMark, &hint);
+    state.transcript.scroll_to_bottom();
 }
 
 pub fn startup_effects(state: &UiState) -> Vec<Effect> {
@@ -2638,11 +2820,11 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
     }
     let mut picker =
         model_picker::Picker::open_with_remembered(state.offer_in_use.clone(), &remembered);
-    picker.set_page_rows(crate::view::model_picker::page_rows(state.height));
     if !filter.is_empty() {
         picker.on_paste(filter);
     }
     state.picker = Some(picker);
+    fit_page_rows(state);
     openrouter::sync(state);
     let fresh = state
         .offers_refreshed_at
@@ -2822,7 +3004,7 @@ fn model_selected(
             match &mut state.picker {
                 Some(picker) => {
                     picker.notice = Some(format!(
-                        "switch failed ({why}); the previous route is still active"
+                        "previous route still active · switch failed: {why}"
                     ));
                 }
                 None => {
@@ -3093,6 +3275,10 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if key.kind == KeyEventKind::Release {
         return Vec::new();
     }
+    if pasted_escape(state, &key, now) {
+        return Vec::new();
+    }
+    let key = pasted_tab_as_text(state, key, now);
     let plain_char = matches!(key.code, KeyCode::Char(_))
         && !key
             .modifiers
@@ -3106,12 +3292,49 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     fx
 }
 
+fn pasted_escape(state: &UiState, key: &KeyEvent, now: Instant) -> bool {
+    key.code == KeyCode::Esc
+        && key.modifiers == KeyModifiers::NONE
+        && state.dialog.is_none()
+        && state.viewer.is_none()
+        && state.composer.burst_continues_at(now)
+}
+
+fn pasted_tab_as_text(state: &UiState, key: KeyEvent, now: Instant) -> KeyEvent {
+    if key.code == KeyCode::Tab
+        && key.modifiers == KeyModifiers::NONE
+        && state.dialog.is_none()
+        && state.viewer.is_none()
+        && state.composer.burst_continues_at(now)
+    {
+        return KeyEvent {
+            code: KeyCode::Char('\t'),
+            ..key
+        };
+    }
+    key
+}
+
+fn composer_step<T>(state: &mut UiState, step: impl FnOnce(&mut Composer) -> T) -> T {
+    state
+        .composer
+        .fold_large_bursts_into(state.state_root.as_deref());
+    let out = step(&mut state.composer);
+    let folded = state.composer.take_folded();
+    state.session_pastes.extend(folded);
+    out
+}
+
 fn settle_burst(state: &mut UiState, now: Instant) -> Vec<Effect> {
-    let fx = match state.composer.flush_paste_burst_if_due(now) {
+    let before = state.composer.text().len();
+    let fx = match composer_step(state, |c| c.flush_paste_burst_if_due(now)) {
         Flushed::Submitted(text) => submit_composed(state, text),
         Flushed::Idle | Flushed::Changed => Vec::new(),
     };
-    state.composer.flush_burst(now);
+    composer_step(state, |c| c.flush_burst(now));
+    if state.composer.text().len() != before {
+        state.menu_sel = 0;
+    }
     fx
 }
 
@@ -3207,6 +3430,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         && key.code == KeyCode::Char('x')
         && state.help_dialog.is_none()
         && state.skills_dialog.is_none()
+        && state.resume_picker.is_none()
         && state.login_dialog.is_none()
         && state.metask_dialog.is_none()
         && state.metask_kept.is_none()
@@ -3258,6 +3482,9 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             skills::Step::Redraw => vec![Effect::Redraw],
             skills::Step::Done => reports::close_skills(state),
         };
+    }
+    if state.resume_picker.is_some() {
+        return sessions::key(state, key);
     }
     if let Some(fx) = teamwork::key(state, key) {
         return fx;
@@ -3411,7 +3638,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     if plain && matches!(key.code, KeyCode::Char(_)) {
         state.paste_hint = false;
     }
-    let action = state.composer.handle_key(key, now);
+    let action = composer_step(state, |c| c.handle_key(key, now));
     if let Some(shell) = state.composer.take_mode_restored() {
         state.shell_mode = shell;
     }
@@ -3468,6 +3695,16 @@ impl UiState {
             .into_iter()
             .filter(|c| c.enabled(self.preview))
             .collect()
+    }
+
+    fn settle_menu(&mut self) {
+        let slash = self.slash_menu().len();
+        let (kind, len) = if slash > 0 {
+            (complete::MenuKind::Slash, slash)
+        } else {
+            (complete::MenuKind::At, self.at_menu().len())
+        };
+        self.menu_frame = self.menu_frame.follow(kind, len, self.menu_sel);
     }
 
     pub fn at_menu(&self) -> Vec<String> {

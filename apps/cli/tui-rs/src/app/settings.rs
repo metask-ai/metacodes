@@ -352,6 +352,7 @@ fn broken_layer() -> ReportPermissions {
     ReportPermissions {
         default_mode: Some(serde_json::Value::String("default".into())),
         disable_bypass: Some(serde_json::Value::Bool(true)),
+        disable_auto: Some(serde_json::Value::Bool(true)),
         ..Default::default()
     }
 }
@@ -406,7 +407,7 @@ impl PermissionPlaces {
     }
 
     pub fn auto_disabled(&self) -> bool {
-        self.any_layer(|p| p.disable_auto.as_ref())
+        self.any_layer(|p| p.disable_auto.as_ref()) || self.bypass_disabled()
     }
 
     pub fn startup(&self, explicit: Option<&str>) -> Startup {
@@ -415,21 +416,21 @@ impl PermissionPlaces {
             .iter()
             .map(|path| {
                 format!(
-                    "settings file {} cannot be read or parsed: starting in default and bypassPermissions is off",
-                    path.display()
+                    "settings file {} cannot be read or parsed: starting in default, and {} and {} are off",
+                    path.display(),
+                    crate::permission_mode::title("bypassPermissions"),
+                    crate::permission_mode::title("auto")
                 )
             })
             .collect();
         let mode = match explicit {
             Some(name) => match super::reports::parse_mode(name).unwrap_or("default") {
-                "bypassPermissions" if self.bypass_disabled() => {
-                    notices.push(
-                        "bypassPermissions is disabled by settings: starting in default".into(),
-                    );
+                mode @ "bypassPermissions" if self.bypass_disabled() => {
+                    notices.push(disabled_at_startup(mode));
                     "default"
                 }
-                "auto" if self.auto_disabled() => {
-                    notices.push("auto mode is disabled by settings: starting in default".into());
+                mode @ "auto" if self.auto_disabled() => {
+                    notices.push(disabled_at_startup(mode));
                     "default"
                 }
                 mode => mode,
@@ -514,6 +515,13 @@ pub fn legacy_rule_lines(state_root: &Path) -> Option<Vec<String>> {
     Some(out)
 }
 
+fn disabled_at_startup(mode: &str) -> String {
+    format!(
+        "{} is disabled by settings: starting in default",
+        crate::permission_mode::title(mode)
+    )
+}
+
 pub fn permissions_report(
     mode: &str,
     places: &PermissionPlaces,
@@ -522,7 +530,7 @@ pub fn permissions_report(
 ) -> String {
     let mut out = format!(
         "Permission mode: {} · Shift+Tab to cycle\n",
-        super::reports::canonical_mode(mode)
+        crate::permission_mode::title(mode)
     );
     match state_root.and_then(legacy_rule_lines) {
         None => {

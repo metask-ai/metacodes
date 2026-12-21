@@ -17,8 +17,7 @@
 //! The root of an Anthropic or Gemini channel is its base without the version
 //! segment the transport appends itself (`channelBase`): relay documentation
 //! publishes both `https://relay.example` and `https://relay.example/v1` for
-//! the same Anthropic root, and a channel stored with the segment would send
-//! `/v1/v1/messages`.
+//! the same Anthropic root.
 //!
 //! An answer is read in the shapes model listings come in: the standard
 //! `data` array (OpenAI, Anthropic, most gateways), the enriched `models`

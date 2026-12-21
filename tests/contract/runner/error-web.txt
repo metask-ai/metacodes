@@ -2,4 +2,4 @@ $ metacodes-runner --state-dir <ROOT>/state --web 0 -p x
 exit: 2
 --- stdout
 --- stderr
-error: --web belongs to `metacodes`; metacodes-runner runs one prompt
+error: --web was removed; use `metacodes serve [port]`, which serves the same HTTP routes (use --help to list supported flags)

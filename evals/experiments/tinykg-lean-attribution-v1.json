@@ -296,7 +296,7 @@
     "scripts/eval/run_project_rule_evolution_mac_pilot.py": "60b2eef996a57919fac8377a2d84e9e1b466d10073eed2e7a0c2b0b19b725a1c",
     "scripts/eval/tinykg_lean_factorial.py": "158df042d42919c3972368096d0de0fa985df46148618249dc8f267224c2bbd2",
     "scripts/eval/tinykg_lean_factorial_block.py": "ed5b6546c8f98f5bbc69c1b715b4ebe4b7a611d3eb4a9ae60abc8f424e0d6043",
-    "scripts/eval/tinykg_lean_factorial_executor.py": "847b4cb42c91863a44bce7746a7fdda46e35efa703c70a7c5496cf6390ee3acb",
+    "scripts/eval/tinykg_lean_factorial_executor.py": "bf4bc3188622052924c753bead8ecf961ef4927313c3e1f1eecc9d4c1af92ebd",
     "scripts/project_harness_eval_driver.zig": "99ac435b90ebef1a69aa89ff9fbf3e6ba07708cb9829212a2612962eba2d483c"
   },
   "known_gaps": [

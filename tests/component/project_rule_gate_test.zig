@@ -2734,10 +2734,10 @@ test "L2 normal RunControl finish publishes a bound operational observer" {
     defer allocator.free(checker_path_z);
     const checker_hash_z = try allocator.dupeZ(u8, &config.expected_sha256);
     defer allocator.free(checker_hash_z);
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_PATH", checker_path_z.ptr);
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_SHA256", checker_hash_z.ptr);
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_PATH", checker_path_z.ptr);
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_SHA256", checker_hash_z.ptr);
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
 
     // Promotion and the normal Run share one durable session journal.  The
     // journal deliberately rejects mixed session identities.
@@ -4023,7 +4023,7 @@ test "L2 exact recovery checker fault fails closed before Edit side effects" {
         allocator,
         "#!/bin/sh\ninput=$(cat)\ncase \"$input\" in\n" ++
             "  *recovery_pre_decision*) printf '%s\\n' '{{\"schema_version\":\"metacodes-project-harness-batch-verdict-v3\",\"checker_version\":\"metacodes-project-harness-kernel-v3\",\"verdicts\":[]}}' ;;\n" ++
-            "  *) printf '%s' \"$input\" | \"{s}\" ;;\nesac\n",
+            "  *) printf '%s' \"$input\" | \"{s}\" \"$@\" ;;\nesac\n",
         .{real_kernel.checker_path},
     );
     defer allocator.free(checker_script);
@@ -4115,7 +4115,7 @@ test "L2 same-cardinality batch binding drift has no durable verdict and no disp
     defer allocator.free(checker_path);
     const checker_script = try std.fmt.allocPrint(
         allocator,
-        "#!/bin/sh\n\"{s}\" | sed 's/\"candidate_id\":\"[0-9a-f]*\"/\"candidate_id\":\"{s}\"/'\n",
+        "#!/bin/sh\n\"{s}\" \"$@\" | sed 's/\"candidate_id\":\"[0-9a-f]*\"/\"candidate_id\":\"{s}\"/'\n",
         .{ real_kernel.checker_path, &([_]u8{'f'} ** 64) },
     );
     defer allocator.free(checker_script);
@@ -4173,6 +4173,60 @@ test "L2 same-cardinality batch binding drift has no durable verdict and no disp
         "verdict_binding_mismatch",
         formal.checker_failure orelse return error.MissingCheckerFailure,
     );
+}
+
+test "L2 active project-rules bundle ignores legacy kernel env vars" {
+    const config = (try testKernel()) orelse return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const paths = @import("platform").paths;
+    const saved_legacy = try paths.envOwnedZ(allocator, "METACODES_PROJECT_KERNEL_PATH");
+    defer {
+        defer if (saved_legacy) |v| allocator.free(v);
+        paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", saved_legacy) catch {};
+    }
+    try paths.setEnvUtf8("METACODES_PROJECT_KERNEL_PATH", "/tmp/old-project");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    _ = harness.normalizeSlashes(root_buffer[0..root_len]);
+    const root = root_buffer[0..root_len];
+    const evidence_dir = try std.fmt.allocPrint(allocator, "{s}/evidence", .{root});
+    defer allocator.free(evidence_dir);
+    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/project-rules", .{root});
+    defer allocator.free(rules_dir);
+    const session_dir = try std.fmt.allocPrint(allocator, "{s}/session", .{root});
+    defer allocator.free(session_dir);
+    try cc.util_fs.mkdirParents(session_dir);
+    const project = cc.project_rule_bundle.projectIdentity(root);
+    _ = try promoteFixture(
+        allocator,
+        evidence_dir,
+        rules_dir,
+        project,
+        config,
+        .{
+            .target = .{ .tool = "Write" },
+            .deny_target = true,
+            .max_input_bytes = 8192,
+            .max_agent_depth = 4,
+            .authoritative_only = true,
+            .effect_requirement = .none,
+        },
+        "def spec : RuleSpec := { targetTool := \"Write\", denyTarget := true, maxInputBytes := 8192, maxAgentDepth := 4, authoritativeOnly := true, effectRequirement := .none }; theorem spec_valid : valid spec = true := by rfl",
+    );
+    const checker_path_z = try allocator.dupeZ(u8, config.checker_path);
+    defer allocator.free(checker_path_z);
+    const checker_hash_z = try allocator.dupeZ(u8, &config.expected_sha256);
+    defer allocator.free(checker_hash_z);
+    try paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", checker_path_z);
+    defer paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    try paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", checker_hash_z);
+    defer paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    const sid = cc.session_id.SessionId.fromSlice("0123456789abcdef01234567").?;
+    const control = try cc.project_rule_activation.RunControl.init(allocator, session_dir, sid, root, null, null);
+    defer control.deinit();
+    try control.finishRun("end_turn");
 }
 
 test "L2 promoted Lean post rule admits matched Write and poisons unavailable reobservation" {
@@ -5093,10 +5147,10 @@ test "L2 #445 SessionHost project rules: an enforced Session's Runs are gated by
     defer allocator.free(checker_path_z);
     const checker_hash_z = try allocator.dupeZ(u8, &config.expected_sha256);
     defer allocator.free(checker_hash_z);
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_PATH", checker_path_z.ptr);
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_SHA256", checker_hash_z.ptr);
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_SHA256");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_PATH", checker_path_z.ptr);
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_SHA256", checker_hash_z.ptr);
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
 
     const denied_path = try std.fmt.allocPrint(allocator, "{s}/denied.txt", .{root});
     defer allocator.free(denied_path);

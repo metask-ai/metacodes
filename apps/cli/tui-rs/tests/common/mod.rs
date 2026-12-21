@@ -6,6 +6,10 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -30,6 +34,15 @@ pub const LEFT: &[u8] = b"\x1b[D";
 pub const ENTER: &[u8] = b"\r";
 pub const MARKS_ENV: &str = "METACODES_TUI_TEST_MARKS";
 pub const PLACEHOLDER: &str = "Try \"fix typecheck errors\"";
+pub const INJECTED: &str = "\x1b]52;c;aGk=\x07\x1b]0;INJECTED-TITLE\x07\x1b[38;2;1;2;3mtinted\x1b[0m\x1bPINJECTED-DCS\x1b\\\u{9d}52;c;aGk=\x07\u{9b}2J";
+pub const INJECTED_SEQUENCES: [&[u8]; 6] = [
+    b"\x1b]52",
+    b"\x1b]0;INJECTED",
+    b"\x1b[38;2;1;2;3m",
+    b"\x1bPINJECTED",
+    "\u{9d}".as_bytes(),
+    "\u{9b}".as_bytes(),
+];
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(6);
 pub const SESSION_LIMIT: Duration = Duration::from_secs(20);
 
@@ -272,6 +285,16 @@ impl Session {
         }
     }
 
+    pub fn wait_to_show<T: PartialEq + std::fmt::Debug>(
+        &mut self,
+        what: &str,
+        expected: T,
+        shown: impl Fn(&Session) -> T,
+    ) {
+        self.try_wait_for(STEP_TIMEOUT, |s| shown(s) == expected);
+        assert_eq!(shown(self), expected, "{what}\n{}", self.dump());
+    }
+
     pub fn try_wait_for<F: Fn(&Session) -> bool>(&mut self, timeout: Duration, f: F) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -305,6 +328,21 @@ impl Session {
         let rest = &self.raw[pos + needle.len()..];
         let end = rest.iter().position(|&b| b == 0x07).unwrap_or(rest.len());
         format!("{};", String::from_utf8_lossy(&rest[..end]))
+    }
+
+    pub fn keys_since(&self, from: usize) -> Vec<String> {
+        let needle = b"\x1b]7718;";
+        let mut keys = Vec::new();
+        let mut rest = &self.raw[from.min(self.raw.len())..];
+        while let Some(pos) = find(rest, needle) {
+            rest = &rest[pos + needle.len()..];
+            let Some(end) = rest.iter().position(|&b| b == 0x07) else {
+                break;
+            };
+            keys.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+            rest = &rest[end + 1..];
+        }
+        keys
     }
 
     pub fn body_rows(&self) -> usize {
@@ -439,6 +477,79 @@ impl Drop for Session {
     }
 }
 
+const STALL_TICK: Duration = Duration::from_millis(2);
+const STALL_KEPT: Duration = Duration::from_millis(20);
+
+pub struct Stalls {
+    gaps: Arc<Mutex<Vec<(Instant, Duration)>>>,
+    stop: Arc<AtomicBool>,
+    ticker: Option<thread::JoinHandle<()>>,
+}
+
+impl Stalls {
+    pub fn watch() -> Self {
+        let gaps = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ticker = {
+            let gaps = Arc::clone(&gaps);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut last = Instant::now();
+                while !stop.load(Ordering::Acquire) {
+                    thread::sleep(STALL_TICK);
+                    let now = Instant::now();
+                    let late = now.duration_since(last).saturating_sub(STALL_TICK);
+                    if late >= STALL_KEPT {
+                        gaps.lock().unwrap().push((now, late));
+                    }
+                    last = now;
+                }
+            })
+        };
+        Self {
+            gaps,
+            stop,
+            ticker: Some(ticker),
+        }
+    }
+
+    pub fn longest_since(&self, from: Instant) -> Duration {
+        self.gaps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(end, _)| *end > from)
+            .map(|(end, late)| (*late).min(end.duration_since(from)))
+            .max()
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Stalls {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(ticker) = self.ticker.take() {
+            let _ = ticker.join();
+        }
+    }
+}
+
+pub enum Timing {
+    Kept,
+    Stalled(String),
+}
+
+pub fn retry_stalled(attempts: usize, mut attempt: impl FnMut() -> Timing) {
+    let mut stalled = Vec::new();
+    for _ in 0..attempts {
+        match attempt() {
+            Timing::Kept => return,
+            Timing::Stalled(why) => stalled.push(why),
+        }
+    }
+    panic!("every attempt overran its limit while the test process stalled: {stalled:#?}");
+}
+
 pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
@@ -457,9 +568,61 @@ pub fn repo_root() -> PathBuf {
 
 pub fn which(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let names = if cfg!(windows) {
+        vec![format!("{program}.exe"), program.to_string()]
+    } else {
+        vec![program.to_string()]
+    };
     std::env::split_paths(&path)
-        .map(|p| p.join(program))
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|p| p.is_file())
+}
+
+pub fn key_records(records: &[&str]) -> Vec<u8> {
+    records
+        .iter()
+        .flat_map(|record| format!("\x1b[{record}_").into_bytes())
+        .collect()
+}
+
+pub fn typed_records(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let (vk, scan, unit) = match c {
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                (13, 28, 13)
+            }
+            _ => (0, 0, c as u32),
+        };
+        for down in [1, 0] {
+            out.extend(format!("\x1b[{vk};{scan};{unit};{down};0;1_").into_bytes());
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+pub fn burst(text: &str) -> Vec<u8> {
+    typed_records(text)
+}
+
+#[cfg(not(windows))]
+pub fn burst(text: &str) -> Vec<u8> {
+    text.as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+pub fn bracketed_paste(text: &str) -> Vec<u8> {
+    typed_records(text)
+}
+
+#[cfg(not(windows))]
+pub fn bracketed_paste(text: &str) -> Vec<u8> {
+    [b"\x1b[200~", text.as_bytes(), b"\x1b[201~"].concat()
 }
 
 pub fn stream_script(lines: usize) -> String {
@@ -815,17 +978,6 @@ impl Driver {
                         );
                         self.apply(fx);
                     }
-                }
-                Effect::SaveTheme { root, variant } => {
-                    let result = metacodes_tui::view::theme::save_variant(&root, variant)
-                        .map_err(|e| format!("{:?}", e.kind()));
-                    let now = self.state.clock;
-                    let fx = metacodes_tui::app::dispatch(
-                        &mut self.state,
-                        metacodes_tui::app::Event::ThemeSaved(result),
-                        now,
-                    );
-                    self.apply(fx);
                 }
                 Effect::Quit => self.quit = true,
                 Effect::Suspend

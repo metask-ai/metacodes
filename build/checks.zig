@@ -18,15 +18,15 @@ pub const Outputs = struct {
     io_threaded_test_cmd: *std.Build.Step.Run,
     thread_stack_test_cmd: *std.Build.Step.Run,
     terminal_io_test_cmd: *std.Build.Step.Run,
-    scrollback_test_cmd: *std.Build.Step.Run,
     builtin_egress_test_cmd: *std.Build.Step.Run,
     terminal_automation_test_cmd: *std.Build.Step.Run,
     http_answer_test_cmd: *std.Build.Step.Run,
     keep_server_open_test_cmd: *std.Build.Step.Run,
-    tty_kernel_equivalents_test_cmd: *std.Build.Step.Run,
     bench_consumer_contract_test_cmd: *std.Build.Step.Run,
     model_name_test_cmd: *std.Build.Step.Run,
     test_ids_check_cmd: *std.Build.Step.Run,
+    exit_console_restore_test_cmd: *std.Build.Step.Run,
+    windows_path_env_test_cmd: *std.Build.Step.Run,
 };
 
 pub fn add(b: *std.Build, inputs: Inputs) Outputs {
@@ -58,8 +58,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const thread_stack_test_step = b.step("test:thread-stack", "Test that production threads spawn through platform.thread.spawn with a stated stack");
     thread_stack_test_step.dependOn(&thread_stack_test_cmd.step);
     units_test_step.dependOn(&thread_stack_test_cmd.step);
-    // The REPL's SIGWINCH handler has no SA_RESTART: its terminal reads retry
-    // EINTR and its terminal writes go through pfs.writeAll (#340).
+    // The permission prompt's terminal read retries EINTR and its terminal
+    // writes go through pfs.writeAll (#340).
     const terminal_io_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "-m",
@@ -67,22 +67,9 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         "scripts.tests.test_terminal_io_discipline",
         "-v",
     });
-    const terminal_io_test_step = b.step("test:terminal-io", "Test that REPL terminal reads retry EINTR and writes go through pfs.writeAll");
+    const terminal_io_test_step = b.step("test:terminal-io", "Test that the permission prompt's terminal reads retry EINTR and writes go through pfs.writeAll");
     terminal_io_test_step.dependOn(&terminal_io_test_cmd.step);
     units_test_step.dependOn(&terminal_io_test_cmd.step);
-    // Only the Renderer writes past the inline viewport: no ED 1/2/3 outside
-    // RenderRegion.resetScreen, no cursor save/restore, no direct terminal
-    // write outside the listed functions (doc/TUI_VIEWPORT_OWNERSHIP.md).
-    const scrollback_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_scrollback_discipline",
-        "-v",
-    });
-    const scrollback_test_step = b.step("test:scrollback", "Test that only the TUI Renderer erases the screen and writes the scrollback");
-    scrollback_test_step.dependOn(&scrollback_test_cmd.step);
-    units_test_step.dependOn(&scrollback_test_cmd.step);
     // No built-in destination that is on by default is cleartext to a public
     // host (#474): the product's `http://` literals name loopback only, except
     // the Jev default no host takes, and the CLI's decision stays off.
@@ -126,16 +113,6 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const keep_server_open_test_step = b.step("test:keep-server-open", "Test that every request in src that closes its own connection asks the server to keep it open");
     keep_server_open_test_step.dependOn(&keep_server_open_test_cmd.step);
     units_test_step.dependOn(&keep_server_open_test_cmd.step);
-    const tty_kernel_equivalents_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_tty_kernel_equivalents",
-        "-v",
-    });
-    const tty_kernel_equivalents_test_step = b.step("test:tty-kernel-equivalents", "Test that every TTY case is mapped in tests/tty/kernel_equivalents.json and every kernel test it names exists");
-    tty_kernel_equivalents_test_step.dependOn(&tty_kernel_equivalents_test_cmd.step);
-    units_test_step.dependOn(&tty_kernel_equivalents_test_cmd.step);
     const bench_consumer_contract_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "-m",
@@ -304,19 +281,49 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const rule_control_test_step = b.step("test:rule-control", "Test the rule-control sensors on fixtures and on the checked-in tree");
     rule_control_test_step.dependOn(&rule_control_test_cmd.step);
     cli_test_step.dependOn(&rule_control_test_cmd.step);
+    const exit_console_restore_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_exit_console_restore_discipline",
+        "-v",
+    });
+    const exit_console_restore_test_step = b.step("test:exit-console-restore", "Test that every exit after the console code page switch restores it first");
+    exit_console_restore_test_step.dependOn(&exit_console_restore_test_cmd.step);
+    units_test_step.dependOn(&exit_console_restore_test_cmd.step);
+    const windows_path_env_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_windows_path_env_discipline",
+        "-v",
+    });
+    const windows_path_env_test_step = b.step("test:windows-path-env", "Test that path environment variables are read through platform.paths");
+    windows_path_env_test_step.dependOn(&windows_path_env_test_cmd.step);
+    units_test_step.dependOn(&windows_path_env_test_cmd.step);
+    const install_ps1_json_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_install_ps1_json_encoding",
+        "-v",
+    });
+    const install_ps1_json_test_step = b.step("test:install-ps1-json", "Test that install.ps1 reads its JSON files as UTF-8");
+    install_ps1_json_test_step.dependOn(&install_ps1_json_test_cmd.step);
+    units_test_step.dependOn(&install_ps1_json_test_cmd.step);
     return .{
         .io_threaded_test_cmd = io_threaded_test_cmd,
         .thread_stack_test_cmd = thread_stack_test_cmd,
         .terminal_io_test_cmd = terminal_io_test_cmd,
-        .scrollback_test_cmd = scrollback_test_cmd,
         .builtin_egress_test_cmd = builtin_egress_test_cmd,
         .terminal_automation_test_cmd = terminal_automation_test_cmd,
         .http_answer_test_cmd = http_answer_test_cmd,
         .keep_server_open_test_cmd = keep_server_open_test_cmd,
-        .tty_kernel_equivalents_test_cmd = tty_kernel_equivalents_test_cmd,
         .bench_consumer_contract_test_cmd = bench_consumer_contract_test_cmd,
         .model_name_test_cmd = model_name_test_cmd,
         .test_ids_check_cmd = test_ids_check_cmd,
+        .exit_console_restore_test_cmd = exit_console_restore_test_cmd,
+        .windows_path_env_test_cmd = windows_path_env_test_cmd,
     };
 }
 

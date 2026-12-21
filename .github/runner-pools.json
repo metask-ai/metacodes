@@ -2,7 +2,7 @@
   "macos": {
     "self_hosted": true,
     "label": "metacodes-macos-vm",
-    "slots": 1,
+    "slots": 2,
     "pickup_timeout_minutes": 5,
     "zig_build_jobs": 8,
     "timeout_minutes": 60

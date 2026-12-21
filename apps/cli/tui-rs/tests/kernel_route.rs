@@ -888,6 +888,18 @@ fn a_metask_session_with_no_chosen_model_leaves_the_model_choice_pending() {
         let info = s.kernel().session_info();
         assert!(info.unbound.is_some());
         assert!(info.model_choice_pending);
+        assert_eq!(
+            info.model_line,
+            metacodes_tui::app::startup::MODEL_UNCHOSEN_LINE
+        );
+        assert_eq!(
+            s.kernel().unbound_refusal(),
+            metacodes_tui::kernel::real::MODEL_UNCHOSEN_REFUSAL
+        );
+        assert_eq!(
+            s.kernel().run_input("hello"),
+            Err(metacodes_tui::kernel::real::MODEL_UNCHOSEN_REFUSAL.to_string())
+        );
     });
 }
 
@@ -926,6 +938,94 @@ fn a_metask_session_that_already_chose_a_model_is_not_pending() {
             "session-model"
         );
         assert!(!s.kernel().session_info().model_choice_pending);
+    });
+}
+
+const DEEPSEEK_V4_PRO_MODELS: &str = r#"{"data":[{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000},{"id":"deepseek-v3.2","max_tokens":8192,"max_input_tokens":128000},{"id":"deepseek-v4-pro","max_tokens":8192,"max_input_tokens":128000}]}"#;
+const OTHER_DEEPSEEK_MODELS: &str = r#"{"data":[{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000},{"id":"deepseek-v3.2","max_tokens":8192,"max_input_tokens":128000},{"id":"deepseek-r2","max_tokens":8192,"max_input_tokens":128000}]}"#;
+const NO_DEEPSEEK_MODELS: &str = r#"{"data":[{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000},{"id":"glm-5.3-air","max_tokens":8192,"max_input_tokens":128000}]}"#;
+
+fn signed_in_on_a_gateway_listing(models: &str) -> Started {
+    let mut boot = Boot::new();
+    boot.provider = MockProvider::start(vec![
+        Step::Json(models.into()),
+        Step::Text("ok".into()),
+        Step::Text("ok".into()),
+    ]);
+    let gateway = boot.provider.origin();
+    boot.file("oauth/metask.json", &metask_session_file(&gateway))
+        .start()
+}
+
+fn expect_started_on(s: &mut Started, model: &str) {
+    let info = s.kernel().session_info();
+    assert!(info.unbound.is_none(), "{:?}", info.unbound);
+    assert!(!info.model_choice_pending);
+    let notice = format!("No model was chosen; started on {model}. /model chooses another.");
+    assert_eq!(
+        info.notices.iter().filter(|n| **n == notice).count(),
+        1,
+        "{:?}",
+        info.notices
+    );
+    let route = s.kernel().route_summary().expect("route");
+    assert_eq!(route.provider, "metask");
+    assert_eq!(route.model, model);
+    assert_eq!(route.origin, Origin::MetaskSignIn);
+    assert_eq!(model_list_requests(&s.boot.provider), 1);
+    let (head, body) = s.first_request();
+    assert!(carries(&head, "tok-session-8888"), "{head:?}");
+    assert_eq!(body["model"], model);
+    let auth = std::fs::read_to_string(s.boot.sandbox.state.join("auth.json")).unwrap_or_default();
+    assert!(!auth.contains(model), "{auth}");
+}
+
+#[test]
+fn a_metask_session_with_no_chosen_model_starts_on_deepseek_v4_pro_when_the_gateway_lists_it() {
+    locked(|| {
+        let mut s = signed_in_on_a_gateway_listing(DEEPSEEK_V4_PRO_MODELS);
+        expect_started_on(&mut s, "deepseek-v4-pro");
+    });
+}
+
+#[test]
+fn a_metask_session_with_no_chosen_model_starts_on_the_first_listed_deepseek_model_without_deepseek_v4_pro()
+ {
+    locked(|| {
+        let mut s = signed_in_on_a_gateway_listing(OTHER_DEEPSEEK_MODELS);
+        expect_started_on(&mut s, "deepseek-v3.2");
+    });
+}
+
+#[test]
+fn a_metask_session_with_no_chosen_model_and_no_deepseek_model_listed_leaves_the_choice_pending() {
+    locked(|| {
+        let mut s = signed_in_on_a_gateway_listing(NO_DEEPSEEK_MODELS);
+        let info = s.kernel().session_info();
+        assert!(info.unbound.is_some());
+        assert!(info.model_choice_pending);
+        assert_eq!(
+            info.model_line,
+            metacodes_tui::app::startup::MODEL_UNCHOSEN_LINE
+        );
+        assert_eq!(
+            s.kernel().unbound_refusal(),
+            metacodes_tui::kernel::real::MODEL_UNCHOSEN_REFUSAL
+        );
+        assert_eq!(
+            s.kernel().run_input("hello"),
+            Err(metacodes_tui::kernel::real::MODEL_UNCHOSEN_REFUSAL.to_string())
+        );
+        assert!(
+            !info
+                .notices
+                .iter()
+                .any(|n| n.starts_with("No model was chosen")),
+            "{:?}",
+            info.notices
+        );
+        assert!(s.kernel().route_summary().is_none());
+        assert_eq!(model_list_requests(&s.boot.provider), 1);
     });
 }
 
@@ -1484,6 +1584,41 @@ fn a_rejected_key_names_its_variable_and_the_env_file_to_check() {
 }
 
 #[test]
+fn a_messages_base_ending_in_v1_sends_to_v1_messages_once() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
+    locked(|| {
+        let boot = Boot::new().env("RELAY_API_KEY", "sk-shell-relay-6666");
+        let origin = boot.provider.origin();
+        let config = json!({"custom_providers": {"relay": {
+            "display_name": "House relay",
+            "env_aliases": [{"name": "RELAY_API_KEY", "kind": "api_key", "canonical": true}],
+            "channels": [{"id": "primary", "base_url": format!("{origin}/relay/v1"), "protocol": {"wire": "anthropic_messages"}}],
+            "models": [{"request_model_id": "relay-pro"}]
+        }}});
+        let mut boot = boot.file("config.json", &config.to_string());
+        boot.flags.provider = Some("relay".into());
+        boot.flags.model = Some("relay-pro".into());
+        let mut s = boot.start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/relay/v1/messages");
+        assert_eq!(body["model"], "relay-pro");
+        drop(s);
+
+        let mut boot = Boot::new().env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555");
+        let origin = boot.provider.origin();
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.model = Some("deepseek-v4-pro".into());
+        boot.flags.base_url = Some(format!("{origin}/anthropic/v1"));
+        let mut s = boot.start();
+        let (head, _) = s.first_request();
+        assert_eq!(head.path, "/anthropic/v1/messages");
+    });
+}
+
+#[test]
 fn a_rejected_key_after_a_model_switch_names_the_provider_switched_to() {
     use metacodes_tui::app::Event;
     locked(|| {
@@ -2000,7 +2135,7 @@ fn a_session_file_the_kernel_answers_not_signed_in_for_is_said_instead_of_the_bu
         let said = unread.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             said.contains(&format!(
-                "Metask's model list could not be read ({NOT_SIGNED_IN}) · ctrl+r retries"
+                "ctrl+r retries · Metask's model list could not be read ({NOT_SIGNED_IN})"
             )),
             "{unread}"
         );
@@ -3413,5 +3548,772 @@ fn a_chat_only_metask_model_chosen_in_the_sign_in_chooser_is_stored_and_sent_to_
                 "{model}"
             );
         }
+    });
+}
+
+fn relay_and_skewed(origin: &str) -> String {
+    json!({"custom_providers": {
+        "relay": {
+            "display_name": "House relay",
+            "env_aliases": [{"name": "RELAY_API_KEY", "kind": "api_key", "canonical": true}],
+            "channels": [{"id": "primary", "base_url": format!("{origin}/v1"), "protocol": {"wire": "openai_chat"}}],
+            "models": [{"request_model_id": "relay-pro"}]
+        },
+        "skewed": {
+            "display_name": "Skewed relay",
+            "env_aliases": [{"name": "SKEWED_API_KEY", "kind": "api_key", "canonical": true}],
+            "channels": [{"id": "primary", "base_url": format!("{origin}/skewed"), "protocol": {"wire": "openai_responses", "path_suffix": "/chat/completions"}}],
+            "models": [{"request_model_id": "skewed-model"}]
+        }
+    }})
+    .to_string()
+}
+
+#[test]
+fn a_session_whose_base_url_ends_in_another_protocols_endpoint_is_refused_with_both_protocols() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
+    locked(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("ok".into())]);
+        let origin = provider.origin();
+        for (kind, path, endpoint, selected) in [
+            (
+                "openai",
+                "/v1/responses",
+                "OpenAI Responses",
+                "OpenAI Chat Completions",
+            ),
+            (
+                "anthropic",
+                "/v1/chat/completions",
+                "OpenAI Chat Completions",
+                "Anthropic Messages",
+            ),
+        ] {
+            let mut config = kernel_support::config(&sandbox, &provider);
+            config.provider = metacodes_tui::kernel::real::Provider::parse(kind).expect("provider");
+            config.base_url = format!("{origin}{path}");
+            let (sink, _inbox) = kernel_support::channel_sink();
+            let Err(err) = RealKernel::start(config, sink) else {
+                panic!("a {kind} Session at {path} was created");
+            };
+            assert_eq!(
+                metacodes_tui::kernel::real::status_name(err.status),
+                "InvalidArgument",
+                "{err}"
+            );
+            let diagnostic = format!(
+                "base_url ends in the {endpoint} endpoint path, but provider_kind_code and protocol_kind_code select {selected}"
+            );
+            assert!(err.detail.contains(&diagnostic), "{err}");
+        }
+        assert!(provider.seen().is_empty());
+    });
+}
+
+#[test]
+fn a_route_switch_to_another_protocols_endpoint_is_refused_and_the_session_keeps_its_route() {
+    if kernel_support::skip_below_abi_revision(36) {
+        return;
+    }
+    locked(|| {
+        let mut boot = Boot::new()
+            .env("RELAY_API_KEY", "sk-workspace-4444")
+            .env("SKEWED_API_KEY", "sk-stored-new-7777");
+        let origin = boot.provider.origin();
+        boot.flags.provider = Some("relay".into());
+        boot.flags.model = Some("relay-pro".into());
+        boot.flags.reasoning_effort = Some("high".into());
+        let mut s = boot.file("config.json", &relay_and_skewed(&origin)).start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert_eq!(body["model"], "relay-pro");
+        assert_eq!(body["reasoning_effort"], "high");
+
+        let offer = s.offers("skewed").into_iter().next().expect("skewed offer");
+        assert_eq!(offer["protocol"], "openai_responses");
+        let commit = Commit {
+            offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+            revision: offer["revision"].as_u64().unwrap_or(0),
+            display_name: "skewed-model".into(),
+            controls: Vec::new(),
+            effort_label: None,
+            scope: Scope::Session,
+        };
+        let refused = s
+            .kernel()
+            .select_offer(&commit)
+            .expect_err("the skewed route was taken");
+        assert!(
+            refused.contains("base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind_code and protocol_kind_code select OpenAI Responses"),
+            "{refused}"
+        );
+        no_secret_in(&refused);
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "relay");
+        assert_eq!(route.model, "relay-pro");
+
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert!(carries(&head, "sk-workspace-4444"), "{head:?}");
+        assert!(leaks(&head, &body, "sk-workspace-4444").is_empty());
+        assert_eq!(body["model"], "relay-pro");
+        assert_eq!(body["reasoning_effort"], "high");
+        assert!(
+            s.boot
+                .provider
+                .seen()
+                .iter()
+                .all(|h| !h.path.starts_with("/skewed"))
+        );
+    });
+}
+
+fn on_openai(protocol: metacodes_tui::route::OpenAiProtocol) -> Boot {
+    let mut boot = Boot::new();
+    let origin = boot.provider.origin();
+    boot.flags = Flags {
+        provider: Some("openai".into()),
+        model: Some("gpt-4o".into()),
+        api_key: Some(Secret::new("sk-flag-1111")),
+        base_url: Some(format!("{origin}/v1")),
+        openai_protocol: Some(protocol),
+        ..Flags::default()
+    };
+    boot
+}
+
+#[test]
+fn the_openai_protocol_flag_sends_the_turn_on_that_wire() {
+    use metacodes_tui::route::OpenAiProtocol;
+    locked(|| {
+        for (protocol, path, field) in [
+            (OpenAiProtocol::Responses, "/v1/responses", "input"),
+            (
+                OpenAiProtocol::ChatCompletions,
+                "/v1/chat/completions",
+                "messages",
+            ),
+        ] {
+            let mut s = on_openai(protocol).start();
+            let (head, body) = s.first_request();
+            assert_eq!(head.path, path, "{protocol:?}");
+            assert!(body.get(field).is_some(), "{protocol:?}: {body}");
+            assert!(carries(&head, "sk-flag-1111"), "{head:?}");
+            shows_no_secret(s.kernel());
+        }
+    });
+}
+
+#[test]
+fn the_openai_protocol_flag_wins_over_the_variable_on_the_wire() {
+    use metacodes_tui::route::OpenAiProtocol;
+    locked(|| {
+        let mut s = on_openai(OpenAiProtocol::ChatCompletions)
+            .env("METACODES_OPENAI_PROTOCOL", "responses")
+            .start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert!(body.get("messages").is_some(), "{body}");
+        let mut boot = on_openai(OpenAiProtocol::ChatCompletions)
+            .env("METACODES_OPENAI_PROTOCOL", "responses");
+        boot.flags.openai_protocol = None;
+        let mut s = boot.start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/responses");
+        assert!(body.get("input").is_some(), "{body}");
+    });
+}
+
+#[test]
+fn metask_on_chat_completions_sends_the_turn_to_its_chat_endpoint() {
+    use metacodes_tui::route::OpenAiProtocol;
+    locked(|| {
+        let mut boot = Boot::new();
+        let origin = boot.provider.origin();
+        boot.flags = Flags {
+            provider: Some("metask".into()),
+            model: Some("flag-model".into()),
+            api_key: Some(Secret::new("sk-flag-1111")),
+            base_url: Some(origin),
+            openai_protocol: Some(OpenAiProtocol::ChatCompletions),
+            ..Flags::default()
+        };
+        let mut s = boot.start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert_eq!(body["model"], "flag-model");
+        assert!(body.get("messages").is_some(), "{body}");
+        assert!(carries(&head, "sk-flag-1111"), "{head:?}");
+    });
+}
+
+#[test]
+fn metask_on_the_responses_wire_stops_the_start() {
+    use metacodes_tui::route::OpenAiProtocol;
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        boot.flags.provider = Some("metask".into());
+        boot.flags.openai_protocol = Some(OpenAiProtocol::Responses);
+        let s = boot.start();
+        let Err(err) = s.kernel else {
+            panic!("the start was not refused");
+        };
+        assert_eq!(
+            err.detail,
+            "Metask exposes the OpenAI chat/completions route, not Responses API"
+        );
+        assert!(s.boot.provider.seen().is_empty());
+    });
+}
+
+fn metask_key_and_sign_in(
+    precedence: Option<metacodes_tui::route::credentials::AuthPrecedence>,
+) -> Boot {
+    let boot = Boot::new();
+    let gateway = boot.provider.origin();
+    let expires = metacodes_tui::route::start::now_seconds() + 3600;
+    let mut boot = boot
+        .aimed_at_mock()
+        .env("METASK_API_KEY", "sk-shell-metask-2222")
+        .file(
+            "oauth/metask.json",
+            &json!({
+                "schema_version": 1,
+                "access_token": "tok-session-8888",
+                "refresh_token": "refresh",
+                "expires_at": expires,
+                "gateway_url": gateway,
+            })
+            .to_string(),
+        );
+    boot.flags.provider = Some("metask".into());
+    boot.flags.model = Some("session-model".into());
+    boot.flags.auth_precedence = precedence;
+    boot
+}
+
+#[test]
+fn the_auth_precedence_flag_decides_between_the_metask_key_and_the_sign_in() {
+    use metacodes_tui::route::credentials::AuthPrecedence;
+    locked(|| {
+        for (precedence, env, wanted, origin) in [
+            (None, None, "sk-shell-metask-2222", Origin::Metask),
+            (
+                Some(AuthPrecedence::OAuthFirst),
+                None,
+                "tok-session-8888",
+                Origin::MetaskSignIn,
+            ),
+            (
+                Some(AuthPrecedence::OAuthFirst),
+                Some("api-key-first"),
+                "tok-session-8888",
+                Origin::MetaskSignIn,
+            ),
+            (
+                Some(AuthPrecedence::ApiKeyFirst),
+                Some("oauth-first"),
+                "sk-shell-metask-2222",
+                Origin::Metask,
+            ),
+            (
+                None,
+                Some("oauth-first"),
+                "tok-session-8888",
+                Origin::MetaskSignIn,
+            ),
+        ] {
+            let mut boot = metask_key_and_sign_in(precedence);
+            if let Some(value) = env {
+                boot = boot.env("METACODES_AUTH_PRECEDENCE", value);
+            }
+            let mut s = boot.start();
+            let route = s.kernel().route_summary().expect("route");
+            assert_eq!(route.origin, origin, "{precedence:?} {env:?}");
+            let (head, body) = s.first_request();
+            assert!(carries(&head, wanted), "{precedence:?} {env:?}: {head:?}");
+            assert!(
+                leaks(&head, &body, wanted).is_empty(),
+                "{precedence:?} {env:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_login_keeps_a_route_the_openai_protocol_moved_to_another_wire() {
+    use metacodes_tui::route::OpenAiProtocol;
+    locked(|| {
+        let mut boot = on_openai(OpenAiProtocol::ChatCompletions)
+            .file("keys/openai.json", r#"{"key":"sk-stored-old-6666"}"#);
+        boot.flags.api_key = None;
+        let mut s = boot.start();
+        let (head, _) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert!(carries(&head, "sk-stored-old-6666"));
+        write(
+            &s.boot.sandbox.state.join("keys/openai.json"),
+            r#"{"key":"sk-stored-new-7777"}"#,
+        );
+        assert!(s.kernel().adopt_login("openai").expect("adopt"));
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert!(carries(&head, "sk-stored-new-7777"), "{head:?}");
+        assert_eq!(body["model"], "gpt-4o");
+    });
+}
+
+fn house_messages(origin: &str, with_openai: bool) -> String {
+    let openai = if with_openai {
+        format!(
+            r#", {{"id": "openai", "base_url": "{origin}/relay/v1", "protocol": "openai_chat"}}"#
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"{{"custom_providers": {{"house-messages": {{
+  "display_name": "House messages",
+  "credential_kinds": ["api_key"],
+  "env_aliases": [{{"name": "HOUSE_MESSAGES_KEY", "kind": "api_key", "canonical": true}}],
+  "channels": [{{"id": "anthropic", "base_url": "{origin}", "protocol": "anthropic_messages"}}{openai}],
+  "models": [{{"request_model_id": "house-model", "display_name": "House model"}}]}}}}}}"#
+    )
+}
+
+fn on_house_messages(with_openai: bool, channel: Option<&str>) -> Boot {
+    let boot = Boot::new();
+    let origin = boot.provider.origin();
+    let mut boot = boot
+        .env("HOUSE_MESSAGES_KEY", "sk-workspace-4444")
+        .file("config.json", &house_messages(&origin, with_openai));
+    boot.flags = Flags {
+        provider: Some("house-messages".into()),
+        model: Some("house-model".into()),
+        channel: channel.map(str::to_string),
+        openai_protocol: Some(metacodes_tui::route::OpenAiProtocol::ChatCompletions),
+        ..Flags::default()
+    };
+    boot
+}
+
+#[test]
+fn an_openai_protocol_on_a_messages_provider_moves_the_session_to_its_openai_route_and_says_so() {
+    locked(|| {
+        let mut plain = on_house_messages(true, None);
+        plain.flags.openai_protocol = None;
+        let mut s = plain.start();
+        let (head, _) = s.first_request();
+        assert_eq!(head.path, "/v1/messages");
+        assert!(s.kernel().session_info().notices.is_empty());
+
+        let mut s = on_house_messages(true, None).start();
+        let origin = s.boot.provider.origin();
+        let notices = s.kernel().session_info().notices;
+        assert_eq!(
+            notices,
+            vec![format!(
+                "the OpenAI protocol chat_completions moves House messages from its Anthropic Messages route to its OpenAI route: {origin}/relay/v1/chat/completions"
+            )]
+        );
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/relay/v1/chat/completions");
+        assert_eq!(body["model"], "house-model");
+        assert!(body.get("messages").is_some(), "{body}");
+        assert!(carries(&head, "sk-workspace-4444"), "{head:?}");
+    });
+}
+
+#[test]
+fn an_openai_protocol_on_a_messages_provider_without_an_openai_route_or_beside_its_channel_stops_the_start()
+ {
+    locked(|| {
+        for (with_openai, channel, want) in [
+            (
+                false,
+                None,
+                "the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and House messages has none: its route speaks Anthropic Messages. Drop the protocol, or choose a provider with an OpenAI route.",
+            ),
+            (
+                true,
+                Some("anthropic"),
+                "--channel or --offer chose the Anthropic Messages route of House messages, and the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route. Drop one of them, or choose its OpenAI route: --channel openai",
+            ),
+        ] {
+            let s = on_house_messages(with_openai, channel).start();
+            let Err(err) = s.kernel else {
+                panic!("the start was not refused: {with_openai} {channel:?}");
+            };
+            assert_eq!(err.detail, want);
+            assert!(s.boot.provider.seen().is_empty());
+        }
+    });
+}
+
+const STALE_MESSAGES_LISTING: &str = r#"{"data":[{"id":"GLM-5.3-Flash-Nice","max_tokens":2048,"max_input_tokens":204798,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":false}}}},{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}]}"#;
+const UNSUPPORTED_MESSAGES: &str = r#"{"error":{"code":"unsupported_endpoint","message":"model GLM-5.3-Flash-Nice is not served on /v1/messages","type":"invalid_request_error"}}"#;
+
+fn moved_to_chat_completions() -> Started {
+    moved_to_chat_completions_after(|_| {})
+}
+
+fn moved_to_chat_completions_after(before_the_turn: impl FnOnce(&mut Started)) -> Started {
+    let mut boot = Boot::new();
+    let current = chat_only_listings()[0].1.clone();
+    let mut script = vec![
+        Step::Json(STALE_MESSAGES_LISTING.into()),
+        Step::Status(400, UNSUPPORTED_MESSAGES.into()),
+        Step::Json(current),
+    ];
+    script.extend(vec![Step::Text("ok".into()); 8]);
+    boot.provider = MockProvider::start(script);
+    let session = signed_in_to(&boot.provider).to_string();
+    let mut s = boot
+        .file("oauth/metask.json", &session)
+        .file(
+            "auth.json",
+            &json!({ "selected_model": FLASH_NICE }).to_string(),
+        )
+        .start();
+    refresh(&mut s);
+    let mut s = restart_cold(s);
+    let route = s.kernel().route_summary().expect("route");
+    assert!(route.endpoint.ends_with("/v1/messages"), "{route:?}");
+    before_the_turn(&mut s);
+    s.kernel().run_input("hello").expect("run");
+    s.inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+    let paths: Vec<String> = s
+        .boot
+        .provider
+        .seen()
+        .iter()
+        .map(|h| h.path.clone())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/v1/models",
+            "/v1/messages",
+            "/v1/models",
+            "/v1/chat/completions"
+        ],
+        "{paths:?}"
+    );
+    s
+}
+
+fn moved_notices(s: &Started) -> Vec<String> {
+    s.inbox
+        .seen
+        .iter()
+        .filter_map(|m| match m {
+            KernelMsg::Event(metacodes_tui::kernel::CoreEvent::Notification(n)) => {
+                Some(n.message.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn expect_moved_turn(s: &mut Started, token: &str, case: &str) {
+    let (head, body) = s.first_request();
+    assert_eq!(head.path, "/v1/chat/completions", "{case}");
+    assert_eq!(body["model"], FLASH_NICE, "{case}");
+    assert!(carries(&head, token), "{case}: {head:?}");
+    assert_eq!(messages_requests(&s.boot.provider), 1, "{case}");
+}
+
+#[test]
+fn a_metask_route_the_kernel_moves_to_chat_completions_is_announced_and_followed() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions();
+        let notices = moved_notices(&s);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("Chat Completions, not Messages"),
+            "{notices:?}"
+        );
+        assert!(s.kernel().run_finished(), "the TUI follows the moved route");
+        assert_eq!(switched_notices(&mut s), [SWITCHED_FLASH]);
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.model, FLASH_NICE);
+        assert!(
+            route.endpoint.ends_with("/v1/chat/completions"),
+            "{route:?}"
+        );
+        let bound: Value =
+            serde_json::from_str(&metacodes_tui::app::calls::bound_route(s.kernel())).unwrap();
+        assert!(
+            bound["endpoint"]
+                .as_str()
+                .is_some_and(|e| e.ends_with("/v1/chat/completions")),
+            "{bound}"
+        );
+        assert!(!s.kernel().run_finished(), "the route is followed once");
+        expect_moved_turn(&mut s, "tok-session-8888", "next turn");
+        assert_eq!(switched_notices(&mut s), Vec::<String>::new(), "said once");
+    });
+}
+
+#[test]
+fn a_new_session_after_the_move_to_chat_completions_starts_on_chat_completions() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions();
+        s.kernel().run_finished();
+        s.kernel().new_session().expect("new session");
+        expect_moved_turn(&mut s, "tok-session-8888", "new session");
+    });
+}
+
+#[test]
+fn a_renewed_sign_in_after_the_move_to_chat_completions_stays_on_chat_completions() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions();
+        s.kernel().run_finished();
+        let mut renewed = signed_in_to(&s.boot.provider);
+        renewed["access_token"] = json!("tok-renewed-1212");
+        write(
+            &s.boot.sandbox.state.join("oauth").join("metask.json"),
+            &renewed.to_string(),
+        );
+        expect_moved_turn(&mut s, "tok-renewed-1212", "renewed sign-in");
+    });
+}
+
+#[test]
+fn a_model_used_for_one_turn_after_the_move_goes_back_to_chat_completions() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions();
+        s.kernel().run_finished();
+        let offer = s
+            .offers("metask")
+            .into_iter()
+            .find(|o| o["model"] == "glm-5.3" && o["protocol"] == "anthropic_messages")
+            .expect("glm-5.3 on Messages");
+        let mut commit = pick(&offer);
+        commit.scope = Scope::Once;
+        s.kernel().select_offer(&commit).expect("select once");
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/messages");
+        assert_eq!(body["model"], "glm-5.3");
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions", "{head:?}");
+        assert_eq!(body["model"], FLASH_NICE);
+        assert_eq!(messages_requests(&s.boot.provider), 2);
+    });
+}
+
+#[test]
+fn an_effort_used_for_the_turn_that_moved_to_chat_completions_goes_back_on_chat_completions() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions_after(|s| {
+            let offer = s
+                .offers("metask")
+                .into_iter()
+                .find(|o| o["model"] == FLASH_NICE)
+                .expect("the stale Messages offer");
+            assert_eq!(offer["protocol"], "anthropic_messages");
+            let mut commit = pick(&offer);
+            commit.scope = Scope::Once;
+            commit.controls = vec![("reasoning_effort".into(), "low".into())];
+            s.kernel().select_offer(&commit).expect("select once");
+        });
+        assert!(s.kernel().run_finished());
+        let route = s.kernel().route_summary().expect("route");
+        assert!(
+            route.endpoint.ends_with("/v1/chat/completions"),
+            "{route:?}"
+        );
+        assert_eq!(route.effort, None);
+        expect_moved_turn(&mut s, "tok-session-8888", "after the one turn");
+    });
+}
+
+fn switched_notices(s: &mut Started) -> Vec<String> {
+    let mut notices = s.kernel().take_notices();
+    let seen = s.inbox.seen.len();
+    notices.extend(s.inbox.drain()[seen..].iter().filter_map(|m| match m {
+        KernelMsg::Warning(text) => Some(text.clone()),
+        _ => None,
+    }));
+    notices.retain(|text| text.starts_with("Switched "));
+    notices
+}
+
+const SWITCHED_FLASH: &str =
+    "Switched GLM-5.3-Flash-Nice to Chat Completions: the Metask gateway now offers it only there.";
+
+fn turn_with_a_push_notification(
+    bound_on: &str,
+    listed_later: Option<&str>,
+    model: &str,
+) -> Started {
+    let mut boot = Boot::new();
+    let mut script = vec![Step::Json(bound_on.into())];
+    script.extend(listed_later.map(|later| Step::Json(later.into())));
+    script.push(Step::Tool(
+        "PushNotification".into(),
+        json!({ "message": "the build finished" }),
+    ));
+    script.extend(vec![Step::Text("ok".into()); 4]);
+    boot.provider = MockProvider::start(script);
+    let session = signed_in_to(&boot.provider).to_string();
+    let mut s = boot
+        .file("oauth/metask.json", &session)
+        .file("auth.json", &json!({ "selected_model": model }).to_string())
+        .start();
+    refresh(&mut s);
+    let mut s = restart_cold(s);
+    if listed_later.is_some() {
+        refresh(&mut s);
+    }
+    let before = s.kernel().route_summary().expect("route");
+    assert!(before.endpoint.ends_with("/v1/messages"), "{before:?}");
+    s.kernel().run_input("hello").expect("run");
+    s.inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+    s
+}
+
+#[test]
+fn a_push_notification_in_the_turn_leaves_a_route_the_list_still_offers_on_messages() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let current = chat_only_listings()[0].1.clone();
+        for (case, listing, model) in [
+            ("stale list", STALE_MESSAGES_LISTING.to_string(), FLASH_NICE),
+            ("model on both wires", current, "glm-5.3"),
+        ] {
+            let mut s = turn_with_a_push_notification(&listing, None, model);
+            let notices = moved_notices(&s);
+            assert_eq!(notices, ["the build finished"], "{case}");
+            assert!(!s.kernel().run_finished(), "{case}");
+            let route = s.kernel().route_summary().expect("route");
+            assert_eq!(route.model, model, "{case}");
+            assert!(
+                route.endpoint.ends_with("/v1/messages"),
+                "{case}: {route:?}"
+            );
+            assert_eq!(switched_notices(&mut s), Vec::<String>::new(), "{case}");
+            let (head, body) = s.first_request();
+            assert_eq!(head.path, "/v1/messages", "{case}");
+            assert_eq!(body["model"], model, "{case}");
+        }
+    });
+}
+
+#[test]
+fn a_push_notification_with_a_list_offering_the_model_on_chat_completions_only_switches_and_says_why()
+ {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let current = chat_only_listings()[0].1.clone();
+        let mut s =
+            turn_with_a_push_notification(STALE_MESSAGES_LISTING, Some(&current), FLASH_NICE);
+        assert_eq!(moved_notices(&s), ["the build finished"]);
+        assert!(s.kernel().run_finished());
+        let route = s.kernel().route_summary().expect("route");
+        assert!(
+            route.endpoint.ends_with("/v1/chat/completions"),
+            "{route:?}"
+        );
+        assert_eq!(switched_notices(&mut s), [SWITCHED_FLASH]);
+        assert!(!s.kernel().run_finished());
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert_eq!(body["model"], FLASH_NICE);
+        assert_eq!(switched_notices(&mut s), Vec::<String>::new(), "said once");
+    });
+}
+
+#[test]
+fn a_move_the_session_cannot_switch_to_keeps_both_routes_says_so_and_is_tried_again() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions_after(|s| {
+            let offer = s
+                .offers("metask")
+                .into_iter()
+                .find(|o| o["model"] == FLASH_NICE)
+                .expect("the stale Messages offer");
+            let mut commit = pick(&offer);
+            commit.scope = Scope::Once;
+            commit.controls = vec![("reasoning_effort".into(), "low".into())];
+            s.kernel().select_offer(&commit).expect("select once");
+        });
+        let oauth = s.boot.sandbox.state.join("oauth").join("metask.json");
+        let mut refused = signed_in_to(&s.boot.provider);
+        refused["access_token"] = json!("tok refused-1313");
+        write(&oauth, &refused.to_string());
+        s.kernel().run_finished();
+        let route = s.kernel().route_summary().expect("route");
+        assert!(route.endpoint.ends_with("/v1/messages"), "{route:?}");
+        assert_eq!(
+            route.effort, None,
+            "the one-turn route went back to the one before it"
+        );
+        let notices = s.kernel().take_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("could not switch") && notices[0].contains("tried again"),
+            "{notices:?}"
+        );
+
+        let mut renewed = signed_in_to(&s.boot.provider);
+        renewed["access_token"] = json!("tok-renewed-1212");
+        write(&oauth, &renewed.to_string());
+        assert!(s.kernel().run_finished(), "the move is tried again");
+        let route = s.kernel().route_summary().expect("route");
+        assert!(
+            route.endpoint.ends_with("/v1/chat/completions"),
+            "{route:?}"
+        );
+        assert_eq!(route.effort, None);
+        assert_eq!(switched_notices(&mut s), [SWITCHED_FLASH]);
+        expect_moved_turn(&mut s, "tok-renewed-1212", "after the retry");
+    });
+}
+
+#[test]
+fn a_move_whose_offer_cannot_be_bound_yet_is_tried_again() {
+    if bundle_predates_1559() {
+        return;
+    }
+    locked(|| {
+        let mut s = moved_to_chat_completions();
+        let oauth = s.boot.sandbox.state.join("oauth").join("metask.json");
+        let stored = std::fs::read_to_string(&oauth).expect("sign-in file");
+        std::fs::remove_file(&oauth).expect("remove the sign-in");
+        assert!(!s.kernel().run_finished());
+        let route = s.kernel().route_summary().expect("route");
+        assert!(route.endpoint.ends_with("/v1/messages"), "{route:?}");
+        write(&oauth, &stored);
+        assert!(s.kernel().run_finished(), "the move is tried again");
+        expect_moved_turn(&mut s, "tok-session-8888", "after the retry");
     });
 }

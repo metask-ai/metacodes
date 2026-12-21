@@ -38,7 +38,7 @@ fn row(file: &str, cols: usize) -> Option<String> {
 }
 
 fn file_name(path: &str) -> &str {
-    PathStyle::HOST.file_name(path)
+    PathStyle::new(false).file_name(path)
 }
 
 fn whole_escapes(quoted: &str, end: usize) -> usize {

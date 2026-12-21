@@ -514,6 +514,7 @@ pub fn reportBodyStall(comptime module: []const u8, rid: log.RequestId, stall: p
 /// classification as the Messages client's `doRequestInto`, for the OpenAI
 /// and Gemini clients.
 pub fn requestSetupFailure(comptime module: []const u8, rid: log.RequestId, raw_err: anyerror) anyerror {
+    if (raw_err == error.Aborted) return error.Aborted;
     const err = requestSetupError(raw_err, builtin.os.tag);
     log.errId(module, rid, "request setup failed: {s}", .{@errorName(err)});
     if (isTransientNetworkError(err)) {
@@ -1393,7 +1394,7 @@ pub const Client = struct {
         };
         defer secureFree(client.allocator, auth.value);
 
-        // keep_alive=false:长驻(serve/--web)复用连接池,空闲后服务端关连接,首个 sendBody 撞
+        // keep_alive=false:长驻(serve)复用连接池,空闲后服务端关连接,首个 sendBody 撞
         // WriteFailed → 重试风暴(isTransientNetworkError 注释的病根)。新连接的握手洪峰由
         // process-wide connection_gate(MAX_CONNECTING_REQUESTS) 限制，不重新引入陈旧池连接。
         // std 只在收到响应头后才执行 keep_alive=false:receiveHead 失败它自己关连接,
@@ -1401,7 +1402,7 @@ pub const Client = struct {
         const manager = try http_connection.managerClient(&client.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
         const transport = manager orelse &client.http_client;
-        req_ptr.* = transport.request(.POST, uri, .{
+        req_ptr.* = http_connection.openRequest(transport, .POST, uri, .{
             .keep_alive = false,
             // The key rides in a header; a redirect would carry it to another host.
             .redirect_behavior = no_redirects,
@@ -1415,7 +1416,11 @@ pub const Client = struct {
                 .{ .name = "content-type", .value = "application/json" },
                 .{ .name = auth.name, .value = auth.value },
             },
-        }) catch |raw_err| {
+        }, abort) catch |raw_err| {
+            if (raw_err == error.Aborted or cancelled(abort)) {
+                log.warnId("client", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
+                return error.Aborted;
+            }
             const err = requestSetupError(raw_err, builtin.os.tag);
             log.errId("client", rid, "request setup failed: {s}", .{@errorName(err)});
             if (isTransientNetworkError(err)) {
@@ -2523,5 +2528,59 @@ test "task#13: setModel/modelSnapshot round-trip + 并发无撕裂(mutex 串行)
     while (n < 50_000) : (n += 1) {
         const m = client.modelSnapshot();
         if (!std.mem.eql(u8, m, A) and !std.mem.eql(u8, m, B)) return error.TornModelRead;
+    }
+}
+
+test "Client: aborting during stalled DNS resolution returns Aborted promptly without retrying or recording model_error" {
+    const platform = @import("platform");
+    const a = std.testing.allocator;
+    var stalled = platform.test_support.StalledNameLookup.install();
+    defer stalled.remove();
+
+    var io_rt = platform.signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", "http://stalled.invalid/v1/messages");
+    defer client.deinit();
+
+    var err_capture: model_error.Capture = .{};
+    const err_scope = model_error.Scope.enter(&err_capture);
+    defer err_scope.exit();
+    var abort = AbortSignal.init();
+    const Aborter = struct {
+        stalled: *const platform.test_support.StalledNameLookup,
+        abort: *AbortSignal,
+        io: std.Io,
+        abort_sent_ms: std.atomic.Value(i64) = .init(0),
+        called: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            ctx.stalled.awaitAsked(ctx.io, 1) catch return;
+            ctx.abort_sent_ms.store(time.nowMs(), .release);
+            ctx.called.store(true, .release);
+            ctx.abort.abort(.user_interrupt);
+        }
+    };
+    var aborter = Aborter{ .stalled = &stalled, .abort = &abort, .io = io_rt.io() };
+    const thread = try std.Thread.spawn(.{}, Aborter.run, .{&aborter});
+
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+    };
+    try std.testing.expectError(
+        error.Aborted,
+        client.sendMessageStreamFullRetry(&msgs, null, null, &abort, null, null, 3, 10, null),
+    );
+    const ended_ms = time.nowMs();
+    thread.join();
+    try std.testing.expect(aborter.called.load(.acquire));
+    try std.testing.expect(ended_ms - aborter.abort_sent_ms.load(.acquire) < 500);
+    try std.testing.expectEqual(@as(u32, 1), stalled.asked());
+    try std.testing.expect(!err_capture.has_failure);
+
+    stalled.release();
+    var waited_ms: u32 = 0;
+    while (name_lookup.inFlight() != 0) : (waited_ms += 5) {
+        if (waited_ms >= 10_000) return error.TestUnexpectedResult;
+        try io_rt.io().sleep(.fromMilliseconds(5), .awake);
     }
 }

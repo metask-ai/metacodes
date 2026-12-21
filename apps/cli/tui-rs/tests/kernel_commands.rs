@@ -31,7 +31,7 @@ fn messages(kernel: &mut RealKernel) -> Vec<metacodes_tui::kernel::event::SavedM
 }
 
 #[test]
-fn retry_and_edit_rewrite_the_history_the_provider_sees() {
+fn retry_and_rewind_rewrite_the_history_the_provider_sees() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let provider = MockProvider::start(vec![
@@ -55,7 +55,7 @@ fn retry_and_edit_rewrite_the_history_the_provider_sees() {
         let history = messages(&mut kernel);
         let prompts: Vec<(usize, String)> = history
             .iter()
-            .filter(|m| metacodes_tui::app::calls::is_user_prompt(m))
+            .filter(|m| m.role == "user" && m.origin == "participant")
             .map(|m| {
                 let text = m
                     .blocks
@@ -66,10 +66,6 @@ fn retry_and_edit_rewrite_the_history_the_provider_sees() {
             .collect();
         assert_eq!(prompts.len(), 2, "{history:#?}");
         assert!(prompts[1].1.contains("second question"), "{prompts:#?}");
-
-        let listing = metacodes_tui::app::calls::editable_messages(&history);
-        assert!(listing.contains("     3  second question\n"), "{listing}");
-        assert!(!listing.contains("system-reminder"), "{listing}");
 
         kernel.call(&Call::Retry).expect("retry");
         ended(&mut inbox);
@@ -183,6 +179,51 @@ fn resume_switches_to_a_listed_session() {
         assert!(
             !texts.iter().any(|t| t.contains("new question")),
             "{texts:#?}"
+        );
+    });
+}
+
+const SESSION_TITLES: &str = "session titles that skip the kernel's context";
+
+fn picker_rows(kernel: &mut RealKernel) -> Vec<String> {
+    let Reply::Json(json) = kernel.call(&Call::ListSessions).expect("list") else {
+        panic!()
+    };
+    let picker = sessions::Picker::new(sessions::parse(&json).expect("parse"), sessions::now_ns());
+    metacodes_tui::view::sessions::lines(&picker, 100, 30)
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
+}
+
+#[test]
+fn the_resume_picker_titles_a_kernel_session_with_the_line_the_user_typed() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), SESSION_TITLES) {
+        return;
+    }
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider =
+            MockProvider::start(vec![Step::Text("on it".into()), Step::Text("done".into())]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        kernel.run_input("fix the login bug").expect("run");
+        ended(&mut inbox);
+        kernel.run_input("and the logout one").expect("run");
+        ended(&mut inbox);
+        let sent = provider.bodies()[0].to_string();
+        assert!(sent.contains("system-reminder"), "{sent}");
+
+        let rows = picker_rows(&mut kernel);
+        let row = rows
+            .iter()
+            .find(|r| r.contains("fix the login bug"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(row.contains('❯'), "{rows:#?}");
+        assert!(
+            !rows.iter().any(|r| r.contains("system-reminder")),
+            "{rows:#?}"
         );
     });
 }

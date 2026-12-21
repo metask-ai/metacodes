@@ -111,3 +111,47 @@ py:ArchiveTests.test_a_development_sdk_refuses_a_release_tag	py:ArchiveTests.tes
 py:ArchiveTests.test_stable_sdk_archives_only_from_the_main_release_that_builds_it	py:ArchiveTests.test_stable_sdk_archives_only_at_its_own_tag
 zig:U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/compact)	zig:U11 parity: execLine 在真 App 上的 config mutation 语义(mode/compact)
 zig:L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM's dialect, not the lead's Claude entry's	zig:L2 dialect: on the Metask gateway a child or teammate on glm-5.2 uses the Metask dialect, not GLM inference
+zig:terminal environment agrees across setup, keyboard, color and reflow	zig:detect: a multiplexer hides the terminal inside it, and LC_TERMINAL names iTerm2
+zig:SSH terminal signals reach the process consumers and screen never enables mouse reporting	zig:Env.fromProcess: the terminal signals an SSH session passes on reach detect
+zig:banner: every kind together names each command once	zig:problems: every kind is counted on its own
+zig:L2 OpenRouter: a sign-in's list downloads in the background; /model says so, and fills in with the filter kept (#572)	zig:L2 OpenRouter: a sign-in's list downloads in the background; the model routes say so, and offer its models once it arrives (#572)
+zig:L2 OpenRouter: a dropped connection is tried once more; failing again, /model says why and Ctrl+R fetches again (#572)	zig:L2 OpenRouter: a dropped connection is tried once more; failing again, the model routes say why and a retry fetches again (#572)
+zig:L2 OpenRouter: a refused key is not tried again, and /model says to sign in again, not Ctrl+R (#572)	zig:L2 OpenRouter: a refused key is not tried again, and the model routes offer no retry for it (#572)
+zig:L2: a picker-driven selection reaches the endpoint, path, and wire model it named	zig:L2: a route picked from the model routes snapshot reaches the endpoint, path, and wire model it named
+zig:L2: the TUI picker and a second client see one catalog and one selection	zig:L2: two clients of the model routes see one catalog and one selection
+zig:state .env: a provider whose two key names disagree stays listed, and a pick says why, not where a key goes (#488)	zig:state .env: a provider whose two key names disagree stays listed, and a pick fails naming why, with no setup (#488)
+zig:state .env: a pick whose key went away after the picker opened shows the provider's setup, not the bare error (#483)	zig:state .env: a pick whose key went away after the list was read answers with the provider's setup, not the bare error (#483)
+zig:state .env: a session that started without a key lists no provider, and /model points at /login and this install's .env (#488)	zig:state .env: a session that started without a key lists no provider, and the model routes point at this install's .env (#488)
+zig:REPL: the first request's system prompt names the command the REPL was run by, as the CLI's does	zig:a session's first request's system prompt names the command it was run by, as the CLI's does
+zig:L2 REPL a server added outside the working directories connects before the next turn	zig:L2 a server added outside the working directories connects before the next turn
+zig:L2 REPL a server removed from the configuration is reaped and the next turn is told	zig:L2 a server removed from the configuration is reaped and the next turn is told
+zig:L2 REPL a server that changes its tool list is announced on the next turn	zig:L2 a server that changes its tool list is announced on the next turn
+zig:Env.fromProcess reads METACODES_NO_KEYBOARD_ENHANCEMENT the way the REPL does	zig:Env.fromProcess takes METACODES_NO_KEYBOARD_ENHANCEMENT as set whatever its value
+py:CiChangeTest.test_the_tty_sdk_and_nightly_jobs_run_themselves	py:CiChangeTest.test_the_cli_pty_sdk_and_nightly_jobs_run_themselves
+py:CiChangeTest.test_agentcore_build_changes_select_tty	py:CiChangeTest.test_agentcore_build_changes_select_the_product_suite_and_the_cli_pty_job
+py:SuiteSelectionTest.test_documents_scripts_and_tty_cases_beside_zig_keep_the_narrowing	py:SuiteSelectionTest.test_documents_scripts_and_cli_pty_cases_beside_zig_keep_the_narrowing
+py:PackageScopeMainTest.test_replay_counts_the_suite_tests_and_tty_cases_each_commit_runs	py:PackageScopeMainTest.test_replay_counts_the_suite_tests_each_commit_runs
+py:WorkflowTest.test_both_posix_gates_and_both_tty_platforms_run_one_step_list	py:WorkflowTest.test_both_posix_gates_and_both_windows_gates_run_one_step_list
+py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_no_zig_suite_tty_or_sdk	py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_no_zig_suite_cli_pty_or_sdk
+py:RustTuiTest.test_the_screen_model_the_tty_suite_shares_runs_the_suites_the_tty_suite_and_the_tui_kernel_job	py:RustTuiTest.test_the_screen_model_runs_the_suites_and_the_tui_kernel_job
+zig:--web: the journal GET /events streams for one Run, and its provider requests	zig:serve: the journal GET /events streams for one Run, and its provider requests
+zig:unbound: without a credential -p, serve, --web and a piped REPL stop at once, non-zero, sending nothing (#484)	zig:unbound: without a credential -p, serve and a piped REPL stop at once, non-zero, sending nothing (#484)
+zig:runner start #1276: with no model list and no kept copy, -p, serve and --web stop with exit 2 and send nothing	zig:runner start #1276: with no model list and no kept copy, -p and serve stop with exit 2 and send nothing
+zig:web and serve modes reject all 14 unforwarded run-policy gate flags	zig:serve mode rejects all 14 unforwarded run-policy gate flags
+zig:L2 web: --web 解析(带端口/裸 flag 默认 7777/后跟别的 flag 不误吞)	zig:L2 serve: serve 解析(带端口/裸 serve 默认 7777/后跟别的 flag 不误吞);--web 已删除,指向 serve
+zig:in-range optional web port still parses	zig:in-range optional serve port still parses
+zig:#254 without the multi-session daemon the /sessions routes are 404 (--web, single-session serve)	zig:#254 without the multi-session daemon the /sessions routes are 404 (single-session serve)
+zig:a saved config and settings that still carry the removed vim setting start quietly, and the rest of the file still applies	zig:a saved config and settings that still carry the removed vim setting start quietly
+py:TerminalIoDisciplineTest.test_repl_terminal_io_retries_interrupted_calls	py:TerminalIoDisciplineTest.test_permission_prompt_terminal_io_retries_interrupted_calls
+py:TerminalIoDisciplineTest.test_the_rule_still_sees_the_repl	py:TerminalIoDisciplineTest.test_the_rule_still_sees_the_prompt
+py:LayoutTest.test_product_runtime_still_runs_for_a_tui_only_change	py:LayoutTest.test_product_runtime_still_runs_for_a_cli_test_only_change
+zig:L2 CLI saved-session cross-version contract: legacy restore, v1 extension preservation, and future format refusal without disk mutation	zig:L2 CLI saved-session cross-version contract: -p keeps a legacy session v1 and a v1 session's extensions, and refuses future, v0 and corrupt v2 formats without disk mutation
+zig:L2 CLI shared sessions_dir across two isolated state_dirs: bidirectional resume, artifact read, config isolation, cross-process lock, and v2 refusal	zig:L2 CLI shared sessions_dir across two isolated state_dirs: turns from both sides, artifact read, config isolation, cross-process lock, and v2 refusal
+py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_no_zig_suite_cli_pty_or_sdk	py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_the_linux_cli_pty_job_and_no_zig_suite_or_sdk
+zig:forwards the kernel subcommands after an optional --state-dir, and nothing else	zig:dispatches the kernel subcommands after an optional --state-dir, and nothing else
+zig:runner_forward keeps the command after more than 255 directory arguments	zig:dispatch keeps the command after more than 255 directory arguments
+zig:only a feedback reproduce that resumes is restored by the runner and opened here	zig:only a feedback reproduce that resumes is restored and opened directly
+zig:metacodes doctor --json hands the runner's stdout, stderr and exit code back through pipes	zig:metacodes doctor --json matches metacodes runner and standalone metacodes-runner
+zig:ending metacodes ends the runner it handed a long-running subcommand to	zig:ending metacodes ends a long-running kernel subcommand
+zig:metacodes-runner --help shows a usage line for every kernel subcommand metacodes hands it	zig:metacodes runner --help and standalone metacodes-runner --help show unified metacodes runner usage lines
+zig:L2 version: metacodes and metacodes-runner print one line by default, 9-line identity with --verbose, and unchanged JSON with --json	zig:L2 version: metacodes, metacodes runner, and metacodes-runner print identical output in all modes

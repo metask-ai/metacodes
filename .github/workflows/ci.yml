@@ -40,17 +40,16 @@ env:
 # Studio's `ci-host` account; Windows: off); the hosted legs take over when a
 # runner is off, busy or not taking jobs (doc/CI_DESIGN.md §6).
 # Each platform's hosted gates are split into legs that run in parallel on
-# separate runners, and the TTY suites into shards; a small result job per
-# platform reports the leg or shard results under the name the ruleset
-# requires (doc/CI_DESIGN.md §4).
+# separate runners; a small result job per platform reports the leg results
+# under the name the ruleset requires (doc/CI_DESIGN.md §4).
 # Within a leg, steps run cheapest-first for fail-fast. Every runner is
 # ephemeral: nothing persists between runs except the caches main's nightly
 # run saves and the other runs restore (doc/CI_DESIGN.md §5).
 jobs:
   # A release or reopen PR adds only what scripts/release_cut.py generates.
   # When that is proven against the merge commit, and the base commit already
-  # passed a full PR run with exact-tree evidence, the gate legs and TTY shards
-  # below report success without running the suites again: their steps check
+  # passed a full PR run with exact-tree evidence, the gate legs and the CLI
+  # PTY job below report success without running the suites again: their steps check
   # FAST_PATH, except the checkouts and the version state gate in the
   # `checks` legs.
   # Other changes use the scope below; every doubt runs the affected suites.
@@ -99,7 +98,7 @@ jobs:
   # doc/CI_DESIGN.md §2. Only documentation changed: the gates run the
   # documentation, version-state and gate-manifest checks and nothing that
   # builds. Only documentation and the evaluation harness changed: the gates
-  # run in full and the TTY suites do not. Only tests changed, or only
+  # run in full. Only tests changed, or only
   # packages layers.zon trusts and their tests: the suites they touch run.
   # It waits for the release fast path only to record it next to the scope:
   # a fast-path run reuses the base's suite results (`merged-scopes`).
@@ -114,11 +113,9 @@ jobs:
     outputs:
       scope: ${{ steps.decide.outputs.scope }}
       suites: ${{ steps.decide.outputs.suites }}
-      tty: ${{ steps.decide.outputs.tty }}
-      tty_domains: ${{ steps.decide.outputs.tty_domains }}
-      tty_cases: ${{ steps.decide.outputs.tty_cases }}
       sdk: ${{ steps.decide.outputs.sdk }}
       tui_kernel: ${{ steps.decide.outputs.tui_kernel }}
+      tui_rs: ${{ steps.decide.outputs.tui_rs }}
       reason: ${{ steps.decide.outputs.reason }}
       doc_references: ${{ steps.decide.outputs.doc_references }}
       release_docs: ${{ steps.decide.outputs.release_docs }}
@@ -372,7 +369,8 @@ jobs:
           # workspace so no test can pick up a kernel that the suite did not
           # stage itself. One line: test_gate_manifest.py shlex-splits every
           # line of this block on its own.
-          LAKE="$(command -v lake)" bash scripts/build-project-harness-kernel.sh "$RUNNER_TEMP/metacodes-project-kernel"
+          LAKE="$(command -v lake)" bash scripts/build-lean-kernel.sh "$RUNNER_TEMP/metacodes-lean-kernel"
+          python3 scripts/verify_lean_kernel_vectors.py "$RUNNER_TEMP/metacodes-lean-kernel"
       # One leg saves, once per state of the Lean sources (the key is their
       # hash): an exact hit means main already holds this state.
       - name: Save Lean toolchain and build products
@@ -602,7 +600,16 @@ jobs:
         env:
           METACODES_TEST_REQUIRE_LEAN_SDK: "1"
           METACODES_TEST_REQUIRE_TLS: "1"
+          METACODES_CHAIN_SMOKE_DIAGNOSTICS: ${{ runner.temp }}/chain-smoke-diagnostics
         run: zig build test:product -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
+      - name: Upload the chained memory smoke diagnostics
+        if: failure() && matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL != 'false'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chain-smoke-diagnostics-${{ matrix.leg }}-${{ runner.os }}
+          path: ${{ runner.temp }}/chain-smoke-diagnostics
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Offline test suite (product runtime)
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL == 'false'
         run: zig build test:product-runtime -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
@@ -668,9 +675,9 @@ jobs:
       # product's own loader: the pairing no unit test can cover (the project
       # kernel's v6 sidecar was validated with the formal v4 loader for as long
       # as nothing ran a real one through doctor, 2026-09-21).
-      - name: Built project kernel provenance is accepted by doctor
+      - name: Built lean kernel provenance is accepted by doctor
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
-        run: python3 scripts/verify_kernel_provenance.py "$RELEASE_WORK_DIR/install-prefix/bin/metacodes" --project "$RUNNER_TEMP/metacodes-project-kernel"
+        run: python3 scripts/verify_kernel_provenance.py "$RELEASE_WORK_DIR/install-prefix/bin/metacodes" --kernel "$RUNNER_TEMP/metacodes-lean-kernel"
       # Manifest v2 ships both Lean kernels and pins them, so the release
       # layout is two invocations (release/LAYOUT.md): stage the kernels, then
       # build the executable with their digests. KERNEL_PINS carries them to
@@ -692,6 +699,32 @@ jobs:
       - name: Install the release unit with scripts/install.sh
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         run: sh scripts/install.sh --no-link --prefix "$RELEASE_WORK_DIR/installed" "$RELEASE_WORK_DIR/release-prefix" && "$RELEASE_WORK_DIR/installed/bin/metacodes" doctor --strict
+      - name: An install without an SDK removes the SDK an earlier install left
+        if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RELEASE_WORK_DIR/installed/sdk/agentcore"
+          log="$RELEASE_WORK_DIR/drop-sdk.log"
+          mkdir -p "$sdk/lib"
+          printf library > "$sdk/lib/libagentcore.a"
+          sum=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$sdk/lib/libagentcore.a")
+          printf '{"name": "agentcore", "files": [{"path": "lib/libagentcore.a", "sha256": "%s"}]}\n' "$sum" > "$sdk/manifest.json"
+          reinstall() {
+            sh scripts/install.sh --no-link --verbose --prefix "$RELEASE_WORK_DIR/installed" "$RELEASE_WORK_DIR/release-prefix" > "$log" 2>&1 || { cat "$log"; exit 1; }
+            cat "$log"
+          }
+          python3 -c 'import mmap, sys, time; f = open(sys.argv[1], "rb"); m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ); f.close(); print("mapped", flush=True); time.sleep(300)' "$sdk/lib/libagentcore.a" > "$RELEASE_WORK_DIR/mapped.out" &
+          holder=$!
+          for _ in $(seq 100); do grep -q mapped "$RELEASE_WORK_DIR/mapped.out" && break; sleep 0.1; done
+          reinstall
+          kill "$holder"
+          wait "$holder" || true
+          grep -qF "kept the AgentCore SDK in" "$log"
+          test -f "$sdk/manifest.json"
+          reinstall
+          grep -qF "removed the AgentCore SDK a previous install left in" "$log"
+          test ! -e "$RELEASE_WORK_DIR/installed/sdk"
       - name: Release bundle verifier self-test
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         run: python3 scripts/verify_release_bundle.py --self-test
@@ -702,7 +735,7 @@ jobs:
           zig build release:archive -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $RELEASE_SYMBOLS -Drelease-archive-dir="$RELEASE_WORK_DIR/dist-2"
           ls "$RELEASE_WORK_DIR"/dist-1
           same=true
-          for archive in "$RELEASE_WORK_DIR"/dist-1/metacodes-*.tar.gz; do cmp "$archive" "$RELEASE_WORK_DIR/dist-2/$(basename "$archive")" || same=false; done
+          for archive in "$RELEASE_WORK_DIR"/dist-1/metacodes-*.tar.gz "$RELEASE_WORK_DIR"/dist-1/metacodes-*.tar.xz; do cmp "$archive" "$RELEASE_WORK_DIR/dist-2/$(basename "$archive")" || same=false; done
           if [ "$same" != true ]; then
             # Evidence for the next mismatch: which members differ.
             mkdir -p "$RELEASE_WORK_DIR/unpacked-1" "$RELEASE_WORK_DIR/unpacked-2"
@@ -719,7 +752,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for name in metacodes metacodes-runner; do
+          for name in metacodes; do
             executable="$RELEASE_WORK_DIR/release-prefix/bin/$name"
             echo "$name"
             readelf -n "$executable"
@@ -765,7 +798,7 @@ jobs:
             merge_group) base="$MERGE_GROUP_BASE_SHA" ;;
             *) echo "no base to compare on a $GITHUB_EVENT_NAME run"; exit 0 ;;
           esac
-          python3 scripts/check_changelog_sections.py --base "$base"
+          python3 scripts/check_changelog_fragments.py --base "$base"
       - name: Layer baseline only shrinks
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false'
         env:
@@ -783,9 +816,9 @@ jobs:
               ;;
           esac
           zig build layer:check -Dlayer-base="$base" -Dlayer-allow-cli-internal-growth="$CLI_INTERNAL_GROWTH" -Dlayer-allow-widening="$LAYER_WIDENING" -Dlayer-summary="$GITHUB_STEP_SUMMARY"
-      - name: Changelog section check unit tests
+      - name: Changelog fragment check unit tests
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true'
-        run: python3 -m unittest scripts.tests.test_check_changelog_sections -v
+        run: python3 -m unittest scripts.tests.test_check_changelog_fragments -v
       - name: Documentation fact-check unit tests
         if: matrix.checks && env.FAST_PATH != 'true'
         run: python3 -m unittest scripts.tests.test_check_doc_facts -v
@@ -1029,7 +1062,7 @@ jobs:
   sdk-bindings:
     name: SDK bindings (${{ matrix.os }})
     # A change confined to documentation or the evaluation harness (scope
-    # docs or eval, tty=false) cannot affect the packages, so the steps are
+    # docs or eval) cannot affect the packages, so the steps are
     # skipped; an empty scope output (the decision failed) runs them. The
     # job itself always runs and reports under its own name, like the
     # required jobs (doc/CI_DESIGN.md §1), so it can be made required
@@ -1178,43 +1211,101 @@ jobs:
         shell: bash
         run: scripts/ci_tui_kernel.sh ${{ matrix.target }}
 
-  # The offline TTY suite (tests/tty) drives the debug binary in a pseudo
-  # terminal and asserts the screen a person would see. No workflow ran it
-  # before #222: twelve agent-tree cases stayed red for weeks (#218), and a
-  # Windows-only service stall looked like a slow machine. Run the cases with
-  # Python directly on POSIX (tests/tty/README.md: the build runner's stdio
-  # supervision disturbs pty timing); Windows goes through `windows:tty`.
-  #
-  # The cases run one at a time and mostly wait on the screen, so the suite is
-  # split into shards on separate runners rather than run concurrently on one
-  # (pty timing is what the cases assert). TTY_SHARD=K/N picks every N-th
-  # case of the sorted list, starting at the K-th (tests/tty/run_tty_tests.py;
-  # a TTY case checks that the shards partition the list); `zig build
-  # windows:tty` passes it through. Each shard builds the debug binary itself,
-  # a warm-cache build of seconds on Linux and about two minutes on Windows.
-  # 30 minutes: about 16 minutes of cases on POSIX and 28 under ConPTY in
-  # all, a third or an eighth of that per shard, plus a cold debug build.
-  tty-linux:
-    name: TTY (Linux) / ${{ matrix.shard }} of ${{ strategy.job-total }}
-    timeout-minutes: 30
+  tui-rs-linux:
+    name: TUI (Rust, ${{ matrix.os }})
+    needs: [release-fast-path, scope]
+    if: ${{ !cancelled() }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - os: Linux
+            runner: ubuntu-latest
+            target: x86_64-linux-gnu
+    runs-on: ${{ (needs.release-fast-path.outputs.fast == 'true' || needs.scope.outputs.tui_rs == 'false') && 'ubuntu-latest' || matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
+      TUI_RS: ${{ needs.scope.outputs.tui_rs }}
+      RUST_TOOLCHAIN: 1.98.0
+      CARGO_TERM_COLOR: never
+    steps: &tui-rs-steps
+      - name: Change scope
+        env:
+          REASON: ${{ needs.scope.outputs.reason }}
+        run: echo "$REASON"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
+      - name: Check out the bundle reader and release ledger
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && matrix.os != 'Windows'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: dcf1a92c1cd2fe815bf3ae9f946f6e16010ee198
+          path: .bundle-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/
+            /sdk/agentcore-releases.json
+      - name: Rust toolchain
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - name: Fetch the locked AgentCore bundle
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && matrix.os != 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          bundle=$(python3 .bundle-tools/scripts/agentcore_release.py fetch-bundle --lock "apps/cli/tui-rs/agentcore-lock/$TARGET.json" --out "$RUNNER_TEMP/sdk")
+          echo "METASK_AGENTCORE_BUNDLE_DIR=$bundle" >> "$GITHUB_ENV"
+      - name: Rust TUI on its released kernel
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
+        run: scripts/ci_tui_rs.sh ${{ matrix.target }}
+
+  tui-rs:
+    name: TUI (Rust, ${{ matrix.os }})
+    needs: [release-fast-path, scope]
+    if: ${{ !cancelled() }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
-    runs-on: ubuntu-latest
-    needs: [release-fast-path, scope]
-    # A failed decision leaves FAST_PATH and TTY empty: run in full rather
-    # than skip.
-    if: ${{ !cancelled() && needs.release-fast-path.outputs.fast != 'true' && needs.scope.outputs.tty != 'false' }}
+        include:
+          - os: macOS
+            runner: macos-latest
+            target: aarch64-macos
+          - os: Windows
+            runner: windows-latest
+            target: x86_64-windows-msvc
+    runs-on: ${{ (needs.release-fast-path.outputs.fast == 'true' || needs.scope.outputs.tui_rs == 'false') && 'ubuntu-latest' || matrix.runner }}
+    defaults:
+      run:
+        shell: bash
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
-      # 'false' for a change confined to documentation and the evaluation
-      # harness, which the TTY suites neither build nor read.
-      TTY: ${{ needs.scope.outputs.tty }}
-      TTY_DOMAINS: ${{ needs.scope.outputs.tty_domains }}
-      TTY_CASES: ${{ needs.scope.outputs.tty_cases }}
-      TTY_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-    steps: &tty-steps
+      TUI_RS: ${{ needs.scope.outputs.tui_rs }}
+      RUST_TOOLCHAIN: 1.98.0
+      CARGO_TERM_COLOR: never
+    steps: *tui-rs-steps
+
+  cli-pty:
+    name: CLI PTY (Linux)
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    needs: [release-fast-path, scope]
+    if: ${{ !cancelled() }}
+    env:
+      FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
+      PRODUCT: ${{ needs.scope.outputs.product }}
+      TUI_KERNEL: ${{ needs.scope.outputs.tui_kernel }}
+      RUST_TOOLCHAIN: 1.98.0
+      CARGO_TERM_COLOR: never
+    steps:
       - name: Release fast path
         env:
           REASON: ${{ needs.release-fast-path.outputs.reason }}
@@ -1224,68 +1315,89 @@ jobs:
           REASON: ${{ needs.scope.outputs.reason }}
         run: echo "$REASON"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: env.FAST_PATH != 'true' && env.TTY != 'false'
-      # The binary embeds files byte for byte; see `windows-gates`.
+        if: env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Restore the Zig cache main saved
+        if: env.WARM_CACHE != 'true' && env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
+      - name: Rust toolchain
+        if: env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - name: CLI cases on a pseudo terminal
+        if: env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
+        shell: bash
+        run: scripts/ci_cli_pty.sh x86_64-linux-gnu
+      - name: Save the Zig cache for pull requests
+        if: env.WARM_CACHE == 'true' && env.FAST_PATH != 'true' && (env.PRODUCT != 'false' || env.TUI_KERNEL != 'false')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-${{ github.run_id }}-${{ github.run_attempt }}
+
+  cli-pty-windows:
+    name: CLI PTY (Windows)
+    timeout-minutes: 30
+    runs-on: windows-latest
+    needs: [release-fast-path, scope]
+    if: ${{ !cancelled() }}
+    env:
+      FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
+      PRODUCT: ${{ needs.scope.outputs.product }}
+    steps:
+      - name: Release fast path
+        env:
+          REASON: ${{ needs.release-fast-path.outputs.reason }}
+        run: echo "$REASON"
+      - name: Change scope
+        env:
+          REASON: ${{ needs.scope.outputs.reason }}
+        run: echo "$REASON"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
       - name: Normalize line endings of the checkout
-        if: runner.os == 'Windows' && env.FAST_PATH != 'true' && env.TTY != 'false'
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
         shell: cmd
         run: |
           git config core.autocrlf false && git rm -q --cached -r . && git reset -q --hard
           git ls-files --eol | findstr /R "w/crlf w/mixed" && exit /b 1
           exit /b 0
-      # See `gates-linux` for the caches. Every shard builds the same
-      # binaries, so they share one cache line, which shard 1 saves.
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: env.FAST_PATH != 'true' && env.TTY != 'false'
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
         with:
           version: 0.16.0
           use-cache: false
       - name: Restore the Zig cache main saved
-        if: env.WARM_CACHE != 'true' && env.FAST_PATH != 'true' && env.TTY != 'false'
+        if: env.WARM_CACHE != 'true' && env.FAST_PATH != 'true' && env.PRODUCT != 'false'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
-          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tty-run-
-          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tty-run-
-      - name: Offline TTY suite (POSIX pty)
-        if: runner.os != 'Windows' && env.FAST_PATH != 'true' && env.TTY != 'false'
-        env:
-          TTY_SKIP_MODEL: "1"
-        run: |
-          zig build dev runner test:harness
-          python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug
-      # pywinpty provides the ConPTY backend of tests/tty/tty_driver.py; the
-      # version the Windows failures of #218-#220 were measured with.
-      - name: Offline TTY suite (ConPTY)
-        if: runner.os == 'Windows' && env.FAST_PATH != 'true' && env.TTY != 'false'
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-
+      - name: CLI cases on a pseudo console (ConPTY)
+        if: env.FAST_PATH != 'true' && env.PRODUCT != 'false'
         shell: cmd
         run: |
           python -m pip install pywinpty==3.0.5 || exit /b 1
-          zig build windows:tty -Dtarget=x86_64-windows-gnu
+          zig build dev runner test:harness -Dtarget=x86_64-windows-gnu || exit /b 1
+          python tests/cli_pty/run_cli_pty_tests.py --bin zig-out/bin/metacodes-debug.exe
       - name: Save the Zig cache for pull requests
-        if: env.WARM_CACHE == 'true' && matrix.shard == 1 && env.FAST_PATH != 'true' && env.TTY != 'false'
+        if: env.WARM_CACHE == 'true' && env.FAST_PATH != 'true' && env.PRODUCT != 'false'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
-          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tty-run-${{ github.run_id }}-${{ github.run_attempt }}
-
-  tty-windows:
-    name: TTY (Windows) / ${{ matrix.shard }} of ${{ strategy.job-total }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    runs-on: windows-latest
-    needs: [release-fast-path, scope]
-    if: ${{ !cancelled() && needs.release-fast-path.outputs.fast != 'true' && needs.scope.outputs.tty != 'false' }}
-    env:
-      FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
-      TTY: ${{ needs.scope.outputs.tty }}
-      TTY_DOMAINS: ${{ needs.scope.outputs.tty_domains }}
-      TTY_CASES: ${{ needs.scope.outputs.tty_cases }}
-      TTY_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-    steps: *tty-steps
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-cli-pty-run-${{ github.run_id }}-${{ github.run_attempt }}
 
   # Four hosted legs: the three parts of the repository-wide suite, and the
   # release unit with the Windows script suites. Each step reads its leg's
@@ -1482,6 +1594,7 @@ jobs:
         shell: cmd
         run: |
           zig build kernels:stage -Dlean-kernels=on --prefix "%RELEASE_WORK_DIR%\release-prefix" || exit /b 1
+          python scripts\verify_lean_kernel_vectors.py "%RELEASE_WORK_DIR%\release-prefix\libexec\metacodes\metacodes-lean-kernel.exe" || exit /b 1
           for /f "delims=" %%P in ('python scripts\kernel_pins.py "%RELEASE_WORK_DIR%\release-prefix"') do echo KERNEL_PINS=%%P>> "%GITHUB_ENV%"
           findstr /B KERNEL_PINS= "%GITHUB_ENV%" || exit /b 1
       - name: Default install prefix
@@ -1496,6 +1609,31 @@ jobs:
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 "%RELEASE_WORK_DIR%\release-prefix" -Prefix "%RELEASE_WORK_DIR%\installed" -NoPath && "%RELEASE_WORK_DIR%\installed\bin\metacodes.exe" doctor --strict
+      - name: An install without an SDK removes the SDK an earlier install left
+        if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RELEASE_WORK_DIR 'installed'
+          $sdk = Join-Path $prefix 'sdk\agentcore'
+          New-Item -ItemType Directory -Force -Path (Join-Path $sdk 'lib') | Out-Null
+          $lib = Join-Path $sdk 'lib\libagentcore.a'
+          [IO.File]::WriteAllText($lib, 'library')
+          $sum = (Get-FileHash -Algorithm SHA256 -LiteralPath $lib).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $sdk 'manifest.json'), "{`"name`": `"agentcore`", `"files`": [{`"path`": `"lib/libagentcore.a`", `"sha256`": `"$sum`"}]}")
+          function Invoke-Reinstall {
+            $output = powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 (Join-Path $env:RELEASE_WORK_DIR 'release-prefix') -Prefix $prefix -NoPath -Verbose 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            Write-Host $output
+            if ($code -ne 0) { exit $code }
+            return $output
+          }
+          $held = [IO.File]::Open($lib, 'Open', 'Read', 'None')
+          try { $output = Invoke-Reinstall } finally { $held.Close() }
+          if ($output -notmatch 'kept the AgentCore SDK in') { throw 'the installer did not keep the SDK a process holds' }
+          if (-not (Test-Path -LiteralPath (Join-Path $sdk 'manifest.json'))) { throw 'the SDK a process holds was removed' }
+          $output = Invoke-Reinstall
+          if ($output -notmatch 'removed the AgentCore SDK a previous install left in') { throw 'the installer did not report removing the SDK' }
+          if (Test-Path -LiteralPath (Join-Path $prefix 'sdk')) { throw "$prefix\sdk is still there" }
       - name: Verify the shared state root of a standard Windows install
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: pwsh
@@ -1663,12 +1801,11 @@ jobs:
         run: python3 scripts/ci_pool_plan.py watch --platform windows --pickup-timeout-minutes "$PICKUP_TIMEOUT_MINUTES" --github-output "$GITHUB_OUTPUT"
 
   # The checks the `Protect main` ruleset requires: Gates (Linux), Gates
-  # (macOS), Gates (Windows) and TTY (Linux) (doc/CI_DESIGN.md §1, §4). Each
-  # waits for its platform's legs or shards and passes only if every one of
-  # them succeeded. `always()`, not `!cancelled()`: a result job must never
-  # report skipped, which a required check counts as passing, so on a
-  # cancelled run it runs and fails. TTY (Windows) is not required; it reports
-  # the same way so that it can become required.
+  # (macOS) and Gates (Windows) (doc/CI_DESIGN.md §1, §4). Each waits for
+  # its platform's legs and passes only if every one of them succeeded.
+  # `always()`, not `!cancelled()`: a result job must never report skipped,
+  # which a required check counts as passing, so on a cancelled run it runs
+  # and fails.
   gates-linux-result:
     name: Gates (Linux)
     needs: [release-fast-path, scope, gates-linux, test-ids]
@@ -1682,7 +1819,7 @@ jobs:
           VERDICT: |
             .scope.outputs as $s | .["release-fast-path"].outputs.fast as $fast |
             .scope.result == "success" and .["release-fast-path"].result == "success" and
-            ([$fast, $s.suites, $s.sdk, $s.tty] | all(. == "true" or . == "false")) and
+            ([$fast, $s.suites, $s.sdk, $s.product] | all(. == "true" or . == "false")) and
             ($s.scope | type == "string" and length > 0) and
             .["gates-linux"].result == "success" and
             (.["test-ids"].result == "success" or .["test-ids"].result == "skipped")
@@ -1718,32 +1855,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci_pool_plan.py verdict --platform windows
-
-  tty-linux-result:
-    name: TTY (Linux)
-    needs: [release-fast-path, scope, tty-linux]
-    if: ${{ always() }}
-    timeout-minutes: 5
-    runs-on: ubuntu-latest
-    steps: &result-steps
-      - name: Every leg passed
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-          VERDICT: |
-            .scope.outputs.tty as $tty | .["release-fast-path"].outputs.fast as $fast |
-            .scope.result == "success" and .["release-fast-path"].result == "success" and
-            ([$tty, $fast] | all(. == "true" or . == "false")) and
-            ((.["tty-linux"] // .["tty-windows"]).result ==
-              (if $fast == "true" or $tty == "false" then "skipped" else "success" end))
-        run: jq -e "$VERDICT" <<< "$NEEDS"
-
-  tty-windows-result:
-    name: TTY (Windows)
-    needs: [release-fast-path, scope, tty-windows]
-    if: ${{ always() }}
-    timeout-minutes: 5
-    runs-on: ubuntu-latest
-    steps: *result-steps
 
   migration-baseline:
     name: Locate migration baseline
@@ -1835,7 +1946,7 @@ jobs:
           path: ${{ runner.temp }}/test-ids-raw
       - name: Collect the executed test IDs
         if: needs.scope.outputs.complete != 'false'
-        run: python3 scripts/test_ids.py collect --raw "$RUNNER_TEMP/test-ids-raw" --tty tests/tty/cases --output "$RUNNER_TEMP/test-ids/test-ids.tsv" --meta "$RUNNER_TEMP/test-ids/test-ids-meta.json"
+        run: python3 scripts/test_ids.py collect --raw "$RUNNER_TEMP/test-ids-raw" --output "$RUNNER_TEMP/test-ids/test-ids.tsv" --meta "$RUNNER_TEMP/test-ids/test-ids-meta.json"
       - name: Verify all full-scope Linux test ID sources
         if: needs.scope.outputs.scope == 'full' && needs.scope.outputs.complete == 'true'
         run: python3 scripts/test_id_baseline.py attest --directory "$RUNNER_TEMP/test-ids" --raw "$RUNNER_TEMP/test-ids-raw"
@@ -1885,7 +1996,7 @@ jobs:
     name: Full PR evidence
     # macOS and Windows through their result jobs: the pool job or the hosted
     # legs, wherever the gates ran (§6).
-    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, tty-linux, tty-windows, sdk-bindings, sdk-bindings-macos-result]
+    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, cli-pty, cli-pty-windows, sdk-bindings, sdk-bindings-macos-result, tui-rs-linux]
     if: ${{ always() && github.event_name == 'pull_request' && needs.scope.outputs.scope == 'full' && needs.release-fast-path.outputs.fast == 'false' }}
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -1893,7 +2004,7 @@ jobs:
       - name: Every full-suite job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: echo "$NEEDS" | jq -e 'length == 9 and all(.[]; .result == "success")' > /dev/null
+        run: echo "$NEEDS" | jq -e 'length == 10 and all(.[]; .result == "success")' > /dev/null
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
@@ -1912,33 +2023,6 @@ jobs:
   # `unknown` without one). When the full run fails and the day's pull
   # requests ran narrowed scopes, the list names the candidates that skipped
   # the failing suite (doc/CI_DESIGN.md §2).
-  # main's nightly run also records which source files each TTY case file
-  # runs, with metacodes-debug built -Dtty-coverage, and uploads the map.
-  # Committed as tests/tty/coverage.json, it lets the scope run only the case
-  # files that ran a changed package file; a map older than
-  # TTY_COVERAGE_MAX_AGE_DAYS is ignored (doc/CI_DESIGN.md §2).
-  tty-coverage:
-    name: TTY coverage map
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
-    timeout-minutes: 60
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.16.0
-          use-cache: false
-      - name: Record the source files each TTY case file runs
-        run: |
-          zig build dev runner test:harness -Dtty-coverage
-          python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4 --output "$RUNNER_TEMP/coverage.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: tty-coverage-map
-          path: ${{ runner.temp }}/coverage.json
-          if-no-files-found: error
-          retention-days: 30
-
   merged-scopes:
     name: Scopes of the day's merges
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}

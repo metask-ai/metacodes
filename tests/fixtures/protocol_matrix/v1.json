@@ -1,0 +1,651 @@
+{
+  "version": 1,
+  "configs": {
+    "relay_messages_and_chat": {"custom_providers": {"matrix-relay": {"display_name": "Matrix relay", "credential_kinds": ["api_key"], "env_aliases": [{"name": "MATRIX_RELAY_KEY", "kind": "api_key", "canonical": true}], "channels": [{"id": "anthropic", "base_url": "{origin}/relay", "protocol": "anthropic_messages"}, {"id": "openai", "base_url": "{origin}/relay/v1", "protocol": "openai_chat"}], "models": [{"request_model_id": "relay-model", "display_name": "Relay model"}]}}},
+    "relay_messages_only": {"custom_providers": {"matrix-relay": {"display_name": "Matrix relay", "credential_kinds": ["api_key"], "env_aliases": [{"name": "MATRIX_RELAY_KEY", "kind": "api_key", "canonical": true}], "channels": [{"id": "anthropic", "base_url": "{origin}/relay", "protocol": "anthropic_messages"}], "models": [{"request_model_id": "relay-model", "display_name": "Relay model"}]}}},
+    "relay_chat": {"custom_providers": {"matrix-relay": {"display_name": "Matrix relay", "credential_kinds": ["api_key"], "env_aliases": [{"name": "MATRIX_RELAY_KEY", "kind": "api_key", "canonical": true}], "channels": [{"id": "primary", "base_url": "{origin}/relay/v1", "protocol": "openai_chat"}], "models": [{"request_model_id": "relay-model", "display_name": "Relay model"}]}}},
+    "relay_responses": {"custom_providers": {"matrix-relay": {"display_name": "Matrix relay", "credential_kinds": ["api_key"], "env_aliases": [{"name": "MATRIX_RELAY_KEY", "kind": "api_key", "canonical": true}], "channels": [{"id": "primary", "base_url": "{origin}/relay/v1", "protocol": "openai_responses"}], "models": [{"request_model_id": "relay-model", "display_name": "Relay model"}]}}},
+    "relay_messages": {"custom_providers": {"matrix-relay": {"display_name": "Matrix relay", "credential_kinds": ["api_key"], "env_aliases": [{"name": "MATRIX_RELAY_KEY", "kind": "api_key", "canonical": true}], "channels": [{"id": "primary", "base_url": "{origin}/relay", "protocol": "anthropic_messages"}], "models": [{"request_model_id": "relay-model", "display_name": "Relay model"}]}}},
+    "relay_messages_v1": {"custom_providers": {"matrix-relay": {"display_name": "Matrix relay", "credential_kinds": ["api_key"], "env_aliases": [{"name": "MATRIX_RELAY_KEY", "kind": "api_key", "canonical": true}], "channels": [{"id": "primary", "base_url": "{origin}/relay/v1", "protocol": "anthropic_messages"}], "models": [{"request_model_id": "relay-model", "display_name": "Relay model"}]}}},
+    "relay_chat_suffix": {"custom_providers": {"matrix-relay": {"display_name": "Matrix relay", "credential_kinds": ["api_key"], "env_aliases": [{"name": "MATRIX_RELAY_KEY", "kind": "api_key", "canonical": true}], "channels": [{"id": "primary", "base_url": "{origin}/relay/v1", "protocol": {"wire": "openai_chat", "path_suffix": "/completions", "id": "relay_openai"}}], "models": [{"request_model_id": "relay-model", "display_name": "Relay model"}]}}},
+    "relay_messages_x_api_key": {"custom_providers": {"matrix-relay": {"display_name": "Matrix relay", "credential_kinds": ["api_key"], "auth": {"kind": "api_key_header", "header": "x-api-key"}, "env_aliases": [{"name": "MATRIX_RELAY_KEY", "kind": "api_key", "canonical": true}], "channels": [{"id": "primary", "base_url": "{origin}/relay", "protocol": "anthropic_messages"}], "models": [{"request_model_id": "relay-model", "display_name": "Relay model"}]}}},
+    "relay_chat_custom_header": {"custom_providers": {"matrix-relay": {"display_name": "Matrix relay", "credential_kinds": ["api_key"], "auth": {"kind": "custom_header", "header": "X-Relay-Token", "value_prefix": "Token "}, "env_aliases": [{"name": "MATRIX_RELAY_KEY", "kind": "api_key", "canonical": true}], "channels": [{"id": "primary", "base_url": "{origin}/relay/v1", "protocol": "openai_chat"}], "models": [{"request_model_id": "relay-model", "display_name": "Relay model"}]}}},
+    "relay_responses_preset": {"custom_providers": {"matrix-relay": {"display_name": "Matrix relay", "credential_kinds": ["api_key"], "env_aliases": [{"name": "MATRIX_RELAY_KEY", "kind": "api_key", "canonical": true}], "channels": [{"id": "primary", "base_url": "{origin}/relay/v1", "protocol": "openai_responses"}], "models": [{"request_model_id": "relay-model", "display_name": "Relay model"}]}}, "presets": {"matrix": {"target": {"kind": "auto_route", "selector": "relay-model"}}}}
+  },
+  "rows": [
+    {
+      "id": "A1",
+      "group": "base_url",
+      "cell": "no --provider, --base-url the full Messages endpoint",
+      "args": ["--api-key", "sk-matrix-direct", "--base-url", "{origin}/v1/messages", "--model", "claude-sonnet-4-6", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/messages HTTP/1.1", "wire": "messages", "model": "claude-sonnet-4-6", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-direct"}, {"name": "anthropic-version", "value": "2023-06-01"}], "absent_headers": ["x-api-key"]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A2",
+      "group": "base_url",
+      "cell": "no --provider, --base-url the full Chat Completions endpoint, an OpenAI model name",
+      "args": ["--api-key", "sk-matrix-direct", "--base-url", "{origin}/v1/chat/completions", "--model", "gpt-4.1", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "gpt-4.1", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-direct"}], "absent_headers": ["x-api-key", "anthropic-version"]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A3",
+      "group": "base_url",
+      "cell": "no --provider, --openai-protocol responses, --base-url the full Responses endpoint",
+      "args": ["--api-key", "sk-matrix-direct", "--base-url", "{origin}/v1/responses", "--model", "gpt-4.1", "--openai-protocol", "responses", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/responses HTTP/1.1", "wire": "responses", "model": "gpt-4.1", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-direct"}], "absent_headers": ["x-api-key", "anthropic-version"]}
+        ],
+        "stdout": "matrix responses reply"
+      }
+    },
+    {
+      "id": "A3b",
+      "group": "base_url",
+      "cell": "no --provider, a Gemini model, --base-url ending in /v1beta",
+      "args": ["--api-key", "sk-matrix-direct", "--base-url", "{origin}/v1beta", "--model", "gemini-2.5-flash", "-p", "hi"],
+      "expect": {
+        "exit": 1,
+        "requests": [
+          {"line": "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse HTTP/1.1"}
+        ]
+      },
+      "pending": {"cell": "K13", "reason": "with no --provider the Gemini client appends /v1beta to a --base-url that already ends with it (/v1beta/v1beta/models/...); doc/PROVIDERS.md says the address works with or without /v1beta, as providers add strips it; to be fixed with the /v1 cases (K6). The gateway has no Gemini answer, so the row expects its 404 and exit 1"}
+    },
+    {
+      "id": "A4",
+      "group": "base_url",
+      "cell": "--provider deepseek, --base-url the origin",
+      "env": ["DEEPSEEK_API_KEY=sk-matrix-deepseek"],
+      "args": ["--provider", "deepseek", "--model", "deepseek-flash", "--base-url", "{origin}", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /chat/completions HTTP/1.1", "wire": "chat", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A5",
+      "group": "base_url",
+      "cell": "--provider deepseek, --base-url ending in /v1",
+      "env": ["DEEPSEEK_API_KEY=sk-matrix-deepseek"],
+      "args": ["--provider", "deepseek", "--model", "deepseek-flash", "--base-url", "{origin}/v1", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A6",
+      "group": "base_url",
+      "cell": "--provider deepseek, --base-url the full Chat Completions endpoint",
+      "env": ["DEEPSEEK_API_KEY=sk-matrix-deepseek"],
+      "args": ["--provider", "deepseek", "--model", "deepseek-flash", "--base-url", "{origin}/v1/chat/completions", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A6b",
+      "group": "base_url",
+      "cell": "--provider deepseek, --base-url the full Chat Completions endpoint without /v1",
+      "env": ["DEEPSEEK_API_KEY=sk-matrix-deepseek"],
+      "args": ["--provider", "deepseek", "--model", "deepseek-flash", "--base-url", "{origin}/chat/completions", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /chat/completions HTTP/1.1", "wire": "chat", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A6c",
+      "group": "base_url",
+      "cell": "--provider deepseek, --base-url the full Chat Completions endpoint with a trailing slash",
+      "env": ["DEEPSEEK_API_KEY=sk-matrix-deepseek"],
+      "args": ["--provider", "deepseek", "--model", "deepseek-flash", "--base-url", "{origin}/v1/chat/completions/", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A7",
+      "group": "base_url",
+      "cell": "--provider deepseek --channel anthropic, --base-url the channel root",
+      "env": ["DEEPSEEK_API_KEY=sk-matrix-deepseek"],
+      "args": ["--provider", "deepseek", "--channel", "anthropic", "--model", "deepseek-flash", "--base-url", "{origin}/anthropic", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /anthropic/v1/messages HTTP/1.1", "wire": "messages", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}, {"name": "anthropic-version", "value": "2023-06-01"}]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A8",
+      "group": "base_url",
+      "cell": "--provider deepseek --channel anthropic, --base-url the channel root ending in /v1",
+      "env": ["DEEPSEEK_API_KEY=sk-matrix-deepseek"],
+      "args": ["--provider", "deepseek", "--channel", "anthropic", "--model", "deepseek-flash", "--base-url", "{origin}/anthropic/v1", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /anthropic/v1/messages HTTP/1.1", "wire": "messages", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A9",
+      "group": "base_url",
+      "cell": "--provider deepseek --channel anthropic, --base-url the full Messages endpoint",
+      "env": ["DEEPSEEK_API_KEY=sk-matrix-deepseek"],
+      "args": ["--provider", "deepseek", "--channel", "anthropic", "--model", "deepseek-flash", "--base-url", "{origin}/anthropic/v1/messages", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /anthropic/v1/messages HTTP/1.1", "wire": "messages", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A10",
+      "group": "base_url",
+      "cell": "--provider openai with a Responses-only model, --base-url ending in /v1",
+      "env": ["OPENAI_API_KEY=sk-matrix-openai"],
+      "args": ["--provider", "openai", "--model", "gpt-6-astra", "--base-url", "{origin}/v1", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/responses HTTP/1.1", "wire": "responses", "model": "gpt-6-astra", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-openai"}]}
+        ],
+        "stdout": "matrix responses reply"
+      }
+    },
+    {
+      "id": "A11",
+      "group": "base_url",
+      "cell": "--provider openai with a Responses-only model, --base-url the full Responses endpoint",
+      "env": ["OPENAI_API_KEY=sk-matrix-openai"],
+      "args": ["--provider", "openai", "--model", "gpt-6-astra", "--base-url", "{origin}/v1/responses", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/responses HTTP/1.1", "wire": "responses", "model": "gpt-6-astra", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-openai"}]}
+        ],
+        "stdout": "matrix responses reply"
+      }
+    },
+    {
+      "id": "A12",
+      "group": "base_url",
+      "cell": "--provider kimi-code (Responses by default), --base-url its /coding/v1 base",
+      "env": ["KIMI_CODE_API_KEY=sk-matrix-kimi"],
+      "args": ["--provider", "kimi-code", "--model", "kimi-for-coding", "--base-url", "{origin}/coding/v1", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /coding/v1/responses HTTP/1.1", "wire": "responses", "model": "kimi-for-coding", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-kimi"}]}
+        ],
+        "stdout": "matrix responses reply"
+      }
+    },
+    {
+      "id": "A13",
+      "group": "base_url",
+      "cell": "--provider metask, --base-url the origin",
+      "env": ["METASK_API_KEY=sk-matrix-metask"],
+      "args": ["--provider", "metask", "--model", "glm-5.3", "--base-url", "{origin}", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/messages HTTP/1.1", "wire": "messages", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-metask"}, {"name": "anthropic-version", "value": "2023-06-01"}]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A13b",
+      "group": "base_url",
+      "cell": "--provider metask, --base-url the full Messages endpoint",
+      "env": ["METASK_API_KEY=sk-matrix-metask"],
+      "args": ["--provider", "metask", "--model", "glm-5.3", "--base-url", "{origin}/v1/messages", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/messages HTTP/1.1", "wire": "messages", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-metask"}]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A13c",
+      "group": "base_url",
+      "cell": "--provider anthropic (the Metask alias), --base-url the origin",
+      "env": ["METASK_API_KEY=sk-matrix-metask"],
+      "args": ["--provider", "anthropic", "--model", "glm-5.3", "--base-url", "{origin}", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/messages HTTP/1.1", "wire": "messages", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-metask"}]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A16",
+      "group": "base_url",
+      "cell": "--provider metask, --base-url ending in /v1",
+      "env": ["METASK_API_KEY=sk-matrix-metask"],
+      "args": ["--provider", "metask", "--model", "glm-5.3", "--base-url", "{origin}/v1", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/messages HTTP/1.1", "wire": "messages", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-metask"}]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A14",
+      "group": "protocol",
+      "cell": "--provider metask --openai-protocol chat_completions",
+      "env": ["METASK_API_KEY=sk-matrix-metask"],
+      "args": ["--provider", "metask", "--model", "glm-5.3", "--base-url", "{origin}", "--openai-protocol", "chat_completions", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-metask"}], "absent_headers": ["anthropic-version"]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A15",
+      "group": "protocol",
+      "cell": "--provider anthropic (the Metask alias) --openai-protocol chat_completions",
+      "env": ["METASK_API_KEY=sk-matrix-metask"],
+      "args": ["--provider", "anthropic", "--model", "glm-5.3", "--base-url", "{origin}", "--openai-protocol", "chat_completions", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-metask"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A17",
+      "group": "protocol",
+      "cell": "--provider metask --openai-protocol responses",
+      "env": ["METASK_API_KEY=sk-matrix-metask"],
+      "args": ["--provider", "metask", "--model", "glm-5.3", "--base-url", "{origin}", "--openai-protocol", "responses", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "Metask exposes the OpenAI chat/completions route, not Responses API"
+      }
+    },
+    {
+      "id": "A17b",
+      "group": "protocol",
+      "cell": "--provider anthropic (the Metask alias) --openai-protocol responses",
+      "env": ["METASK_API_KEY=sk-matrix-metask"],
+      "args": ["--provider", "anthropic", "--model", "glm-5.3", "--base-url", "{origin}", "--openai-protocol", "responses", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "Metask exposes the OpenAI chat/completions route, not Responses API"
+      }
+    },
+    {
+      "id": "A17c",
+      "group": "protocol",
+      "cell": "METACODES_OPENAI_PROTOCOL=responses alone, --provider anthropic (the Metask alias)",
+      "env": ["METASK_API_KEY=sk-matrix-metask", "METACODES_OPENAI_PROTOCOL=responses"],
+      "args": ["--provider", "anthropic", "--model", "glm-5.3", "--base-url", "{origin}", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "Metask exposes the OpenAI chat/completions route, not Responses API"
+      }
+    },
+    {
+      "id": "A33",
+      "group": "protocol",
+      "cell": "METACODES_OPENAI_PROTOCOL=chat_completions alone, --provider metask",
+      "env": ["METASK_API_KEY=sk-matrix-metask", "METACODES_OPENAI_PROTOCOL=chat_completions"],
+      "args": ["--provider", "metask", "--model", "glm-5.3", "--base-url", "{origin}", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-metask"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A29",
+      "group": "protocol",
+      "cell": "--openai-protocol chat_completions on a Responses-only OpenAI model",
+      "env": ["OPENAI_API_KEY=sk-matrix-openai"],
+      "args": ["--provider", "openai", "--model", "gpt-6-astra", "--base-url", "{origin}/v1", "--openai-protocol", "chat_completions", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "gpt-6-astra", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-openai"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A30",
+      "group": "protocol",
+      "cell": "--openai-protocol responses on a provider that lists only Chat Completions",
+      "env": ["DEEPSEEK_API_KEY=sk-matrix-deepseek"],
+      "args": ["--provider", "deepseek", "--model", "deepseek-flash", "--base-url", "{origin}", "--openai-protocol", "responses", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /responses HTTP/1.1", "wire": "responses", "model": "deepseek-flash", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-deepseek"}]}
+        ],
+        "stdout": "matrix responses reply"
+      }
+    },
+    {
+      "id": "A31c",
+      "group": "protocol",
+      "cell": "--openai-protocol chat_completions with no --provider, on the full Messages endpoint",
+      "args": ["--api-key", "sk-matrix-direct", "--base-url", "{origin}/v1/messages", "--model", "claude-sonnet-4-6", "--openai-protocol", "chat_completions", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "error: the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and {origin}/v1/messages has none: its route speaks Anthropic Messages. Drop the protocol, or choose a provider with an OpenAI route.\n"
+      }
+    },
+    {
+      "id": "A31d",
+      "group": "protocol",
+      "cell": "METACODES_OPENAI_PROTOCOL=responses with no --provider, on a Gemini model",
+      "env": ["METACODES_OPENAI_PROTOCOL=responses"],
+      "args": ["--api-key", "sk-matrix-direct", "--base-url", "{origin}/v1beta", "--model", "gemini-2.5-flash", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "error: the OpenAI protocol responses (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and {origin}/v1beta has none: its route speaks Gemini. Drop the protocol, or choose a provider with an OpenAI route.\n"
+      }
+    },
+    {
+      "id": "A31",
+      "group": "protocol",
+      "cell": "--openai-protocol chat_completions on a provider whose default route is Messages and which has an OpenAI channel",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_messages_and_chat",
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "--openai-protocol", "chat_completions", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/chat/completions HTTP/1.1", "wire": "chat", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}], "absent_headers": ["anthropic-version"]}
+        ],
+        "stdout": "matrix chat reply",
+        "stderr": "note: the OpenAI protocol chat_completions moves Matrix relay from its Anthropic Messages route to its OpenAI route: {origin}/relay/v1/chat/completions\n"
+      }
+    },
+    {
+      "id": "A31b",
+      "group": "protocol",
+      "cell": "--openai-protocol chat_completions on a provider that has only a Messages route",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_messages_only",
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "--openai-protocol", "chat_completions", "-p", "hi"],
+      "expect": {
+        "exit": 2,
+        "requests": [],
+        "stderr": "error: the OpenAI protocol chat_completions (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and Matrix relay has none: its route speaks Anthropic Messages."
+      }
+    },
+    {
+      "id": "A32",
+      "group": "protocol",
+      "cell": "--openai-protocol chat_completions with METACODES_OPENAI_PROTOCOL=responses",
+      "env": ["METASK_API_KEY=sk-matrix-metask", "METACODES_OPENAI_PROTOCOL=responses"],
+      "args": ["--provider", "metask", "--model", "glm-5.3", "--base-url", "{origin}", "--openai-protocol", "chat_completions", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-metask"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A21",
+      "group": "custom",
+      "cell": "config.json provider on openai_chat",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_chat",
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/chat/completions HTTP/1.1", "wire": "chat", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A22",
+      "group": "custom",
+      "cell": "config.json provider on openai_responses",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_responses",
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/responses HTTP/1.1", "wire": "responses", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]}
+        ],
+        "stdout": "matrix responses reply"
+      }
+    },
+    {
+      "id": "A23",
+      "group": "custom",
+      "cell": "config.json provider on anthropic_messages, base without /v1",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_messages",
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/messages HTTP/1.1", "wire": "messages", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}, {"name": "anthropic-version", "value": "2023-06-01"}]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A24",
+      "group": "custom",
+      "cell": "hand-written config.json provider on anthropic_messages, base ending in /v1",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_messages_v1",
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/messages HTTP/1.1", "wire": "messages", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A25",
+      "group": "custom",
+      "cell": "config.json provider on openai_chat with its own path suffix",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_chat_suffix",
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/completions HTTP/1.1", "wire": "chat", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A25b",
+      "group": "custom",
+      "cell": "config.json provider on anthropic_messages sending its key in x-api-key",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_messages_x_api_key",
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/messages HTTP/1.1", "wire": "messages", "model": "relay-model", "headers": [{"name": "x-api-key", "value": "sk-matrix-relay"}, {"name": "anthropic-version", "value": "2023-06-01"}], "absent_headers": ["authorization"]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A25c",
+      "group": "custom",
+      "cell": "config.json provider on openai_chat sending its key in its own header with a prefix",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_chat_custom_header",
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/chat/completions HTTP/1.1", "wire": "chat", "model": "relay-model", "headers": [{"name": "x-relay-token", "value": "Token sk-matrix-relay"}], "absent_headers": ["authorization", "x-api-key"]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "A26",
+      "group": "custom",
+      "cell": "a preset naming a config.json provider's model",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_responses_preset",
+      "args": ["--preset", "matrix", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/responses HTTP/1.1", "wire": "responses", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]}
+        ],
+        "stdout": "matrix responses reply"
+      }
+    },
+    {
+      "id": "A18",
+      "group": "metask_session",
+      "cell": "Metask sign-in, a model the gateway serves on both wires",
+      "metask_session": true,
+      "probe": true,
+      "models": {"object": "list", "data": [{"id": "glm-5.3", "max_input_tokens": 200000, "max_tokens": 32000, "capabilities": {"endpoints": {"messages": {"supported": true}, "chat_completions": {"supported": true}}}}, {"id": "chat-only-model", "max_input_tokens": 200000, "max_tokens": 32000, "capabilities": {"endpoints": {"messages": {"supported": false}, "chat_completions": {"supported": true}}}}]},
+      "args": ["--model", "glm-5.3", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "GET /v1/models HTTP/1.1", "headers": [{"name": "authorization", "value": "Bearer at-matrix-session"}]},
+          {"line": "POST /v1/messages HTTP/1.1", "wire": "messages", "model": "glm-5.3", "headers": [{"name": "authorization", "value": "Bearer at-matrix-session"}]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "A19",
+      "group": "metask_session",
+      "cell": "Metask sign-in, a model the gateway serves only on Chat Completions",
+      "metask_session": true,
+      "probe": true,
+      "models": {"object": "list", "data": [{"id": "glm-5.3", "max_input_tokens": 200000, "max_tokens": 32000, "capabilities": {"endpoints": {"messages": {"supported": true}, "chat_completions": {"supported": true}}}}, {"id": "chat-only-model", "max_input_tokens": 200000, "max_tokens": 32000, "capabilities": {"endpoints": {"messages": {"supported": false}, "chat_completions": {"supported": true}}}}]},
+      "args": ["--model", "chat-only-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "GET /v1/models HTTP/1.1", "headers": [{"name": "authorization", "value": "Bearer at-matrix-session"}]},
+          {"line": "POST /v1/chat/completions HTTP/1.1", "wire": "chat", "model": "chat-only-model", "headers": [{"name": "authorization", "value": "Bearer at-matrix-session"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "S1",
+      "group": "subagent",
+      "cell": "a Task sub-agent on a Chat Completions route",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_chat",
+      "script": {"chat": ["task", "text", "text"]},
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/chat/completions HTTP/1.1", "wire": "chat", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]},
+          {"line": "POST /relay/v1/chat/completions HTTP/1.1", "wire": "chat", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]},
+          {"line": "POST /relay/v1/chat/completions HTTP/1.1", "wire": "chat", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]}
+        ],
+        "stdout": "matrix chat reply"
+      }
+    },
+    {
+      "id": "S2",
+      "group": "subagent",
+      "cell": "a Task sub-agent on a Responses route",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_responses",
+      "script": {"responses": ["task", "text", "text"]},
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/responses HTTP/1.1", "wire": "responses", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]},
+          {"line": "POST /relay/v1/responses HTTP/1.1", "wire": "responses", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]},
+          {"line": "POST /relay/v1/responses HTTP/1.1", "wire": "responses", "model": "relay-model", "headers": [{"name": "authorization", "value": "Bearer sk-matrix-relay"}]}
+        ],
+        "stdout": "matrix responses reply"
+      }
+    },
+    {
+      "id": "S3",
+      "group": "subagent",
+      "cell": "a Task sub-agent on a Messages route sending its key in x-api-key",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_messages_x_api_key",
+      "script": {"messages": ["task", "text", "text"]},
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/messages HTTP/1.1", "wire": "messages", "model": "relay-model", "headers": [{"name": "x-api-key", "value": "sk-matrix-relay"}], "absent_headers": ["authorization"]},
+          {"line": "POST /relay/v1/messages HTTP/1.1", "wire": "messages", "model": "relay-model", "headers": [{"name": "x-api-key", "value": "sk-matrix-relay"}], "absent_headers": ["authorization"]},
+          {"line": "POST /relay/v1/messages HTTP/1.1", "wire": "messages", "model": "relay-model", "headers": [{"name": "x-api-key", "value": "sk-matrix-relay"}], "absent_headers": ["authorization"]}
+        ],
+        "stdout": "matrix messages reply"
+      }
+    },
+    {
+      "id": "R1",
+      "group": "request_fields",
+      "cell": "--response-format json_object on a Messages route",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_messages",
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "--response-format", "json_object", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/messages HTTP/1.1", "wire": "messages", "model": "relay-model", "absent_fields": ["response_format"]}
+        ],
+        "stdout": "matrix messages reply",
+        "stderr": "response_format"
+      }
+    },
+    {
+      "id": "R2",
+      "group": "request_fields",
+      "cell": "no --response-format on a Messages route",
+      "env": ["MATRIX_RELAY_KEY=sk-matrix-relay"],
+      "config": "relay_messages",
+      "args": ["--provider", "matrix-relay", "--model", "relay-model", "-p", "hi"],
+      "expect": {
+        "requests": [
+          {"line": "POST /relay/v1/messages HTTP/1.1", "wire": "messages", "model": "relay-model", "fields": ["model", "max_tokens", "messages", "stream"], "absent_fields": ["response_format", "input", "stream_options"]}
+        ],
+        "stdout": "matrix messages reply",
+        "stderr_absent": "response_format"
+      }
+    }
+  ]
+}

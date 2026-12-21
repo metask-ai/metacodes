@@ -95,41 +95,6 @@ test "U11 parity: 意图表与 dispatch 分类一致(service 动词必被 servic
     try std.testing.expect(session_intent.parse("/definitely-not-a-verb x") == .skill);
 }
 
-test "parity: `/` 菜单与 BUILTIN_VERBS 逐项一致" {
-    const complete = cc.repl_complete;
-    var mismatches: usize = 0;
-    for (complete.SLASH_COMMAND_TABLE) |cmd| {
-        const verb = std.meta.stringToEnum(session_intent.Verb, cmd.name[1..]) orelse {
-            std.debug.print("{s} is in the / menu but not in BUILTIN_VERBS\n", .{cmd.name});
-            mismatches += 1;
-            continue;
-        };
-        const spec = session_intent.verbSpec(verb);
-        if (spec.test_only or !spec.terminal) {
-            std.debug.print("{s} is in the / menu but BUILTIN_VERBS keeps it out of the terminal\n", .{cmd.name});
-            mismatches += 1;
-        }
-        if (spec.hidden != cmd.hidden) {
-            std.debug.print("{s}: hidden is {} in the / menu and {} in BUILTIN_VERBS\n", .{ cmd.name, cmd.hidden, spec.hidden });
-            mismatches += 1;
-        }
-        if (cmd.takes_args and !spec.takes_args) {
-            std.debug.print("{s} takes arguments in the / menu but not in BUILTIN_VERBS\n", .{cmd.name});
-            mismatches += 1;
-        }
-    }
-    for (session_intent.BUILTIN_VERBS) |spec| {
-        if (spec.test_only or !spec.terminal) continue;
-        var buf: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&buf, "/{s}", .{spec.name});
-        if (!complete.isBuiltinCommand(name)) {
-            std.debug.print("{s} is in BUILTIN_VERBS but not in the / menu\n", .{name});
-            mismatches += 1;
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 0), mismatches);
-}
-
 test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Skill" {
     var fx: AppFixture = undefined;
     try fx.setup();
@@ -140,7 +105,7 @@ test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Sk
     var wb = cc.web_backend.WebBackend.init(a, &journal);
     defer wb.deinit();
 
-    for ([_][]const u8{ "/status", "/login", "/logout", "/teamwork", "/transcript", "/alias", "/providers" }) |line| {
+    for ([_][]const u8{ "/status", "/login", "/logout", "/teamwork", "/transcript" }) |line| {
         const intent = session_intent.parse(line);
         try std.testing.expect(intent == .command);
         try std.testing.expectEqual(session_intent.VerbClass.local, intent.command.class);
@@ -156,6 +121,75 @@ test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Sk
         try std.testing.expectEqual(@as(usize, 1), events.len);
         try std.testing.expect(std.mem.indexOf(u8, events[0], "CommandUnsupported") != null);
         try std.testing.expect(std.mem.indexOf(u8, events[0], line) != null);
+    }
+}
+
+fn tuiCommandsDir(a: std.mem.Allocator) ![]u8 {
+    return std.fs.path.join(a, &.{ "apps", "cli", "tui-rs", "src", "commands" });
+}
+
+test "parity: serve's note for an unregistered name is metacodes-tui's, word for word" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const dir_path = try tuiCommandsDir(a);
+    defer a.free(dir_path);
+    const mod_path = try std.fs.path.join(a, &.{ dir_path, "mod.rs" });
+    defer a.free(mod_path);
+    const source = try std.Io.Dir.cwd().readFileAlloc(io, mod_path, a, .limited(1 << 20));
+    defer a.free(source);
+    var buffer: [256]u8 = undefined;
+    const note = session_intent.unregisteredNote(&buffer, "x");
+    try std.testing.expect(std.mem.startsWith(u8, note, "/x "));
+    const rust = try std.fmt.allocPrint(a, "\"{{head}}{s}\"", .{note[2..]});
+    defer a.free(rust);
+    try std.testing.expect(std.mem.indexOf(u8, source, rust) != null);
+}
+
+test "parity: the terminal commands serve knows are the ones metacodes-tui registers" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const dir_path = try tuiCommandsDir(a);
+    defer a.free(dir_path);
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var registered: std.ArrayList([]u8) = .empty;
+    defer {
+        for (registered.items) |name| a.free(name);
+        registered.deinit(a);
+    }
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".rs")) continue;
+        const source = try dir.readFileAlloc(io, entry.name, a, .limited(1 << 20));
+        defer a.free(source);
+        var lines = std.mem.splitScalar(u8, source, '\n');
+        while (lines.next()) |line| {
+            const field = "    name: \"";
+            if (!std.mem.startsWith(u8, line, field)) continue;
+            const rest = line[field.len..];
+            const end = std.mem.indexOfScalar(u8, rest, '"') orelse return error.TestUnreadableCommandName;
+            try registered.append(a, try a.dupe(u8, rest[0..end]));
+        }
+    }
+    try std.testing.expect(registered.items.len > 0);
+    for (registered.items) |name| {
+        const spec = for (session_intent.BUILTIN_VERBS) |spec| {
+            if (std.mem.eql(u8, spec.name, name)) break spec;
+        } else {
+            std.debug.print("metacodes-tui registers /{s}, which session_intent.BUILTIN_VERBS does not list\n", .{name});
+            return error.TestUnknownTuiCommand;
+        };
+        try std.testing.expect(!spec.repl_only);
+    }
+    for (session_intent.BUILTIN_VERBS) |spec| {
+        if (spec.class != .local) continue;
+        const in_tui = for (registered.items) |name| {
+            if (std.mem.eql(u8, spec.name, name)) break true;
+        } else false;
+        if (in_tui == spec.repl_only) {
+            std.debug.print("/{s}: repl_only is {} but metacodes-tui {s} it\n", .{ spec.name, spec.repl_only, if (in_tui) "registers" else "does not register" });
+            return error.TestReplOnlyMismatch;
+        }
     }
 }
 

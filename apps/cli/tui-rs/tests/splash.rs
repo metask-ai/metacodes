@@ -409,3 +409,66 @@ fn the_wordmark_stays_above_the_banner_and_a_key_reaches_the_input() {
     }
     assert!(lines[..rows].iter().any(|l| !l.trim().is_empty()));
 }
+
+fn starting_with_splash(script: &str) -> Session {
+    let (mut spec, dir) = Spawn::demo(script, 100, 30);
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    spec.args.push("--state-dir".into());
+    spec.args.push(state.to_string_lossy().into_owned());
+    spec.env.push((PLAY_SPLASH.to_string(), "1".to_string()));
+    spec.answers = Answers {
+        kitty: false,
+        da1: true,
+    };
+    let mut s = Session::start(spec, dir);
+    s.wait_for("a splash frame", |s| {
+        s.lines()
+            .iter()
+            .take(10)
+            .any(|l| l.chars().any(|c| "MetaskLb".contains(c)))
+    });
+    s
+}
+
+fn nothing_submitted(s: &Session) {
+    assert!(
+        !s.transcript_rows().iter().any(|l| l.starts_with("❯ ")),
+        "{}",
+        s.dump()
+    );
+    assert!(s.status().contains("steps=0;"), "{}", s.status());
+    assert!(s.status().ends_with(";input;"), "{}", s.status());
+}
+
+#[test]
+fn startup_paste_over_4kib_lands_unsubmitted_and_enter_skip_leaves_prompt_empty() {
+    let mut s = starting_with_splash("startup 1500\npace manual\nuser never\n");
+    let lines: Vec<String> = (0..80)
+        .map(|i| format!("pasted line {i:02} {}", "x".repeat(48)))
+        .collect();
+    let text = lines.join("\n");
+    assert!(text.len() > 4096);
+    s.send(&bracketed_paste(&format!("{text}\n")));
+    s.wait_for("the paste in the input box", |s| {
+        s.draft_lines() == ["[Pasted text #1 +80 lines]"]
+    });
+    s.settle(Duration::from_millis(400));
+    assert_eq!(s.draft_lines(), ["[Pasted text #1 +80 lines]"]);
+    nothing_submitted(&s);
+    let stored = s.dir.path().join("state").join("pastes").join("1.txt");
+    assert_eq!(
+        std::fs::read_to_string(&stored).unwrap(),
+        format!("{text}\n")
+    );
+
+    let mut s = starting_with_splash("startup 1500\npace manual\nuser never\n");
+    s.send(ENTER);
+    s.wait_for("the banner after the skipped splash", |s| {
+        s.lines().iter().any(|l| l.starts_with("╭─ metacodes v"))
+    });
+    s.wait_for("an empty input box", |s| s.draft_lines() == [""]);
+    s.settle(Duration::from_millis(400));
+    assert_eq!(s.draft_lines(), [""]);
+    nothing_submitted(&s);
+}

@@ -1,16 +1,21 @@
 mod common;
 
+#[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
 use std::time::Instant;
 
 use common::Answers;
+#[cfg(unix)]
 use common::CTRL_C;
 use common::PLAY_SPLASH;
 use common::Session;
 use common::Spawn;
 
+#[cfg(unix)]
 const LEAVE: &[u8] = b"\x1b[?1049l";
 
+#[cfg(unix)]
 fn signal_name(signal: libc::c_int) -> String {
     let name = unsafe { libc::strsignal(signal) };
     assert!(!name.is_null(), "no name for signal {signal}");
@@ -36,6 +41,7 @@ fn starting_with_splash(script: &str) -> Session {
     s
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_c_while_the_kernel_is_still_starting_restores_the_terminal_and_ends_like_sigint() {
     let mut s = starting_with_splash("startup 30000\npace manual\n");

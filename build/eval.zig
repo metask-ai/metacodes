@@ -148,12 +148,6 @@ pub fn add(b: *std.Build, inputs: Inputs) void {
                     process_resume_smoke.setEnvironmentVariable("METACODES_PROCESS_E2E_BIN", b.getInstallPath(.bin, exe.out_filename));
                     product_runtime_step.dependOn(&process_resume_smoke.step);
 
-                    // Chained attempts carry memory (scripts/eval/chained_runner.py):
-                    // the real E2E harness, TinyKG daemon, store export/import and
-                    // budget journal, with a loopback provider (paid=0). A lesson
-                    // the treatment writes in attempt 1 must reach attempt 2's
-                    // request, and must not without the chain's fixed TinyKG
-                    // domain. bash harness + POSIX flock journal: POSIX only.
                     const chained_memory_smoke = b.addSystemCommand(&.{
                         eval_python_exe,
                         "scripts/eval/chained_memory_smoke.py",
@@ -230,7 +224,7 @@ pub fn add(b: *std.Build, inputs: Inputs) void {
             .linux => if (b.findProgram(&.{"bwrap"}, &.{})) |_| true else |_| false,
             else => true,
         };
-        if (rule_sandbox_available) if (staged_lean_kernels.project != null) for (eval_test_cmds) |eval_test_cmd| {
+        if (rule_sandbox_available) if (staged_lean_kernels.kernel != null) for (eval_test_cmds) |eval_test_cmd| {
             wireLeanKernelTestInputs(eval_test_cmd, staged_lean_kernels);
             // The installed layout, not the cached artifact: the runner
             // resolves rg and the kernels beside the executable.

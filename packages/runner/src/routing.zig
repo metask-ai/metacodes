@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const types = @import("metacodes-internal").types;
+const platform_term = @import("metacodes-internal").platform.terminal;
 
 pub const configuration = @import("configuration.zig");
 
@@ -43,6 +44,10 @@ const provider_config_doc = @import("metacodes-internal").provider.config_doc;
 const provider_config_store = @import("metacodes-internal").provider.config_store;
 
 const provider_startup = @import("metacodes-internal").provider.startup;
+
+const provider_profile_mod = @import("metacodes-internal").provider.profile;
+
+const provider_factory = @import("metacodes-internal").api.provider_factory;
 
 const provider_host = @import("metacodes-internal").provider.host;
 
@@ -112,7 +117,7 @@ pub fn applyListedStartRoute(
     const startup = @import("metacodes-internal").provider.startup;
     const host = buildProviderHost(allocator) orelse {
         std.debug.print("error: provider registry initialization failed\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     defer host.destroy();
     if (listing) |listed| host.ingestMetask(listed.gateway, listed.body, listed.wires) catch |err| {
@@ -136,7 +141,7 @@ pub fn applyListedStartRoute(
         .key_region = key_region,
     }) catch {
         std.debug.print("error: out of memory while resolving the provider route\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     switch (outcome) {
         .failure => |failure| if (failure == .model_unchosen) return .{ .model_unchosen = failure.model_unchosen },
@@ -148,13 +153,13 @@ pub fn applyListedStartRoute(
 
 pub fn failNoModelChosen() noreturn {
     std.debug.print("error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.\n", .{});
-    std.process.exit(2);
+    platform_term.exitProcess(2);
 }
 
 pub fn failStartupRoute(allocator: std.mem.Allocator, failure: provider_startup.Failure) noreturn {
     const text = failure.message(allocator) catch "provider route resolution failed";
     std.debug.print("error: {s}\n", .{text});
-    std.process.exit(2);
+    platform_term.exitProcess(2);
 }
 
 pub const MetaskSearch = struct {
@@ -399,7 +404,7 @@ pub fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredD
     } else {
         std.debug.print("Pass --provider/--model to choose another route, choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ command, config_path });
     }
-    std.process.exit(2);
+    platform_term.exitProcess(2);
 }
 
 pub fn unavailableDefaultAlert(arena: std.mem.Allocator, unavailable: StoredDefault.Unavailable, instead: ?RouteInstead) ?[]const u8 {
@@ -446,7 +451,7 @@ pub fn failUnavailablePreset(allocator: std.mem.Allocator, unavailable: Unavaila
     } else {
         std.debug.print("Edit or remove the preset there, or pass --provider/--model\n", .{});
     }
-    std.process.exit(2);
+    platform_term.exitProcess(2);
 }
 
 pub fn unavailablePresetAlert(arena: std.mem.Allocator, unavailable: UnavailablePreset) ?[]const u8 {
@@ -478,7 +483,7 @@ pub fn applyStoredSelection(config: *types.Config, allocator: std.mem.Allocator,
 
     const host = buildProviderHost(allocator) orelse {
         std.debug.print("error: provider registry initialization failed\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     defer host.destroy();
     if (list) |found| host.ingestMetask(found.gateway, found.body, .messages_and_chat) catch {};
@@ -527,7 +532,7 @@ pub fn resolveStoredSelection(
 ) provider_startup.Outcome {
     return provider_startup.resolveSelection(allocator, &host.registry, selection) catch {
         std.debug.print("error: out of memory while resolving the stored provider selection\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
 }
 
@@ -651,6 +656,27 @@ pub fn baseUrlFollowsFlag(final: ?[]const u8, flag: ?[]const u8) bool {
     return url.len == base.len or url[base.len] == '/';
 }
 
+test "providerBaseUrl strips chat/completions for Metask and its alias anthropic and leaves Messages suffixes to endpointFor" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/messages"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", try metask_listing.keyMessagesUrl(&buf, providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/messages")));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages/", providerBaseUrl(a, "Metask", "http://127.0.0.1:9/v1/messages/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", try metask_listing.keyMessagesUrl(&buf, providerBaseUrl(a, "Metask", "http://127.0.0.1:9/v1/messages/")));
+    const double_messages = providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/messages/v1/messages");
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages/v1/messages", double_messages);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages/v1/messages", try metask_listing.keyMessagesUrl(&buf, double_messages));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9/v1/chat/completions"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/chat/completions/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", providerBaseUrl(a, "metask", "http://127.0.0.1:9"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", try metask_listing.keyMessagesUrl(&buf, providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages")));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", try metask_listing.keyMessagesUrl(&buf, providerBaseUrl(a, "anthropic", "http://127.0.0.1:9/v1/messages/")));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", providerBaseUrl(a, "deepseek", "http://127.0.0.1:9/v1/chat/completions"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", providerBaseUrl(a, null, "http://127.0.0.1:9/v1/messages"));
+}
+
 test "baseUrlFollowsFlag: an endpoint built from --base-url follows it, another provider's endpoint does not" {
     try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1", "https://relay.example/v1"));
     try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1/messages", "https://relay.example/v1/"));
@@ -661,6 +687,37 @@ test "baseUrlFollowsFlag: an endpoint built from --base-url follows it, another 
     try std.testing.expect(!baseUrlFollowsFlag("https://relay.example", null));
 }
 
+fn testCommandName(_: std.mem.Allocator) []const u8 {
+    return "metacodes";
+}
+
+test "applyMetaskWire switches Metask's alias anthropic to the chat/completions endpoint when requested" {
+    const a = std.testing.allocator;
+    var config = types.Config{
+        .provider_profile = "anthropic",
+        .provider_kind = .anthropic,
+        .openai_protocol = .chat_completions,
+        .openai_protocol_explicit = true,
+        .base_url = try a.dupe(u8, "http://127.0.0.1:9/v1/messages"),
+    };
+    defer if (config.base_url) |url| a.free(url);
+    try applyMetaskWire(&config, a, testCommandName);
+    try std.testing.expectEqual(types.ProviderKind.openai, config.provider_kind);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", config.base_url.?);
+
+    var responses_config = types.Config{
+        .provider_profile = "anthropic",
+        .provider_kind = .anthropic,
+        .openai_protocol = .responses,
+        .openai_protocol_explicit = true,
+        .base_url = try a.dupe(u8, "http://127.0.0.1:9/v1/messages"),
+    };
+    defer if (responses_config.base_url) |url| a.free(url);
+    try applyMetaskWire(&responses_config, a, testCommandName);
+    try std.testing.expectEqual(types.ProviderKind.anthropic, responses_config.provider_kind);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", responses_config.base_url.?);
+}
+
 pub fn storedPin(arena: std.mem.Allocator, target: provider_selection.SelectionTarget) ![]const u8 {
     return switch (target) {
         .pinned_offer => |pin| std.fmt.allocPrint(arena, "offer {s}", .{&pin.offer_id.render()}),
@@ -668,10 +725,12 @@ pub fn storedPin(arena: std.mem.Allocator, target: provider_selection.SelectionT
     };
 }
 
-/// `METACODES_AUTH_PRECEDENCE`, which overrides `--auth-precedence`. A start
-/// applies it before the startup order; `login status` (#537) does too, so
-/// both judge an empty `METASK_API_KEY` the same way under `oauth-first`.
+/// `METACODES_AUTH_PRECEDENCE`, which applies when `--auth-precedence` was not
+/// given. A start applies it before the startup order; `login status` (#537)
+/// does too, so both judge an empty `METASK_API_KEY` the same way under
+/// `oauth-first`.
 pub fn applyAuthPrecedenceEnv(config: *types.Config) void {
+    if (config.auth_precedence_explicit) return;
     if (std.c.getenv("METACODES_AUTH_PRECEDENCE")) |c| {
         if (auth.parsePrecedence(std.mem.span(c))) |p| config.auth_precedence = p;
     }
@@ -768,7 +827,7 @@ pub fn presetFacts(arena: std.mem.Allocator, config: types.Config, local: *const
 
 pub fn presetFactsOutOfMemory() noreturn {
     std.debug.print("error: out of memory while reading the presets\n", .{});
-    std.process.exit(2);
+    platform_term.exitProcess(2);
 }
 
 pub fn unchosenDirectoryError(arena: std.mem.Allocator, facts: *const presets_mod.Facts) []const u8 {
@@ -804,7 +863,7 @@ pub fn applyDecidedPreset(
     };
     const host = buildProviderHost(allocator) orelse {
         std.debug.print("error: provider registry initialization failed\n", .{});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     defer host.destroy();
     var outcome = presets_mod.apply(allocator, &host.registry, selection.*, config) catch presetFactsOutOfMemory();
@@ -828,7 +887,7 @@ pub fn applyDecidedPreset(
     switch (outcome) {
         .refused => |why| {
             std.debug.print("error: {s}\n", .{why.message(allocator, found.name, facts.config_path) catch "the preset cannot be applied"});
-            std.process.exit(2);
+            platform_term.exitProcess(2);
         },
         .applied => |applied| @import("metacodes-internal").util.log.info("config", "preset {s}: provider {s}", .{ found.name, applied.provider }),
     }
@@ -893,6 +952,15 @@ pub fn loadStartupMetask(slot: *?provider_oauth_mod.Session, allocator: std.mem.
     return &slot.*.?;
 }
 
+pub fn providerBaseUrl(allocator: std.mem.Allocator, profile_name: ?[]const u8, base_url: []const u8) []const u8 {
+    const name = profile_name orelse return base_url;
+    if (!providerIsMetask(allocator, name)) return base_url;
+    const url = std.mem.trimEnd(u8, base_url, "/");
+    const chat_suffix = "/v1/chat/completions";
+    if (std.mem.endsWith(u8, url, chat_suffix)) return url[0 .. url.len - chat_suffix.len];
+    return base_url;
+}
+
 pub fn metaskEndpointBase(endpoint: []const u8) []const u8 {
     const url = std.mem.trimEnd(u8, endpoint, "/");
     for ([_][]const u8{ "/v1/messages", "/v1/chat/completions" }) |suffix| {
@@ -903,10 +971,10 @@ pub fn metaskEndpointBase(endpoint: []const u8) []const u8 {
 
 pub fn applyMetaskWire(config: *types.Config, allocator: std.mem.Allocator, command_name: configuration.CommandName) !void {
     const name = config.provider_profile orelse return;
-    if (!std.ascii.eqlIgnoreCase(name, "metask") or !config.openai_protocol_explicit) return;
+    if (!config.openai_protocol_explicit or config.openai_protocol != .chat_completions or !providerIsMetask(allocator, name)) return;
     const current = config.base_url orelse {
         std.debug.print("error: Metask gateway route has no endpoint; run `{s} login --provider metask`\n", .{command_name(allocator)});
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
     const origin = metask_listing.gatewayOrigin(current) orelse current;
     config.base_url = try std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{origin});
@@ -1061,6 +1129,7 @@ pub fn applyStartupOutcome(
             if (config.provider_profile == null) {
                 config.provider_profile = config.resolved_provider_id;
             }
+            alignOpenAiEndpoint(config, allocator);
             // Setup/doctor visibility: the selected region, protocol, and
             // endpoint are shown before any request is sent. The endpoint is a
             // channel base URL and carries no credential; the credential itself
@@ -1074,7 +1143,7 @@ pub fn applyStartupOutcome(
                     route.protocol_id,
                     route.region orelse "-",
                     route.request_model_id,
-                    route.endpoint_url,
+                    config.base_url orelse route.endpoint_url,
                     &rendered,
                 },
             );
@@ -1087,7 +1156,7 @@ pub fn applyStartupOutcome(
                         route.protocol_id,
                         route.region orelse "-",
                         route.request_model_id,
-                        route.endpoint_url,
+                        config.base_url orelse route.endpoint_url,
                         &rendered,
                     },
                 );
@@ -1100,6 +1169,105 @@ pub fn applyStartupOutcome(
             if (route.plan) |value| allocator.free(value);
         },
     }
+}
+
+pub const ExplicitProtocolStart = struct {
+    requested_base_url: ?[]const u8,
+    channel_named: bool,
+};
+
+pub fn applyExplicitOpenAiProtocol(config: *types.Config, allocator: std.mem.Allocator, start: ExplicitProtocolStart) ?[]const u8 {
+    if (!config.openai_protocol_explicit or config.provider_kind == .openai) return null;
+    const provider = config.resolved_provider_id orelse {
+        if (config.provider_profile != null or config.provider_offer != null) return null;
+        refuseWithoutOpenAiRoute(config.openai_protocol, provider_factory.routeEndpoint(config.provider_kind, config.openai_protocol, config.base_url), config.provider_kind);
+    };
+    if (providerIsMetask(allocator, provider)) return null;
+    const host = buildProviderHost(allocator) orelse {
+        std.debug.print("error: provider registry initialization failed\n", .{});
+        platform_term.exitProcess(2);
+    };
+    defer host.destroy();
+    const profile = host.registry.find(provider) orelse return null;
+    const protocol = @tagName(config.openai_protocol);
+    const spoken = wireName(config.provider_kind);
+    const channel = openAiChannel(profile, config.openai_protocol) orelse
+        refuseWithoutOpenAiRoute(config.openai_protocol, profile.display_name, config.provider_kind);
+    if (start.channel_named) {
+        std.debug.print("error: --channel or --offer chose the {s} route of {s}, and the OpenAI protocol {s} (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route. Drop one of them, or choose its OpenAI route: --channel {s}\n", .{ spoken, profile.display_name, protocol, channel.id.slice() });
+        platform_term.exitProcess(2);
+    }
+    const outcome = provider_startup.resolve(allocator, &host.registry, .{
+        .provider = provider,
+        .channel = channel.id.slice(),
+        .model = config.model,
+        .base_url = start.requested_base_url,
+    }) catch {
+        std.debug.print("error: out of memory while resolving the provider route\n", .{});
+        platform_term.exitProcess(2);
+    };
+    config.web_search = null;
+    config.provider_offer = null;
+    config.provider_channel = allocator.dupe(u8, channel.id.slice()) catch {
+        std.debug.print("error: out of memory while resolving the provider route\n", .{});
+        platform_term.exitProcess(2);
+    };
+    applyStartupOutcome(config, allocator, outcome);
+    alignOpenAiEndpoint(config, allocator);
+    return std.fmt.allocPrint(allocator, "the OpenAI protocol {s} moves {s} from its {s} route to its OpenAI route: {s}", .{ protocol, profile.display_name, spoken, config.base_url orelse "" }) catch null;
+}
+
+fn refuseWithoutOpenAiRoute(protocol: types.OpenAIProtocol, holder: []const u8, kind: types.ProviderKind) noreturn {
+    std.debug.print("error: the OpenAI protocol {s} (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and {s} has none: its route speaks {s}. Drop the protocol, or choose a provider with an OpenAI route.\n", .{ @tagName(protocol), holder, wireName(kind) });
+    platform_term.exitProcess(2);
+}
+
+fn openAiChannel(profile: *const provider_profile_mod.ProviderProfile, protocol: types.OpenAIProtocol) ?provider_profile_mod.ChannelDescriptor {
+    const wanted: provider_profile_mod.Protocol.Wire = switch (protocol) {
+        .chat_completions => .openai_chat,
+        .responses => .openai_responses,
+    };
+    var any_openai: ?provider_profile_mod.ChannelDescriptor = null;
+    for (profile.channels) |channel| for (channel.routes) |route| {
+        const wire = route.protocol.wire() orelse continue;
+        if (wire == wanted) return channel;
+        if ((wire == .openai_chat or wire == .openai_responses) and any_openai == null) any_openai = channel;
+    };
+    return any_openai;
+}
+
+fn wireName(kind: types.ProviderKind) []const u8 {
+    return switch (kind) {
+        .anthropic => "Anthropic Messages",
+        .gemini => "Gemini",
+        .bedrock => "Bedrock Converse",
+        .openai => "OpenAI",
+    };
+}
+
+pub fn alignOpenAiEndpoint(config: *types.Config, allocator: std.mem.Allocator) void {
+    if (!config.openai_protocol_explicit or config.provider_kind != .openai) return;
+    const provider = config.resolved_provider_id orelse return;
+    if (std.ascii.eqlIgnoreCase(provider, "metask")) return;
+    const endpoint = config.base_url orelse return;
+    const aligned = openAiWireEndpoint(allocator, endpoint, config.openai_protocol) catch {
+        std.debug.print("error: out of memory while resolving the provider route\n", .{});
+        platform_term.exitProcess(2);
+    };
+    config.base_url = aligned orelse return;
+}
+
+fn openAiWireEndpoint(allocator: std.mem.Allocator, endpoint: []const u8, protocol: types.OpenAIProtocol) !?[]const u8 {
+    const url = std.mem.trimEnd(u8, endpoint, "/");
+    const path: []const u8 = switch (protocol) {
+        .chat_completions => "/chat/completions",
+        .responses => "/responses",
+    };
+    if (std.mem.endsWith(u8, url, path)) return null;
+    for ([_][]const u8{ "/chat/completions", "/responses" }) |suffix| {
+        if (std.mem.endsWith(u8, url, suffix)) return try std.fmt.allocPrint(allocator, "{s}{s}", .{ url[0 .. url.len - suffix.len], path });
+    }
+    return null;
 }
 
 pub fn inferProviderKind(model: []const u8) types.ProviderKind {

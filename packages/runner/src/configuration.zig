@@ -9,6 +9,7 @@ const provider_config_doc = @import("metacodes-internal").provider.config_doc;
 const openrouter_login = @import("metacodes-internal").api.openrouter_login;
 const openrouter_catalog = @import("metacodes-internal").api.openrouter_catalog;
 const types = @import("metacodes-internal").types;
+const platform_term = @import("metacodes-internal").platform.terminal;
 const provider_ids = @import("metacodes-internal").provider.ids;
 const provider_credential = @import("metacodes-internal").provider.credential;
 const provider_api_key_store = @import("metacodes-internal").provider.api_key_store;
@@ -162,7 +163,7 @@ pub fn loadLocalConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, state_r
     const allowlist: state_env_mod.Allowlist = if (state_env_mod.exists(state_root)) localConfigAllowlist(arena) else .{};
     return state_env_mod.load(gpa, state_root, allowlist) catch {
         std.debug.print("error: out of memory while reading {s}{c}{s}\n", .{ state_root, std.fs.path.sep, state_env_mod.file_name });
-        std.process.exit(2);
+        platform_term.exitProcess(2);
     };
 }
 
@@ -202,6 +203,15 @@ pub fn warnLocalConfig(allocator: std.mem.Allocator, local: *const state_env_mod
     const summary = (local.ignoredSummary(allocator) catch null) orelse return;
     defer allocator.free(summary);
     if (quiet) log.warn("config", "{s}", .{summary}) else std.debug.print("warning: {s}\n", .{summary});
+}
+
+pub fn warnIgnoredConfig(allocator: std.mem.Allocator, state_root: []const u8, to: enum { stderr, log }) void {
+    const notice = (@import("metacodes-internal").core.file_config.ignoredNotice(allocator, state_root) catch null) orelse return;
+    defer allocator.free(notice);
+    if (to == .log)
+        @import("metacodes-internal").util.log.warn("config", "{s}", .{notice})
+    else
+        std.debug.print("warning: {s}\n", .{notice});
 }
 
 /// Level 7's other way in, after the sign-in hint: where this install's

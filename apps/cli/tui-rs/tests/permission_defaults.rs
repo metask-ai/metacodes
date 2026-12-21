@@ -270,7 +270,7 @@ fn an_explicit_bypass_or_auto_flag_is_clamped_to_default_when_settings_disable_i
     assert_eq!(startup.mode, "default");
     assert_eq!(
         startup.notices,
-        vec!["bypassPermissions is disabled by settings: starting in default".to_string()]
+        vec!["full access is disabled by settings: starting in default".to_string()]
     );
 
     let auto_tree = tree_with_auto_off();
@@ -279,7 +279,7 @@ fn an_explicit_bypass_or_auto_flag_is_clamped_to_default_when_settings_disable_i
     assert_eq!(startup.mode, "default");
     assert_eq!(
         startup.notices,
-        vec!["auto mode is disabled by settings: starting in default".to_string()]
+        vec!["auto is disabled by settings: starting in default".to_string()]
     );
 }
 
@@ -304,11 +304,12 @@ fn a_settings_file_named_by_settings_that_is_missing_is_broken() {
     assert_eq!(places.startup_mode(), "default");
     assert!(places.bypass_disabled());
     let startup = places.startup(None);
-    assert!(
-        startup
-            .notices
-            .iter()
-            .any(|n| n.contains(&missing.display().to_string()))
+    assert_eq!(
+        startup.notices,
+        vec![format!(
+            "settings file {} cannot be read or parsed: starting in default, and full access and auto are off",
+            missing.display()
+        )]
     );
 }
 
@@ -316,4 +317,111 @@ fn tree_with_auto_off() -> Tree {
     let tree = tree();
     user(&tree, r#"{"permissions":{"disableAutoMode":true}}"#);
     tree
+}
+
+#[test]
+fn full_access_and_full_access_with_a_hyphen_are_settings_names_for_bypass_permissions() {
+    for name in ["full_access", "full-access"] {
+        let tree = tree();
+        user(
+            &tree,
+            &format!(r#"{{"permissions":{{"defaultMode":"{name}"}}}}"#),
+        );
+        assert_eq!(places(&tree).startup_mode(), "bypassPermissions", "{name}");
+    }
+}
+
+#[test]
+fn a_full_access_default_mode_under_disable_bypass_starts_in_default_not_auto() {
+    let tree = tree();
+    user(
+        &tree,
+        r#"{"permissions":{"defaultMode":"full_access","disableBypassPermissionsMode":true}}"#,
+    );
+    let places = places(&tree);
+    assert_eq!(places.startup_mode(), "default");
+    assert!(places.bypass_disabled());
+    assert!(places.auto_disabled());
+}
+
+#[test]
+fn the_other_mode_display_names_do_not_widen_the_settings_vocabulary() {
+    for name in [
+        "full access",
+        "fullaccess",
+        "allow rules only",
+        "Accept Edits",
+    ] {
+        let tree = tree();
+        user(
+            &tree,
+            &format!(r#"{{"permissions":{{"defaultMode":"{name}"}}}}"#),
+        );
+        assert_eq!(places(&tree).startup_mode(), "default", "{name}");
+    }
+}
+
+#[test]
+fn a_settings_file_that_does_not_parse_refuses_auto_and_clamps_an_explicit_auto() {
+    let tree = tree();
+    user(&tree, r#"{"permissions":{"defaultMode":"auto""#);
+    let places = places(&tree);
+    assert!(places.auto_disabled());
+    assert_eq!(places.startup_mode(), "default");
+    let startup = places.startup(Some("auto"));
+    assert_eq!(startup.mode, "default");
+    assert_eq!(
+        startup.notices.last(),
+        Some(&"auto is disabled by settings: starting in default".to_string())
+    );
+}
+
+#[test]
+fn disable_bypass_alone_refuses_auto_and_clamps_an_explicit_auto() {
+    let tree = tree();
+    user(
+        &tree,
+        r#"{"permissions":{"defaultMode":"auto","disableBypassPermissionsMode":true}}"#,
+    );
+    let places = places(&tree);
+    assert!(places.auto_disabled());
+    assert_eq!(places.startup_mode(), "default");
+    let startup = places.startup(Some("auto"));
+    assert_eq!(startup.mode, "default");
+    assert_eq!(
+        startup.notices,
+        vec!["auto is disabled by settings: starting in default".to_string()]
+    );
+}
+
+#[test]
+fn with_neither_disable_auto_stays_available() {
+    let tree = tree();
+    user(&tree, r#"{"permissions":{"defaultMode":"auto"}}"#);
+    let places = places(&tree);
+    assert!(!places.auto_disabled());
+    assert_eq!(places.startup_mode(), "auto");
+    let startup = places.startup(Some("auto"));
+    assert_eq!(startup.mode, "auto");
+    assert!(startup.notices.is_empty());
+}
+
+#[test]
+fn an_explicit_full_access_flag_starts_in_bypass_permissions_unless_settings_disable_it() {
+    let tree = tree();
+    for name in ["full_access", "full-access"] {
+        let startup = places(&tree).startup(Some(name));
+        assert_eq!(startup.mode, "bypassPermissions", "{name}");
+        assert!(startup.notices.is_empty(), "{name}");
+    }
+    user(
+        &tree,
+        r#"{"permissions":{"disableBypassPermissionsMode":true}}"#,
+    );
+    let startup = places(&tree).startup(Some("full_access"));
+    assert_eq!(startup.mode, "default");
+    assert_eq!(
+        startup.notices,
+        vec!["full access is disabled by settings: starting in default".to_string()]
+    );
 }

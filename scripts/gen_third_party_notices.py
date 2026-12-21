@@ -117,7 +117,7 @@ def lean_runtime(root: Path, lean: str) -> list:
         texts = ", ".join(f"`vendor/lean-runtime/{f['path']}`" for f in files)
         rendered.append(
             f"| {component['name']} {component['version']} | statically linked into the shipped Lean governance kernels "
-            "(`libexec/metacodes/metacodes-formal-kernel[.exe]` and `metacodes-project-kernel[.exe]`), built from this repository's "
+            "(`libexec/metacodes/metacodes-lean-kernel[.exe]`), built from this repository's "
             f"`control-plane/lean` sources and therefore relinkable by any recipient | {component['source_repository']} "
             f"| {component['license']}; texts retained at {texts} and shipped under `share/licenses/` |"
         )

@@ -160,7 +160,12 @@ pub fn base64(bytes: &[u8]) -> String {
 }
 
 pub fn pipe_to(program: &Path, text: &str) -> bool {
+    pipe_with_args(program, &[], text)
+}
+
+pub fn pipe_with_args(program: &Path, args: &[&str], text: &str) -> bool {
     let Ok(mut child) = Command::new(program)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -186,10 +191,40 @@ pub fn pipe_to(program: &Path, text: &str) -> bool {
 }
 
 pub fn copy(text: &str, env: &super::env::TerminalEnv, out: &mut impl Write) -> Option<CopyNotice> {
+    if env.copies_natively() {
+        return copy_with(text, Some(copy_natively), known_tmux(), out);
+    }
+    copy_then_programs(text, &env.clipboard_programs(), known_tmux(), out)
+}
+
+pub fn copy_then_programs(
+    text: &str,
+    programs: &[&[&str]],
+    tmux: TmuxClipboard,
+    out: &mut impl Write,
+) -> Option<CopyNotice> {
     let _ = out.write_all(osc52(text).as_bytes());
     let _ = out.flush();
-    let native = env.copies_natively() && copy_natively(text);
-    NonZeroUsize::new(text.chars().count()).map(|chars| notice_for(native, known_tmux(), chars))
+    let chars = NonZeroUsize::new(text.chars().count())?;
+    let copied = programs.iter().any(|argv| match argv.split_first() {
+        Some((program, args)) => pipe_with_args(Path::new(program), args, text),
+        None => false,
+    });
+    Some(notice_for(copied, tmux, chars))
+}
+
+pub fn copy_with(
+    text: &str,
+    native: Option<impl FnOnce(&str) -> bool>,
+    tmux: TmuxClipboard,
+    out: &mut impl Write,
+) -> Option<CopyNotice> {
+    let copied_natively = native.is_some_and(|copy| copy(text));
+    if !copied_natively {
+        let _ = out.write_all(osc52(text).as_bytes());
+        let _ = out.flush();
+    }
+    NonZeroUsize::new(text.chars().count()).map(|chars| notice_for(copied_natively, tmux, chars))
 }
 
 #[cfg(not(windows))]

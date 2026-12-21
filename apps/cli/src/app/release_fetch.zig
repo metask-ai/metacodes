@@ -392,9 +392,15 @@ pub fn archiveExtension(target_id: []const u8) []const u8 {
 
 pub fn selectAssets(arena: std.mem.Allocator, sums: Sums, tag: []const u8, target_id: []const u8, want_sdk: bool) !Assets {
     const ext = archiveExtension(target_id);
-    const cli_name = try std.fmt.allocPrint(arena, "metacodes-{s}-{s}{s}", .{ tag, target_id, ext });
-    const cli_sum = sums.get(cli_name) orelse return error.NoCliAsset;
-    var assets: Assets = .{ .cli = .{ .name = cli_name, .sha256 = cli_sum }, .sdk = null };
+    const cli: Asset = blk: {
+        if (std.mem.eql(u8, ext, ".tar.gz")) {
+            const xz_name = try std.fmt.allocPrint(arena, "metacodes-{s}-{s}.tar.xz", .{ tag, target_id });
+            if (sums.get(xz_name)) |sum| break :blk .{ .name = xz_name, .sha256 = sum };
+        }
+        const name = try std.fmt.allocPrint(arena, "metacodes-{s}-{s}{s}", .{ tag, target_id, ext });
+        break :blk .{ .name = name, .sha256 = sums.get(name) orelse return error.NoCliAsset };
+    };
+    var assets: Assets = .{ .cli = cli, .sdk = null };
     if (!want_sdk) return assets;
     const suffix = try std.fmt.allocPrint(arena, "-{s}{s}", .{ target_id, ext });
     var it = sums.entries.iterator();
@@ -469,6 +475,32 @@ test "selectAssets: the target's archive, the one SDK, a missing or ambiguous SD
     try testing.expect(without.sdk == null and without.sdk_missing);
 }
 
+test "selectAssets: a .tar.xz the release lists is taken over its .tar.gz on macOS and Linux; Windows keeps the zip, the SDK its .tar.gz" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gz = "1" ** 64;
+    const xz = "2" ** 64;
+    const sums = try parseSums(arena, gz ++ "  metacodes-1.0.0-aarch64-macos.tar.gz\n" ++
+        xz ++ "  metacodes-1.0.0-aarch64-macos.tar.xz\n" ++
+        gz ++ "  metacodes-1.0.0-x86_64-linux-gnu.tar.gz\n" ++
+        xz ++ "  metacodes-1.0.0-x86_64-linux-gnu.tar.xz\n" ++
+        gz ++ "  metacodes-1.0.0-x86_64-windows-gnu.zip\n" ++
+        gz ++ "  metacodes-1.0.0-x86_64-macos.tar.gz\n" ++
+        gz ++ "  metask-agentcore-0.11.0-aarch64-macos.tar.gz\n");
+    const mac = try selectAssets(arena, sums, "1.0.0", "aarch64-macos", true);
+    try testing.expectEqualStrings("metacodes-1.0.0-aarch64-macos.tar.xz", mac.cli.name);
+    try testing.expectEqualStrings(xz, mac.cli.sha256);
+    try testing.expectEqualStrings("metask-agentcore-0.11.0-aarch64-macos.tar.gz", mac.sdk.?.name);
+    const linux = try selectAssets(arena, sums, "1.0.0", "x86_64-linux-gnu", false);
+    try testing.expectEqualStrings("metacodes-1.0.0-x86_64-linux-gnu.tar.xz", linux.cli.name);
+    const win = try selectAssets(arena, sums, "1.0.0", "x86_64-windows-gnu", false);
+    try testing.expectEqualStrings("metacodes-1.0.0-x86_64-windows-gnu.zip", win.cli.name);
+    const gz_only = try selectAssets(arena, sums, "1.0.0", "x86_64-macos", false);
+    try testing.expectEqualStrings("metacodes-1.0.0-x86_64-macos.tar.gz", gz_only.cli.name);
+    try testing.expectEqualStrings(gz, gz_only.cli.sha256);
+}
+
 test "curl exit codes map to what the update reports" {
     var report: Report = .{};
     try testing.expectEqual(Error.HttpStatus, curlError(22, &report));
@@ -493,6 +525,10 @@ test "parseLatestManifest reads CloudBase's latest.txt and its download root" {
     try testing.expectEqualStrings("0.15.0", latest.version);
     try testing.expectEqualStrings("https://downloads.metask-ai.com/metacodes", latest.root);
     const loopback = try parseLatestManifest(arena, "format=1\nversion=2.0.0\nx\thttp://127.0.0.1:9/files/v2.0.0/a\t" ++ h ++ "\n");
+    const with_xz = try parseLatestManifest(arena, cloudbase ++
+        "aarch64-macos-xz\thttps://downloads.metask-ai.com/metacodes/v0.15.0/metacodes-0.15.0-aarch64-macos.tar.xz\t" ++ h ++ "\n");
+    try testing.expectEqualStrings("0.15.0", with_xz.version);
+    try testing.expectEqualStrings("https://downloads.metask-ai.com/metacodes", with_xz.root);
     try testing.expectEqualStrings("http://127.0.0.1:9/files", loopback.root);
 
     try testing.expectError(error.NoLatestManifest, parseLatestManifest(arena, "<html>not found</html>"));

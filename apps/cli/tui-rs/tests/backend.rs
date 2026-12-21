@@ -411,3 +411,127 @@ fn a_console_that_draws_ambiguous_punctuation_wide_keeps_no_stale_fragments() {
         }
     }
 }
+
+struct XtermRow {
+    width: usize,
+    cells: Vec<char>,
+    x: usize,
+    wrap_pending: bool,
+}
+
+impl XtermRow {
+    fn new(width: usize) -> Self {
+        Self {
+            width,
+            cells: vec![' '; width],
+            x: 0,
+            wrap_pending: false,
+        }
+    }
+
+    fn put(&mut self, c: char) {
+        use unicode_width::UnicodeWidthChar;
+        let cells = c.width().unwrap_or(0);
+        if cells == 0 || self.wrap_pending || self.x + cells > self.width {
+            return;
+        }
+        self.cells[self.x] = c;
+        if cells == 2 {
+            self.cells[self.x + 1] = '\0';
+        }
+        if self.x + cells == self.width {
+            self.x = self.width - 1;
+            self.wrap_pending = true;
+        } else {
+            self.x += cells;
+        }
+    }
+
+    fn feed(&mut self, raw: &[u8]) {
+        let text = String::from_utf8_lossy(raw);
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                self.put(c);
+                continue;
+            }
+            if chars.next() != Some('[') {
+                continue;
+            }
+            let mut params = String::new();
+            let end = chars
+                .by_ref()
+                .find(|n| {
+                    let done = ('\x40'..='\x7e').contains(n);
+                    if !done {
+                        params.push(*n);
+                    }
+                    done
+                })
+                .unwrap_or(' ');
+            match end {
+                'H' => {
+                    let col: usize = params
+                        .split(';')
+                        .nth(1)
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(1);
+                    self.x = col - 1;
+                    self.wrap_pending = false;
+                }
+                'K' => {
+                    let from = if self.cells.get(self.x) == Some(&'\0') {
+                        self.x - 1
+                    } else {
+                        self.x
+                    };
+                    self.cells[from..].fill(' ');
+                    self.wrap_pending = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn ink(&self) -> String {
+        self.cells
+            .iter()
+            .filter(|c| !matches!(c, ' ' | '\0'))
+            .collect()
+    }
+}
+
+fn sized(sink: &Sink, width: u16, height: u16) -> Terminal<RowBackend<Sink>> {
+    Terminal::with_options(
+        RowBackend::with_size(sink.clone(), ratatui::layout::Size::new(width, height)),
+        ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fullscreen,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_row_written_whole_up_to_the_last_column_keeps_its_last_cell() {
+    for row in ["中文 abcdefg", "abcdefgh中文", "⏎ abcdefghij"] {
+        let sink = Sink::default();
+        let mut term = sized(&sink, 12, 2);
+        paint(&mut term, &[(0, 0, row)]);
+        let mut console = XtermRow::new(12);
+        console.feed(&sink.take());
+        let ink: String = row.chars().filter(|c| *c != ' ').collect();
+        assert_eq!(console.ink(), ink, "{row:?}");
+    }
+}
+
+#[test]
+fn a_row_that_shrinks_from_the_last_column_leaves_no_old_tail() {
+    let sink = Sink::default();
+    let mut term = sized(&sink, 12, 2);
+    let mut console = XtermRow::new(12);
+    paint(&mut term, &[(0, 0, "中文 abcdefg")]);
+    console.feed(&sink.take());
+    paint(&mut term, &[(0, 0, "中文 ab")]);
+    console.feed(&sink.take());
+    assert_eq!(console.ink(), "中文ab");
+}

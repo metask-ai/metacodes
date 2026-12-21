@@ -68,8 +68,7 @@ INPUT_FILES = {
     "scripts/agentcore_binary.zig",
     "scripts/agentcore_manifest.zig",
     "scripts/agentcore_symbol_gate.zig",
-    "scripts/build-formal-kernel.sh",
-    "scripts/build-project-harness-kernel.sh",
+    "scripts/build-lean-kernel.sh",
     "scripts/check_kernel_self_contained.py",
     "scripts/kernel_pins.py",
     "scripts/manifest_common.zig",
@@ -96,18 +95,16 @@ LEAN_RUNTIME_LICENSES = (
 def lean_kernel_files(target_os: str) -> Tuple[str, ...]:
     suffix = ".exe" if target_os == "windows" else ""
     return (
-        f"libexec/metacodes/metacodes-formal-kernel{suffix}",
-        f"libexec/metacodes/metacodes-formal-kernel{suffix}.provenance.json",
-        f"libexec/metacodes/metacodes-formal-kernel{suffix}.build-receipt.json",
-        f"libexec/metacodes/metacodes-project-kernel{suffix}",
-        f"libexec/metacodes/metacodes-project-kernel{suffix}.provenance.json",
+        f"libexec/metacodes/metacodes-lean-kernel{suffix}",
+        f"libexec/metacodes/metacodes-lean-kernel{suffix}.provenance.json",
+        f"libexec/metacodes/metacodes-lean-kernel{suffix}.build-receipt.json",
         *LEAN_RUNTIME_LICENSES,
     )
 # What moves on every release without changing what AgentCore is: its own version
 # records, documents that ship nowhere, the package tests, and the main project's
 # version mirror, which the library compiles but no ABI call reports.
 NOT_INPUTS = {contract.SDK_VERSION, contract.SDK_CHANGELOG, contract.LEDGER, "sdk/README.md", common.VERSION_ZIG}
-NOT_INPUT_PREFIXES = ("sdk/python/tests/", "sdk/node/test/")
+NOT_INPUT_PREFIXES = ("sdk/python/tests/", "sdk/node/test/", f"{contract.SDK_FRAGMENTS_DIR}/")
 # Files that are inputs apart from their version line, which is blanked before
 # hashing: the same package with a new number is the same AgentCore.
 VERSION_LINES = {
@@ -216,7 +213,7 @@ def plan_cut(root: Path, level_arg: str = "auto", force: bool = False, messages:
     return CutPlan(version, revision, level, f"inputs changed since {latest.version}")
 
 
-def apply_cut(root: Path, version: str, date: str) -> None:
+def apply_cut(root: Path, version: str, date: str) -> List[str]:
     """Finalize AgentCore in a checkout that carries `-dev`: the packages, the
     ledger and its changelog. Refuses every version the rules forbid, so a
     hand-made bump cannot regenerate through the fast path."""
@@ -237,18 +234,27 @@ def apply_cut(root: Path, version: str, date: str) -> None:
         raise CutError(f"AgentCore {version} is below the {floor_text} floor")
     release = contract.Release(version, contract.abi_version(root), revision, digest, contract.release_tag(version))
     updated = ledger.appended(release)
-    text, section = common.rewrite_changelog(
-        common.read(root, contract.SDK_CHANGELOG), version, date, contract.SDK_CHANGELOG, contract.SDK_SUBSECTIONS
+    fragments, consumed = common.collect_fragments(root, contract.SDK_FRAGMENTS_DIR, contract.SDK_SUBSECTIONS)
+    text, section = common.fold_fragments(
+        common.read(root, contract.SDK_CHANGELOG),
+        version,
+        date,
+        fragments,
+        contract.SDK_CHANGELOG,
+        contract.SDK_SUBSECTIONS,
+        contract.SDK_FRAGMENTS_DIR,
     )
     if changed_abi(ledger, revision) and not has_migration(section):
         raise CutError(
             f"{contract.SDK_CHANGELOG}: AgentCore {version} moves the ABI revision "
-            f"({latest.abi_revision} -> {revision}), so its '{common.UNRELEASED}' block needs a "
-            f"'{MIGRATION_HEADING}' entry telling Hosts what to change"
+            f"({latest.abi_revision} -> {revision}), so {contract.SDK_FRAGMENTS_DIR}/ needs a "
+            f"*.migration.md fragment telling Hosts what to change"
         )
     common.write(root, contract.SDK_CHANGELOG, text)
+    common.remove_fragments(root, consumed)
     contract.set_sdk_version(root, version)
     common.write(root, contract.LEDGER, contract.dump_ledger(updated))
+    return consumed
 
 
 def has_migration(section: str) -> bool:
@@ -1063,7 +1069,7 @@ def _inspect_archive(path: Path, allow_dirs: bool = True) -> Tuple[Dict[str, byt
                     if not is_dir and file_type in (0, stat.S_IFREG) and name not in members:
                         members[name] = archive.read(info)
             return members, problems
-        with tarfile.open(path, "r:gz") as archive:
+        with tarfile.open(path, "r:xz" if path.name.endswith(".tar.xz") else "r:gz") as archive:
             for member in archive.getmembers():
                 name = member.name
                 canonical = posixpath.normpath(name.replace("\\", "/"))
@@ -1150,7 +1156,7 @@ def _check_agentcore_archive(path: Path, entry: contract.Release, expected_commi
         if rel not in files_by_path:
             findings.append(f"{path.name}: missing Lean governance kernel asset {rel}")
     exe_suffix = ".exe" if target_os == "windows" else ""
-    for stem in ("metacodes-formal-kernel", "metacodes-project-kernel"):
+    for stem in ("metacodes-lean-kernel",):
         binary_rel = f"libexec/metacodes/{stem}{exe_suffix}"
         prov_rel = f"{binary_rel}.provenance.json"
         if binary_rel in files_by_path and prov_rel in files_by_path:
@@ -1361,15 +1367,22 @@ def verify_main_dist(root: Path, dist: Path, main_version: str, published_sums: 
             findings.append(f"{path.name} is an AgentCore deliverable; AgentCore is released under its own tag")
         elif not path.name.startswith(prefix):
             findings.append(f"{path.name} is not a metacodes {main_version} deliverable")
-    units = [p for p in assets if p.name.startswith(prefix) and p.name.endswith((".tar.gz", ".zip")) and not p.name.endswith("-debug.tar.gz")]
+    units = [p for p in assets if p.name.startswith(prefix) and p.name.endswith((".tar.gz", ".tar.xz", ".zip")) and not p.name.endswith("-debug.tar.gz")]
     if not units:
         findings.append(f"this release has no metacodes {main_version} unit")
     for path in units:
-        coordinate = path.name[: -len(".zip" if path.name.endswith(".zip") else ".tar.gz")]
+        suffix = next(suffix for suffix in (".zip", ".tar.gz", ".tar.xz") if path.name.endswith(suffix))
+        coordinate = path.name[: -len(suffix)]
         members, archive_problems = _inspect_archive(path, allow_dirs=True)
         if archive_problems:
             findings.extend(archive_problems)
             continue
+        if suffix == ".tar.xz":
+            sibling = path.with_name(f"{coordinate}.tar.gz")
+            if not sibling.is_file():
+                findings.append(f"{path.name} has no {sibling.name} beside it; installed versions read only the .tar.gz")
+            elif _inspect_archive(sibling, allow_dirs=True)[0] != members:
+                findings.append(f"{path.name} does not hold the files of {sibling.name}")
         manifest_bytes = members.get(f"{coordinate}/manifest.json")
         if manifest_bytes is None:
             findings.append(f"{path.name} has no manifest.json at its root")
@@ -1388,10 +1401,6 @@ REHEARSAL_PLACEHOLDER = "- Rehearsal placeholder (not a formal release)."
 
 
 def _seed_rehearsal_changelog(root: Path, needs_migration: bool) -> None:
-    """Fill missing `## Unreleased` entries in the scratch rehearsal worktree so
-    `rehearse` can exercise `apply_cut`, packaging and `verify-dist` even right
-    after a reopen when `sdk/CHANGELOG.md` is empty. Malformed changelogs are
-    left untouched for `apply_cut` to refuse."""
     text = common.read(root, contract.SDK_CHANGELOG)
     lines = text.splitlines()
     heads = [i for i, line in enumerate(lines) if line == common.UNRELEASED]
@@ -1399,29 +1408,16 @@ def _seed_rehearsal_changelog(root: Path, needs_migration: bool) -> None:
         return
     start = heads[0]
     end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-    block = list(lines[start + 1 : end])
-    changed = False
-    if needs_migration and not has_migration("\n".join(block)):
-        if MIGRATION_HEADING in block:
-            idx = block.index(MIGRATION_HEADING)
-            block[idx + 1 : idx + 1] = ["", REHEARSAL_PLACEHOLDER]
-        else:
-            while block and not block[-1].strip():
-                block.pop()
-            block.extend(["", MIGRATION_HEADING, "", REHEARSAL_PLACEHOLDER])
-        changed = True
-    if not any(line.startswith("- ") for line in block):
-        while block and not block[-1].strip():
-            block.pop()
-        block.extend(["", "### Changed", "", REHEARSAL_PLACEHOLDER])
-        changed = True
-    if not changed:
+    if any(line.strip() for line in lines[start + 1 : end]):
         return
-    while block and not block[-1].strip():
-        block.pop()
-    tail = ["", *lines[end:]] if end < len(lines) else []
-    new_lines = lines[: start + 1] + block + tail
-    common.write(root, contract.SDK_CHANGELOG, "\n".join(new_lines).rstrip("\n") + "\n")
+    fragments, _ = common.collect_fragments(root, contract.SDK_FRAGMENTS_DIR, contract.SDK_SUBSECTIONS)
+    frag_dir = root / contract.SDK_FRAGMENTS_DIR
+    if not fragments:
+        frag_dir.mkdir(parents=True, exist_ok=True)
+        common.write(root, f"{contract.SDK_FRAGMENTS_DIR}/rehearsal.changed.md", REHEARSAL_PLACEHOLDER + "\n")
+    if needs_migration and not fragments.get("Migration"):
+        frag_dir.mkdir(parents=True, exist_ok=True)
+        common.write(root, f"{contract.SDK_FRAGMENTS_DIR}/rehearsal.migration.md", REHEARSAL_PLACEHOLDER + "\n")
 
 
 def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: str = "ReleaseSafe") -> str:

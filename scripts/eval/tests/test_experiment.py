@@ -19,7 +19,12 @@ from scripts.eval.experiment import (
 )
 from scripts.eval.model import ValidationError, load_json, load_rollouts, write_rollouts
 from scripts.eval.memory_budget_journal import validate_checkpoint_payload
-from scripts.eval.paired_runner import InfrastructureRunError, run_multi_arm
+from scripts.eval.paired_runner import (
+    MULTI_SEGMENT_REFUSAL,
+    InfrastructureRunError,
+    require_single_segment_scenarios,
+    run_multi_arm,
+)
 from scripts.eval.promotion import build_promotion_receipt
 from scripts.eval.treatment_activation import (
     attach_treatment_activation as real_attach_treatment_activation,
@@ -59,32 +64,59 @@ def auth_file_path(root: Path) -> Path:
 
 
 def fake_formal_artifact(root: Path) -> tuple[Path, dict]:
-    binary = root / "metacodes-formal-kernel"
+    binary = root / "metacodes-lean-kernel"
     binary.write_bytes(b"formal-kernel-test-artifact")
     binary.chmod(0o755)
     binary_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
     provenance_path = Path(f"{binary}.provenance.json")
     provenance = {
-        "schema_version": "metacodes-formal-artifact-v4",
-        "checker_version": "metacodes-formal-kernel-v2",
-        "request_schema": "metacodes-formal-request-v1",
+        "schema_version": "metacodes-lean-kernel-artifact-v1",
+        "formal_checker_version": "metacodes-formal-kernel-v2",
+        "formal_request_schema": "metacodes-formal-request-v1",
         "memory_request_schema": "metacodes-memory-migration-request-v1",
         "artifact_request_schema": "metacodes-artifact-verification-request-v1",
-        "verdict_schema": "metacodes-formal-verdict-v2",
+        "formal_verdict_schema": "metacodes-formal-verdict-v2",
+        "project_checker_version": "metacodes-project-harness-kernel-v3",
+        "project_request_schema": "metacodes-project-harness-request-v3",
+        "project_verdict_schema": "metacodes-project-harness-verdict-v3",
+        "batch_request_schema": "metacodes-project-harness-batch-request-v3",
+        "batch_verdict_schema": "metacodes-project-harness-batch-verdict-v3",
+        "impact_request_schema": "metacodes-rule-impact-governance-request-v1",
+        "impact_verdict_schema": "metacodes-rule-impact-governance-verdict-v1",
+        "impact_aggregate_request_schema": "metacodes-rule-impact-aggregate-governance-request-v1",
+        "impact_aggregate_verdict_schema": "metacodes-rule-impact-aggregate-governance-verdict-v1",
+        "max_batch_requests": 1024,
+        "max_impact_aggregate_members": 64,
         "binary_sha256": binary_sha,
         "binary_bytes": binary.stat().st_size,
-        "kernel_source_sha256": "1" * 64,
+        "formal_kernel_source_sha256": "1" * 64,
         "memory_kernel_source_sha256": "2" * 64,
         "artifact_kernel_source_sha256": "5" * 64,
+        "formal_entry_source_sha256": "6" * 64,
+        "formal_axiom_audit_source_sha256": "4" * 64,
+        "project_kernel_source_sha256": "7" * 64,
+        "rule_source_sha256": "8" * 64,
+        "impact_source_sha256": "9" * 64,
+        "impact_aggregate_source_sha256": "a" * 64,
+        "project_entry_source_sha256": "b" * 64,
+        "project_axiom_audit_source_sha256": "c" * 64,
         "main_source_sha256": "3" * 64,
-        "axiom_audit_source_sha256": "4" * 64,
-        "axiom_policy": "propext,Quot.sound",
-        "axiom_audit": "passed",
+        "formal_axiom_policy": "propext,Quot.sound",
+        "formal_axiom_audit": "passed",
+        "project_axiom_policy": "propext",
+        "project_axiom_audit": "passed",
         "host_os": "test",
         "host_arch": "test",
         "linker": "test",
+        "strip_mode": "default",
         "lean_version": "Lean test",
         "native_smoke": "passed",
+        "native_subcommand_usage_smoke": "passed",
+        "native_rule_author_promotion_smoke": "passed",
+        "native_batch_smoke": "passed",
+        "native_recovery_smoke": "passed",
+        "native_impact_smoke": "passed",
+        "native_impact_aggregate_smoke": "passed",
     }
     provenance_path.write_text(
         json.dumps(provenance, sort_keys=True, separators=(",", ":")),
@@ -93,7 +125,7 @@ def fake_formal_artifact(root: Path) -> tuple[Path, dict]:
     provenance_sha = hashlib.sha256(provenance_path.read_bytes()).hexdigest()
     build_receipt_path = Path(f"{binary}.build-receipt.json")
     build_receipt = {
-        "schema_version": "metacodes-formal-build-receipt-v1",
+        "schema_version": "metacodes-lean-kernel-build-receipt-v1",
         "artifact_manifest_sha256": provenance_sha,
         "binary_sha256": binary_sha,
         "built_at_utc": "2026-08-06T00:00:00Z",
@@ -106,11 +138,11 @@ def fake_formal_artifact(root: Path) -> tuple[Path, dict]:
     fingerprint_payload = {
         "binary_sha256": binary_sha,
         "provenance_sha256": provenance_sha,
-        "checker_version": provenance["checker_version"],
-        "request_schema": provenance["request_schema"],
+        "checker_version": provenance["formal_checker_version"],
+        "request_schema": provenance["formal_request_schema"],
         "memory_request_schema": provenance["memory_request_schema"],
         "artifact_request_schema": provenance["artifact_request_schema"],
-        "verdict_schema": provenance["verdict_schema"],
+        "verdict_schema": provenance["formal_verdict_schema"],
     }
     identity = {
         "path": str(binary.resolve()),
@@ -154,6 +186,38 @@ class LongHorizonExperimentTest(unittest.TestCase):
         self.addCleanup(attach_patcher.stop)
         self.addCleanup(resume_patcher.stop)
         self.addCleanup(promotion_patcher.stop)
+        segment_patcher = mock.patch(
+            "scripts.eval.paired_runner.require_single_segment_scenarios"
+        )
+        self.single_segment_check = segment_patcher.start()
+        self.addCleanup(segment_patcher.stop)
+
+    def test_multi_arm_refuses_the_multi_segment_long_horizon_suites_first(self):
+        self.single_segment_check.side_effect = require_single_segment_scenarios
+        for experiment, suite, suite_path in (
+            (self.experiment, self.suite, SUITE_PATH),
+            (self.confirmatory_experiment, self.confirmatory_suite, CONFIRMATORY_SUITE_PATH),
+        ):
+            with self.subTest(suite=suite_path.name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with mock.patch("scripts.eval.paired_runner._run_once") as run_once:
+                    with self.assertRaisesRegex(ValidationError, MULTI_SEGMENT_REFUSAL):
+                        run_multi_arm(
+                            experiment,
+                            suite,
+                            ROOT,
+                            root / "missing-binary",
+                            tinykg_binary=root / "missing-tinykg",
+                            formal_kernel=root / "missing-formal",
+                            revision="abc123",
+                            output_dir=root / "checkpoints",
+                            suite_path=suite_path,
+                            allow_paid_rollouts=True,
+                            budget_journal_path=root / "journal" / "budget.json",
+                        )
+                run_once.assert_not_called()
+                self.assertFalse((root / "checkpoints").exists())
+                self.assertFalse((root / "journal").exists())
 
     def test_checked_in_contract_is_valid_and_zero_cost(self):
         validate_experiment(self.experiment, ROOT, self.suite)
@@ -287,7 +351,7 @@ class LongHorizonExperimentTest(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    "METACODES_FORMAL_KERNEL_PATH": "/host/leak",
+                    "METACODES_LEAN_KERNEL_PATH": "/host/leak",
                     "TINYKG_STORE": "/host/store",
                 },
             ), mock.patch(
@@ -300,7 +364,7 @@ class LongHorizonExperimentTest(unittest.TestCase):
             ) as run:
                 observed = formal_kernel_identity(binary)
             self.assertEqual(observed, expected)
-            self.assertNotIn("METACODES_FORMAL_KERNEL_PATH", run.call_args.kwargs["env"])
+            self.assertNotIn("METACODES_LEAN_KERNEL_PATH", run.call_args.kwargs["env"])
             self.assertNotIn("TINYKG_STORE", run.call_args.kwargs["env"])
             self.assertTrue(
                 run.call_args.kwargs["input"].startswith(
@@ -438,18 +502,18 @@ class LongHorizonExperimentTest(unittest.TestCase):
                     row["runtime_env"]["METACODES_KG_BIN"], str(tinykg.resolve())
                 )
                 self.assertEqual(
-                    row["runtime_env"]["METACODES_FORMAL_KERNEL_PATH"],
+                    row["runtime_env"]["METACODES_LEAN_KERNEL_PATH"],
                     str(formal.resolve()),
                 )
                 self.assertEqual(
-                    row["runtime_env"]["METACODES_FORMAL_KERNEL_SHA256"],
+                    row["runtime_env"]["METACODES_LEAN_KERNEL_SHA256"],
                     formal_identity["sha256"],
                 )
             else:
                 self.assertNotIn("METACODES_KG_TRANSPORT", row["runtime_env"])
                 self.assertNotIn("METACODES_KG_BIN", row["runtime_env"])
-                self.assertNotIn("METACODES_FORMAL_KERNEL_PATH", row["runtime_env"])
-                self.assertNotIn("METACODES_FORMAL_KERNEL_SHA256", row["runtime_env"])
+                self.assertNotIn("METACODES_LEAN_KERNEL_PATH", row["runtime_env"])
+                self.assertNotIn("METACODES_LEAN_KERNEL_SHA256", row["runtime_env"])
 
     @requires_posix_budget_journal
     def test_multi_arm_checkpoints_resume_without_repeating_rollouts(self):
@@ -544,18 +608,18 @@ class LongHorizonExperimentTest(unittest.TestCase):
                     )
                     self.assertEqual(runtime_env["METACODES_KG_BIN"], str(tinykg.resolve()))
                     self.assertEqual(
-                        runtime_env["METACODES_FORMAL_KERNEL_PATH"],
+                        runtime_env["METACODES_LEAN_KERNEL_PATH"],
                         str(formal.resolve()),
                     )
                     self.assertEqual(
-                        runtime_env["METACODES_FORMAL_KERNEL_SHA256"],
+                        runtime_env["METACODES_LEAN_KERNEL_SHA256"],
                         formal_identity["sha256"],
                     )
                 else:
                     self.assertNotIn("METACODES_KG_TRANSPORT", runtime_env)
                     self.assertNotIn("METACODES_KG_BIN", runtime_env)
-                    self.assertNotIn("METACODES_FORMAL_KERNEL_PATH", runtime_env)
-                    self.assertNotIn("METACODES_FORMAL_KERNEL_SHA256", runtime_env)
+                    self.assertNotIn("METACODES_LEAN_KERNEL_PATH", runtime_env)
+                    self.assertNotIn("METACODES_LEAN_KERNEL_SHA256", runtime_env)
                 self.assertTrue(allow_invalid_run)
                 self.assertEqual(timeout_seconds, 900)
                 task = task_by_id[task_id]

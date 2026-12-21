@@ -14,6 +14,7 @@ const provenance = @import("metacodes-guard").formal.provenance;
 const projection = @import("../kg/task_projection.zig");
 const ToolContext = @import("../tools/context.zig").ToolContext;
 const pfs = @import("platform").fs;
+const paths = @import("platform").paths;
 const time = @import("metacodes-base").util.time;
 const util_json = @import("metacodes-base").util.json;
 
@@ -760,10 +761,12 @@ fn resolveTelemetryPath(
         if (!std.fs.path.isAbsolute(path)) return null;
         return try allocator.dupe(u8, path);
     }
-    if (std.c.getenv("METACODES_FORMAL_TELEMETRY_PATH")) |raw| {
-        const path = std.mem.span(raw);
-        if (!std.fs.path.isAbsolute(path) or path.len == 0) return null;
-        return try allocator.dupe(u8, path);
+    if (try paths.envOwned(allocator, "METACODES_FORMAL_TELEMETRY_PATH")) |path| {
+        if (!std.fs.path.isAbsolute(path) or path.len == 0) {
+            allocator.free(path);
+            return null;
+        }
+        return path;
     }
     if (state_root.len == 0) return null;
     return try std.fmt.allocPrint(
@@ -1412,6 +1415,25 @@ fn copyTestFile(source_path: []const u8, target_path: []const u8, max_bytes: u64
     if (copied != info.size) return error.FileChangedDuringRead;
 }
 
+test "resolveTelemetryPath treats an empty METACODES_FORMAL_TELEMETRY_PATH as unset" {
+    const a = std.testing.allocator;
+    const saved = try paths.envOwnedZ(a, "METACODES_FORMAL_TELEMETRY_PATH");
+    defer {
+        defer if (saved) |v| a.free(v);
+        paths.setEnvUtf8("METACODES_FORMAL_TELEMETRY_PATH", saved) catch {};
+    }
+    try paths.setEnvUtf8("METACODES_FORMAL_TELEMETRY_PATH", "");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const expected = try std.fmt.allocPrint(a, "{s}/research/formal-control/events-v1.jsonl", .{root});
+    defer a.free(expected);
+    const actual = (try resolveTelemetryPath(a, root, null)) orelse return error.TestUnexpectedResult;
+    defer a.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
 fn writeTestFile(path: []const u8, bytes: []const u8) !void {
     const path_z = try std.testing.allocator.dupeZ(u8, path);
     defer std.testing.allocator.free(path_z);
@@ -1431,4 +1453,98 @@ fn writeTestFile(path: []const u8, bytes: []const u8) !void {
         if (count > bytes.len - offset) return error.FileWriteFailed;
         offset += count;
     }
+}
+
+test "task audit returns structured fail-closed receipt for missing and mismatched kernel" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const missing_path = try std.fmt.allocPrint(a, "{s}/missing-lean-kernel", .{root});
+    defer a.free(missing_path);
+    const bad_path = try std.fmt.allocPrint(a, "{s}/corrupt-lean-kernel", .{root});
+    defer a.free(bad_path);
+    try writeTestFile(bad_path, "not-a-valid-kernel");
+
+    const Probe = struct {
+        work_cell: struct {
+            phase: []const u8,
+            formal_gate_admitted: bool,
+            andon: struct {
+                tripped: bool,
+                reason_code: []const u8,
+            },
+        },
+        checker: struct {
+            runtime_failure_kind: []const u8,
+        },
+        pipeline: struct {
+            admitted: bool,
+            failure_kind: []const u8,
+        },
+    };
+    const cases = [_]struct { path: []const u8, failure: []const u8 }{
+        .{ .path = missing_path, .failure = "checker_open_failed" },
+        .{ .path = bad_path, .failure = "checker_hash_mismatch" },
+    };
+    for (cases) |c| {
+        const result = try auditSnapshot(
+            a,
+            1,
+            audit_fixture,
+            .{ .checker_path = c.path, .expected_sha256 = .{'a'} ** 64, .timeout_ms = 5_000 },
+            null,
+            null,
+            time.nowWallNs(),
+            time.nowNs(),
+        );
+        defer a.free(result);
+        var parsed = try std.json.parseFromSlice(Probe, a, result, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("blocked", parsed.value.work_cell.phase);
+        try std.testing.expect(!parsed.value.work_cell.formal_gate_admitted);
+        try std.testing.expect(parsed.value.work_cell.andon.tripped);
+        try std.testing.expectEqualStrings("formal_runtime_unavailable", parsed.value.work_cell.andon.reason_code);
+        try std.testing.expectEqualStrings(c.failure, parsed.value.checker.runtime_failure_kind);
+        try std.testing.expect(!parsed.value.pipeline.admitted);
+        try std.testing.expectEqualStrings("runtime_failure", parsed.value.pipeline.failure_kind);
+    }
+}
+
+test "task audit execute ignores legacy kernel env instead of failing config_invalid" {
+    const a = std.testing.allocator;
+    const saved = try paths.envOwnedZ(a, "METACODES_FORMAL_KERNEL_PATH");
+    defer {
+        defer if (saved) |v| a.free(v);
+        paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", saved) catch {};
+    }
+    try paths.setEnvUtf8("METACODES_FORMAL_KERNEL_PATH", "/tmp/old-formal");
+    var ctx = ToolContext.simple(a);
+    const result = try execute(&ctx, "{\"root_task_id\":1}");
+    defer a.free(result);
+    const Probe = struct {
+        work_cell: struct {
+            phase: []const u8,
+            formal_gate_admitted: bool,
+            andon: struct {
+                tripped: bool,
+                reason_code: []const u8,
+                permitted_recovery: []const []const u8,
+            },
+        },
+        pipeline: struct {
+            admitted: bool,
+            failure_kind: []const u8,
+        },
+    };
+    var parsed = try std.json.parseFromSlice(Probe, a, result, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("blocked", parsed.value.work_cell.phase);
+    try std.testing.expect(!parsed.value.work_cell.formal_gate_admitted);
+    try std.testing.expect(parsed.value.work_cell.andon.tripped);
+    try std.testing.expectEqualStrings("formal_configuration_unavailable", parsed.value.work_cell.andon.reason_code);
+    try std.testing.expectEqualStrings("configure_pinned_formal_kernel", parsed.value.work_cell.andon.permitted_recovery[0]);
+    try std.testing.expect(!parsed.value.pipeline.admitted);
+    try std.testing.expect(!std.mem.eql(u8, "config_invalid", parsed.value.pipeline.failure_kind));
 }

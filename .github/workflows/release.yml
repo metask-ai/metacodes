@@ -286,11 +286,12 @@ jobs:
       - &install-release-elan
         name: Install pinned elan
         run: bash scripts/ci/install-elan.sh
-      - name: Build the Lean kernels and their pins
+      - name: Build the Lean kernel and its pin
         shell: bash
         run: |
           set -euo pipefail
           zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release"
+          python3 scripts/verify_lean_kernel_vectors.py "$RUNNER_TEMP/release/libexec/metacodes/metacodes-lean-kernel"
           pins=$(python3 scripts/kernel_pins.py "$RUNNER_TEMP/release")
           echo "KERNEL_PINS=$pins" >> "$GITHUB_ENV"
       # Same test watchdog as ci.yml: the build runner's one-minute default
@@ -309,11 +310,8 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal --target "$RUST_TARGET"
           export RUSTUP_TOOLCHAIN="$TUI_RUST_TOOLCHAIN"
-          zig build agentcore:archive -Dtarget="$ZIG_TARGET" -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/tui-sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"
-          bundle=$(find "$RUNNER_TEMP/tui-sdk/agentcore" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          test -n "$bundle"
-          METACODES_TUI_WORK="$RUNNER_TEMP/tui-work" apps/cli/tui-rs/scripts/release-build.sh "$RUST_TARGET" "$CLI_TARGET" "$bundle" "$RUNNER_TEMP/tui"
-          echo "TUI_OPTIONS=-Dtui-bin=$RUNNER_TEMP/tui/metacodes-tui -Dtui-notices=$RUNNER_TEMP/tui/metacodes-tui-NOTICES.md" >> "$GITHUB_ENV"
+          METACODES_TUI_WORK="$RUNNER_TEMP/tui-work" apps/cli/tui-rs/scripts/release-build.sh --staticlib "$RUST_TARGET" "$CLI_TARGET" "$RUNNER_TEMP/tui"
+          echo "TUI_OPTIONS=-Dtui-lib=$RUNNER_TEMP/tui/libmetacodes_tui.a -Dtui-notices=$RUNNER_TEMP/tui/metacodes-tui-NOTICES.md" >> "$GITHUB_ENV"
       - &check-release-tree
         name: The working tree is still clean before staging
         shell: bash
@@ -361,19 +359,36 @@ jobs:
           set -euo pipefail
           sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed" "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}.tar.gz
           "$RUNNER_TEMP/installed/bin/metacodes" doctor --strict
+          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed-xz" "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}.tar.xz
+          "$RUNNER_TEMP/installed-xz/bin/metacodes" doctor --strict
       - name: The installed terminal interface starts
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: bash
         run: |
           set -euo pipefail
           prefix="$RUNNER_TEMP/installed"
-          version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["version"].split("+")[0])' "$prefix/manifest.json")
-          printed=$("$prefix/bin/metacodes-tui" --version) || { code=$?; echo "::error::$prefix/bin/metacodes-tui --version exited with $code"; exit 1; }
-          printf '%s\n' "$printed"
-          if [ "$printed" != "metacodes $version" ]; then
-            echo "::error::$prefix/bin/metacodes-tui --version printed '$printed', expected 'metacodes $version'"
+          if [ -e "$prefix/bin/metacodes-tui" ]; then
+            echo "::error::unexpected separate binary $prefix/bin/metacodes-tui"
             exit 1
           fi
+          version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["version"])' "$prefix/manifest.json")
+          printed=$("$prefix/bin/metacodes" --version) || { code=$?; echo "::error::$prefix/bin/metacodes --version exited with $code"; exit 1; }
+          printf '%s\n' "$printed"
+          if [ "$printed" != "metacodes $version" ]; then
+            echo "::error::$prefix/bin/metacodes --version printed '$printed', expected 'metacodes $version'"
+            exit 1
+          fi
+      - name: The installed terminal interface draws its first frame
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        timeout-minutes: 20
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.TUI_RUST_TOOLCHAIN }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/tui-first-frame
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal
+          apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes"
       # AgentCore is released under its own agentcore-vX.Y.Z tag
       # (doc/RELEASE_AUTOMATION_DESIGN.md §2a); a main-project tag carries none of it.
       - name: Archive (AgentCore SDK)
@@ -392,7 +407,7 @@ jobs:
         run: |
           set -euo pipefail
           zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release" $KERNEL_PINS $TUI_OPTIONS -Dtarget=${{ matrix.cli_target }} $RELEASE_SYMBOLS -Drelease-archive-dir="$RUNNER_TEMP/dist-again"
-          for archive in "$RUNNER_TEMP"/dist/metacodes-*.tar.gz; do cmp "$archive" "$RUNNER_TEMP/dist-again/$(basename "$archive")"; echo "reproducible: $(basename "$archive")"; done
+          for archive in "$RUNNER_TEMP"/dist/metacodes-*.tar.gz "$RUNNER_TEMP"/dist/metacodes-*.tar.xz; do cmp "$archive" "$RUNNER_TEMP/dist-again/$(basename "$archive")"; echo "reproducible: $(basename "$archive")"; done
           if [ -n "$RELEASE_SYMBOLS" ]; then ls "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}-debug.tar.gz; fi
       # What `curl … install.sh | sh` does on this machine: no archive named,
       # so install.sh picks one by the host's target (host_target) from a
@@ -416,6 +431,9 @@ jobs:
           sh scripts/install.sh --verbose --no-link --prefix "$RUNNER_TEMP/installed-release" --release-base http://127.0.0.1:8765 --version "$version" 2> "$RUNNER_TEMP/install.log" || { cat "$RUNNER_TEMP/install.log" "$RUNNER_TEMP/mirror.log"; exit 1; }
           cat "$RUNNER_TEMP/install.log"
           grep -F "metacodes $version for ${{ matrix.zig_target }} from" "$RUNNER_TEMP/install.log"
+          picked=tar.gz
+          if command -v xz >/dev/null 2>&1 || tar --version 2>/dev/null | grep -q liblzma; then picked=tar.xz; fi
+          grep -F "/download/$version/metacodes-$version-${{ matrix.zig_target }}.$picked" "$RUNNER_TEMP/mirror.log"
           "$RUNNER_TEMP/installed-release/bin/metacodes" doctor --strict
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -460,15 +478,12 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal --target x86_64-pc-windows-gnu
           export RUSTUP_TOOLCHAIN="$TUI_RUST_TOOLCHAIN"
-          zig build agentcore:archive -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/tui-sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"
-          bundle=$(find "$RUNNER_TEMP/tui-sdk/agentcore" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          test -n "$bundle"
-          METACODES_TUI_WORK="$RUNNER_TEMP/tui-work" apps/cli/tui-rs/scripts/release-build.sh x86_64-pc-windows-gnu x86_64-windows-gnu "$bundle" "$RUNNER_TEMP/tui"
+          METACODES_TUI_WORK="$RUNNER_TEMP/tui-work" apps/cli/tui-rs/scripts/release-build.sh --staticlib x86_64-pc-windows-gnu x86_64-windows-gnu "$RUNNER_TEMP/tui"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tui-windows
           path: |
-            ${{ runner.temp }}/tui/metacodes-tui.exe
+            ${{ runner.temp }}/tui/libmetacodes_tui.a
             ${{ runner.temp }}/tui/metacodes-tui-NOTICES.md
           if-no-files-found: error
           retention-days: 7
@@ -510,10 +525,11 @@ jobs:
       - name: Install pinned elan
         shell: bash
         run: bash scripts/ci/install-elan.sh
-      - name: Build the Lean kernels and their pins
+      - name: Build the Lean kernel and its pin
         shell: cmd
         run: |
           zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" || exit /b 1
+          python scripts\verify_lean_kernel_vectors.py "%RUNNER_TEMP%\release\libexec\metacodes\metacodes-lean-kernel.exe" || exit /b 1
           for /f "delims=" %%P in ('python scripts\kernel_pins.py "%RUNNER_TEMP%\release"') do echo KERNEL_PINS=%%P>> "%GITHUB_ENV%"
           findstr /B KERNEL_PINS= "%GITHUB_ENV%" || exit /b 1
       - name: Fetch the Rust terminal interface
@@ -525,7 +541,7 @@ jobs:
       - name: Pass the interface to the release build
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
-        run: echo TUI_OPTIONS=-Dtui-bin="%RUNNER_TEMP%\tui\metacodes-tui.exe" -Dtui-notices="%RUNNER_TEMP%\tui\metacodes-tui-NOTICES.md">> "%GITHUB_ENV%"
+        run: echo TUI_OPTIONS=-Dtui-lib="%RUNNER_TEMP%\tui\libmetacodes_tui.a" -Dtui-notices="%RUNNER_TEMP%\tui\metacodes-tui-NOTICES.md">> "%GITHUB_ENV%"
       - name: The working tree is still clean before staging
         shell: bash
         run: |
@@ -567,13 +583,26 @@ jobs:
         shell: pwsh
         run: |
           $prefix = Join-Path $env:RUNNER_TEMP 'installed'
-          $version = ((Get-Content -Raw -LiteralPath (Join-Path $prefix 'manifest.json') | ConvertFrom-Json).release.version -split '\+')[0]
-          $tui = Join-Path (Join-Path $prefix 'bin') 'metacodes-tui.exe'
-          $printed = (& $tui --version | Out-String).Trim()
+          $legacy = Join-Path (Join-Path $prefix 'bin') 'metacodes-tui.exe'
+          if (Test-Path -LiteralPath $legacy) { Write-Output "::error::unexpected separate binary $legacy"; exit 1 }
+          $version = (Get-Content -Raw -LiteralPath (Join-Path $prefix 'manifest.json') | ConvertFrom-Json).release.version
+          $exe = Join-Path (Join-Path $prefix 'bin') 'metacodes.exe'
+          $printed = (& $exe --version | Out-String).Trim()
           $code = $LASTEXITCODE
           Write-Output $printed
-          if ($code -ne 0) { Write-Output "::error::$tui --version exited with $code"; exit 1 }
-          if ($printed -cne "metacodes $version") { Write-Output "::error::$tui --version printed '$printed', expected 'metacodes $version'"; exit 1 }
+          if ($code -ne 0) { Write-Output "::error::$exe --version exited with $code"; exit 1 }
+          if ($printed -cne "metacodes $version") { Write-Output "::error::$exe --version printed '$printed', expected 'metacodes $version'"; exit 1 }
+      - name: The installed terminal interface draws its first frame
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        timeout-minutes: 20
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.TUI_RUST_TOOLCHAIN }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/tui-first-frame
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal
+          apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes.exe"
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
@@ -696,7 +725,11 @@ jobs:
             prefix="metacodes-$RELEASE_REF"
             windows_unit=x86_64-windows-gnu.zip
           fi
-          for unit in x86_64-linux-gnu.tar.gz aarch64-linux-gnu.tar.gz x86_64-macos.tar.gz aarch64-macos.tar.gz "$windows_unit"; do
+          units="x86_64-linux-gnu.tar.gz aarch64-linux-gnu.tar.gz x86_64-macos.tar.gz aarch64-macos.tar.gz $windows_unit"
+          if [ "$RELEASE_PRODUCT" != agentcore ]; then
+            units="$units x86_64-linux-gnu.tar.xz aarch64-linux-gnu.tar.xz x86_64-macos.tar.xz aarch64-macos.tar.xz"
+          fi
+          for unit in $units; do
             archive="$prefix-$unit"
             if [[ ! -f "$RUNNER_TEMP/dist/$archive" ]]; then
               echo "::error::Missing release archive: $archive"

@@ -1,4 +1,4 @@
-//! 可移植 TCP socket。auth OAuth 回调 + --web/serve HTTP server + kgd 共用。
+//! 可移植 TCP socket。auth OAuth 回调 + serve HTTP server + kgd 共用。
 //!
 //! 为什么单独一层:Windows 的 socket 是 `SOCKET`(内核对象句柄,非 int fd),不能用
 //! `_close/_read/_write`(那是文件 fd 的 CRT 层),必须走 `closesocket/recv/send`;
@@ -271,7 +271,7 @@ fn setV6Only(s: Socket, only: bool) bool {
 }
 
 // Windows 的 SO_REUSEADDR 语义 ≠ POSIX:它允许**别的进程**重绑同一 loopback 端口(本机劫持
-// 面——恶意进程抢 auth 回调/--web 端口)。Windows 正解是 SO_EXCLUSIVEADDRUSE(独占,防抢),
+// 面——恶意进程抢 auth 回调/serve 端口)。Windows 正解是 SO_EXCLUSIVEADDRUSE(独占,防抢),
 // 值 = ~SO_REUSEADDR = ~4 = -5。POSIX 仍用 SO_REUSEADDR(仅 TIME_WAIT 快速重绑,无劫持语义)。
 const SO_EXCLUSIVEADDRUSE: i32 = ~@as(i32, 4);
 

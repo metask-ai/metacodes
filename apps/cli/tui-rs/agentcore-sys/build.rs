@@ -3,6 +3,13 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
+#[path = "src/link_mode.rs"]
+mod link_mode;
+
+use link_mode::parse_link_mode;
+use link_mode::LinkMode;
+use link_mode::LINK_ENV;
+
 const BUNDLE_ENV: &str = "METASK_AGENTCORE_BUNDLE_DIR";
 
 fn main() {
@@ -13,6 +20,8 @@ fn main() {
 
 fn configure() -> Result<(), String> {
     println!("cargo:rerun-if-env-changed={BUNDLE_ENV}");
+    println!("cargo:rerun-if-env-changed={LINK_ENV}");
+    let mode = link_mode()?;
     let bundle = env::var_os(BUNDLE_ENV).map(PathBuf::from).ok_or_else(|| {
         format!("set {BUNDLE_ENV} to an AgentCore bundle root (zig build agentcore:rust -Dtarget=<triple>)")
     })?;
@@ -20,7 +29,14 @@ fn configure() -> Result<(), String> {
     write_sources(&bundle, &out_dir)?;
     emit_abi_cfgs(&bundle)?;
     emit_bundle_version(&bundle)?;
-    link_library(&bundle, &out_dir)
+    match mode {
+        LinkMode::Static => link_library(&bundle, &out_dir),
+        LinkMode::External => Ok(()),
+    }
+}
+
+fn link_mode() -> Result<LinkMode, String> {
+    parse_link_mode(env::var(LINK_ENV))
 }
 
 fn emit_abi_cfgs(bundle: &Path) -> Result<(), String> {

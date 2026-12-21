@@ -1,11 +1,13 @@
 pub mod app;
+pub mod c_entry;
 pub mod commands;
 pub mod composer;
+pub mod entry;
 pub mod kernel;
 pub mod path_style;
+pub mod permission_mode;
 pub mod route;
 pub mod term;
 pub mod text;
 pub mod transcript;
 pub mod view;
-pub mod zig_interface;

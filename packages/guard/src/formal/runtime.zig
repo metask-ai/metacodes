@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const process = @import("platform").process;
+const sync = @import("platform").sync;
 const time = @import("metacodes-base").util.time;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const toolchain = @import("metacodes-base").util.toolchain;
@@ -211,17 +212,54 @@ pub const Invocation = struct {
     }
 };
 
+const EnvPathCache = struct {
+    mutex: sync.Mutex = .{},
+    last: ?[]const u8 = null,
+
+    fn intern(self: *EnvPathCache, allocator: std.mem.Allocator, value: []const u8) error{OutOfMemory}![]const u8 {
+        _ = self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.last) |cached| {
+            if (std.mem.eql(u8, cached, value)) return cached;
+        }
+        const owned = try allocator.dupe(u8, value);
+        self.last = owned;
+        return owned;
+    }
+};
+
+var env_path_cache: if (builtin.os.tag == .windows) EnvPathCache else void = if (builtin.os.tag == .windows) .{} else {};
+var legacy_env_warned: std.atomic.Value(bool) = .init(false);
+
+pub fn warnLegacyEnvOnce() void {
+    const legacy_name = test_paths.legacyKernelEnvSet() orelse return;
+    if (legacy_env_warned.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+        std.debug.print("warning: ignoring legacy env {s}; use METACODES_LEAN_KERNEL_*\n", .{legacy_name});
+    }
+}
+
 pub fn loadConfigFromEnv() ConfigLoad {
-    const raw_path = std.c.getenv("METACODES_FORMAL_KERNEL_PATH");
-    const raw_hash = std.c.getenv("METACODES_FORMAL_KERNEL_SHA256");
-    if (raw_path == null and raw_hash == null) return .missing;
-    if (raw_path == null or raw_hash == null) return .invalid;
-    const path = std.mem.span(raw_path.?);
-    const hash = std.mem.span(raw_hash.?);
-    if (!std.fs.path.isAbsolute(path) or path.len == 0) return .invalid;
+    warnLegacyEnvOnce();
+    var stack_buf: if (builtin.os.tag == .windows) [std.fs.max_path_bytes]u8 else void = undefined;
+    const raw_path = if (builtin.os.tag == .windows)
+        test_paths.leanKernelPathEnv(&stack_buf)
+    else
+        test_paths.leanKernelPathEnv(&.{});
+    var hash_buf: [256]u8 = undefined;
+    const hash = switch (test_paths.envRaw("METACODES_LEAN_KERNEL_SHA256", &hash_buf)) {
+        .unset => if (raw_path == null) return .missing else return .invalid,
+        .empty, .too_long => return .invalid,
+        .value => |v| v,
+    };
+    if (raw_path == null) return .invalid;
+    if (raw_path.?.len == 0 or !std.fs.path.isAbsolute(raw_path.?)) return .invalid;
     const expected = parseLowerHex64(hash) orelse return .invalid;
 
     const timeout_ms = timeoutMsFromEnv() orelse return .invalid;
+    const path = if (builtin.os.tag == .windows)
+        env_path_cache.intern(std.heap.page_allocator, raw_path.?) catch return .invalid
+    else
+        raw_path.?;
     return .{ .configured = .{
         .checker_path = path,
         .expected_sha256 = expected,
@@ -230,23 +268,26 @@ pub fn loadConfigFromEnv() ConfigLoad {
     } };
 }
 
-/// `METACODES_FORMAL_KERNEL_TIMEOUT_MS` as the runtime applies it: the default
-/// when unset, null when set to anything but an integer in 100..30_000. Every
-/// configuration path (environment pair or adjacent pin) fails closed on null,
-/// and `core/doctor.zig` reports that refusal the same way.
 pub fn timeoutMsFromEnv() ?u64 {
-    const raw = std.c.getenv("METACODES_FORMAL_KERNEL_TIMEOUT_MS") orelse return 5_000;
-    const parsed = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return null;
+    warnLegacyEnvOnce();
+    var timeout_buf: [64]u8 = undefined;
+    const raw = switch (test_paths.envRaw("METACODES_LEAN_KERNEL_TIMEOUT_MS", &timeout_buf)) {
+        .unset => return 5_000,
+        .empty, .too_long => return null,
+        .value => |v| v,
+    };
+    const parsed = std.fmt.parseInt(u64, raw, 10) catch return null;
     if (parsed < 100 or parsed > 30_000) return null;
     return parsed;
 }
 
 pub fn loadConfig() ConfigLoad {
-    const path_set = std.c.getenv("METACODES_FORMAL_KERNEL_PATH") != null;
-    const hash_set = std.c.getenv("METACODES_FORMAL_KERNEL_SHA256") != null;
+    warnLegacyEnvOnce();
+    const path_set = test_paths.envIsSet("METACODES_LEAN_KERNEL_PATH");
+    const hash_set = test_paths.envIsPresent("METACODES_LEAN_KERNEL_SHA256");
     if (path_set or hash_set) return loadConfigFromEnv();
-    const expected_raw = build_options.formal_kernel_expected_sha256 orelse return .missing;
-    const path = toolchain.kernelAdjacentPath(.formal) orelse return .missing;
+    const expected_raw = build_options.lean_kernel_expected_sha256 orelse return .missing;
+    const path = toolchain.leanKernelAdjacentPath() orelse return .missing;
     const expected = parseLowerHex64(expected_raw) orelse return .missing;
     const timeout_ms = timeoutMsFromEnv() orelse return .invalid;
     return .{ .configured = .{
@@ -258,17 +299,17 @@ pub fn loadConfig() ConfigLoad {
 }
 
 test "formal Kernel loadConfig preserves an environment pair" {
-    test_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
-    test_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
-    test_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
-    defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
-    defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
-    defer test_paths.unsetEnv("METACODES_FORMAL_KERNEL_TIMEOUT_MS");
-    test_paths.setEnv("METACODES_FORMAL_KERNEL_PATH", "/tmp/formal-kernel-test");
-    test_paths.setEnv("METACODES_FORMAL_KERNEL_SHA256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS");
+    test_paths.setEnv("METACODES_LEAN_KERNEL_PATH", "/tmp/lean-kernel-test");
+    test_paths.setEnv("METACODES_LEAN_KERNEL_SHA256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     switch (loadConfig()) {
         .configured => |config| {
-            try std.testing.expectEqualStrings("/tmp/formal-kernel-test", config.checker_path);
+            try std.testing.expectEqualStrings("/tmp/lean-kernel-test", config.checker_path);
             try std.testing.expectEqual(Source.env, config.source);
         },
         else => return error.TestUnexpectedResult,
@@ -276,11 +317,116 @@ test "formal Kernel loadConfig preserves an environment pair" {
 }
 
 test "formal Kernel loadConfig stays missing without compiled digest" {
-    test_paths.unsetEnv("METACODES_FORMAL_KERNEL_PATH");
-    test_paths.unsetEnv("METACODES_FORMAL_KERNEL_SHA256");
-    // The test build intentionally exports no formal digest, so adjacency is
-    // fail-closed even if a file happens to exist beside the test executable.
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
     try std.testing.expectEqual(ConfigLoad.missing, loadConfig());
+}
+
+test "formal Kernel loadConfig treats an empty path variable as unset" {
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS");
+    defer test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    defer test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    try test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", "");
+    try std.testing.expectEqual(ConfigLoad.missing, loadConfigFromEnv());
+    try std.testing.expectEqual(ConfigLoad.missing, loadConfig());
+    try test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    try std.testing.expectEqual(ConfigLoad.invalid, loadConfigFromEnv());
+}
+
+test "formal Kernel loadConfig ignores legacy kernel environment variables" {
+    const legacy = [_][:0]const u8{
+        "METACODES_FORMAL_KERNEL_PATH",
+        "METACODES_FORMAL_KERNEL_SHA256",
+        "METACODES_FORMAL_KERNEL_TIMEOUT_MS",
+        "METACODES_PROJECT_KERNEL_PATH",
+        "METACODES_PROJECT_KERNEL_SHA256",
+        "METACODES_PROJECT_KERNEL_TIMEOUT_MS",
+    };
+    inline for (legacy) |name| test_paths.setEnvUtf8(name, null) catch {};
+    defer inline for (legacy) |name| test_paths.setEnvUtf8(name, null) catch {};
+    inline for (legacy) |name| {
+        legacy_env_warned.store(false, .release);
+        try test_paths.setEnvUtf8(name, "1");
+        try std.testing.expectEqual(ConfigLoad.missing, loadConfigFromEnv());
+        try std.testing.expect(loadConfig() != .invalid);
+        try std.testing.expectEqual(@as(?u64, 5_000), timeoutMsFromEnv());
+        try test_paths.setEnvUtf8(name, null);
+    }
+}
+
+test "formal Kernel EnvPathCache keeps prior slices immutable across updates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cache: EnvPathCache = .{};
+    const first = try cache.intern(arena.allocator(), "/first-lean-kernel");
+    const same = try cache.intern(arena.allocator(), "/first-lean-kernel");
+    try std.testing.expectEqual(first.ptr, same.ptr);
+    const second = try cache.intern(arena.allocator(), "/second-lean-kernel");
+    try std.testing.expectEqualStrings("/first-lean-kernel", first);
+    try std.testing.expectEqualStrings("/second-lean-kernel", second);
+    try std.testing.expect(first.ptr != second.ptr);
+}
+
+test "formal Kernel loadConfigFromEnv preserves prior slice across repeated calls" {
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS");
+    defer test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    defer test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    const first_path = if (builtin.os.tag == .windows) "C:\\lean-kernel-one" else "/tmp/lean-kernel-one";
+    const second_path = if (builtin.os.tag == .windows) "C:\\lean-kernel-two" else "/tmp/lean-kernel-two-longer";
+    try test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", first_path);
+    try test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    const first = switch (loadConfigFromEnv()) {
+        .configured => |cfg| cfg.checker_path,
+        else => return error.TestUnexpectedResult,
+    };
+    const same = switch (loadConfigFromEnv()) {
+        .configured => |cfg| cfg.checker_path,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings(first_path, first);
+    try std.testing.expectEqualStrings(first_path, same);
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectEqual(first.ptr, same.ptr);
+        try test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", second_path);
+        const second = switch (loadConfigFromEnv()) {
+            .configured => |cfg| cfg.checker_path,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqualStrings(first_path, first);
+        try std.testing.expectEqualStrings(second_path, second);
+        try std.testing.expect(first.ptr != second.ptr);
+    }
+}
+
+test "formal Kernel env reads keep empty SHA256 and TIMEOUT_MS fail-closed via setEnvUtf8" {
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    test_paths.unsetEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    defer test_paths.unsetEnv("METACODES_LEAN_KERNEL_TIMEOUT_MS");
+    defer test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    defer test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", null) catch {};
+    try std.testing.expectEqual(@as(?u64, 5_000), timeoutMsFromEnv());
+    try test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", "");
+    try std.testing.expectEqual(ConfigLoad.invalid, loadConfigFromEnv());
+    try std.testing.expectEqual(ConfigLoad.invalid, loadConfig());
+    try test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", "250");
+    try std.testing.expectEqual(@as(?u64, 250), timeoutMsFromEnv());
+    try test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", "");
+    try std.testing.expectEqual(@as(?u64, null), timeoutMsFromEnv());
+    try test_paths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", "50");
+    try std.testing.expectEqual(@as(?u64, null), timeoutMsFromEnv());
 }
 
 pub fn invoke(
@@ -327,7 +473,7 @@ pub fn invoke(
 
     const checker_z = allocator.dupeZ(u8, config.checker_path) catch return error.OutOfMemory;
     defer allocator.free(checker_z);
-    const argv = [_]?[*:0]const u8{ checker_z.ptr, null };
+    const argv = [_]?[*:0]const u8{ checker_z.ptr, "formal", null };
     const checker_started = time.nowNs();
     const captured = process.capture(&argv, allocator, .{
         .timeout_ms = config.timeout_ms,
@@ -622,7 +768,7 @@ test "formal expected hashes are lowercase and exact width" {
 test "formal runtime rejects missing and hash-mismatched checker before execution" {
     const bindings = testBindings();
     var missing = try invoke(std.testing.allocator, .{
-        .checker_path = "/definitely/missing/metacodes-formal-kernel",
+        .checker_path = "/definitely/missing/metacodes-lean-kernel",
         .expected_sha256 = bindings.request_id,
     }, "{}", bindings, null);
     defer missing.deinit(std.testing.allocator);

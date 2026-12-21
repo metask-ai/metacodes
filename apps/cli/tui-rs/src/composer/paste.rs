@@ -15,6 +15,60 @@ fn count_lines(text: &str) -> usize {
     }
 }
 
+pub fn with_line_feeds(text: String) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    }
+}
+
+pub fn without_escapes(text: String) -> String {
+    if !text.contains('\x1b') {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find('\x1b') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        rest = &after[closed_sequence_len(after)..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn closed_sequence_len(after_escape: &str) -> usize {
+    closed_csi_len(after_escape)
+        .or_else(|| closed_osc_len(after_escape))
+        .unwrap_or(0)
+}
+
+fn closed_csi_len(after_escape: &str) -> Option<usize> {
+    let body = after_escape.strip_prefix('[')?;
+    for (at, c) in body.char_indices() {
+        match c {
+            '\x20'..='\x3f' => {}
+            '\x40'..='\x7e' => return Some(1 + at + 1),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn closed_osc_len(after_escape: &str) -> Option<usize> {
+    let body = after_escape.strip_prefix(']')?;
+    for (at, c) in body.char_indices() {
+        match c {
+            '\x07' => return Some(1 + at + 1),
+            '\x1b' => return body[at + 1..].starts_with('\\').then_some(1 + at + 2),
+            '\r' | '\n' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn is_large(text: &str) -> bool {
     text.len() > BYTE_THRESHOLD || count_lines(text) > LINE_THRESHOLD
 }

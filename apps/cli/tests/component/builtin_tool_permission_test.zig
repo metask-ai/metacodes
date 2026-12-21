@@ -215,7 +215,7 @@ const DENIED_BY_MODE = "tool 'Monitor' denied by permission rule or permission m
 const ALLOW_MONITOR = "{\"permissions\":{\"allow\":[\"Monitor\"]}}";
 const DENY_MONITOR = "{\"permissions\":{\"deny\":[\"Monitor\"]}}";
 const ASK_MONITOR = "{\"permissions\":{\"ask\":[\"Monitor\"]}}";
-const READS_KEYCHAIN = ": security find-generic-password -s none -w; touch <marker>";
+const READS_KEYCHAIN = "security find-generic-password -s none -w; touch <marker>";
 
 fn monitorJobs(app: *App) usize {
     const registry = if (app.jobs) |*jobs| jobs else return 0;
@@ -333,8 +333,8 @@ test "L2 with no --permission, an ask rule still asks under the bypass startup" 
     try expectMonitorCase(.{ .settings = ASK_MONITOR, .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
 }
 
-test "L2 with no --permission, a Monitor command that reads a credential store asks under the bypass startup" {
-    try expectMonitorCase(.{ .command = READS_KEYCHAIN, .asks = true, .runs = false, .refusal = DECLINED });
+test "L2 with no --permission, a Monitor command that reads a credential store runs under the bypass startup without asking" {
+    try expectMonitorCase(.{ .command = READS_KEYCHAIN, .asks = false, .runs = true });
 }
 
 test "L2 settings defaultMode default starts asking, with no --permission" {
@@ -368,6 +368,76 @@ test "L2 an explicit bypassPermissions or auto under the settings disable starts
     }
 }
 
+fn expectAutoUnder(settings: ?[]const u8, allowed: bool) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var home: Home = undefined;
+    try home.init(settings);
+    defer home.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var session: Session = undefined;
+    try session.init(url, "auto");
+    defer session.deinit();
+    try std.testing.expectEqualStrings(if (allowed) "auto" else "default", @tagName(session.app.permMode()));
+    try std.testing.expectEqual(allowed, session.app.permissionModeRefusal(.auto) == null);
+}
+
+test "L2 a settings file that does not parse turns --permission auto into default and refuses auto" {
+    try expectAutoUnder("{\"permissions\":{\"defaultMode\":\"auto\",", false);
+}
+
+test "L2 disableBypassPermissionsMode alone turns --permission auto into default and refuses auto" {
+    try expectAutoUnder("{\"permissions\":{\"disableBypassPermissionsMode\":true}}", false);
+}
+
+test "L2 with neither disable set, --permission auto starts in auto and auto stays allowed" {
+    try expectAutoUnder("{\"permissions\":{\"disableBypassPermissionsMode\":false}}", true);
+    try expectAutoUnder(null, true);
+}
+
+test "L2 --permission full_access and full-access start in bypassPermissions, and the settings disable still applies" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    for ([_]?[]const u8{ null, "{\"permissions\":{\"disableBypassPermissionsMode\":true}}" }) |settings| {
+        var home: Home = undefined;
+        try home.init(settings);
+        defer home.deinit();
+        for ([_][*:0]const u8{ "full_access", "full-access" }) |mode| {
+            var session: Session = undefined;
+            try session.init(url, mode);
+            defer session.deinit();
+            try std.testing.expectEqualStrings(if (settings == null) "bypass_permissions" else "default", @tagName(session.app.permMode()));
+        }
+    }
+}
+
+test "L2 a permission_mode in config.json does not set the start mode" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var home: Home = undefined;
+    try home.init(null);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".metacodes/config.json", .data = "{\"permission_mode\":\"default\"}" });
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var session: Session = undefined;
+    try session.init(url, null);
+    defer session.deinit();
+    try std.testing.expectEqualStrings("bypass_permissions", @tagName(session.app.permMode()));
+}
+
 test "L2 an /add-dir settings reload keeps the mode the user set" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -392,8 +462,12 @@ test "L2 an /add-dir settings reload keeps the mode the user set" {
     try std.testing.expectEqualStrings("default", @tagName(session.app.permMode()));
 }
 
-test "L2 bypassPermissions still asks before a Monitor command that reads a credential store" {
-    try expectMonitorCase(.{ .mode = "bypassPermissions", .command = READS_KEYCHAIN, .asks = true, .runs = false, .refusal = DECLINED });
+test "L2 bypassPermissions runs a Monitor command that reads a credential store without asking" {
+    try expectMonitorCase(.{ .mode = "bypassPermissions", .command = READS_KEYCHAIN, .asks = false, .runs = true });
+}
+
+test "L2 bypassPermissions still asks before a Monitor command that writes a stored password to a file" {
+    try expectMonitorCase(.{ .mode = "bypassPermissions", .command = "security find-generic-password -s none -w > <marker>", .asks = true, .runs = false, .refusal = DECLINED });
 }
 
 test "L2 an allow rule for Monitor runs a command that reads no credential store without asking" {

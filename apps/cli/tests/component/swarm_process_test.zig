@@ -2,8 +2,7 @@
 //!  A CLI 解析:--teammate --agent-name/--team-name/--parent-session-id/--teammate-cwd → config。
 //!  B worktree 隔离:createWorktree/removeWorktree 真 git(临时 repo)。
 //! 交 key、--base-url 的用例经 forkExecTeammateAt 起真的 metacodes --teammate:fork 与 execve 之间
-//! 子进程只做 async-signal-safe 调用,live MockServer 的线程不碍事。真 lead 起 teammate 的完整 e2e
-//! 在 tests/tty/cases/test_teammate_process_route.py。
+//! 子进程只做 async-signal-safe 调用,live MockServer 的线程不碍事。
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -299,7 +298,7 @@ const AppLead = struct {
             .provider = config.provider_profile,
             .channel = config.provider_channel,
             .model = config.model,
-            .base_url = config.base_url,
+            .base_url = if (config.base_url) |url| routing.providerBaseUrl(arena, config.provider_profile, url) else null,
         });
         if (outcome == .failure) return error.LeadRouteNotResolved;
         routing.applyStartupOutcome(&config, arena, outcome);

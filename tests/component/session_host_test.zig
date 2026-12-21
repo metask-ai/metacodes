@@ -2258,8 +2258,8 @@ test "L2 #445 SessionHost project rules: an enforced Session opens the daemon's 
     try writeFileUnder(rules_dir, cc.project_rule_bundle.ACTIVE_FILE, "{}");
     // A kernel configuration that cannot be used (a path without its
     // digest), whatever this build pins beside its executable.
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_PATH", "/nonexistent/metacodes-project-kernel");
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_PATH", "/nonexistent/metacodes-lean-kernel");
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
 
     const answered = try textSse(a, "answered");
     defer a.free(answered);
@@ -2360,8 +2360,8 @@ test "L2 #445 SessionHost project rules: a resumption the rules refuse fails tha
     defer a.free(active);
     // An active bundle, once written, with a kernel configuration that
     // cannot be used, whatever this build pins beside its executable.
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_PATH", "/nonexistent/metacodes-project-kernel");
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_PATH", "/nonexistent/metacodes-lean-kernel");
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
 
     const done = try textSse(a, "done");
     defer a.free(done);
@@ -2616,6 +2616,120 @@ test "L2 #445 #16 SessionHost set_route: the Session moves onto the bound route 
     try std.testing.expectEqualStrings("route-model", snapshot.model);
 }
 
+test "L2 SessionHost set_route: a base_url ending in another protocol's endpoint path is refused as invalid_base_url naming both protocols, and the next Run stays on the route the Session had" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const workspace = try subdir(&tmp, "workspace", &ws_buf);
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = try subdir(&tmp, "home", &home_buf);
+
+    const kept = try textSse(a, "kept");
+    defer a.free(kept);
+    const opened_bodies = [_][]const u8{kept};
+    var opened_srv = try harness.MockServer.startCassette(&opened_bodies, 0);
+    defer opened_srv.stop();
+    const opened_url = try opened_srv.urlOwned(a);
+    defer a.free(opened_url);
+    const moved = try textSse(a, "moved");
+    defer a.free(moved);
+    const route_bodies = [_][]const u8{ moved, moved };
+    var route_srv = try harness.MockServer.startCassette(&route_bodies, 0);
+    defer route_srv.stop();
+    const chat_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/chat/completions", .{route_srv.port});
+    defer a.free(chat_url);
+    const responses_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/responses/", .{route_srv.port});
+    defer a.free(responses_url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    var host = SessionHost.init(a, runtime, .{ .transcripts = false });
+    defer host.deinit();
+    const hosted = try host.open(.{ .config = baseConfig(opened_url, workspace, home, &.{}) });
+    defer host.release(hosted);
+
+    var responses_on_chat = try testRoute(chat_url, "route-key");
+    responses_on_chat.binding.provider_kind = .openai;
+    responses_on_chat.binding.openai_protocol = .responses;
+    responses_on_chat.binding.auth_scheme = null;
+    responses_on_chat.protocol = "openai_responses";
+    try hosted.command(.{ .set_route = responses_on_chat });
+    var messages_on_responses = try testRoute(responses_url, "route-key");
+    messages_on_responses.binding.auth_scheme = null;
+    try hosted.command(.{ .set_route = messages_on_responses });
+    try hosted.submit(.{ .text = "still on the opened route" });
+    try waitFor(&hosted.journal, "\"type\":\"run_done\"", 1);
+
+    var types_buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "command_result command_result user_message run_done",
+        try hostLineTypes(&hosted.journal, &types_buf),
+    );
+    try std.testing.expectEqual(@as(usize, 2), try countLines(&hosted.journal, "{\"v\":1,\"type\":\"command_result\",\"data\":{\"command\":\"set_route\",\"ok\":false,\"error_name\":\"invalid_base_url\",\"message\":\"base_url ends in the "));
+    try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind and openai_protocol select OpenAI Responses"));
+    try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "base_url ends in the OpenAI Responses endpoint path, but provider_kind and openai_protocol select Anthropic Messages"));
+    try std.testing.expectEqual(@as(usize, 0), try countLines(&hosted.journal, "route-key"));
+
+    try std.testing.expectEqual(@as(usize, 1), opened_srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), route_srv.requestCount());
+    try std.testing.expect(try modelRead(opened_srv, 0, "\"model\":\"test-model\""));
+    var snapshot = try hosted.snapshot(a);
+    defer snapshot.deinit(a);
+    try std.testing.expectEqualStrings("test-model", snapshot.model);
+}
+
+test "L2 SessionHost open: a config whose base_url ends in another protocol's endpoint path is refused for a fresh and a resumed Session, which then does not exist and sends nothing" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const workspace = try subdir(&tmp, "workspace", &ws_buf);
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = try subdir(&tmp, "home", &home_buf);
+
+    const first = try textSse(a, "first");
+    defer a.free(first);
+    const bodies = [_][]const u8{ first, first, first };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const chat_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/chat/completions", .{server.port});
+    defer a.free(chat_url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    var host = SessionHost.init(a, runtime, .{});
+    defer host.deinit();
+
+    const messages_on_chat = baseConfig(chat_url, workspace, home, &.{});
+    const fresh_id = cc.session_id.gen();
+    try std.testing.expectError(error.InvalidBaseUrl, host.open(.{ .config = messages_on_chat, .id = fresh_id }));
+    try std.testing.expect(host.acquire(fresh_id) == null);
+    var policy = try cc.workspace_policy.WorkspacePolicy.init(a, messages_on_chat.workspace);
+    defer policy.deinit();
+    const fresh_dir = try cc.transcript.sessionDir(a, policy.stateRoot(), policy.root, fresh_id);
+    defer a.free(fresh_dir);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, fresh_dir, .{}));
+
+    var responses_on_messages = baseConfig(url, workspace, home, &.{});
+    responses_on_messages.provider_kind = .openai;
+    responses_on_messages.openai_protocol = .responses;
+    try std.testing.expectError(error.InvalidBaseUrl, host.open(.{ .config = responses_on_messages }));
+
+    const hosted = try host.open(.{ .config = baseConfig(url, workspace, home, &.{}) });
+    const id = hosted.id;
+    try hosted.submit(.{ .text = "on the opened route" });
+    try waitFor(&hosted.journal, "\"type\":\"run_done\"", 1);
+    host.release(hosted);
+    try host.close(id);
+    try std.testing.expectError(error.InvalidBaseUrl, host.open(.{ .config = messages_on_chat, .id = id, .mode = .@"resume" }));
+    try std.testing.expect(host.acquire(id) == null);
+
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
 test "L2 #445 #16 SessionHost InheritLead: a member the lead spawns after set_route runs on the lead's route, not on the one the Host opened leads with" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2677,4 +2791,129 @@ test "L2 #445 #16 SessionHost InheritLead: a member the lead spawns after set_ro
     var snap = try member.snapshot(a);
     defer snap.deinit(a);
     try std.testing.expectEqualStrings("route-model", snap.model);
+}
+
+const MEMBER_SEARCH_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srv_1\",\"name\":\"web_search\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srv_1\",\"content\":[{\"type\":\"web_search_result\",\"title\":\"Zig Lang\",\"url\":\"https://ziglang.org\"}]}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Zig is a systems language.\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+fn searchRequests(server: *harness.MockServer) usize {
+    var count: usize = 0;
+    for (0..server.requestCount()) |index| {
+        if (std.mem.indexOf(u8, server.requestAt(index).?.body(), "web_search_20250305") != null) count += 1;
+    }
+    return count;
+}
+
+const MemberSearch = struct {
+    route_srv: *harness.MockServer,
+    backend_srv: *harness.MockServer,
+};
+
+fn runMemberSearch(a: std.mem.Allocator, root: []const u8, with_backend: bool, servers: MemberSearch) !void {
+    const route_url = try servers.route_srv.urlOwned(a);
+    defer a.free(route_url);
+    const backend_url = try servers.backend_srv.urlOwned(a);
+    defer a.free(backend_url);
+    const workspace: cc.agent_session.WorkspaceConfig = .{ .root = root, .home = root, .state_root = root, .shell = .disabled };
+    var lead_config = spawnLeadConfig(route_url, workspace);
+    lead_config.allowed_tools = &.{ "TeamCreate", "SpawnTeammate", "SendMessage", "WebSearch" };
+    var inherit = cc.session_host.InheritLead{ .base = lead_config };
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{"WebSearch"}, .enable_teams = true });
+    defer runtime.destroy() catch unreachable;
+    var host = SessionHost.init(a, runtime, .{ .transcripts = false, .teammates = inherit.factory() });
+    defer host.deinit();
+    const lead = try host.open(.{ .config = lead_config });
+    defer host.release(lead);
+
+    var route = try testRoute(route_url, "route-key");
+    if (with_backend) route.binding.web_search = .{ .base_url = backend_url, .model = "search-model", .api_key = "search-key" };
+    try lead.command(.{ .set_route = route });
+    try lead.submit(.{ .text = "form a team and delegate" });
+    try waitFor(&lead.journal, "\"type\":\"run_done\"", 2);
+    const member = host.acquire(try memberId(&host, lead)).?;
+    defer host.release(member);
+    try waitFor(&member.journal, "\"type\":\"run_done\"", 1);
+    const asked = servers.route_srv.requestAt(3).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, asked, "search for zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, asked, "\"name\":\"WebSearch\"") != null);
+}
+
+test "L2 #1551 SessionHost InheritLead: a member searches at the search backend its lead's route names, with the backend's model and key" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try subdir(&tmp, "team", &root_buf);
+    const delegated = try textSse(a, "delegated");
+    defer a.free(delegated);
+    const idle = try textSse(a, "idle");
+    defer a.free(idle);
+    const route_bodies = [_][]const u8{
+        toolSse("t1", "TeamCreate", "{\\\"name\\\":\\\"crew\\\"}"),
+        toolSse("t2", "SpawnTeammate", "{\\\"name\\\":\\\"solver\\\",\\\"prompt\\\":\\\"search for zig\\\"}"),
+        delegated,
+        toolSse("w1", "WebSearch", "{\\\"query\\\":\\\"zig language\\\"}"),
+        toolSse("s1", "SendMessage", "{\\\"to\\\":\\\"team-lead\\\",\\\"message\\\":\\\"found it\\\",\\\"summary\\\":\\\"done\\\"}"),
+        idle,
+        idle,
+    };
+    var route_srv = try harness.MockServer.startCassette(&route_bodies, 0);
+    defer route_srv.stop();
+    var backend_srv = try harness.MockServer.startCassette(&.{MEMBER_SEARCH_SSE}, 0);
+    defer backend_srv.stop();
+
+    try runMemberSearch(a, root, true, .{ .route_srv = route_srv, .backend_srv = backend_srv });
+    try std.testing.expectEqual(@as(usize, 7), route_srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), searchRequests(route_srv));
+    try std.testing.expectEqual(@as(usize, 1), backend_srv.requestCount());
+    const search = backend_srv.requestAt(0).?;
+    try std.testing.expect(std.mem.indexOf(u8, search.body(), "web_search_20250305") != null);
+    try std.testing.expectEqualStrings("\"search-model\"", search.jsonField("model").?);
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(search.raw, "authorization: Bearer search-key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, search.raw, "route-key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, route_srv.requestAt(4).?.body(), "Zig is a systems language.") != null);
+}
+
+test "L2 #1551 SessionHost InheritLead: a member of a lead without a search backend searches on the lead's Anthropic route, as before" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try subdir(&tmp, "team", &root_buf);
+    const delegated = try textSse(a, "delegated");
+    defer a.free(delegated);
+    const idle = try textSse(a, "idle");
+    defer a.free(idle);
+    const route_bodies = [_][]const u8{
+        toolSse("t1", "TeamCreate", "{\\\"name\\\":\\\"crew\\\"}"),
+        toolSse("t2", "SpawnTeammate", "{\\\"name\\\":\\\"solver\\\",\\\"prompt\\\":\\\"search for zig\\\"}"),
+        delegated,
+        toolSse("w1", "WebSearch", "{\\\"query\\\":\\\"zig language\\\"}"),
+        MEMBER_SEARCH_SSE,
+        toolSse("s1", "SendMessage", "{\\\"to\\\":\\\"team-lead\\\",\\\"message\\\":\\\"found it\\\",\\\"summary\\\":\\\"done\\\"}"),
+        idle,
+        idle,
+    };
+    var route_srv = try harness.MockServer.startCassette(&route_bodies, 0);
+    defer route_srv.stop();
+    var backend_srv = try harness.MockServer.startCassette(&.{MEMBER_SEARCH_SSE}, 0);
+    defer backend_srv.stop();
+
+    try runMemberSearch(a, root, false, .{ .route_srv = route_srv, .backend_srv = backend_srv });
+    try std.testing.expectEqual(@as(usize, 8), route_srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), backend_srv.requestCount());
+    const search = route_srv.requestAt(4).?;
+    try std.testing.expect(std.mem.indexOf(u8, search.body(), "web_search_20250305") != null);
+    try std.testing.expectEqualStrings("\"route-model\"", search.jsonField("model").?);
+    try std.testing.expect(std.mem.indexOf(u8, search.raw, "x-api-key: route-key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, route_srv.requestAt(5).?.body(), "Zig is a systems language.") != null);
 }

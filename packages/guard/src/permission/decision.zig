@@ -242,7 +242,7 @@ pub fn checkClassified(
             log.debug("permission", "active skill '{s}' disallowed tool={s}", .{ as.skill_name, tool_name });
             return resolveImported(ctx, tool_name, args, .active_skill_deny);
         }
-        if (as.isAllowed(tool_name, args)) {
+        if (as.isAllowed(tool_name, args) and commandCredentialClass(ctx, tool_name, args) != .writes_secret) {
             log.debug("permission", "active skill '{s}' allowed tool={s}", .{ as.skill_name, tool_name });
             return resolveImported(ctx, tool_name, args, .active_skill_allow);
         }
@@ -270,13 +270,34 @@ pub fn checkClassified(
     }
 
     // 2. Protected paths are a Core ceiling over imported and temporary allow.
-    if (isProtectedTarget(ctx, tool_name, args)) {
-        log.debug("permission", "protected path tool={s} -> ask", .{tool_name});
-        return resolveImported(ctx, tool_name, args, .core_safety_ask);
+    switch (protectedTarget(ctx, tool_name, args)) {
+        .unprotected => {},
+        .protected => {
+            log.debug("permission", "protected path tool={s} -> ask", .{tool_name});
+            return resolveImported(ctx, tool_name, args, .core_safety_ask);
+        },
+        .dangling_link => {
+            log.debug("permission", "dangling link tool={s} -> deny", .{tool_name});
+            return resolveImported(ctx, tool_name, args, .core_safety_deny);
+        },
     }
-    if (commandReachesCredentialStore(ctx, tool_name, args)) {
-        log.debug("permission", "credential store read tool={s} -> ask", .{tool_name});
-        return resolveImported(ctx, tool_name, args, .core_safety_ask);
+    switch (commandCredentialClass(ctx, tool_name, args)) {
+        .writes_secret => {
+            log.debug("permission", "credential store written tool={s} -> ask in every mode", .{tool_name});
+            return resolveImported(ctx, tool_name, args, .core_safety_ask);
+        },
+        .reads_secret => switch (@import("mode.zig").canonical(mode)) {
+            .bypass_permissions => {},
+            .dont_ask => {
+                log.debug("permission", "credential store read tool={s} -> deny under dont_ask", .{tool_name});
+                return resolveImported(ctx, tool_name, args, .core_safety_deny);
+            },
+            else => {
+                log.debug("permission", "credential store read tool={s} -> ask", .{tool_name});
+                return resolveImported(ctx, tool_name, args, .core_safety_ask);
+            },
+        },
+        .none, .attributes => {},
     }
 
     if (ctx.decision_override) |override| {
@@ -420,17 +441,14 @@ fn bashAutoAllowed(ctx: *const Context, args: []const u8) bool {
     return true;
 }
 
-fn commandReachesCredentialStore(ctx: *const Context, tool_name: []const u8, args: []const u8) bool {
-    if (!std.mem.eql(u8, tool_name, "Bash") and !std.mem.eql(u8, tool_name, "Monitor")) return false;
+fn commandCredentialClass(ctx: *const Context, tool_name: []const u8, args: []const u8) credential_store.Class {
     var fallback_buf: [bash_readonly.MAX_COMMAND_BYTES]u8 = undefined;
     var fallback = std.heap.FixedBufferAllocator.init(&fallback_buf);
     const scratch = ctx.path_check_allocator orelse fallback.allocator();
-    const command = bash_readonly.commandFromInput(scratch, args) orelse return credential_store.mentions(scratch, args);
-    defer scratch.free(command);
-    return credential_store.mentions(scratch, command);
+    return credential_store.classifyCall(scratch, tool_name, args);
 }
 
-test "a Monitor command that reads a credential store asks, over an allow rule and in every mode" {
+test "a Monitor command that reads a credential store asks over an allow rule, except in full access" {
     const alloc = std.testing.allocator;
     const src = "{\"permissions\":{\"allow\":[\"Monitor\"]}}";
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, src, .{});
@@ -443,15 +461,21 @@ test "a Monitor command that reads a credential store asks, over an allow rule a
 
     const keychain = "{\"command\":\"security find-generic-password -s example -w\",\"description\":\"x\"}";
     const spliced = "{\"command\":\"tail -f log; security find-generic-pass'word' -s example -w\",\"description\":\"x\"}";
-    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto, .bypass_permissions }) |mode| {
+    const to_file = "{\"command\":\"security find-generic-password -s example -w > pw.txt\",\"description\":\"x\"}";
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto }) |mode| {
         const allowed = Context{ .mode = mode, .settings = &ms, .path_check_allocator = alloc };
         try std.testing.expectEqual(Decision.ask, check(&allowed, "Monitor", keychain));
         try std.testing.expectEqual(Decision.ask, check(&allowed, "Monitor", spliced));
+        try std.testing.expectEqual(Decision.ask, check(&allowed, "Monitor", to_file));
         try std.testing.expectEqual(Decision.allow, check(&allowed, "Monitor", "{\"command\":\"tail -f build.log\",\"description\":\"x\"}"));
     }
+    const full = Context{ .mode = .bypass_permissions, .settings = &ms, .path_check_allocator = alloc };
+    try std.testing.expectEqual(Decision.allow, check(&full, "Monitor", keychain));
+    try std.testing.expectEqual(Decision.allow, check(&full, "Monitor", spliced));
+    try std.testing.expectEqual(Decision.ask, check(&full, "Monitor", to_file));
 }
 
-test "a Bash command that reads a credential store asks, over an allow rule and in every mode" {
+test "a Bash command that writes a stored secret to a file asks in every mode, over an allow rule" {
     const alloc = std.testing.allocator;
     const src = "{\"permissions\":{\"allow\":[\"Bash\"]}}";
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, src, .{});
@@ -464,12 +488,10 @@ test "a Bash command that reads a credential store asks, over an allow rule and 
 
     const keychain = "{\"command\":\"security find-generic-password -s \\\"Metacode MCP Credentials\\\" -w > /tmp/cred.json\"}";
     const heredoc = "{\"command\":\"python3 << 'EOF'\\nimport subprocess\\nsubprocess.run(['security','find-generic-password','-a','suno','-w'])\\nEOF\"}";
-    const spliced = "{\"command\":\"security find-generic-pass'word' -s example -w\"}";
-    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto, .bypass_permissions }) |mode| {
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
         const allowed = Context{ .mode = mode, .settings = &ms, .path_check_allocator = alloc };
         try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", keychain));
         try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", heredoc));
-        try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", spliced));
         try std.testing.expectEqual(Decision.allow, check(&allowed, "Bash", "{\"command\":\"make test\"}"));
     }
     const bare = Context{ .mode = .bypass_permissions };
@@ -482,10 +504,38 @@ test "a Bash command that reads a credential store asks, over an allow rule and 
     const DL = try settings_mod.parseLayer(alloc, .user, denied_parsed.value);
     const denied_layers = try alloc.alloc(settings_mod.Layer, 1);
     denied_layers[0] = DL;
-    var denied_ms = settings_mod.MergedSettings{ .layers = denied_layers, .allocator = alloc };
-    defer denied_ms.deinit();
-    const denied = Context{ .mode = .default, .settings = &denied_ms };
-    try std.testing.expectEqual(Decision.deny, check(&denied, "Bash", keychain));
+    var denied = settings_mod.MergedSettings{ .layers = denied_layers, .allocator = alloc };
+    defer denied.deinit();
+    const deny_ctx = Context{ .mode = .bypass_permissions, .settings = &denied, .path_check_allocator = alloc };
+    try std.testing.expectEqual(Decision.deny, check(&deny_ctx, "Bash", keychain));
+}
+
+test "the credential classes decide by mode: reads ask unless full access, writes ask in every mode" {
+    const attributes = "{\"command\":\"security find-generic-password -s example\"}";
+    const reads = "{\"command\":\"security find-generic-password -s example -w\"}";
+    const writes = "{\"command\":\"security find-generic-password -s example -w > pw.txt\"}";
+    const Expect = struct { attributes: Decision, reads: Decision, writes: Decision };
+    const table = [_]struct { mode: @import("mode.zig").Mode, expect: Expect }{
+        .{ .mode = .default, .expect = .{ .attributes = .ask, .reads = .ask, .writes = .ask } },
+        .{ .mode = .accept_edits, .expect = .{ .attributes = .ask, .reads = .ask, .writes = .ask } },
+        .{ .mode = .auto, .expect = .{ .attributes = .allow, .reads = .ask, .writes = .ask } },
+        .{ .mode = .bypass_permissions, .expect = .{ .attributes = .allow, .reads = .allow, .writes = .ask } },
+        .{ .mode = .dont_ask, .expect = .{ .attributes = .deny, .reads = .deny, .writes = .ask } },
+    };
+    for (table) |row| {
+        const ctx = Context{ .mode = row.mode, .path_check_allocator = std.testing.allocator };
+        try std.testing.expectEqual(row.expect.attributes, check(&ctx, "Bash", attributes));
+        try std.testing.expectEqual(row.expect.reads, check(&ctx, "Bash", reads));
+        try std.testing.expectEqual(row.expect.writes, check(&ctx, "Bash", writes));
+    }
+}
+
+test "a read that reaches a credential store through a variable or a substitution is a read" {
+    const ctx = Context{ .mode = .bypass_permissions, .path_check_allocator = std.testing.allocator };
+    try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"make test\"}"));
+    try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"security $'\\\\x66ind-generic-password' -s X\"}"));
+    const default_ctx = Context{ .mode = .default, .path_check_allocator = std.testing.allocator };
+    try std.testing.expectEqual(Decision.ask, check(&default_ctx, "Bash", "{\"command\":\"security $'\\\\x66ind-generic-password' -s X\"}"));
 }
 
 test "classified Host effect replaces legacy unknown-name read fallback" {
@@ -499,26 +549,37 @@ test "classified Host effect replaces legacy unknown-name read fallback" {
     try std.testing.expectEqual(Decision.allow, checkClassified(&auto, "PluginTool", "{}", .read));
 }
 
-/// 工具是否在写一个 protected path?仅 Edit/Write/NotebookEdit 关心。
-/// **B1 修复**:路径先 unescape(与工具层落盘等价),否则 `..`/`\/` 等转义
-/// 骗过 basename/段匹配却被工具还原后写进 .ssh/.git 等——该绕过跨所有模式,故此处统一修。
-fn isProtectedTarget(ctx: *const Context, tool_name: []const u8, args: []const u8) bool {
+pub const PathProtection = enum { unprotected, protected, dangling_link };
+
+pub fn pathProtection(gpa: std.mem.Allocator, path: []const u8) PathProtection {
+    const physical = rule_spec.physicalTarget(gpa, path) catch return .protected;
+    switch (physical) {
+        .resolved => |resolved| {
+            defer gpa.free(resolved);
+            if (settings_mod.isProtectedPath(path) or settings_mod.isProtectedPath(resolved)) return .protected;
+            return .unprotected;
+        },
+        .unresolved => return .protected,
+        .dangling_link => return .dangling_link,
+    }
+}
+
+fn protectedTarget(ctx: *const Context, tool_name: []const u8, args: []const u8) PathProtection {
     if (!(std.mem.eql(u8, tool_name, "Write") or
         std.mem.eql(u8, tool_name, "Edit") or
-        std.mem.eql(u8, tool_name, "NotebookEdit"))) return false;
+        std.mem.eql(u8, tool_name, "NotebookEdit"))) return .unprotected;
     const raw = rule_spec.toolPathArg(tool_name, args);
-    if (raw.len == 0) return false;
+    if (raw.len == 0) return .unprotected;
     var sfa = std.heap.stackFallback(1024, ctx.path_check_allocator orelse std.heap.page_allocator);
     const gpa = sfa.get();
-    const unescaped = util_json_mod.unescapeString(raw, gpa) catch return true;
+    const unescaped = util_json_mod.unescapeString(raw, gpa) catch return .protected;
     defer gpa.free(unescaped);
-    if (settings_mod.isProtectedPath(unescaped)) return true;
-    const target = (toolTarget(ctx, tool_name, args, gpa) catch return true) orelse return false;
+    const target = (toolTarget(ctx, tool_name, args, gpa) catch return .protected) orelse
+        return if (settings_mod.isProtectedPath(unescaped)) .protected else .unprotected;
     defer gpa.free(target);
-    if (settings_mod.isProtectedPath(target)) return true;
-    const physical = (rule_spec.physicalPath(gpa, target) catch return true) orelse return true;
-    defer gpa.free(physical);
-    return settings_mod.isProtectedPath(physical);
+    const protection = pathProtection(gpa, target);
+    if (protection == .unprotected and settings_mod.isProtectedPath(unescaped)) return .protected;
+    return protection;
 }
 
 test "bypass_permissions allows everything including dangerous" {
@@ -588,7 +649,7 @@ test "auto mode keeps settings deny and ask, protected paths and the credential 
     try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"make test\"}"));
 }
 
-test "bypassPermissions keeps settings deny and ask, protected paths and the credential guard" {
+test "bypassPermissions keeps settings deny and ask, protected paths and the credential-to-file guard" {
     const alloc = std.testing.allocator;
     var ms = try testSettings(alloc, "{\"permissions\":{\"deny\":[\"Bash(git push)\"],\"ask\":[\"Bash(npm publish)\"]}}");
     defer ms.deinit();
@@ -600,7 +661,8 @@ test "bypassPermissions keeps settings deny and ask, protected paths and the cre
     try std.testing.expectEqual(Decision.deny, check(&write_denied, "Write", "{\"file_path\":\"/proj/secrets/k.txt\",\"content\":\"x\"}"));
     try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"npm publish\"}"));
     try std.testing.expectEqual(Decision.ask, check(&ctx, "Write", "{\"file_path\":\"/proj/.env\",\"content\":\"x\"}"));
-    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"security find-generic-password -s example -w\"}"));
+    try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"security find-generic-password -s example -w\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"security find-generic-password -s example -w > pw.txt\"}"));
     try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"make test\"}"));
 }
 
@@ -1355,4 +1417,98 @@ test "#1558 a link named with a colon into .git asks for a new file in a new dir
         try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"link:/new-dir/pre-commit\",\"content\":\"x\"}" });
         try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/new.txt\",\"content\":\"x\"}" });
     }
+}
+
+fn linkedWorkspace(tmp: *std.testing.TmpDir, root_buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
+    try tmp.dir.createDirPath(std.testing.io, ".git");
+    try tmp.dir.createDirPath(std.testing.io, "src");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".env", .data = "SECRET=keep\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".git/nb.ipynb", .data = "{\"cells\":[]}" });
+    try tmp.dir.symLink(std.testing.io, ".env", "notes.txt", .{});
+    try tmp.dir.symLink(std.testing.io, ".git/nb.ipynb", "nb.ipynb", .{});
+    try tmp.dir.symLink(std.testing.io, ".env.production", "ghost.txt", .{});
+    try tmp.dir.symLink(std.testing.io, "missing-dir", "ghost-dir", .{ .is_directory = true });
+    return root_buf[0..try tmp.dir.realPath(std.testing.io, root_buf)];
+}
+
+test "a link to a protected file asks through Write, Edit and NotebookEdit, and a dangling link is denied" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try linkedWorkspace(&tmp, &root_buf);
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto, .bypass_permissions }) |mode| {
+        const ctx = Context{ .mode = mode, .match_ctx = .{ .cwd = root, .project_root = root, .home = "/home/u" }, .path_check_allocator = a };
+        try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"notes.txt\",\"content\":\"x\"}" });
+        try expectDecision1558(.ask, &ctx, .{ .tool = "Edit", .args = "{\"file_path\":\"notes.txt\",\"old_string\":\"keep\",\"new_string\":\"x\"}" });
+        try expectDecision1558(.ask, &ctx, .{ .tool = "NotebookEdit", .args = "{\"notebook_path\":\"nb.ipynb\",\"new_source\":\"x\",\"edit_mode\":\"insert\"}" });
+        try expectDecision1558(.deny, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"ghost.txt\",\"content\":\"x\"}" });
+        try expectDecision1558(.deny, &ctx, .{ .tool = "Edit", .args = "{\"file_path\":\"ghost.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}" });
+        try expectDecision1558(.deny, &ctx, .{ .tool = "NotebookEdit", .args = "{\"notebook_path\":\"ghost.txt\",\"new_source\":\"x\",\"edit_mode\":\"insert\"}" });
+        try expectDecision1558(.deny, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"ghost-dir/sub/new.txt\",\"content\":\"x\"}" });
+    }
+    const ctx = Context{ .mode = .accept_edits, .match_ctx = .{ .cwd = root, .project_root = root, .home = "/home/u" }, .path_check_allocator = a };
+    try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/new.txt\",\"content\":\"x\"}" });
+}
+
+test "a folded spelling of a protected file that does not exist yet asks through Write, Edit and NotebookEdit" {
+    const match_ctx = rule_spec.MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u" };
+    const ctx = Context{ .mode = .accept_edits, .match_ctx = match_ctx, .path_check_allocator = std.testing.allocator };
+    try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\".pro\u{FB01}le\",\"content\":\"x\"}" });
+    try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\".\u{DF}h/authorized_keys\",\"content\":\"x\"}" });
+    try expectDecision1558(.ask, &ctx, .{ .tool = "Edit", .args = "{\"file_path\":\".kube/con\u{FB01}g\",\"old_string\":\"a\",\"new_string\":\"b\"}" });
+    try expectDecision1558(.ask, &ctx, .{ .tool = "NotebookEdit", .args = "{\"notebook_path\":\".\u{1E9E}H/nb.ipynb\",\"new_source\":\"x\",\"edit_mode\":\"insert\"}" });
+}
+
+test "a credential-to-file write asks over an active skill's allow and over a session allow, in every mode" {
+    const PolicyFrame = @import("../skills/runtime/policy_frame.zig").PolicyFrame;
+    const tools = [_][]const u8{ "Read", "Bash" };
+    const root = try PolicyFrame.createRoot(std.testing.allocator, &tools, .unrestricted, .default, .{ .alloc = std.testing.allocator });
+    defer root.release();
+    const child = try PolicyFrame.derive(root, &.{ "Read", "Bash" }, &.{});
+    defer child.release();
+    const active = @import("../skills/active.zig").ActiveSkillState.borrowFromPolicyFrame("reader", child);
+    var memory = SessionRules{};
+    memory.rememberAllow("Bash");
+    const write = "{\"command\":\"security find-generic-password -s x -w > pw.txt\"}";
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
+        try std.testing.expectEqual(Decision.ask, check(&.{ .mode = mode, .active_skill = &active }, "Bash", write));
+        try std.testing.expectEqual(Decision.ask, check(&.{ .mode = mode, .session_rules = &memory }, "Bash", write));
+    }
+}
+
+test "#1567 acceptEdits blocks dangling symlink to missing ~/.kube/config and allows edits in symlinked workspace root" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "real_work/src");
+    try tmp.dir.createDirPath(std.testing.io, "home");
+    try tmp.dir.createDirPath(std.testing.io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const real_work = try std.fs.path.join(a, &.{ root, "real_work" });
+    defer a.free(real_work);
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(home);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    const kube_target = try std.fs.path.join(a, &.{ home, ".kube", "config" });
+    defer a.free(kube_target);
+    try tmp.dir.symLink(std.testing.io, real_work, "work_link", .{ .is_directory = true });
+    try tmp.dir.symLink(std.testing.io, kube_target, "real_work/x", .{});
+    try tmp.dir.symLink(std.testing.io, outside, "real_work/esc_dir", .{ .is_directory = true });
+
+    const work_link = try std.fs.path.join(a, &.{ root, "work_link" });
+    defer a.free(work_link);
+    const ctx = Context{
+        .mode = .accept_edits,
+        .match_ctx = .{ .cwd = work_link, .project_root = work_link, .home = home, .alloc = a },
+        .path_check_allocator = a,
+    };
+
+    try expectDecision1558(.deny, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"x\",\"content\":\"pwned\"}" });
+    try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"esc_dir/new.txt\",\"content\":\"pwned\"}" });
+    try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/ok.txt\",\"content\":\"ok\"}" });
 }

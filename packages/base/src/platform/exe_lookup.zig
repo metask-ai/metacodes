@@ -21,6 +21,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const pfs = @import("fs.zig");
+const paths = @import("paths.zig");
 
 const is_windows = builtin.os.tag == .windows;
 
@@ -283,15 +284,11 @@ pub fn lookupWith(
 pub fn lookup(binary: []const u8, out_buf: []u8) ?[]const u8 {
     // `PATH` 未设 → 空串,**不是** early-return:`binary` 本身是路径时根本不看 PATH,
     // 早退会把 `which("/bin/sh")` 在无 PATH 的环境里判成"找不到"。
-    const path_env = envSpan("PATH") orelse "";
-    const pathext_env = if (is_windows) envSpan("PATHEXT") else null;
-    return lookupWith(host_style, binary, path_env, pathext_env, realProbe, null, out_buf);
-}
-
-fn envSpan(comptime name: [*:0]const u8) ?[]const u8 {
-    const v = std.c.getenv(name) orelse return null;
-    const s = std.mem.span(v);
-    return if (s.len > 0) s else null;
+    const path_env = paths.envOwned(std.heap.page_allocator, "PATH") catch null;
+    defer if (path_env) |p| std.heap.page_allocator.free(p);
+    const pathext_env = if (is_windows) (paths.envOwned(std.heap.page_allocator, "PATHEXT") catch null) else null;
+    defer if (pathext_env) |p| std.heap.page_allocator.free(p);
+    return lookupWith(host_style, binary, path_env orelse "", pathext_env, realProbe, null, out_buf);
 }
 
 // ============================================================================
@@ -579,3 +576,30 @@ test "realProbe:目录不算可执行文件" {
     const dir: []const u8 = if (is_windows) "C:\\Windows" else "/usr/bin";
     try testing.expect(!realProbe(null, dir));
 }
+
+test "lookup treats an empty PATH as unset" {
+    if (is_windows) {
+        const path_w = std.unicode.utf8ToUtf16LeStringLiteral("PATH");
+        var saved: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const saved_len = GetEnvironmentVariableW(path_w, &saved, saved.len);
+        if (saved_len < saved.len) saved[saved_len] = 0;
+        defer _ = SetEnvironmentVariableW(path_w, if (saved_len == 0) null else @ptrCast(&saved));
+        try testing.expect(SetEnvironmentVariableW(path_w, std.unicode.utf8ToUtf16LeStringLiteral("")) != 0);
+        var buf: [max_exe_path_bytes]u8 = undefined;
+        try testing.expect(lookup("sh", &buf) == null);
+        return;
+    }
+    const a = testing.allocator;
+    const saved = try paths.envOwnedZ(a, "PATH");
+    defer {
+        defer if (saved) |v| a.free(v);
+        if (saved) |v| paths.setEnv("PATH", v) else paths.unsetEnv("PATH");
+    }
+    try paths.setEnvUtf8("PATH", "");
+    var buf: [max_exe_path_bytes]u8 = undefined;
+    try testing.expect(lookup("sh", &buf) == null);
+    try testing.expectEqualStrings("/bin/sh", lookup("/bin/sh", &buf) orelse return error.TestUnexpectedResult);
+}
+
+extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;
+extern "kernel32" fn SetEnvironmentVariableW(lpName: [*:0]const u16, lpValue: ?[*:0]const u16) callconv(.winapi) c_int;

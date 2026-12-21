@@ -9,19 +9,16 @@
 //! locked here is that every such case reaches the user:
 //!   - `App.hook_diagnostics` / the Skill catalog / `AgentSet` hold a typed
 //!     record of it after a real `App.init`;
-//!   - `/hooks`, `/skills` and `/agents` render it (`writeHooksReport`, ...);
-//!   - the startup banner and `/doctor` count it (`formatConfigProblems`);
 //!   - the well-formed configuration next to it loads and works as before,
 //!     and a well-formed file reports nothing (both sides).
 //!
 //! Cross-module: app (init, loadSettings, loadHooks) + permission/hooks +
 //! permission/loader + skills runtime catalog + cli_adapter + agents/set +
-//! agents/def + repl/loop renderers. chdir is process-wide: the fixture
+//! agents/def. chdir is process-wide: the fixture
 //! restores the process cwd.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("cc");
 const cli_args = @import("cli_arguments.zig");
 const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
@@ -141,31 +138,67 @@ const Fixture = struct {
         return std.fmt.allocPrint(self.arena.allocator(), "{s}/{s}", .{ base, rel });
     }
 
-    /// What `/hooks`, `/skills` or `/agents` prints.
-    fn report(self: *Fixture, section: @import("metacodes-base").app.config_reports.Section) ![]const u8 {
-        const arena = self.arena.allocator();
-        var out: std.Io.Writer.Allocating = .init(arena);
-        try cc.repl_loop.writeConfigReport(&out.writer, try self.app.configReport(arena, section));
-        return out.written();
-    }
-
-    fn banner(self: *Fixture) ![]const u8 {
-        const buf = try self.arena.allocator().alloc(u8, 160);
-        return cc.repl_loop.formatConfigProblems(buf, self.app.configProblems());
+    fn report(self: *Fixture, section: reports.Section) !reports.Report {
+        return self.app.configReport(self.arena.allocator(), section);
     }
 };
+
+const reports = @import("metacodes-base").app.config_reports;
+
+fn hasHook(groups: []const reports.Hooks.Group, event: ?[]const u8, matcher: ?[]const u8, text: []const u8) bool {
+    for (groups) |group| {
+        if (event) |name| if (!std.mem.eql(u8, group.name, name)) continue;
+        for (group.commands) |command| {
+            if (!std.mem.eql(u8, command.text orelse continue, text)) continue;
+            if (matcher) |want| if (!std.mem.eql(u8, command.matcher orelse continue, want)) continue;
+            return true;
+        }
+    }
+    return false;
+}
+
+fn hasHookTimeout(groups: []const reports.Hooks.Group, timeout_ms: u32) bool {
+    for (groups) |group| for (group.commands) |command| {
+        if (command.timeout_ms == timeout_ms) return true;
+    };
+    return false;
+}
+
+fn problemMentions(problems: []const reports.Hooks.Problem, needle: []const u8) bool {
+    for (problems) |problem| {
+        for ([_][]const u8{ problem.source, problem.location, problem.message }) |field| {
+            if (std.mem.indexOf(u8, field, needle) != null) return true;
+        }
+    }
+    return false;
+}
+
+fn findSkill(catalog: reports.Skills.Catalog, name: []const u8) !reports.Skills.Skill {
+    for (catalog.skills) |skill| if (std.mem.eql(u8, skill.invocation_name, name)) return skill;
+    return error.MissingSkill;
+}
+
+fn undescribedSkills(catalog: reports.Skills.Catalog) usize {
+    var count: usize = 0;
+    for (catalog.skills) |skill| count += @intFromBool(skill.description_source != .frontmatter);
+    return count;
+}
+
+fn findAgent(agents: reports.Agents, name: []const u8) !reports.Agents.Agent {
+    for (agents.entries) |agent| if (std.mem.eql(u8, agent.name, name)) return agent;
+    return error.MissingAgent;
+}
+
+fn undescribedAgents(agents: reports.Agents) usize {
+    var count: usize = 0;
+    for (agents.entries) |agent| count += @intFromBool(agent.missing_description);
+    return count;
+}
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
     if (std.mem.indexOf(u8, haystack, needle) == null) {
         std.debug.print("\n--- expected to find ---\n{s}\n--- in ---\n{s}\n", .{ needle, haystack });
         return error.TestExpectedSubstring;
-    }
-}
-
-fn expectLacks(haystack: []const u8, needle: []const u8) !void {
-    if (std.mem.indexOf(u8, haystack, needle) != null) {
-        std.debug.print("\n--- did not expect ---\n{s}\n--- in ---\n{s}\n", .{ needle, haystack });
-        return error.TestUnexpectedSubstring;
     }
 }
 
@@ -246,23 +279,21 @@ test "hooks: every malformed piece is reported; the well-formed hooks load and r
         const probe = hooks_mod.HookSet{ .pre_tool_use = &first_only, .allocator = std.testing.allocator };
         const result = hooks_mod.runPreToolUseFull(&probe, std.testing.allocator, "Bash", "{\"command\":\"ls\"}", null);
         defer if (result.modified_input) |m| std.testing.allocator.free(m);
-        try std.testing.expectEqual(hooks_mod.HookDecision.block, result.decision);
+        try std.testing.expect(result.outcome == .block);
     }
 
-    // `/hooks` shows the hooks in effect and every problem with its location.
-    const out = try fx.report(.hooks);
-    try expectContains(out, "PreToolUse");
-    try expectContains(out, "[Bash] cat >/dev/null; echo 'blocked by policy' >&2; exit 2");
-    try expectContains(out, "(timeout 30 s)");
-    try expectContains(out, "./remember.sh");
-    try expectContains(out, "Problems (9):");
-    for (expected) |want| try expectContains(out, want.location);
-    try expectContains(out, "SessionStart is a Claude Code event metacodes does not run");
-    try expectContains(out, "none of this file's hooks load");
+    const report = (try fx.report(.hooks)).hooks;
+    const groups = report.groups orelse return error.NoHooks;
+    try std.testing.expect(hasHook(groups, "PreToolUse", "Bash", "cat >/dev/null; echo 'blocked by policy' >&2; exit 2"));
+    try std.testing.expect(hasHookTimeout(groups, 30_000));
+    try std.testing.expect(hasHook(groups, null, null, "./remember.sh"));
+    try std.testing.expectEqual(@as(usize, 9), report.problems.len);
+    for (expected) |want| try std.testing.expect(problemMentions(report.problems, want.location));
+    try std.testing.expect(problemMentions(report.problems, "SessionStart is a Claude Code event metacodes does not run"));
+    try std.testing.expect(problemMentions(report.problems, "none of this file's hooks load"));
 
-    // The banner and `/doctor` count them and point at `/hooks`.
     try std.testing.expectEqual(@as(usize, 9), app.configProblems().hooks);
-    try std.testing.expectEqualStrings("config issues: 9 hooks · see /hooks", try fx.banner());
+    try std.testing.expectEqual(@as(usize, 9), app.configProblems().total());
 }
 
 test "hooks: well-formed settings report nothing; no settings say where hooks go" {
@@ -284,11 +315,10 @@ test "hooks: well-formed settings report nothing; no settings say where hooks go
         try std.testing.expectEqualStrings("./check.sh", set.pre_tool_use[0].commands[0]);
         try std.testing.expectEqualStrings("./lint.sh", set.post_tool_use[0].commands[0]);
         try std.testing.expectEqualStrings("./snapshot.sh", set.pre_compact[0].commands[0]);
-        const out = try fx.report(.hooks);
-        try expectContains(out, "[Write|Edit] ./lint.sh");
-        try expectLacks(out, "Problems (");
+        const report = (try fx.report(.hooks)).hooks;
+        try std.testing.expect(hasHook(report.groups orelse return error.NoHooks, null, "Write|Edit", "./lint.sh"));
+        try std.testing.expectEqual(@as(usize, 0), report.problems.len);
         try std.testing.expectEqual(@as(usize, 0), fx.app.configProblems().total());
-        try std.testing.expectEqualStrings("", try fx.banner());
     }
     {
         var fx: Fixture = undefined;
@@ -296,9 +326,10 @@ test "hooks: well-formed settings report nothing; no settings say where hooks go
         defer fx.deinit();
         try std.testing.expect(fx.app.hooks == null);
         try std.testing.expectEqual(@as(usize, 0), fx.app.hook_diagnostics.?.items().len);
-        const out = try fx.report(.hooks);
-        try expectContains(out, "No hooks configured.");
-        try expectContains(out, "PreToolUse, PostToolUse, Stop, PreCompact, PostCompact");
+        const report = (try fx.report(.hooks)).hooks;
+        try std.testing.expect(report.groups == null);
+        try std.testing.expectEqual(@as(usize, 0), report.problems.len);
+        try expectContains(report.event_list, "PreToolUse, PostToolUse, Stop, PreCompact, PostCompact");
     }
 }
 
@@ -328,15 +359,17 @@ test "skills: a Skill without a description loads as before and is reported" {
     try expectContains(listing, "- fallback: Summarize the release notes\n");
     try expectContains(listing, "- described: Review the staged diff\n");
 
-    // `/skills` names both, and only them.
-    const out = try fx.report(.skills);
-    try expectContains(out, "No description (2):");
-    try expectContains(out, "/fallback: SKILL.md has no `description`; listings show its first line instead: \"Summarize the release notes\"");
-    try expectContains(out, "/blank: SKILL.md has no `description`; listings say nothing about when to use it");
-    try expectLacks(out, "/described: SKILL.md has no");
+    const catalog = (try fx.report(.skills)).skills.catalog orelse return error.NoCatalog;
+    try std.testing.expectEqual(@as(usize, 2), undescribedSkills(catalog));
+    const reported_fallback = try findSkill(catalog, "fallback");
+    try std.testing.expect(reported_fallback.description_source == .body_first_line and !reported_fallback.blank_description);
+    try std.testing.expectEqualStrings("Summarize the release notes", reported_fallback.description);
+    const reported_blank = try findSkill(catalog, "blank");
+    try std.testing.expect(reported_blank.description_source == .missing and !reported_blank.blank_description);
+    try std.testing.expect((try findSkill(catalog, "described")).description_source == .frontmatter);
 
     try std.testing.expectEqual(@as(usize, 2), fx.app.configProblems().skills);
-    try std.testing.expectEqualStrings("config issues: 2 skills · see /skills", try fx.banner());
+    try std.testing.expectEqual(@as(usize, 2), fx.app.configProblems().total());
 }
 
 test "skills: described Skills report nothing" {
@@ -349,10 +382,10 @@ test "skills: described Skills report nothing" {
     const snapshot = fx.app.skill_runtime.snapshot orelse return error.NoCatalog;
     try std.testing.expect(snapshot.findByInvocation("described") != null);
     try std.testing.expect(snapshot.findByInvocation("folded") != null);
-    const out = try fx.report(.skills);
-    try expectContains(out, "Skills (2):");
-    try expectLacks(out, "No description");
-    try expectLacks(out, "Blank name");
+    const catalog = (try fx.report(.skills)).skills.catalog orelse return error.NoCatalog;
+    try std.testing.expectEqual(@as(usize, 2), catalog.skills.len);
+    try std.testing.expectEqual(@as(usize, 0), undescribedSkills(catalog));
+    for (catalog.skills) |skill| try std.testing.expect(!skill.blank_name);
     try std.testing.expectEqual(@as(usize, 0), fx.app.configProblems().skills);
 }
 
@@ -394,20 +427,19 @@ test "skills: a blank name or description reads as absent, falls back, and is re
     try expectContains(skill_tool.description, "- demo: Use for demonstrating an empty frontmatter.\n");
     try expectContains(skill_tool.description, "- described: Review the staged diff\n");
 
-    // `/skills` says which field was blank and what stood in for it.
-    const out = try fx.report(.skills);
-    try expectContains(out, "No description (2):");
-    try expectContains(out, "/demo: SKILL.md has a blank `description`; listings show its first line instead: \"Use for demonstrating an empty frontmatter.\"");
-    try expectContains(out, "/hollow: SKILL.md has a blank `description`; listings say nothing about when to use it");
-    try expectContains(out, "Blank name (1):");
-    try expectContains(out, "/demo: SKILL.md has a blank `name`; the directory name stands in");
-    try expectLacks(out, "/described: SKILL.md has");
-    try expectLacks(out, "/hollow: SKILL.md has a blank `name`");
-    try expectLacks(out, "Not loaded");
+    const catalog = (try fx.report(.skills)).skills.catalog orelse return error.NoCatalog;
+    try std.testing.expectEqual(@as(usize, 2), undescribedSkills(catalog));
+    const reported_demo = try findSkill(catalog, "demo");
+    try std.testing.expect(reported_demo.description_source == .body_first_line and reported_demo.blank_description and reported_demo.blank_name);
+    try std.testing.expectEqualStrings("Use for demonstrating an empty frontmatter.", reported_demo.description);
+    const reported_hollow = try findSkill(catalog, "hollow");
+    try std.testing.expect(reported_hollow.description_source == .missing and reported_hollow.blank_description and !reported_hollow.blank_name);
+    const reported_described = try findSkill(catalog, "described");
+    try std.testing.expect(reported_described.description_source == .frontmatter and !reported_described.blank_description and !reported_described.blank_name);
+    try std.testing.expectEqual(@as(usize, 0), catalog.issues.len);
 
-    // Counted once per Skill, however many fields were blank.
     try std.testing.expectEqual(@as(usize, 2), fx.app.configProblems().skills);
-    try std.testing.expectEqualStrings("config issues: 2 skills · see /skills", try fx.banner());
+    try std.testing.expectEqual(@as(usize, 2), fx.app.configProblems().total());
 }
 
 test "agents: a broken file and a missing description are reported; the rest load" {
@@ -432,15 +464,16 @@ test "agents: a broken file and a missing description are reported; the rest loa
     try std.testing.expectEqualStrings(broken_path, agents.load_failures.items[0].path);
     try std.testing.expectEqualStrings("InvalidAgentEffort", agents.load_failures.items[0].reason);
 
-    const out = try fx.report(.agents);
-    try expectContains(out, "No description (1):");
-    try expectContains(out, "silent: no `description` in ");
-    try expectContains(out, "Not loaded (1):");
-    try expectContains(out, "broken.md: InvalidAgentEffort");
-    try expectLacks(out, "reviewer: no `description`");
+    const report = (try fx.report(.agents)).agents;
+    try std.testing.expectEqual(@as(usize, 1), undescribedAgents(report));
+    try std.testing.expect((try findAgent(report, "silent")).missing_description);
+    try std.testing.expect(!(try findAgent(report, "reviewer")).missing_description);
+    try std.testing.expectEqual(@as(usize, 1), report.failures.len);
+    try std.testing.expectEqualStrings(broken_path, report.failures[0].path);
+    try std.testing.expectEqualStrings("InvalidAgentEffort", report.failures[0].reason);
 
     try std.testing.expectEqual(@as(usize, 2), fx.app.configProblems().agents);
-    try std.testing.expectEqualStrings("config issues: 2 agents · see /agents", try fx.banner());
+    try std.testing.expectEqual(@as(usize, 2), fx.app.configProblems().total());
 }
 
 test "agents: well-formed agents report nothing" {
@@ -452,14 +485,14 @@ test "agents: well-formed agents report nothing" {
     try std.testing.expect(fx.app.agents.find("reviewer") != null);
     try std.testing.expectEqual(@as(usize, 0), fx.app.agents.load_failures.items.len);
     try std.testing.expectEqual(@as(usize, 0), fx.app.agents.missingDescriptionCount());
-    const out = try fx.report(.agents);
-    try expectContains(out, "reviewer");
-    try expectLacks(out, "No description");
-    try expectLacks(out, "Not loaded");
+    const report = (try fx.report(.agents)).agents;
+    _ = try findAgent(report, "reviewer");
+    try std.testing.expectEqual(@as(usize, 0), undescribedAgents(report));
+    try std.testing.expectEqual(@as(usize, 0), report.failures.len);
     try std.testing.expectEqual(@as(usize, 0), fx.app.configProblems().total());
 }
 
-test "banner: every kind together names each command once" {
+test "problems: every kind is counted on its own" {
     var fx: Fixture = undefined;
     try fx.setup(&.{
         .{ .path = "home/.claude/settings.json", .data = "{\"hooks\":{\"SessionStart\":[]}}" },
@@ -467,13 +500,13 @@ test "banner: every kind together names each command once" {
         .{ .path = "home/.claude/agents/silent.md", .data = "---\nname: silent\n---\nbody\n" },
     });
     defer fx.deinit();
-    try std.testing.expectEqualStrings(
-        "config issues: 1 hook, 1 skill, 1 agent · see /hooks /skills /agents",
-        try fx.banner(),
-    );
+    const problems = fx.app.configProblems();
+    try std.testing.expectEqual(@as(usize, 1), problems.hooks);
+    try std.testing.expectEqual(@as(usize, 1), problems.skills);
+    try std.testing.expectEqual(@as(usize, 1), problems.agents);
 }
 
-test "a saved config and settings that still carry the removed vim setting start quietly, and the rest of the file still applies" {
+test "a saved config and settings that still carry the removed vim setting start quietly" {
     const saved_config = "{\"theme\":\"light\",\"vim_mode\":true,\"vim\":true,\"editorMode\":\"vim\"}";
     var fx: Fixture = undefined;
     try fx.setup(&.{
@@ -485,18 +518,5 @@ test "a saved config and settings that still carry the removed vim setting start
 
     const state_root = fx.app.stateRoot();
     try std.testing.expect(std.mem.startsWith(u8, state_root, fx.home) and std.mem.endsWith(u8, state_root, ".metacodes"));
-    try std.testing.expectEqualStrings("", try fx.banner());
     try std.testing.expectEqual(@as(usize, 0), fx.app.configProblems().total());
-
-    const theme_before = cc.session_theme.theme;
-    const variant_before = cc.session_theme.variant;
-    defer {
-        cc.session_theme.theme = theme_before;
-        cc.session_theme.variant = variant_before;
-    }
-    const a = std.testing.allocator;
-    try std.testing.expectEqual(cc.tui_theme.Variant.light, cc.session_theme.resolveInteractiveTerminal(a, false, state_root));
-
-    try std.testing.expect(try cc.session_theme.set(.dark, state_root));
-    try std.testing.expectEqual(cc.tui_theme.Variant.dark, cc.session_theme.resolveInteractiveTerminal(a, false, state_root));
 }

@@ -21,7 +21,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ARCHIVE_SUFFIXES = (".tar.gz", ".zip", ".whl", ".tgz")
+ARCHIVE_SUFFIXES = (".tar.gz", ".tar.xz", ".zip", ".whl", ".tgz")
 SIDECAR_LINE = re.compile(r"^([0-9a-f]{64})  (\S+)\n$")
 SAFE_VERSION = re.compile(r"^[0-9A-Za-z._+-]+$")
 
@@ -98,6 +98,7 @@ class SumsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _archive(root / "dist" / "linux", "metacodes-0.2.0-x86_64-linux-gnu.tar.gz", b"linux")
+            _archive(root / "dist" / "linux", "metacodes-0.2.0-x86_64-linux-gnu.tar.xz", b"linux xz")
             _archive(root / "dist" / "windows", "metacodes-0.2.0-x86_64-windows-gnu.zip", b"windows")
             _archive(root / "dist" / "sdk", "metask-agentcore-0.2.0-x86_64-linux-gnu.tar.gz", b"sdk")
             target = write_sums(root / "dist", "0.2.0", root / "out")
@@ -105,6 +106,7 @@ class SumsTests(unittest.TestCase):
             lines = target.read_text(encoding="ascii").splitlines()
             self.assertEqual([line.split("  ")[1] for line in lines], [
                 "metacodes-0.2.0-x86_64-linux-gnu.tar.gz",
+                "metacodes-0.2.0-x86_64-linux-gnu.tar.xz",
                 "metacodes-0.2.0-x86_64-windows-gnu.zip",
                 "metask-agentcore-0.2.0-x86_64-linux-gnu.tar.gz",
             ])
@@ -130,6 +132,10 @@ class SumsTests(unittest.TestCase):
             (root / "d" / "w.zip").write_bytes(b"w")
             with self.assertRaisesRegex(ValueError, "without a .sha256 sidecar"):
                 write_sums(root / "d", "0.2.0", root / "out")
+            _archive(root / "e", "v.tar.gz", b"v")
+            (root / "e" / "v.tar.xz").write_bytes(b"v xz")
+            with self.assertRaisesRegex(ValueError, "without a .sha256 sidecar: v.tar.xz"):
+                write_sums(root / "e", "0.2.0", root / "out")
             with self.assertRaisesRegex(ValueError, "not file-name safe"):
                 write_sums(root / "a", "0.2.0 beta", root / "out")
 

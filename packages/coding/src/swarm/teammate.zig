@@ -85,6 +85,7 @@ const types_mod = @import("metacodes-ai").types;
 const json_mod = @import("metacodes-ai").json;
 const permission_mod = @import("metacodes-guard").permission_root;
 const agent_loop = @import("../core/agent_loop.zig");
+const AgentJobRegistry = @import("../core/agent_job_registry.zig").AgentJobRegistry;
 const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const TaskStore = @import("../core/task_store.zig").TaskStore;
 const session_id_mod = @import("metacodes-kernel").session_id;
@@ -356,6 +357,7 @@ pub const TeammateRegistry = struct {
     token_renewal: client_mod.TokenRenewal = .{},
     /// 状态根(util/state_root.zig),teams 路径根。
     state_root: []u8,
+    routes: ?*AgentJobRegistry = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -445,6 +447,7 @@ pub const TeammateRegistry = struct {
         self.listLock();
         defer self.listUnlock();
         if (self.closing) return error.RegistryClosed;
+        if (self.routes) |routes| return routes.makeTeammateProvider(model);
         var limits = self.limits;
         if (limits) |*value| value.catalog = if (self.catalog_snapshot) |*catalog| catalog else null;
         return pf.makeProviderOwningRoute(
@@ -815,7 +818,7 @@ pub const TeammateRegistry = struct {
         try mailbox.ensureInbox(lead_inbox_path);
 
         // 4) 专属 provider(c_allocator:线程安全 + 与 agent_loop 事件所有权一致)。
-        var owned = try self.makeProvider(p.model_override orelse self.model);
+        var owned = if (self.routes) |routes| try routes.makeTeammateProvider(p.model_override) else try self.makeProvider(p.model_override orelse self.model);
         errdefer if (!committed) owned.deinit();
 
         // 5) dupe 输入。
@@ -1386,7 +1389,7 @@ fn teammateThreadMain(input: *TeammateInput) void {
                     .session = input.session,
                     .system_prompt = if (input.system_prompt.len > 0) input.system_prompt else null,
                     .abort = &e.abort,
-                    .api_client = input.owned.anthropicClient(),
+                    .api_client = input.owned.webSearchClient(),
                     .tool_defs = input.tool_defs_owned,
                     .agent_depth = 1, // teammate 不得再 spawn teammate(扁平 roster);Task 深度守卫沿用
                     .dyn_registry = input.dyn_registry,

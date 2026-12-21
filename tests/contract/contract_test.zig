@@ -333,6 +333,23 @@ test "CLI: help text and the exit codes of the main error paths" {
     try expectCliCases(try Env.load(), "metacodes", "cli", &cli_cases);
 }
 
+test "CLI: a permission_mode in config.json is named in one warning at startup" {
+    const env = try Env.load();
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    const config_path = try std.fs.path.join(a, &.{ scratch.state, "config.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "{\"permission_mode\":\"default\"}" });
+    const run = try runCli(&scratch, env, &.{}, &.{ "--state-dir", scratch.state, "-p", "x" });
+    const warning = try std.fmt.allocPrint(a, "warning: {s}: permission_mode is ignored; set the start mode with --permission or permissions.defaultMode in .claude/settings.json\n", .{config_path});
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, run.stderr, warning));
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "{}" });
+    const quiet = try runCli(&scratch, env, &.{}, &.{ "--state-dir", scratch.state, "-p", "x" });
+    try testing.expect(std.mem.indexOf(u8, quiet.stderr, "permission_mode") == null);
+}
+
 const runner_cases = [_]CliCase{
     .{ .name = "help", .args = &.{"--help"} },
     .{ .name = "teamwork-help", .args = &.{ "--preview=teamwork", "teamwork", "--help" } },
@@ -346,6 +363,28 @@ const runner_cases = [_]CliCase{
 
 test "runner: help text and the exit codes of the main error paths" {
     try expectCliCases((try Env.load()).asRunner(), "metacodes-runner", "runner", &runner_cases);
+}
+
+test "merged runner: help text and the exit codes of the main error paths match runner snapshots" {
+    const env = try Env.load();
+    var checker: Checker = .{ .store = env.store() };
+    for (runner_cases) |case| {
+        var scratch: Scratch = undefined;
+        try scratch.init();
+        defer scratch.deinit();
+        const a = scratch.arena();
+        var args: std.ArrayList([]const u8) = .empty;
+        try args.appendSlice(a, &.{ "--state-dir", scratch.state, "runner" });
+        try args.appendSlice(a, case.args);
+        const run = try runCli(&scratch, env, &.{}, args.items);
+        var text: std.ArrayList(u8) = .empty;
+        try text.print(a, "$ metacodes-runner --state-dir {s}", .{scratch.state});
+        for (case.args) |arg| try text.print(a, " {s}", .{arg});
+        try text.print(a, "\nexit: {d}\n--- stdout\n{s}--- stderr\n{s}", .{ run.exit_code, run.stdout, run.stderr });
+        const normalized = try normalize.apply(a, text.items, .{ .literals = try literals(&scratch, env, &.{}) });
+        try checker.expect(a, try std.fmt.allocPrint(a, "runner/{s}.txt", .{case.name}), normalized);
+    }
+    try checker.finish();
 }
 
 test "runner: the fixed scenarios send the same provider requests and print the same stream-json events and session files as metacodes" {
@@ -395,6 +434,25 @@ test "runner: doctor, import, kg, kgd, ledger, sealed and teamwork print what th
         const runner = try kernelCommand(outer.allocator(), env.asRunner(), case.args);
         if (!std.mem.eql(u8, cli, runner)) {
             std.debug.print("{s}: metacodes and metacodes-runner differ\n--- metacodes\n{s}--- metacodes-runner\n{s}", .{ case.name, cli, runner });
+            differing += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), differing);
+}
+
+test "merged runner: doctor, import, kg, kgd, ledger, sealed and teamwork match metacodes output and exit code" {
+    const env = try Env.load();
+    var outer = std.heap.ArenaAllocator.init(testing.allocator);
+    defer outer.deinit();
+    var differing: usize = 0;
+    for (kernel_command_cases) |case| {
+        var with_runner: std.ArrayList([]const u8) = .empty;
+        try with_runner.append(outer.allocator(), "runner");
+        try with_runner.appendSlice(outer.allocator(), case.args);
+        const cli = try kernelCommand(outer.allocator(), env, case.args);
+        const merged = try kernelCommand(outer.allocator(), env, with_runner.items);
+        if (!std.mem.eql(u8, cli, merged)) {
+            std.debug.print("{s}: metacodes and metacodes runner differ\n--- metacodes\n{s}--- metacodes runner\n{s}", .{ case.name, cli, merged });
             differing += 1;
         }
     }
@@ -1019,7 +1077,7 @@ test "serve: a second message in the session sends the first Run's whole prompt 
     try checker.finish();
 }
 
-test "--web: the journal GET /events streams for one Run, and its provider requests" {
+test "serve: the journal GET /events streams for one Run, and its provider requests" {
     const env = try Env.load();
     var checker: Checker = .{ .store = env.store() };
     var scratch: Scratch = undefined;
@@ -1031,7 +1089,7 @@ test "--web: the journal GET /events streams for one Run, and its provider reque
     const probe = try pnet.listenLoopback(0, 1);
     const port = probe.port;
     pnet.closeSocket(probe.sock);
-    var child = try spawnCli(&scratch, env, &.{ "--state-dir", scratch.state, "--api-key", "sk-contract", "--base-url", try server.urlOwned(a), "--web", try std.fmt.allocPrint(a, "{d}", .{port}) });
+    var child = try spawnCli(&scratch, env, &.{ "--state-dir", scratch.state, "--api-key", "sk-contract", "--base-url", try server.urlOwned(a), "serve", try std.fmt.allocPrint(a, "{d}", .{port}) });
     defer child.kill(io);
 
     const events = try connectWhenReady(pnet.connectLoopback, port);
@@ -1048,7 +1106,7 @@ test "--web: the journal GET /events streams for one Run, and its provider reque
         std.debug.print("GET /events frame carries more than one journal line ({s}):\n{s}\n", .{ @errorName(err), raw });
         return err;
     };
-    try checkDaemonRun(env, &checker, &scratch, server, "web", journal, try sse.render(a, response));
+    try checkDaemonRun(env, &checker, &scratch, server, "serve_http", journal, try sse.render(a, response));
     try checker.finish();
 }
 
@@ -1266,9 +1324,12 @@ const kg_scenario = "kg_injection";
 
 fn stopKgDaemon(scratch: *Scratch) void {
     const a = scratch.arena();
-    const store = std.fs.path.join(a, &.{ scratch.state, "kg" }) catch return;
-    const argv = [_]?[*:0]const u8{ "/usr/bin/env", "pkill", "-TERM", "-f", (a.dupeZ(u8, store) catch return).ptr, null };
-    _ = cc.tools_common.spawnCaptureWithStderrTimed(&argv, a, null, 10_000, null, 0, null) catch {};
+    const service = std.fmt.allocPrintSentinel(a, "state-dir {s} kgd", .{scratch.state}, 0) catch return;
+    const store = std.fs.path.joinZ(a, &.{ scratch.state, "kg" }) catch return;
+    for ([_][:0]const u8{ service, store }) |pattern| {
+        const argv = [_]?[*:0]const u8{ "/usr/bin/env", "pkill", "-TERM", "-f", pattern.ptr, null };
+        _ = cc.tools_common.spawnCaptureWithStderrTimed(&argv, a, null, 10_000, null, 0, null) catch {};
+    }
 }
 
 fn runKgStep(env: Env, checker: *Checker, scratch: *Scratch, step: []const u8, args: []const []const u8) !void {

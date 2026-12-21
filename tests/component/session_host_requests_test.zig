@@ -1537,8 +1537,8 @@ test "L2 #933 SessionHost suspend mode: a request recorded without its Run's set
     defer a.free(rules_dir);
     const active = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ rules_dir, cc.project_rule_bundle.ACTIVE_FILE }, 0);
     defer a.free(active);
-    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_PATH", "/nonexistent/metacodes-project-kernel");
-    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+    @import("platform").paths.setEnv("METACODES_LEAN_KERNEL_PATH", "/nonexistent/metacodes-lean-kernel");
+    defer @import("platform").paths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
 
     const after = try textSse(a, "starting over");
     defer a.free(after);

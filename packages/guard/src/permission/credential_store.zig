@@ -1,67 +1,559 @@
 const std = @import("std");
+const bash_parser = @import("bash_parser.zig");
+const bash_readonly = @import("bash_readonly.zig");
 
+pub const Class = enum {
+    none,
+    attributes,
+    reads_secret,
+    writes_secret,
+};
+
+const SEPARATORS = " \t\r\n;|&()<>[]{},";
+const MAX_DEPTH = 4;
+
+const SECURITY_SUBCOMMANDS = [_][]const u8{
+    "find-generic-password",
+    "find-internet-password",
+    "list-keychains",
+    "show-keychain-info",
+    "default-keychain",
+    "dump-keychain",
+    "export",
+};
+
+const WRAPPERS = [_][]const u8{ "sudo", "env", "command", "exec", "nohup", "time", "nice", "timeout", "stdbuf", "xargs", "builtin" };
+const KEYWORDS = [_][]const u8{ "{", "(", "!", "if", "then", "else", "elif", "do", "while", "until" };
+const WRITE_PROGRAMS = [_][]const u8{ "tee", "cp", "mv", "install", "ln", "scp", "rsync", "truncate", "Export-Clixml", "Out-File", "Set-Content", "Add-Content", "Tee-Object", "Export-Csv" };
+const EVALUATORS = [_][]const u8{ "eval", "source", "." };
+const WRAPPER_VALUE_OPTIONS = [_][]const u8{ "-u", "-g", "-h", "-C", "-p", "-D" };
+const INTERPRETERS = [_][]const u8{ "python", "python3", "python2", "node", "ruby", "perl", "osascript", "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "eval", "source", "." };
 const MARKERS = [_][]const u8{
     "find-generic-password",
     "find-internet-password",
     "dump-keychain",
     "secret-tool",
+    "Get-StoredCredential",
+    "CredentialManager",
+    "PasswordVault",
+    ".RetrievePassword",
+    ".GetNetworkCredential",
 };
 
-const SECRET_SUBCOMMANDS = [_][]const u8{
-    "find-generic-password",
-    "find-internet-password",
-    "dump-keychain",
-    "export",
+const Tok = struct {
+    value: []const u8,
+    dynamic: bool,
 };
 
-const SEPARATORS = " \t\r\n;|&()<>[]{},";
-
-pub fn mentions(scratch: std.mem.Allocator, command: []const u8) bool {
-    const normalized = scratch.alloc(u8, command.len) catch return true;
-    defer scratch.free(normalized);
-    var len: usize = 0;
-    for (command) |byte| switch (byte) {
-        '\'', '"', '\\' => {},
-        else => {
-            normalized[len] = byte;
-            len += 1;
-        },
-    };
-    const text = normalized[0..len];
-    for (MARKERS) |marker| {
-        if (std.mem.indexOf(u8, text, marker) != null) return true;
-    }
-    return runsSecretSubcommand(text);
+pub fn classify(scratch: std.mem.Allocator, command: []const u8) Class {
+    var summary = Summary{};
+    classifyText(scratch, command, &summary, 0) catch return .reads_secret;
+    return summary.class();
 }
 
-fn runsSecretSubcommand(text: []const u8) bool {
-    var tokens = std.mem.tokenizeAny(u8, text, SEPARATORS);
-    while (tokens.next()) |token| {
-        const base = if (std.mem.lastIndexOfScalar(u8, token, '/')) |slash| token[slash + 1 ..] else token;
-        if (!std.mem.eql(u8, base, "security")) continue;
-        const next = tokens.peek() orelse continue;
-        if (next[0] == '$' or std.mem.indexOfScalar(u8, next, '`') != null) return true;
-        for (SECRET_SUBCOMMANDS) |subcommand| {
-            if (std.mem.eql(u8, next, subcommand)) return true;
+pub fn classifyCall(scratch: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) Class {
+    if (!std.mem.eql(u8, tool_name, "Bash") and !std.mem.eql(u8, tool_name, "Monitor")) return .none;
+    const command = bash_readonly.commandFromInput(scratch, args_json) orelse
+        return if (hasMarker(args_json)) .reads_secret else .none;
+    defer scratch.free(command);
+    return classify(scratch, command);
+}
+
+const Summary = struct {
+    attributes: bool = false,
+    reads: bool = false,
+    explicit_write: bool = false,
+    writes_file: bool = false,
+    interpreter: bool = false,
+    marker_text: bool = false,
+
+    fn class(self: Summary) Class {
+        if (self.explicit_write) return .writes_secret;
+        const reads = self.reads or (self.interpreter and self.marker_text);
+        if (reads) return if (self.writes_file) .writes_secret else .reads_secret;
+        if (self.attributes) return .attributes;
+        return .none;
+    }
+};
+
+fn classifyText(scratch: std.mem.Allocator, text: []const u8, summary: *Summary, depth: usize) error{OutOfMemory}!void {
+    if (depth > MAX_DEPTH) {
+        summary.reads = true;
+        return;
+    }
+    const segments = try bash_parser.splitCompound(scratch, text);
+    defer scratch.free(segments);
+    var body = false;
+    for (segments) |segment| {
+        try classifySubstitutions(scratch, segment, summary, depth);
+        const normalized = try normalize(scratch, segment);
+        defer scratch.free(normalized);
+        try classifySegment(scratch, segment, normalized, summary, &body);
+    }
+}
+
+fn classifySubstitutions(scratch: std.mem.Allocator, segment: []const u8, summary: *Summary, depth: usize) error{OutOfMemory}!void {
+    var i: usize = 0;
+    while (i < segment.len) {
+        if ((segment[i] == '$' or segment[i] == '<' or segment[i] == '>') and i + 1 < segment.len and segment[i + 1] == '(') {
+            var level: usize = 1;
+            var end = i + 2;
+            while (end < segment.len and level > 0) : (end += 1) {
+                if (segment[end] == '(') level += 1;
+                if (segment[end] == ')') level -= 1;
+            }
+            const body_end = if (level == 0) end - 1 else segment.len;
+            try classifyText(scratch, segment[i + 2 .. body_end], summary, depth + 1);
+            i = end;
+        } else if (segment[i] == '`') {
+            const close = std.mem.indexOfScalarPos(u8, segment, i + 1, '`') orelse segment.len;
+            try classifyText(scratch, segment[i + 1 .. close], summary, depth + 1);
+            i = close + 1;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn classifySegment(
+    scratch: std.mem.Allocator,
+    segment: []const u8,
+    normalized: []const u8,
+    summary: *Summary,
+    body: *bool,
+) error{OutOfMemory}!void {
+    const buffer = try scratch.alloc(u8, segment.len);
+    defer scratch.free(buffer);
+    var toks: std.ArrayList(Tok) = .empty;
+    defer toks.deinit(scratch);
+    var lexer = bash_readonly.Lexer{ .src = segment, .out = buffer, .lenient = true };
+    var heredoc = false;
+    if (try lexSegment(&lexer, scratch, &toks, summary)) |is_heredoc| {
+        heredoc = is_heredoc;
+    } else {
+        toks.clearRetainingCapacity();
+        const dynamic = std.mem.indexOfAny(u8, segment, "$`") != null;
+        var tokens = std.mem.tokenizeAny(u8, normalized, SEPARATORS);
+        while (tokens.next()) |token| try toks.append(scratch, .{ .value = token, .dynamic = dynamic });
+        if (writesFileRaw(segment)) summary.writes_file = true;
+        heredoc = rawHeredoc(segment);
+    }
+    if (heredoc) summary.writes_file = true;
+    for (toks.items) |tok| {
+        if (wordWritesFile(tok.value)) summary.writes_file = true;
+    }
+
+    if (programIndex(toks.items)) |index| {
+        const name = baseName(toks.items[index].value);
+        if (looksDynamic(toks.items[index].value)) {
+            if (hasMarker(normalized) or hasSecurityTool(toks.items)) summary.reads = true;
+        } else if (isSecurityTool(name)) {
+            summarizeTool(toks.items[index..], normalized, summary);
+        } else if (std.ascii.eqlIgnoreCase(name, "Get-StoredCredential")) {
+            summary.reads = true;
+        } else if (isModuleLoader(name) and hasTokenIgnoreCase(toks.items[index + 1 ..], "CredentialManager")) {
+            summary.reads = true;
+        } else if (isInterpreter(name)) {
+            summary.interpreter = true;
+            if (hasMarker(normalized)) summary.reads = true;
+            if (heredoc) body.* = true;
+            if (isEvaluator(name) and anyDynamic(toks.items[index + 1 ..])) summary.reads = true;
+            if (hasDynamicInlineScript(toks.items[index + 1 ..])) summary.reads = true;
+        }
+        if (isWriteProgram(name)) summary.writes_file = true;
+        if (!isSecurityTool(name) and hasMarker(normalized)) summary.marker_text = true;
+    }
+    if (body.* and hasMarker(normalized)) summary.reads = true;
+    if (hasMemberMarker(normalized)) summary.reads = true;
+}
+
+fn lexSegment(
+    lexer: *bash_readonly.Lexer,
+    scratch: std.mem.Allocator,
+    toks: *std.ArrayList(Tok),
+    summary: *Summary,
+) error{OutOfMemory}!?bool {
+    var heredoc = false;
+    while (true) {
+        const token = lexer.next() catch return null;
+        switch (token) {
+            .word => |word| try toks.append(scratch, .{ .value = word.value, .dynamic = !word.isLiteral() }),
+            .redirect => |redirect| {
+                if (redirect.writes) summary.writes_file = true;
+                if (redirect.heredoc) heredoc = true;
+            },
+            .separator => return null,
+            .end => return heredoc,
+        }
+    }
+}
+
+fn summarizeTool(tool: []const Tok, normalized: []const u8, summary: *Summary) void {
+    const name = baseName(tool[0].value);
+    const args = tool[1..];
+    if (std.ascii.eqlIgnoreCase(name, "cmdkey") or std.ascii.eqlIgnoreCase(name, "vaultcmd")) {
+        for (args) |tok| {
+            if (startsWithIgnoreCase(tok.value, "/list")) summary.attributes = true;
+        }
+        return;
+    }
+    if (anyDynamic(args)) {
+        summary.reads = true;
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(name, "security")) {
+        for (args, 0..) |tok, index| {
+            if (isSecuritySubcommand(tok.value)) {
+                securityInvocation(args[index..], summary);
+                return;
+            }
+        }
+    } else {
+        for (args) |tok| {
+            if (tok.value.len > 0 and tok.value[0] == '-') continue;
+            if (std.mem.eql(u8, tok.value, "lookup") or std.mem.eql(u8, tok.value, "search")) {
+                summary.reads = true;
+                return;
+            }
+            if (std.mem.eql(u8, tok.value, "store") or std.mem.eql(u8, tok.value, "clear") or std.mem.eql(u8, tok.value, "lock")) {
+                summary.attributes = true;
+                return;
+            }
+            break;
+        }
+    }
+    if (hasMarker(normalized)) summary.reads = true;
+}
+
+fn securityInvocation(args: []const Tok, summary: *Summary) void {
+    const sub = args[0].value;
+    const options = args[1..];
+    if (std.mem.eql(u8, sub, "find-generic-password") or std.mem.eql(u8, sub, "find-internet-password")) {
+        for (options) |tok| {
+            if (hasShortFlag(tok.value, "wg")) {
+                summary.reads = true;
+                return;
+            }
+        }
+        summary.attributes = true;
+    } else if (std.mem.eql(u8, sub, "list-keychains") or
+        std.mem.eql(u8, sub, "show-keychain-info") or
+        std.mem.eql(u8, sub, "default-keychain"))
+    {
+        summary.attributes = true;
+    } else if (std.mem.eql(u8, sub, "dump-keychain")) {
+        for (options) |tok| {
+            if (hasShortFlag(tok.value, "d")) {
+                summary.explicit_write = true;
+                return;
+            }
+        }
+        summary.attributes = true;
+    } else if (std.mem.eql(u8, sub, "export")) {
+        summary.explicit_write = true;
+    }
+}
+
+fn programIndex(toks: []const Tok) ?usize {
+    var skip_value = false;
+    for (toks, 0..) |tok, index| {
+        const value = tok.value;
+        if (skip_value) {
+            skip_value = false;
+            continue;
+        }
+        if (value.len == 0 or isAssignment(value) or isKeyword(value) or value[0] == '-' or std.ascii.isDigit(value[0])) {
+            if (value.len > 0 and value[0] == '-' and isWrapperValueOption(value)) skip_value = true;
+            continue;
+        }
+        if (isWrapper(baseName(value))) continue;
+        return index;
+    }
+    return null;
+}
+
+fn isKeyword(value: []const u8) bool {
+    for (KEYWORDS) |keyword| {
+        if (std.mem.eql(u8, value, keyword)) return true;
+    }
+    return false;
+}
+
+fn hasDynamicInlineScript(toks: []const Tok) bool {
+    for (toks, 0..) |tok, index| {
+        if (!isInlineScriptFlag(tok.value)) continue;
+        if (index + 1 < toks.len and toks[index + 1].dynamic) return true;
+    }
+    return false;
+}
+
+fn isInlineScriptFlag(value: []const u8) bool {
+    return std.mem.eql(u8, value, "-c") or std.mem.eql(u8, value, "-e") or
+        std.ascii.eqlIgnoreCase(value, "-Command");
+}
+
+fn isEvaluator(name: []const u8) bool {
+    for (EVALUATORS) |evaluator| {
+        if (std.mem.eql(u8, name, evaluator)) return true;
+    }
+    return false;
+}
+
+fn isWriteProgram(name: []const u8) bool {
+    for (WRITE_PROGRAMS) |program| {
+        if (std.ascii.eqlIgnoreCase(name, program)) return true;
+    }
+    return false;
+}
+
+fn looksDynamic(value: []const u8) bool {
+    return std.mem.indexOfAny(u8, value, "$`") != null;
+}
+
+fn hasSecurityTool(toks: []const Tok) bool {
+    for (toks) |tok| {
+        if (isSecurityTool(baseName(tok.value))) return true;
+    }
+    return false;
+}
+
+fn isWrapperValueOption(value: []const u8) bool {
+    for (WRAPPER_VALUE_OPTIONS) |option| {
+        if (std.mem.eql(u8, value, option)) return true;
+    }
+    return false;
+}
+
+fn isAssignment(value: []const u8) bool {
+    if (value.len == 0 or !(std.ascii.isAlphabetic(value[0]) or value[0] == '_')) return false;
+    for (value) |byte| {
+        if (byte == '=') return true;
+        if (byte == '/' or byte == ' ') return false;
+    }
+    return false;
+}
+
+fn isWrapper(name: []const u8) bool {
+    for (WRAPPERS) |wrapper| {
+        if (std.ascii.eqlIgnoreCase(name, wrapper)) return true;
+    }
+    return false;
+}
+
+fn isInterpreter(name: []const u8) bool {
+    for (INTERPRETERS) |interpreter| {
+        if (std.ascii.eqlIgnoreCase(name, interpreter)) return true;
+    }
+    return false;
+}
+
+fn isSecurityTool(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "security") or
+        std.ascii.eqlIgnoreCase(name, "secret-tool") or
+        std.ascii.eqlIgnoreCase(name, "cmdkey") or
+        std.ascii.eqlIgnoreCase(name, "vaultcmd");
+}
+
+fn isSecuritySubcommand(value: []const u8) bool {
+    for (SECURITY_SUBCOMMANDS) |sub| {
+        if (std.mem.eql(u8, value, sub)) return true;
+    }
+    return false;
+}
+
+fn isModuleLoader(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "Import-Module") or std.ascii.eqlIgnoreCase(name, "ipmo");
+}
+
+fn anyDynamic(toks: []const Tok) bool {
+    for (toks) |tok| {
+        if (tok.dynamic) return true;
+    }
+    return false;
+}
+
+fn hasShortFlag(value: []const u8, letters: []const u8) bool {
+    if (value.len < 2 or value[0] != '-' or value[1] == '-') return false;
+    for (value[1..]) |byte| {
+        if (std.mem.indexOfScalar(u8, letters, byte) != null) return true;
+    }
+    return false;
+}
+
+fn wordWritesFile(value: []const u8) bool {
+    if (std.mem.eql(u8, baseName(value), "tee")) return true;
+    if (std.mem.eql(u8, value, "--output") or std.mem.startsWith(u8, value, "--output=")) return true;
+    if (std.mem.startsWith(u8, value, "of=")) return true;
+    if (std.ascii.eqlIgnoreCase(value, "Export-Clixml") or std.ascii.eqlIgnoreCase(value, "Out-File")) return true;
+    if (value.len >= 2 and value[0] == '-' and value[1] != '-') {
+        return std.mem.indexOfAny(u8, value[1..], "oO") != null;
+    }
+    return false;
+}
+
+fn writesFileRaw(segment: []const u8) bool {
+    var i: usize = 0;
+    while (i < segment.len) : (i += 1) {
+        if (segment[i] != '>') continue;
+        var j = i + 1;
+        if (j < segment.len and segment[j] == '>') j += 1;
+        if (j < segment.len and segment[j] == '|') j += 1;
+        if (j < segment.len and segment[j] == '&') {
+            j += 1;
+            if (j < segment.len and (segment[j] == '-' or std.ascii.isDigit(segment[j]))) continue;
+            return true;
+        }
+        while (j < segment.len and (segment[j] == ' ' or segment[j] == '\t')) j += 1;
+        if (!std.mem.startsWith(u8, segment[j..], "/dev/null")) return true;
+    }
+    return false;
+}
+
+fn rawHeredoc(segment: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < segment.len) : (i += 1) {
+        if (segment[i] == '<' and segment[i + 1] == '<') {
+            if (i + 2 < segment.len and segment[i + 2] == '<') {
+                i += 2;
+                continue;
+            }
+            return true;
         }
     }
     return false;
 }
 
-fn expectMentions(expected: bool, command: []const u8) !void {
-    std.testing.expectEqual(expected, mentions(std.testing.allocator, command)) catch |err| {
+fn hasMarker(text: []const u8) bool {
+    for (MARKERS) |marker| {
+        if (std.ascii.indexOfIgnoreCase(text, marker) != null) return true;
+    }
+    return false;
+}
+
+fn hasMemberMarker(text: []const u8) bool {
+    return std.ascii.indexOfIgnoreCase(text, ".RetrievePassword") != null or
+        std.ascii.indexOfIgnoreCase(text, ".GetNetworkCredential") != null or
+        std.ascii.indexOfIgnoreCase(text, "PasswordVault") != null;
+}
+
+fn hasTokenIgnoreCase(toks: []const Tok, word: []const u8) bool {
+    for (toks) |tok| {
+        if (std.ascii.eqlIgnoreCase(tok.value, word)) return true;
+    }
+    return false;
+}
+
+fn normalize(scratch: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    var len: usize = 0;
+    for (text) |byte| switch (byte) {
+        '\'', '"', '\\' => {},
+        else => len += 1,
+    };
+    const out = try scratch.alloc(u8, len);
+    var index: usize = 0;
+    for (text) |byte| switch (byte) {
+        '\'', '"', '\\' => {},
+        else => {
+            out[index] = byte;
+            index += 1;
+        },
+    };
+    return out;
+}
+
+fn baseName(path: []const u8) []const u8 {
+    const slash = std.mem.lastIndexOfAny(u8, path, "/\\") orelse return path;
+    return path[slash + 1 ..];
+}
+
+fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
+}
+
+fn expectClass(expected: Class, command: []const u8) !void {
+    std.testing.expectEqual(expected, classify(std.testing.allocator, command)) catch |err| {
         std.debug.print("command: {s}\n", .{command});
         return err;
     };
 }
 
-test "commands that reach the macOS keychain or the Secret Service are recognized" {
-    try expectMentions(true, "security find-generic-password -s \"Metacode MCP Credentials\" -w");
-    try expectMentions(true, "security find-internet-password -s github.com -g");
-    try expectMentions(true, "security dump-keychain -d login.keychain");
-    try expectMentions(true, "/usr/bin/security export -k login.keychain -t identities -f pkcs12 -o id.p12");
-    try expectMentions(true, "secret-tool lookup service suno");
-    try expectMentions(true,
+test "macOS security: attribute lookups and keychain listings are attributes" {
+    try expectClass(.attributes, "security find-generic-password -s \"Metacode MCP Credentials\"");
+    try expectClass(.attributes, "security find-internet-password -s github.com");
+    try expectClass(.attributes, "security list-keychains");
+    try expectClass(.attributes, "security show-keychain-info login.keychain");
+    try expectClass(.attributes, "security default-keychain");
+    try expectClass(.attributes, "security dump-keychain login.keychain");
+}
+
+test "macOS security: asking for the password itself reads a secret, also when the flags are combined" {
+    try expectClass(.reads_secret, "security find-generic-password -s \"Metacode MCP Credentials\" -w");
+    try expectClass(.reads_secret, "security find-internet-password -s github.com -g");
+    try expectClass(.reads_secret, "security find-generic-password -gs example");
+    try expectClass(.reads_secret, "security find-generic-password -s example -wa login");
+}
+
+test "macOS security: dump-keychain -d and export write secrets out" {
+    try expectClass(.writes_secret, "security dump-keychain -d login.keychain");
+    try expectClass(.writes_secret, "/usr/bin/security export -k login.keychain -t identities -f pkcs12 -o id.p12");
+}
+
+test "macOS SECURITY in uppercase is classified the same as security" {
+    try std.testing.expect(isSecurityTool("SECURITY"));
+    try expectClass(.attributes, "SECURITY find-generic-password -s \"Metacode MCP Credentials\"");
+    try expectClass(.attributes, "SECURITY list-keychains");
+    try expectClass(.reads_secret, "SECURITY find-generic-password -s \"Metacode MCP Credentials\" -w");
+    try expectClass(.writes_secret, "SECURITY dump-keychain -d login.keychain");
+}
+
+test "macOS /usr/bin/SECURITY in uppercase is classified the same as /usr/bin/security" {
+    try expectClass(.writes_secret, "/usr/bin/SECURITY export -k login.keychain -t identities -f pkcs12 -o id.p12");
+    try expectClass(.attributes, "/usr/bin/SECURITY list-keychains");
+    try expectClass(.reads_secret, "/usr/bin/SECURITY find-generic-password -s \"Metacode MCP Credentials\" -w");
+}
+
+test "a global security option before the subcommand does not hide the subcommand" {
+    try expectClass(.reads_secret, "security -q find-generic-password -s x -w");
+    try expectClass(.writes_secret, "security -q export -k login.keychain -o x.p12");
+    try expectClass(.attributes, "security -v find-generic-password -s x");
+    try expectClass(.reads_secret, "sudo -u root security find-generic-password -s x -w");
+}
+
+test "Linux secret-tool: lookup and search read secrets, store clear and lock are attributes" {
+    try expectClass(.reads_secret, "secret-tool lookup service suno");
+    try expectClass(.reads_secret, "secret-tool search --all service suno");
+    try expectClass(.attributes, "secret-tool store --label=suno service suno");
+    try expectClass(.attributes, "secret-tool clear service suno");
+    try expectClass(.attributes, "secret-tool lock");
+}
+
+test "Windows: credential listings are attributes, and reading a stored password is a read" {
+    try expectClass(.attributes, "cmdkey /list");
+    try expectClass(.attributes, "vaultcmd /listcreds:\"Windows Credentials\" /all");
+    try expectClass(.reads_secret, "Get-StoredCredential -Target suno -AsPlainText");
+    try expectClass(.reads_secret, "Import-Module CredentialManager; Get-StoredCredential -Target suno");
+    try expectClass(.reads_secret, "$v = New-Object Windows.Security.Credentials.PasswordVault; $v.Retrieve('suno', 'me').RetrievePassword()");
+    try expectClass(.reads_secret, "(Get-StoredCredential -Target suno).GetNetworkCredential().Password");
+}
+
+test "a credential written to a file, or piped to a file writer, is a write of the secret" {
+    try expectClass(.writes_secret, "security find-generic-password -s \"Metacode MCP Credentials\" -w > pw.txt");
+    try expectClass(.writes_secret, "security find-generic-password -s example -w >> pw.txt");
+    try expectClass(.writes_secret, "security find-generic-password -s example -w 2> err.txt");
+    try expectClass(.writes_secret, "security find-generic-password -s example -w | tee f");
+    try expectClass(.writes_secret, "security find-generic-password -s example -w | /usr/bin/tee pw.txt");
+    try expectClass(.writes_secret, "security find-generic-password -s example -w &> all.txt");
+    try expectClass(.writes_secret, "security find-generic-password -s example -w | Out-File pw.txt");
+    try expectClass(.writes_secret, "Get-StoredCredential -Target suno | Export-Clixml cred.xml");
+    try expectClass(.writes_secret, "security find-generic-password -s example -w | dd of=pw.bin");
+    try expectClass(.writes_secret, "security find-generic-password -s example -w | curl -o out.txt http://h");
+    try expectClass(.writes_secret, "security find-generic-password -s example -w | curl -oout.txt http://h");
+    try expectClass(.writes_secret, "security find-generic-password -s example -w | curl --output=out.txt http://h");
+    try expectClass(.writes_secret, "security find-generic-password -s example -w --output=out.txt");
+}
+
+test "a heredoc script that reads a credential is a write of the secret" {
+    try expectClass(.writes_secret,
         \\python3 << 'EOF'
         \\import subprocess
         \\subprocess.run(['security','find-generic-password','-a','suno','-w'])
@@ -69,28 +561,86 @@ test "commands that reach the macOS keychain or the Secret Service are recognize
     );
 }
 
-test "quoting, escaping and expansion that the shell resolves into such a command are recognized" {
-    try expectMentions(true, "security find-generic-pass'word' -s example -w");
-    try expectMentions(true, "security find-generic-\"pass\"word -w");
-    try expectMentions(true, "security find\\-internet-password -g");
-    try expectMentions(true, "secret-''tool lookup service suno");
-    try expectMentions(true, "security $(printf 'find-generic-%s' password) -w");
-    try expectMentions(true, "s=find-generic-pass; security ${s}word -w");
-    try expectMentions(true, "security $'\\x66ind-generic-password' -w");
-    try expectMentions(true, "security `cat subcommand.txt` -w");
+test "a write that reads no secret, or sends the output to /dev/null, does not raise the class" {
+    try expectClass(.attributes, "security list-keychains > keys.txt");
+    try expectClass(.none, "echo ok > out.txt");
+    try expectClass(.reads_secret, "security find-generic-password -s example -w > /dev/null 2>&1");
+    try expectClass(.reads_secret, "security find-generic-password -s example -w 2>&1");
+    try expectClass(.reads_secret, "security find-generic-password -s example -w >/dev/null");
 }
 
-test "ordinary commands, and security subcommands that hold no secrets, are not" {
-    try expectMentions(false, "ls -la ~/.metacodes");
-    try expectMentions(false, "security list-keychains");
-    try expectMentions(false, "security verify-cert -c cert.pem");
-    try expectMentions(false, "git log --grep password");
-    try expectMentions(false, "git commit -m 'security fix for $PATH handling'");
-    try expectMentions(false, "npm audit --audit-level=high security");
+test "a here-string feeding a read is a read, not a heredoc write" {
+    try expectClass(.reads_secret, "gh auth login --with-token <<< \"$(security find-generic-password -s X -w)\"");
+    try expectClass(.writes_secret, "gh auth login --with-token <<< \"$(security find-generic-password -s X -w)\" > login.log");
+}
+
+test "quoting, escaping and expansion that the shell resolves into such a command are reads" {
+    try expectClass(.reads_secret, "security find-generic-pass'word' -s example -w");
+    try expectClass(.reads_secret, "security find-generic-\"pass\"word -w");
+    try expectClass(.reads_secret, "security find\\-internet-password -g");
+    try expectClass(.reads_secret, "secret-''tool lookup service suno");
+    try expectClass(.reads_secret, "security $(printf 'find-generic-%s' password) -w");
+    try expectClass(.reads_secret, "s=find-generic-pass; security ${s}word -w");
+    try expectClass(.reads_secret, "security $'\\x66ind-generic-password' -w");
+    try expectClass(.reads_secret, "security `cat subcommand.txt` -w");
+    try expectClass(.reads_secret, "security $'\\x66ind-generic-password' -s X");
+    try expectClass(.reads_secret, "secret-tool $'\\x6cookup' service suno");
+}
+
+test "a subcommand or an argument taken from a variable is at least a read" {
+    try expectClass(.reads_secret, "security $SUBCOMMAND -s example");
+    try expectClass(.reads_secret, "security find-generic-password -s $SERVICE");
+    try expectClass(.reads_secret, "secret-tool lookup service $SERVICE");
+}
+
+test "a read that is reached through a substitution or a wrapper is still classified" {
+    try expectClass(.reads_secret, "timeout 10 security find-generic-password -s example -w");
+    try expectClass(.attributes, "sudo security find-generic-password -s example");
+    try expectClass(.reads_secret, "echo $(security find-generic-password -s example -w)");
+}
+
+test "a command whose program is not a credential tool is judged on its program, not on its text" {
+    try expectClass(.none, "ls -la ~/.metacodes");
+    try expectClass(.none, "git diff $(git merge-base main HEAD) -- packages/coding/src/tools/security.zig");
+    try expectClass(.none, "security verify-cert -c cert.pem");
+    try expectClass(.none, "git log --grep password");
+    try expectClass(.none, "git commit -m 'security fix for $PATH handling'");
+    try expectClass(.none, "npm audit --audit-level=high security");
+    try expectClass(.none, "rg RetrievePassword packages");
+    try expectClass(.none, "echo security export");
+    try expectClass(.none, "echo security find-generic-password -w");
+    try expectClass(.none, "grep -r find-generic-password docs");
 }
 
 test "a command that cannot be normalized for want of memory is treated as a credential read" {
     var buffer: [4]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-    try std.testing.expect(mentions(fixed.allocator(), "ls -la /tmp"));
+    try std.testing.expectEqual(Class.reads_secret, classify(fixed.allocator(), "ls -la /tmp"));
+}
+
+test "keywords, groups, dynamic programs and evaluators do not hide a credential read" {
+    try expectClass(.reads_secret, "{ security find-generic-password -s x -w; }");
+    try expectClass(.reads_secret, "if security find-generic-password -s x -w; then echo ok; fi");
+    try expectClass(.reads_secret, "for i in 1; do security find-generic-password -s x -w; done");
+    try expectClass(.reads_secret, "(security find-generic-password -s x -w)");
+    try expectClass(.reads_secret, "$(which security) find-generic-password -s x -w");
+    try expectClass(.reads_secret, "cat <(security find-generic-password -s x -w)");
+    try expectClass(.reads_secret, "eval \"$CMD\"");
+    try expectClass(.reads_secret, "bash -c \"$SCRIPT\"");
+    try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | sh");
+    try expectClass(.reads_secret, "osascript -e 'do shell script \"security find-generic-password -w\"'");
+    try expectClass(.reads_secret, "$cred = Get-StoredCredential -Target suno");
+}
+
+test "a copy or a PowerShell writer of a read's output is a write of the secret" {
+    try expectClass(.writes_secret, "security find-generic-password -s x -w | cp /dev/stdin pw.txt");
+    try expectClass(.writes_secret, "Get-StoredCredential -Target suno | Set-Content pw.txt");
+    try expectClass(.writes_secret, "Get-StoredCredential -Target suno | Tee-Object -FilePath pw.txt");
+}
+
+test "an ordinary interpreter or evaluator without a credential marker stays out of the classes" {
+    try expectClass(.none, "bash scripts/build.sh");
+    try expectClass(.none, "python3 -c \"print(1)\"");
+    try expectClass(.attributes, "security find-generic-password -s x; bash build.sh");
+    try expectClass(.none, "$EDITOR notes.txt");
 }

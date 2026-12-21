@@ -7,6 +7,8 @@ import fnmatch
 import hashlib
 import math
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,8 +58,8 @@ RUNTIME_ENV_ALLOWLIST = frozenset(
         "METACODES_MAX_TURNS",
         "METACODES_KG_BIN",
         "METACODES_KG_TRANSPORT",
-        "METACODES_FORMAL_KERNEL_PATH",
-        "METACODES_FORMAL_KERNEL_SHA256",
+        "METACODES_LEAN_KERNEL_PATH",
+        "METACODES_LEAN_KERNEL_SHA256",
         "METACODES_PLUGIN_RUNTIME_BINARY",
     }
 )
@@ -844,12 +846,8 @@ def _run_once(
     binary derives the domain from the workspace's git root, which is a new
     run directory every invocation.
     """
+    require_single_segment_scenarios(repo_root, scenario_glob)
     runs_dir = repo_root / "tests/e2e/runs"
-    before = (
-        {path.resolve() for path in runs_dir.iterdir() if path.is_dir()}
-        if runs_dir.exists()
-        else set()
-    )
     if runtime_env is not None:
         unknown = sorted(set(runtime_env) - RUNTIME_ENV_ALLOWLIST)
         if unknown:
@@ -939,21 +937,34 @@ def _run_once(
             credential_write_fd = -1
             env["E2E_API_KEY_FD"] = str(credential_read_fd)
             subprocess_options["pass_fds"] = (credential_read_fd,)
-        with interpreter_shim(env) as child_env:
-            completed = subprocess.run(
-                [str(repo_root / "tests/e2e/run_e2e.sh"), scenario_glob],
-                cwd=repo_root,
-                env=child_env,
-                check=False,
-                **subprocess_options,
+        with tempfile.TemporaryDirectory(prefix="metacodes-e2e-runs-") as staging:
+            staging_dir = Path(staging)
+            env["E2E_RUNS_DIR"] = str(staging_dir)
+            with interpreter_shim(env) as child_env:
+                completed = subprocess.run(
+                    [str(repo_root / "tests/e2e/run_e2e.sh"), scenario_glob],
+                    cwd=repo_root,
+                    env=child_env,
+                    check=False,
+                    **subprocess_options,
+                )
+            created = sorted(
+                path.resolve() for path in staging_dir.iterdir() if path.is_dir()
             )
+            if len(created) == 1:
+                runs_dir.mkdir(parents=True, exist_ok=True)
+                destination = runs_dir / created[0].name
+                if destination.exists():
+                    raise ValidationError(
+                        f"{variant} trial {trial}: run directory already exists: {destination}"
+                    )
+                shutil.move(str(created[0]), str(destination))
+                created = [destination.resolve()]
     finally:
         if credential_write_fd >= 0:
             os.close(credential_write_fd)
         if credential_read_fd >= 0:
             os.close(credential_read_fd)
-    after = {path.resolve() for path in runs_dir.iterdir() if path.is_dir()}
-    created = sorted(after - before)
     # run_e2e.sh uses exit 2 specifically for deterministic EXPECT_HARD
     # failures.  That is a valid scored rollout (outcome=fail), not an
     # infrastructure failure.  The adapter still marks a timed-out/crashed
@@ -970,6 +981,45 @@ def _run_once(
             f"{variant} trial {trial}: expected one new run directory, found {created}"
         )
     return created[0]
+
+
+MULTI_SEGMENT_REFUSAL = (
+    "multi-segment scenarios need -p --session to resume and a cross-process "
+    "eval channel; not yet supported"
+)
+EMPTY_SCENARIO_REFUSAL = "scenario has no prompt"
+SCENARIO_SEGMENT_SEPARATOR = re.compile(r"---[ \t\r\v\f]*")
+
+
+def scenario_segment_count(path: Path) -> int:
+    count = 0
+    segment = ""
+    for line in path.read_text(encoding="utf-8").split("\n"):
+        if SCENARIO_SEGMENT_SEPARATOR.fullmatch(line):
+            count += segment != ""
+            segment = ""
+        else:
+            segment = line if segment == "" else f"{segment} {line}"
+    return count + (segment != "")
+
+
+def require_single_segment_scenarios(repo_root: Path, selector: str) -> None:
+    scenarios = repo_root / "tests/e2e/scenarios"
+    counts = {
+        path.stem: scenario_segment_count(path)
+        for pattern in selector.split(",")
+        for path in scenarios.glob(f"{pattern}.txt")
+    }
+    refusals = [
+        f"{', '.join(names)}: {reason}"
+        for names, reason in (
+            (sorted(name for name, count in counts.items() if count == 0), EMPTY_SCENARIO_REFUSAL),
+            (sorted(name for name, count in counts.items() if count > 1), MULTI_SEGMENT_REFUSAL),
+        )
+        if names
+    ]
+    if refusals:
+        raise ValidationError("; ".join(refusals))
 
 
 def _require_sha256(path: Path, expected: str, label: str) -> None:
@@ -1154,6 +1204,7 @@ def run_paired(
     }
     if not expected_tasks:
         raise ValidationError(f"scenario glob matches no scored suite tasks: {scenario_glob}")
+    require_single_segment_scenarios(repo_root, scenario_selector(list(expected_tasks)))
     revisions = {
         "baseline": baseline_revision.strip(),
         "candidate": candidate_revision.strip(),
@@ -1333,6 +1384,9 @@ def run_multi_arm(
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Execute a resumable three-arm experiment from its frozen contract."""
     validate_experiment(experiment, repo_root, suite)
+    require_single_segment_scenarios(
+        repo_root, scenario_selector([task["id"] for task in suite["tasks"]])
+    )
     if not allow_paid_rollouts:
         raise ValidationError("multi-arm execution requires explicit --allow-paid-rollouts")
     if not experiment["budget"]["paid_rollouts_enabled"]:
@@ -1399,7 +1453,6 @@ def run_multi_arm(
     stage_prior_tokens = budget_used_tokens
     aggregate_prior_cost_usd = budget_used_cost_usd + receipt_cost_usd
     aggregate_prior_tokens = budget_used_tokens + receipt_tokens
-    expected_tasks = {task["id"]: task for task in suite["tasks"]}
     config_ids = arm_config_ids(
         experiment,
         suite,
@@ -1407,7 +1460,6 @@ def run_multi_arm(
         tinykg_identity["sha256"],
         formal_identity["artifact_fingerprint"],
     )
-    budget = experiment["budget"]
     if budget_journal_path is None:
         raise ValidationError("multi-arm execution requires explicit --budget-journal")
     if auth_file is None:

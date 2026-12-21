@@ -152,7 +152,7 @@ const Provenance = struct {
 /// The fields of a Lean kernel sidecar the manifest repeats.
 const KernelProvenance = struct {
     binary_sha256: []const u8,
-    checker_version: []const u8,
+    schema_version: []const u8,
 };
 
 const kernel_license = "MIT AND Apache-2.0 AND (LGPL-3.0-or-later OR GPL-2.0-or-later)";
@@ -227,12 +227,13 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}: warning: {s} is missing (pre channel)\n", .{ TOOL_NAME, license_rel });
     }
 
-    const has_tui = fileExists(init.io, try std.fs.path.join(allocator, &.{ prefix, contract.tuiBinaryPath(os) }));
+    const has_tui_bin = fileExists(init.io, try std.fs.path.join(allocator, &.{ prefix, contract.tuiBinaryPath(os) }));
+    const has_tui_notices = fileExists(init.io, try std.fs.path.join(allocator, &.{ prefix, contract.tui_notices_path }));
+    const tui_layout = try classifyTui(release.channel, has_tui_bin, has_tui_notices, contract.tuiBinaryPath(os));
 
-    // Exactly the reader's whitelist (release/manifest_contract.zig).
     var expected_buffer: [contract.MAX_EXPECTED_FILES][]const u8 = undefined;
     var expected_storage: [5][contract.MAX_COMPONENT_PATH]u8 = undefined;
-    const expected_paths = contract.expectedFiles(os, changelog_rel, has_license, has_tui, &expected_buffer, &expected_storage);
+    const expected_paths = contract.expectedFiles(os, changelog_rel, has_license, tui_layout, &expected_buffer, &expected_storage);
     var relative_paths: std.ArrayList([]const u8) = .empty;
     for (expected_paths) |path| try relative_paths.append(allocator, try allocator.dupe(u8, path));
 
@@ -321,22 +322,11 @@ pub fn main(init: std.process.Init) !void {
             .name = contract.kernels[0].name,
             .path = kernel_rels[0],
             .sha256 = digestOf(files, kernel_rels[0]) orelse unreachable,
-            .version = kernel_provenances[0].checker_version,
+            .version = kernel_provenances[0].schema_version,
             .license = kernel_license,
             .license_path = "share/licenses/THIRD_PARTY_NOTICES.md",
             .provenance_path = kernel_provenance_rels[0],
-            .purpose = "Lean task-audit / memory-migration / artifact-verification checker",
-        },
-        .{
-            .role = "runtime_asset",
-            .name = contract.kernels[1].name,
-            .path = kernel_rels[1],
-            .sha256 = digestOf(files, kernel_rels[1]) orelse unreachable,
-            .version = kernel_provenances[1].checker_version,
-            .license = kernel_license,
-            .license_path = "share/licenses/THIRD_PARTY_NOTICES.md",
-            .provenance_path = kernel_provenance_rels[1],
-            .purpose = "Lean project-rule gate",
+            .purpose = "Lean formal and project-harness governance kernel",
         },
     };
     const components: []const Component = if (contract.shipsBusybox(os)) blk: {
@@ -388,8 +378,7 @@ pub fn main(init: std.process.Init) !void {
             .degraded_without = &.{
                 .{ .component = "tinykg", .effect = "KG memory/task degrade; agent loop unaffected" },
                 .{ .component = "tinykgd", .effect = "no shared KG service; sessions use the exclusive TinyKG CLI store" },
-                .{ .component = "formal_kernel", .effect = "formal task audit and governed memory migration fail closed" },
-                .{ .component = "project_kernel", .effect = "promoted project rules fail closed before dispatch" },
+                .{ .component = "lean_kernel", .effect = "formal task audit, governed memory migration, and promoted project rules fail closed" },
             },
         },
         .files = files,
@@ -472,10 +461,49 @@ fn usage() error{InvalidArguments} {
     return error.InvalidArguments;
 }
 
+fn classifyTui(channel: Channel, has_tui_bin: bool, has_tui_notices: bool, tui_rel: []const u8) error{ StableReleaseRequiresTui, TuiNoticesMissing }!contract.TuiLayout {
+    if (has_tui_bin and !has_tui_notices) {
+        std.debug.print("{s}: {s} is missing for {s}\n", .{ TOOL_NAME, contract.tui_notices_path, tui_rel });
+        return error.TuiNoticesMissing;
+    }
+    if (has_tui_bin) return .separate;
+    if (has_tui_notices) return .embedded;
+    if (channel == .stable) {
+        std.debug.print("{s}: {s} is missing; a stable release ships the terminal interface and its notices\n", .{ TOOL_NAME, contract.tui_notices_path });
+        return error.StableReleaseRequiresTui;
+    }
+    return .none;
+}
+
+fn checkTui(channel: Channel, has_tui: bool, tui_rel: []const u8) error{StableReleaseRequiresTui}!void {
+    _ = classifyTui(channel, has_tui, has_tui, tui_rel) catch |err| switch (err) {
+        error.StableReleaseRequiresTui => return error.StableReleaseRequiresTui,
+        error.TuiNoticesMissing => unreachable,
+    };
+}
+
 fn parseBool(value: []const u8) ?bool {
     if (std.mem.eql(u8, value, "true")) return true;
     if (std.mem.eql(u8, value, "false")) return false;
     return null;
+}
+
+test "parseBool accepts only true and false" {
+    try std.testing.expectEqual(@as(?bool, true), parseBool("true"));
+    try std.testing.expectEqual(@as(?bool, false), parseBool("false"));
+    try std.testing.expectEqual(@as(?bool, null), parseBool("yes"));
+    try std.testing.expectEqual(@as(?bool, null), parseBool(""));
+}
+
+test "a stable release refuses a unit without metacodes-tui, and a pre-release takes one" {
+    try std.testing.expectError(error.StableReleaseRequiresTui, checkTui(.stable, false, "bin/metacodes-tui"));
+    try checkTui(.stable, true, "bin/metacodes-tui");
+    try checkTui(.pre, false, "bin/metacodes-tui");
+    try checkTui(.pre, true, "bin/metacodes-tui");
+    try std.testing.expectEqual(contract.TuiLayout.embedded, try classifyTui(.stable, false, true, "bin/metacodes-tui"));
+    try std.testing.expectEqual(contract.TuiLayout.separate, try classifyTui(.stable, true, true, "bin/metacodes-tui"));
+    try std.testing.expectEqual(contract.TuiLayout.none, try classifyTui(.pre, false, false, "bin/metacodes-tui"));
+    try std.testing.expectError(error.TuiNoticesMissing, classifyTui(.pre, true, false, "bin/metacodes-tui"));
 }
 
 test "the TinyKG requirement names the minor series" {

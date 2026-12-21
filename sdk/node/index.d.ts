@@ -10,7 +10,13 @@ export const DEFAULT_TOOLS: readonly string[];
 export type AgentEvent = Record<string, unknown> & {
   teamwork_snapshot?: TeamworkSnapshot;
   teamwork_event?: { change: TeamworkChange; snapshot: TeamworkSnapshot };
+  request_overrides_unsent?: RequestOverridesUnsent;
 };
+export interface RequestOverridesUnsent {
+  fields: Array<'temperature' | 'top_p' | 'prompt_cache_key' | 'parallel_tool_calls' | 'response_format'>;
+  protocol: 'anthropic_messages' | 'openai_chat' | 'openai_responses' | 'gemini_generate_content' | 'bedrock_converse';
+  message: string;
+}
 export interface TeamworkSnapshot {
   run_id: string;
   goal: string;
@@ -27,23 +33,31 @@ export type TeamworkChange =
   | { kind: 'phase'; from: string; to: string };
 export type InputPart = { kind: 'text'; text: string } | { kind: 'image'; mediaType: string; data: string };
 
+export interface ToolCallContext {
+  sessionId: string;
+  runId: number;
+  jobId: string | null;
+}
+
 export interface Tool<Args = Record<string, unknown>> {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  handler: (args: Args) => unknown | Promise<unknown>;
+  handler: (args: Args, context: ToolCallContext) => unknown | Promise<unknown>;
 }
 
 export function tool<Args = Record<string, unknown>>(spec: {
   name: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
-  handler: (args: Args) => unknown | Promise<unknown>;
+  handler: (args: Args, context: ToolCallContext) => unknown | Promise<unknown>;
 }): Tool<Args>;
 
 export class UiRequest {
   readonly kind: 'permission' | 'ask_question';
   readonly data: Record<string, any>;
+  readonly reason: string | undefined;
+  readonly toolServer: string | undefined;
   allowOnce(): object;
   allowSession(): object;
   denyOnce(): object;
@@ -108,6 +122,13 @@ export interface ModelCapability {
   maxTokens?: number;
 }
 
+export interface WebSearchBackend {
+  baseUrl: string;
+  model?: string;
+  apiKey?: string;
+  authScheme?: string;
+}
+
 export interface SessionOptions {
   provider?: 'anthropic' | 'openai' | 'gemini' | 'bedrock';
   apiKey?: string;
@@ -120,6 +141,7 @@ export interface SessionOptions {
   persistTranscript?: boolean;
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
+  backgroundHostTools?: boolean;
   hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;
   tools?: string[];
   permissionMode?: 'default' | 'acceptEdits' | 'accept_edits' | 'accept-edits' | 'auto' | 'dontAsk' | 'dont_ask' | 'dont-ask' | 'bypassPermissions' | 'bypass_permissions' | 'bypass-permissions' | 'prompt' | 'bypass' | 'full_access' | 'full-access';
@@ -129,6 +151,7 @@ export interface SessionOptions {
   ask?: string[];
   deny?: string[];
   modelCapabilities?: readonly ModelCapability[];
+  webSearch?: WebSearchBackend;
   onEvent?: (event: AgentEvent) => void;
   onUiRequest?: (request: UiRequest) => object | null | undefined | Promise<object | null | undefined>;
 }

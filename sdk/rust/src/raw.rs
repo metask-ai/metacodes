@@ -2,11 +2,12 @@
 
 pub const METASK_AGENTCORE_CALLBACK_FLAG_DIAGNOSTIC_EVENTS: u64 = 1;
 pub const METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS: u64 = 2;
-pub const METASK_AGENTCORE_CALLBACK_FLAGS_ALL: u64 = 3;
+pub const METASK_AGENTCORE_CALLBACK_FLAG_BACKGROUND_HOST_TOOLS: u64 = 4;
+pub const METASK_AGENTCORE_CALLBACK_FLAGS_ALL: u64 = 7;
 
 pub const METASK_AGENTCORE_ABI_V1: u32 = 1;
 pub const METASK_AGENTCORE_ABI_V1_EXTENSIONS: u32 = 65537;
-pub const METASK_AGENTCORE_ABI_REVISION: u32 = 35;
+pub const METASK_AGENTCORE_ABI_REVISION: u32 = 36;
 pub const METASK_AGENTCORE_STATUS_OK: u32 = 0;
 pub const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT: u32 = 1;
 pub const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY: u32 = 2;
@@ -103,6 +104,7 @@ pub const METASK_AGENTCORE_MAX_HOST_STREAM_ARTIFACT_BYTES_V1: u32 = 134217728;
 pub const METASK_AGENTCORE_MAX_MCP_TOOL_RESPONSE_BYTES_V1: u32 = 135266304;
 pub const METASK_AGENTCORE_MAX_TOOL_ERROR_PAYLOAD_BYTES_V1: u32 = 1048576;
 pub const METASK_AGENTCORE_MAX_SESSION_ID_BYTES_V1: u32 = 64;
+pub const METASK_AGENTCORE_MAX_JOB_ID_BYTES_V1: u32 = 32;
 pub const METASK_AGENTCORE_MAX_METADATA_STRING_BYTES_V1: u32 = 1048576;
 pub const METASK_AGENTCORE_MAX_RUNTIME_METADATA_BYTES_V1: u32 = 16777216;
 pub const METASK_AGENTCORE_MAX_SESSION_METADATA_BYTES_V1: u32 = 4194304;
@@ -263,6 +265,8 @@ pub const METASK_AGENTCORE_CHECKPOINT_IO_FAILED: u32 = 1;
 pub const METASK_AGENTCORE_CHECKPOINT_IO_FATAL: u32 = 2;
 pub const METASK_AGENTCORE_EVENT_TAG_TEAMWORK_SNAPSHOT: &[u8; 18] = b"teamwork_snapshot\0";
 pub const METASK_AGENTCORE_EVENT_TAG_TEAMWORK_EVENT: &[u8; 15] = b"teamwork_event\0";
+pub const METASK_AGENTCORE_EVENT_TAG_REQUEST_OVERRIDES_UNSENT: &[u8; 25] =
+    b"request_overrides_unsent\0";
 pub const METASK_AGENTCORE_EVENT_CONTINUE: u32 = 0;
 pub const METASK_AGENTCORE_EVENT_FATAL: u32 = 1;
 pub const METASK_AGENTCORE_UI_ANSWERED: u32 = 0;
@@ -356,7 +360,7 @@ pub struct metask_agentcore_run_context_v1 {
     pub session: *mut metask_agentcore_session,
     pub run_id: u64,
     pub session_id: metask_agentcore_bytes_view_v1,
-    pub reserved: [u64; 2usize],
+    pub job_id: metask_agentcore_bytes_view_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -374,8 +378,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_run_context_v1, run_id) - 16usize];
     ["Offset of field: metask_agentcore_run_context_v1::session_id"]
         [::std::mem::offset_of!(metask_agentcore_run_context_v1, session_id) - 24usize];
-    ["Offset of field: metask_agentcore_run_context_v1::reserved"]
-        [::std::mem::offset_of!(metask_agentcore_run_context_v1, reserved) - 40usize];
+    ["Offset of field: metask_agentcore_run_context_v1::job_id"]
+        [::std::mem::offset_of!(metask_agentcore_run_context_v1, job_id) - 40usize];
 };
 pub type metask_agentcore_host_execute_fn_v1 = ::std::option::Option<
     unsafe extern "C" fn(

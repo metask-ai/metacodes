@@ -89,6 +89,7 @@ fn has_clear(fx: &[Effect]) -> bool {
     fx.iter().any(|e| matches!(e, Effect::ClearAndRedraw))
 }
 
+#[cfg(unix)]
 fn has_suspend(fx: &[Effect]) -> bool {
     fx.iter().any(|e| matches!(e, Effect::Suspend))
 }
@@ -280,6 +281,7 @@ fn ctrl_l_clears_the_screen_while_help_is_open() {
     assert!(has_clear(&fx), "Ctrl+L was swallowed: {fx:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_z_suspends_while_a_question_dialog_or_the_viewer_is_open() {
     let dir = tempfile::tempdir().unwrap();
@@ -445,4 +447,106 @@ fn a_paste_with_help_open_over_the_model_picker_does_not_reach_the_picker() {
         d.state.composer.text().is_empty(),
         "paste leaked to the composer"
     );
+}
+
+fn type_slowly(d: &mut Driver, text: &str) {
+    for c in text.chars() {
+        d.event(key(KeyCode::Char(c), KeyModifiers::NONE));
+        d.state.clock += Duration::from_millis(80);
+        d.event(Event::Tick);
+    }
+}
+
+fn draft_row(d: &Driver) -> Option<String> {
+    d.rows().into_iter().find(|r| r.starts_with("❯ keep me"))
+}
+
+#[test]
+fn reply_draft_survives_permission_dialog_and_help_opened_in_a_reply_lets_the_next_key_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(
+        "user go\nassistant working\npermission Write {\"file_path\":\"note.txt\",\"content\":\"x\"}\nassistant done\nend\n",
+        80,
+        30,
+        dir.path(),
+    );
+    d.advance(2);
+    assert!(d.state.is_generating());
+    type_slowly(&mut d, "keep me");
+    assert_eq!(d.state.composer.text(), "keep me");
+    d.advance(1);
+    assert!(
+        matches!(d.state.dialog, Some(Dialog::Permission(_))),
+        "{:#?}",
+        d.rows()
+    );
+    assert_eq!(d.state.composer.text(), "keep me");
+    d.event(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert!(d.state.dialog.is_none(), "{:#?}", d.rows());
+    assert_eq!(d.kernel.answers.len(), 1);
+    assert!(d.state.is_generating());
+    assert_eq!(
+        draft_row(&d).as_deref(),
+        Some("❯ keep me"),
+        "{:#?}",
+        d.rows()
+    );
+    type_slowly(&mut d, "!");
+    assert_eq!(
+        draft_row(&d).as_deref(),
+        Some("❯ keep me!"),
+        "{:#?}",
+        d.rows()
+    );
+    d.event(key(KeyCode::Enter, KeyModifiers::NONE));
+    d.advance(2);
+    assert_eq!(d.kernel.inputs, ["go", "keep me!"]);
+
+    let mut d = generating_with_agents(dir.path());
+    d.event(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(d.state.help_open);
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    type_slowly(&mut d, "h");
+    assert_eq!(d.state.composer.text(), "h");
+    assert!(!d.state.help_open);
+}
+
+#[test]
+fn an_agent_list_opened_in_a_reply_does_not_swallow_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = generating_with_agents(dir.path());
+    d.event(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(d.state.switcher.view, AgentView::List);
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    type_slowly(&mut d, "h");
+    assert_eq!(d.state.composer.text(), "h", "{:#?}", d.rows());
+    assert_eq!(d.state.switcher.view, AgentView::Closed);
+}
+
+#[test]
+fn help_opened_in_a_reply_is_closed_at_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = generating_with_agents(dir.path());
+    d.event(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(d.state.help_open);
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    assert!(!d.state.help_open, "{:#?}", d.rows());
+}
+
+#[test]
+fn an_agent_output_opened_in_a_reply_does_not_swallow_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = generating_with_agents(dir.path());
+    d.event(key(KeyCode::Down, KeyModifiers::NONE));
+    d.event(key(KeyCode::Down, KeyModifiers::NONE));
+    d.event(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(d.state.switcher.view, AgentView::Viewing);
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    type_slowly(&mut d, "h");
+    assert_eq!(d.state.composer.text(), "h", "{:#?}", d.rows());
+    assert_eq!(d.state.switcher.view, AgentView::Closed);
 }

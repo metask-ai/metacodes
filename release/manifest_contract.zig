@@ -96,14 +96,10 @@ pub const Channel = enum { stable, pre };
 /// both Lean governance kernels, so a release is complete on every platform.
 pub const SCHEMA_VERSION: u32 = 2;
 
-/// The runtime assets a v2 release cannot be complete without, and what the
-/// product does when one is missing (`compatibility.degraded_without`).
-pub const degraded_components = [_][]const u8{ "tinykg", "tinykgd", "formal_kernel", "project_kernel" };
+pub const degraded_components = [_][]const u8{ "tinykg", "tinykgd", "lean_kernel" };
 
-/// Kernel names as `components[].name`, file stems under `libexec/metacodes/`.
 pub const kernels = [_]struct { name: []const u8, stem: []const u8 }{
-    .{ .name = "formal_kernel", .stem = "metacodes-formal-kernel" },
-    .{ .name = "project_kernel", .stem = "metacodes-project-kernel" },
+    .{ .name = "lean_kernel", .stem = "metacodes-lean-kernel" },
 };
 
 /// What the build that produced the prefix knows independently of the
@@ -407,11 +403,19 @@ pub const lean_runtime_licenses = [_][]const u8{
     "share/licenses/libuv-LICENSE-extra",
 };
 
-pub const MAX_EXPECTED_FILES: usize = 29;
+pub const MAX_EXPECTED_FILES: usize = 26;
+
+pub const tui_notices_path = "share/licenses/metacodes-tui-NOTICES.md";
+
+pub const TuiLayout = enum {
+    none,
+    embedded,
+    separate,
+};
 
 pub const tui_files = [_][2][]const u8{
     .{ "bin/metacodes-tui", "bin/metacodes-tui.exe" },
-    .{ "share/licenses/metacodes-tui-NOTICES.md", "share/licenses/metacodes-tui-NOTICES.md" },
+    .{ tui_notices_path, tui_notices_path },
 };
 
 pub fn tuiBinaryPath(os: []const u8) []const u8 {
@@ -420,6 +424,10 @@ pub fn tuiBinaryPath(os: []const u8) []const u8 {
 
 pub fn shipsBusybox(os: []const u8) bool {
     return std.mem.eql(u8, os, "linux") or std.mem.eql(u8, os, "windows");
+}
+
+pub fn shipsSandboxHelper(os: []const u8) bool {
+    return std.mem.eql(u8, os, "linux") or std.mem.eql(u8, os, "macos");
 }
 
 /// The whitelist for a target, sorted by path. `changelog_name` is
@@ -431,27 +439,21 @@ pub fn expectedFiles(
     os: []const u8,
     changelog_name: []const u8,
     include_license: bool,
-    include_tui: bool,
+    tui_layout: TuiLayout,
     buffer: *[MAX_EXPECTED_FILES][]const u8,
     path_storage: *[5][MAX_COMPONENT_PATH]u8,
 ) []const []const u8 {
     const is_windows = std.mem.eql(u8, os, "windows");
-    const formal = kernelPath(os, kernels[0].stem, &path_storage[0]);
-    const project = kernelPath(os, kernels[1].stem, &path_storage[1]);
-    const formal_provenance = std.fmt.bufPrint(&path_storage[2], "{s}.provenance.json", .{formal}) catch unreachable;
-    const formal_receipt = std.fmt.bufPrint(&path_storage[3], "{s}.build-receipt.json", .{formal}) catch unreachable;
-    const project_provenance = std.fmt.bufPrint(&path_storage[4], "{s}.provenance.json", .{project}) catch unreachable;
+    const kernel = kernelPath(os, kernels[0].stem, &path_storage[0]);
+    const kernel_provenance = std.fmt.bufPrint(&path_storage[1], "{s}.provenance.json", .{kernel}) catch unreachable;
+    const kernel_receipt = std.fmt.bufPrint(&path_storage[2], "{s}.build-receipt.json", .{kernel}) catch unreachable;
     var count: usize = 0;
     const fixed = [_][]const u8{
         if (is_windows) "bin/metacodes.exe" else "bin/metacodes",
-        if (is_windows) "bin/metacodes-fs-helper.exe" else "bin/metacodes-fs-helper",
-        if (is_windows) "bin/metacodes-runner.exe" else "bin/metacodes-runner",
         if (is_windows) "bin/rg.exe" else "bin/rg",
-        formal,
-        formal_provenance,
-        formal_receipt,
-        project,
-        project_provenance,
+        kernel,
+        kernel_provenance,
+        kernel_receipt,
         changelog_name,
         "share/doc/README.md",
         "share/licenses/THIRD_PARTY_NOTICES.md",
@@ -472,15 +474,26 @@ pub fn expectedFiles(
         buffer[count] = path;
         count += 1;
     }
+    if (shipsSandboxHelper(os)) {
+        buffer[count] = "bin/metacodes-fs-helper";
+        count += 1;
+    }
     if (shipsBusybox(os)) {
         buffer[count] = if (is_windows) "bin/busybox.exe" else "bin/busybox";
         buffer[count + 1] = "share/licenses/busybox-LICENSE";
         count += 2;
     }
-    if (include_tui) for (tui_files) |names| {
-        buffer[count] = if (is_windows) names[1] else names[0];
-        count += 1;
-    };
+    switch (tui_layout) {
+        .none => {},
+        .embedded => {
+            buffer[count] = tui_notices_path;
+            count += 1;
+        },
+        .separate => for (tui_files) |names| {
+            buffer[count] = if (is_windows) names[1] else names[0];
+            count += 1;
+        },
+    }
     std.mem.sort([]const u8, buffer[0..count], {}, lessThanPath);
     return buffer[0..count];
 }
@@ -508,13 +521,10 @@ const linux_files = [_]FileEntry{
     .{ .path = "bin/busybox", .sha256 = digest_h },
     .{ .path = "bin/metacodes", .sha256 = digest_a },
     .{ .path = "bin/metacodes-fs-helper", .sha256 = digest_a },
-    .{ .path = "bin/metacodes-runner", .sha256 = digest_a },
     .{ .path = "bin/rg", .sha256 = digest_b },
-    .{ .path = "libexec/metacodes/metacodes-formal-kernel", .sha256 = digest_e },
-    .{ .path = "libexec/metacodes/metacodes-formal-kernel.build-receipt.json", .sha256 = digest_d },
-    .{ .path = "libexec/metacodes/metacodes-formal-kernel.provenance.json", .sha256 = digest_d },
-    .{ .path = "libexec/metacodes/metacodes-project-kernel", .sha256 = digest_f },
-    .{ .path = "libexec/metacodes/metacodes-project-kernel.provenance.json", .sha256 = digest_d },
+    .{ .path = "libexec/metacodes/metacodes-lean-kernel", .sha256 = digest_e },
+    .{ .path = "libexec/metacodes/metacodes-lean-kernel.build-receipt.json", .sha256 = digest_d },
+    .{ .path = "libexec/metacodes/metacodes-lean-kernel.provenance.json", .sha256 = digest_d },
     .{ .path = "share/doc/CHANGELOG-0.1.0.md", .sha256 = digest_d },
     .{ .path = "share/doc/README.md", .sha256 = digest_d },
     .{ .path = "share/licenses/THIRD_PARTY_NOTICES.md", .sha256 = digest_d },
@@ -536,7 +546,7 @@ const linux_files = [_]FileEntry{
 
 const kernel_license = "MIT AND Apache-2.0 AND (LGPL-3.0-or-later OR GPL-2.0-or-later)";
 
-fn linuxComponents(version: []const u8) [7]Component {
+fn linuxComponents(version: []const u8) [6]Component {
     return .{
         .{ .role = "primary_executable", .name = "metacodes", .path = "bin/metacodes", .sha256 = digest_a, .version = version },
         .{
@@ -580,25 +590,14 @@ fn linuxComponents(version: []const u8) [7]Component {
         },
         .{
             .role = "runtime_asset",
-            .name = "formal_kernel",
-            .path = "libexec/metacodes/metacodes-formal-kernel",
+            .name = "lean_kernel",
+            .path = "libexec/metacodes/metacodes-lean-kernel",
             .sha256 = digest_e,
-            .version = "metacodes-formal-kernel-v2",
+            .version = "metacodes-lean-kernel-artifact-v1",
             .license = kernel_license,
             .license_path = "share/licenses/THIRD_PARTY_NOTICES.md",
-            .provenance_path = "libexec/metacodes/metacodes-formal-kernel.provenance.json",
-            .purpose = "Lean task-audit / memory-migration / artifact-verification checker",
-        },
-        .{
-            .role = "runtime_asset",
-            .name = "project_kernel",
-            .path = "libexec/metacodes/metacodes-project-kernel",
-            .sha256 = digest_f,
-            .version = "metacodes-project-harness-kernel-v3",
-            .license = kernel_license,
-            .license_path = "share/licenses/THIRD_PARTY_NOTICES.md",
-            .provenance_path = "libexec/metacodes/metacodes-project-kernel.provenance.json",
-            .purpose = "Lean project-rule gate",
+            .provenance_path = "libexec/metacodes/metacodes-lean-kernel.provenance.json",
+            .purpose = "Lean formal and project-harness governance kernel",
         },
         .{
             .role = "runtime_asset",
@@ -620,8 +619,7 @@ const fails_without = [_]Effect{.{ .component = "ripgrep", .effect = "Grep / Glo
 const degraded_without = [_]Effect{
     .{ .component = "tinykg", .effect = "KG memory/task degrade; agent loop unaffected" },
     .{ .component = "tinykgd", .effect = "no shared KG service; sessions use the exclusive TinyKG CLI store" },
-    .{ .component = "formal_kernel", .effect = "formal task audit and governed memory migration fail closed" },
-    .{ .component = "project_kernel", .effect = "promoted project rules fail closed before dispatch" },
+    .{ .component = "lean_kernel", .effect = "formal task audit, governed memory migration, and promoted project rules fail closed" },
 };
 
 fn validManifest(components: []const Component, files: []const FileEntry) Manifest {
@@ -665,7 +663,7 @@ fn expectedStable() Expected {
 const PathStorage = [5][MAX_COMPONENT_PATH]u8;
 
 fn linuxExpectedPaths(buffer: *[MAX_EXPECTED_FILES][]const u8, storage: *PathStorage) []const []const u8 {
-    return expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, false, buffer, storage);
+    return expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .none, buffer, storage);
 }
 
 test "a valid stable manifest passes every validator" {
@@ -675,21 +673,21 @@ test "a valid stable manifest passes every validator" {
     try validateManifest(validManifest(&components, &linux_files), expectedStable(), linuxExpectedPaths(&buffer, &storage));
 }
 
-test "a valid Windows manifest names the .exe files and their sidecars" {
-    var files: [linux_files.len]FileEntry = undefined;
-    for (linux_files, 0..) |file, index| {
+test "a valid Windows manifest names the .exe files and their sidecars and no sandbox helper" {
+    var files: [linux_files.len - 1]FileEntry = undefined;
+    var count: usize = 0;
+    for (linux_files) |file| {
+        if (std.mem.eql(u8, file.path, "bin/metacodes-fs-helper")) continue;
+        const index = count;
+        count += 1;
         files[index] = file;
         const renames = [_][2][]const u8{
             .{ "bin/metacodes", "bin/metacodes.exe" },
-            .{ "bin/metacodes-fs-helper", "bin/metacodes-fs-helper.exe" },
-            .{ "bin/metacodes-runner", "bin/metacodes-runner.exe" },
             .{ "bin/rg", "bin/rg.exe" },
             .{ "bin/busybox", "bin/busybox.exe" },
-            .{ "libexec/metacodes/metacodes-formal-kernel", "libexec/metacodes/metacodes-formal-kernel.exe" },
-            .{ "libexec/metacodes/metacodes-formal-kernel.build-receipt.json", "libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json" },
-            .{ "libexec/metacodes/metacodes-formal-kernel.provenance.json", "libexec/metacodes/metacodes-formal-kernel.exe.provenance.json" },
-            .{ "libexec/metacodes/metacodes-project-kernel", "libexec/metacodes/metacodes-project-kernel.exe" },
-            .{ "libexec/metacodes/metacodes-project-kernel.provenance.json", "libexec/metacodes/metacodes-project-kernel.exe.provenance.json" },
+            .{ "libexec/metacodes/metacodes-lean-kernel", "libexec/metacodes/metacodes-lean-kernel.exe" },
+            .{ "libexec/metacodes/metacodes-lean-kernel.build-receipt.json", "libexec/metacodes/metacodes-lean-kernel.exe.build-receipt.json" },
+            .{ "libexec/metacodes/metacodes-lean-kernel.provenance.json", "libexec/metacodes/metacodes-lean-kernel.exe.provenance.json" },
             .{ "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe" },
             .{ "vendor/tinykg/tinykgd", "vendor/tinykg/tinykgd.exe" },
         };
@@ -707,11 +705,9 @@ test "a valid Windows manifest names the .exe files and their sidecars" {
     components[1].path = "bin/rg.exe";
     components[2].path = "vendor/tinykg/tinykg.exe";
     components[3].path = "vendor/tinykg/tinykgd.exe";
-    components[4].path = "libexec/metacodes/metacodes-formal-kernel.exe";
-    components[4].provenance_path = "libexec/metacodes/metacodes-formal-kernel.exe.provenance.json";
-    components[5].path = "libexec/metacodes/metacodes-project-kernel.exe";
-    components[5].provenance_path = "libexec/metacodes/metacodes-project-kernel.exe.provenance.json";
-    components[6].path = "bin/busybox.exe";
+    components[4].path = "libexec/metacodes/metacodes-lean-kernel.exe";
+    components[4].provenance_path = "libexec/metacodes/metacodes-lean-kernel.exe.provenance.json";
+    components[5].path = "bin/busybox.exe";
     var manifest = validManifest(&components, &files);
     manifest.target = .{ .id = "x86_64-windows-gnu", .architecture = "x86_64", .os = "windows", .abi = "gnu", .zig_target = "x86_64-windows-gnu" };
     var expected = expectedStable();
@@ -720,7 +716,17 @@ test "a valid Windows manifest names the .exe files and their sidecars" {
     expected.zig_target = "x86_64-windows-gnu";
     var buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var storage: PathStorage = undefined;
-    try validateManifest(manifest, expected, expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, false, &buffer, &storage));
+    try validateManifest(manifest, expected, expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .none, &buffer, &storage));
+    var with_helper: [linux_files.len]FileEntry = undefined;
+    @memcpy(with_helper[0..files.len], &files);
+    with_helper[files.len] = .{ .path = "bin/metacodes-fs-helper.exe", .sha256 = digest_a };
+    std.mem.sort(FileEntry, &with_helper, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+    manifest.files = &with_helper;
+    try testing.expectError(error.UnexpectedFile, validateManifest(manifest, expected, expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .none, &buffer, &storage)));
 }
 
 test "a valid pre manifest carries the commit as build metadata and no tag" {
@@ -843,6 +849,25 @@ test "identity rules each have their own error" {
     try testing.expectError(error.PreBuildMetadataMismatch, validateIdentity(m, pre_expected));
 }
 
+test "build strip matches both true and false expected states" {
+    const components = linuxComponents("0.1.0");
+    var m = validManifest(&components, &linux_files);
+    var expected = expectedStable();
+
+    m.build.strip = true;
+    expected.strip = true;
+    try validateIdentity(m, expected);
+
+    m.build.strip = false;
+    try testing.expectError(error.BuildMismatch, validateIdentity(m, expected));
+
+    expected.strip = false;
+    try validateIdentity(m, expected);
+
+    m.build.strip = true;
+    try testing.expectError(error.BuildMismatch, validateIdentity(m, expected));
+}
+
 test "file rules each have their own error" {
     var buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var storage: PathStorage = undefined;
@@ -864,7 +889,7 @@ test "file rules each have their own error" {
     try testing.expectError(error.FilesNotSorted, validateFiles(&files, paths));
 
     files = linux_files;
-    files[9].path = "share/doc/EXTRA.md";
+    files[8].path = "share/doc/EXTRA.md";
     try testing.expectError(error.UnexpectedFile, validateFiles(&files, paths));
 
     // Every v2 runtime asset is required: dropping the daemon is not a release.
@@ -872,7 +897,7 @@ test "file rules each have their own error" {
     var without_kernel: [linux_files.len - 1]FileEntry = undefined;
     var kept: usize = 0;
     for (linux_files) |file| {
-        if (std.mem.eql(u8, file.path, "libexec/metacodes/metacodes-project-kernel")) continue;
+        if (std.mem.eql(u8, file.path, "libexec/metacodes/metacodes-lean-kernel")) continue;
         without_kernel[kept] = file;
         kept += 1;
     }
@@ -881,7 +906,7 @@ test "file rules each have their own error" {
     // The pre channel may ship without the licence; stable never does.
     var pre_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var pre_storage: PathStorage = undefined;
-    const pre_paths = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", false, false, &pre_buffer, &pre_storage);
+    const pre_paths = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", false, .none, &pre_buffer, &pre_storage);
     try testing.expectEqual(@as(usize, MAX_EXPECTED_FILES - tui_files.len - 1), pre_paths.len);
     var without_license: [linux_files.len - 1]FileEntry = undefined;
     var count: usize = 0;
@@ -935,37 +960,32 @@ test "component rules each have their own error" {
     components[3].source_commit = "ffffffffffffffffffffffffffffffffffffffff";
     try testing.expectError(error.TinykgdComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
 
-    // A kernel sits under libexec/metacodes with its loader's sidecar beside it.
     components = base;
-    components[4].provenance_path = "libexec/metacodes/metacodes-formal-kernel.build-receipt.json";
+    components[4].provenance_path = "libexec/metacodes/metacodes-lean-kernel.build-receipt.json";
     try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
     components = base;
-    components[5].path = "libexec/metacodes/metacodes-formal-kernel";
-    components[5].sha256 = digest_e;
-    try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
-    components = base;
-    components[5].license = null;
+    components[4].license = null;
     try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
 
     components = base;
-    components[6].path = "bin/rg";
-    components[6].sha256 = digest_b;
+    components[5].path = "bin/rg";
+    components[5].sha256 = digest_b;
     try testing.expectError(error.BusyboxComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
     components = base;
-    components[6].license_path = "share/licenses/absent";
+    components[5].license_path = "share/licenses/absent";
     try testing.expectError(error.BusyboxComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
-    try testing.expectError(error.BusyboxComponentInvalid, validateComponents(base[0..6], &linux_files, "linux", "0.1.0"));
+    try testing.expectError(error.BusyboxComponentInvalid, validateComponents(base[0..5], &linux_files, "linux", "0.1.0"));
     try testing.expectError(error.BusyboxComponentInvalid, validateComponents(&base, &linux_files, "macos", "0.1.0"));
-    try validateComponents(base[0..6], &linux_files, "macos", "0.1.0");
+    try validateComponents(base[0..5], &linux_files, "macos", "0.1.0");
 
     components = base;
     components[1].name = "fd";
     try testing.expectError(error.UnknownComponent, validateComponents(&components, &linux_files, "linux", "0.1.0"));
 
-    try testing.expectError(error.RipgrepComponentInvalid, validateComponents(&.{ base[0], base[2], base[3], base[4], base[5], base[6] }, &linux_files, "linux", "0.1.0"));
-    try testing.expectError(error.TinykgComponentInvalid, validateComponents(&.{ base[0], base[1], base[3], base[4], base[5], base[6] }, &linux_files, "linux", "0.1.0"));
-    try testing.expectError(error.TinykgdComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[4], base[5], base[6] }, &linux_files, "linux", "0.1.0"));
-    try testing.expectError(error.KernelComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[3], base[4], base[6] }, &linux_files, "linux", "0.1.0"));
+    try testing.expectError(error.RipgrepComponentInvalid, validateComponents(&.{ base[0], base[2], base[3], base[4], base[5] }, &linux_files, "linux", "0.1.0"));
+    try testing.expectError(error.TinykgComponentInvalid, validateComponents(&.{ base[0], base[1], base[3], base[4], base[5] }, &linux_files, "linux", "0.1.0"));
+    try testing.expectError(error.TinykgdComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[4], base[5] }, &linux_files, "linux", "0.1.0"));
+    try testing.expectError(error.KernelComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[3], base[5] }, &linux_files, "linux", "0.1.0"));
     try testing.expectError(error.PrimaryExecutableInvalid, validateComponents(base[1..], &linux_files, "linux", "0.1.0"));
 }
 
@@ -1013,7 +1033,7 @@ test "compatibility rules each have their own error" {
 test "the expected file list is sorted and target-specific" {
     var buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var storage: PathStorage = undefined;
-    const linux = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, false, &buffer, &storage);
+    const linux = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .none, &buffer, &storage);
     try testing.expectEqual(MAX_EXPECTED_FILES - tui_files.len, linux.len);
     for (linux[1..], 0..) |path, index| try testing.expect(std.mem.order(u8, linux[index], path) == .lt);
     try testing.expectEqualStrings("bin/busybox", linux[0]);
@@ -1021,17 +1041,17 @@ test "the expected file list is sorted and target-specific" {
     for (linux, linux_files) |path, file| try testing.expectEqualStrings(file.path, path);
     var windows_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var windows_storage: PathStorage = undefined;
-    const windows = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, false, &windows_buffer, &windows_storage);
+    const windows = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .none, &windows_buffer, &windows_storage);
+    try testing.expectEqual(MAX_EXPECTED_FILES - tui_files.len - 1, windows.len);
     try testing.expectEqualStrings("bin/busybox.exe", windows[0]);
-    try testing.expectEqualStrings("bin/metacodes-fs-helper.exe", windows[1]);
-    try testing.expectEqualStrings("bin/metacodes-runner.exe", windows[2]);
-    try testing.expectEqualStrings("bin/metacodes.exe", windows[3]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe", windows[5]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json", windows[6]);
+    try testing.expectEqualStrings("bin/metacodes.exe", windows[1]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-lean-kernel.exe", windows[3]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-lean-kernel.exe.build-receipt.json", windows[4]);
+    for (windows) |path| try testing.expect(std.mem.indexOf(u8, path, "fs-helper") == null);
     try testing.expectEqualStrings("vendor/tinykg/tinykgd.exe", windows[windows.len - 2]);
     var macos_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var macos_storage: PathStorage = undefined;
-    const macos = expectedFiles("macos", "share/doc/CHANGELOG-0.1.0.md", true, false, &macos_buffer, &macos_storage);
+    const macos = expectedFiles("macos", "share/doc/CHANGELOG-0.1.0.md", true, .none, &macos_buffer, &macos_storage);
     try testing.expectEqual(MAX_EXPECTED_FILES - tui_files.len - 2, macos.len);
     for (macos) |path| try testing.expect(std.mem.indexOf(u8, path, "busybox") == null);
 }
@@ -1039,14 +1059,14 @@ test "the expected file list is sorted and target-specific" {
 test "a unit that carries the Rust interface lists it and its notices" {
     var buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var storage: PathStorage = undefined;
-    const linux = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, true, &buffer, &storage);
+    const linux = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .separate, &buffer, &storage);
     try testing.expectEqual(MAX_EXPECTED_FILES, linux.len);
     for (linux[1..], 0..) |path, index| try testing.expect(std.mem.order(u8, linux[index], path) == .lt);
     try testing.expect(indexOfPath(linux, "bin/metacodes-tui") != null);
     try testing.expect(indexOfPath(linux, "share/licenses/metacodes-tui-NOTICES.md") != null);
     var windows_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var windows_storage: PathStorage = undefined;
-    const windows = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, true, &windows_buffer, &windows_storage);
+    const windows = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, .separate, &windows_buffer, &windows_storage);
     try testing.expect(indexOfPath(windows, "bin/metacodes-tui.exe") != null);
     try testing.expectEqualStrings("bin/metacodes-tui.exe", tuiBinaryPath("windows"));
     try testing.expectEqualStrings("bin/metacodes-tui", tuiBinaryPath("macos"));
@@ -1061,5 +1081,21 @@ test "a unit that carries the Rust interface lists it and its notices" {
     try validateFiles(&files, linux);
     try testing.expectError(error.MissingFile, validateFiles(&linux_files, linux));
     var without_tui: [MAX_EXPECTED_FILES][]const u8 = undefined;
-    try testing.expectError(error.UnexpectedFile, validateFiles(&files, expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, false, &without_tui, &storage)));
+    try testing.expectError(error.UnexpectedFile, validateFiles(&files, expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .none, &without_tui, &storage)));
+    var embedded_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
+    const embedded = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, .embedded, &embedded_buffer, &storage);
+    try testing.expectEqual(MAX_EXPECTED_FILES - 1, embedded.len);
+    try testing.expect(indexOfPath(embedded, "bin/metacodes-tui") == null);
+    try testing.expect(indexOfPath(embedded, tui_notices_path) != null);
+    try testing.expectError(error.UnexpectedFile, validateFiles(&files, embedded));
+    try testing.expectError(error.MissingFile, validateFiles(&linux_files, embedded));
+    var embedded_files: [linux_files.len + 1]FileEntry = undefined;
+    for (linux_files, 0..) |file, index| embedded_files[index] = file;
+    embedded_files[linux_files.len] = .{ .path = tui_notices_path, .sha256 = linux_files[0].sha256 };
+    std.mem.sort(FileEntry, &embedded_files, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+    try validateFiles(&embedded_files, embedded);
 }

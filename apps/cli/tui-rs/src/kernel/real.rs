@@ -439,6 +439,8 @@ const UNBOUND_MODEL: &str = "unbound";
 pub const UNBOUND_BASE_URL: &str = "http://127.0.0.1:9/";
 pub const UNBOUND_KEY: &str = "metacodes-tui-local";
 pub const UNBOUND_REFUSAL: &str = "No model is set up: /login, or configure .env";
+pub const MODEL_UNCHOSEN_REFUSAL: &str =
+    "No model is set up: the Metask sign-in has no model chosen yet; /model chooses one";
 
 pub fn session_base_url<'a>(route_base: Option<&'a str>, configured: &'a str) -> &'a str {
     match route_base {
@@ -587,6 +589,8 @@ struct Bridge {
     session_id: Mutex<Option<String>>,
     aborting: AtomicBool,
     abandoned: Mutex<AbandonedNotice>,
+    root_run: AtomicU64,
+    moved_run: AtomicU64,
 }
 
 impl Bridge {
@@ -614,6 +618,22 @@ impl Bridge {
         }
     }
 
+    fn note_notification(&self, run: *const raw::metask_agentcore_run_context_v1) {
+        if run.is_null() {
+            return;
+        }
+        let run_id = unsafe { (*run).run_id };
+        if run_id != 0 && run_id == self.root_run.load(Ordering::SeqCst) {
+            self.moved_run.store(run_id, Ordering::SeqCst);
+        }
+    }
+
+    fn end_root_run(&self, run_id: u64) {
+        let _ = self
+            .root_run
+            .compare_exchange(run_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
     fn cancel_pending(&self) {
         if let Ok(mut slot) = self.pending.lock() {
             slot.take();
@@ -636,6 +656,9 @@ unsafe extern "C" fn on_event(
             return;
         };
         if let Ok(event) = CoreEvent::decode(text) {
+            if matches!(event, CoreEvent::Notification(_)) {
+                bridge.note_notification(run);
+            }
             (bridge.sink)(KernelMsg::Event(event));
         }
     }));
@@ -775,6 +798,7 @@ pub struct RealKernel {
     skill_query: Option<String>,
     interview: Option<JoinHandle<()>>,
     once: Option<OnceRoute>,
+    notices: Vec<String>,
     failure_route: Option<crate::app::next_step::Route>,
     refresher: Option<(super::OffersAsk, JoinHandle<()>)>,
     offers_asked: u64,
@@ -822,6 +846,8 @@ impl RealKernel {
             session_id: Mutex::new(None),
             aborting: AtomicBool::new(false),
             abandoned: Mutex::new(AbandonedNotice::default()),
+            root_run: AtomicU64::new(0),
+            moved_run: AtomicU64::new(0),
         });
         let mut kernel = RealKernel {
             api,
@@ -842,6 +868,7 @@ impl RealKernel {
             skill_query: None,
             interview: None,
             once: None,
+            notices: Vec::new(),
             failure_route: None,
             refresher: None,
             offers_asked: 0,
@@ -1148,6 +1175,7 @@ impl RealKernel {
         offer: Option<&str>,
         model: Option<&str>,
         effort: Option<String>,
+        protocol: Option<crate::route::OpenAiProtocol>,
     ) -> Result<crate::route::Route, String> {
         use crate::route::catalog::Catalog;
         let binding = self
@@ -1161,6 +1189,8 @@ impl RealKernel {
                 offer_id: offer,
                 model,
                 channel: None,
+                protocol,
+                route_named: false,
             };
             let picked = crate::route::catalog::pick(self, &providers, &want)?;
             let endpoint = binding
@@ -1209,14 +1239,82 @@ impl RealKernel {
     }
 
     fn settle_once(&mut self) -> bool {
+        let followed = self.follow_chat_completions_move();
         if self.is_running() || !self.once.as_ref().is_some_and(|o| o.used) {
-            return false;
+            return followed;
         }
         let Some(once) = self.once.take() else {
-            return false;
+            return followed;
         };
         self.join_worker();
-        self.switch_route(once.previous).is_ok()
+        self.switch_route(once.previous).is_ok() || followed
+    }
+
+    fn send_notices(&mut self) {
+        for notice in std::mem::take(&mut self.notices) {
+            (self.bridge.sink)(KernelMsg::Warning(notice));
+        }
+    }
+
+    fn follow_chat_completions_move(&mut self) -> bool {
+        if self.is_running() {
+            return false;
+        }
+        let pending = self.bridge.moved_run.load(Ordering::SeqCst);
+        if pending == 0 {
+            return false;
+        }
+        self.join_worker();
+        let Some(followed) = self.chat_completions_route() else {
+            return false;
+        };
+        let _ =
+            self.bridge
+                .moved_run
+                .compare_exchange(pending, 0, Ordering::SeqCst, Ordering::SeqCst);
+        followed
+    }
+
+    fn chat_completions_route(&mut self) -> Option<bool> {
+        use crate::route::catalog::Catalog;
+        let Some(current) = self.config.route.clone() else {
+            return Some(false);
+        };
+        let request = serde_json::json!({ "provider": current.provider }).to_string();
+        let offers = crate::route::catalog::parse_offers(&self.offers(&request).ok()?);
+        let Some(offer_id) = crate::route::catalog::chat_completions_offer(
+            &current.provider,
+            &current.protocol,
+            &current.model,
+            &offers,
+        ) else {
+            return Some(false);
+        };
+        let moved = self
+            .route_for(None, Some(&offer_id), None, current.effort.clone(), None)
+            .ok()?;
+        if let Err(err) = self.switch_route(moved.clone()) {
+            self.notices.push(format!(
+                "Metask serves {} on Chat Completions now, but this session could not switch to it ({err}); it is tried again before the next turn.",
+                current.model
+            ));
+            return None;
+        }
+        self.notices.push(format!(
+            "Switched {} to Chat Completions: the Metask gateway now offers it only there.",
+            current.model
+        ));
+        if let Some(once) = self.once.as_mut()
+            && once.previous.provider == current.provider
+            && once.previous.model == current.model
+            && once.previous.protocol == current.protocol
+        {
+            once.previous = crate::route::Route {
+                effort: once.previous.effort.clone(),
+                ..moved
+            };
+        }
+        Some(true)
     }
 
     fn switch_route(&mut self, route: crate::route::Route) -> Result<(), String> {
@@ -1233,6 +1331,7 @@ impl RealKernel {
         if let Some(binding) = &mut self.binding {
             binding.unbound = None;
             binding.started_without_metask_sign_in = false;
+            binding.model_choice_pending = false;
             binding.first_start = false;
         }
         if was_unbound && let Err(err) = self.reopen_with_journal() {
@@ -1551,7 +1650,7 @@ impl RealKernel {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
         if self.is_unbound() {
-            return Err(UNBOUND_REFUSAL.to_string());
+            return Err(self.unbound_refusal().to_string());
         }
         self.join_worker();
         self.join_interview();
@@ -1659,7 +1758,7 @@ impl RealKernel {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
         if self.is_unbound() {
-            return Err(UNBOUND_REFUSAL.to_string());
+            return Err(self.unbound_refusal().to_string());
         }
         self.reopen_with_journal().map_err(|err| {
             format!(
@@ -1668,6 +1767,7 @@ impl RealKernel {
         })?;
         self.renew_metask_sign_in();
         self.settle_once();
+        self.send_notices();
         self.join_worker();
         let mcp_describe = self
             .follow_mcp()
@@ -1687,6 +1787,7 @@ impl RealKernel {
         self.next_run += 1;
         self.running.store(true, Ordering::SeqCst);
         self.bridge.aborting.store(false, Ordering::SeqCst);
+        self.bridge.root_run.store(run_id, Ordering::SeqCst);
         let api = Shared(self.api);
         let session = Shared(self.session);
         let bridge = self.bridge.clone();
@@ -1712,6 +1813,7 @@ impl RealKernel {
                     && !wait_for_mcp(&api.0, runtime.0, describe, &bridge)
                 {
                     bridge.cancel_pending();
+                    bridge.end_root_run(run_id);
                     running.store(false, Ordering::SeqCst);
                     (bridge.sink)(KernelMsg::RunEnded(RunEnd::new(RunOutcome::Aborted, None)));
                     return;
@@ -1777,6 +1879,7 @@ impl RealKernel {
                     )
                 };
                 bridge.cancel_pending();
+                bridge.end_root_run(run_id);
                 running.store(false, Ordering::SeqCst);
                 (bridge.sink)(KernelMsg::RunEnded(end));
             });
@@ -1790,6 +1893,7 @@ impl RealKernel {
                 Ok(())
             }
             Err(err) => {
+                self.bridge.end_root_run(run_id);
                 self.running.store(false, Ordering::SeqCst);
                 Err(err.to_string())
             }
@@ -2001,6 +2105,10 @@ impl Kernel for RealKernel {
         self.settle_once()
     }
 
+    fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
     fn interview_finished(&mut self) {
         if !self.is_running() {
             self.join_interview();
@@ -2033,6 +2141,7 @@ impl Kernel for RealKernel {
         if let Some(binding) = &mut self.binding {
             binding.unbound = Some(why.to_string());
             binding.started_without_metask_sign_in = false;
+            binding.model_choice_pending = false;
             binding.endpoint_override = None;
         }
     }
@@ -2041,7 +2150,18 @@ impl Kernel for RealKernel {
         let unbound = self.binding.as_ref().and_then(|b| b.unbound.clone());
         let (model, model_line) = match (&self.config.route, &unbound) {
             (Some(route), _) => (route.model.clone(), route.model_line()),
-            (None, Some(_)) => (String::new(), crate::app::startup::NOT_SET_LINE.to_string()),
+            (None, Some(_)) => (
+                String::new(),
+                if self
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| b.model_choice_pending)
+                {
+                    crate::app::startup::MODEL_UNCHOSEN_LINE.to_string()
+                } else {
+                    crate::app::startup::NOT_SET_LINE.to_string()
+                },
+            ),
             (None, None) => (
                 self.config.model.clone(),
                 crate::app::startup::model_line(
@@ -2109,7 +2229,8 @@ impl Kernel for RealKernel {
             .find(|(id, _)| id == "reasoning_effort")
             .map(|(_, v)| v.clone());
         self.settle_once();
-        let route = self.route_for(None, Some(&commit.offer_id), None, effort.clone())?;
+        self.send_notices();
+        let route = self.route_for(None, Some(&commit.offer_id), None, effort.clone(), None)?;
         let previous = self.config.route.clone();
         self.switch_route(route)?;
         self.forget_preset();
@@ -2150,7 +2271,13 @@ impl Kernel for RealKernel {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
         self.join_worker();
-        let route = self.route_for(Some(provider), None, model, effort.map(str::to_string))?;
+        let route = self.route_for(
+            Some(provider),
+            None,
+            model,
+            effort.map(str::to_string),
+            None,
+        )?;
         self.switch_route(route)?;
         self.forget_preset();
         self.once = None;
@@ -2171,7 +2298,14 @@ impl Kernel for RealKernel {
         let model = offer.is_none().then(|| current.model.clone());
         let effort = current.effort.clone();
         let base_url = current.base_url.clone();
-        let route = self.route_for(Some(provider), offer.as_deref(), model.as_deref(), effort)?;
+        let protocol = crate::route::OpenAiProtocol::of_wire(&current.protocol);
+        let route = self.route_for(
+            Some(provider),
+            offer.as_deref(),
+            model.as_deref(),
+            effort,
+            protocol,
+        )?;
         if route.base_url != base_url {
             return Ok(false);
         }
@@ -2194,7 +2328,7 @@ impl Kernel for RealKernel {
         }
         self.join_worker();
         let chosen = self.start_input.clone().and_then(|mut input| {
-            input.flags = crate::route::start::Flags::default();
+            input.flags = input.flags.session_wide();
             input.env = input
                 .env
                 .without(crate::route::credentials::METASK_API_KEY_ENV);
@@ -2792,6 +2926,12 @@ impl RuleViews {
 
 impl RealKernel {
     fn read_session(&mut self, id: &str) -> Vec<SavedMessage> {
+        let mut messages = self.read_pages(id);
+        super::event::show_skill_calls(&mut messages);
+        messages
+    }
+
+    fn read_pages(&mut self, id: &str) -> Vec<SavedMessage> {
         let Some(call) = self.api.transcript().read_messages() else {
             return Vec::new();
         };
@@ -2898,7 +3038,7 @@ impl RealKernel {
                 if self.is_unbound() {
                     return Err(KernelError {
                         status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-                        detail: UNBOUND_REFUSAL.to_string(),
+                        detail: self.unbound_refusal().to_string(),
                     });
                 }
                 let call = self
@@ -3214,7 +3354,7 @@ impl RealKernel {
             ),
             Slot::TeamworkStart if self.is_unbound() => Err(KernelError {
                 status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-                detail: UNBOUND_REFUSAL.to_string(),
+                detail: self.unbound_refusal().to_string(),
             }),
             Slot::TeamworkStart => self.session_json(
                 self.api
@@ -3495,12 +3635,24 @@ impl RealKernel {
         self.binding.as_ref().is_some_and(|b| b.unbound.is_some())
     }
 
+    pub fn unbound_refusal(&self) -> &'static str {
+        if self
+            .binding
+            .as_ref()
+            .is_some_and(|b| b.model_choice_pending)
+        {
+            MODEL_UNCHOSEN_REFUSAL
+        } else {
+            UNBOUND_REFUSAL
+        }
+    }
+
     fn compact(&mut self) -> Result<super::CompactReport, KernelError> {
         use super::CompactOutcome;
         if self.is_unbound() {
             return Err(KernelError {
                 status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-                detail: UNBOUND_REFUSAL.to_string(),
+                detail: self.unbound_refusal().to_string(),
             });
         }
         let call = self
@@ -3856,6 +4008,39 @@ impl crate::route::catalog::Catalog for RealKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_notification_of_the_running_root_run_asks_to_follow_a_route_move() {
+        let bridge = Bridge {
+            sink: Arc::new(|_| {}),
+            pending: Mutex::new(None),
+            session_id: Mutex::new(None),
+            aborting: AtomicBool::new(false),
+            abandoned: Mutex::new(AbandonedNotice::default()),
+            root_run: AtomicU64::new(0),
+            moved_run: AtomicU64::new(0),
+        };
+        let deliver = |run_id: u64, json: &str| {
+            let mut run: raw::metask_agentcore_run_context_v1 = unsafe { std::mem::zeroed() };
+            run.struct_size = size_of::<raw::metask_agentcore_run_context_v1>() as u32;
+            run.run_id = run_id;
+            let status =
+                unsafe { on_event(&bridge as *const Bridge as *mut c_void, &run, view(json)) };
+            assert_eq!(status, raw::METASK_AGENTCORE_EVENT_CONTINUE);
+            bridge.moved_run.load(Ordering::SeqCst)
+        };
+        let notice =
+            r#"{"notification":{"message":"this session now sends it to Chat Completions."}}"#;
+        assert_eq!(deliver(3, notice), 0, "no Run is going");
+        bridge.root_run.store(3, Ordering::SeqCst);
+        assert_eq!(deliver(7, notice), 0, "another Run's notification");
+        assert_eq!(deliver(0, notice), 0, "a notification outside a Run");
+        assert_eq!(deliver(3, r#"{"text_chunk":"x"}"#), 0, "not a notification");
+        assert_eq!(deliver(3, notice), 3);
+        bridge.moved_run.store(0, Ordering::SeqCst);
+        bridge.end_root_run(3);
+        assert_eq!(deliver(3, notice), 0, "after the Run ended");
+    }
 
     #[test]
     fn metask_refresh_request_omits_metask_object_before_abi_32() {

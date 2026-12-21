@@ -14,7 +14,7 @@
 //!     - `{"type":"image","media_type":"image/png","data":"<base64>"}`
 //!     - `{"type":"reasoning_item","model":"<model>","item":"<provider item JSON>"}`
 //! - **meta.json**：每次写 transcript 后覆盖写入 {model, last_modified_ns, message_count, title_guess}
-//! - **title_guess**：首条 user text 的前 80 字节（去换行）
+//! - **title_guess**：用户自己打的首段 user text 的前 80 字节（跳过宿主上下文与 host 注入；Skill 调用记作 `/名字 参数`）
 //! - **加载**：逐行 parse JSONL 重建 Conversation；meta 用于 /resume 列表
 //!
 //! 写入先完成整条记录并循环处理 short write；JSONL regular file 仍不提供
@@ -34,6 +34,8 @@ const util_fs = @import("metacodes-base").util.fs;
 const util_time = @import("metacodes-base").util.time;
 const file_lock = @import("metacodes-base").util.file_lock;
 const session_lock = @import("session_lock.zig");
+const context_blocks = @import("context_blocks.zig");
+const host_injection_meter = @import("host_injection_meter.zig");
 const run_journal = @import("metacodes-guard").core.tool_observation_journal;
 const log = @import("metacodes-base").util.log;
 const version = @import("metacodes-base").version;
@@ -96,6 +98,7 @@ pub fn formatUnsupportedDiagnostic(allocator: std.mem.Allocator, info: FormatInf
 /// fail-closed parser limit, not a prompt/output limit.
 const MAX_TRANSCRIPT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TRANSCRIPT_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub const LEGACY_TITLE_SCAN_BYTES: usize = 512 * 1024;
 pub const MAX_META_BYTES: usize = 1 * 1024 * 1024;
 
 /// genSessionId 是 session_id.gen 的兼容别名(保留供既有调用方;新代码直接用 session_id.gen)。
@@ -585,7 +588,7 @@ pub const MetaFields = struct {
     pub fn eql(a: MetaFields, b: MetaFields) bool {
         return std.mem.eql(u8, a.model, b.model) and
             a.message_count == b.message_count and
-            std.mem.eql(u8, a.title_guess, b.title_guess) and
+            titlesEql(a.title_guess, b.title_guess) and
             a.compact_boundary == b.compact_boundary and
             optionalBytesEql(a.compact_summary, b.compact_summary);
     }
@@ -613,23 +616,161 @@ pub fn metaFields(model: []const u8, conversation: *const Conversation) MetaFiel
 }
 
 fn titleGuess(messages: []const msg_mod.Message) []const u8 {
-    // title_guess：首条 user text 的前 80 字节
-    for (messages) |m| {
-        if (m.role != .user) continue;
-        for (m.blocks) |b| if (b == .text) {
-            const title = utf8.pagePrefix(b.text, 80);
-            if (title.len > 0) return title;
-            break;
-        };
-    }
+    for (messages) |m| if (messageTitle(m)) |title| return title;
     // 纯图会话兜底:整个扫描找不到任何 user text(--image 允许空 prompt)才落
     // "[image]" 标签——首条是图、后续消息有 text 时,text 仍然胜出(不因图占位
     // 而永远锁死 /resume 列表标题)。
-    for (messages) |m| {
-        if (m.role != .user) continue;
-        for (m.blocks) |b| if (b == .image) return "[image]";
-    }
+    for (messages) |m| if (hasUserImage(m)) return IMAGE_TITLE;
     return "";
+}
+
+const TITLE_MAX_BYTES: usize = 80;
+const IMAGE_TITLE = "[image]";
+const SKILL_INVOCATION_LEAD = "{\"type\":\"metask.skill-invocation/v1\",";
+
+fn messageTitle(m: msg_mod.Message) ?[]const u8 {
+    if (m.role != .user or m.origin == .host) return null;
+    for (m.blocks) |b| if (b == .text) {
+        if (host_injection_meter.isHostInjectedText(b.text) or context_blocks.isRendered(b.text)) continue;
+        if (std.mem.startsWith(u8, b.text, SKILL_INVOCATION_LEAD)) return b.text;
+        const title = utf8.pagePrefix(b.text, TITLE_MAX_BYTES);
+        return if (title.len > 0) title else null;
+    };
+    return null;
+}
+
+fn hasUserImage(m: msg_mod.Message) bool {
+    if (m.role != .user) return false;
+    for (m.blocks) |b| if (b == .image) return true;
+    return false;
+}
+
+const TitleBuffer = [4 * TITLE_MAX_BYTES]u8;
+
+fn displayTitle(source: []const u8, buf: *TitleBuffer) []const u8 {
+    if (!std.mem.startsWith(u8, source, SKILL_INVOCATION_LEAD)) return source;
+    return skillInvocationTitle(source, buf) orelse utf8.pagePrefix(source, TITLE_MAX_BYTES);
+}
+
+fn titlesEql(a: []const u8, b: []const u8) bool {
+    var a_buf: TitleBuffer = undefined;
+    var b_buf: TitleBuffer = undefined;
+    return std.mem.eql(u8, displayTitle(a, &a_buf), displayTitle(b, &b_buf));
+}
+
+const BoundedBytes = struct {
+    bytes: [2 * TITLE_MAX_BYTES]u8 = undefined,
+    len: usize = 0,
+    total: usize = 0,
+    special: bool = false,
+
+    fn put(self: *BoundedBytes, piece: []const u8) void {
+        const n = @min(piece.len, self.bytes.len - self.len);
+        @memcpy(self.bytes[self.len..][0..n], piece[0..n]);
+        self.len += n;
+        self.total += piece.len;
+        if (std.mem.indexOfAny(u8, piece, " \t\n\"'\\") != null) self.special = true;
+    }
+
+    fn slice(self: *const BoundedBytes) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+fn readJsonString(scanner: *std.json.Scanner, value: *BoundedBytes) bool {
+    value.* = .{};
+    while (true) {
+        switch (scanner.next() catch return false) {
+            .partial_string => |piece| value.put(piece),
+            .partial_string_escaped_1 => |piece| value.put(&piece),
+            .partial_string_escaped_2 => |piece| value.put(&piece),
+            .partial_string_escaped_3 => |piece| value.put(&piece),
+            .partial_string_escaped_4 => |piece| value.put(&piece),
+            .string => |piece| {
+                value.put(piece);
+                return true;
+            },
+            else => return false,
+        }
+    }
+}
+
+fn appendArgument(line: *BoundedBytes, value: *const BoundedBytes) void {
+    line.put(" ");
+    if (value.total > 0 and !value.special) return line.put(value.slice());
+    var quoted_buf: [6 * 2 * TITLE_MAX_BYTES + 2]u8 = undefined;
+    var quoted: std.Io.Writer = .fixed(&quoted_buf);
+    std.json.Stringify.encodeJsonString(value.slice(), .{}, &quoted) catch return;
+    line.put(quoted.buffered());
+}
+
+fn skillInvocationTitle(record: []const u8, buf: *TitleBuffer) ?[]const u8 {
+    var nesting_buf: [512]u8 = undefined;
+    var nesting = std.heap.FixedBufferAllocator.init(&nesting_buf);
+    var scanner = std.json.Scanner.initCompleteInput(nesting.allocator(), record);
+    defer scanner.deinit();
+    if ((scanner.next() catch return null) != .object_begin) return null;
+    var line: BoundedBytes = .{};
+    var value: BoundedBytes = .{};
+    var named = false;
+    while (true) {
+        const key = switch (scanner.next() catch return null) {
+            .object_end => break,
+            .string => |key| key,
+            else => return null,
+        };
+        if (std.mem.eql(u8, key, "invocation_name")) {
+            if (named or !readJsonString(&scanner, &value)) return null;
+            line.put("/");
+            line.put(value.slice());
+            named = true;
+        } else if (std.mem.eql(u8, key, "arguments")) {
+            if (!named or (scanner.next() catch return null) != .object_begin) return null;
+            while (true) {
+                const argument_key = switch (scanner.next() catch return null) {
+                    .object_end => break,
+                    .string => |argument_key| argument_key,
+                    else => return null,
+                };
+                if (!std.mem.eql(u8, argument_key, "values")) {
+                    scanner.skipValue() catch return null;
+                    continue;
+                }
+                if ((scanner.next() catch return null) != .array_begin) return null;
+                while ((scanner.peekNextTokenType() catch return null) != .array_end) {
+                    if (!readJsonString(&scanner, &value)) return null;
+                    appendArgument(&line, &value);
+                }
+                _ = scanner.next() catch return null;
+            }
+        } else scanner.skipValue() catch return null;
+    }
+    if (!named or (scanner.next() catch return null) != .end_of_document) return null;
+    return utf8.pagePrefix(printableTitle(line.slice(), buf), TITLE_MAX_BYTES);
+}
+
+fn printableTitle(text: []const u8, buf: *TitleBuffer) []const u8 {
+    const replacement = "\u{FFFD}";
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < text.len and len <= TITLE_MAX_BYTES) {
+        const width = std.unicode.utf8ByteSequenceLength(text[i]) catch 0;
+        const codepoint: ?u21 = if (width == 0 or i + width > text.len) null else std.unicode.utf8Decode(text[i..][0..width]) catch null;
+        const step: usize = if (codepoint != null) width else 1;
+        defer i += step;
+        if (codepoint) |cp| {
+            if (cp == '\r' and i + 1 < text.len and text[i + 1] == '\n') continue;
+            const control = (cp < 0x20 and cp != '\n' and cp != '\t') or (cp >= 0x7f and cp < 0xa0);
+            if (!control) {
+                @memcpy(buf[len..][0..width], text[i..][0..width]);
+                len += width;
+                continue;
+            }
+        }
+        @memcpy(buf[len..][0..replacement.len], replacement);
+        len += replacement.len;
+    }
+    return buf[0..len];
 }
 
 fn renderMeta(
@@ -647,7 +788,8 @@ fn renderMeta(
     try w.writeAll(",\"model\":");
     try util_json.writeJsonString(w, fields.model);
     try w.print(",\"last_modified_ns\":{d},\"message_count\":{d},\"title_guess\":", .{ last_modified_ns, fields.message_count });
-    try util_json.writeJsonString(w, fields.title_guess);
+    var title_buf: TitleBuffer = undefined;
+    try util_json.writeJsonString(w, displayTitle(fields.title_guess, &title_buf));
     try w.print(",\"compact_boundary\":{d},\"compact_summary\":", .{fields.compact_boundary});
     if (fields.compact_summary) |summary| {
         try util_json.writeJsonString(w, summary);
@@ -2053,7 +2195,12 @@ fn readMeta(session_dir: []const u8, allocator: std.mem.Allocator) !struct {
     const kv_str = if (root.object.get("kernel_version")) |v| (if (v == .string) v.string else "") else "";
 
     const message_count = if (mc_v == .integer) std.math.cast(usize, mc_v.integer) orelse return error.InvalidMeta else 0;
-    const title = try allocator.dupe(u8, if (title_v == .string) title_v.string else "");
+    const stored_title = if (title_v == .string) title_v.string else "";
+    const rederived = if (context_blocks.isRenderedPrefix(stored_title) or std.mem.startsWith(u8, stored_title, SKILL_INVOCATION_LEAD))
+        try rederivedTitle(session_dir, allocator)
+    else
+        null;
+    const title = rederived orelse try allocator.dupe(u8, stored_title);
     errdefer allocator.free(title);
     const model = try allocator.dupe(u8, if (model_v == .string) model_v.string else "");
     errdefer allocator.free(model);
@@ -2069,6 +2216,48 @@ fn readMeta(session_dir: []const u8, allocator: std.mem.Allocator) !struct {
         .writer_product = writer_product,
         .kernel_version = kernel_version,
     };
+}
+
+fn rederivedTitle(session_dir: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{session_dir}) catch return null;
+    const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return null;
+    defer _ = pfs.close(fd);
+
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    var line_start: usize = 0;
+    var saw_image = false;
+    while (true) {
+        while (std.mem.indexOfScalarPos(u8, bytes.items, line_start, '\n')) |nl| {
+            const line = bytes.items[line_start..nl];
+            line_start = nl + 1;
+            if (line.len == 0) continue;
+            const m = (try parseTitleLine(line, allocator)) orelse return null;
+            defer m.deinit(allocator);
+            if (messageTitle(m)) |source| {
+                var title_buf: TitleBuffer = undefined;
+                return try allocator.dupe(u8, displayTitle(source, &title_buf));
+            }
+            if (hasUserImage(m)) saw_image = true;
+        }
+        const room = LEGACY_TITLE_SCAN_BYTES - bytes.items.len;
+        if (room == 0) return null;
+        const n = readChunk(fd, chunk[0..@min(chunk.len, room)]) catch return null;
+        if (n == 0) return if (saw_image) try allocator.dupe(u8, IMAGE_TITLE) else null;
+        try bytes.appendSlice(allocator, chunk[0..n]);
+    }
+}
+
+fn parseTitleLine(line: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!?msg_mod.Message {
+    if (parseMessageLine(line, allocator)) |m| return m else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+    const repaired = try utf8.repairInvalidUtf8(allocator, line);
+    defer allocator.free(repaired);
+    const m = parseMessageLine(repaired, allocator) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    return m;
 }
 
 fn readMetaJson(session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !std.json.Parsed(std.json.Value) {
@@ -2616,6 +2805,50 @@ test "title_guess: 纯图首条不锁死标题,后续 user text 胜出;全程无
         defer a.free(raw);
         try std.testing.expect(std.mem.indexOf(u8, raw, "\"title_guess\":\"fix the login bug\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, raw, "[image]") == null);
+    }
+}
+
+test "title_guess: 跳过宿主上下文、host 消息和门控注入,用户在别处打的标签照常做标题" {
+    const a = std.testing.allocator;
+    const context = (try context_blocks.render(a, &.{.{ .label = "currentDate", .text = "Today's date is 2026/12/19." }})).?;
+    defer a.free(context);
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendUserParts(&.{.{ .text = context }});
+    try conv.appendHostText("a note the host added");
+    try conv.appendText(.user, "[progress update]\nsay where you are");
+    try std.testing.expectEqualStrings("", titleGuess(conv.messages.items));
+    try conv.appendUserParts(&.{ .{ .text = context }, .{ .text = "<system-reminder> is a tag I saw" } });
+    try conv.appendText(.user, "later");
+    try std.testing.expectEqualStrings("<system-reminder> is a tag I saw", titleGuess(conv.messages.items));
+
+    var typed = Conversation.init(a);
+    defer typed.deinit();
+    const forged = try std.mem.concat(a, u8, &.{ "see: ", context });
+    defer a.free(forged);
+    try typed.appendText(.user, forged);
+    try std.testing.expectEqualStrings(utf8.pagePrefix(forged, 80), titleGuess(typed.messages.items));
+}
+
+test "title_guess: Skill 调用记作用户打的 /名字 参数,清掉控制字符并截到 80 字节" {
+    const a = std.testing.allocator;
+    const lead = "{\"type\":\"metask.skill-invocation/v1\",\"catalog_revision\":\"" ++ "a" ** 64 ++ "\",\"skill_id\":\"" ++ "b" ** 64 ++ "\",\"invocation_name\":\"notes\",\"arguments\":{\"values\":[";
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ lead ++ "]}}", "/notes" },
+        .{ lead ++ "\"v1.2\",\"two words\",\"\",\"it's\",\"a\\\\b\",\"line\\nbreak\"]}}", "/notes v1.2 \"two words\" \"\" \"it's\" \"a\\\\b\" \"line\\nbreak\"" },
+        .{ lead ++ "\"red\\u001b[31m\",\"del\\u007f\",\"c1\\u0085\",\"crlf\\r\"]}}", "/notes red\u{FFFD}[31m del\u{FFFD} c1\u{FFFD} crlf\u{FFFD}" },
+        .{ lead ++ "\"" ++ "é" ** 60 ++ "\"]}}", "/notes " ++ "é" ** 36 },
+        .{ lead ++ "\"x\"]}", lead ++ "\"x\"]}" },
+    };
+    for (cases) |case| {
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, case[0]);
+        try conv.appendText(.user, "# Skill: notes\n\nWrite the notes.");
+        var buf: TitleBuffer = undefined;
+        const title = displayTitle(titleGuess(conv.messages.items), &buf);
+        try std.testing.expectEqualStrings(utf8.pagePrefix(case[1], 80), title);
+        try std.testing.expect(title.len <= 80);
     }
 }
 

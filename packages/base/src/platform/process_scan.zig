@@ -126,7 +126,8 @@ pub fn alive(pid: Pid) bool {
 ///   not count).
 /// - Linux: any `/proc/<pid>/fd/<n>` whose link names the file. Only the link
 ///   is read, never the file it names, so a hung network mount cannot stall it.
-/// - Windows: an open that shares nothing fails with a sharing violation.
+/// - Windows: an open that shares nothing fails with a sharing violation, and
+///   one that asks to write also fails for an image a process has loaded.
 pub fn heldOpenByOthers(path: [*:0]const u8) error{ Unsupported, ScanFailed }!bool {
     return switch (native_os) {
         .macos => heldOpenMacos(path),
@@ -134,6 +135,108 @@ pub fn heldOpenByOthers(path: [*:0]const u8) error{ Unsupported, ScanFailed }!bo
         .windows => heldOpenWindows(path),
         else => error.Unsupported,
     };
+}
+
+pub const Holder = struct {
+    pid: Pid,
+    path: []const u8,
+};
+
+pub fn openUnder(arena: std.mem.Allocator, io: std.Io, root: []const u8, files: []const [:0]const u8) Error!?Holder {
+    switch (native_os) {
+        .linux => return openUnderLinux(arena, io, root),
+        .macos, .windows => {
+            for (try librariesFirst(arena, files)) |file| {
+                if (try heldOpenByOthers(file)) return .{ .pid = 0, .path = file };
+            }
+            return null;
+        },
+        else => return error.Unsupported,
+    }
+}
+
+fn openUnderLinux(arena: std.mem.Allocator, io: std.Io, root: []const u8) Error!?Holder {
+    if (native_os != .linux) return error.ScanFailed;
+    const own: Pid = @intCast(std.c.getpid());
+    var proc = std.Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return error.ScanFailed;
+    defer proc.close(io);
+    var it = proc.iterate();
+    while (it.next(io) catch return error.ScanFailed) |entry| {
+        const pid = std.fmt.parseInt(Pid, entry.name, 10) catch continue;
+        if (pid == own) continue;
+        if (try linuxFdUnder(arena, io, pid, root)) |path| return .{ .pid = pid, .path = path };
+        if (try linuxMapUnder(arena, io, pid, root)) |path| return .{ .pid = pid, .path = path };
+    }
+    return null;
+}
+
+fn linuxFdUnder(arena: std.mem.Allocator, io: std.Io, pid: Pid, root: []const u8) Error!?[]const u8 {
+    var name_buf: [64]u8 = undefined;
+    const fd_path = std.fmt.bufPrint(&name_buf, "/proc/{d}/fd", .{pid}) catch return null;
+    var fds = std.Io.Dir.cwd().openDir(io, fd_path, .{ .iterate = true }) catch return null;
+    defer fds.close(io);
+    var it = fds.iterate();
+    while (it.next(io) catch return null) |fd| {
+        var target_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = fds.readLink(io, fd.name, &target_buf) catch continue;
+        const named = withoutDeletedSuffix(target_buf[0..n]);
+        if (isUnder(root, named)) return try arena.dupe(u8, named);
+    }
+    return null;
+}
+
+fn linuxMapUnder(arena: std.mem.Allocator, io: std.Io, pid: Pid, root: []const u8) Error!?[]const u8 {
+    _ = io;
+    var name_buf: [64]u8 = undefined;
+    const maps_path = std.fmt.bufPrintZ(&name_buf, "/proc/{d}/maps", .{pid}) catch return null;
+    const pfs = @import("fs.zig");
+    const fd = pfs.open(maps_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (fd < 0) return null;
+    defer pfs.close(fd);
+    const scratch = std.heap.page_allocator;
+    const maps = try readProcFile(scratch, fd, 64 << 20) orelse return null;
+    defer scratch.free(maps);
+    var lines = std.mem.splitScalar(u8, maps, '\n');
+    while (lines.next()) |line| {
+        const slash = std.mem.indexOfScalar(u8, line, '/') orelse continue;
+        const named = withoutDeletedSuffix(line[slash..]);
+        if (isUnder(root, named)) return try arena.dupe(u8, named);
+    }
+    return null;
+}
+
+fn readProcFile(scratch: std.mem.Allocator, fd: c_int, limit: usize) Error!?[]u8 {
+    const pfs = @import("fs.zig");
+    var data: std.ArrayList(u8) = .empty;
+    errdefer data.deinit(scratch);
+    var chunk: [16 * 1024]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, &chunk);
+        if (n < 0) {
+            if (pfs.lastErrnoIs(.INTR)) continue;
+            if (!pfs.lastErrnoIs(.SRCH)) return error.ScanFailed;
+            data.deinit(scratch);
+            return null;
+        }
+        if (n == 0) break;
+        const read: usize = @intCast(n);
+        if (data.items.len + read > limit) return error.ScanFailed;
+        try data.appendSlice(scratch, chunk[0..read]);
+    }
+    return try data.toOwnedSlice(scratch);
+}
+
+fn librariesFirst(arena: std.mem.Allocator, files: []const [:0]const u8) error{OutOfMemory}![]const [:0]const u8 {
+    var ordered: std.ArrayList([:0]const u8) = try .initCapacity(arena, files.len);
+    for (files) |file| if (isSharedLibrary(file)) ordered.appendAssumeCapacity(file);
+    for (files) |file| if (!isSharedLibrary(file)) ordered.appendAssumeCapacity(file);
+    return ordered.items;
+}
+
+fn isSharedLibrary(path: []const u8) bool {
+    const name = std.fs.path.basename(path);
+    return std.mem.endsWith(u8, name, ".dylib") or std.mem.endsWith(u8, name, ".so") or
+        std.mem.indexOf(u8, name, ".so.") != null or std.ascii.endsWithIgnoreCase(name, ".dll");
 }
 
 fn heldOpenMacos(path: [*:0]const u8) error{ScanFailed}!bool {
@@ -184,15 +287,31 @@ fn heldOpenWindows(path: [*:0]const u8) error{ScanFailed}!bool {
     if (utf8.len >= wide.len) return error.ScanFailed;
     const len = std.unicode.utf8ToUtf16Le(&wide, utf8) catch return error.ScanFailed;
     wide[len] = 0;
-    const handle = CreateFileW(wide[0..len :0].ptr, GENERIC_READ, 0, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+    return switch (openShared(wide[0..len :0], GENERIC_READ | FILE_WRITE_DATA)) {
+        .opened => false,
+        .shared => true,
+        .refused => switch (openShared(wide[0..len :0], GENERIC_READ)) {
+            .opened => false,
+            .shared => true,
+            .refused, .failed => error.ScanFailed,
+        },
+        .failed => error.ScanFailed,
+    };
+}
+
+const SharedOpen = enum { opened, shared, refused, failed };
+
+fn openShared(path: [:0]const u16, access: u32) SharedOpen {
+    const handle = CreateFileW(path.ptr, access, 0, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
     if (handle == win.INVALID_HANDLE_VALUE) {
         return switch (GetLastError()) {
-            ERROR_SHARING_VIOLATION => true,
-            else => error.ScanFailed,
+            ERROR_SHARING_VIOLATION => .shared,
+            ERROR_ACCESS_DENIED, ERROR_WRITE_PROTECT => .refused,
+            else => .failed,
         };
     }
     win.CloseHandle(handle);
-    return false;
+    return .opened;
 }
 
 // ── macOS ────────────────────────────────────────────────────────────────────
@@ -342,9 +461,12 @@ extern "kernel32" fn CreateFileW(
 ) callconv(.winapi) win.HANDLE;
 extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 const GENERIC_READ: u32 = 0x8000_0000;
+const FILE_WRITE_DATA: u32 = 0x0002;
 const OPEN_EXISTING: u32 = 3;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const ERROR_SHARING_VIOLATION: u32 = 32;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_WRITE_PROTECT: u32 = 19;
 
 fn listWindows(arena: std.mem.Allocator, prefix: []const u8, out: *std.ArrayList(Process)) Error!void {
     if (!is_windows) return error.Unsupported;
@@ -463,6 +585,47 @@ test "listUnder finds a child running from a prefix, with its parent, and termin
     try testing.expect(!alive(child_pid));
 }
 
+test "a procfs read goes to the end of the file; a read error or a file past the limit fails the scan" {
+    if (is_windows) return error.SkipZigTest;
+    const pfs = @import("fs.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "maps", .data = "0123456789" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const maps = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/maps", .{root}, 0);
+    defer testing.allocator.free(maps);
+    const dir = try testing.allocator.dupeZ(u8, root);
+    defer testing.allocator.free(dir);
+
+    const whole = pfs.open(maps.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expect(whole >= 0);
+    const bytes = (try readProcFile(testing.allocator, whole, 64)).?;
+    defer testing.allocator.free(bytes);
+    pfs.close(whole);
+    try testing.expectEqualStrings("0123456789", bytes);
+
+    const long = pfs.open(maps.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expect(long >= 0);
+    defer pfs.close(long);
+    try testing.expectError(error.ScanFailed, readProcFile(testing.allocator, long, 4));
+
+    const unreadable = pfs.open(dir.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expect(unreadable >= 0);
+    defer pfs.close(unreadable);
+    try testing.expectError(error.ScanFailed, readProcFile(testing.allocator, unreadable, 64));
+}
+
+test "the open-file check looks at shared libraries first" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const files = [_][:0]const u8{ "/sdk/include/agentcore.h", "/sdk/lib/libagentcore.a", "/sdk/lib/libagentcore.dylib", "/sdk/bin/rg", "/sdk/lib/libagentcore.so", "/sdk/lib/agentcore.dll" };
+    const ordered = try librariesFirst(arena_state.allocator(), &files);
+    const expected = [_][]const u8{ "/sdk/lib/libagentcore.dylib", "/sdk/lib/libagentcore.so", "/sdk/lib/agentcore.dll", "/sdk/include/agentcore.h", "/sdk/lib/libagentcore.a", "/sdk/bin/rg" };
+    try testing.expectEqual(expected.len, ordered.len);
+    for (expected, ordered) |want, got| try testing.expectEqualStrings(want, got);
+}
+
 test "heldOpenByOthers sees a child holding a file, not this process, and nobody once it exits" {
     if (native_os != .macos and native_os != .linux and !is_windows) return error.SkipZigTest;
     const pfs = @import("fs.zig");
@@ -499,7 +662,39 @@ test "heldOpenByOthers sees a child holding a file, not this process, and nobody
     try testing.expect(!try heldOpenByOthers(path.ptr));
 }
 
+test "heldOpenByOthers sees a library a process has loaded, and not a read-only file nobody has open" {
+    if (!is_windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const library = try std.fmt.allocPrintSentinel(testing.allocator, "{s}\\metask_agentcore.dll", .{root}, 0);
+    defer testing.allocator.free(library);
+    try std.Io.Dir.cwd().copyFile("C:\\Windows\\System32\\version.dll", std.Io.Dir.cwd(), library, testing.io, .{});
+    try testing.expect(!try heldOpenByOthers(library.ptr));
+
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(testing.allocator, library);
+    defer testing.allocator.free(wide);
+    const module = LoadLibraryW(wide.ptr) orelse return error.TestUnexpectedResult;
+    var loaded = true;
+    defer if (loaded) {
+        _ = FreeLibrary(module);
+    };
+    try testing.expect(try heldOpenByOthers(library.ptr));
+    _ = FreeLibrary(module);
+    loaded = false;
+    try testing.expect(!try heldOpenByOthers(library.ptr));
+
+    try testing.expect(SetFileAttributesW(wide.ptr, FILE_ATTRIBUTE_READONLY) != 0);
+    defer _ = SetFileAttributesW(wide.ptr, FILE_ATTRIBUTE_NORMAL);
+    try testing.expect(!try heldOpenByOthers(library.ptr));
+}
+
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?win.HMODULE;
+extern "kernel32" fn FreeLibrary(hLibModule: win.HMODULE) callconv(.winapi) c_int;
+extern "kernel32" fn SetFileAttributesW(lpFileName: [*:0]const u16, dwFileAttributes: u32) callconv(.winapi) c_int;
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 extern "kernel32" fn GetProcessId(Process: win.HANDLE) callconv(.winapi) u32;
 
 extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;

@@ -23,7 +23,7 @@ metacodes-core 是一个**无 UI、无 CLI** 的 LLM 编码-agent 引擎。它�
 
 ### 1.1 四条 load-bearing 设计不变式(前端开发者必须知道)
 
-1. **core↔UI 隔离**。`src/lib.zig` 的 import 闭包不得进入应用侧(`apps/cli/src/` 下的 `repl/`、`web/`、
+1. **core↔UI 隔离**。`src/lib.zig` 的 import 闭包不得进入应用侧(`apps/cli/src/` 下的 `web/`、
    `daemon/`、`app/`、`main.zig`、`session_service.zig`、`session_intent.zig`,以及 `packages/runner/`)。
    `zig build test:lib` 只证明库能单独编译:惰性分析不编译没人调用的 import,证明不了隔离。
    `zig build subsystem:boundary`(`scripts/subsystem_boundary_gate.zig`)在源码层沿每条
@@ -73,7 +73,7 @@ provenance sidecar 各按自己的 artifact schema 校验（formal v4 manifest +
 | `teamwork` | `packages/teamwork/src/` · `metacodes-teamwork` | 团队角色、seat、manager、judge、SWE loop、teamwork MCP server | base、ai、kernel、guard、coding |
 | `facade` | `src/` | `lib.zig`(`metacodes-core` 的对外门面,汇总导出除 lsp 外的以上各包) · `internal.zig`(运行器访问下层的仓内入口) | 以上各包 |
 | `agentcore` | `packages/agentcore/` | C ABI v1 | base、ai、kernel、guard、coding、session、teamwork |
-| `runner` | `packages/runner/src/` · `metacodes-runner` | cli 和 headless 运行器共用的启动、headless 运行与内核自有子命令,主要是 `startup` · `app` · `app/` · `headless` · `stream_json_backend` · `kernel_commands`,入口 `runner_main`(可执行文件 `metacodes-runner`);哪些命令已从 cli 迁入、主要文件各做什么,见[运行器文档](HEADLESS_RUNNER.md#where-it-lives);只经 `metacodes-internal` 访问下层 | 除 `agentcore` 外的以上各包 |
+| `runner` | `packages/runner/src/` · `metacodes-runner` | cli 和 headless 运行器共用的启动、headless 运行与内核自有子命令,主要是 `startup` · `app` · `app/` · `headless` · `stream_json_backend` · `kernel_commands` · `dispatch` · `runner_cli`;CLI 发布单元在 `apps/metacodes/main.zig` 内直接分派 `metacodes runner` 与内核子命令,独立入口 `runner_main`(可执行文件 `metacodes-runner`)仅保留给 AgentCore bundle;哪些命令已从 cli 迁入、主要文件各做什么,见[运行器文档](HEADLESS_RUNNER.md#where-it-lives);只经 `metacodes-internal` 访问下层 | 除 `agentcore` 外的以上各包 |
 | `cli`(前端,不在 core 里) | `apps/cli/` | 终端、Web 和 daemon 使用 `metacodes-base`、`platform` 和 `agentcore-sdk`，内联测试单独链接 ABI 实现（见[拆仓库方案](REPO_SPLIT_DESIGN.md) §8.2） | base、agentcore |
 | `launcher` | `apps/metacodes/` | 可执行入口装配前端、共享运行器和 AgentCore ABI 实现 | base、agentcore、runner、cli |
 | `testing` | `tests/_harness/`、`tests/helpers/` | 测试工具 | 除 `cli`、`launcher` 外的以上各包 |
@@ -229,7 +229,7 @@ pub const UiBackend = struct {
 - **借用切片纪律**:emit 的 ev 内所有 `[]const u8` 在 emit 返回后失效。in-process 后端立即拷进
   自己的缓冲;out-of-process 后端在 emit 内同步序列化(CoreEvent 全可序列化,见 §6.4)。
 - **线程性**:emit 可能在 agent_loop 线程或工具 worker 线程被调(`tool_progress` 跨线程);后端
-  实现自负线程安全(TuiBackend 内部持 RenderRegion 锁)。
+  实现自负线程安全。
 
 ### 3.2 CoreEvent — core 告诉前端"发生了什么"(语义事件,非渲染指令)
 
@@ -513,9 +513,7 @@ pub const Phase = enum(u8) { input = 0, generating = 1 };
 **本 Run 的下一次请求就带上它**(空白消息丢弃;slice 用传给 `run()` 的 allocator 释放,in-process
 后端须用同一个 allocator 分配);`interrupt` 在边界结束本 Run(`aborted`,`evaluation_budget` →
 `budget`),它补充而不取代 AbortSignal 的动中断;max_tokens 续写边界不 poll(续写段必须仍是同一个
-答案)。生产方决定什么可转向:TuiBackend 只交出普通 prompt,`/命令`、`!shell`、`exit` 留在队列由
-REPL 在 Run 结束后派发。REPL 里 Run 内的边界由 `run()` 消费,Run 结束时仍留在队列里的由 loop.zig
-合并成下一个 Run 的输入。AgentCore Session 的 backend.poll 恒返 null:Session 的活动 Run 输入走
+答案)。生产方决定什么可转向。AgentCore Session 的 backend.poll 恒返 null:Session 的活动 Run 输入走
 带类型的第二条缝 `Options.run_inputs`(`core/run_input.zig` 的 `Queue`,#270)——同一个边界、同样
 跳过续写边界,但每条输入有 Host 给的 id、按接受序采纳(逐条追加原文、不 trim)、每条采纳发
 `CoreEvent.input_adopted{input_id, sequence, turn}`,Run 结束时关窗得 accepted/adopted 两个计数
@@ -877,7 +875,7 @@ storage_error、各种 id 与 flag)从来不是超限的原因,却是结果可�
 
 **已登记的缺口(别当成已解决)**:`job_id` 自身由随机字节生成,按 contract 的定义它就是
 random id,所以后台命令跨 run 仍不逐字节一致。它不能简单换成序号——同一个值同时用作
-`/tmp/metacodes-jobs/<uid>/<id>.out` 的文件名,而该目录跨进程共享,序号会撞。真正修法是把
+`<tmp>/metacodes-jobs-<uid>/<id>.out` 的文件名,而该目录跨进程共享,序号会撞。真正修法是把
 **文件标识**与**模型可见句柄**分开,属于 JobRegistry 所有权议题(与 spool 清理同源)。删掉
 路径把暴露面收窄到每条后台命令一个短不透明 token,并且不再泄露宿主临时目录,但没有做完。
 

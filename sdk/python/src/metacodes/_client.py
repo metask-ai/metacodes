@@ -39,6 +39,35 @@ DEFAULT_MAX_TURNS = 400
 # close the parent Session either.
 _CALLBACK = threading.local()
 
+_TOOL_CALLS = threading.local()
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    session_id: str
+    run_id: int
+    job_id: Optional[str]
+
+
+class _InToolCall:
+    def __init__(self, context: Optional[ToolContext]) -> None:
+        self._context = context
+
+    def __enter__(self) -> None:
+        if not hasattr(_TOOL_CALLS, "stack"):
+            _TOOL_CALLS.stack = []
+        _TOOL_CALLS.stack.append(self._context)
+
+    def __exit__(self, *_: Any) -> None:
+        _TOOL_CALLS.stack.pop()
+
+
+def current_tool_context() -> ToolContext:
+    stack = getattr(_TOOL_CALLS, "stack", ())
+    if not stack or stack[-1] is None:
+        raise RuntimeError("current_tool_context() is only valid inside a Python tool handler")
+    return stack[-1]
+
 
 class _InCallback:
     def __init__(self, handle: Optional[int]) -> None:
@@ -150,6 +179,17 @@ class _RunThread:
             raise
 
 
+class _RunAbort:
+    def __init__(self) -> None:
+        self.run_id = 0
+        self.requested = False
+        self.delivered = False
+        self.ended = False
+
+
+_STOP_ABORTED = next(code for code, name in n.STOP_REASONS.items() if name == "aborted")
+
+
 SHELL_TOOLS = ("Bash", "BashOutput", "KillShell")
 _API_KEY_ENV = {
     "anthropic": ("ANTHROPIC_API_KEY",),
@@ -194,12 +234,55 @@ def tool(
     return wrap
 
 
+@dataclass(frozen=True)
+class WebSearchBackend:
+    base_url: str
+    model: Optional[str] = None
+    api_key: Optional[str] = field(default=None, repr=False)
+    auth_scheme: Optional[str] = None
+
+    def _request(self) -> Dict[str, str]:
+        if not isinstance(self.base_url, str) or not self.base_url:
+            raise TypeError("web_search.base_url must be a non-empty string")
+        request = {"base_url": self.base_url}
+        for name in ("model", "api_key", "auth_scheme"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                raise TypeError("web_search.%s must be a non-empty string" % name)
+            request[name] = value
+        return request
+
+
+def _route_request(
+    provider_code: int, protocol: int, base_url: str, api_key: str, model: str, web_search: Dict[str, str]
+) -> Dict[str, Any]:
+    return {
+        "provider_kind_code": provider_code,
+        "protocol_kind_code": protocol,
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": model,
+        "web_search": web_search,
+    }
+
+
 @dataclass
 class UiRequest:
     """A request the agent needs answered: a permission or a question."""
 
     kind: str
     data: Dict[str, Any]
+
+    @property
+    def reason(self) -> Optional[str]:
+        return self.data.get("reason")
+
+    @property
+    def tool_server(self) -> Optional[str]:
+        tool = self.data.get("tool")
+        return tool.get("server") if isinstance(tool, dict) else None
 
     def _permission(self, choice: str) -> Dict[str, Any]:
         if self.kind != "permission":
@@ -424,7 +507,15 @@ class Runtime:
 
     def _make_execute(self, host_tool: Tool) -> Callable[..., int]:
         def execute(_ctx: Any, run: Any, arguments: n.BytesView, out: Any) -> int:
-            with _InCallback(run.contents.session if run else None):
+            context = None
+            if run:
+                job = n.view_bytes(run.contents.job_id)
+                context = ToolContext(
+                    session_id=n.view_bytes(run.contents.session_id).decode("utf-8"),
+                    run_id=run.contents.run_id,
+                    job_id=job.decode("utf-8") if job else None,
+                )
+            with _InCallback(run.contents.session if run else None), _InToolCall(context):
                 return run_tool(arguments, out)
 
         def run_tool(arguments: n.BytesView, out: Any) -> int:
@@ -605,6 +696,7 @@ class Session:
         persist_transcript: bool = False,
         diagnostic_events: bool = False,
         extended_events: bool = False,
+        background_host_tools: bool = True,
         has_pending_input: Optional[Callable[[Dict[str, Any]], bool]] = None,
         tools: Optional[Sequence[str]] = None,
         permission_mode: str = "default",
@@ -614,6 +706,7 @@ class Session:
         ask: Sequence[str] = (),
         deny: Sequence[str] = (),
         model_capabilities: Sequence[ModelCapability] = (),
+        web_search: Optional[WebSearchBackend] = None,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_ui_request: Optional[Callable[[UiRequest], Optional[Dict[str, Any]]]] = None,
     ) -> None:
@@ -621,6 +714,8 @@ class Session:
             raise TypeError("persist_transcript must be a boolean")
         if not isinstance(diagnostic_events, bool) or not isinstance(extended_events, bool):
             raise TypeError("diagnostic_events and extended_events must be booleans")
+        if not isinstance(background_host_tools, bool):
+            raise TypeError("background_host_tools must be a boolean")
         if has_pending_input is not None and not callable(has_pending_input):
             raise TypeError("has_pending_input must be callable")
         if provider not in n.PROVIDERS:
@@ -637,11 +732,16 @@ class Session:
             if provider != "openai":
                 raise ValueError("openai_protocol applies to provider='openai' only")
             protocol = n.OPENAI_PROTOCOL_RESPONSES
+        if web_search is not None and not isinstance(web_search, WebSearchBackend):
+            raise TypeError("web_search must be a WebSearchBackend")
+        search_request = web_search._request() if web_search is not None else None
         if api_key is None:
             for name in _API_KEY_ENV[provider] + ("METACODES_API_KEY",):
                 if os.environ.get(name):
                     api_key = os.environ[name]
                     break
+        if search_request is not None and not api_key:
+            raise ValueError("web_search needs the Session's api_key")
         if tools is None:
             tools = list(runtime.tools) + [host_tool.name for host_tool in runtime.host_tools]
             if shell == "disabled":
@@ -657,6 +757,8 @@ class Session:
         self._handle_lock = threading.Lock()
         self._next_run_id = 1
         self._active_run_id = 0
+        self._active_run: Optional[_RunAbort] = None
+        self._abort_lock = threading.Lock()
         self._next_input_id = 1
         self._state: Optional[_RunState] = None
         self._run_on_event: Optional[Callable[[Dict[str, Any]], None]] = None
@@ -709,6 +811,7 @@ class Session:
         callbacks.flags = (
             (n.CALLBACK_FLAG_DIAGNOSTIC_EVENTS if diagnostic_events else 0)
             | (n.CALLBACK_FLAG_EXTENDED_EVENTS if extended_events else 0)
+            | (n.CALLBACK_FLAG_BACKGROUND_HOST_TOOLS if background_host_tools else 0)
         )
         handle = ctypes.c_void_p()
         diagnostic = n.OwnedBytes()
@@ -730,12 +833,43 @@ class Session:
             )
         self._lib.check("session.create", status, diagnostic)
         self._handle = handle
+        if search_request is not None:
+            try:
+                self._set_route(_route_request(n.PROVIDERS[provider], protocol, base_url or "", api_key, model, search_request))
+            except BaseException:
+                destroyed = n.OwnedBytes()
+                self._lib.api.session.contents.destroy(self._handle, ctypes.byref(destroyed))
+                self._lib.take_diagnostic(destroyed)
+                self._handle = ctypes.c_void_p()
+                raise
+
+    def _set_route(self, route: Dict[str, Any]) -> Dict[str, Any]:
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.session_control.contents.set_route(
+            self._handle, arena.view(json.dumps(route)), ctypes.byref(output), ctypes.byref(diagnostic)
+        )
+        data = self._lib.take_bytes(output)
+        self._lib.check("session.set_route", status, diagnostic)
+        return json.loads(data.decode("utf-8"))
 
     # Callbacks run on AgentCore threads; ctypes takes the GIL for them.
 
     def _event(self, _ctx: Any, _run: Any, view: n.BytesView) -> int:
         with _InCallback(self._handle.value):
+            if _run:
+                self._resend_abort(_run.contents)
             return self._dispatch_event(view, bool(_run))
+
+    def _resend_abort(self, run: Any) -> None:
+        with self._abort_lock:
+            record = self._active_run
+            if (record is None or not record.requested or record.delivered or record.run_id != run.run_id
+                    or run.session != self._handle.value):
+                return
+            record.delivered = True
+        self._send_abort(run.run_id)
 
     def _dispatch_event(self, view: n.BytesView, is_run_event: bool = True) -> int:
         try:
@@ -817,18 +951,38 @@ class Session:
                 self._responses.pop(address, None)
 
     def _abort_active(self) -> None:
-        run_id = self._active_run_id
-        if run_id and self._handle:
-            diagnostic = n.OwnedBytes()
-            self._lib.api.session.contents.abort(
-                self._handle, run_id, n.ABORT_USER_REQUEST, ctypes.byref(diagnostic)
-            )
-            self._lib.take_diagnostic(diagnostic)
+        self._abort_run(self._active_run)
+
+    def _abort_run(self, record: Optional[_RunAbort]) -> None:
+        if record is None:
+            return
+        with self._abort_lock:
+            if record.ended or record.delivered:
+                return
+            record.requested = True
+            run_id = record.run_id
+        if run_id and n.STATUS_NAMES.get(self._send_abort(run_id)) in ("OK", "TOO_LATE"):
+            with self._abort_lock:
+                record.delivered = True
+
+    def _send_abort(self, run_id: int) -> Optional[int]:
+        if not self._handle:
+            return None
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.session.contents.abort(
+            self._handle, run_id, n.ABORT_USER_REQUEST, ctypes.byref(diagnostic)
+        )
+        self._lib.take_diagnostic(diagnostic)
+        return status
 
     def _finish_run(self) -> None:
         """End the active Run's bookkeeping and free the Session for the next
         Run or close(). Called exactly once per Run, after its native call
         returned."""
+        with self._abort_lock:
+            if self._active_run is not None:
+                self._active_run.ended = True
+            self._active_run = None
         self._active_run_id = 0
         self._run_on_event = None
         self._state = None
@@ -870,7 +1024,8 @@ class Session:
     ) -> RunResult:
         return self._run_input(None, n.RUN_INPUT_CONTINUE_HISTORY, max_turns, stream_retry_budget, on_event, constraints, request_gate)
 
-    def _run_input(self, prompt, kind_code, max_turns, stream_retry_budget, on_event, constraints=None, request_gate=None) -> RunResult:
+    def _run_input(self, prompt, kind_code, max_turns, stream_retry_budget, on_event, constraints=None, request_gate=None, run=None) -> RunResult:
+        record = _RunAbort() if run is None else run
         if not self._handle:
             raise RuntimeError("session is closed")
         if not self._run_lock.acquire(blocking=False):
@@ -915,6 +1070,9 @@ class Session:
             self._run_on_event = on_event
             self._callback_error = None
             self._active_run_id = run_id
+            with self._abort_lock:
+                record.run_id = run_id
+                self._active_run = record
             handle = self._handle
 
             def close_interrupted() -> None:
@@ -922,6 +1080,10 @@ class Session:
                 self._finish_run()
 
             def invoke():
+                with self._abort_lock:
+                    if record.requested:
+                        result.stop_reason_code = _STOP_ABORTED
+                        return n.STATUS_OK
                 args = (handle, run_id, ctypes.byref(run_input), ctypes.byref(options))
                 tail = (ctypes.byref(result), ctypes.byref(diagnostic))
                 if descriptor is None:
@@ -939,7 +1101,7 @@ class Session:
                 self._finish_run()
         # From here the Run is closed exactly once: by _RunThread on an
         # interrupt, otherwise below.
-        call.wait(self._abort_active)
+        call.wait(lambda: self._abort_run(record))
         try:
             state = self._state
             callback_error = self._callback_error
@@ -972,9 +1134,13 @@ class Session:
     ) -> "EventStream":
         """Run ``prompt`` on a background thread and iterate over its events.
 
-        Iterating yields each event dict as it arrives; afterwards
-        ``stream.result`` holds the :class:`RunResult`. ``stream_retry_budget``
-        is :meth:`run`'s.
+        The Run starts when iteration begins, so a stream that is never
+        iterated never runs, and until then :meth:`abort` on the Session does
+        nothing to it and :meth:`submit` raises. Iterating yields each event
+        dict as it arrives; afterwards ``stream.result`` holds the
+        :class:`RunResult`.
+        ``stream.abort()`` before iteration ends the stream ``aborted`` without
+        starting the Run. ``stream_retry_budget`` is :meth:`run`'s.
         """
         return EventStream(self, prompt, max_turns, stream_retry_budget, constraints, request_gate)
 
@@ -1230,15 +1396,13 @@ class EventStream:
         self._queue: "queue.Queue[Any]" = queue.Queue()
         self._error: Optional[BaseException] = None
         self._session = session
+        self._run = _RunAbort()
 
         def work() -> None:
             try:
-                self.result = session.run(
-                    prompt,
-                    max_turns=max_turns,
-                    stream_retry_budget=stream_retry_budget,
-                    on_event=self._queue.put,
-                    constraints=constraints, request_gate=request_gate,
+                self.result = session._run_input(
+                    prompt, n.RUN_INPUT_TEXT, max_turns, stream_retry_budget, self._queue.put,
+                    constraints, request_gate, run=self._run,
                 )
             except BaseException as error:
                 self._error = error
@@ -1246,17 +1410,37 @@ class EventStream:
                 self._queue.put(_DONE)
 
         self._thread = threading.Thread(target=work, name="metacodes-run", daemon=True)
-        self._thread.start()
+        self._start_lock = threading.Lock()
+        self._started = False
+
+    def _start(self) -> bool:
+        with self._start_lock:
+            if self._started:
+                return False
+            self._started = True
+        return True
 
     def __iter__(self) -> Iterator[Dict[str, Any]]:
+        if self._start():
+            self._thread.start()
+        return self._events()
+
+    def _events(self) -> Iterator[Dict[str, Any]]:
         while True:
             item = self._queue.get()
             if item is _DONE:
                 break
             yield item
-        self._thread.join()
+        if self._thread.ident is not None:
+            self._thread.join()
         if self._error is not None:
             raise self._error
 
     def abort(self) -> None:
-        self._session.abort()
+        if self._start():
+            self._run.requested = True
+            self._run.ended = True
+            self.result = RunResult(text="", stop_reason="aborted", turns=0, tool_calls=0, usage=_RunState().usage, segments=[])
+            self._queue.put(_DONE)
+            return
+        self._session._abort_run(self._run)

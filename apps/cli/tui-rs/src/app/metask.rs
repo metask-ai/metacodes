@@ -65,9 +65,16 @@ pub const KEPT_LABELS: [&str; 3] = [
     "Sign out",
 ];
 
+pub const MODEL_UNCHOSEN_LABELS: [&str; 3] = [
+    "Choose a model",
+    "Sign in again (another account, or a fresh sign-in)",
+    "Sign out",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
     Refused,
+    ModelUnchosen,
     SignedIn,
     OnModel(String),
 }
@@ -82,32 +89,42 @@ pub struct KeptBox {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kept {
+    ChooseModel,
+    Close,
     Keep,
     SignInAgain,
     SignOut,
 }
 
 impl KeptBox {
+    pub fn labels(&self) -> &[&'static str] {
+        if self.standing == Standing::ModelUnchosen {
+            &MODEL_UNCHOSEN_LABELS
+        } else {
+            &KEPT_LABELS
+        }
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Option<Option<Kept>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let unchosen = self.standing == Standing::ModelUnchosen;
+        let len = self.labels().len();
+        let close = if unchosen { Kept::Close } else { Kept::Keep };
         let pick = |i: usize| match i {
+            0 if unchosen => Kept::ChooseModel,
             0 => Kept::Keep,
             1 => Kept::SignInAgain,
             _ => Kept::SignOut,
         };
         match key.code {
-            KeyCode::Esc => Some(Some(Kept::Keep)),
-            KeyCode::Char('c') if ctrl => Some(Some(Kept::Keep)),
+            KeyCode::Esc => Some(Some(close)),
+            KeyCode::Char('c') if ctrl => Some(Some(close)),
             KeyCode::Up => {
-                self.sel = if self.sel == 0 {
-                    KEPT_LABELS.len() - 1
-                } else {
-                    self.sel - 1
-                };
+                self.sel = if self.sel == 0 { len - 1 } else { self.sel - 1 };
                 Some(None)
             }
             KeyCode::Down => {
-                self.sel = (self.sel + 1) % KEPT_LABELS.len();
+                self.sel = (self.sel + 1) % len;
                 Some(None)
             }
             KeyCode::Enter => Some(Some(pick(self.sel))),
@@ -610,6 +627,9 @@ fn standing(state: &UiState) -> Standing {
     if state.metask_refused || state.info.started_without_metask_sign_in {
         return Standing::Refused;
     }
+    if state.info.model_choice_pending && state.info.unbound.is_some() {
+        return Standing::ModelUnchosen;
+    }
     if !state.metask_sign_in || state.info.model.is_empty() {
         return Standing::SignedIn;
     }
@@ -642,7 +662,6 @@ pub fn note_run_end(state: &mut UiState, stop: Option<StopReason>) {
 
 fn open_dialog(state: &mut UiState, args: MetaskArgs, others: String) -> Vec<Effect> {
     let mut dialog = MetaskDialog::new(args, others);
-    dialog.set_page_rows(crate::view::model_picker::page_rows(state.height));
     let action = if args.over_ssh {
         dialog.offer_ways();
         Action::Redraw
@@ -650,6 +669,7 @@ fn open_dialog(state: &mut UiState, args: MetaskArgs, others: String) -> Vec<Eff
         dialog.start()
     };
     state.metask_dialog = Some(dialog);
+    super::fit_page_rows(state);
     let mut fx = apply(state, action);
     fx.push(Effect::Redraw);
     fx
@@ -667,6 +687,12 @@ pub fn kept_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
                 return Vec::new();
             };
             match choice {
+                Kept::ChooseModel => open_first_choice(state),
+                Kept::Close => say(
+                    state,
+                    CellKind::CommandResult,
+                    "No model chosen yet · /model chooses one",
+                ),
                 Kept::Keep => say(
                     state,
                     CellKind::CommandResult,
@@ -777,7 +803,6 @@ pub fn submitted(state: &mut UiState, outcome: Result<String, String>) -> Vec<Ef
 }
 
 pub fn polled(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
-    let height = state.height;
     let Some(dialog) = &mut state.metask_dialog else {
         return Vec::new();
     };
@@ -785,10 +810,9 @@ pub fn polled(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effec
         Ok(json) => {
             let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
             let action = dialog.polled(&v);
-            if dialog.stage == Stage::ChooseModel {
-                dialog.set_page_rows(crate::view::model_picker::page_rows(height));
-            }
-            apply(state, action)
+            let fx = apply(state, action);
+            super::fit_page_rows(state);
+            fx
         }
         Err(_) => {
             dialog.polling = false;
@@ -870,9 +894,9 @@ pub fn open_first_choice(state: &mut UiState) -> Vec<Effect> {
         String::new(),
     );
     dialog.chooser = true;
-    dialog.set_page_rows(crate::view::model_picker::page_rows(state.height));
     let action = dialog.start();
     state.metask_dialog = Some(dialog);
+    super::fit_page_rows(state);
     let mut fx = apply(state, action);
     fx.push(Effect::Redraw);
     fx

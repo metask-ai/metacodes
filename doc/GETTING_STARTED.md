@@ -47,12 +47,11 @@ and installs it beside the released one: the main checkout as `metacodes-dev`
 (`~/.local/opt/metacodes-dev`), a linked worktree as
 `metacodes-dev-<worktree directory>`, each with a state root of its own. An
 install is a copy, so rebuilding or removing the checkout leaves it running;
-`--dev --uninstall` removes it again. With `cargo` on `PATH` the build
-includes the Rust terminal interface (`bin/metacodes-tui`), which the
-install then starts by default as a release does. Without `cargo`, or when
-the Rust build fails, the script says so in one line, installs the rest and
-exits 0, and the install uses the built-in interface until a rerun whose
-Rust build works. The build prints one line a step and
+`--dev --uninstall` removes it again. The build needs `cargo` on `PATH`
+for the terminal interface (`bin/metacodes-tui`), which interactive sessions
+run in as they do in a release: without `cargo` the script stops before it
+builds anything, and a Rust build that fails stops it like any other failed
+step, so nothing is installed. The build prints one line a step and
 writes its output to `zig-out/dev-unit.log` in the checkout; a failed step
 prints the last 40 lines of that log, and `--verbose` shows the whole build.
 
@@ -124,12 +123,31 @@ an install upgraded only with it stays on `<prefix>/state`. Pass
 `metacodes --state-dir <prefix>/state` reopens the old root only when nothing
 was moved (once state has moved, `<prefix>/state` is removed and the state now
 lives in `~/.metacodes`, or `%USERPROFILE%\.metacodes` on Windows).
+The 0.17.0 and 0.18.0 install scripts switched such an install to
+`~/.metacodes` without moving anything. The installer (`install.sh`,
+`install.ps1` and `metacodes update`), and otherwise the first start, copies
+back what `~/.metacodes` lacks from `<prefix>/state`: the sign-in, settings,
+sessions it does not have, history and the TinyKG store. Nothing in
+`~/.metacodes` is replaced except a `models.toml` that is byte-for-byte the
+bundled default; an edited `models.toml` is kept. `<prefix>/state` is left in
+place, and one line says what came back.
 See [Local configuration](LOCAL_CONFIG.md#where-the-file-is) for the Windows
 paths.
 
 `--sdk` adds the
 AgentCore SDK under `<prefix>/sdk/agentcore/` (`include/metask/agentcore.h`,
-`lib/`, Zig and Rust bindings).
+`lib/`, Zig and Rust bindings). `install.sh --dev` builds and installs it only
+with `--with-sdk`. An install or `metacodes update` without an SDK removes the
+one an earlier install left there, unless a link or a running process still
+uses it; `--verbose` says so. A project that only builds against it (a `path`
+dependency on its bindings, `-I`/`-L` flags, `METACODES_AGENTCORE_SDK`) does
+not count as a use, so if you build against `<prefix>/sdk/agentcore/`,
+install it again after an update: `scripts/install.sh --sdk <AgentCore bundle>`
+(an `agentcore-vX.Y.Z` release archive or an unpacked bundle), or
+`scripts/install.sh --dev --with-sdk` from a checkout, or on Windows
+`install.ps1 -Sdk <AgentCore bundle>`, and from then on update with
+`metacodes update --no-sdk`, which keeps it. Building against a bundle outside
+the install avoids this.
 
 The scripts only unpack (and refuse a downgrade for a release up to 0.5.0,
 whose own install does not); the install is `bin/metacodes install` (`--help`
@@ -154,7 +172,8 @@ can remember one ([presets](LOCAL_CONFIG.md#presets)). `metacodes
 --check-providers` validates the configuration and lists every route without
 touching the network. `--base-url`, `--api-key` and `--model` override the
 endpoint, key and model for a single run; `--openai-protocol responses`
-switches the OpenAI wire from Chat Completions to Responses. Profiles,
+switches the OpenAI wire, request format and endpoint, from Chat Completions
+to Responses. Profiles,
 channels, offers and typed credentials are specified in
 [PROVIDER_OFFER_ARCHITECTURE.md](PROVIDER_OFFER_ARCHITECTURE.md).
 
@@ -320,7 +339,6 @@ metacodes --resume <id>                     # the TUI, back in a session of this
 metacodes import codex <rollout.jsonl>      # bring a Codex session here (also claude-code, workbuddy, dsh)
 metacodes -p "explain src/main.zig" --json  # headless: one prompt, one NDJSON result
 metacodes -p - --stream-json < task.txt     # headless, streaming every event as NDJSON
-metacodes --web                             # browser UI on 127.0.0.1:7777
 metacodes serve --sessions 4                # HTTP daemon with create/destroy session routes
 metacodes doctor                            # where every runtime asset resolves from
 ```

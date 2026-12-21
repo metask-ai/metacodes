@@ -28,7 +28,10 @@ The API key comes from `api_key=`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `base_url=` is the full endpoint; empty means the
 provider's official one. An OpenAI-compatible server is addressed with
-`provider="openai"` and its full URL.
+`provider="openai"` and its full URL. A `base_url` ending in another
+protocol's endpoint path than the one `provider` and `openai_protocol` select,
+such as `openai_protocol="responses"` with `.../v1/chat/completions`, raises
+`AgentCoreError` (`INVALID_ARGUMENT`) whose diagnostic names both protocols.
 
 Preview features default to disabled. `metacodes.Runtime(preview=True)` opts
 in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
@@ -48,6 +51,32 @@ session = runtime.session("my-model", model_capabilities=[
     {"model": "my-model", "max_input_tokens": 400000, "max_tokens": 32000},
     {"model": "my-vision-model", "image_input": True},
 ])
+```
+
+`web_search=metacodes.WebSearchBackend(base_url, model=None, api_key=None,
+auth_scheme=None)` gives the built-in `WebSearch` tool a search backend of its
+own: `base_url` is the full Anthropic Messages endpoint (https, or http on
+loopback). With it an OpenAI Chat Completions, Responses, Gemini or Bedrock
+Session offers `WebSearch` too, and every search goes to the backend; without
+it only an Anthropic Session offers `WebSearch`. On the Session's own origin
+`model` and `api_key` may be left out, and the search follows the Session's
+model and credential; on another origin both are required. `auth_scheme`
+takes the values `set_route`'s `auth_scheme` takes; without it an own key is
+sent as `authorization: Bearer`. The Session passes it to AgentCore with
+`set_route` right after creation, so it needs `api_key`.
+`describe()["web_search"]` reports it without the key. Sub-agents (`Task`,
+`Agent`, `TaskBatch`) search at the same backend; without `model` they search
+with their own model.
+
+```python
+session = runtime.session(
+    "gpt-5",
+    provider="openai",
+    api_key=os.environ["OPENAI_API_KEY"],
+    web_search=metacodes.WebSearchBackend(
+        "https://search.example.com/v1/messages", model="search-model", api_key=os.environ["SEARCH_API_KEY"]
+    ),
+)
 ```
 
 ## Tools written in Python
@@ -80,13 +109,28 @@ listener can redraw a board from `event["teamwork_snapshot"]` on startup or
 `event["teamwork_event"]["snapshot"]` after a change. Call
 `session.poll_events()` while idle to deliver worker changes in order.
 
+A Python tool handler can ask who it is serving with
+`metacodes.current_tool_context()`: a `ToolContext` with `session_id`, `run_id`
+and `job_id`. `job_id` is the background sub-agent job that made the call, and
+`None` for a call on the Run's own path. A background sub-agent's call needs
+the Session's `background_host_tools=True` (the default).
+
 `session.run(prompt, on_event=callback)` delivers the same events to a
 callback. `RunResult.text` is the final answer rebuilt from the
 `output_segment_*` events (commentary and discarded output are excluded); the
 event vocabulary is listed in
 [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
 `session.abort()` stops the active run and `session.submit(text)` adds user
-input to it; both may be called from another thread. Each run executes on its
+input to it; both may be called from another thread. A stream's run starts
+when you begin iterating the stream, so a stream that is never iterated never
+runs, and until then `session.abort()` does nothing to it and
+`session.submit()` raises. A stream's `abort()` stops only the run
+that stream started and does nothing once that run has ended or when the
+session refused to start it. Called before iteration, it ends the stream
+`aborted` without starting the run: no events (no `run_state`), `turns` is 0
+and `transcript_outcome` is `none`. An abort that arrives after the run
+started but before its first request still ends it `aborted` without a
+request, after its `run_state` `starting` event. Each run executes on its
 own thread; Ctrl+C while `run()` waits aborts the run and waits for it to stop.
 `session.update_credential(api_key)` replaces the provider key in place, while
 idle or during a run, from any thread or from inside a tool or handler: every
@@ -116,9 +160,18 @@ that showed output the run tells you what to take back: the attempt's
 `{"index", "turn", "group", "bytes"}` names the thinking shown while that
 segment was open, and a `retry_notice` follows before a short wait.
 
+`session.set_run_policy({"request_overrides": {...}})` sets `temperature`,
+`top_p`, `prompt_cache_key`, `parallel_tool_calls` and `response_format`. Those
+the Session's route leaves out (Anthropic Messages takes none of them) are named
+once, before the next run's first request, in a `request_overrides_unsent`
+event `{"fields", "protocol", "message"}`; it comes again only when that set
+changes. Event tags this package does not know reach `on_event` unchanged.
+
 `session.close()`, and leaving a `with` block, aborts a run that is still going
 and waits for it first. That includes a `stream()` the loop stopped early with
-`break`.
+`break`. A background sub-agent's Host tool call can still be running after its
+Run returned; `close()` waits for that call to return as well, and a Host call
+that never returns keeps it waiting.
 
 Abort is cooperative, so a tool or `on_ui_request` that blocks keeps
 `close()` waiting too. An `on_ui_request` waiting for the thread that is
@@ -160,8 +213,10 @@ the `Grep` and `Glob` tools use that ripgrep, even when another is on `PATH`,
 unless `RG_BIN` names a different one.
 Otherwise the package looks, in order, at `Runtime(library=...)`,
 `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`, and the SDK of a
-metacodes install under `~/.local/opt/metacodes` (`scripts/install.sh`
-installs it). `metacodes.candidate_library_paths()` prints the list. The
+metacodes install under `~/.local/opt/metacodes` or `metacodes-dev`, which
+holds one only when it was installed with `scripts/install.sh --sdk <AgentCore
+bundle>` or `--dev --with-sdk`; an install or update without one removes it.
+`metacodes.candidate_library_paths()` prints the list. The
 package refuses any library whose ABI revision differs from the one it was
 written for (`metacodes.ABI_REVISION`).
 

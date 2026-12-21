@@ -154,7 +154,7 @@ fn browser_sign_in_lists_models_then_levels_and_completes_with_the_choice() {
     has(&rows, "[default]");
     has(
         &rows,
-        "↑/↓ navigate · ←/→ effort · enter select · esc cancel",
+        "↑/↓ navigate · enter select · esc cancel · ←/→ effort",
     );
     assert!(!rows.contains("apply to"), "{rows}");
     assert!(!rows.contains("tab scope"), "{rows}");
@@ -1111,4 +1111,361 @@ fn a_choice_that_cannot_be_written_to_auth_json_says_so_and_binds_nothing() {
     assert!(d.kernel.rebinds.is_empty());
     assert!(texts(&d).iter().any(|(kind, t)| *kind == CellKind::ResultDanger
         && t.starts_with("Model not chosen: signed in, but the model choice could not be stored in auth.json")));
+}
+
+struct LoopbackGateway {
+    origin: String,
+    port: u16,
+    handle: Option<std::thread::JoinHandle<()>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LoopbackGateway {
+    fn start(status: &'static str, body: &'static str) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("local addr").port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            use std::io::Read;
+            use std::io::Write;
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            origin: format!("http://127.0.0.1:{port}"),
+            port,
+            handle: Some(handle),
+            stop,
+        }
+    }
+
+    fn fetch_models(&self) -> Result<String, String> {
+        use std::io::Read;
+        use std::io::Write;
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", self.port)).map_err(|e| e.to_string())?;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .map_err(|e| e.to_string())?;
+        let req = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            self.port
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+        let (head, body) = raw
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| "bad http response".to_string())?;
+        if !head.starts_with("HTTP/1.1 200") {
+            return Err(head.lines().next().unwrap_or("http error").to_string());
+        }
+        Ok(body.to_string())
+    }
+}
+
+impl Drop for LoopbackGateway {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct LoopbackCatalog<'a> {
+    gateway: &'a LoopbackGateway,
+}
+
+impl metacodes_tui::route::catalog::Catalog for LoopbackCatalog<'_> {
+    fn providers(&mut self) -> Result<String, String> {
+        Ok(json!({
+            "providers": [
+                {
+                    "id": "metask",
+                    "display_name": "Metask",
+                    "aliases": ["anthropic"],
+                    "auth": {"scheme": "bearer"},
+                    "credential_kinds": ["api_key", "metask_oauth"],
+                    "channels": [{"id": "default", "base_url": self.gateway.origin, "routes": [{"protocol": "anthropic_messages"}]}],
+                    "key": {"env": [{"name": "METASK_API_KEY"}]}
+                }
+            ]
+        })
+        .to_string())
+    }
+
+    fn offers(&mut self, request: &str) -> Result<String, String> {
+        let req: serde_json::Value =
+            serde_json::from_str(request).unwrap_or(serde_json::Value::Null);
+        if req["metask"]["via"] != "session" {
+            return Ok(json!({"offers": []}).to_string());
+        }
+        let body = self.gateway.fetch_models()?;
+        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let offers: Vec<serde_json::Value> = parsed["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                let id = item["id"].as_str()?;
+                Some(json!({
+                    "offer_id": format!("o-g{i}"),
+                    "provider": "metask",
+                    "channel": "default",
+                    "model": id,
+                    "protocol": "anthropic_messages",
+                    "endpoint": format!("{}/v1/messages", self.gateway.origin),
+                    "default": false
+                }))
+            })
+            .collect();
+        Ok(json!({"offers": offers}).to_string())
+    }
+}
+
+fn choose_unchosen_metask(gateway: &LoopbackGateway) -> metacodes_tui::route::start::Chosen {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_root = dir.path().join("state");
+    let cwd = dir.path().join("work");
+    let oauth_dir = state_root.join("oauth");
+    std::fs::create_dir_all(&oauth_dir).expect("mkdir oauth");
+    std::fs::create_dir_all(&cwd).expect("mkdir cwd");
+    let now = metacodes_tui::route::start::now_seconds();
+    let session = json!({
+        "schema_version": 1,
+        "access_token": "tok-loopback-test",
+        "refresh_token": "ref-loopback-test",
+        "expires_at": now + 3600,
+        "gateway_url": gateway.origin,
+    });
+    std::fs::write(oauth_dir.join("metask.json"), session.to_string()).expect("write session");
+    let input = metacodes_tui::route::start::StartInput {
+        state_root,
+        cwd,
+        flags: metacodes_tui::route::start::Flags::default(),
+        env: metacodes_tui::route::credentials::Env::from_pairs([] as [(&str, &str); 0]),
+        now,
+    };
+    let mut catalog = LoopbackCatalog { gateway };
+    metacodes_tui::route::start::choose(input, &mut catalog).expect("choose route")
+}
+
+#[test]
+fn metask_model_unchosen_login_defaults_to_choose_model() {
+    let gateway = LoopbackGateway::start(
+        "200 OK",
+        r#"{"data":[{"id":"glm-5.3","max_input_tokens":200000},{"id":"glm-5.3-air","max_input_tokens":128000}]}"#,
+    );
+    let chosen = choose_unchosen_metask(&gateway);
+    assert!(chosen.route.is_none());
+    assert_eq!(
+        chosen.unbound,
+        Some(metacodes_tui::route::Unbound::MetaskModelUnchosen)
+    );
+    let reminder = chosen.reminder_text().expect("reminder");
+
+    let mut d = driver(true);
+    d.kernel.json.insert(
+        Slot::AuthStatus,
+        Ok(format!(
+            r#"{{"metask":{{"session":{{"path":"/s/oauth/metask.json","gateway":"{}","expires_at":1}},"auth_file":{{"state":"absent"}}}},"providers":[{{"id":"metask","label":"Metask","aliases":["anthropic"],"key":null,"oauth":true,"oauth_support":"documented","key_grant":null,"key_setup":null,"methods":["browser","device_code"]}}]}}"#,
+            gateway.origin
+        )),
+    );
+    d.state.info.unbound = Some(reminder);
+    d.state.info.model_choice_pending = true;
+
+    send(&mut d, "/login");
+    assert!(d.state.metask_kept.is_some());
+    let rows = screen(&d);
+    assert!(
+        !rows.contains("Keep this sign-in"),
+        "expected no Keep option while model is unchosen:\n{rows}"
+    );
+    has(&rows, "Signed in to Metask · no model chosen yet.");
+    has(&rows, "❯ 1. Choose a model");
+    has(
+        &rows,
+        "2. Sign in again (another account, or a fresh sign-in)",
+    );
+    has(&rows, "3. Sign out");
+
+    key(&mut d, KeyCode::Esc);
+    assert!(d.state.metask_kept.is_none());
+    assert_eq!(
+        texts(&d).last().unwrap().1,
+        "No model chosen yet · /model chooses one"
+    );
+
+    send(&mut d, "/login");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(d.state.metask_kept.is_none());
+    assert_eq!(
+        texts(&d).last().unwrap().1,
+        "No model chosen yet · /model chooses one"
+    );
+
+    send(&mut d, "/login");
+    key(&mut d, KeyCode::Enter);
+    assert!(d.state.metask_kept.is_none());
+    assert!(d.state.metask_dialog.is_some());
+    assert_eq!(
+        calls(&d, Slot::LoginBegin),
+        vec![r#"{"method":"stored_session","open_browser":false,"provider":"metask"}"#.to_string()]
+    );
+    key(&mut d, KeyCode::Esc);
+    assert!(d.state.metask_dialog.is_none());
+
+    on_metask(&mut d, "glm-5.3", None);
+    assert_eq!(d.state.info.unbound, None);
+    assert!(!d.state.info.model_choice_pending);
+    send(&mut d, "/login");
+    let after = screen(&d);
+    has(&after, "Signed in to Metask · glm-5.3\n");
+    has(&after, "❯ 1. Keep this sign-in");
+    assert_eq!(kept_sel(&d), 0);
+}
+
+#[test]
+fn metask_model_unchosen_prompts_guide_model_not_login() {
+    use metacodes_tui::app::lines::LineMode;
+    use metacodes_tui::app::lines::Recv;
+    use metacodes_tui::kernel::fake::FakeKernel;
+    use metacodes_tui::kernel::fake::Pace;
+    use metacodes_tui::kernel::fake::Script;
+    use metacodes_tui::route::Unbound;
+
+    let cases = [
+        (
+            "non_deepseek_list",
+            "200 OK",
+            r#"{"data":[{"id":"glm-5.3","max_input_tokens":200000},{"id":"glm-5.3-air","max_input_tokens":128000}]}"#,
+        ),
+        (
+            "no_list",
+            "500 Internal Server Error",
+            r#"{"error":"down"}"#,
+        ),
+    ];
+
+    for (label, status, body) in cases {
+        let gateway = LoopbackGateway::start(status, body);
+        let chosen = choose_unchosen_metask(&gateway);
+        assert!(chosen.route.is_none(), "{label}");
+        assert_eq!(
+            chosen.unbound,
+            Some(Unbound::MetaskModelUnchosen),
+            "{label}"
+        );
+        let reminder = chosen.reminder_text().expect("reminder");
+        assert!(
+            reminder.contains("  Choose a model:               /model\n"),
+            "{label}: {reminder}"
+        );
+        assert!(
+            !reminder.contains("Sign in to Metask:            /login"),
+            "{label}: {reminder}"
+        );
+        assert!(
+            !reminder.contains("Sign in to Metask: /login"),
+            "{label}: {reminder}"
+        );
+
+        let short = metacodes_tui::route::short_reason(&Unbound::MetaskModelUnchosen);
+        assert!(short.contains("/model"), "{label}: {short}");
+        assert!(!short.contains("/login"), "{label}: {short}");
+
+        let mut d = driver(true);
+        d.kernel.unbound = Some(reminder.clone());
+        d.kernel.json.insert(Slot::Describe, Ok("{}".into()));
+        d.state.info.unbound = Some(reminder.clone());
+        d.state.info.model_choice_pending = true;
+        send(&mut d, "hi");
+        let full: String = texts(&d).into_iter().map(|(_, t)| t + "\n").collect();
+        assert!(full.contains("Choose a model:"), "{label}: {full}");
+        assert!(full.contains("/model"), "{label}: {full}");
+        assert!(
+            !full.contains("Sign in to Metask:            /login"),
+            "{label}: {full}"
+        );
+
+        send(&mut d, "/status");
+        let status_out: String = texts(&d).into_iter().map(|(_, t)| t + "\n").collect();
+        assert!(
+            status_out.contains("  Model:       no model chosen — /model"),
+            "{label}: {status_out}"
+        );
+        assert!(
+            !status_out.contains("not set — /login, or configure .env"),
+            "{label}: {status_out}"
+        );
+
+        let mut kernel = FakeKernel::new(
+            Script::parse("").unwrap(),
+            Pace::Instant,
+            std::sync::Arc::new(|_| {}),
+        );
+        kernel.unbound = Some(reminder.clone());
+        kernel.model_choice_pending = true;
+        let mut line_state = metacodes_tui::app::UiState::new(
+            metacodes_tui::kernel::Kernel::session_info(&kernel),
+            80,
+            24,
+        );
+        line_state.info.unbound = Some(reminder);
+        line_state.info.model_choice_pending = true;
+        line_state.info.model_line = metacodes_tui::app::startup::MODEL_UNCHOSEN_LINE.into();
+        line_state.transcript.clear();
+        line_state.push_banner();
+        let mut out = Vec::new();
+        let mut tty_out = Vec::new();
+        let mut reader = std::io::Cursor::new(b"hi\n/exit\n".to_vec());
+        let mut recv = |_| Recv::Timeout;
+        let mut mode = LineMode::new(&mut line_state, &mut kernel, 80);
+        mode.banner(true, &mut tty_out).unwrap();
+        let tty_banner = String::from_utf8(tty_out).unwrap();
+        assert!(
+            tty_banner.contains(metacodes_tui::app::startup::MODEL_UNCHOSEN_LINE),
+            "{label}: {tty_banner}"
+        );
+        assert!(
+            !tty_banner.contains(metacodes_tui::app::startup::NOT_SET_LINE),
+            "{label}: {tty_banner}"
+        );
+        mode.banner(false, &mut out).unwrap();
+        mode.run(&mut reader, &mut out, &mut recv).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        assert!(printed.contains("Choose a model:"), "{label}: {printed}");
+        assert!(printed.contains("/model"), "{label}: {printed}");
+        assert!(
+            !printed.contains("Sign in to Metask:            /login"),
+            "{label}: {printed}"
+        );
+    }
 }
