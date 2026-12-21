@@ -1768,9 +1768,9 @@ fn doctorJsonCheckFailed(check: DoctorJsonCheck) bool {
             {
                 return true;
             }
-            if (!std.mem.eql(u8, st, "installed_ok") and
-                !std.mem.eql(u8, st, "legacy_env_warning"))
-            {
+            if (std.mem.eql(u8, st, "legacy_env_warning")) {
+                if (check.resolved_path == null and check.source == null) return false;
+            } else if (!std.mem.eql(u8, st, "installed_ok")) {
                 return true;
             }
         }
@@ -3954,6 +3954,34 @@ test "install judgeKernelOnlyDoctorJson accepts only kernel failures with health
     const unknown_state_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":null,\"match\":null,\"source\":null,\"provenance\":null,\"state\":\"mystery\"}";
     const unknown_state_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, unknown_state_formal, not_installed_project);
     try testing.expectEqual(DoctorVerdict.kernel_warning, judgeKernelOnlyDoctorJson(arena, 1, unknown_state_doc, "/opt/mc/state").?);
+}
+
+test "install judgeKernelOnlyDoctorJson agrees with doctor on legacy_env_warning without resolved path" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const legacy_absent = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null,\"state\":\"legacy_env_warning\"}";
+    const not_installed_project = "{\"name\":\"project_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null,\"state\":\"not_installed\"}";
+    const doc = try doctorJsonFixture(arena, "/opt/mc/state", true, legacy_absent, not_installed_project);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, doc, "/opt/mc/state") == null);
+    try testing.expect(!doctorJsonCheckFailed(.{
+        .name = "formal_kernel",
+        .resolved_path = null,
+        .expected_sha256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        .match = false,
+        .source = null,
+        .provenance = null,
+        .state = "legacy_env_warning",
+    }));
+    try testing.expect(doctorJsonCheckFailed(.{
+        .name = "formal_kernel",
+        .resolved_path = null,
+        .expected_sha256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        .match = false,
+        .source = "env",
+        .provenance = null,
+        .state = "legacy_env_warning",
+    }));
 }
 
 test "removeDropped renames a locked Windows executable aside and refuses non-executable or POSIX lock failures" {

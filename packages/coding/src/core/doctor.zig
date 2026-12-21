@@ -147,6 +147,7 @@ const Resolved = struct {
     /// Set for the Lean kernels: the file is hashed under that runtime's
     /// admission rules instead of the plain `hashFile`.
     kernel: ?toolchain.KernelName = null,
+    owner_sha256: ?[64]u8 = null,
 };
 
 /// What resolving a kernel found. `invalid_env` is an environment pair the
@@ -443,6 +444,16 @@ fn classifyKernelState(
     }
     if (check.sha256 == null or check.provenance != true) return .corrupt;
     if (check.match == false) return .digest_mismatch;
+    if (resolution == .found) {
+        if (resolution.found.owner_sha256) |owner| {
+            if (check.sha256) |actual| {
+                if (!std.mem.eql(u8, &owner, &actual)) return .digest_mismatch;
+            }
+            if (check.expected_sha256) |want| {
+                if (!std.mem.eql(u8, &owner, &want)) return .digest_mismatch;
+            }
+        }
+    }
     return if (has_legacy_env) .legacy_env_warning else .installed_ok;
 }
 
@@ -490,7 +501,7 @@ fn resolveKernel(
                     .project => project_runtime.timeoutMsFromEnv() != null,
                 };
                 if (!timeout_ok) return .invalid_env;
-                return .{ .found = .{ .path = found.path, .source = .fallback, .kernel = name } };
+                return .{ .found = .{ .path = found.path, .source = .fallback, .kernel = name, .owner_sha256 = found.owner_sha256 } };
             },
         }
     }
@@ -2166,6 +2177,11 @@ test "doctor reports not_installed, disabled_by_config, corrupt fallback, and in
     defer allocator.free(fb_receipt);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = fb_prov, .data = manifest });
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = fb_receipt, .data = receipt });
+    const fb_owner = try std.fs.path.join(allocator, &.{ gen_dir, lean_installer.owner_file_name });
+    defer allocator.free(fb_owner);
+    const owner_data = try std.fmt.allocPrint(allocator, "{s}\n", .{&stage.binary_sha256});
+    defer allocator.free(owner_data);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = fb_owner, .data = owner_data });
     const current_data = try std.fmt.allocPrint(allocator, "{s}\n", .{&gen});
     defer allocator.free(current_data);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = current_path, .data = current_data });
@@ -2185,4 +2201,97 @@ test "doctor reports not_installed, disabled_by_config, corrupt fallback, and in
     try std.testing.expectEqual(@as(?KernelState, .installed_ok), installed_fb.checks[3].state);
     try std.testing.expectEqual(CheckStatus.ok, checkStatus(&installed_fb.checks[3]));
     try std.testing.expect(installed_fb.healthy());
+}
+
+test "doctor and lean status both report corrupt or mismatch when fallback owner.sha256 is missing or tampered" {
+    const allocator = std.testing.allocator;
+    var stage = try KernelStage.init(allocator, .project);
+    defer stage.deinit(allocator);
+    clearKernelEnv();
+    defer clearKernelEnv();
+
+    var state_tmp = std.testing.tmpDir(.{});
+    defer state_tmp.cleanup();
+    var state_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const state_root = state_buf[0..try state_tmp.dir.realPath(std.testing.io, &state_buf)];
+    try stage.tmp.dir.deleteFile(std.testing.io, stage.kernel_rel);
+
+    const fb_root = try std.fs.path.join(allocator, &.{ state_root, "components", "lean-kernel" });
+    defer allocator.free(fb_root);
+    const gen = lean_installer.generationName(stage.binary_sha256);
+    const gen_dir = try std.fs.path.join(allocator, &.{ fb_root, &gen });
+    defer allocator.free(gen_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, gen_dir);
+    const fb_bin = try std.fs.path.join(allocator, &.{ gen_dir, lean_installer.kernel_binary_name });
+    defer allocator.free(fb_bin);
+    const manifest = try kernel_fixtures.leanKernelManifest(allocator, &stage.binary_sha256, "kernel".len);
+    defer allocator.free(manifest);
+    const receipt = try kernel_fixtures.leanKernelBuildReceipt(allocator, manifest, &stage.binary_sha256);
+    defer allocator.free(receipt);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = fb_bin, .data = "kernel" });
+    const fb_prov = try std.fmt.allocPrint(allocator, "{s}.provenance.json", .{fb_bin});
+    defer allocator.free(fb_prov);
+    const fb_receipt = try std.fmt.allocPrint(allocator, "{s}.build-receipt.json", .{fb_bin});
+    defer allocator.free(fb_receipt);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = fb_prov, .data = manifest });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = fb_receipt, .data = receipt });
+    const current_path = try std.fs.path.join(allocator, &.{ fb_root, "current" });
+    defer allocator.free(current_path);
+    const current_data = try std.fmt.allocPrint(allocator, "{s}\n", .{&gen});
+    defer allocator.free(current_data);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = current_path, .data = current_data });
+
+    var status_missing_owner = try lean_installer.inspectStatus(allocator, std.testing.io, .{
+        .prefix_dir = null,
+        .state_root = state_root,
+        .expected_sha256 = stage.binary_sha256,
+    });
+    defer status_missing_owner.deinit(allocator);
+    try std.testing.expectEqual(lean_installer.StatusKind.corrupt, status_missing_owner.kind);
+
+    var doc_missing_owner = try run(allocator, .{
+        .ripgrep_sha256 = null,
+        .tinykg_sha256 = null,
+        .project_kernel_sha256 = &stage.binary_sha256,
+        .exe_path_override = stage.exe,
+        .state_root = state_root,
+    });
+    defer doc_missing_owner.deinit(allocator);
+    for (doc_missing_owner.checks[0..2]) |*check| {
+        if (check.resolved_path == null) check.resolved_path = try allocator.dupe(u8, "/test/legacy-tool");
+    }
+    try std.testing.expectEqual(@as(?KernelState, .corrupt), doc_missing_owner.checks[3].state);
+    try std.testing.expectEqual(CheckStatus.fail, checkStatus(&doc_missing_owner.checks[3]));
+    try std.testing.expect(!doc_missing_owner.healthy());
+
+    const owner_path = try std.fs.path.join(allocator, &.{ gen_dir, lean_installer.owner_file_name });
+    defer allocator.free(owner_path);
+    var tampered = stage.binary_sha256;
+    tampered[0] = if (tampered[0] == '0') '1' else '0';
+    const tampered_data = try std.fmt.allocPrint(allocator, "{s}\n", .{&tampered});
+    defer allocator.free(tampered_data);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = owner_path, .data = tampered_data });
+
+    var status_tampered = try lean_installer.inspectStatus(allocator, std.testing.io, .{
+        .prefix_dir = null,
+        .state_root = state_root,
+        .expected_sha256 = stage.binary_sha256,
+    });
+    defer status_tampered.deinit(allocator);
+    try std.testing.expectEqual(lean_installer.StatusKind.digest_mismatch, status_tampered.kind);
+
+    var doc_tampered = try run(allocator, .{
+        .ripgrep_sha256 = null,
+        .tinykg_sha256 = null,
+        .project_kernel_sha256 = &stage.binary_sha256,
+        .exe_path_override = stage.exe,
+        .state_root = state_root,
+    });
+    defer doc_tampered.deinit(allocator);
+    for (doc_tampered.checks[0..2]) |*check| {
+        if (check.resolved_path == null) check.resolved_path = try allocator.dupe(u8, "/test/legacy-tool");
+    }
+    try std.testing.expectEqual(@as(?KernelState, .digest_mismatch), doc_tampered.checks[3].state);
+    try std.testing.expectEqual(CheckStatus.fail, checkStatus(&doc_tampered.checks[3]));
+    try std.testing.expect(!doc_tampered.healthy());
 }

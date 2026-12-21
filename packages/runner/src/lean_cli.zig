@@ -349,7 +349,7 @@ fn runInstall(
             .inject_fallback_path = cfg.inject_fallback_path,
         })
     else blk: {
-        if (pin.archive == null) {
+        if (pin.archive == null and pin.alt_archive == null) {
             stderr.print("error: {s}\n", .{lean_installer.errorHint(error.ArchivePinMissing)}) catch {};
             return 1;
         }
@@ -619,4 +619,54 @@ test "lean_cli help mentions single-pin archive format compatibility" {
     try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{"--help"}, cfg, &out.writer, &err_out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "pins only .tar.xz") != null);
     try testing.expect(std.mem.indexOf(u8, out.written(), "unpacked directory") != null);
+}
+
+test "lean_cli online install accepts alt_archive when primary archive is null" {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (@import("metacodes-internal").platform.exe_lookup.lookup(if (@import("builtin").os.tag == .windows) "curl.exe" else "curl", &buf) == null) {
+        return error.SkipZigTest;
+    }
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+
+    const bundle = try buildBundle(arena, "0.19.0", "lean-cli-alt-archive-binary");
+    var server: LocalServer = .{ .listener = undefined, .body = bundle.archive_bytes };
+    try server.start();
+    defer server.deinit();
+    const base_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
+
+    const cfg: Config = .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .version = "0.19.0",
+        .binary_sha256 = &bundle.binary_sha,
+        .binary_bytes = "lean-cli-alt-archive-binary".len,
+        .archive = null,
+        .alt_archive = bundle.archive_pin,
+        .primary_base_override = base_url,
+        .fallback_base_override = base_url,
+        .use_env_overrides = false,
+    };
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err_out.deinit();
+
+    try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{ "status", "--json" }, cfg, &out.writer, &err_out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\"archive_pin\":true") != null);
+
+    out.clearRetainingCapacity();
+    err_out.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{"install"}, cfg, &out.writer, &err_out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "status: installed") != null);
+    try testing.expect(server.hits.load(.monotonic) >= 1);
 }

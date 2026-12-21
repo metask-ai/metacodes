@@ -2960,9 +2960,18 @@ test "standalone lean status, install without pin, and remove work offline and k
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
-    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    const shared_cli = (try cliPath(&case)) orelse return error.SkipZigTest;
     try case.enter();
     const a = case.arena();
+    const exe_name = if (builtin.os.tag == .windows) "metacodes.exe" else "metacodes";
+    const isolated_bin_dir = try std.fs.path.join(a, &.{ case.work, "isolated", "bin" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, isolated_bin_dir);
+    const cli = try std.fs.path.join(a, &.{ isolated_bin_dir, exe_name });
+    try std.Io.Dir.cwd().copyFile(shared_cli, std.Io.Dir.cwd(), cli, testing.io, .{});
+    if (builtin.os.tag != .windows) {
+        const cli_z = try a.dupeZ(u8, cli);
+        _ = @import("metacodes-internal").platform.fs.chmod(cli_z.ptr, 0o755);
+    }
     const rules_file = try std.fs.path.join(a, &.{ case.state, "project-rules", "active.json" });
     try case.tmp.dir.createDirPath(testing.io, "state/project-rules");
     try case.write("state/project-rules/active.json", "{\"keep\":true}");
@@ -2989,8 +2998,9 @@ test "standalone lean status, install without pin, and remove work offline and k
     }.call;
 
     const pinned_rg = if (std.c.getenv("METACODES_TEST_PINNED_RG")) |v| std.mem.span(v) else null;
+    const pinned_kg = if (std.c.getenv("METACODES_TEST_TINYKG_BIN")) |v| std.mem.span(v) else null;
     const runDoctor = struct {
-        fn call(allocator: std.mem.Allocator, c: *Case, bin: []const u8, rg: ?[]const u8) !core.tools_common.SpawnOut {
+        fn call(allocator: std.mem.Allocator, c: *Case, bin: []const u8, rg: ?[]const u8, kg: ?[]const u8) !core.tools_common.SpawnOut {
             var argv: std.ArrayList(?[*:0]const u8) = .empty;
             for ([_][]const u8{
                 "/usr/bin/env",
@@ -3003,6 +3013,9 @@ test "standalone lean status, install without pin, and remove work offline and k
             }) |arg| try argv.append(allocator, (try allocator.dupeZ(u8, arg)).ptr);
             if (rg) |rg_path| {
                 try argv.append(allocator, (try std.fmt.allocPrintSentinel(allocator, "RG_BIN={s}", .{rg_path}, 0)).ptr);
+            }
+            if (kg) |kg_path| {
+                try argv.append(allocator, (try std.fmt.allocPrintSentinel(allocator, "METACODES_KG_BIN={s}", .{kg_path}, 0)).ptr);
             }
             for ([_][]const u8{ bin, "--state-dir", c.state, "doctor", "--json", "--strict" }) |arg| {
                 try argv.append(allocator, (try allocator.dupeZ(u8, arg)).ptr);
@@ -3017,7 +3030,7 @@ test "standalone lean status, install without pin, and remove work offline and k
     try expectContains(absent_status.stdout, "\"state\":\"not_installed\"");
     try expectContains(absent_status.stdout, "\"auto_download\":true");
 
-    const absent_doctor = try runDoctor(a, &case, cli, pinned_rg);
+    const absent_doctor = try runDoctor(a, &case, cli, pinned_rg, pinned_kg);
     errdefer std.debug.print("absent doctor exit {d}; stdout:\n{s}\nstderr:\n{s}\n", .{ absent_doctor.exit_code, absent_doctor.stdout, absent_doctor.stderr });
     try testing.expectEqual(@as(i32, 0), absent_doctor.exit_code);
     try expectContains(absent_doctor.stdout, "\"state\":\"not_installed\"");
@@ -3040,7 +3053,7 @@ test "standalone lean status, install without pin, and remove work offline and k
     const kept = try std.Io.Dir.cwd().readFileAlloc(testing.io, rules_file, a, .limited(256));
     try testing.expectEqualStrings("{\"keep\":true}", kept);
 
-    const doctor_out = try runDoctor(a, &case, cli, pinned_rg);
+    const doctor_out = try runDoctor(a, &case, cli, pinned_rg, pinned_kg);
     errdefer std.debug.print("doctor exit {d}; stdout:\n{s}\nstderr:\n{s}\n", .{ doctor_out.exit_code, doctor_out.stdout, doctor_out.stderr });
     try testing.expectEqual(@as(i32, 0), doctor_out.exit_code);
     try expectContains(doctor_out.stdout, "\"state\":\"disabled_by_config\"");

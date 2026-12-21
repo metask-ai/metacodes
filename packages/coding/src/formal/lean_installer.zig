@@ -145,6 +145,7 @@ pub const FallbackProbe = union(enum) {
     found: struct {
         path: []const u8,
         generation: [20]u8,
+        owner_sha256: [64]u8,
     },
     corrupt,
 };
@@ -193,6 +194,8 @@ pub const LocalOptions = struct {
     abort: ?*const abort_util.AbortSignal = null,
     rename_ops: RenameOps = .{},
     inject_fallback_path: bool = true,
+    after_local_verify_ctx: ?*anyopaque = null,
+    after_local_verify_hook: ?*const fn (ctx: ?*anyopaque) void = null,
 };
 
 pub const RemoveOptions = struct {
@@ -368,7 +371,7 @@ pub fn validatePin(pin: Pin) Error!struct { version: []const u8, archive: Archiv
     const clean_ver = try validateVersion(pin.version);
     if (!isLowerHex64(&pin.binary_sha256)) return error.InvalidArchivePin;
     if (pin.binary_bytes) |bytes| if (bytes == 0) return error.InvalidArchivePin;
-    const archive = pin.archive orelse return error.ArchivePinMissing;
+    const archive = pin.archive orelse pin.alt_archive orelse return error.ArchivePinMissing;
     const format = try validateArchiveName(archive.name);
     if (!isLowerHex64(&archive.sha256) or archive.bytes == 0) return error.InvalidArchivePin;
     return .{ .version = clean_ver, .archive = archive, .format = format };
@@ -473,7 +476,7 @@ fn flightKey(arena: std.mem.Allocator, opts: Options) error{OutOfMemory}![]u8 {
     return std.fmt.allocPrint(
         arena,
         "{s}\x00{s}\x00{s}\x00{d}",
-        .{ opts.prefix_dir orelse "", opts.state_root, &opts.pin.binary_sha256, @intFromBool(opts.pin.archive != null) },
+        .{ opts.prefix_dir orelse "", opts.state_root, &opts.pin.binary_sha256, @intFromBool(opts.pin.archive != null or opts.pin.alt_archive != null) },
     );
 }
 
@@ -1032,11 +1035,6 @@ pub fn installFromLocal(allocator: std.mem.Allocator, io: std.Io, opts: LocalOpt
     if (!isLowerHex64(&matched.sha256) or matched.bytes == 0) return error.InvalidArchivePin;
     _ = try validateArchiveName(matched.name);
 
-    const archive_stat = std.Io.Dir.cwd().statFile(io, opts.from_path, .{}) catch return error.ReadError;
-    if (archive_stat.size != matched.bytes) return error.ArchiveSizeMismatch;
-    const archive_digest = file_digest.fileSha256(io, opts.from_path) catch return error.ReadError;
-    if (!std.mem.eql(u8, &archive_digest, &matched.sha256)) return error.DigestMismatch;
-
     const target_opts: Options = .{
         .prefix_dir = opts.prefix_dir,
         .state_root = opts.state_root,
@@ -1055,6 +1053,16 @@ pub fn installFromLocal(allocator: std.mem.Allocator, io: std.Io, opts: LocalOpt
     defer std.Io.Dir.cwd().deleteTree(io, staging_dir) catch {};
     std.Io.Dir.cwd().createDirPath(io, payload_dir) catch return error.MkdirFailed;
 
+    const staged_archive = try std.fs.path.join(arena, &.{ staging_dir, "archive.bin" });
+    try copyArchiveNoFollow(io, from_z.ptr, staged_archive, matched.bytes);
+
+    const archive_stat = std.Io.Dir.cwd().statFile(io, staged_archive, .{}) catch return error.ReadError;
+    if (archive_stat.size != matched.bytes) return error.ArchiveSizeMismatch;
+    const archive_digest = file_digest.fileSha256(io, staged_archive) catch return error.ReadError;
+    if (!std.mem.eql(u8, &archive_digest, &matched.sha256)) return error.DigestMismatch;
+
+    if (opts.after_local_verify_hook) |hook| hook(opts.after_local_verify_ctx);
+
     return extractAndPublishVerified(
         allocator,
         arena,
@@ -1062,7 +1070,7 @@ pub fn installFromLocal(allocator: std.mem.Allocator, io: std.Io, opts: LocalOpt
         &lock,
         staging_dir,
         payload_dir,
-        opts.from_path,
+        staged_archive,
         format,
         opts.pin,
         opts.abort,
@@ -1072,6 +1080,37 @@ pub fn installFromLocal(allocator: std.mem.Allocator, io: std.Io, opts: LocalOpt
         false,
         0,
     );
+}
+
+fn copyArchiveNoFollow(io: std.Io, src_z: [*:0]const u8, dst_path: []const u8, expected_bytes: u64) Error!void {
+    const src_fd = pfs.open(src_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(c_uint, 0));
+    if (src_fd < 0) {
+        if (pfs.lastErrnoIs(.LOOP)) return error.SymlinkRefused;
+        if (pfs.lastErrnoIs(.NOENT)) return error.SourceNotFound;
+        return error.ReadError;
+    }
+    defer _ = pfs.close(src_fd);
+    const info = pfs.fileInfo(src_fd) catch return error.ReadError;
+    if (!info.is_regular) return error.UnsupportedArchiveFormat;
+    if (info.size < 0 or @as(u64, @intCast(info.size)) != expected_bytes) return error.ArchiveSizeMismatch;
+
+    var dst = std.Io.Dir.cwd().createFile(io, dst_path, .{ .truncate = true }) catch return error.WriteFailed;
+    defer dst.close(io);
+    var write_buf: [64 * 1024]u8 = undefined;
+    var writer = dst.writer(io, &write_buf);
+    var read_buf: [64 * 1024]u8 = undefined;
+    var total: u64 = 0;
+    while (true) {
+        const n = pfs.read(src_fd, &read_buf);
+        if (n < 0) return error.ReadError;
+        if (n == 0) break;
+        const count: u64 = @intCast(n);
+        if (total + count > expected_bytes) return error.ArchiveSizeMismatch;
+        writer.interface.writeAll(read_buf[0..@intCast(n)]) catch return error.WriteFailed;
+        total += count;
+    }
+    writer.interface.flush() catch return error.WriteFailed;
+    if (total != expected_bytes) return error.ArchiveSizeMismatch;
 }
 
 fn readSmallFilePfs(arena: std.mem.Allocator, path: []const u8, max_bytes: usize) ?[]u8 {
@@ -1105,12 +1144,22 @@ pub fn probeFallback(arena: std.mem.Allocator, state_root: []const u8) FallbackP
     const raw = readSmallFilePfs(arena, current_path, max_current_file_bytes) orelse return .corrupt;
     const gen_name = std.mem.trim(u8, raw, " \t\r\n");
     if (!isValidGenName(gen_name)) return .corrupt;
-    const bin_path = std.fs.path.join(arena, &.{ root_dir, gen_name, kernel_binary_name }) catch return .corrupt;
+    const gen_dir = std.fs.path.join(arena, &.{ root_dir, gen_name }) catch return .corrupt;
+    const owner_path = std.fs.path.join(arena, &.{ gen_dir, owner_file_name }) catch return .corrupt;
+    const owner_z = arena.dupeZ(u8, owner_path) catch return .corrupt;
+    const owner_stat = pfs.statNoFollow(owner_z.ptr) catch return .corrupt;
+    if (owner_stat.kind != .regular) return .corrupt;
+    const owner_raw = readSmallFilePfs(arena, owner_path, max_owner_file_bytes) orelse return .corrupt;
+    const owner_trimmed = std.mem.trim(u8, owner_raw, " \t\r\n");
+    if (!isLowerHex64(owner_trimmed)) return .corrupt;
+    const bin_path = std.fs.path.join(arena, &.{ gen_dir, kernel_binary_name }) catch return .corrupt;
     const bin_z = arena.dupeZ(u8, bin_path) catch return .corrupt;
-    _ = pfs.statNoFollow(bin_z.ptr) catch return .corrupt;
+    const bin_stat = pfs.statNoFollow(bin_z.ptr) catch return .corrupt;
+    if (bin_stat.kind != .regular) return .corrupt;
     return .{ .found = .{
         .path = bin_path,
         .generation = gen_name[0..20].*,
+        .owner_sha256 = owner_trimmed[0..64].*,
     } };
 }
 
@@ -1232,16 +1281,16 @@ pub fn inspectStatus(allocator: std.mem.Allocator, io: std.Io, opts: StatusOptio
                 .legacy_env = legacy_env,
                 .has_archive_pin = opts.has_archive_pin,
             };
-            const gen_dir = try std.fs.path.join(arena, &.{ try fallbackRoot(arena, opts.state_root), &found.generation });
             var status = try inspectFileStatus(allocator, arena, io, found.path, .state_fallback, found.generation, st.kind, opts, legacy_env);
             if (status.kind == .installed_ok) {
-                const owner = readOwnerSha256(io, gen_dir, arena) orelse {
-                    status.kind = .corrupt;
-                    status.provenance_valid = false;
-                    return status;
-                };
+                if (status.actual_sha256) |actual| {
+                    if (!std.mem.eql(u8, &found.owner_sha256, &actual)) {
+                        status.kind = .digest_mismatch;
+                        return status;
+                    }
+                }
                 if (opts.expected_sha256) |want| {
-                    if (!std.mem.eql(u8, &owner, &want)) {
+                    if (!std.mem.eql(u8, &found.owner_sha256, &want)) {
                         status.kind = .digest_mismatch;
                     }
                 }
@@ -1388,10 +1437,6 @@ pub fn remove(allocator: std.mem.Allocator, io: std.Io, opts: RemoveOptions) Err
                 defer _ = pfs.close(lock_fd);
                 outcome.removed_fallback = removeFallbackContents(arena, io, fb_root, opts.abort, deadline_ms, opts.rename_ops);
             }
-            const lock_file = try std.fs.path.join(arena, &.{ fb_root, lock_file_name });
-            std.Io.Dir.cwd().deleteFile(io, lock_file) catch {};
-            const fb_rmdir_z = try arena.dupeZ(u8, fb_root);
-            _ = pfs.rmdir(fb_rmdir_z.ptr);
         }
     }
 
@@ -1439,23 +1484,29 @@ fn removeFallbackContents(
     while (it.next(io) catch null) |entry| {
         const name = entry.name;
         if (std.mem.eql(u8, name, lock_file_name)) continue;
+        const full_path = std.fs.path.join(arena, &.{ fb_root, name }) catch continue;
+        const full_z = arena.dupeZ(u8, full_path) catch continue;
+        const st = pfs.statNoFollow(full_z.ptr) catch continue;
         if (std.mem.eql(u8, name, downloads_dir_name) or
             std.mem.eql(u8, name, staging_dir_name) or
             std.mem.startsWith(u8, name, retired_prefix))
         {
-            dir.deleteTree(io, name) catch {};
-            continue;
-        }
-        if (std.mem.startsWith(u8, name, tmp_prefix)) {
-            if (entry.kind == .directory) {
-                dir.deleteTree(io, name) catch {};
-            } else {
-                dir.deleteFile(io, name) catch {};
+            switch (st.kind) {
+                .symlink, .regular => dir.deleteFile(io, name) catch {},
+                .directory => dir.deleteTree(io, name) catch {},
+                else => {},
             }
             continue;
         }
-        if (entry.kind == .directory and isValidGenName(name)) {
-            const full_path = std.fs.path.join(arena, &.{ fb_root, name }) catch continue;
+        if (std.mem.startsWith(u8, name, tmp_prefix)) {
+            switch (st.kind) {
+                .symlink, .regular => dir.deleteFile(io, name) catch {},
+                .directory => dir.deleteTree(io, name) catch {},
+                else => {},
+            }
+            continue;
+        }
+        if (st.kind == .directory and isValidGenName(name)) {
             if (readOwnerSha256(io, full_path, arena) == null) continue;
             retirePath(arena, io, fb_root, full_path, abort, deadline_ms, rename_ops);
             removed = true;
@@ -3686,4 +3737,83 @@ test "inspectStatus reports not_installed, installed_ok, corrupt, and digest_mis
     });
     defer corrupt.deinit(testing.allocator);
     try testing.expectEqual(StatusKind.corrupt, corrupt.kind);
+}
+
+test "installFromLocal archive mode extracts verified private copy after source replacement" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    const binary_data = "toctou-protected-lean-kernel";
+    const bundle = try buildTestBundle(arena, "0.19.0", binary_data, true, null);
+    const archive_path = try std.fs.path.join(arena, &.{ root, bundle.archive_name });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = archive_path, .data = bundle.archive_bytes });
+
+    const HookCtx = struct {
+        path: []const u8,
+        fired: bool = false,
+        fn replace(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.fired = true;
+            std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = self.path, .data = "replaced-corrupt-bytes" }) catch {};
+        }
+    };
+    var hook_ctx: HookCtx = .{ .path = archive_path };
+
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    var installed = try installFromLocal(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .from_path = archive_path,
+        .pin = bundle.pin,
+        .inject_fallback_path = false,
+        .after_local_verify_ctx = &hook_ctx,
+        .after_local_verify_hook = HookCtx.replace,
+    });
+    defer installed.deinit(testing.allocator);
+    try testing.expect(hook_ctx.fired);
+    try testing.expectEqual(OutcomeStatus.installed, installed.status);
+    try testing.expectEqual(InstallLocation.prefix, installed.location);
+}
+
+test "remove keeps install.lock and unlinks symlinked staging without touching target" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const fb_root = try fallbackRoot(arena, state);
+    const outside_dir = try std.fs.path.join(arena, &.{ root, "outside" });
+    const sentinel = try std.fs.path.join(arena, &.{ outside_dir, "keep.txt" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, fb_root);
+    try std.Io.Dir.cwd().createDirPath(testing.io, outside_dir);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = sentinel, .data = "untouched" });
+
+    const lock_path = try std.fs.path.join(arena, &.{ fb_root, lock_file_name });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = lock_path, .data = "" });
+    const staging_link = try std.fs.path.join(arena, &.{ fb_root, staging_dir_name });
+    try std.Io.Dir.cwd().symLink(testing.io, outside_dir, staging_link, .{});
+
+    _ = try remove(testing.allocator, testing.io, .{
+        .prefix_dir = null,
+        .state_root = state,
+    });
+
+    const lock_z = try arena.dupeZ(u8, lock_path);
+    try testing.expect(pfs.exists(lock_z.ptr));
+    const staging_z = try arena.dupeZ(u8, staging_link);
+    try testing.expectError(error.NotFound, pfs.statNoFollow(staging_z.ptr));
+    const kept = try std.Io.Dir.cwd().readFileAlloc(testing.io, sentinel, arena, .limited(64));
+    try testing.expectEqualStrings("untouched", kept);
 }
