@@ -1110,11 +1110,18 @@ removable by running uninstall again), and 2 means a usage error.
   `--progress-updates-observe`, `--host-check`, `--check-gate*`,
   `--learning-turn*`, `--verifier*`, `--test-integrity*`). `--team-name`,
   `--parent-session-id`, `--teammate-lease-id` and `--teammate-cwd` without
-  `--agent-name` exit 2 in every mode. `metacodes-tui --resume <id>` takes
-  an id or id prefix of a stored session of the working directory, by the
-  rule `metacodes --resume` uses (a prefix several sessions start with
-  takes the newest), and stops with `error: no session matching '<id>' in
-  <dir> (/resume lists them)` when none matches. `metacodes-tui` exits 2
+  `--agent-name` exit 2 in every mode. Non-interactive
+  `metacodes -p "<prompt>" --resume [<title>]` (and stdin `-`) resolves saved
+  sessions of the working directory using two-tier exact matching (current
+  effective title or full `display_label` first, falling back to exact
+  historical `title_guess` or superseded `auto_title` only when tier 1 finds no
+  match, without numeric indices, short ID prefixes, or partial-substring
+  guessing; a full 24-hex session ID is accepted silently for script
+  compatibility and is omitted from help and user-facing messages), and stops
+  with an ID-free error when none matches or when multiple sessions match.
+  Interactive `metacodes-tui --resume` keeps its existing session-handle
+  argument until PR-6 updates `metacodes-tui` to title-based resolution and
+  value-less picker opening. `metacodes-tui` exits 2
   on an argument it does not take (`error: unknown flag '<argument>' (use
   --help to list supported flags)`), on an argument that is not UTF-8, and
   when `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` or
@@ -1195,9 +1202,9 @@ removable by running uninstall again), and 2 means a usage error.
 
   | During a reply | Commands |
   |---|---|
-  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/permissions`, `/transcript`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/memory` (list), `/resume` without arguments (lists; `metacodes-tui` opens its session picker, and a session chosen there during a reply waits as `/resume <id>` does), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
+  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/permissions`, `/transcript`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/memory` (list), `/resume` without arguments (lists; `metacodes-tui` opens its session picker, and a session chosen there during a reply waits as `/resume <title>` does), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
   | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
-  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/commit`, `/init`, `/review`, `/resume <id>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
+  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/commit`, `/init`, `/review`, `/resume <title>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
 
   What a command prints during a reply stays where it was typed: the rest
   of the reply continues below it.
@@ -1225,38 +1232,75 @@ removable by running uninstall again), and 2 means a usage error.
   keeps waiting plain text and shell lines, which run next. An `Esc` that
   arrives after the reply has ended on its own interrupts nothing, and the
   waiting commands run.
-`metacodes --resume <id>` starts the interactive REPL as a stored session of
-the working directory (an id or id prefix, the rule `/resume <id>` uses: a prefix several sessions start with takes the newest) with
-its conversation, goal and model route restored, and appends to the same
-transcript. Under the banner, the REPL writes the conversation back as its
-turns were shown live (`apps/cli/src/repl/replay.zig`: prompts, replies and tool cards
-through the live rendering paths; at most the last 200 messages, opening at a
-typed prompt, after a dim count of the rest; `/transcript` shows all of it). What the
+`metacodes --resume [<title>]` (or `--resume=<title>`) resumes a stored
+session of the working directory with its conversation, goal and model route
+restored, appending to the same transcript. In headless `-p`/`-`, `import`, and
+`feedback reproduce`, session identifiers are internal only and are never
+printed in ambiguity lists, help text, or import/reproduce hints; a full
+24-character lowercase hexadecimal session ID is accepted silently for script
+compatibility and is omitted from help text.
+
+- **Value-less `--resume`:** omitting `<title>` (at end of argv or before a
+  flag starting with `-`, including `-p` or `-`) in non-interactive `-p`/`-`
+  mode resumes the most recently updated unarchived session directly, printing
+  `Resuming: <display_label>` to stderr (without an ID) or exiting non-zero if
+  the directory has no saved sessions. Explicit `--resume=` or `--resume ""`
+  exits 2 with `empty value for --resume`. (Interactive value-less `--resume`
+  picker opening in `metacodes-tui` is delivered in PR-6; until then
+  `metacodes-tui` still requires a value for `--resume`.)
+- **Two-tier exact title and `display_label` matching:** `--resume <title>` /
+  `--resume=<title>` (use `=` for titles starting with `-`) resolves in two
+  exact tiers: tier 1 matches the current effective title
+  (`custom_title > auto_title > title_guess`) or full `display_label` exactly;
+  only when tier 1 finds no match does tier 2 check historical titles
+  (`title_guess` and any superseded `auto_title`) with the same normalization,
+  `[<source>]` qualifier, and `include_archived` filtering. Both tiers require
+  exact matches — numeric indices, short ID prefixes, and partial substrings
+  are rejected — and tier-2 ambiguities list each matching session's current
+  `display_label`. When titles collide within the same directory and
+  source, the engine appends an adaptive local-time suffix
+  (`<title> · [YYYY-]MM-DD HH:MM[:SS]`) and treats `" · "` and spaces as
+  equivalent only at that trailing timestamp separator (never inside the title
+  body). When titles collide across sources (e.g. `metacodes` and `metawork`),
+  ambiguity errors list `<display_label> [<source>]` candidates (no IDs, no
+  numbers) which can be copied directly back to `--resume "<line>"`.
+  `display_label` timestamps are computed in the machine's local timezone from
+  the stored UTC `created_at_ms`: on POSIX, `platform.timezone.local` uses the
+  historical local offset (including historical DST), whereas on Windows it
+  returns only the current timezone offset, so historical sessions across a DST
+  boundary on Windows may differ by one hour, and moving across machines or
+  timezones can change `display_label`.
+- **Mode combinations:** `--resume` works with `-p` / `--print` or stdin `-`
+  (printing `Resuming: <display_label>` to stderr before running the prompt) as
+  well as interactively. `--resume` beside `serve`, `--resume-response`,
+  `--session`, `--agent-name`, `--dump-prompt`, or `--dump-plugins` is a usage
+  error (exit 2). A query that matches no session or matches multiple sessions
+  exits 1 before calling the model. When `-p` / `-` is passed with `--session`
+  naming an already-persisted session, headless startup likewise loads the
+  prior persisted conversation before running the new turn.
+
+Under the banner, a resumed interactive session writes the conversation back as
+its turns were shown live (at most the last 200 messages, opening at a typed
+prompt, after a dim count of the rest; `/transcript` shows all of it). What the
 live view never showed stays out: messages the runtime wrote itself
 (`Message.origin = host`, recorded as `"origin":"host"` in `transcript.jsonl`;
 a record without the key is the user's or the model's) and text blocks that
 ride along with tool results. A recorded `!cmd` shows as its echo and its output,
 and an assistant message's thinking as a dim `✻ Thought`. `metacodes-tui`
 writes the conversation under the startup notices and ends it with
-`Resumed session (<n> messages). Continue by sending a message.` `/resume <id>` clears the screen and does the
-same, then shows the command and what it restored. In `metacodes-tui`,
-`/resume` without an argument opens a picker of the directory's saved sessions,
-newest first: each row shows the session's title (its first prompt) or
-`(no title)`, how long ago it was last written and its model, with control
-characters replaced. `↑`/`↓` select, `Enter` resumes the selected session as
-`/resume <id>` does, and `Esc` or `Ctrl+C` closes it (`Resume picker
-dismissed`). With no saved session it says `No previous sessions in this
-project.` Without a full-screen terminal (piped input or `TERM=dumb`),
-`/resume` prints the ten newest sessions with their number, id, title, message
-count, model and age instead, for `/resume <id>` or `/resume <N>`.
-An id that names no session exits 1 before the REPL starts;
-`--resume` beside `-p`/`-`, `serve`, `--resume-response`, `--session`,
-`--agent-name` or `--dump-*` is a usage error. When an interactive session whose
-transcript is on disk exits (`/exit`, Ctrl+C or Ctrl+D twice, EOF), the REPL
-prints, dim, `Resume this session with:` and `metacodes --resume <id>` (with
-`--state-dir <dir>` and/or `--sessions-dir <dir>` when those flags chose the
-state or saved-session root); a session that never
-persisted a turn, and a run whose stdin is not a terminal, print nothing.
+`Resumed session (<n> messages). Continue by sending a message.` Until PR-6
+migrates the interactive `metacodes-tui` surface to `display_label`s, `/resume`
+in `metacodes-tui` keeps its current interactive picker and exit-hint behavior;
+a session that never persisted a turn, and a run whose stdin is not a terminal,
+print nothing. In CLI resume hints (`import`, `feedback reproduce`, and
+fallback hints), macOS and Linux quote the label with single quotes
+(`--resume '<display_label>'`), while Windows uses double quotes
+(`--resume "<display_label>"`), which `cmd.exe` and PowerShell both read; a
+label containing `"`, `$`, `` ` ``, `%`, `!`, `^`, a control character or a
+trailing `\` falls back to bare `--resume` with the line `This title cannot be
+quoted for every Windows shell; pick the session from the list.`, and a
+`--state-dir`/`--sessions-dir` that cannot be quoted that way drops the hint.
+The rule is pinned by `tests/fixtures/resume_hint_quote_vectors.json`.
 
 `--sessions-dir <dir>` (or `METACODES_SESSIONS_DIR=<dir>`, else
 `$METASK_HOME/sessions` when `METASK_HOME` is set to an absolute path) overrides
@@ -1290,7 +1334,7 @@ and `metacodes` bundle restore fail with an upgrade error and leave the session
 directory untouched (including no `session.lock` creation).
 `metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` copies a
 session another agent saved into a new session of the working directory and
-prints its id, for `--resume` and `/resume`
+prints its display label, for `--resume` and `/resume`
 (`packages/coding/src/core/session_import.zig`). It reads Claude Code's
 `~/.claude/projects/*/*.jsonl`, Codex's `~/.codex/sessions/**/rollout-*.jsonl`,
 WorkBuddy's and CodeBuddy Code's `~/.workbuddy/projects/*/*.jsonl` and

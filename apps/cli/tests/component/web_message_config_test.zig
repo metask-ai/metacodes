@@ -3460,7 +3460,7 @@ test "L2 web and serve first action /review and /compact bind metask dialect bef
         try setupMetaskWebFixture(&fx, &compact_replies, "mimo-v2.6-flash", false, .high);
         defer fx.deinit();
         try seedCompactableSession(fx.app);
-        fx.app.config.resume_session = fx.app.session_id.asSlice();
+        fx.app.config.resume_session = .{ .query = fx.app.session_id.asSlice() };
 
         var daemon: DaemonHost = undefined;
         try daemon.startWithCommands(fx.app, &.{"/compact"});
@@ -3490,7 +3490,7 @@ test "L2 web and serve first action /review and /compact bind metask dialect bef
         try setupMetaskWebNoProbeFixture(&fx, &compact_replies, "glm-5.3-flash", .xhigh);
         defer fx.deinit();
         try seedCompactableSession(fx.app);
-        fx.app.config.resume_session = fx.app.session_id.asSlice();
+        fx.app.config.resume_session = .{ .query = fx.app.session_id.asSlice() };
 
         var web = WebRun{ .app = fx.app, .port = try freePort() };
         try web.start();
