@@ -111,6 +111,51 @@ pub fn hashCwd(cwd: []const u8) [16]u8 {
     return ppaths.hashCwd(cwd);
 }
 
+pub fn canonicalSessionCwd(allocator: std.mem.Allocator, raw_cwd: []const u8) error{ InvalidCwd, OutOfMemory }![]u8 {
+    if (raw_cwd.len == 0 or raw_cwd.len >= std.fs.max_path_bytes) return error.InvalidCwd;
+    if (std.mem.indexOfScalar(u8, raw_cwd, 0) != null) return error.InvalidCwd;
+    if (!std.fs.path.isAbsolute(raw_cwd)) return error.InvalidCwd;
+    var path_z: [std.fs.max_path_bytes + 1]u8 = undefined;
+    @memcpy(path_z[0..raw_cwd.len], raw_cwd);
+    path_z[raw_cwd.len] = 0;
+    var resolved_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const resolved_ptr = pfs.finalPath(path_z[0..raw_cwd.len :0].ptr, &resolved_buf) orelse return error.InvalidCwd;
+    return normalizeCanonicalSessionCwd(allocator, std.mem.span(resolved_ptr), @import("builtin").os.tag == .windows);
+}
+
+fn normalizeCanonicalSessionCwd(allocator: std.mem.Allocator, resolved: []const u8, windows_style: bool) error{ InvalidCwd, OutOfMemory }![]u8 {
+    if (resolved.len == 0) return error.InvalidCwd;
+    var buf = if (windows_style)
+        pfs.plainWin32Path(allocator, resolved) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.UnsupportedVerbatimPath => error.InvalidCwd,
+        }
+    else
+        try allocator.dupe(u8, resolved);
+    errdefer allocator.free(buf);
+    if (!windows_style) {
+        if (buf.len > 1 and buf[buf.len - 1] == '/') {
+            var end = buf.len;
+            while (end > 1 and buf[end - 1] == '/') end -= 1;
+            buf = try allocator.realloc(buf, end);
+        }
+        return buf;
+    }
+
+    for (buf) |*ch| {
+        if (ch.* == '\\') ch.* = '/';
+    }
+    if (buf.len >= 2 and std.ascii.isAlphabetic(buf[0]) and buf[1] == ':') {
+        buf[0] = std.ascii.toUpper(buf[0]);
+    }
+    if (buf.len > 3 and buf[buf.len - 1] == '/') {
+        var end = buf.len;
+        while (end > 3 and buf[end - 1] == '/') end -= 1;
+        buf = try allocator.realloc(buf, end);
+    }
+    return buf;
+}
+
 /// `<state root>/projects/<hashCwd(cwd)>`, caller-owned: the sessions of one
 /// working directory.
 pub fn projectDir(allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8) error{OutOfMemory}![]u8 {
@@ -4062,4 +4107,67 @@ test "UTF-8 repair rejects post-repair line and file size overflow in import and
         }
     }
     try std.testing.expect(saw_transcript);
+}
+
+test "canonicalSessionCwd resolves symlinks and rejects relative, NUL, or missing paths" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "real-project");
+    var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &base_buf);
+    const base = base_buf[0..base_len];
+    const real = try std.fs.path.join(a, &.{ base, "real-project" });
+    defer a.free(real);
+    try @import("metacodes-base").platform.test_support.symlinkOrSkip(tmp.dir, std.testing.io, real, "link-project", .{ .is_directory = true });
+    const link = try std.fs.path.join(a, &.{ base, "link-project" });
+    defer a.free(link);
+
+    const canon_real = try canonicalSessionCwd(a, real);
+    defer a.free(canon_real);
+    const canon_link = try canonicalSessionCwd(a, link);
+    defer a.free(canon_link);
+    try std.testing.expectEqualStrings(canon_real, canon_link);
+    try std.testing.expectEqualSlices(u8, &hashCwd(canon_real), &hashCwd(canon_link));
+
+    try std.testing.expectError(error.InvalidCwd, canonicalSessionCwd(a, ""));
+    try std.testing.expectError(error.InvalidCwd, canonicalSessionCwd(a, "relative/path"));
+    try std.testing.expectError(error.InvalidCwd, canonicalSessionCwd(a, "/tmp/\x00bad"));
+    const missing = try std.fs.path.join(a, &.{ base, "does-not-exist" });
+    defer a.free(missing);
+    try std.testing.expectError(error.InvalidCwd, canonicalSessionCwd(a, missing));
+}
+
+test "normalizeCanonicalSessionCwd handles Windows verbatim, separators, drive case, and POSIX paths" {
+    const a = std.testing.allocator;
+    const win_drive = try normalizeCanonicalSessionCwd(a, "\\\\?\\c:\\Users\\dev\\repo\\", true);
+    defer a.free(win_drive);
+    try std.testing.expectEqualStrings("C:/Users/dev/repo", win_drive);
+
+    const win_plain = try normalizeCanonicalSessionCwd(a, "C:/Users/dev/repo", true);
+    defer a.free(win_plain);
+    try std.testing.expectEqualStrings("C:/Users/dev/repo", win_plain);
+    try std.testing.expectEqualSlices(u8, &hashCwd(win_drive), &hashCwd(win_plain));
+
+    const win_root = try normalizeCanonicalSessionCwd(a, "\\\\?\\d:\\", true);
+    defer a.free(win_root);
+    try std.testing.expectEqualStrings("D:/", win_root);
+
+    const win_unc = try normalizeCanonicalSessionCwd(a, "\\\\?\\UNC\\srv\\share\\proj\\", true);
+    defer a.free(win_unc);
+    try std.testing.expectEqualStrings("//srv/share/proj", win_unc);
+
+    try std.testing.expectError(
+        error.InvalidCwd,
+        normalizeCanonicalSessionCwd(a, "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\proj", true),
+    );
+    try std.testing.expectError(error.InvalidCwd, normalizeCanonicalSessionCwd(a, "", true));
+
+    const posix_path = try normalizeCanonicalSessionCwd(a, "/var/tmp/repo/", false);
+    defer a.free(posix_path);
+    try std.testing.expectEqualStrings("/var/tmp/repo", posix_path);
+
+    const posix_root = try normalizeCanonicalSessionCwd(a, "/", false);
+    defer a.free(posix_root);
+    try std.testing.expectEqualStrings("/", posix_root);
 }

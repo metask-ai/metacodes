@@ -455,6 +455,7 @@ fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, alloca
         dumpWrite(log.written());
         const hint: []const u8 = switch (err) {
             error.UnsafePrefix => "refusing to remove a filesystem root",
+            error.ContainsSharedSessions => "refusing to remove a directory overlapping the shared metask directory; nothing was removed",
             error.NotAnInstall => "no valid metacodes install record belongs to this executable",
             error.InvalidInstallRecord => "the install record is damaged; repair it with `metacodes update` first",
             error.ProcessesRunning => "stop the processes listed above and run uninstall again",

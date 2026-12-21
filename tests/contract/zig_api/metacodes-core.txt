@@ -716,6 +716,7 @@ metacodes-core.agent_session.SessionConfig.permission_rules: ?permission_setting
 metacodes-core.agent_session.SessionConfig.workspace: WorkspaceConfig
 metacodes-core.agent_session.SessionConfig.kg_state_root: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.kg_service_executable: []const u8 = ""
+metacodes-core.agent_session.SessionConfig.sessions_root: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.metask_ledger: bool = false
 metacodes-core.agent_session.SessionConfig.artifact_store: ArtifactStoreConfig = .disabled
 metacodes-core.agent_session.SessionConfig.run_journal: RunJournalConfig = .ephemeral
@@ -873,6 +874,7 @@ metacodes-core.agent_session.AgentSession.worktree_history: ?std.heap.ArenaAlloc
 metacodes-core.agent_session.AgentSession.worktree_stack: std.ArrayList(WorktreeFrame) = .empty
 metacodes-core.agent_session.AgentSession.artifact_root: []u8
 metacodes-core.agent_session.AgentSession.earlier_artifact_root: []u8
+metacodes-core.agent_session.AgentSession.sessions_root_abs: []u8
 metacodes-core.agent_session.AgentSession.run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.earlier_run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.run_control: RunControlConfig
@@ -4591,6 +4593,7 @@ metacodes-core.transcript.LEGACY_TITLE_SCAN_BYTES: const usize = 512 * 1024
 metacodes-core.transcript.MAX_META_BYTES: const usize = 1 * 1024 * 1024
 metacodes-core.transcript.genSessionId: fn genSessionId() SessionId
 metacodes-core.transcript.hashCwd: fn hashCwd(cwd: []const u8) [16]u8
+metacodes-core.transcript.canonicalSessionCwd: fn canonicalSessionCwd(allocator: std.mem.Allocator, raw_cwd: []const u8) error{ InvalidCwd, OutOfMemory }![]u8
 metacodes-core.transcript.projectDir: fn projectDir(allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8) error{OutOfMemory}![]u8
 metacodes-core.transcript.sessionDir: fn sessionDir( allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8, sid: SessionId, ) error{OutOfMemory}![]u8
 metacodes-core.transcript.Metadata: struct
@@ -10740,6 +10743,7 @@ metacodes-core.permission.PermissionContext.match_ctx: rule_spec_mod.MatchContex
 metacodes-core.permission.PermissionContext.sandbox: ?*const @import("config.zig").SandboxSettings = null
 metacodes-core.permission.PermissionContext.hooks: ?*const @import("hooks.zig").HookSet = null
 metacodes-core.permission.PermissionContext.memdir_abs: []const u8 = ""
+metacodes-core.permission.PermissionContext.sessions_root_abs: []const u8 = ""
 metacodes-core.permission.PermissionContext.session_rules: ?*@import("session_rules.zig").SessionRules = null
 metacodes-core.permission.PermissionContext.inherited: ?*LentPermissions = null
 metacodes-core.permission.PermissionContext.always_allow: AlwaysAllowScope = .session
@@ -10792,6 +10796,7 @@ metacodes-core.permission_decision.Context.hook_allocator: ?std.mem.Allocator = 
 metacodes-core.permission_decision.Context.memdir_abs: []const u8 = ""
 metacodes-core.permission_decision.Context.memdir_allocator: ?std.mem.Allocator = null
 metacodes-core.permission_decision.Context.path_check_allocator: ?std.mem.Allocator = null
+metacodes-core.permission_decision.Context.sessions_root_abs: []const u8 = ""
 metacodes-core.permission_decision.effectiveMode: fn effectiveMode(mode: Mode, settings: ?*const settings_mod.MergedSettings) Mode
 metacodes-core.permission_decision.check: fn check(ctx: *const Context, tool_name: []const u8, args: []const u8) Decision
 metacodes-core.permission_decision.checkClassified: fn checkClassified( ctx: *const Context, tool_name: []const u8, args: []const u8, category_override: ?category.ToolCategory, ) Decision
@@ -10800,6 +10805,7 @@ metacodes-core.permission_decision.PathProtection.unprotected
 metacodes-core.permission_decision.PathProtection.protected
 metacodes-core.permission_decision.PathProtection.dangling_link
 metacodes-core.permission_decision.pathProtection: fn pathProtection(gpa: std.mem.Allocator, path: []const u8) PathProtection
+metacodes-core.permission_decision.isProtectedSessionTarget: fn isProtectedSessionTarget(gpa: std.mem.Allocator, sessions_root_abs: []const u8, path: []const u8) bool
 metacodes-core.permission_rule_spec: file
 metacodes-core.permission_rule_spec.Spec: union(enum)
 metacodes-core.permission_rule_spec.Spec.all
@@ -10888,6 +10894,7 @@ metacodes-core.permission_settings.buildRuleSet: fn buildRuleSet( allocator: std
 metacodes-core.permission_settings.resolveAdditionalDirs: fn resolveAdditionalDirs( alloc: std.mem.Allocator, raw: []const []const u8, cwd: []const u8, home: []const u8, ) ![]const []const u8
 metacodes-core.permission_settings.PROTECTED_PATHS: const = [_][]const u8{ ".git/", ".gitignore", ".vscode/", ".idea/", ".env", ".env.local", ".env.production", ".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile", ".npmrc", ".yarnrc", ".ssh/", ".aws/", ".docker/config.json", ".kube/config", ".gnupg/", ".pypirc", }
 metacodes-core.permission_settings.isProtectedPath: fn isProtectedPath(path: []const u8) bool
+metacodes-core.permission_settings.isProtectedSessionPath: fn isProtectedSessionPath(sessions_root: []const u8, path: []const u8) bool
 metacodes-core.permission_settings.Decision: enum
 metacodes-core.permission_settings.Decision.allow
 metacodes-core.permission_settings.Decision.ask
@@ -14040,6 +14047,8 @@ metacodes-core.util_toolchain.kernelAdjacentPath: fn kernelAdjacentPath(name: Ke
 metacodes-core.util_state_root: file
 metacodes-core.util_state_root.env_variable: const = "METACODES_HOME"
 metacodes-core.util_state_root.sessions_env_variable: const = "METACODES_SESSIONS_DIR"
+metacodes-core.util_state_root.metask_env_variable: const = "METASK_HOME"
+metacodes-core.util_state_root.shared_sessions_subdir: const = "sessions"
 metacodes-core.util_state_root.manifest_relative_path: const = "etc/metacodes/install.json"
 metacodes-core.util_state_root.manifest_schema: const = "metacodes-install-v1"
 metacodes-core.util_state_root.Source: enum
@@ -14055,6 +14064,7 @@ metacodes-core.util_state_root.Resolved.source: Source
 metacodes-core.util_state_root.SessionRootSource: enum
 metacodes-core.util_state_root.SessionRootSource.flag
 metacodes-core.util_state_root.SessionRootSource.env
+metacodes-core.util_state_root.SessionRootSource.metask_home
 metacodes-core.util_state_root.SessionRootSource.state_root
 metacodes-core.util_state_root.SessionRootSource.label: fn label(source: SessionRootSource) []const u8
 metacodes-core.util_state_root.ResolvedSessionRoot: struct
@@ -14063,6 +14073,7 @@ metacodes-core.util_state_root.ResolvedSessionRoot.source: SessionRootSource
 metacodes-core.util_state_root.SessionInputs: struct
 metacodes-core.util_state_root.SessionInputs.flag: ?[]const u8 = null
 metacodes-core.util_state_root.SessionInputs.env: ?[]const u8 = null
+metacodes-core.util_state_root.SessionInputs.metask_home: ?[]const u8 = null
 metacodes-core.util_state_root.SessionInputs.state_inputs: Inputs = .{}
 metacodes-core.util_state_root.AdoptError: const = Error || error{ StateRootAlreadyResolved, SessionsRootAlreadyResolved, }
 metacodes-core.util_state_root.Error: const = error{ StateRootNotAbsolute, StateRootVerbatimUnsupported, InstallManifestUnreadable, InstallManifestInvalid, NoStateRoot, PathTooLong, }

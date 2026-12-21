@@ -471,6 +471,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     let sessions_dir = match crate::kernel::resolve_sessions_root(
         sessions_flag.as_deref(),
         std::env::var_os(crate::kernel::SESSIONS_ENV),
+        std::env::var_os(crate::kernel::METASK_HOME_ENV),
     ) {
         Ok(dir) => dir,
         Err(err) => {

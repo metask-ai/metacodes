@@ -16,7 +16,8 @@ A persisted session lives under `<sessions root>/projects/<cwd hash>/<session id
 
 1. Explicit runtime/CLI override (`--sessions-dir <dir>` or `RuntimeSettingsV1.sessions_dir`).
 2. Environment variable `METACODES_SESSIONS_DIR`.
-3. Fallback to the resolved `<state root>` (`--state-dir` / `RuntimeSettingsV1.state_dir` > `METACODES_HOME` > install record > `~/.metacodes`).
+3. Environment variable `METASK_HOME` (resolves to `$METASK_HOME/sessions`; must be an absolute path and rejects unsupported Windows verbatim paths).
+4. Fallback to the resolved `<state root>` (`--state-dir` / `RuntimeSettingsV1.state_dir` > `METACODES_HOME` > install record > `~/.metacodes`; switching the unset default to `~/.metask/sessions` ships with first-run migration in a follow-up change).
 
 Product-specific configuration and state — credentials, OAuth sessions, `.env`, `config.json` (including MCP server configuration), `models.toml`, learned `context_caps.json`, TinyKG stores (`kg/` and per-project KG pointers), `memory/` (`memdir`), paste placeholders, logs, and teamwork state — remain under `<state root>` so two products with separate `<state root>` directories can share one `<sessions root>` without sharing configuration or credentials.
 

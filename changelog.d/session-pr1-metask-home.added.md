@@ -1,0 +1,2 @@
+- Add `METASK_HOME` support for resolving the saved-session root to `$METASK_HOME/sessions` behind `--sessions-dir` and `METACODES_SESSIONS_DIR` while keeping the `<state root>` fallback when unset.
+- Protect shared `~/.metask` and `$METASK_HOME` directories during `metacodes uninstall`, and block direct model writes to session `meta.json` and `session.lock` files under `<sessions root>/projects/`.

@@ -6360,7 +6360,7 @@ fn sessionTranscript(config: *const wire.SessionCreateConfigV1, out_error: ?*wir
     }
     const root = core.state_root.resolveSessionsRoot() catch |err| return .{ .refused = fail(
         wire.STATUS_INVALID_STATE,
-        if (err == error.StateRootVerbatimUnsupported) auth_login.sessionsRootRefusal(err) else "persist_transcript needs a sessions root or state root: pass RuntimeSettingsV1.sessions_dir, set METACODES_SESSIONS_DIR, pass RuntimeSettingsV1.state_dir, or set METACODES_HOME",
+        if (err == error.StateRootVerbatimUnsupported) auth_login.sessionsRootRefusal(err) else "persist_transcript needs a sessions root or state root: pass RuntimeSettingsV1.sessions_dir, set METACODES_SESSIONS_DIR, set METASK_HOME, pass RuntimeSettingsV1.state_dir, or set METACODES_HOME",
         out_error,
     ) };
     return .{ .chosen = .{ .state_root = .{ .path = root.path }, .saved_id = saved_id } };
@@ -8307,6 +8307,12 @@ fn buildAbiSession(
         .workspace = workspace,
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
+        .sessions_root = if (config.transcript) |persistence|
+            persistence.state_root.path
+        else if (core.state_root.resolveSessionsRoot()) |resolved|
+            resolved.path
+        else |_|
+            "",
         .metask_ledger = oauth_gateway,
         .artifact_store = if (config.transcript) |persistence|
             .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } }

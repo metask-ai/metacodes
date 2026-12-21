@@ -152,8 +152,8 @@ pub fn hostStateRoot() error{StateRootRejected}![]const u8 {
 pub fn hostSessionsRoot() error{StateRootRejected}![]const u8 {
     const resolved = state_root.resolveSessionsRoot() catch |err| {
         switch (err) {
-            error.StateRootNotAbsolute => std.debug.print("error: the sessions root must be an absolute path (--sessions-dir / {s})\n", .{state_root.sessions_env_variable}),
-            error.StateRootVerbatimUnsupported => std.debug.print("error: the sessions root (--sessions-dir / {s}) is a Windows verbatim path (\\\\?\\) with no plain drive-letter or UNC spelling of the same file within MAX_PATH\n", .{state_root.sessions_env_variable}),
+            error.StateRootNotAbsolute => std.debug.print("error: the sessions root must be an absolute path (--sessions-dir / {s} / {s})\n", .{ state_root.sessions_env_variable, state_root.metask_env_variable }),
+            error.StateRootVerbatimUnsupported => std.debug.print("error: the sessions root (--sessions-dir / {s} / {s}) is a Windows verbatim path (\\\\?\\) with no plain drive-letter or UNC spelling of the same file within MAX_PATH\n", .{ state_root.sessions_env_variable, state_root.metask_env_variable }),
             error.InstallManifestInvalid, error.InstallManifestUnreadable => std.debug.print(
                 "error: this install's {s} is {s}; fix it, or override with --state-dir / {s}\n",
                 .{ state_root.manifest_relative_path, if (err == error.InstallManifestInvalid) "invalid" else "unreadable", state_root.env_variable },
