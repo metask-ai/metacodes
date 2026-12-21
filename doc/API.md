@@ -1102,10 +1102,14 @@ removable by running uninstall again), and 2 means a usage error.
 - **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, `/providers`, `/theme`, `/kg`, `/cost`, `/edit`, or `/memory edit auto`. A `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills. Its colors follow the terminal background; `--no-theme` and `NO_COLOR` turn them off, and a `theme` key in `config.json` is ignored with one startup notice that names the file (with `mono` there, the notice names `--no-theme` and `NO_COLOR=1`). A cost budget stop names the input and output tokens of the session.
 - **Input during a reply (`metacodes-tui`):** while a reply is being
   generated the slash menu and `Tab` completion work as they do at the idle
-  prompt, and what a typed line does depends on what it is. Plain text goes
-  to the running turn (`session_submit_input`); it is echoed when the model
-  takes it and becomes the next turn when the reply ends first. A `!cmd`
-  shell line waits for the reply to end. A line is a slash command by the
+  prompt, and what a typed line does depends on what it is. Plain text
+  submitted with `Enter` is queued to run as the next turn when the reply
+  ends; pressing `Ctrl+Enter` at an empty prompt (or `Tab` when the terminal
+  does not report `Ctrl+Enter` apart from `Enter`) sends the next queued
+  plain-text message into the running turn (`session_submit_input`), echoed
+  when the model takes it at the next turn boundary (or becoming the next
+  turn if the reply ends first). A `!cmd` shell line waits for the reply to
+  end. A line is a slash command by the
   idle prompt's rule: without the blanks around it, it is `/`, a name
   (letters, digits and `_`, with `:` or `-` after the first character, or
   characters outside ASCII), and then a space, tab, line break or the end of
