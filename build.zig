@@ -983,6 +983,8 @@ fn stageLeanKernels(
 const aggregate_test_exclusions = [_][]const u8{
     // Has a dedicated ABI artifact/consumer gate with a different module graph.
     "component/agentcore_abi_test.zig",
+    // Dedicated AgentCore ABI DNS-abort L2 test (imports agentcore-abi + agentcore-sdk + metacodes-core).
+    "component/agentcore_dns_abort_test.zig",
     // Consumes AgentCore wrapper modules (session_budget/mcp_session/
     // model_skill_tool) through metacodes-core (lib.zig root). The aggregate
     // suite imports cc (main.zig root); one compilation cannot own the same
@@ -2992,6 +2994,29 @@ pub fn build(b: *std.Build) void {
     dispatcher_metadata_step.dependOn(&dispatcher_metadata_run.step);
     agentcore_package_test_step.dependOn(&dispatcher_metadata_run.step);
     units_test_step.dependOn(&dispatcher_metadata_run.step);
+
+    const agentcore_dns_abort_mod = b.createModule(.{
+        .root_source_file = b.path("tests/component/agentcore_dns_abort_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    agentcore_dns_abort_mod.addImport("harness", test_harness_mod);
+    agentcore_dns_abort_mod.addImport("metacodes-core", core_mod);
+    agentcore_dns_abort_mod.addImport("agentcore-abi", agentcore_abi_test_mod);
+    agentcore_dns_abort_mod.addImport("agentcore-sdk", agentcore_outputs.agentcore_sdk_mod);
+    addPlatform(b, agentcore_dns_abort_mod);
+    const agentcore_dns_abort_test = addRecordedTest(b, .{
+        .name = "agentcore-dns-abort",
+        .root_module = agentcore_dns_abort_mod,
+        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
+    });
+    const agentcore_dns_abort_run = addTestRunArtifact(b, agentcore_dns_abort_test);
+    agentcore.isolateHome(agentcore_dns_abort_run, "agentcore-dns-abort");
+    const agentcore_dns_abort_step = b.step("test:agentcore-dns-abort", "Run the AgentCore ABI DNS-abort cancellation L2 suite");
+    agentcore_dns_abort_step.dependOn(&agentcore_dns_abort_run.step);
+    agentcore_package_test_step.dependOn(&agentcore_dns_abort_run.step);
+    units_test_step.dependOn(&agentcore_dns_abort_run.step);
 
     // Focused Skill Runtime gate. Keep this work independently
     // runnable instead of forcing every unrelated spike/component artifact
