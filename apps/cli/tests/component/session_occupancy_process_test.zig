@@ -1338,3 +1338,86 @@ test "L2 CLI shared sessions_dir across two isolated state_dirs: turns from both
         "meta.json",
     })));
 }
+
+test "L2 CLI session_migrate: two OS child processes racing default startup migration settle cleanly without corruption" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var case: CliProcessCase = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    const scratch = case.arena_state.allocator();
+
+    const fake_home = try std.fs.path.join(scratch, &.{ case.root, "dual-proc-home" });
+    const old_state = try std.fs.path.join(scratch, &.{ fake_home, ".metacodes" });
+    const new_sessions = try std.fs.path.join(scratch, &.{ fake_home, ".metask", "sessions" });
+    try core.util_fs.mkdirParents(old_state);
+
+    const sid1_str = "a101a101a101a101a1010001";
+    const sid2_str = "a101a101a101a101a1010002";
+    const meta1 = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":1000,\"message_count\":1,\"title_guess\":\"dual proc 1\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr1 = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"dual proc one\"}]}\n";
+    const meta2 = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":2000,\"message_count\":1,\"title_guess\":\"dual proc 2\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr2 = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"dual proc two\"}]}\n";
+
+    const old_dir1 = try seedCliSessionFiles(scratch, old_state, case.work, sid1_str, meta1, tr1);
+    const old_dir2 = try seedCliSessionFiles(scratch, old_state, case.work, sid2_str, meta2, tr2);
+
+    const cwd_hash = try core.transcript.sessionCwdHash(scratch, case.work);
+    const stale_staging = try std.fmt.allocPrint(scratch, "{s}/projects/{s}/.migrating-stale-99999-1", .{ new_sessions, cwd_hash[0..] });
+    try core.util_fs.mkdirParents(stale_staging);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(scratch, &.{ stale_staging, "partial.tmp" }),
+        .data = "stale",
+    });
+
+    const home_env = try std.fmt.allocPrint(scratch, "HOME={s}", .{fake_home});
+    const argv = [_][]const u8{
+        "/usr/bin/env",
+        "-i",
+        home_env,
+        "PATH=/usr/bin:/bin",
+        "METASK_API_KEY=test-key",
+        "METACODES_KG_AUTOSTART=0",
+        "METACODES_JEV_URL=off",
+        "METACODES_NO_PROBE=1",
+        "TTY_SKIP_MODEL=1",
+        case.cli,
+        "--check-providers",
+    };
+
+    var child1 = try std.process.spawn(std.testing.io, .{
+        .argv = &argv,
+        .cwd = .{ .path = case.work },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    var child2 = try std.process.spawn(std.testing.io, .{
+        .argv = &argv,
+        .cwd = .{ .path = case.work },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+
+    const term1 = try child1.wait(std.testing.io);
+    const term2 = try child2.wait(std.testing.io);
+    try std.testing.expectEqual(@as(u8, 0), term1.exited);
+    try std.testing.expectEqual(@as(u8, 0), term2.exited);
+
+    try std.testing.expect(!pathExists(stale_staging));
+
+    const sid1 = core.session_id.SessionId.fromSlice(sid1_str).?;
+    const sid2 = core.session_id.SessionId.fromSlice(sid2_str).?;
+    const new_dir1 = try core.transcript.sessionDir(scratch, .{ .path = new_sessions }, case.work, sid1);
+    const new_dir2 = try core.transcript.sessionDir(scratch, .{ .path = new_sessions }, case.work, sid2);
+
+    const new_meta1 = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ new_dir1, "meta.json" }), scratch, .limited(64 * 1024));
+    const new_meta2 = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ new_dir2, "meta.json" }), scratch, .limited(64 * 1024));
+    try std.testing.expectEqualStrings(meta1, new_meta1);
+    try std.testing.expectEqualStrings(meta2, new_meta2);
+
+    const old_meta1 = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ old_dir1, "meta.json" }), scratch, .limited(64 * 1024));
+    const old_meta2 = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ old_dir2, "meta.json" }), scratch, .limited(64 * 1024));
+    try std.testing.expectEqualStrings(meta1, old_meta1);
+    try std.testing.expectEqualStrings(meta2, old_meta2);
+}

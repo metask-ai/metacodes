@@ -140,7 +140,7 @@ import_kg_store() {
 # without it, or on a platform whose `ps` lacks these options, it does nothing.
 # ============================================================================
 stop_scenario_kgd() {
-  local home="$1" physical pids
+  local home="$1" physical pids i
   [[ -n "$home" && -d "$home" ]] || return 0
   physical="$(cd "$home" 2>/dev/null && pwd -P)" || physical=""
   # Never an empty spelling: " --state-dir /" would match every service.
@@ -168,7 +168,7 @@ stop_scenario_kgd() {
   [[ -n "${pids// /}" ]] || return 0
   # shellcheck disable=SC2086 # one pid per word
   kill -TERM $pids 2>/dev/null || true
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  for i in 1 2 3 4 5 6 7 8 9 10; do
     # shellcheck disable=SC2086
     kill -0 $pids 2>/dev/null || break
     sleep 0.5
@@ -456,7 +456,7 @@ PY
   # --- 关联 transcript(Stage 0):从 fake HOME 把本场景 transcript.jsonl 拷出来 ---
   # transcript 写在 $fake_home/.metacodes/projects/<cwd_hash>/<session_id>/transcript.jsonl
   local tpath
-  tpath="$(find "$fake_home/.metask/sessions/projects" "$fake_home/.metacodes/projects" -name 'transcript.jsonl' -type f 2>/dev/null | head -1)"
+  tpath="$(find "$fake_home/.metacodes/projects" -name 'transcript.jsonl' -type f 2>/dev/null | head -1)"
   if [[ -n "$tpath" ]]; then
     cp -f "$tpath" "$workdir/transcript.jsonl" 2>/dev/null || true
   fi

@@ -3,10 +3,13 @@ const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const pthread = @import("platform").thread;
 const core = @import("test_core");
+const runner = @import("test_runner");
 const transcript = core.transcript;
 const session_migrate = core.session_migrate;
 const session_lock = core.session_lock;
 const util_fs = core.util_fs;
+const util_state_root = core.util_state_root;
+const SessionHost = core.session_host.SessionHost;
 const SessionId = core.session_id.SessionId;
 const Conversation = core.conversation.Conversation;
 
@@ -584,4 +587,268 @@ test "L2 session_migrate: legacy rev<=33 tool-results blobs with session_cwd_map
     defer rerun.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), rerun.migrated.len);
     try std.testing.expectEqual(@as(usize, 1), rerun.unmapped_orphans.len);
+}
+
+test "L2 session_migrate: .migration.lock holder cleans stale .migrating-blob-*.tmp while preserving real blobs" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/blob-stale");
+    const sid = transcript.genSessionId();
+    const blob_bytes = "real-persisted-blob";
+    const blob_hex = sha256Hex(blob_bytes);
+    const real_blob_name = try std.fmt.allocPrint(a, "{s}.blob", .{blob_hex[0..]});
+    defer a.free(real_blob_name);
+    const dst_blobs_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/{s}/tool-results/sha256", .{ new_root, cwd_hash[0..], sid.asSlice() });
+    defer a.free(dst_blobs_dir);
+    try writeFile(a, dst_blobs_dir, real_blob_name, blob_bytes);
+    try writeFile(a, dst_blobs_dir, ".migrating-blob-99999-1.tmp", "partial-blob-data");
+
+    const stale_blob_path = try std.fmt.allocPrint(a, "{s}/.migrating-blob-99999-1.tmp", .{dst_blobs_dir});
+    defer a.free(stale_blob_path);
+    try std.testing.expect(try pathExists(a, stale_blob_path));
+
+    var report = try session_migrate.migrate(a, old_root, new_root, .{});
+    defer report.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), report.cleaned_stale_staging);
+    try std.testing.expect(!try pathExists(a, stale_blob_path));
+
+    const kept_blob = try readFile(a, dst_blobs_dir, real_blob_name);
+    defer a.free(kept_blob);
+    try std.testing.expectEqualStrings(blob_bytes, kept_blob);
+}
+
+test "L2 session_migrate: higher format_version=2 refuses migrateSingleSession with zero disk mutation" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-v2", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-v2", .{base});
+    defer a.free(new_root);
+    const cwd_hash = transcript.hashCwd("/work/v2-future");
+    const sid = transcript.genSessionId();
+
+    const old_dir = try transcript.sessionDirForHash(a, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer a.free(old_dir);
+    const v2_meta = "{\"format_version\":2,\"writer_product\":\"future-cli\",\"kernel_version\":\"9.0.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"v2\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const v2_tr = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"future session\"}]}\n";
+    try writeFile(a, old_dir, "meta.json", v2_meta);
+    try writeFile(a, old_dir, "transcript.jsonl", v2_tr);
+
+    try std.testing.expectError(
+        error.UnsupportedFormat,
+        session_migrate.migrateSingleSession(a, old_dir, new_root, cwd_hash[0..], sid),
+    );
+    try std.testing.expect(!try pathExists(a, new_root));
+
+    const lock_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ old_dir, session_lock.FILE_NAME });
+    defer a.free(lock_path);
+    try std.testing.expect(!try pathExists(a, lock_path));
+
+    const meta_after = try readFile(a, old_dir, "meta.json");
+    defer a.free(meta_after);
+    try std.testing.expectEqualStrings(v2_meta, meta_after);
+    const tr_after = try readFile(a, old_dir, "transcript.jsonl");
+    defer a.free(tr_after);
+    try std.testing.expectEqualStrings(v2_tr, tr_after);
+}
+
+fn noHelpFn() void {}
+
+test "L2 session_migrate: App resume falls back to legacy dir with full history and zero fork on migration failure, and rejects SessionLocked as SessionAlreadyOpen" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+    try util_fs.mkdirParents(old_root);
+    try util_fs.mkdirParents(new_root);
+
+    const cwd = try util_fs.getCwd(a);
+    defer a.free(cwd);
+    const sid = transcript.genSessionId();
+    const old_dir = try transcript.sessionDir(a, .{ .path = old_root }, cwd, sid);
+    defer a.free(old_dir);
+    const new_dir = try transcript.sessionDir(a, .{ .path = new_root }, cwd, sid);
+    defer a.free(new_dir);
+
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"legacy history\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr =
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"first turn\"}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"second turn\"}]}\n";
+    try writeFile(a, old_dir, "meta.json", meta);
+    try writeFile(a, old_dir, "transcript.jsonl", tr);
+
+    util_state_root.resetForTest();
+    defer util_state_root.resetForTest();
+    try util_state_root.setLegacySessionsRoot(old_root);
+
+    const lock_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ new_root, session_migrate.MIGRATION_LOCK_NAME }, 0);
+    defer a.free(lock_path);
+    const mig_lock_fd = pfs.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(mig_lock_fd >= 0);
+    var mig_lock_open = true;
+    defer if (mig_lock_open) pfs.close(mig_lock_fd);
+    try pfs.tryLockExclusive(mig_lock_fd);
+
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var config = runner.startup.parseArgsForTest(&.{
+            "metacodes",
+            "--base-url",
+            "http://127.0.0.1:9/v1/messages",
+            "--model",
+            "test-model",
+            "--no-lsp",
+        }, arena, noHelpFn);
+        config.state_root = old_root;
+        config.sessions_root = new_root;
+        config.session_id = sid.asSlice();
+        config.resume_session = sid.asSlice();
+        const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
+        defer app.deinit();
+
+        const resumed = try app.resumePersistedConversation();
+        try std.testing.expectEqual(@as(usize, 2), resumed.messages);
+        try std.testing.expectEqual(@as(usize, 2), app.conversation.len());
+        try std.testing.expectEqualStrings(old_dir, app.sessionDir().?);
+        try std.testing.expect(!try pathExists(a, new_dir));
+
+        try app.conversation.appendText(.user, "third turn in fallback");
+        app.persistTranscript();
+        try std.testing.expect(!try pathExists(a, new_dir));
+    }
+
+    const old_tr_after = try readFile(a, old_dir, "transcript.jsonl");
+    defer a.free(old_tr_after);
+    try std.testing.expect(std.mem.indexOf(u8, old_tr_after, "third turn in fallback") != null);
+
+    pfs.close(mig_lock_fd);
+    mig_lock_open = false;
+
+    var held = try session_lock.SessionLock.acquire(old_dir);
+    defer held.release();
+
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var config = runner.startup.parseArgsForTest(&.{
+            "metacodes",
+            "--base-url",
+            "http://127.0.0.1:9/v1/messages",
+            "--model",
+            "test-model",
+            "--no-lsp",
+        }, arena, noHelpFn);
+        config.state_root = old_root;
+        config.sessions_root = new_root;
+        config.session_id = sid.asSlice();
+        config.resume_session = sid.asSlice();
+        const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
+        defer app.deinit();
+
+        try std.testing.expect(app.transcript_conflict != null);
+        try std.testing.expectError(error.SessionAlreadyOpen, app.resumePersistedConversation());
+        try std.testing.expect(!try pathExists(a, new_dir));
+    }
+}
+
+test "L2 session_migrate: SessionHost resume enforces SessionLocked as SessionAlreadyOpen and falls back cleanly to legacy dir on migration failure" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const workspace = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(workspace);
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+    try util_fs.mkdirParents(workspace);
+    try util_fs.mkdirParents(old_root);
+    try util_fs.mkdirParents(new_root);
+
+    const sid = transcript.genSessionId();
+    const old_dir = try transcript.sessionDir(a, .{ .path = old_root }, workspace, sid);
+    defer a.free(old_dir);
+    const new_dir = try transcript.sessionDir(a, .{ .path = new_root }, workspace, sid);
+    defer a.free(new_dir);
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":1,\"title_guess\":\"host legacy\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"host saved turn\"}]}\n";
+    try writeFile(a, old_dir, "meta.json", meta);
+    try writeFile(a, old_dir, "transcript.jsonl", tr);
+
+    const runtime = try core.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    var host = SessionHost.init(a, runtime, .{});
+    defer host.deinit();
+
+    const sess_cfg: core.agent_session.SessionConfig = .{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .base_url = "http://127.0.0.1:9/v1/messages",
+        .workspace = .{ .root = workspace, .home = base, .state_root = old_root },
+        .sessions_root = new_root,
+        .allowed_tools = &.{"ReadArtifact"},
+        .artifact_store = .{ .saved_session = .{ .state_root = .{ .path = new_root }, .cwd = workspace } },
+        .run_journal = .{ .saved_session = .{ .state_root = .{ .path = new_root }, .cwd = workspace } },
+    };
+
+    {
+        var held = try session_lock.SessionLock.acquire(old_dir);
+        defer held.release();
+        try std.testing.expectError(error.SessionAlreadyOpen, host.open(.{
+            .id = sid,
+            .mode = .@"resume",
+            .config = sess_cfg,
+        }));
+        try std.testing.expect(!try pathExists(a, new_dir));
+    }
+
+    const lock_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ new_root, session_migrate.MIGRATION_LOCK_NAME }, 0);
+    defer a.free(lock_path);
+    const mig_lock_fd = pfs.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(mig_lock_fd >= 0);
+    defer pfs.close(mig_lock_fd);
+    try pfs.tryLockExclusive(mig_lock_fd);
+
+    const hosted = try host.open(.{
+        .id = sid,
+        .mode = .@"resume",
+        .config = sess_cfg,
+    });
+    defer {
+        host.close(sid) catch {};
+        host.release(hosted);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), hosted.messages);
+    try std.testing.expectEqualStrings(old_dir, hosted.writer.?.dir);
+    try std.testing.expectEqualStrings(old_dir, hosted.store_dir.?);
+    try std.testing.expectEqualStrings(old_dir, hosted.session.artifact_root);
+    try std.testing.expectEqualStrings(old_dir, hosted.session.run_journal_root);
+    try std.testing.expect(!try pathExists(a, new_dir));
 }

@@ -485,22 +485,11 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
             return EXIT_USAGE;
         }
     };
-    let sessions_dir = match resolved_sessions.source {
-        crate::kernel::SessionsRootSource::StateRoot => None,
-        crate::kernel::SessionsRootSource::DefaultShared => {
-            if let Err(err) = std::fs::create_dir_all(&resolved_sessions.path) {
-                write_stderr(&format!(
-                    "warning: cannot create shared sessions root {} ({err}); falling back to {}\n",
-                    resolved_sessions.path.display(),
-                    state_dir.display()
-                ));
-                None
-            } else {
-                Some(resolved_sessions.path)
-            }
-        }
-        _ => Some(resolved_sessions.path),
-    };
+    let (sessions_dir, sessions_warning) =
+        crate::kernel::prepare_tui_sessions_dir(resolved_sessions, &state_dir);
+    if let Some(warning) = sessions_warning {
+        write_stderr(&warning);
+    }
     let add_dirs: Vec<String> = args
         .add_dirs
         .iter()

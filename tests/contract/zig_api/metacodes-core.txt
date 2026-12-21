@@ -687,6 +687,7 @@ metacodes-core.agent_session.RunJournalConfig.saved_session: SavedSessionDir
 metacodes-core.agent_session.RunJournalConfig.SavedSessionDir: struct
 metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.state_root: transcript_mod.StateRoot
 metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.cwd: []const u8
+metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.exact_dir: ?[]const u8 = null
 metacodes-core.agent_session.RunJournalConfig.enabled: fn enabled(self: RunJournalConfig) bool
 metacodes-core.agent_session.RunWaitReason: enum
 metacodes-core.agent_session.RunWaitReason.knowledge_graph
@@ -4867,7 +4868,7 @@ metacodes-core.session_migrate.StartupMigrationOutcome.used_fallback: bool = fal
 metacodes-core.session_migrate.StartupMigrationOutcome.warning: ?[]u8 = null
 metacodes-core.session_migrate.StartupMigrationOutcome.report: MigrateReport = .{}
 metacodes-core.session_migrate.StartupMigrationOutcome.deinit: fn deinit(self: *StartupMigrationOutcome, allocator: std.mem.Allocator) void
-metacodes-core.session_migrate.SingleMigrateError: const = error{ SessionLocked, TargetUnwritable, UnsafeSource, ChecksumMismatch, CopyFailed, RenameFailed, OutOfMemory, }
+metacodes-core.session_migrate.SingleMigrateError: const = error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, TargetUnwritable, UnsafeSource, ChecksumMismatch, CopyFailed, RenameFailed, OutOfMemory, }
 metacodes-core.session_migrate.SingleMigrateResult: enum
 metacodes-core.session_migrate.SingleMigrateResult.migrated
 metacodes-core.session_migrate.SingleMigrateResult.already_present

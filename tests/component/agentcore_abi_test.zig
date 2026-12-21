@@ -35489,6 +35489,136 @@ test "L2 sessions_dir migration: cross-product runtime with different state_dir 
     try std.testing.expect(std.mem.indexOf(u8, req_after_unmigrated, "ArtifactNotFound") != null);
 }
 
+test "L2 saved-session: ABI resume on migration failure keeps transcript, artifact_store, and run_journal unified on legacy dir without splitting, and SessionLocked returns conflict" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    try core.util_fs.mkdirParents(shared_sessions_dir);
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950020";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_saved_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const canonical_new_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+
+    const payload = "b3-unified-legacy-fallback-artifact-content\n";
+    const receipt = try core.tool_result_artifact.persist(arena, legacy_saved_dir, payload);
+
+    const read_blob_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_b3\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"b3_1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{receipt.sha256},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{
+        FINAL_SSE,
+        read_blob_sse,
+        FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("ReadArtifact")};
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+
+    {
+        const seed_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, "", "metacodes", &.{});
+        defer destroyRuntimeHandle(fixture.api, seed_rt);
+
+        var seed_session: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithIds(&fixture, seed_rt, url, workspace, 1, "", sid_text, &tools, &seed_session),
+        );
+        defer destroyTranscriptSession(&fixture, &seed_session);
+        try runTranscriptText(&fixture, seed_session, 1, "seed-b3-legacy");
+        destroyTranscriptSession(&fixture, &seed_session);
+    }
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+
+    {
+        var held = try core.session_lock.SessionLock.acquire(legacy_saved_dir);
+        defer held.release();
+        var conflicted: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_LOGICAL_SESSION_CONFLICT,
+            try openTranscriptSessionWithIds(&fixture, shared_rt, url, workspace, 1, sid_text, "", &tools, &conflicted),
+        );
+        try std.testing.expect(conflicted == null);
+        try std.testing.expect(!pathExists(canonical_new_dir));
+    }
+
+    const mig_lock_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ shared_sessions_dir, core.session_migrate.MIGRATION_LOCK_NAME }, 0);
+    const mig_lock_fd = pfs.open(mig_lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(mig_lock_fd >= 0);
+    defer pfs.close(mig_lock_fd);
+    try pfs.tryLockExclusive(mig_lock_fd);
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.allowed_tools = tools.ptr;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(workspace);
+    host_config.workspace_home = sdk.bytesView(workspace);
+    var create_cfg = sessionCreateConfig(&host_config, "test-model");
+    create_cfg.persist_transcript = 1;
+    create_cfg.saved_session_id = sdk.bytesView(sid_text);
+    create_cfg.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+
+    var resumed: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        fixture.api.session().create()(shared_rt, &create_cfg, &callbacks, &resumed, &diagnostic),
+    );
+    defer destroyTranscriptSession(&fixture, &resumed);
+    try runTranscriptText(&fixture, resumed, 2, "resume-under-b3-fallback");
+    destroyTranscriptSession(&fixture, &resumed);
+
+    try std.testing.expect(!pathExists(canonical_new_dir));
+    const req_after_read = server.requestAt(2).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_read, "b3-unified-legacy-fallback-artifact-content") != null);
+    const legacy_tr = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        try std.fs.path.join(arena, &.{ legacy_saved_dir, "transcript.jsonl" }),
+        arena,
+        .limited(1024 * 1024),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, legacy_tr, "resume-under-b3-fallback") != null);
+}
+
 const RestoreEntry = enum { initialize, restore };
 
 const RestoreTweak = struct {

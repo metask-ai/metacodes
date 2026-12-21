@@ -858,7 +858,10 @@ pub const ArtifactStoreConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
-            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
+            .saved_session => |dir| if (dir.exact_dir) |exact|
+                allocator.dupe(u8, exact)
+            else
+                transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
 
@@ -889,6 +892,7 @@ pub const RunJournalConfig = union(enum) {
     pub const SavedSessionDir = struct {
         state_root: transcript_mod.StateRoot,
         cwd: []const u8,
+        exact_dir: ?[]const u8 = null,
     };
 
     pub fn enabled(self: RunJournalConfig) bool {
@@ -917,7 +921,10 @@ pub const RunJournalConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
-            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
+            .saved_session => |dir| if (dir.exact_dir) |exact|
+                allocator.dupe(u8, exact)
+            else
+                transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
 

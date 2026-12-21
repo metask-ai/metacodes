@@ -390,6 +390,7 @@ normative model; the entry points are:
 > ABI hosts do not automatically generate titles until PR-4 (ABI rev 37) wires
 > `SessionCreateConfigV1.auto_title_code`, `session_control->rename_session`,
 > and `session_title_updated`.
+
 Persisted interactive sessions generate a one-shot background title after the
 first completed assistant turn (`end_turn`), persisting it to `meta.json` as
 `auto_title` without modifying `Conversation`, `transcript.jsonl`, or the
@@ -1244,7 +1245,10 @@ explicit `--state-dir` or `METACODES_HOME` keeps sessions under that
 shared root runs an idempotent read-only copy migration from `<state root>`
 (preserving source originals, merging legacy-only sessions during transition
 with `~/.metask/sessions` winning on duplicate IDs, and falling back to
-`<state root>` with a warning if `~/.metask/sessions` is unwritable). Product
+`<state root>` with a warning if `~/.metask/sessions` is unwritable). During the
+transition period, rename, archive, and delete never mutate or remove legacy
+source originals, so legacy-only sessions must be resumed (migrated into
+`<sessions root>`) before renaming, archiving, or deleting them. Product
 configuration, credentials, MCP settings, `models.toml`, TinyKG, and memdir
 stay under `<state root>`.
 

@@ -101,6 +101,8 @@ pub const StartupMigrationOutcome = struct {
 
 pub const SingleMigrateError = error{
     SessionLocked,
+    MigrationLockBusy,
+    UnsupportedFormat,
     TargetUnwritable,
     UnsafeSource,
     ChecksumMismatch,
@@ -116,6 +118,8 @@ pub const SingleMigrateResult = enum {
 
 const testing_hooks = struct {
     var before_dir_rename: ?*const fn (staging: [:0]const u8, dst: [:0]const u8) void = null;
+    var after_staging_created: ?*const fn (staging: [:0]const u8, target_root: []const u8) void = null;
+    var write_override: ?*const fn (fd: pfs.Fd, bytes: []const u8) CopyError!void = null;
     var rename_override: ?*const fn (staging: [*:0]const u8, dst: [*:0]const u8) pfs.RenameDirError!void = null;
     var sleep_override: ?*const fn (ms: u64) void = null;
 };
@@ -445,6 +449,12 @@ pub fn migrateSingleSession(
     const src_st = pfs.statNoFollow(src_z.ptr) catch return error.UnsafeSource;
     if (src_st.kind != .directory) return error.UnsafeSource;
 
+    transcript.checkWritableFormat(source_session_dir, allocator) catch |err| return switch (err) {
+        error.UnsupportedTranscriptFormat => error.UnsupportedFormat,
+        error.OutOfMemory => error.OutOfMemory,
+        error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => error.UnsafeSource,
+    };
+
     var src_lock = try probeAndHoldSourceLock(allocator, source_session_dir, false);
     defer src_lock.release();
     switch (src_lock) {
@@ -452,6 +462,15 @@ pub fn migrateSingleSession(
         .unsafe => return error.UnsafeSource,
         .no_lock, .unlocked, .held => {},
     }
+
+    var migration_lock = MigrationLock.tryAcquire(allocator, target_sessions_root) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.WouldBlock => error.MigrationLockBusy,
+        error.Unwritable => error.TargetUnwritable,
+    };
+    defer migration_lock.release();
+
+    if (pfs.exists(dst_dir_z.ptr)) return .already_present;
 
     util_fs.mkdirParents(dst_project_dir) catch return error.TargetUnwritable;
     const staging_z = try makeStagingPathZ(allocator, dst_project_dir, sid.asSlice());
@@ -462,6 +481,10 @@ pub fn migrateSingleSession(
     defer if (!keep_staging) {
         util_fs.removeTreeNoFollow(allocator, staging_z, .{ .max_depth = MAX_WALK_DEPTH + 4 }) catch {};
     };
+
+    if (builtin.is_test) {
+        if (testing_hooks.after_staging_created) |hook| hook(staging_z, target_sessions_root);
+    }
 
     var stats: CopyStats = .{};
     copyTreeValidated(allocator, source_session_dir, staging_z, "", 0, false, &stats) catch |err| return switch (err) {
@@ -503,14 +526,34 @@ fn cleanStaleStagingDirs(allocator: std.mem.Allocator, target_sessions_root: []c
         const entries = try listEntryNames(allocator, proj_dir);
         defer freeStringSlice(allocator, entries);
         for (entries) |name| {
-            if (!std.mem.startsWith(u8, name, STAGING_PREFIX)) continue;
-            const stale_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ proj_dir, name });
-            defer allocator.free(stale_path);
-            util_fs.removeTreeNoFollow(allocator, stale_path, .{ .max_depth = MAX_WALK_DEPTH + 4 }) catch |err| {
-                log.warn("session_migrate", "failed to clean stale staging dir {s}: {s}", .{ stale_path, @errorName(err) });
+            if (std.mem.startsWith(u8, name, STAGING_PREFIX)) {
+                const stale_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ proj_dir, name });
+                defer allocator.free(stale_path);
+                util_fs.removeTreeNoFollow(allocator, stale_path, .{ .max_depth = MAX_WALK_DEPTH + 4 }) catch |err| {
+                    log.warn("session_migrate", "failed to clean stale staging dir {s}: {s}", .{ stale_path, @errorName(err) });
+                    continue;
+                };
+                cleaned += 1;
                 continue;
-            };
-            cleaned += 1;
+            }
+            if (SessionId.fromSlice(name) == null) continue;
+            const blobs_dir = try std.fmt.allocPrint(allocator, "{s}/{s}/tool-results/sha256", .{ proj_dir, name });
+            defer allocator.free(blobs_dir);
+            const blob_entries = try listEntryNames(allocator, blobs_dir);
+            defer freeStringSlice(allocator, blob_entries);
+            for (blob_entries) |blob_name| {
+                if (!std.mem.startsWith(u8, blob_name, STAGING_PREFIX ++ "blob-")) continue;
+                if (!std.mem.endsWith(u8, blob_name, ".tmp")) continue;
+                const stale_blob_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ blobs_dir, blob_name }, 0);
+                defer allocator.free(stale_blob_z);
+                const st = pfs.statNoFollow(stale_blob_z.ptr) catch continue;
+                if (st.kind != .regular) continue;
+                pfs.unlinkPath(stale_blob_z.ptr) catch |err| {
+                    log.warn("session_migrate", "failed to clean stale blob staging file {s}: {s}", .{ stale_blob_z, @errorName(err) });
+                    continue;
+                };
+                cleaned += 1;
+            }
         }
     }
     return cleaned;
@@ -1099,10 +1142,14 @@ fn renameDirNoReplaceWithRetry(staging_z: [:0]const u8, dst_z: [:0]const u8) Ren
                 return .failed_keep_staging;
             },
             error.Unsupported => {
-                if (pfs.exists(dst_z.ptr)) return .already_exists;
+                if (pfs.mkdir(dst_z.ptr, 0o700) != 0) {
+                    if (pfs.lastErrnoIs(.EXIST)) return .already_exists;
+                    return .failed_cleanup;
+                }
                 if (pfs.renameReplace(staging_z.ptr, dst_z.ptr) == 0) return .moved;
-                if (pfs.lastErrnoIs(.EXIST) or pfs.lastErrnoIs(.NOTEMPTY)) return .already_exists;
-                return .failed_cleanup;
+                const exists_race = pfs.lastErrnoIs(.EXIST) or pfs.lastErrnoIs(.NOTEMPTY);
+                if (!exists_race) _ = pfs.rmdir(dst_z.ptr);
+                return if (exists_race) .already_exists else .failed_cleanup;
             },
             error.AccessDenied, error.RenameFailed => return .failed_cleanup,
         }
@@ -1122,6 +1169,9 @@ fn makeStagingPathZ(allocator: std.mem.Allocator, parent_dir: []const u8, sid: [
 }
 
 fn writeAllChecked(fd: pfs.Fd, bytes: []const u8) CopyError!void {
+    if (builtin.is_test) {
+        if (testing_hooks.write_override) |hook| return hook(fd, bytes);
+    }
     var offset: usize = 0;
     while (offset < bytes.len) {
         const n = pfs.write(fd, bytes[offset..]);
@@ -1267,4 +1317,295 @@ test "renameDirNoReplaceWithRetry handles concurrent exists race and bounded Win
     try std.testing.expectEqual(RenameOutcome.failed_keep_staging, renameDirNoReplaceWithRetry(staging2, dst2));
     try std.testing.expectEqual(@as(usize, WINDOWS_RENAME_MAX_ATTEMPTS), RetryState.calls);
     try std.testing.expectEqual(@as(usize, WINDOWS_RENAME_MAX_ATTEMPTS - 1), RetryState.sleeps);
+}
+
+fn testWriteFile(allocator: std.mem.Allocator, dir: []const u8, name: []const u8, bytes: []const u8) !void {
+    try util_fs.mkdirParents(dir);
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, name }, 0);
+    defer allocator.free(path);
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return error.TestOpenFailed;
+    defer pfs.close(fd);
+    if (!pfs.writeAll(fd, bytes)) return error.TestWriteFailed;
+}
+
+fn testReadFile(allocator: std.mem.Allocator, dir: []const u8, name: []const u8) ![]u8 {
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, name }, 0);
+    defer allocator.free(path);
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (fd < 0) return error.TestOpenFailed;
+    defer pfs.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, &buf);
+        if (n < 0) return error.TestReadFailed;
+        if (n == 0) break;
+        try out.appendSlice(allocator, buf[0..@intCast(n)]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "L2 session_migrate: mid-copy write failure (ENOSPC) leaves no partial destination, cleans staging, and preserves source" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+    defer allocator.free(old_root);
+    const new_root = try std.fmt.allocPrint(allocator, "{s}/new", .{base});
+    defer allocator.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/enospc");
+    const sid = transcript.genSessionId();
+    const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer allocator.free(src_dir);
+    const meta_bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":100,\"message_count\":1,\"title_guess\":\"enospc\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr_bytes = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"keep source safe\"}]}\n";
+    try testWriteFile(allocator, src_dir, "meta.json", meta_bytes);
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr_bytes);
+
+    const WriteInjector = struct {
+        var calls: usize = 0;
+        fn failMidCopy(fd: pfs.Fd, bytes: []const u8) CopyError!void {
+            calls += 1;
+            if (calls == 1 and bytes.len > 8) {
+                _ = pfs.write(fd, bytes[0..8]);
+            }
+            return error.WriteFailed;
+        }
+    };
+    WriteInjector.calls = 0;
+    testing_hooks.write_override = WriteInjector.failMidCopy;
+    defer testing_hooks.write_override = null;
+
+    var report = try migrate(allocator, old_root, new_root, .{});
+    defer report.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), report.migrated.len);
+    try std.testing.expectEqual(@as(usize, 1), report.failed.len);
+    try std.testing.expectEqualStrings(sid.asSlice(), report.failed[0].session_id);
+    try std.testing.expectEqualStrings("write_failed", report.failed[0].reason);
+
+    const dst_proj = try std.fmt.allocPrint(allocator, "{s}/projects/{s}", .{ new_root, cwd_hash[0..] });
+    defer allocator.free(dst_proj);
+    const dst_entries = try listEntryNames(allocator, dst_proj);
+    defer freeStringSlice(allocator, dst_entries);
+    try std.testing.expectEqual(@as(usize, 0), dst_entries.len);
+
+    try std.testing.expectError(
+        error.CopyFailed,
+        migrateSingleSession(allocator, src_dir, new_root, cwd_hash[0..], sid),
+    );
+    const dst_entries_after = try listEntryNames(allocator, dst_proj);
+    defer freeStringSlice(allocator, dst_entries_after);
+    try std.testing.expectEqual(@as(usize, 0), dst_entries_after.len);
+
+    const src_meta_after = try testReadFile(allocator, src_dir, "meta.json");
+    defer allocator.free(src_meta_after);
+    try std.testing.expectEqualStrings(meta_bytes, src_meta_after);
+    const src_tr_after = try testReadFile(allocator, src_dir, "transcript.jsonl");
+    defer allocator.free(src_tr_after);
+    try std.testing.expectEqualStrings(tr_bytes, src_tr_after);
+}
+
+test "L2 session_migrate: Windows sharing violation retry via migrate() preserves staging and source on exhaustion and succeeds on bounded retry" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+    defer allocator.free(old_root);
+    const new_root = try std.fmt.allocPrint(allocator, "{s}/new", .{base});
+    defer allocator.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/win-retry");
+    const sid = transcript.genSessionId();
+    const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer allocator.free(src_dir);
+    const meta_bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":200,\"message_count\":1,\"title_guess\":\"win retry\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr_bytes = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"win retry payload\"}]}\n";
+    try testWriteFile(allocator, src_dir, "meta.json", meta_bytes);
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr_bytes);
+
+    const SharingInjector = struct {
+        var calls: usize = 0;
+        var sleeps: usize = 0;
+        var fail_limit: usize = 0;
+        fn renameHook(staging: [*:0]const u8, dst: [*:0]const u8) pfs.RenameDirError!void {
+            calls += 1;
+            if (calls <= fail_limit) return error.RetryableSharingError;
+            return pfs.renameDirNoReplace(staging, dst);
+        }
+        fn sleepHook(ms: u64) void {
+            std.debug.assert(ms == WINDOWS_RENAME_RETRY_MS);
+            sleeps += 1;
+        }
+    };
+
+    SharingInjector.calls = 0;
+    SharingInjector.sleeps = 0;
+    SharingInjector.fail_limit = 20;
+    testing_hooks.rename_override = SharingInjector.renameHook;
+    testing_hooks.sleep_override = SharingInjector.sleepHook;
+    defer {
+        testing_hooks.rename_override = null;
+        testing_hooks.sleep_override = null;
+    }
+
+    var failed_report = try migrate(allocator, old_root, new_root, .{});
+    defer failed_report.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), failed_report.migrated.len);
+    try std.testing.expectEqual(@as(usize, 1), failed_report.failed.len);
+    try std.testing.expectEqualStrings(sid.asSlice(), failed_report.failed[0].session_id);
+    try std.testing.expectEqualStrings("rename_sharing_violation", failed_report.failed[0].reason);
+    try std.testing.expectEqual(@as(usize, WINDOWS_RENAME_MAX_ATTEMPTS), SharingInjector.calls);
+    try std.testing.expectEqual(@as(usize, WINDOWS_RENAME_MAX_ATTEMPTS - 1), SharingInjector.sleeps);
+
+    const dst_proj = try std.fmt.allocPrint(allocator, "{s}/projects/{s}", .{ new_root, cwd_hash[0..] });
+    defer allocator.free(dst_proj);
+    const dst_dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dst_proj, sid.asSlice() }, 0);
+    defer allocator.free(dst_dir_z);
+    try std.testing.expect(!pfs.exists(dst_dir_z.ptr));
+
+    const entries_after_exhaust = try listEntryNames(allocator, dst_proj);
+    defer freeStringSlice(allocator, entries_after_exhaust);
+    try std.testing.expectEqual(@as(usize, 1), entries_after_exhaust.len);
+    try std.testing.expect(std.mem.startsWith(u8, entries_after_exhaust[0], STAGING_PREFIX));
+    const kept_staging = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst_proj, entries_after_exhaust[0] });
+    defer allocator.free(kept_staging);
+    const kept_meta = try testReadFile(allocator, kept_staging, "meta.json");
+    defer allocator.free(kept_meta);
+    try std.testing.expectEqualStrings(meta_bytes, kept_meta);
+
+    SharingInjector.calls = 0;
+    SharingInjector.sleeps = 0;
+    SharingInjector.fail_limit = 3;
+    var recovered = try migrate(allocator, old_root, new_root, .{});
+    defer recovered.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), recovered.cleaned_stale_staging);
+    try std.testing.expectEqual(@as(usize, 1), recovered.migrated.len);
+    try std.testing.expectEqual(@as(usize, 0), recovered.failed.len);
+    try std.testing.expectEqual(@as(usize, 4), SharingInjector.calls);
+    try std.testing.expectEqual(@as(usize, 3), SharingInjector.sleeps);
+
+    const dst_meta = try testReadFile(allocator, dst_dir_z, "meta.json");
+    defer allocator.free(dst_meta);
+    try std.testing.expectEqualStrings(meta_bytes, dst_meta);
+    const entries_after_ok = try listEntryNames(allocator, dst_proj);
+    defer freeStringSlice(allocator, entries_after_ok);
+    try std.testing.expectEqual(@as(usize, 1), entries_after_ok.len);
+    try std.testing.expectEqualStrings(sid.asSlice(), entries_after_ok[0]);
+}
+
+test "L2 session_migrate: migrateSingleSession holds .migration.lock so concurrent migrate() cannot delete active staging" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+    defer allocator.free(old_root);
+    const new_root = try std.fmt.allocPrint(allocator, "{s}/new", .{base});
+    defer allocator.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/single-lock");
+    const sid = transcript.genSessionId();
+    const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer allocator.free(src_dir);
+    const meta_bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":300,\"message_count\":1,\"title_guess\":\"single lock\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr_bytes = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"protected staging\"}]}\n";
+    try testWriteFile(allocator, src_dir, "meta.json", meta_bytes);
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr_bytes);
+
+    const RaceHook = struct {
+        var old_dir: []const u8 = "";
+        var ran: bool = false;
+        var contender_saw_lock: bool = false;
+        var contender_cleaned: usize = 99;
+        var staging_survived: bool = false;
+        fn onStagingCreated(staging: [:0]const u8, target_root: []const u8) void {
+            ran = true;
+            var rep = migrate(std.testing.allocator, old_dir, target_root, .{}) catch unreachable;
+            defer rep.deinit(std.testing.allocator);
+            contender_saw_lock = rep.lock_contended;
+            contender_cleaned = rep.cleaned_stale_staging;
+            staging_survived = pfs.exists(staging.ptr);
+        }
+    };
+    RaceHook.old_dir = old_root;
+    RaceHook.ran = false;
+    RaceHook.contender_saw_lock = false;
+    RaceHook.contender_cleaned = 99;
+    RaceHook.staging_survived = false;
+    testing_hooks.after_staging_created = RaceHook.onStagingCreated;
+    defer testing_hooks.after_staging_created = null;
+
+    const outcome = try migrateSingleSession(allocator, src_dir, new_root, cwd_hash[0..], sid);
+    try std.testing.expectEqual(SingleMigrateResult.migrated, outcome);
+    try std.testing.expect(RaceHook.ran);
+    try std.testing.expect(RaceHook.contender_saw_lock);
+    try std.testing.expectEqual(@as(usize, 0), RaceHook.contender_cleaned);
+    try std.testing.expect(RaceHook.staging_survived);
+
+    const dst_dir = try transcript.sessionDirForHash(allocator, .{ .path = new_root }, cwd_hash[0..], sid);
+    defer allocator.free(dst_dir);
+    const dst_tr = try testReadFile(allocator, dst_dir, "transcript.jsonl");
+    defer allocator.free(dst_tr);
+    try std.testing.expectEqualStrings(tr_bytes, dst_tr);
+}
+
+test "renameDirNoReplaceWithRetry error.Unsupported fallback never overwrites an existing empty dir and succeeds on absent target" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const UnsupportedHook = struct {
+        fn alwaysUnsupported(_: [*:0]const u8, _: [*:0]const u8) pfs.RenameDirError!void {
+            return error.Unsupported;
+        }
+    };
+    testing_hooks.rename_override = UnsupportedHook.alwaysUnsupported;
+    defer testing_hooks.rename_override = null;
+
+    const staging_busy = try std.fmt.allocPrintSentinel(allocator, "{s}/.migrating-u1", .{root}, 0);
+    defer allocator.free(staging_busy);
+    const dst_empty = try std.fmt.allocPrintSentinel(allocator, "{s}/u1", .{root}, 0);
+    defer allocator.free(dst_empty);
+    try testWriteFile(allocator, staging_busy, "marker.txt", "from-staging");
+    const InjectEmptyDst = struct {
+        fn inject(_: [:0]const u8, target: [:0]const u8) void {
+            _ = pfs.mkdir(target.ptr, 0o700);
+        }
+    };
+    testing_hooks.before_dir_rename = InjectEmptyDst.inject;
+    defer testing_hooks.before_dir_rename = null;
+
+    try std.testing.expectEqual(RenameOutcome.already_exists, renameDirNoReplaceWithRetry(staging_busy, dst_empty));
+    testing_hooks.before_dir_rename = null;
+
+    const dst_empty_entries = try listEntryNames(allocator, dst_empty);
+    defer freeStringSlice(allocator, dst_empty_entries);
+    try std.testing.expectEqual(@as(usize, 0), dst_empty_entries.len);
+    const staging_marker = try testReadFile(allocator, staging_busy, "marker.txt");
+    defer allocator.free(staging_marker);
+    try std.testing.expectEqualStrings("from-staging", staging_marker);
+
+    const staging_ok = try std.fmt.allocPrintSentinel(allocator, "{s}/.migrating-u2", .{root}, 0);
+    defer allocator.free(staging_ok);
+    const dst_free = try std.fmt.allocPrintSentinel(allocator, "{s}/u2", .{root}, 0);
+    defer allocator.free(dst_free);
+    try testWriteFile(allocator, staging_ok, "marker.txt", "moved-cleanly");
+
+    try std.testing.expectEqual(RenameOutcome.moved, renameDirNoReplaceWithRetry(staging_ok, dst_free));
+    const moved_marker = try testReadFile(allocator, dst_free, "marker.txt");
+    defer allocator.free(moved_marker);
+    try std.testing.expectEqualStrings("moved-cleanly", moved_marker);
 }

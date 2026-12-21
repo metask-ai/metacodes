@@ -617,6 +617,87 @@ fn the_sessions_root_matches_zig_5_level_d19_precedence() {
             .join(".metask")
             .join("sessions")
     );
+
+    let win_verbatim_ok = resolve_sessions_root_with_defaults_in(
+        None,
+        None,
+        None,
+        None,
+        None,
+        Path::new(r"C:\Users\me\.metacodes"),
+        HomeInputs {
+            profile: some(r"\\?\C:\Users\me"),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(win_verbatim_ok.source, SessionsRootSource::DefaultShared);
+    assert_eq!(
+        win_verbatim_ok.path,
+        PathBuf::from(r"C:\Users\me")
+            .join(".metask")
+            .join("sessions")
+    );
+
+    assert_eq!(
+        resolve_sessions_root_with_defaults_in(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Path::new(r"C:\Users\me\.metacodes"),
+            HomeInputs {
+                profile: some(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Users\me"),
+                ..Default::default()
+            },
+            true,
+        ),
+        Err(metacodes_tui::kernel::SessionsRootError::VerbatimUnsupported)
+    );
+    assert_eq!(
+        resolve_sessions_root_with_defaults_in(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Path::new("/home/me/.metacodes"),
+            HomeInputs {
+                home: some(r"\\?\C:\CON\home"),
+                ..Default::default()
+            },
+            false,
+        ),
+        Err(metacodes_tui::kernel::SessionsRootError::VerbatimUnsupported)
+    );
+}
+
+#[test]
+fn prepare_tui_sessions_dir_passes_state_dir_on_unwritable_fallback_to_avoid_duplicate_warning() {
+    let dir = std::env::temp_dir().join(format!("mc-tui-sessions-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"file").unwrap();
+    let blocked_sessions = blocker.join("sessions");
+    let state_dir = dir.join("state");
+
+    let (sessions_dir, warning) = metacodes_tui::kernel::prepare_tui_sessions_dir(
+        metacodes_tui::kernel::ResolvedSessionsRoot {
+            path: blocked_sessions,
+            source: metacodes_tui::kernel::SessionsRootSource::DefaultShared,
+        },
+        &state_dir,
+    );
+    assert_eq!(sessions_dir, Some(state_dir));
+    assert!(
+        warning
+            .as_deref()
+            .is_some_and(|w| w.contains("falling back"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "kernel")]
