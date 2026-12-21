@@ -21,6 +21,15 @@ pub const PermissionResult = decision_mod.Decision;
 pub const ImportedPermissionDecision = decision_mod.ImportedDecision;
 pub const ImportedPermissionSource = decision_mod.ImportedSource;
 pub const PermissionDecisionOverride = decision_mod.DecisionOverride;
+
+threadlocal var active_publishes_policy_decision: ?bool = null;
+
+/// Returns whether the active `checkPermission` / `checkPermissionClassified`
+/// call on the current thread belongs to a loop that publishes `policy_decision`
+/// events to the Session's Run stream, or null outside a check.
+pub fn currentPublishesPolicyDecision() ?bool {
+    return active_publishes_policy_decision;
+}
 pub const ToolCategory = category_mod.ToolCategory;
 pub const RiskLevel = category_mod.RiskLevel;
 pub const getToolCategory = category_mod.getToolCategory;
@@ -84,6 +93,13 @@ pub const PermissionContext = struct {
     /// it null so their existing Permission behavior is unchanged.
     decision_override: ?PermissionDecisionOverride = null,
     tool_call_id: ?[]const u8 = null,
+    /// Whether decisions on this context will be followed by an authoritative
+    /// `policy_decision` event on the Session's Run EventSink. True only for
+    /// root Run (`agent_depth == 0`) and projected fork Skills
+    /// (`event_projection != .legacy`); false for legacy subagents
+    /// (`agent_depth > 0`), speculative prefetch, and internal tool sub-checks
+    /// (e.g. `apply_patch`).
+    publishes_policy_decision: bool = false,
     /// UI 请求 runner(权限框经它让前端渲染)。重构前是 prompt.zig 的 g_ui_runner 全局
     /// (多 Session 会串台 + 指向已失效 TuiBackend 的 UAF)。现挂 per-session ctx。
     /// null = 无 runner → ask 退回文字 prompt。见 UiRequester。
@@ -161,6 +177,8 @@ pub const PermissionContext = struct {
     pub fn scopedDerive(self: *const PermissionContext, mode_override: ?types.PermissionMode) PermissionContext {
         var derived = self.*;
         derived.event_sink = null; // scoped 拷贝绝不 emit 到 session sink
+        derived.publishes_policy_decision = false;
+        derived.tool_call_id = null;
         if (mode_override) |m| derived.mode = std.atomic.Value(types.PermissionMode).init(m);
         return derived;
     }
@@ -213,6 +231,9 @@ pub fn checkPermissionClassified(
         .memdir_allocator = ctx.allocator,
         .path_check_allocator = ctx.allocator,
     };
+    const previous_publishes = active_publishes_policy_decision;
+    active_publishes_policy_decision = ctx.publishes_policy_decision;
+    defer active_publishes_policy_decision = previous_publishes;
     return decision_mod.checkClassified(&d_ctx, tool_name, args, category);
 }
 
