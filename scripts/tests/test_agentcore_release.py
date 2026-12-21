@@ -2515,7 +2515,8 @@ class InstalledTuiStartsWorkflowTest(unittest.TestCase):
     STEP = "The installed terminal interface starts"
     CASES = (
         ("0.17.0", "metacodes 0.17.0", 0, True),
-        ("0.17.1-dev+0123456789ab", "metacodes 0.17.1-dev", 0, True),
+        ("0.17.1-dev+0123456789ab", "metacodes 0.17.1-dev+0123456789ab", 0, True),
+        ("0.17.1-dev+0123456789ab", "metacodes 0.17.1-dev", 0, False),
         ("0.17.0", "metacodes 0.16.0", 0, False),
         ("0.17.0", "metacodes 0.17.0", 3, False),
         ("0.17.0", None, 0, False),

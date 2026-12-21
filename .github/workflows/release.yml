@@ -371,7 +371,7 @@ jobs:
             echo "::error::unexpected separate binary $prefix/bin/metacodes-tui"
             exit 1
           fi
-          version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["version"].split("+")[0])' "$prefix/manifest.json")
+          version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["version"])' "$prefix/manifest.json")
           printed=$("$prefix/bin/metacodes" --version) || { code=$?; echo "::error::$prefix/bin/metacodes --version exited with $code"; exit 1; }
           printf '%s\n' "$printed"
           if [ "$printed" != "metacodes $version" ]; then
@@ -585,7 +585,7 @@ jobs:
           $prefix = Join-Path $env:RUNNER_TEMP 'installed'
           $legacy = Join-Path (Join-Path $prefix 'bin') 'metacodes-tui.exe'
           if (Test-Path -LiteralPath $legacy) { Write-Output "::error::unexpected separate binary $legacy"; exit 1 }
-          $version = ((Get-Content -Raw -LiteralPath (Join-Path $prefix 'manifest.json') | ConvertFrom-Json).release.version -split '\+')[0]
+          $version = (Get-Content -Raw -LiteralPath (Join-Path $prefix 'manifest.json') | ConvertFrom-Json).release.version
           $exe = Join-Path (Join-Path $prefix 'bin') 'metacodes.exe'
           $printed = (& $exe --version | Out-String).Trim()
           $code = $LASTEXITCODE
