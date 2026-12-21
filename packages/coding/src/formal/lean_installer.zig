@@ -374,6 +374,14 @@ pub fn prefixLibexecDir(arena: std.mem.Allocator, prefix_dir: []const u8) error{
     return std.fs.path.join(arena, &.{ prefix_dir, "libexec", "metacodes" });
 }
 
+fn flightKey(arena: std.mem.Allocator, opts: Options) error{OutOfMemory}![]u8 {
+    return std.fmt.allocPrint(
+        arena,
+        "{s}\x00{s}\x00{s}\x00{d}",
+        .{ opts.prefix_dir orelse "", opts.state_root, &opts.pin.binary_sha256, @intFromBool(opts.pin.archive != null) },
+    );
+}
+
 pub fn ensureInstalled(allocator: std.mem.Allocator, io: std.Io, opts: Options) Error!Outcome {
     if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
 
@@ -384,81 +392,119 @@ pub fn ensureInstalled(allocator: std.mem.Allocator, io: std.Io, opts: Options) 
     const deadline_ms = time.nowMs() + @as(i64, @intCast(@min(opts.total_budget_ms, @as(u64, std.math.maxInt(i64)))));
     if (opts.state_root.len == 0) return error.InvalidArchivePin;
 
-    const flight_key = try std.fmt.allocPrint(
-        arena,
-        "{s}\x00{s}\x00{s}",
-        .{ opts.prefix_dir orelse "", opts.state_root, &opts.pin.binary_sha256 },
-    );
+    const flight_key = try flightKey(arena, opts);
     const shared_gpa = std.heap.page_allocator;
 
-    flight_table.mutex.lock();
-    if (flight_table.findLocked(flight_key)) |existing| {
-        existing.refs += 1;
-        defer {
-            flight_table.releaseFlightLocked(shared_gpa, existing);
+    var attempt: u8 = 0;
+    while (true) {
+        if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
+        if (deadline_ms - time.nowMs() <= 0) return error.Timeout;
+
+        flight_table.mutex.lock();
+        if (flight_table.findLocked(flight_key)) |existing| {
+            existing.refs += 1;
+            var should_retry = false;
+            var waiter_result: ?Error!Outcome = null;
+            {
+                defer {
+                    flight_table.releaseFlightLocked(shared_gpa, existing);
+                    flight_table.mutex.unlock();
+                }
+                while (!existing.done) {
+                    if (opts.abort) |sig| if (sig.isAborted()) {
+                        waiter_result = error.Aborted;
+                        break;
+                    };
+                    const rem_ms = deadline_ms - time.nowMs();
+                    if (rem_ms <= 0) {
+                        waiter_result = error.Timeout;
+                        break;
+                    }
+                    const wait_ms: u64 = @intCast(@min(rem_ms, @as(i64, @intCast(lock_poll_interval_ms))));
+                    _ = flight_table.cond.timedWait(&flight_table.mutex, wait_ms * std.time.ns_per_ms);
+                }
+                if (waiter_result == null) {
+                    if (existing.err) |err| {
+                        const self_aborted = if (opts.abort) |sig| sig.isAborted() else false;
+                        if (err == error.Aborted and !self_aborted and attempt == 0) {
+                            should_retry = true;
+                        } else {
+                            waiter_result = err;
+                        }
+                    } else if (existing.outcome) |outcome| {
+                        waiter_result = if (allocator.dupeZ(u8, outcome.path)) |path_copy|
+                            .{
+                                .path = path_copy,
+                                .location = outcome.location,
+                                .status = .already_installed,
+                                .generation = outcome.generation,
+                                .used_fallback_source = outcome.used_fallback_source,
+                                .hops = outcome.hops,
+                            }
+                        else |_|
+                            error.OutOfMemory;
+                    } else {
+                        waiter_result = error.TransferFailed;
+                    }
+                }
+            }
+            if (should_retry) {
+                attempt += 1;
+                continue;
+            }
+            var out = try waiter_result.?;
+            if (opts.inject_fallback_path and out.location == .state_fallback) {
+                toolchain.setLeanKernelFallbackPath(out.path) catch |err| {
+                    out.deinit(allocator);
+                    return err;
+                };
+            }
+            return out;
+        }
+
+        const flight = shared_gpa.create(Flight) catch {
             flight_table.mutex.unlock();
-        }
-        while (!existing.done) {
-            if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
-            const rem_ms = deadline_ms - time.nowMs();
-            if (rem_ms <= 0) return error.Timeout;
-            const wait_ms: u64 = @intCast(@min(rem_ms, @as(i64, @intCast(lock_poll_interval_ms))));
-            _ = flight_table.cond.timedWait(&flight_table.mutex, wait_ms * std.time.ns_per_ms);
-        }
-        if (existing.err) |err| return err;
-        const outcome = existing.outcome orelse return error.TransferFailed;
-        return .{
-            .path = try allocator.dupeZ(u8, outcome.path),
-            .location = outcome.location,
-            .status = .already_installed,
-            .generation = outcome.generation,
-            .used_fallback_source = outcome.used_fallback_source,
-            .hops = outcome.hops,
+            return error.OutOfMemory;
         };
-    }
-
-    const flight = shared_gpa.create(Flight) catch {
+        const owned_key = shared_gpa.dupe(u8, flight_key) catch {
+            shared_gpa.destroy(flight);
+            flight_table.mutex.unlock();
+            return error.OutOfMemory;
+        };
+        flight.* = .{ .key = owned_key };
+        flight_table.flights.append(shared_gpa, flight) catch {
+            shared_gpa.free(owned_key);
+            shared_gpa.destroy(flight);
+            flight_table.mutex.unlock();
+            return error.OutOfMemory;
+        };
         flight_table.mutex.unlock();
-        return error.OutOfMemory;
-    };
-    const owned_key = shared_gpa.dupe(u8, flight_key) catch {
-        shared_gpa.destroy(flight);
-        flight_table.mutex.unlock();
-        return error.OutOfMemory;
-    };
-    flight.* = .{ .key = owned_key };
-    flight_table.flights.append(shared_gpa, flight) catch {
-        shared_gpa.free(owned_key);
-        shared_gpa.destroy(flight);
-        flight_table.mutex.unlock();
-        return error.OutOfMemory;
-    };
-    flight_table.mutex.unlock();
 
-    const result = installImpl(allocator, arena, io, opts, deadline_ms);
+        const result = installImpl(allocator, arena, io, opts, deadline_ms);
 
-    flight_table.mutex.lock();
-    flight.done = true;
-    if (result) |outcome| {
-        if (shared_gpa.dupe(u8, outcome.path)) |path_copy| {
-            flight.outcome = .{
-                .location = outcome.location,
-                .generation = outcome.generation,
-                .used_fallback_source = outcome.used_fallback_source,
-                .hops = outcome.hops,
-                .path = path_copy,
-            };
-        } else |_| {
-            flight.err = error.OutOfMemory;
+        flight_table.mutex.lock();
+        flight.done = true;
+        if (result) |outcome| {
+            if (shared_gpa.dupe(u8, outcome.path)) |path_copy| {
+                flight.outcome = .{
+                    .location = outcome.location,
+                    .generation = outcome.generation,
+                    .used_fallback_source = outcome.used_fallback_source,
+                    .hops = outcome.hops,
+                    .path = path_copy,
+                };
+            } else |_| {
+                flight.err = error.OutOfMemory;
+            }
+        } else |err| {
+            flight.err = err;
         }
-    } else |err| {
-        flight.err = err;
-    }
-    flight_table.cond.broadcast();
-    flight_table.releaseFlightLocked(shared_gpa, flight);
-    flight_table.mutex.unlock();
+        flight_table.cond.broadcast();
+        flight_table.releaseFlightLocked(shared_gpa, flight);
+        flight_table.mutex.unlock();
 
-    return result;
+        return result;
+    }
 }
 
 const TargetLock = struct {
@@ -475,7 +521,7 @@ fn isReadOnlyErrno() bool {
     return pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS);
 }
 
-fn ensureDirOrReadOnly(arena: std.mem.Allocator, dir_path: []const u8) error{ ReadOnly, MkdirFailed, OutOfMemory }!void {
+fn ensureDirOrReadOnly(arena: std.mem.Allocator, dir_path: []const u8, mode: c_uint) error{ ReadOnly, MkdirFailed, OutOfMemory }!void {
     if (dir_path.len == 0) return;
     const full_z = try arena.dupeZ(u8, dir_path);
     if (pfs.exists(full_z.ptr)) return;
@@ -485,12 +531,12 @@ fn ensureDirOrReadOnly(arena: std.mem.Allocator, dir_path: []const u8) error{ Re
     while (i < dir_path.len) : (i += 1) {
         if (dir_path[i] != '/' and !(is_windows and dir_path[i] == '\\')) continue;
         buf[i] = 0;
-        if (pfs.mkdir(buf.ptr, 0o700) != 0 and !pfs.lastErrnoIs(.EXIST)) {
+        if (pfs.mkdir(buf.ptr, mode) != 0 and !pfs.lastErrnoIs(.EXIST)) {
             return if (isReadOnlyErrno()) error.ReadOnly else error.MkdirFailed;
         }
         buf[i] = dir_path[i];
     }
-    if (pfs.mkdir(buf.ptr, 0o700) != 0 and !pfs.lastErrnoIs(.EXIST)) {
+    if (pfs.mkdir(buf.ptr, mode) != 0 and !pfs.lastErrnoIs(.EXIST)) {
         return if (isReadOnlyErrno()) error.ReadOnly else error.MkdirFailed;
     }
 }
@@ -498,10 +544,11 @@ fn ensureDirOrReadOnly(arena: std.mem.Allocator, dir_path: []const u8) error{ Re
 fn tryAcquireLock(
     arena: std.mem.Allocator,
     root_dir: []const u8,
+    dir_mode: c_uint,
     abort: ?*const abort_util.AbortSignal,
     deadline_ms: i64,
 ) error{ ReadOnly, MkdirFailed, LockFailed, Timeout, Aborted, OutOfMemory }!pfs.Fd {
-    try ensureDirOrReadOnly(arena, root_dir);
+    try ensureDirOrReadOnly(arena, root_dir, dir_mode);
 
     const lock_path = try std.fs.path.join(arena, &.{ root_dir, lock_file_name });
     const lock_z = try arena.dupeZ(u8, lock_path);
@@ -533,7 +580,7 @@ fn tryAcquireLock(
 fn acquireTargetLock(arena: std.mem.Allocator, opts: Options, deadline_ms: i64) Error!TargetLock {
     if (opts.prefix_dir) |prefix_dir| if (prefix_dir.len > 0) {
         const prefix_root = try prefixLibexecDir(arena, prefix_dir);
-        const fd = tryAcquireLock(arena, prefix_root, opts.abort, deadline_ms) catch |err| switch (err) {
+        const fd = tryAcquireLock(arena, prefix_root, 0o755, opts.abort, deadline_ms) catch |err| switch (err) {
             error.ReadOnly => null,
             error.MkdirFailed => return error.MkdirFailed,
             error.LockFailed => return error.LockFailed,
@@ -551,7 +598,7 @@ fn acquireTargetLock(arena: std.mem.Allocator, opts: Options, deadline_ms: i64) 
     };
 
     const state_dir = try fallbackRoot(arena, opts.state_root);
-    const fd = tryAcquireLock(arena, state_dir, opts.abort, deadline_ms) catch |err| switch (err) {
+    const fd = tryAcquireLock(arena, state_dir, 0o700, opts.abort, deadline_ms) catch |err| switch (err) {
         error.ReadOnly, error.MkdirFailed => return error.MkdirFailed,
         error.LockFailed => return error.LockFailed,
         error.Timeout => return error.Timeout,
@@ -636,9 +683,7 @@ fn installImpl(
         }
     }
 
-    const keep_gen_owned: ?[20]u8 = if (lock.location == .state_fallback) generationName(opts.pin.binary_sha256) else null;
-    const keep_gen_slice: ?[]const u8 = if (keep_gen_owned) |*g| g[0..] else null;
-    cleanupLeftoversLocked(arena, io, lock.root_dir, keep_gen_slice, lock.location == .state_fallback);
+    cleanupLeftoversLocked(arena, io, lock.root_dir, null, false);
 
     const downloads_dir = try std.fs.path.join(arena, &.{ lock.root_dir, downloads_dir_name });
     const staging_dir = try std.fs.path.join(arena, &.{ lock.root_dir, staging_dir_name });
@@ -801,35 +846,54 @@ fn downloadArchiveDualSource(
             else => {},
         }
 
-        if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
-        const fb_rem = overall_deadline_ms - time.nowMs();
-        if (fb_rem <= 0) return error.Timeout;
+        var fb_attempt: u8 = 0;
+        while (true) {
+            if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
+            const fb_rem = overall_deadline_ms - time.nowMs();
+            if (fb_rem <= 0) return error.Timeout;
 
-        var fb_report: curl_download.Report = .{};
-        const fb_res = curl_download.downloadToFile(arena, io, fallback_url, dest, .{
-            .curl = opts.curl_path,
-            .max_bytes = archive.bytes,
-            .expected_sha256 = &archive.sha256,
-            .allowed_redirect_prefix = sources.fallback_redirect_prefix,
-            .deadline_ms = overall_deadline_ms,
-            .connect_timeout_s = opts.fallback_connect_timeout_s,
-            .max_time_s = opts.fallback_max_time_s,
-            .retries = if (fb_rem > 2_000) 1 else 0,
-            .retry_delay_s = 1,
-            .abort = opts.abort,
-            .progress_ctx = opts.progress_ctx,
-            .progress_cb = opts.progress_cb,
-            .progress_interval_ms = opts.progress_interval_ms,
-        }, &fb_report) catch |raw_fb_err| {
-            std.Io.Dir.cwd().deleteFile(io, partial) catch {};
-            std.Io.Dir.cwd().deleteFile(io, dest) catch {};
-            const fb_err = mapCurlError(raw_fb_err);
-            if (primary_err == error.DigestMismatch and fb_err != error.Aborted and fb_err != error.Timeout) {
-                return error.DigestMismatch;
-            }
-            return fb_err;
-        };
-        return .{ .used_fallback = true, .hops = fb_res.hops };
+            var fb_report: curl_download.Report = .{};
+            const fb_res = curl_download.downloadToFile(arena, io, fallback_url, dest, .{
+                .curl = opts.curl_path,
+                .max_bytes = archive.bytes,
+                .expected_sha256 = &archive.sha256,
+                .allowed_redirect_prefix = sources.fallback_redirect_prefix,
+                .deadline_ms = overall_deadline_ms,
+                .connect_timeout_s = opts.fallback_connect_timeout_s,
+                .max_time_s = opts.fallback_max_time_s,
+                .retries = 0,
+                .abort = opts.abort,
+                .progress_ctx = opts.progress_ctx,
+                .progress_cb = opts.progress_cb,
+                .progress_interval_ms = opts.progress_interval_ms,
+            }, &fb_report) catch |raw_fb_err| {
+                std.Io.Dir.cwd().deleteFile(io, partial) catch {};
+                std.Io.Dir.cwd().deleteFile(io, dest) catch {};
+                const fb_err = mapCurlError(raw_fb_err);
+                const retryable = switch (fb_err) {
+                    error.ConnectFailed, error.TransferFailed, error.HttpStatus => true,
+                    else => false,
+                };
+                if (retryable and fb_attempt == 0 and overall_deadline_ms - time.nowMs() > 2_000) {
+                    fb_attempt += 1;
+                    var waited: u64 = 0;
+                    while (waited < 1_000) {
+                        if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
+                        const rem = overall_deadline_ms - time.nowMs();
+                        if (rem <= 0) return error.Timeout;
+                        const step = @min(@as(u64, 50), @min(1_000 - waited, @as(u64, @intCast(rem))));
+                        time.sleepMs(step);
+                        waited += step;
+                    }
+                    continue;
+                }
+                if (primary_err == error.DigestMismatch and fb_err != error.Aborted and fb_err != error.Timeout) {
+                    return error.DigestMismatch;
+                }
+                return fb_err;
+            };
+            return .{ .used_fallback = true, .hops = fb_res.hops };
+        }
     }
 }
 
@@ -1261,7 +1325,33 @@ const FakeServer = struct {
     primary_requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     fallback_requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     asset_requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    routes_mu: sync.Mutex = .{},
     routes: []const Route = &.{},
+    hit_mu: sync.Mutex = .{},
+    hit_cond: sync.Condition = .{},
+    slow_hits: u32 = 0,
+
+    fn setRoutes(self: *FakeServer, next_routes: []const Route) void {
+        self.routes_mu.lock();
+        self.routes = next_routes;
+        self.routes_mu.unlock();
+    }
+
+    fn waitForSlowHit(self: *FakeServer, target: u32, timeout_ns: u64) bool {
+        self.hit_mu.lock();
+        defer self.hit_mu.unlock();
+        while (self.slow_hits < target and !self.stop.load(.acquire)) {
+            if (!self.hit_cond.timedWait(&self.hit_mu, timeout_ns)) break;
+        }
+        return self.slow_hits >= target;
+    }
+
+    fn markSlowHit(self: *FakeServer) void {
+        self.hit_mu.lock();
+        self.slow_hits += 1;
+        self.hit_cond.broadcast();
+        self.hit_mu.unlock();
+    }
 
     fn start(self: *FakeServer) !void {
         self.listener = try net.listenLoopback(0, 32);
@@ -1270,6 +1360,9 @@ const FakeServer = struct {
 
     fn deinit(self: *FakeServer) void {
         self.stop.store(true, .release);
+        self.hit_mu.lock();
+        self.hit_cond.broadcast();
+        self.hit_mu.unlock();
         if (net.connectLoopback(self.listener.port)) |s| {
             net.closeSocket(s);
         } else |_| {}
@@ -1301,7 +1394,10 @@ const FakeServer = struct {
             }
 
             var matched: ?Route = null;
-            for (self.routes) |route| {
+            self.routes_mu.lock();
+            const active_routes = self.routes;
+            self.routes_mu.unlock();
+            for (active_routes) |route| {
                 if (std.mem.startsWith(u8, path, route.prefix)) {
                     matched = route;
                     break;
@@ -1340,6 +1436,7 @@ const FakeServer = struct {
                     sendAll(conn, hdr);
                 },
                 .slow => {
+                    self.markSlowHit();
                     const hdr = "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n";
                     sendAll(conn, hdr);
                     sendAll(conn, "part");
@@ -1631,6 +1728,8 @@ test "ensureInstalled discards archive digest mismatch, size mismatch, binary mi
     const routes = [_]Route{
         .{ .prefix = "/v0.19.0/bad-archive", .mode = .serve_bytes, .bytes = "corrupt-bytes" },
         .{ .prefix = "/fb/0.19.0/bad-archive", .mode = .serve_bytes, .bytes = "also-corrupt" },
+        .{ .prefix = "/v0.19.0/too-large", .mode = .serve_bytes, .bytes = "0123456789abcdef" },
+        .{ .prefix = "/fb/0.19.0/too-large", .mode = .serve_bytes, .bytes = "0123456789abcdef" },
         .{ .prefix = "/v0.19.0/bad-bin", .mode = .serve_bytes, .bytes = bad_bin_bundle.archive_bytes },
         .{ .prefix = "/fb/0.19.0/bad-bin", .mode = .serve_bytes, .bytes = bad_bin_bundle.archive_bytes },
         .{ .prefix = "/v0.19.0/no-sidecar", .mode = .serve_bytes, .bytes = bad_sidecar_bundle.archive_bytes },
@@ -1672,6 +1771,48 @@ test "ensureInstalled discards archive digest mismatch, size mismatch, binary mi
         }));
         try testing.expectEqualStrings("previous-good", try std.Io.Dir.cwd().readFileAlloc(testing.io, existing_bin, arena, .limited(64)));
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, try std.fs.path.join(arena, &.{ libexec, downloads_dir_name }), .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, try std.fs.path.join(arena, &.{ libexec, staging_dir_name }), .{}));
+    }
+
+    {
+        var pin = good_bundle.pin;
+        pin.archive = .{
+            .name = "too-large.tar.gz",
+            .sha256 = good_bundle.pin.archive.?.sha256,
+            .bytes = 4,
+        };
+        try testing.expectError(error.TooLarge, ensureInstalled(testing.allocator, testing.io, .{
+            .prefix_dir = prefix,
+            .state_root = state,
+            .pin = pin,
+            .primary_base_override = primary,
+            .fallback_base_override = fallback,
+            .use_env_overrides = false,
+            .inject_fallback_path = false,
+        }));
+        try testing.expectEqualStrings("previous-good", try std.Io.Dir.cwd().readFileAlloc(testing.io, existing_bin, arena, .limited(64)));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, try std.fs.path.join(arena, &.{ libexec, downloads_dir_name }), .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, try std.fs.path.join(arena, &.{ libexec, staging_dir_name }), .{}));
+    }
+
+    {
+        var pin = bad_bin_bundle.pin;
+        pin.binary_bytes = bad_bin_bundle.binary_bytes.len + 1;
+        pin.archive = .{
+            .name = "bad-bin.tar.gz",
+            .sha256 = bad_bin_bundle.pin.archive.?.sha256,
+            .bytes = bad_bin_bundle.pin.archive.?.bytes,
+        };
+        try testing.expectError(error.BinarySizeMismatch, ensureInstalled(testing.allocator, testing.io, .{
+            .prefix_dir = prefix,
+            .state_root = state,
+            .pin = pin,
+            .primary_base_override = primary,
+            .fallback_base_override = fallback,
+            .use_env_overrides = false,
+            .inject_fallback_path = false,
+        }));
+        try testing.expectEqualStrings("previous-good", try std.Io.Dir.cwd().readFileAlloc(testing.io, existing_bin, arena, .limited(64)));
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, try std.fs.path.join(arena, &.{ libexec, staging_dir_name }), .{}));
     }
 
@@ -2255,4 +2396,317 @@ test "cleanupLeftoversLocked drops downloads, staging, tmp, retired, and old fil
     _ = try std.Io.Dir.cwd().statFile(testing.io, try std.fs.path.join(arena, &.{ root, lock_file_name }), .{});
     _ = try std.Io.Dir.cwd().statFile(testing.io, keep_gen, .{});
     _ = try std.Io.Dir.cwd().statFile(testing.io, old_unowned, .{});
+}
+
+test "failed fallback update preserves current pointer and previous generation" {
+    try requireCurl();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bundle_v1 = try buildTestBundle(arena, "0.19.0", "fake-lean-keep-v1", true, null);
+    const bundle_v2 = try buildTestBundle(arena, "0.19.1", "fake-lean-fail-v2", true, null);
+    const routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .serve_bytes, .bytes = bundle_v1.archive_bytes },
+        .{ .prefix = "/v0.19.1/", .mode = .status_500 },
+        .{ .prefix = "/fb/0.19.1/", .mode = .status_500 },
+    };
+    var srv: FakeServer = .{ .listener = undefined, .routes = &routes };
+    try srv.start();
+    defer srv.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const primary = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.listener.port});
+    const fallback = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/fb", .{srv.listener.port});
+
+    var out1 = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = null,
+        .state_root = state,
+        .pin = bundle_v1.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer out1.deinit(testing.allocator);
+
+    const fb_root = try fallbackRoot(arena, state);
+    const gen1 = generationName(bundle_v1.pin.binary_sha256);
+    const gen1_dir = try std.fs.path.join(arena, &.{ fb_root, &gen1 });
+
+    try testing.expectError(error.HttpStatus, ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = null,
+        .state_root = state,
+        .pin = bundle_v2.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    }));
+
+    const cur = std.mem.trim(u8, try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(arena, &.{ fb_root, current_pointer_name }), arena, .limited(64)), " \t\r\n");
+    try testing.expectEqualStrings(&gen1, cur);
+    try testing.expectEqualStrings("fake-lean-keep-v1", try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(arena, &.{ gen1_dir, kernel_binary_name }), arena, .limited(64)));
+    try testing.expect(!dirHasPrefix(testing.io, fb_root, retired_prefix));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, try std.fs.path.join(arena, &.{ fb_root, downloads_dir_name }), .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, try std.fs.path.join(arena, &.{ fb_root, staging_dir_name }), .{}));
+
+    const requests_before = srv.requests.load(.monotonic);
+    var reused = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = null,
+        .state_root = state,
+        .pin = bundle_v1.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer reused.deinit(testing.allocator);
+    try testing.expectEqual(OutcomeStatus.already_installed, reused.status);
+    try testing.expectEqual(requests_before, srv.requests.load(.monotonic));
+}
+
+test "singleflight waiter with archive pin does not inherit missing-pin leader failure" {
+    try requireCurl();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bundle = try buildTestBundle(arena, "0.19.0", "fake-lean-sf-pin", true, null);
+    const routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .serve_bytes, .bytes = bundle.archive_bytes },
+    };
+    var srv: FakeServer = .{ .listener = undefined, .routes = &routes };
+    try srv.start();
+    defer srv.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const primary = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.listener.port});
+    const fallback = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/fb", .{srv.listener.port});
+
+    var missing_pin = bundle.pin;
+    missing_pin.archive = null;
+    const missing_opts: Options = .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin = missing_pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    };
+
+    const valid_opts: Options = .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .total_budget_ms = 5_000,
+        .inject_fallback_path = false,
+    };
+
+    const shared_gpa = std.heap.page_allocator;
+    const missing_key = try flightKey(arena, missing_opts);
+    const valid_key = try flightKey(arena, valid_opts);
+    try testing.expect(!std.mem.eql(u8, missing_key, valid_key));
+
+    const synth = try shared_gpa.create(Flight);
+    const synth_key = try shared_gpa.dupe(u8, missing_key);
+    synth.* = .{ .key = synth_key };
+
+    flight_table.mutex.lock();
+    try flight_table.flights.append(shared_gpa, synth);
+    flight_table.mutex.unlock();
+    defer {
+        flight_table.mutex.lock();
+        synth.done = true;
+        synth.err = error.ArchivePinMissing;
+        flight_table.cond.broadcast();
+        flight_table.releaseFlightLocked(shared_gpa, synth);
+        flight_table.mutex.unlock();
+    }
+
+    var out = try ensureInstalled(testing.allocator, testing.io, valid_opts);
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(OutcomeStatus.installed, out.status);
+    try testing.expectEqual(@as(u32, 1), srv.requests.load(.monotonic));
+}
+
+test "singleflight uncancelled waiter takes over when leader is aborted" {
+    try requireCurl();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bundle = try buildTestBundle(arena, "0.19.0", "fake-lean-sf-abort", true, null);
+    const slow_routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .slow },
+        .{ .prefix = "/fb/0.19.0/", .mode = .slow },
+    };
+    const ok_routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .serve_bytes, .bytes = bundle.archive_bytes },
+    };
+    var srv: FakeServer = .{ .listener = undefined, .routes = &slow_routes };
+    try srv.start();
+    defer srv.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const primary = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.listener.port});
+    const fallback = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/fb", .{srv.listener.port});
+
+    var leader_sig = abort_util.AbortSignal.init();
+    var waiter_sig = abort_util.AbortSignal.init();
+
+    const Ctx = struct {
+        io: std.Io,
+        opts: Options,
+        err: ?Error = null,
+        status: ?OutcomeStatus = null,
+
+        fn run(self: *@This()) void {
+            var out = ensureInstalled(std.heap.page_allocator, self.io, self.opts) catch |e| {
+                self.err = e;
+                return;
+            };
+            self.status = out.status;
+            out.deinit(std.heap.page_allocator);
+        }
+    };
+
+    const leader_opts: Options = .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .total_budget_ms = 5_000,
+        .primary_budget_ms = 5_000,
+        .abort = &leader_sig,
+        .inject_fallback_path = false,
+    };
+    const waiter_opts: Options = .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .total_budget_ms = 5_000,
+        .primary_budget_ms = 5_000,
+        .abort = &waiter_sig,
+        .inject_fallback_path = false,
+    };
+
+    var leader: Ctx = .{ .io = testing.io, .opts = leader_opts };
+    var waiter: Ctx = .{ .io = testing.io, .opts = waiter_opts };
+    const t_leader = try thread.spawn(.full, Ctx.run, .{&leader});
+    try testing.expect(srv.waitForSlowHit(1, 5 * std.time.ns_per_s));
+
+    const key = try flightKey(arena, leader_opts);
+    const t_waiter = try thread.spawn(.full, Ctx.run, .{&waiter});
+
+    const wait_deadline = time.nowMs() + 5_000;
+    var waiter_joined = false;
+    while (time.nowMs() < wait_deadline) {
+        flight_table.mutex.lock();
+        if (flight_table.findLocked(key)) |f| {
+            if (f.refs >= 2) {
+                waiter_joined = true;
+                flight_table.mutex.unlock();
+                break;
+            }
+        }
+        flight_table.mutex.unlock();
+        std.Thread.yield() catch {};
+    }
+    try testing.expect(waiter_joined);
+
+    srv.setRoutes(&ok_routes);
+    leader_sig.abort(.user_ctrl_c);
+
+    t_leader.join();
+    t_waiter.join();
+
+    try testing.expectEqual(@as(?Error, error.Aborted), leader.err);
+    try testing.expect(waiter.err == null);
+    try testing.expectEqual(@as(?OutcomeStatus, .installed), waiter.status);
+}
+
+test "prefix libexec is created with 0o755 while state fallback stays 0o700" {
+    if (is_windows) return error.SkipZigTest;
+    try requireCurl();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bundle = try buildTestBundle(arena, "0.19.0", "fake-lean-modes", true, null);
+    const routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .serve_bytes, .bytes = bundle.archive_bytes },
+    };
+    var srv: FakeServer = .{ .listener = undefined, .routes = &routes };
+    try srv.start();
+    defer srv.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, prefix);
+    try std.Io.Dir.cwd().createDirPath(testing.io, state);
+    const primary = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.listener.port});
+    const fallback = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/fb", .{srv.listener.port});
+
+    var out_prefix = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer out_prefix.deinit(testing.allocator);
+
+    const libexec_parent = try std.fs.path.join(arena, &.{ prefix, "libexec" });
+    const libexec_dir = try prefixLibexecDir(arena, prefix);
+    const parent_mode = (try std.Io.Dir.cwd().statFile(testing.io, libexec_parent, .{})).permissions.toMode() & 0o777;
+    const dir_mode = (try std.Io.Dir.cwd().statFile(testing.io, libexec_dir, .{})).permissions.toMode() & 0o777;
+    try testing.expect((parent_mode & 0o700) == 0o700);
+    try testing.expect((parent_mode & 0o055) != 0);
+    try testing.expect((dir_mode & 0o700) == 0o700);
+    try testing.expect((dir_mode & 0o055) != 0);
+
+    var out_state = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = null,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer out_state.deinit(testing.allocator);
+
+    const fb_root = try fallbackRoot(arena, state);
+    const fb_mode = (try std.Io.Dir.cwd().statFile(testing.io, fb_root, .{})).permissions.toMode() & 0o777;
+    try testing.expectEqual(@as(@TypeOf(fb_mode), 0o700), fb_mode);
 }

@@ -559,8 +559,8 @@ const TestServer = struct {
                 sendAll(conn, hdr);
                 sendAll(conn, progress_first_chunk);
                 self.progress_mu.lock();
-                if (!self.progress_seen and !self.stop.load(.acquire)) {
-                    _ = self.progress_cond.timedWait(&self.progress_mu, 5 * std.time.ns_per_s);
+                while (!self.progress_seen and !self.stop.load(.acquire)) {
+                    if (!self.progress_cond.timedWait(&self.progress_mu, 30 * std.time.ns_per_s)) break;
                 }
                 self.progress_mu.unlock();
                 sendAll(conn, progress_tail_chunk);
