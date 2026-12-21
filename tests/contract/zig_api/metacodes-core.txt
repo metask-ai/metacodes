@@ -10164,6 +10164,15 @@ metacodes-core.doctor.Source.config
 metacodes-core.doctor.Source.adjacent
 metacodes-core.doctor.Source.path
 metacodes-core.doctor.Source.fallback
+metacodes-core.doctor.KernelState: enum
+metacodes-core.doctor.KernelState.installed_ok
+metacodes-core.doctor.KernelState.not_installed
+metacodes-core.doctor.KernelState.disabled_by_config
+metacodes-core.doctor.KernelState.downloading
+metacodes-core.doctor.KernelState.corrupt
+metacodes-core.doctor.KernelState.digest_mismatch
+metacodes-core.doctor.KernelState.env_override
+metacodes-core.doctor.KernelState.legacy_env_warning
 metacodes-core.doctor.Check: struct
 metacodes-core.doctor.Check.name: []const u8
 metacodes-core.doctor.Check.resolved_path: ?[]u8
@@ -10175,6 +10184,7 @@ metacodes-core.doctor.Check.provenance: ?bool
 metacodes-core.doctor.Check.kernel_bytes: ?u64 = null
 metacodes-core.doctor.Check.note_buf: [128]u8 = undefined
 metacodes-core.doctor.Check.note_len: u8 = 0
+metacodes-core.doctor.Check.state: ?KernelState = null
 metacodes-core.doctor.Check.note: fn note(self: *const Check) []const u8
 metacodes-core.doctor.Check.deinit: fn deinit(self: *Check, allocator: std.mem.Allocator) void
 metacodes-core.doctor.Expectations: struct
@@ -10184,6 +10194,9 @@ metacodes-core.doctor.Expectations.tinykgd_sha256: ?[]const u8 = null
 metacodes-core.doctor.Expectations.formal_kernel_sha256: ?[]const u8 = null
 metacodes-core.doctor.Expectations.project_kernel_sha256: ?[]const u8 = null
 metacodes-core.doctor.Expectations.exe_path_override: ?[]const u8 = null
+metacodes-core.doctor.Expectations.state_root: ?[]const u8 = null
+metacodes-core.doctor.Expectations.lean_auto_download: ?bool = null
+metacodes-core.doctor.Expectations.lean_config_error: ?[]const u8 = null
 metacodes-core.doctor.StateRootDiagnosis: struct
 metacodes-core.doctor.StateRootDiagnosis.path: ?[]const u8
 metacodes-core.doctor.StateRootDiagnosis.source: ?[]const u8
@@ -14304,6 +14317,8 @@ metacodes-core.util_toolchain.ripgrepResolution: fn ripgrepResolution() error{Ri
 metacodes-core.util_toolchain.ripgrepBesideLibrary: fn ripgrepBesideLibrary(library_path: []const u8, buf: []u8) ?[:0]const u8
 metacodes-core.util_toolchain.leanKernelPathBeside: fn leanKernelPathBeside(exe_path: []const u8, buf: []u8) ?[:0]const u8
 metacodes-core.util_toolchain.kernelPathBeside: fn kernelPathBeside(exe_path: []const u8, name: KernelName, buf: []u8) ?[:0]const u8
+metacodes-core.util_toolchain.setLeanKernelFallbackPath: fn setLeanKernelFallbackPath(path: ?[]const u8) error{OutOfMemory}!void
+metacodes-core.util_toolchain.resetLeanKernelCacheForTest: fn resetLeanKernelCacheForTest() void
 metacodes-core.util_toolchain.leanKernelAdjacentPath: fn leanKernelAdjacentPath() ?[:0]const u8
 metacodes-core.util_toolchain.kernelAdjacentPath: fn kernelAdjacentPath(name: KernelName) ?[:0]const u8
 metacodes-core.util_state_root: file

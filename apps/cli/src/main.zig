@@ -2051,6 +2051,7 @@ const core_help =
     \\  login                     Sign in to Metask or a configured provider
     \\  logout                    Remove stored credentials (--provider <id>)
     \\  doctor                    Check ripgrep, TinyKG, kernels, and local config
+    \\  lean                      Inspect, install, or remove the optional Lean kernel
     \\  terminal-setup            Bind Shift+Enter to newline in supported terminals
     \\  mcp                       Manage MCP servers (add, remove, list, login, logout)
     \\  providers                 Manage custom model providers (add, probe, list, remove)
