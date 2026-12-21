@@ -23,6 +23,7 @@ pub const feedback_send = @import("feedback_send.zig");
 pub const headless = @import("headless.zig");
 pub const import_cli = @import("import_cli.zig");
 pub const kernel_commands = @import("kernel_commands.zig");
+pub const lean_cli = @import("lean_cli.zig");
 pub const next_step = @import("next_step.zig");
 pub const resume_hint = @import("resume_hint.zig");
 pub const runner_cli = @import("runner_cli.zig");

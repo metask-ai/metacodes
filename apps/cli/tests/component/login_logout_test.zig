@@ -2952,5 +2952,96 @@ test "standalone doctor --strict fails when pinned kernel is missing, corrupt, o
         try testing.expect(doctor_out.exit_code != 0);
         try expectContains(doctor_out.stdout, "\"name\":\"formal_kernel\"");
         try expectContains(doctor_out.stdout, "\"name\":\"project_kernel\"");
+        try expectContains(doctor_out.stdout, "\"state\":\"env_override\"");
     }
+}
+
+test "standalone lean status, install without pin, and remove work offline and keep project-rules" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    const rules_file = try std.fs.path.join(a, &.{ case.state, "project-rules", "active.json" });
+    try case.tmp.dir.createDirPath(testing.io, "state/project-rules");
+    try case.write("state/project-rules/active.json", "{\"keep\":true}");
+
+    const runCmd = struct {
+        fn call(allocator: std.mem.Allocator, c: *Case, bin: []const u8, sub: []const []const u8) !core.tools_common.SpawnOut {
+            var argv: std.ArrayList(?[*:0]const u8) = .empty;
+            for ([_][]const u8{
+                "/usr/bin/env",
+                try std.fmt.allocPrint(allocator, "HOME={s}", .{c.home}),
+                "PATH=/usr/bin:/bin",
+                "TTY_SKIP_MODEL=1",
+                "METACODES_KG_AUTOSTART=0",
+                "METACODES_JEV_URL=off",
+                "METACODES_NO_PROBE=1",
+                bin,
+                "--state-dir",
+                c.state,
+            }) |arg| try argv.append(allocator, (try allocator.dupeZ(u8, arg)).ptr);
+            for (sub) |arg| try argv.append(allocator, (try allocator.dupeZ(u8, arg)).ptr);
+            try argv.append(allocator, null);
+            return core.tools_common.spawnCaptureWithStderrTimed(argv.items, allocator, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, c.work);
+        }
+    }.call;
+
+    const pinned_rg = if (std.c.getenv("METACODES_TEST_PINNED_RG")) |v| std.mem.span(v) else null;
+    const runDoctor = struct {
+        fn call(allocator: std.mem.Allocator, c: *Case, bin: []const u8, rg: ?[]const u8) !core.tools_common.SpawnOut {
+            var argv: std.ArrayList(?[*:0]const u8) = .empty;
+            for ([_][]const u8{
+                "/usr/bin/env",
+                try std.fmt.allocPrint(allocator, "HOME={s}", .{c.home}),
+                "PATH=/usr/bin:/bin",
+                "TTY_SKIP_MODEL=1",
+                "METACODES_KG_AUTOSTART=0",
+                "METACODES_JEV_URL=off",
+                "METACODES_NO_PROBE=1",
+            }) |arg| try argv.append(allocator, (try allocator.dupeZ(u8, arg)).ptr);
+            if (rg) |rg_path| {
+                try argv.append(allocator, (try std.fmt.allocPrintSentinel(allocator, "RG_BIN={s}", .{rg_path}, 0)).ptr);
+            }
+            for ([_][]const u8{ bin, "--state-dir", c.state, "doctor", "--json", "--strict" }) |arg| {
+                try argv.append(allocator, (try allocator.dupeZ(u8, arg)).ptr);
+            }
+            try argv.append(allocator, null);
+            return core.tools_common.spawnCaptureWithStderrTimed(argv.items, allocator, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, c.work);
+        }
+    }.call;
+
+    const absent_status = try runCmd(a, &case, cli, &.{ "lean", "status", "--json" });
+    try testing.expectEqual(@as(i32, 0), absent_status.exit_code);
+    try expectContains(absent_status.stdout, "\"state\":\"not_installed\"");
+    try expectContains(absent_status.stdout, "\"auto_download\":true");
+
+    const absent_doctor = try runDoctor(a, &case, cli, pinned_rg);
+    errdefer std.debug.print("absent doctor exit {d}; stdout:\n{s}\nstderr:\n{s}\n", .{ absent_doctor.exit_code, absent_doctor.stdout, absent_doctor.stderr });
+    try testing.expectEqual(@as(i32, 0), absent_doctor.exit_code);
+    try expectContains(absent_doctor.stdout, "\"state\":\"not_installed\"");
+
+    try case.write("state/config.json", "{\"lean_kernel\":{\"auto_download\":false}}");
+
+    const status_out = try runCmd(a, &case, cli, &.{ "lean", "status", "--json" });
+    try testing.expectEqual(@as(i32, 0), status_out.exit_code);
+    try expectContains(status_out.stdout, "\"state\":\"disabled_by_config\"");
+    try expectContains(status_out.stdout, "\"auto_download\":false");
+
+    const install_out = try runCmd(a, &case, cli, &.{ "lean", "install" });
+    try testing.expectEqual(@as(i32, 1), install_out.exit_code);
+    try expectContains(install_out.stderr, "pin");
+
+    const remove_out = try runCmd(a, &case, cli, &.{ "lean", "remove" });
+    try testing.expectEqual(@as(i32, 0), remove_out.exit_code);
+    try expectContains(remove_out.stdout, "preserved: project-rules/");
+
+    const kept = try std.Io.Dir.cwd().readFileAlloc(testing.io, rules_file, a, .limited(256));
+    try testing.expectEqualStrings("{\"keep\":true}", kept);
+
+    const doctor_out = try runDoctor(a, &case, cli, pinned_rg);
+    errdefer std.debug.print("doctor exit {d}; stdout:\n{s}\nstderr:\n{s}\n", .{ doctor_out.exit_code, doctor_out.stdout, doctor_out.stderr });
+    try testing.expectEqual(@as(i32, 0), doctor_out.exit_code);
+    try expectContains(doctor_out.stdout, "\"state\":\"disabled_by_config\"");
 }

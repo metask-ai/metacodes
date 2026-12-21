@@ -37,6 +37,7 @@ const project_runtime = @import("metacodes-guard").formal.project_harness_runtim
 const provenance = @import("metacodes-guard").formal.provenance;
 const project_provenance = @import("metacodes-guard").formal.project_provenance;
 const kernel_fixtures = @import("metacodes-guard").formal.kernel_test_fixtures;
+const lean_installer = @import("../formal/lean_installer.zig");
 
 /// Where a binary was found. `config` is TinyKG-only (config.json `kg_bin`);
 /// `path` and `fallback` are ripgrep-only (PATH scan, the fixed system
@@ -44,6 +45,17 @@ const kernel_fixtures = @import("metacodes-guard").formal.kernel_test_fixtures;
 /// checkout). A `vendored` source arrives with the release layout in a later
 /// #47 stage.
 pub const Source = enum { env, config, adjacent, path, fallback };
+
+pub const KernelState = enum {
+    installed_ok,
+    not_installed,
+    disabled_by_config,
+    downloading,
+    corrupt,
+    digest_mismatch,
+    env_override,
+    legacy_env_warning,
+};
 
 pub const Check = struct {
     name: []const u8,
@@ -76,6 +88,7 @@ pub const Check = struct {
     /// by the human report; empty when there is nothing to say.
     note_buf: [128]u8 = undefined,
     note_len: u8 = 0,
+    state: ?KernelState = null,
 
     pub fn note(self: *const Check) []const u8 {
         return self.note_buf[0..self.note_len];
@@ -142,6 +155,7 @@ const Resolved = struct {
 const KernelResolution = union(enum) {
     absent,
     invalid_env,
+    corrupt_fallback,
     found: Resolved,
 
     fn resolved(self: KernelResolution) ?Resolved {
@@ -152,8 +166,6 @@ const KernelResolution = union(enum) {
     }
 };
 
-/// What `build_info` pinned for the target (`main.zig` fills this from the
-/// module; the library never imports it).
 pub const Expectations = struct {
     ripgrep_sha256: ?[]const u8,
     tinykg_sha256: ?[]const u8,
@@ -161,6 +173,9 @@ pub const Expectations = struct {
     formal_kernel_sha256: ?[]const u8 = null,
     project_kernel_sha256: ?[]const u8 = null,
     exe_path_override: ?[]const u8 = null,
+    state_root: ?[]const u8 = null,
+    lean_auto_download: ?bool = null,
+    lean_config_error: ?[]const u8 = null,
 };
 
 /// Where this process keeps its state (util/state_root.zig). Borrowed,
@@ -238,21 +253,27 @@ pub const Report = struct {
 pub const CheckStatus = enum { ok, skipped, fail };
 
 pub fn checkStatus(check: *const Check) CheckStatus {
+    if (isKernel(check.name)) {
+        if (check.state) |st| {
+            switch (st) {
+                .not_installed, .disabled_by_config, .downloading => {
+                    return if (check.resolved_path == null and check.source == null) .skipped else .fail;
+                },
+                .corrupt, .digest_mismatch, .env_override => return .fail,
+                .installed_ok => {},
+                .legacy_env_warning => {
+                    if (check.resolved_path == null and check.source == null) return .skipped;
+                },
+            }
+        }
+    }
     if (check.resolved_path == null) {
-        // An override that resolved nothing is a configuration the runtime
-        // rejects, whatever the build pinned.
         if (check.source != null) return .fail;
-        // A binary this build never pinned may legitimately be absent
-        // (kernels are built by the release, the daemon ships with a v2
-        // bundle). A pinned one that cannot be found is unhealthy.
         if (!optionalWhenUnpinned(check.name) or check.expected_sha256 != null) return .fail;
         return .skipped;
     }
     if (check.match) |matched| if (!matched) return .fail;
-    // A receipt or sidecar that is present but does not vouch for this file.
     if (check.provenance) |valid| if (!valid) return .fail;
-    // The Lean kernels must carry a valid sidecar; without one a resolved
-    // kernel is not trusted.
     if (isKernel(check.name) and check.provenance != true) return .fail;
     return .ok;
 }
@@ -331,22 +352,48 @@ pub fn run(allocator: std.mem.Allocator, expected: Expectations) !Report {
     errdefer checks[1].deinit(allocator);
     checks[1].provenance = try receiptProvenance(allocator, &checks[1], .cli);
 
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const scratch = arena_state.allocator();
+
     const legacy_env = platform_paths.legacyKernelEnvSet();
+    const prefix_dir: ?[]const u8 = blk: {
+        if (expected.exe_path_override) |exe| {
+            const exe_dir = std.fs.path.dirname(exe) orelse break :blk null;
+            break :blk std.fs.path.dirname(exe_dir);
+        }
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const self_exe = platform_paths.selfExeRealPath(&exe_buf) orelse break :blk null;
+        const exe_dir = std.fs.path.dirname(self_exe) orelse break :blk null;
+        break :blk std.fs.path.dirname(exe_dir);
+    };
+    const downloading = lean_installer.isDownloading(scratch, prefix_dir, expected.state_root orelse "");
+
     var formal_override_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const formal = resolveKernel(.formal, expected.formal_kernel_sha256, expected.exe_path_override, &formal_override_buf);
+    const formal = resolveKernel(scratch, .formal, expected.formal_kernel_sha256, expected.exe_path_override, expected.state_root, &formal_override_buf);
     checks[2] = try Check.init(allocator, "formal_kernel", formal.resolved(), try pinDigest(expected.formal_kernel_sha256));
     errdefer checks[2].deinit(allocator);
     if (formal == .invalid_env) checks[2].source = .env;
-    if (legacy_env) |legacy_name| checks[2].setNote("ignored legacy env {s}; use METACODES_LEAN_KERNEL_*", .{legacy_name});
+    if (legacy_env) |legacy_name| {
+        checks[2].setNote("ignored legacy env {s}; use METACODES_LEAN_KERNEL_*", .{legacy_name});
+    } else if (expected.lean_config_error) |cfg_err| {
+        checks[2].setNote("invalid lean_kernel config ({s})", .{cfg_err});
+    }
     checks[2].provenance = try kernelProvenance(allocator, .formal, &checks[2]);
+    checks[2].state = classifyKernelState(formal, &checks[2], legacy_env != null, downloading, expected.lean_auto_download orelse true);
 
     var project_override_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const project = resolveKernel(.project, expected.project_kernel_sha256, expected.exe_path_override, &project_override_buf);
+    const project = resolveKernel(scratch, .project, expected.project_kernel_sha256, expected.exe_path_override, expected.state_root, &project_override_buf);
     checks[3] = try Check.init(allocator, "project_kernel", project.resolved(), try pinDigest(expected.project_kernel_sha256));
     errdefer checks[3].deinit(allocator);
     if (project == .invalid_env) checks[3].source = .env;
-    if (legacy_env) |legacy_name| checks[3].setNote("ignored legacy env {s}; use METACODES_LEAN_KERNEL_*", .{legacy_name});
+    if (legacy_env) |legacy_name| {
+        checks[3].setNote("ignored legacy env {s}; use METACODES_LEAN_KERNEL_*", .{legacy_name});
+    } else if (expected.lean_config_error) |cfg_err| {
+        checks[3].setNote("invalid lean_kernel config ({s})", .{cfg_err});
+    }
     checks[3].provenance = try kernelProvenance(allocator, .project, &checks[3]);
+    checks[3].state = classifyKernelState(project, &checks[3], legacy_env != null, downloading, expected.lean_auto_download orelse true);
     var tinykgd = try kg_client.KgClient.resolveTinykgdBinary(allocator, .{ .state_root = "", .domain = "" });
     defer if (tinykgd) |*found| found.deinit(allocator);
     const tinykgd_resolved: ?Resolved = if (tinykgd) |found| .{
@@ -374,12 +421,41 @@ fn pinDigest(pin: ?[]const u8) error{InvalidPin}!?[64]u8 {
     return digest;
 }
 
-fn resolveKernel(name: toolchain.KernelName, expected: ?[]const u8, exe_override: ?[]const u8, override_buf: []u8) KernelResolution {
+fn classifyKernelState(
+    resolution: KernelResolution,
+    check: *const Check,
+    has_legacy_env: bool,
+    downloading: bool,
+    auto_download: bool,
+) KernelState {
+    if (resolution == .invalid_env) return .env_override;
+    if (resolution == .corrupt_fallback) return .corrupt;
+    if (check.source == .env) {
+        if (check.resolved_path == null or check.sha256 == null or check.match != true or check.provenance != true) {
+            return .env_override;
+        }
+        return if (has_legacy_env) .legacy_env_warning else .installed_ok;
+    }
+    if (check.resolved_path == null) {
+        if (downloading) return .downloading;
+        if (!auto_download) return .disabled_by_config;
+        return .not_installed;
+    }
+    if (check.sha256 == null or check.provenance != true) return .corrupt;
+    if (check.match == false) return .digest_mismatch;
+    return if (has_legacy_env) .legacy_env_warning else .installed_ok;
+}
+
+fn resolveKernel(
+    arena: std.mem.Allocator,
+    name: toolchain.KernelName,
+    expected: ?[]const u8,
+    exe_override: ?[]const u8,
+    state_root: ?[]const u8,
+    override_buf: []u8,
+) KernelResolution {
     const env_present = platform_paths.envIsSet("METACODES_LEAN_KERNEL_PATH") or platform_paths.envIsPresent("METACODES_LEAN_KERNEL_SHA256");
     if (env_present) {
-        // The runtime's own parser decides what the pair means; doctor only
-        // reports its decision (and, for a usable pair, holds the file to the
-        // pair's digest exactly as the runtime will).
         return switch (name) {
             .formal => switch (formal_runtime.loadConfigFromEnv()) {
                 .configured => |config| .{ .found = .{ .path = config.checker_path, .source = .env, .expected_override = config.expected_sha256, .kernel = name } },
@@ -392,19 +468,33 @@ fn resolveKernel(name: toolchain.KernelName, expected: ?[]const u8, exe_override
         };
     }
     if (expected == null) return .absent;
-    const path = if (exe_override) |exe|
-        toolchain.kernelPathBeside(exe, name, override_buf) orelse return .absent
+    const adjacent: ?[]const u8 = if (exe_override) |exe|
+        toolchain.kernelPathBeside(exe, name, override_buf)
     else
-        toolchain.kernelAdjacentPath(name) orelse return .absent;
-    // The runtime's `loadConfig` parses the timeout after it has the pinned
-    // adjacent path, and refuses the kernel on an out-of-range value; doctor
-    // reports that refusal rather than a healthy kernel nothing will run.
-    const timeout_ok = switch (name) {
-        .formal => formal_runtime.timeoutMsFromEnv() != null,
-        .project => project_runtime.timeoutMsFromEnv() != null,
-    };
-    if (!timeout_ok) return .invalid_env;
-    return .{ .found = .{ .path = path, .source = .adjacent, .kernel = name } };
+        toolchain.kernelAdjacentPath(name);
+    if (adjacent) |path| {
+        const timeout_ok = switch (name) {
+            .formal => formal_runtime.timeoutMsFromEnv() != null,
+            .project => project_runtime.timeoutMsFromEnv() != null,
+        };
+        if (!timeout_ok) return .invalid_env;
+        return .{ .found = .{ .path = path, .source = .adjacent, .kernel = name } };
+    }
+    if (state_root) |root| {
+        switch (lean_installer.probeFallback(arena, root)) {
+            .absent => {},
+            .corrupt => return .corrupt_fallback,
+            .found => |found| {
+                const timeout_ok = switch (name) {
+                    .formal => formal_runtime.timeoutMsFromEnv() != null,
+                    .project => project_runtime.timeoutMsFromEnv() != null,
+                };
+                if (!timeout_ok) return .invalid_env;
+                return .{ .found = .{ .path = found.path, .source = .fallback, .kernel = name } };
+            },
+        }
+    }
+    return .absent;
 }
 
 pub const RECEIPT_SCHEMA = "metacodes.tinykg-binary-receipt/v2";
@@ -607,7 +697,7 @@ fn hashFile(path: []const u8) error{Unreadable}![64]u8 {
 /// `<name> ... match=<true|false|n/a> provenance=<true|false|n/a>`.
 pub fn writeText(w: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     for (&report.checks) |*check| {
-        try w.print("{s} {s} source={s} sha256={s} expected={s} match={s} provenance={s}\n", .{
+        try w.print("{s} {s} source={s} sha256={s} expected={s} match={s} provenance={s}", .{
             check.name,
             check.resolved_path orelse "unresolved",
             if (check.source) |source| @tagName(source) else "-",
@@ -616,6 +706,10 @@ pub fn writeText(w: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!v
             if (check.match) |matched| (if (matched) "true" else "false") else "n/a",
             if (check.provenance) |valid| (if (valid) "true" else "false") else "n/a",
         });
+        if (isKernel(check.name)) {
+            if (check.state) |st| try w.print(" state={s}", .{@tagName(st)});
+        }
+        try w.writeByte('\n');
     }
     if (report.kg) |kg| try w.print("tinykg_daemon {s} transport={s} config={s} hint={s}\n", .{ kg.state, kg.transport, kg.config, kg.hint });
     if (report.jev) |jev| try w.print("jev_advisor {s} url={s} source={s} error={s}\n", .{ jev.state, jev.url orelse "-", jev.source, jev.err orelse "-" });
@@ -906,8 +1000,16 @@ fn writeCheckDetail(w: *std.Io.Writer, style: Style, check: *const Check, status
     if (check.resolved_path == null) {
         if (check.source != null) {
             try w.print("{s}configured by the environment, but unusable{s}", .{ style.on(RED), style.off() });
+        } else if (isKernel(check.name) and check.state == .corrupt) {
+            try w.print("{s}corrupt (fallback state is invalid){s}", .{ style.on(RED), style.off() });
         } else if (status == .fail) {
             try w.print("{s}missing (this build expects it){s}", .{ style.on(RED), style.off() });
+        } else if (isKernel(check.name)) {
+            switch (check.state orelse .not_installed) {
+                .downloading => try w.print("{s}downloading Lean component{s}", .{ style.on(DIM), style.off() }),
+                .disabled_by_config => try w.print("{s}not installed (auto_download disabled in config.json){s}", .{ style.on(DIM), style.off() }),
+                else => try w.print("{s}not installed (run metacodes lean install){s}", .{ style.on(DIM), style.off() }),
+            }
         } else {
             try w.print("{s}not built (optional in a development build){s}", .{ style.on(DIM), style.off() });
         }
@@ -1017,6 +1119,12 @@ pub fn writeJson(w: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!v
         try std.json.Stringify.value(entry.source, .{}, w);
         try w.writeAll(",\"provenance\":");
         try std.json.Stringify.value(entry.provenance, .{}, w);
+        if (isKernel(check.name)) {
+            if (check.state) |st| {
+                try w.writeAll(",\"state\":");
+                try std.json.Stringify.value(@tagName(st), .{}, w);
+            }
+        }
         if (isKernel(check.name) and check.note().len > 0) {
             try w.writeAll(",\"warning\":");
             try std.json.Stringify.value(check.note(), .{}, w);
@@ -1965,6 +2073,116 @@ test "doctor reports unhealthy for pinned missing, corrupt, and mismatched kerne
     try std.testing.expect(missing.checks[3].sha256 == null);
     try std.testing.expectEqual(@as(?bool, false), missing.checks[3].match);
     try std.testing.expectEqual(@as(?bool, null), missing.checks[3].provenance);
-    try std.testing.expectEqual(CheckStatus.fail, checkStatus(&missing.checks[3]));
-    try std.testing.expect(!missing.healthy());
+    try std.testing.expectEqual(@as(?KernelState, .not_installed), missing.checks[3].state);
+    try std.testing.expectEqual(CheckStatus.skipped, checkStatus(&missing.checks[3]));
+    try std.testing.expect(missing.healthy());
+}
+
+test "doctor reports not_installed, disabled_by_config, corrupt fallback, and installed fallback states" {
+    const allocator = std.testing.allocator;
+    var stage = try KernelStage.init(allocator, .project);
+    defer stage.deinit(allocator);
+    clearKernelEnv();
+    defer clearKernelEnv();
+
+    var state_tmp = std.testing.tmpDir(.{});
+    defer state_tmp.cleanup();
+    var state_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const state_root = state_buf[0..try state_tmp.dir.realPath(std.testing.io, &state_buf)];
+
+    try stage.tmp.dir.deleteFile(std.testing.io, stage.kernel_rel);
+
+    var absent = try run(allocator, .{
+        .ripgrep_sha256 = null,
+        .tinykg_sha256 = null,
+        .formal_kernel_sha256 = &stage.binary_sha256,
+        .project_kernel_sha256 = &stage.binary_sha256,
+        .exe_path_override = stage.exe,
+        .state_root = state_root,
+        .lean_auto_download = true,
+    });
+    defer absent.deinit(allocator);
+    for (absent.checks[0..2]) |*check| {
+        if (check.resolved_path == null) check.resolved_path = try allocator.dupe(u8, "/test/legacy-tool");
+    }
+    try std.testing.expectEqual(@as(?KernelState, .not_installed), absent.checks[2].state);
+    try std.testing.expectEqual(CheckStatus.skipped, checkStatus(&absent.checks[2]));
+    try std.testing.expect(absent.healthy());
+
+    var disabled = try run(allocator, .{
+        .ripgrep_sha256 = null,
+        .tinykg_sha256 = null,
+        .formal_kernel_sha256 = &stage.binary_sha256,
+        .project_kernel_sha256 = &stage.binary_sha256,
+        .exe_path_override = stage.exe,
+        .state_root = state_root,
+        .lean_auto_download = false,
+    });
+    defer disabled.deinit(allocator);
+    for (disabled.checks[0..2]) |*check| {
+        if (check.resolved_path == null) check.resolved_path = try allocator.dupe(u8, "/test/legacy-tool");
+    }
+    try std.testing.expectEqual(@as(?KernelState, .disabled_by_config), disabled.checks[2].state);
+    try std.testing.expectEqual(CheckStatus.skipped, checkStatus(&disabled.checks[2]));
+    try std.testing.expect(disabled.healthy());
+
+    const fb_root = try std.fs.path.join(allocator, &.{ state_root, "components", "lean-kernel" });
+    defer allocator.free(fb_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, fb_root);
+    const current_path = try std.fs.path.join(allocator, &.{ fb_root, "current" });
+    defer allocator.free(current_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = current_path, .data = "../escape\n" });
+
+    var corrupt_fb = try run(allocator, .{
+        .ripgrep_sha256 = null,
+        .tinykg_sha256 = null,
+        .formal_kernel_sha256 = &stage.binary_sha256,
+        .project_kernel_sha256 = &stage.binary_sha256,
+        .exe_path_override = stage.exe,
+        .state_root = state_root,
+    });
+    defer corrupt_fb.deinit(allocator);
+    for (corrupt_fb.checks[0..2]) |*check| {
+        if (check.resolved_path == null) check.resolved_path = try allocator.dupe(u8, "/test/legacy-tool");
+    }
+    try std.testing.expectEqual(@as(?KernelState, .corrupt), corrupt_fb.checks[2].state);
+    try std.testing.expectEqual(CheckStatus.fail, checkStatus(&corrupt_fb.checks[2]));
+    try std.testing.expect(!corrupt_fb.healthy());
+
+    const gen = lean_installer.generationName(stage.binary_sha256);
+    const gen_dir = try std.fs.path.join(allocator, &.{ fb_root, &gen });
+    defer allocator.free(gen_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, gen_dir);
+    const fb_bin = try std.fs.path.join(allocator, &.{ gen_dir, lean_installer.kernel_binary_name });
+    defer allocator.free(fb_bin);
+    const manifest = try kernel_fixtures.leanKernelManifest(allocator, &stage.binary_sha256, "kernel".len);
+    defer allocator.free(manifest);
+    const receipt = try kernel_fixtures.leanKernelBuildReceipt(allocator, manifest, &stage.binary_sha256);
+    defer allocator.free(receipt);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = fb_bin, .data = "kernel" });
+    const fb_prov = try std.fmt.allocPrint(allocator, "{s}.provenance.json", .{fb_bin});
+    defer allocator.free(fb_prov);
+    const fb_receipt = try std.fmt.allocPrint(allocator, "{s}.build-receipt.json", .{fb_bin});
+    defer allocator.free(fb_receipt);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = fb_prov, .data = manifest });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = fb_receipt, .data = receipt });
+    const current_data = try std.fmt.allocPrint(allocator, "{s}\n", .{&gen});
+    defer allocator.free(current_data);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = current_path, .data = current_data });
+
+    var installed_fb = try run(allocator, .{
+        .ripgrep_sha256 = null,
+        .tinykg_sha256 = null,
+        .project_kernel_sha256 = &stage.binary_sha256,
+        .exe_path_override = stage.exe,
+        .state_root = state_root,
+    });
+    defer installed_fb.deinit(allocator);
+    for (installed_fb.checks[0..2]) |*check| {
+        if (check.resolved_path == null) check.resolved_path = try allocator.dupe(u8, "/test/legacy-tool");
+    }
+    try std.testing.expectEqual(@as(?Source, .fallback), installed_fb.checks[3].source);
+    try std.testing.expectEqual(@as(?KernelState, .installed_ok), installed_fb.checks[3].state);
+    try std.testing.expectEqual(CheckStatus.ok, checkStatus(&installed_fb.checks[3]));
+    try std.testing.expect(installed_fb.healthy());
 }

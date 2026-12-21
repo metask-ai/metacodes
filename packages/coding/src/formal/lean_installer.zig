@@ -17,6 +17,7 @@ const toolchain = @import("metacodes-base").util.toolchain;
 const unit_archive = @import("metacodes-base").util.unit_archive;
 const provenance = @import("metacodes-guard").formal.provenance;
 const project_provenance = @import("metacodes-guard").formal.project_provenance;
+const formal_runtime = @import("metacodes-guard").formal.runtime;
 
 pub const default_primary_base = "https://downloads.metask-ai.com/metacodes";
 pub const default_fallback_base = "https://github.com/metask-ai/metacodes/releases/download";
@@ -82,6 +83,11 @@ pub const Error = error{
     LockFailed,
     MkdirFailed,
     WriteFailed,
+    SourceNotFound,
+    UnsupportedArchiveFormat,
+    ArchivePinFormatMismatch,
+    SymlinkRefused,
+    RemoveFailed,
     Timeout,
     Aborted,
     OutOfMemory,
@@ -89,7 +95,12 @@ pub const Error = error{
 
 pub fn errorHint(err: Error) []const u8 {
     return switch (err) {
-        error.ArchivePinMissing => "this build has no Lean archive pin; run " ++ install_from_hint ++ " or set METACODES_LEAN_KERNEL_PATH and METACODES_LEAN_KERNEL_SHA256",
+        error.ArchivePinMissing => "this build has no Lean archive pin; run " ++ install_from_hint ++ " with an unpacked directory or set METACODES_LEAN_KERNEL_PATH and METACODES_LEAN_KERNEL_SHA256",
+        error.ArchivePinFormatMismatch => "archive format does not match any archive pin in this build; pass the pinned archive format or an unpacked directory to " ++ install_from_hint,
+        error.UnsupportedArchiveFormat => "unsupported source format; pass an unpacked directory or a pinned .tar.xz/.tar.gz/.zip archive to " ++ install_from_hint,
+        error.SourceNotFound => "source path does not exist; check --from <path>",
+        error.SymlinkRefused => "symlinks are refused for Lean binaries and archives",
+        error.RemoveFailed => "failed to remove the Lean component files",
         error.CurlUnavailable => "curl is unavailable; install curl or run " ++ install_from_hint,
         error.InvalidArchivePin => "invalid Lean archive pin; check build configuration or run " ++ install_from_hint,
         error.InvalidUrl, error.InsecureUrl, error.UrlHasCredentials => "invalid Lean download base URL; only https:// (or loopback http:// for tests) without credentials is allowed",
@@ -112,6 +123,90 @@ pub const Pin = struct {
     binary_sha256: [64]u8,
     binary_bytes: ?u64 = null,
     archive: ?ArchivePin = null,
+    alt_archive: ?ArchivePin = null,
+};
+
+pub fn matchingArchivePin(pin: Pin, format: unit_archive.Format) ?ArchivePin {
+    if (pin.archive) |archive| {
+        if (validateArchiveName(archive.name)) |fmt| {
+            if (fmt == format) return archive;
+        } else |_| {}
+    }
+    if (pin.alt_archive) |archive| {
+        if (validateArchiveName(archive.name)) |fmt| {
+            if (fmt == format) return archive;
+        } else |_| {}
+    }
+    return null;
+}
+
+pub const FallbackProbe = union(enum) {
+    absent,
+    found: struct {
+        path: []const u8,
+        generation: [20]u8,
+    },
+    corrupt,
+};
+
+pub const StatusKind = enum {
+    installed_ok,
+    not_installed,
+    corrupt,
+    digest_mismatch,
+    env_override,
+};
+
+pub const StatusOptions = struct {
+    prefix_dir: ?[]const u8 = null,
+    state_root: []const u8,
+    expected_sha256: ?[64]u8 = null,
+    expected_bytes: ?u64 = null,
+    has_archive_pin: bool = false,
+};
+
+pub const Status = struct {
+    kind: StatusKind,
+    location: ?InstallLocation = null,
+    path: ?[]u8 = null,
+    source: ?[]const u8 = null,
+    expected_sha256: ?[64]u8 = null,
+    actual_sha256: ?[64]u8 = null,
+    provenance_valid: ?bool = null,
+    generation: ?[20]u8 = null,
+    legacy_env: ?[]const u8 = null,
+    env_invalid: bool = false,
+    has_archive_pin: bool = false,
+
+    pub fn deinit(self: *Status, allocator: std.mem.Allocator) void {
+        if (self.path) |p| allocator.free(p);
+        self.path = null;
+    }
+};
+
+pub const LocalOptions = struct {
+    prefix_dir: ?[]const u8 = null,
+    state_root: []const u8,
+    from_path: []const u8,
+    pin: Pin,
+    total_budget_ms: u64 = default_total_budget_ms,
+    abort: ?*const abort_util.AbortSignal = null,
+    rename_ops: RenameOps = .{},
+    inject_fallback_path: bool = true,
+};
+
+pub const RemoveOptions = struct {
+    prefix_dir: ?[]const u8 = null,
+    state_root: []const u8,
+    total_budget_ms: u64 = default_total_budget_ms,
+    abort: ?*const abort_util.AbortSignal = null,
+    rename_ops: RenameOps = .{},
+};
+
+pub const RemoveOutcome = struct {
+    removed_prefix: bool = false,
+    removed_fallback: bool = false,
+    prefix_read_only: bool = false,
 };
 
 pub const Sources = struct {
@@ -707,12 +802,48 @@ fn installImpl(
 
     if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
 
+    return extractAndPublishVerified(
+        allocator,
+        arena,
+        io,
+        &lock,
+        staging_dir,
+        payload_dir,
+        archive_dest,
+        validated.format,
+        opts.pin,
+        opts.abort,
+        deadline_ms,
+        opts.rename_ops,
+        opts.inject_fallback_path,
+        dl.used_fallback,
+        dl.hops,
+    );
+}
+
+fn extractAndPublishVerified(
+    allocator: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    lock: *const TargetLock,
+    staging_dir: []const u8,
+    payload_dir: []const u8,
+    archive_path: []const u8,
+    format: unit_archive.Format,
+    pin: Pin,
+    abort: ?*const abort_util.AbortSignal,
+    deadline_ms: i64,
+    rename_ops: RenameOps,
+    inject_fallback_path: bool,
+    used_fallback: bool,
+    hops: u8,
+) Error!Outcome {
     var extract_report: unit_archive.Report = .{};
     const root_name = unit_archive.extract(
         arena,
         io,
-        archive_dest,
-        validated.format,
+        archive_path,
+        format,
         payload_dir,
         null,
         .{
@@ -727,11 +858,43 @@ fn installImpl(
 
     const extracted_dir = try std.fs.path.join(arena, &.{ payload_dir, root_name, "libexec", "metacodes" });
     const extracted_bin = try std.fs.path.join(arena, &.{ extracted_dir, kernel_binary_name });
+    return publishVerifiedFromFiles(
+        allocator,
+        arena,
+        io,
+        lock,
+        staging_dir,
+        extracted_bin,
+        pin,
+        abort,
+        deadline_ms,
+        rename_ops,
+        inject_fallback_path,
+        used_fallback,
+        hops,
+    );
+}
+
+fn publishVerifiedFromFiles(
+    allocator: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    lock: *const TargetLock,
+    staging_dir: []const u8,
+    extracted_bin: []const u8,
+    pin: Pin,
+    abort: ?*const abort_util.AbortSignal,
+    deadline_ms: i64,
+    rename_ops: RenameOps,
+    inject_fallback_path: bool,
+    used_fallback: bool,
+    hops: u8,
+) Error!Outcome {
     const extracted_prov = try std.fmt.allocPrint(arena, "{s}.provenance.json", .{extracted_bin});
     const extracted_receipt = try std.fmt.allocPrint(arena, "{s}.build-receipt.json", .{extracted_bin});
 
-    const binary_size = try verifyRegularAndDigest(io, extracted_bin, opts.pin.binary_sha256, opts.pin.binary_bytes);
-    verifySidecars(arena, extracted_bin, opts.pin.binary_sha256, binary_size) catch return error.ProvenanceInvalid;
+    const binary_size = try verifyRegularAndDigest(io, extracted_bin, pin.binary_sha256, pin.binary_bytes);
+    verifySidecars(arena, extracted_bin, pin.binary_sha256, binary_size) catch return error.ProvenanceInvalid;
     setExecutableIfPosix(arena, extracted_bin);
 
     if (lock.location == .prefix) {
@@ -743,20 +906,20 @@ fn installImpl(
             extracted_bin,
             extracted_prov,
             extracted_receipt,
-            opts.abort,
+            abort,
             deadline_ms,
-            opts.rename_ops,
+            rename_ops,
         );
         cleanupLeftoversLocked(arena, io, lock.root_dir, null, false);
         return .{
             .path = try allocator.dupeZ(u8, final_bin),
             .location = .prefix,
             .status = .installed,
-            .used_fallback_source = dl.used_fallback,
-            .hops = dl.hops,
+            .used_fallback_source = used_fallback,
+            .hops = hops,
         };
     } else {
-        const gen = generationName(opts.pin.binary_sha256);
+        const gen = generationName(pin.binary_sha256);
         const final_bin = try publishFallbackGeneration(
             arena,
             io,
@@ -766,12 +929,12 @@ fn installImpl(
             extracted_bin,
             extracted_prov,
             extracted_receipt,
-            opts.pin.binary_sha256,
-            opts.abort,
+            pin.binary_sha256,
+            abort,
             deadline_ms,
-            opts.rename_ops,
+            rename_ops,
         );
-        if (opts.inject_fallback_path) {
+        if (inject_fallback_path) {
             try toolchain.setLeanKernelFallbackPath(final_bin);
         }
         cleanupLeftoversLocked(arena, io, lock.root_dir, &gen, true);
@@ -780,10 +943,525 @@ fn installImpl(
             .location = .state_fallback,
             .status = .installed,
             .generation = gen,
-            .used_fallback_source = dl.used_fallback,
-            .hops = dl.hops,
+            .used_fallback_source = used_fallback,
+            .hops = hops,
         };
     }
+}
+
+pub fn installFromLocal(allocator: std.mem.Allocator, io: std.Io, opts: LocalOptions) Error!Outcome {
+    if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
+    if (opts.state_root.len == 0 or opts.from_path.len == 0) return error.InvalidArchivePin;
+    if (!isLowerHex64(&opts.pin.binary_sha256)) return error.InvalidArchivePin;
+    if (opts.pin.binary_bytes) |bytes| if (bytes == 0) return error.InvalidArchivePin;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const deadline_ms = time.nowMs() + @as(i64, @intCast(@min(opts.total_budget_ms, @as(u64, std.math.maxInt(i64)))));
+    const from_z = try arena.dupeZ(u8, opts.from_path);
+    const from_stat = pfs.statNoFollow(from_z.ptr) catch |err| switch (err) {
+        error.NotFound => return error.SourceNotFound,
+        error.Unavailable => return error.ReadError,
+    };
+    if (from_stat.kind == .symlink) return error.SymlinkRefused;
+
+    if (from_stat.kind == .directory) {
+        const nested = try std.fs.path.join(arena, &.{ opts.from_path, "libexec", "metacodes", kernel_binary_name });
+        const direct = try std.fs.path.join(arena, &.{ opts.from_path, kernel_binary_name });
+        const nested_z = try arena.dupeZ(u8, nested);
+        const src_bin = if (pfs.statNoFollow(nested_z.ptr)) |_|
+            nested
+        else |_|
+            direct;
+        const src_prov = try std.fmt.allocPrint(arena, "{s}.provenance.json", .{src_bin});
+        const src_receipt = try std.fmt.allocPrint(arena, "{s}.build-receipt.json", .{src_bin});
+
+        const src_size = try verifyRegularAndDigest(io, src_bin, opts.pin.binary_sha256, opts.pin.binary_bytes);
+        verifySidecars(arena, src_bin, opts.pin.binary_sha256, src_size) catch return error.ProvenanceInvalid;
+
+        const target_opts: Options = .{
+            .prefix_dir = opts.prefix_dir,
+            .state_root = opts.state_root,
+            .pin = opts.pin,
+            .total_budget_ms = opts.total_budget_ms,
+            .abort = opts.abort,
+            .rename_ops = opts.rename_ops,
+            .inject_fallback_path = opts.inject_fallback_path,
+        };
+        var lock = try acquireTargetLock(arena, target_opts, deadline_ms);
+        defer lock.close();
+        cleanupLeftoversLocked(arena, io, lock.root_dir, null, false);
+
+        const staging_dir = try std.fs.path.join(arena, &.{ lock.root_dir, staging_dir_name });
+        const payload_dir = try std.fs.path.join(arena, &.{ staging_dir, "payload" });
+        defer std.Io.Dir.cwd().deleteTree(io, staging_dir) catch {};
+        std.Io.Dir.cwd().createDirPath(io, payload_dir) catch return error.MkdirFailed;
+
+        const staged_bin = try std.fs.path.join(arena, &.{ payload_dir, kernel_binary_name });
+        const staged_prov = try std.fmt.allocPrint(arena, "{s}.provenance.json", .{staged_bin});
+        const staged_receipt = try std.fmt.allocPrint(arena, "{s}.build-receipt.json", .{staged_bin});
+
+        const cwd = std.Io.Dir.cwd();
+        cwd.copyFile(src_bin, cwd, staged_bin, io, .{}) catch return error.WriteFailed;
+        cwd.copyFile(src_prov, cwd, staged_prov, io, .{}) catch return error.ProvenanceInvalid;
+        cwd.copyFile(src_receipt, cwd, staged_receipt, io, .{}) catch return error.ProvenanceInvalid;
+
+        return publishVerifiedFromFiles(
+            allocator,
+            arena,
+            io,
+            &lock,
+            staging_dir,
+            staged_bin,
+            opts.pin,
+            opts.abort,
+            deadline_ms,
+            opts.rename_ops,
+            opts.inject_fallback_path,
+            false,
+            0,
+        );
+    }
+
+    if (from_stat.kind != .regular) return error.UnsupportedArchiveFormat;
+    const format = unit_archive.Format.of(opts.from_path) orelse return error.UnsupportedArchiveFormat;
+    if (opts.pin.archive == null and opts.pin.alt_archive == null) return error.ArchivePinMissing;
+    const matched = matchingArchivePin(opts.pin, format) orelse return error.ArchivePinFormatMismatch;
+    if (!isLowerHex64(&matched.sha256) or matched.bytes == 0) return error.InvalidArchivePin;
+    _ = try validateArchiveName(matched.name);
+
+    const archive_stat = std.Io.Dir.cwd().statFile(io, opts.from_path, .{}) catch return error.ReadError;
+    if (archive_stat.size != matched.bytes) return error.ArchiveSizeMismatch;
+    const archive_digest = file_digest.fileSha256(io, opts.from_path) catch return error.ReadError;
+    if (!std.mem.eql(u8, &archive_digest, &matched.sha256)) return error.DigestMismatch;
+
+    const target_opts: Options = .{
+        .prefix_dir = opts.prefix_dir,
+        .state_root = opts.state_root,
+        .pin = opts.pin,
+        .total_budget_ms = opts.total_budget_ms,
+        .abort = opts.abort,
+        .rename_ops = opts.rename_ops,
+        .inject_fallback_path = opts.inject_fallback_path,
+    };
+    var lock = try acquireTargetLock(arena, target_opts, deadline_ms);
+    defer lock.close();
+    cleanupLeftoversLocked(arena, io, lock.root_dir, null, false);
+
+    const staging_dir = try std.fs.path.join(arena, &.{ lock.root_dir, staging_dir_name });
+    const payload_dir = try std.fs.path.join(arena, &.{ staging_dir, "payload" });
+    defer std.Io.Dir.cwd().deleteTree(io, staging_dir) catch {};
+    std.Io.Dir.cwd().createDirPath(io, payload_dir) catch return error.MkdirFailed;
+
+    return extractAndPublishVerified(
+        allocator,
+        arena,
+        io,
+        &lock,
+        staging_dir,
+        payload_dir,
+        opts.from_path,
+        format,
+        opts.pin,
+        opts.abort,
+        deadline_ms,
+        opts.rename_ops,
+        opts.inject_fallback_path,
+        false,
+        0,
+    );
+}
+
+fn readSmallFilePfs(arena: std.mem.Allocator, path: []const u8, max_bytes: usize) ?[]u8 {
+    const path_z = arena.dupeZ(u8, path) catch return null;
+    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(c_uint, 0));
+    if (fd < 0) return null;
+    defer _ = pfs.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [256]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, &buf);
+        if (n < 0) return null;
+        if (n == 0) break;
+        const count: usize = @intCast(n);
+        if (out.items.len + count > max_bytes) return null;
+        out.appendSlice(arena, buf[0..count]) catch return null;
+    }
+    return out.items;
+}
+
+pub fn probeFallback(arena: std.mem.Allocator, state_root: []const u8) FallbackProbe {
+    if (state_root.len == 0) return .absent;
+    const root_dir = fallbackRoot(arena, state_root) catch return .absent;
+    const current_path = std.fs.path.join(arena, &.{ root_dir, current_pointer_name }) catch return .absent;
+    const current_z = arena.dupeZ(u8, current_path) catch return .absent;
+    const current_stat = pfs.statNoFollow(current_z.ptr) catch |err| switch (err) {
+        error.NotFound => return .absent,
+        error.Unavailable => return .corrupt,
+    };
+    if (current_stat.kind != .regular) return .corrupt;
+    const raw = readSmallFilePfs(arena, current_path, max_current_file_bytes) orelse return .corrupt;
+    const gen_name = std.mem.trim(u8, raw, " \t\r\n");
+    if (!isValidGenName(gen_name)) return .corrupt;
+    const bin_path = std.fs.path.join(arena, &.{ root_dir, gen_name, kernel_binary_name }) catch return .corrupt;
+    const bin_z = arena.dupeZ(u8, bin_path) catch return .corrupt;
+    _ = pfs.statNoFollow(bin_z.ptr) catch return .corrupt;
+    return .{ .found = .{
+        .path = bin_path,
+        .generation = gen_name[0..20].*,
+    } };
+}
+
+fn isDirDownloading(arena: std.mem.Allocator, root_dir: []const u8) bool {
+    const lock_path = std.fs.path.join(arena, &.{ root_dir, lock_file_name }) catch return false;
+    const lock_z = arena.dupeZ(u8, lock_path) catch return false;
+    const fd = pfs.open(lock_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(c_uint, 0));
+    if (fd < 0) return false;
+    defer _ = pfs.close(fd);
+    pfs.tryLockExclusive(fd) catch |err| switch (err) {
+        error.WouldBlock => {
+            const staging_path = std.fs.path.join(arena, &.{ root_dir, staging_dir_name }) catch return false;
+            const downloads_path = std.fs.path.join(arena, &.{ root_dir, downloads_dir_name }) catch return false;
+            const staging_z = arena.dupeZ(u8, staging_path) catch return false;
+            const downloads_z = arena.dupeZ(u8, downloads_path) catch return false;
+            return pfs.exists(staging_z.ptr) or pfs.exists(downloads_z.ptr);
+        },
+        error.LockFailed => return false,
+    };
+    return false;
+}
+
+pub fn isDownloading(arena: std.mem.Allocator, prefix_dir: ?[]const u8, state_root: []const u8) bool {
+    if (prefix_dir) |prefix| if (prefix.len > 0) {
+        if (prefixLibexecDir(arena, prefix)) |root_dir| {
+            if (isDirDownloading(arena, root_dir)) return true;
+        } else |_| {}
+    };
+    if (state_root.len > 0) {
+        if (fallbackRoot(arena, state_root)) |root_dir| {
+            if (isDirDownloading(arena, root_dir)) return true;
+        } else |_| {}
+    }
+    return false;
+}
+
+pub fn inspectStatus(allocator: std.mem.Allocator, io: std.Io, opts: StatusOptions) error{OutOfMemory}!Status {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const legacy_env = paths.legacyKernelEnvSet();
+    const env_present = paths.envIsSet("METACODES_LEAN_KERNEL_PATH") or paths.envIsPresent("METACODES_LEAN_KERNEL_SHA256");
+    if (env_present) {
+        switch (formal_runtime.loadConfigFromEnv()) {
+            .configured => |cfg| {
+                const env_path = try allocator.dupe(u8, cfg.checker_path);
+                errdefer allocator.free(env_path);
+                const actual = verifyRegularAndDigest(io, cfg.checker_path, cfg.expected_sha256, opts.expected_bytes) catch |err| {
+                    const actual_sha = hashRegularNoFollow(io, cfg.checker_path);
+                    return .{
+                        .kind = .env_override,
+                        .path = env_path,
+                        .source = "env",
+                        .expected_sha256 = cfg.expected_sha256,
+                        .actual_sha256 = actual_sha,
+                        .provenance_valid = if (err == error.BinaryMissingInArchive) null else false,
+                        .legacy_env = legacy_env,
+                        .env_invalid = false,
+                        .has_archive_pin = opts.has_archive_pin,
+                    };
+                };
+                const prov_ok = blk: {
+                    verifySidecars(arena, cfg.checker_path, cfg.expected_sha256, actual) catch break :blk false;
+                    break :blk true;
+                };
+                return .{
+                    .kind = if (prov_ok) .installed_ok else .env_override,
+                    .path = env_path,
+                    .source = "env",
+                    .expected_sha256 = cfg.expected_sha256,
+                    .actual_sha256 = cfg.expected_sha256,
+                    .provenance_valid = prov_ok,
+                    .legacy_env = legacy_env,
+                    .has_archive_pin = opts.has_archive_pin,
+                };
+            },
+            else => return .{
+                .kind = .env_override,
+                .source = "env",
+                .expected_sha256 = opts.expected_sha256,
+                .legacy_env = legacy_env,
+                .env_invalid = true,
+                .has_archive_pin = opts.has_archive_pin,
+            },
+        }
+    }
+
+    if (opts.prefix_dir) |prefix_dir| if (prefix_dir.len > 0) {
+        const prefix_root = try prefixLibexecDir(arena, prefix_dir);
+        const bin_path = try std.fs.path.join(arena, &.{ prefix_root, kernel_binary_name });
+        const bin_z = try arena.dupeZ(u8, bin_path);
+        if (pfs.statNoFollow(bin_z.ptr)) |st| {
+            return inspectFileStatus(allocator, arena, io, bin_path, .prefix, null, st.kind, opts, legacy_env);
+        } else |_| {}
+    };
+
+    switch (probeFallback(arena, opts.state_root)) {
+        .absent => {},
+        .corrupt => return .{
+            .kind = .corrupt,
+            .location = .state_fallback,
+            .source = "state_fallback",
+            .expected_sha256 = opts.expected_sha256,
+            .provenance_valid = false,
+            .legacy_env = legacy_env,
+            .has_archive_pin = opts.has_archive_pin,
+        },
+        .found => |found| {
+            const bin_z = try arena.dupeZ(u8, found.path);
+            const st = pfs.statNoFollow(bin_z.ptr) catch return .{
+                .kind = .corrupt,
+                .location = .state_fallback,
+                .path = try allocator.dupe(u8, found.path),
+                .source = "state_fallback",
+                .expected_sha256 = opts.expected_sha256,
+                .provenance_valid = false,
+                .generation = found.generation,
+                .legacy_env = legacy_env,
+                .has_archive_pin = opts.has_archive_pin,
+            };
+            const gen_dir = try std.fs.path.join(arena, &.{ try fallbackRoot(arena, opts.state_root), &found.generation });
+            var status = try inspectFileStatus(allocator, arena, io, found.path, .state_fallback, found.generation, st.kind, opts, legacy_env);
+            if (status.kind == .installed_ok) {
+                const owner = readOwnerSha256(io, gen_dir, arena) orelse {
+                    status.kind = .corrupt;
+                    status.provenance_valid = false;
+                    return status;
+                };
+                if (opts.expected_sha256) |want| {
+                    if (!std.mem.eql(u8, &owner, &want)) {
+                        status.kind = .digest_mismatch;
+                    }
+                }
+            }
+            return status;
+        },
+    }
+
+    return .{
+        .kind = .not_installed,
+        .expected_sha256 = opts.expected_sha256,
+        .legacy_env = legacy_env,
+        .has_archive_pin = opts.has_archive_pin,
+    };
+}
+
+fn hashRegularNoFollow(io: std.Io, path: []const u8) ?[64]u8 {
+    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const st = pfs.statNoFollow(buf[0..path.len :0]) catch return null;
+    if (st.kind != .regular) return null;
+    return file_digest.fileSha256(io, path) catch null;
+}
+
+fn inspectFileStatus(
+    allocator: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    bin_path: []const u8,
+    location: InstallLocation,
+    generation: ?[20]u8,
+    kind: pfs.PathStat.Kind,
+    opts: StatusOptions,
+    legacy_env: ?[]const u8,
+) error{OutOfMemory}!Status {
+    const owned_path = try allocator.dupe(u8, bin_path);
+    errdefer allocator.free(owned_path);
+    const source: []const u8 = if (location == .prefix) "prefix" else "state_fallback";
+    if (kind != .regular) {
+        return .{
+            .kind = .corrupt,
+            .location = location,
+            .path = owned_path,
+            .source = source,
+            .expected_sha256 = opts.expected_sha256,
+            .provenance_valid = false,
+            .generation = generation,
+            .legacy_env = legacy_env,
+            .has_archive_pin = opts.has_archive_pin,
+        };
+    }
+    const stat = std.Io.Dir.cwd().statFile(io, bin_path, .{}) catch return .{
+        .kind = .corrupt,
+        .location = location,
+        .path = owned_path,
+        .source = source,
+        .expected_sha256 = opts.expected_sha256,
+        .provenance_valid = false,
+        .generation = generation,
+        .legacy_env = legacy_env,
+        .has_archive_pin = opts.has_archive_pin,
+    };
+    const actual_sha = file_digest.fileSha256(io, bin_path) catch return .{
+        .kind = .corrupt,
+        .location = location,
+        .path = owned_path,
+        .source = source,
+        .expected_sha256 = opts.expected_sha256,
+        .provenance_valid = false,
+        .generation = generation,
+        .legacy_env = legacy_env,
+        .has_archive_pin = opts.has_archive_pin,
+    };
+    const prov_ok = blk: {
+        verifySidecars(arena, bin_path, actual_sha, stat.size) catch break :blk false;
+        break :blk true;
+    };
+    const expected_ok = if (opts.expected_sha256) |want| std.mem.eql(u8, &actual_sha, &want) else true;
+    const status_kind: StatusKind = if (!prov_ok)
+        .corrupt
+    else if (!expected_ok)
+        .digest_mismatch
+    else
+        .installed_ok;
+    return .{
+        .kind = status_kind,
+        .location = location,
+        .path = owned_path,
+        .source = source,
+        .expected_sha256 = opts.expected_sha256,
+        .actual_sha256 = actual_sha,
+        .provenance_valid = prov_ok,
+        .generation = generation,
+        .legacy_env = legacy_env,
+        .has_archive_pin = opts.has_archive_pin,
+    };
+}
+
+pub fn remove(allocator: std.mem.Allocator, io: std.Io, opts: RemoveOptions) Error!RemoveOutcome {
+    if (opts.abort) |sig| if (sig.isAborted()) return error.Aborted;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const deadline_ms = time.nowMs() + @as(i64, @intCast(@min(opts.total_budget_ms, @as(u64, std.math.maxInt(i64)))));
+    var outcome: RemoveOutcome = .{};
+
+    if (opts.prefix_dir) |prefix_dir| if (prefix_dir.len > 0) {
+        const prefix_root = try prefixLibexecDir(arena, prefix_dir);
+        const prefix_z = try arena.dupeZ(u8, prefix_root);
+        if (pfs.exists(prefix_z.ptr)) {
+            const fd = tryAcquireLock(arena, prefix_root, 0o755, opts.abort, deadline_ms) catch |err| switch (err) {
+                error.ReadOnly => null,
+                error.MkdirFailed => return error.MkdirFailed,
+                error.LockFailed => return error.LockFailed,
+                error.Timeout => return error.Timeout,
+                error.Aborted => return error.Aborted,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            if (fd) |lock_fd| {
+                defer _ = pfs.close(lock_fd);
+                outcome.removed_prefix = removePrefixLeanFiles(arena, io, prefix_root);
+                cleanupLeftoversLocked(arena, io, prefix_root, null, false);
+            } else {
+                outcome.prefix_read_only = true;
+            }
+        }
+    };
+
+    if (opts.state_root.len > 0) {
+        const fb_root = try fallbackRoot(arena, opts.state_root);
+        const fb_z = try arena.dupeZ(u8, fb_root);
+        if (pfs.exists(fb_z.ptr)) {
+            const lock_fd = tryAcquireLock(arena, fb_root, 0o700, opts.abort, deadline_ms) catch |err| switch (err) {
+                error.ReadOnly, error.MkdirFailed => return error.MkdirFailed,
+                error.LockFailed => return error.LockFailed,
+                error.Timeout => return error.Timeout,
+                error.Aborted => return error.Aborted,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            {
+                defer _ = pfs.close(lock_fd);
+                outcome.removed_fallback = removeFallbackContents(arena, io, fb_root, opts.abort, deadline_ms, opts.rename_ops);
+            }
+            const lock_file = try std.fs.path.join(arena, &.{ fb_root, lock_file_name });
+            std.Io.Dir.cwd().deleteFile(io, lock_file) catch {};
+            const fb_rmdir_z = try arena.dupeZ(u8, fb_root);
+            _ = pfs.rmdir(fb_rmdir_z.ptr);
+        }
+    }
+
+    toolchain.setLeanKernelFallbackPath(null) catch {};
+    return outcome;
+}
+
+fn removePrefixLeanFiles(arena: std.mem.Allocator, io: std.Io, prefix_root: []const u8) bool {
+    var removed = false;
+    const names = [_][]const u8{
+        kernel_binary_name,
+        kernel_binary_name ++ ".provenance.json",
+        kernel_binary_name ++ ".build-receipt.json",
+    };
+    for (names) |name| {
+        const path = std.fs.path.join(arena, &.{ prefix_root, name }) catch continue;
+        const path_z = arena.dupeZ(u8, path) catch continue;
+        if (pfs.statNoFollow(path_z.ptr)) |_| {
+            std.Io.Dir.cwd().deleteFile(io, path) catch continue;
+            removed = true;
+        } else |_| {}
+    }
+    return removed;
+}
+
+fn removeFallbackContents(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    fb_root: []const u8,
+    abort: ?*const abort_util.AbortSignal,
+    deadline_ms: i64,
+    rename_ops: RenameOps,
+) bool {
+    var removed = false;
+    const current_path = std.fs.path.join(arena, &.{ fb_root, current_pointer_name }) catch return false;
+    const current_z = arena.dupeZ(u8, current_path) catch return false;
+    if (pfs.statNoFollow(current_z.ptr)) |_| {
+        std.Io.Dir.cwd().deleteFile(io, current_path) catch {};
+        removed = true;
+    } else |_| {}
+
+    var dir = std.Io.Dir.cwd().openDir(io, fb_root, .{ .iterate = true }) catch return removed;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        const name = entry.name;
+        if (std.mem.eql(u8, name, lock_file_name)) continue;
+        if (std.mem.eql(u8, name, downloads_dir_name) or
+            std.mem.eql(u8, name, staging_dir_name) or
+            std.mem.startsWith(u8, name, retired_prefix))
+        {
+            dir.deleteTree(io, name) catch {};
+            continue;
+        }
+        if (std.mem.startsWith(u8, name, tmp_prefix)) {
+            if (entry.kind == .directory) {
+                dir.deleteTree(io, name) catch {};
+            } else {
+                dir.deleteFile(io, name) catch {};
+            }
+            continue;
+        }
+        if (entry.kind == .directory and isValidGenName(name)) {
+            const full_path = std.fs.path.join(arena, &.{ fb_root, name }) catch continue;
+            if (readOwnerSha256(io, full_path, arena) == null) continue;
+            retirePath(arena, io, fb_root, full_path, abort, deadline_ms, rename_ops);
+            removed = true;
+        }
+    }
+    return removed;
 }
 
 const DownloadOutcome = struct {
@@ -922,6 +1600,13 @@ fn mapCurlError(err: anyerror) Error {
 }
 
 fn verifyRegularAndDigest(io: std.Io, path: []const u8, expected_sha256: [64]u8, expected_bytes: ?u64) Error!u64 {
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len >= path_buf.len) return error.BinaryMissingInArchive;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const st = pfs.statNoFollow(path_buf[0..path.len :0]) catch return error.BinaryMissingInArchive;
+    if (st.kind == .symlink) return error.SymlinkRefused;
+    if (st.kind != .regular) return error.BinaryMissingInArchive;
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return error.BinaryMissingInArchive;
     if (stat.kind != .file) return error.BinaryMissingInArchive;
     if (expected_bytes) |want| if (stat.size != want) return error.BinarySizeMismatch;
@@ -2709,4 +3394,296 @@ test "prefix libexec is created with 0o755 while state fallback stays 0o700" {
     const fb_root = try fallbackRoot(arena, state);
     const fb_mode = (try std.Io.Dir.cwd().statFile(testing.io, fb_root, .{})).permissions.toMode() & 0o777;
     try testing.expectEqual(@as(@TypeOf(fb_mode), 0o700), fb_mode);
+}
+
+test "installFromLocal accepts unpacked directory and tar.gz archive matching pin" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    const binary_data = "local-install-lean-kernel-bytes";
+    const bundle = try buildTestBundle(arena, "0.19.0", binary_data, true, null);
+
+    const archive_path = try std.fs.path.join(arena, &.{ root, bundle.archive_name });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = archive_path, .data = bundle.archive_bytes });
+
+    const prefix_archive = try std.fs.path.join(arena, &.{ root, "prefix-archive" });
+    const state_archive = try std.fs.path.join(arena, &.{ root, "state-archive" });
+    var out_archive = try installFromLocal(testing.allocator, testing.io, .{
+        .prefix_dir = prefix_archive,
+        .state_root = state_archive,
+        .from_path = archive_path,
+        .pin = bundle.pin,
+        .inject_fallback_path = false,
+    });
+    defer out_archive.deinit(testing.allocator);
+    try testing.expectEqual(InstallLocation.prefix, out_archive.location);
+    try testing.expectEqual(OutcomeStatus.installed, out_archive.status);
+
+    var status_ok = try inspectStatus(testing.allocator, testing.io, .{
+        .prefix_dir = prefix_archive,
+        .state_root = state_archive,
+        .expected_sha256 = bundle.pin.binary_sha256,
+        .expected_bytes = binary_data.len,
+        .has_archive_pin = true,
+    });
+    defer status_ok.deinit(testing.allocator);
+    try testing.expectEqual(StatusKind.installed_ok, status_ok.kind);
+    try testing.expectEqualStrings("prefix", status_ok.source.?);
+
+    const unpacked_dir = try std.fs.path.join(arena, &.{ root, "unpacked" });
+    const unpacked_mc = try std.fs.path.join(arena, &.{ unpacked_dir, "libexec", "metacodes" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, unpacked_mc);
+    const bin_file = try std.fs.path.join(arena, &.{ unpacked_mc, kernel_binary_name });
+    const manifest = try kernel_fixtures.leanKernelManifest(arena, &bundle.pin.binary_sha256, binary_data.len);
+    const receipt = try kernel_fixtures.leanKernelBuildReceipt(arena, manifest, &bundle.pin.binary_sha256);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = bin_file, .data = binary_data });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}.provenance.json", .{bin_file}), .data = manifest });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}.build-receipt.json", .{bin_file}), .data = receipt });
+
+    const prefix_dir = try std.fs.path.join(arena, &.{ root, "prefix-dir" });
+    const state_dir = try std.fs.path.join(arena, &.{ root, "state-dir" });
+    const dir_only_pin: Pin = .{
+        .version = "0.19.0",
+        .binary_sha256 = bundle.pin.binary_sha256,
+        .binary_bytes = binary_data.len,
+        .archive = null,
+    };
+    var out_dir = try installFromLocal(testing.allocator, testing.io, .{
+        .prefix_dir = prefix_dir,
+        .state_root = state_dir,
+        .from_path = unpacked_dir,
+        .pin = dir_only_pin,
+        .inject_fallback_path = false,
+    });
+    defer out_dir.deinit(testing.allocator);
+    try testing.expectEqual(InstallLocation.prefix, out_dir.location);
+    try testing.expectEqual(OutcomeStatus.installed, out_dir.status);
+}
+
+test "installFromLocal rejects tampered archive, format mismatch, missing pin, and path traversal" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    const binary_data = "local-tamper-test-bytes";
+    const bundle = try buildTestBundle(arena, "0.19.0", binary_data, true, null);
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+
+    var tampered = try arena.dupe(u8, bundle.archive_bytes);
+    tampered[tampered.len - 1] ^= 0xff;
+    const tampered_path = try std.fs.path.join(arena, &.{ root, "tampered.tar.gz" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = tampered_path, .data = tampered });
+    try testing.expectError(error.DigestMismatch, installFromLocal(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .from_path = tampered_path,
+        .pin = bundle.pin,
+        .inject_fallback_path = false,
+    }));
+
+    const valid_path = try std.fs.path.join(arena, &.{ root, "valid.tar.gz" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = valid_path, .data = bundle.archive_bytes });
+
+    try testing.expectError(error.ArchivePinMissing, installFromLocal(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .from_path = valid_path,
+        .pin = .{ .version = "0.19.0", .binary_sha256 = bundle.pin.binary_sha256, .archive = null },
+        .inject_fallback_path = false,
+    }));
+
+    const xz_only_pin: Pin = .{
+        .version = "0.19.0",
+        .binary_sha256 = bundle.pin.binary_sha256,
+        .archive = .{
+            .name = "metacodes-lean-kernel-0.19.0-test.tar.xz",
+            .sha256 = bundle.pin.archive.?.sha256,
+            .bytes = bundle.pin.archive.?.bytes,
+        },
+    };
+    try testing.expectError(error.ArchivePinFormatMismatch, installFromLocal(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .from_path = valid_path,
+        .pin = xz_only_pin,
+        .inject_fallback_path = false,
+    }));
+
+    const traversal_bytes = try archive_fixture.tarGz(arena, &.{
+        .{ .name = "r/../escape", .data = "bad" },
+    });
+    const traversal_path = try std.fs.path.join(arena, &.{ root, "traversal.tar.gz" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = traversal_path, .data = traversal_bytes });
+    const traversal_pin: Pin = .{
+        .version = "0.19.0",
+        .binary_sha256 = bundle.pin.binary_sha256,
+        .archive = .{
+            .name = "traversal.tar.gz",
+            .sha256 = sha256Hex(traversal_bytes),
+            .bytes = traversal_bytes.len,
+        },
+    };
+    try testing.expectError(error.ArchiveExtractFailed, installFromLocal(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .from_path = traversal_path,
+        .pin = traversal_pin,
+        .inject_fallback_path = false,
+    }));
+
+    const alt_pin: Pin = .{
+        .version = "0.19.0",
+        .binary_sha256 = bundle.pin.binary_sha256,
+        .binary_bytes = binary_data.len,
+        .archive = .{
+            .name = "metacodes-lean-kernel-0.19.0-test.tar.xz",
+            .sha256 = ("b" ** 64).*,
+            .bytes = 123,
+        },
+        .alt_archive = bundle.pin.archive,
+    };
+    var out_alt = try installFromLocal(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .from_path = valid_path,
+        .pin = alt_pin,
+        .inject_fallback_path = false,
+    });
+    defer out_alt.deinit(testing.allocator);
+    try testing.expectEqual(OutcomeStatus.installed, out_alt.status);
+}
+
+test "remove deletes prefix and fallback Lean files while preserving project-rules" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    const binary_data = "remove-test-lean-kernel";
+    const bundle = try buildTestBundle(arena, "0.19.0", binary_data, true, null);
+    const archive_path = try std.fs.path.join(arena, &.{ root, bundle.archive_name });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = archive_path, .data = bundle.archive_bytes });
+
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const project_rules_dir = try std.fs.path.join(arena, &.{ state, "project-rules" });
+    const active_rule = try std.fs.path.join(arena, &.{ project_rules_dir, "active.json" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, project_rules_dir);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = active_rule, .data = "{\"keep\":true}" });
+
+    var out_prefix = try installFromLocal(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .from_path = archive_path,
+        .pin = bundle.pin,
+        .inject_fallback_path = false,
+    });
+    defer out_prefix.deinit(testing.allocator);
+
+    var out_fb = try installFromLocal(testing.allocator, testing.io, .{
+        .prefix_dir = null,
+        .state_root = state,
+        .from_path = archive_path,
+        .pin = bundle.pin,
+        .inject_fallback_path = false,
+    });
+    defer out_fb.deinit(testing.allocator);
+
+    const removed = try remove(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+    });
+    try testing.expect(removed.removed_prefix);
+    try testing.expect(removed.removed_fallback);
+
+    var after = try inspectStatus(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .expected_sha256 = bundle.pin.binary_sha256,
+        .has_archive_pin = true,
+    });
+    defer after.deinit(testing.allocator);
+    try testing.expectEqual(StatusKind.not_installed, after.kind);
+
+    const kept = try std.Io.Dir.cwd().readFileAlloc(testing.io, active_rule, arena, .limited(1024));
+    try testing.expectEqualStrings("{\"keep\":true}", kept);
+}
+
+test "inspectStatus reports not_installed, installed_ok, corrupt, and digest_mismatch" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+
+    const binary_data = "status-test-lean-kernel";
+    const bundle = try buildTestBundle(arena, "0.19.0", binary_data, true, null);
+    const archive_path = try std.fs.path.join(arena, &.{ root, bundle.archive_name });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = archive_path, .data = bundle.archive_bytes });
+
+    var absent = try inspectStatus(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .expected_sha256 = bundle.pin.binary_sha256,
+    });
+    defer absent.deinit(testing.allocator);
+    try testing.expectEqual(StatusKind.not_installed, absent.kind);
+
+    var installed = try installFromLocal(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .from_path = archive_path,
+        .pin = bundle.pin,
+        .inject_fallback_path = false,
+    });
+    defer installed.deinit(testing.allocator);
+
+    var ok = try inspectStatus(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .expected_sha256 = bundle.pin.binary_sha256,
+    });
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqual(StatusKind.installed_ok, ok.kind);
+
+    var wrong_pin = bundle.pin.binary_sha256;
+    wrong_pin[0] = if (wrong_pin[0] == '0') '1' else '0';
+    var mismatch = try inspectStatus(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .expected_sha256 = wrong_pin,
+    });
+    defer mismatch.deinit(testing.allocator);
+    try testing.expectEqual(StatusKind.digest_mismatch, mismatch.kind);
+
+    const prov_path = try std.fmt.allocPrint(arena, "{s}.provenance.json", .{installed.path});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = prov_path, .data = "not json" });
+    var corrupt = try inspectStatus(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .expected_sha256 = bundle.pin.binary_sha256,
+    });
+    defer corrupt.deinit(testing.allocator);
+    try testing.expectEqual(StatusKind.corrupt, corrupt.kind);
 }

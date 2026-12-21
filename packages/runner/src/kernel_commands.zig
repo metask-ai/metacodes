@@ -6,6 +6,7 @@ const state_env_mod = @import("app/state_env.zig");
 const kg_autostart = @import("metacodes-internal").kg.autostart;
 const sealed_cli = @import("sealed_cli.zig");
 const import_cli = @import("import_cli.zig");
+const lean_cli = @import("lean_cli.zig");
 const doctor = @import("metacodes-internal").core.doctor;
 const kgd_install = @import("metacodes-internal").kg.kgd.install;
 const kgd_runtime = @import("metacodes-internal").kg.kgd.runtime;
@@ -57,6 +58,7 @@ pub fn runOutcome(init: std.process.Init, allocator: std.mem.Allocator, director
         .import => .{ .exit = import_cli.run(&args, allocator, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name) },
         .kgd => .{ .exit = runKgd(&args, allocator) },
         .kg => .{ .exit = runKg(&args, allocator) },
+        .lean => .{ .exit = lean_cli.run(&args, allocator, init.io, state_dir, build_options.lean_kernel_expected_sha256) },
         .sealed => .{ .exit = sealed_cli.run(&args, allocator, init.io, state_dir) },
         .ledger => .{ .exit = runLedger(&args, allocator, state_dir) },
     };
@@ -289,17 +291,29 @@ fn runDoctor(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io:
             return 2;
         }
     }
+    const state_dir = hostRoot();
+    var lean_cfg_arena = std.heap.ArenaAllocator.init(allocator);
+    defer lean_cfg_arena.deinit();
+    var lean_auto_download: ?bool = null;
+    var lean_config_error: ?[]const u8 = null;
+    if (@import("metacodes-internal").formal.lean_config.resolve(lean_cfg_arena.allocator(), state_dir)) |resolved| {
+        lean_auto_download = resolved.auto_download;
+    } else |err| {
+        lean_config_error = @errorName(err);
+    }
     var report = doctor.run(allocator, .{
         .ripgrep_sha256 = build_options.ripgrep_expected_sha256,
         .tinykg_sha256 = build_options.tinykg_expected_sha256,
         .tinykgd_sha256 = build_options.tinykgd_expected_sha256,
         .formal_kernel_sha256 = build_options.lean_kernel_expected_sha256,
         .project_kernel_sha256 = build_options.lean_kernel_expected_sha256,
+        .state_root = state_dir,
+        .lean_auto_download = lean_auto_download,
+        .lean_config_error = lean_config_error,
     }) catch |err| {
         std.debug.print("error: doctor could not resolve the runtime binaries ({s})\n", .{@errorName(err)});
         return 1;
     };
-    const state_dir = hostRoot();
     report.state_root = if (@import("metacodes-internal").util.state_root.resolve()) |resolved|
         .{ .path = resolved.path, .source = resolved.source.label(), .err = null }
     else |err|

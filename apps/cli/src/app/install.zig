@@ -1735,6 +1735,7 @@ const DoctorJsonCheck = struct {
     match: ?bool = null,
     source: ?[]const u8 = null,
     provenance: ?bool = null,
+    state: ?[]const u8 = null,
 };
 
 const DoctorJsonStateRoot = struct {
@@ -1753,6 +1754,27 @@ fn isKernelDoctorCheck(name: []const u8) bool {
 }
 
 fn doctorJsonCheckFailed(check: DoctorJsonCheck) bool {
+    if (isKernelDoctorCheck(check.name)) {
+        if (check.state) |st| {
+            if (std.mem.eql(u8, st, "not_installed") or
+                std.mem.eql(u8, st, "disabled_by_config") or
+                std.mem.eql(u8, st, "downloading"))
+            {
+                return check.resolved_path != null or check.source != null;
+            }
+            if (std.mem.eql(u8, st, "corrupt") or
+                std.mem.eql(u8, st, "digest_mismatch") or
+                std.mem.eql(u8, st, "env_override"))
+            {
+                return true;
+            }
+            if (!std.mem.eql(u8, st, "installed_ok") and
+                !std.mem.eql(u8, st, "legacy_env_warning"))
+            {
+                return true;
+            }
+        }
+    }
     if (check.resolved_path == null) {
         if (check.source != null) return true;
         const optional = isKernelDoctorCheck(check.name) or std.mem.eql(u8, check.name, "tinykgd");
@@ -3907,6 +3929,31 @@ test "install judgeKernelOnlyDoctorJson accepts only kernel failures with health
         .{ rg_ok_json, tinykg_ok_json, missing_formal, missing_project, tinykgd_ok_json },
     );
     try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, missing_state_root_doc, "/opt/mc/state") == null);
+
+    const not_installed_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null,\"state\":\"not_installed\"}";
+    const not_installed_project = "{\"name\":\"project_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null,\"state\":\"not_installed\"}";
+    const not_installed_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, not_installed_formal, not_installed_project);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, not_installed_doc, "/opt/mc/state") == null);
+
+    const disabled_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null,\"state\":\"disabled_by_config\"}";
+    const disabled_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, disabled_formal, not_installed_project);
+    try testing.expect(judgeKernelOnlyDoctorJson(arena, 1, disabled_doc, "/opt/mc/state") == null);
+
+    const forged_not_installed = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":\"env\",\"provenance\":null,\"state\":\"not_installed\"}";
+    const forged_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, forged_not_installed, not_installed_project);
+    try testing.expectEqual(DoctorVerdict.kernel_warning, judgeKernelOnlyDoctorJson(arena, 1, forged_doc, "/opt/mc/state").?);
+
+    const env_fail_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":\"env\",\"provenance\":null,\"state\":\"env_override\"}";
+    const env_fail_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, env_fail_formal, not_installed_project);
+    try testing.expectEqual(DoctorVerdict.kernel_warning, judgeKernelOnlyDoctorJson(arena, 1, env_fail_doc, "/opt/mc/state").?);
+
+    const corrupt_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":\"/opt/mc/libexec/metacodes/metacodes-lean-kernel\",\"sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":true,\"source\":\"adjacent\",\"provenance\":false,\"state\":\"corrupt\"}";
+    const corrupt_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, corrupt_formal, not_installed_project);
+    try testing.expectEqual(DoctorVerdict.kernel_warning, judgeKernelOnlyDoctorJson(arena, 1, corrupt_doc, "/opt/mc/state").?);
+
+    const unknown_state_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":null,\"match\":null,\"source\":null,\"provenance\":null,\"state\":\"mystery\"}";
+    const unknown_state_doc = try doctorJsonFixture(arena, "/opt/mc/state", true, unknown_state_formal, not_installed_project);
+    try testing.expectEqual(DoctorVerdict.kernel_warning, judgeKernelOnlyDoctorJson(arena, 1, unknown_state_doc, "/opt/mc/state").?);
 }
 
 test "removeDropped renames a locked Windows executable aside and refuses non-executable or POSIX lock failures" {
