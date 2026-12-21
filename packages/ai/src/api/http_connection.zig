@@ -56,10 +56,125 @@
 
 const std = @import("std");
 const version = @import("metacodes-base").version;
+const util_time = @import("metacodes-base").util.time;
+const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const http_status = @import("http_status.zig");
 
 const Request = std.http.Client.Request;
 const Response = std.http.Client.Response;
+
+pub const OpenRequestError = std.http.Client.RequestError || error{Aborted};
+
+const ABORT_POLL_MS: i64 = 20;
+
+const OpenRace = union(enum) {
+    request: std.http.Client.RequestError!Request,
+    aborted: std.Io.Cancelable!void,
+};
+
+/// Open an HTTP request, racing `transport.request` against `abort` when an
+/// `AbortSignal` is supplied.
+///
+/// With `abort == null`, delegates directly to `transport.request` with zero
+/// extra overhead. With `abort != null`, a stalled DNS lookup (when
+/// `transport.io` wraps `platform.name_lookup.cancelable`) or other
+/// `std.Io`-cancelable request setup step is canceled promptly via
+/// `std.Io.Select`, returning `error.Aborted` only after the request task has
+/// fully unwound and any late `Request` has been closed and deinitialized.
+pub fn openRequest(
+    transport: *std.http.Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+    abort: ?*const AbortSignal,
+) OpenRequestError!Request {
+    const signal = abort orelse return transport.request(method, uri, options);
+    try signal.throwIfAborted();
+
+    var results: [2]OpenRace = undefined;
+    var race = std.Io.Select(OpenRace).init(transport.io, &results);
+    race.concurrent(.aborted, waitForAbort, .{ transport.io, signal }) catch {
+        return openRequestDirect(transport, method, uri, options, signal);
+    };
+    race.concurrent(.request, openRequestTask, .{ transport, method, uri, options }) catch {
+        race.cancelDiscard();
+        return openRequestDirect(transport, method, uri, options, signal);
+    };
+
+    const first = race.await() catch |err| {
+        drainOpenRace(&race);
+        if (signal.isAborted()) return error.Aborted;
+        return err;
+    };
+    switch (first) {
+        .aborted => |aborted_res| {
+            drainOpenRace(&race);
+            if (signal.isAborted()) return error.Aborted;
+            aborted_res catch |err| return err;
+            return error.Aborted;
+        },
+        .request => |req_res| {
+            race.cancelDiscard();
+            if (req_res) |req| {
+                if (signal.isAborted()) {
+                    closeDiscardedRequest(req);
+                    return error.Aborted;
+                }
+                return req;
+            } else |err| {
+                if (signal.isAborted()) return error.Aborted;
+                return err;
+            }
+        },
+    }
+}
+
+fn openRequestTask(
+    transport: *std.http.Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+) std.http.Client.RequestError!Request {
+    return transport.request(method, uri, options);
+}
+
+fn openRequestDirect(
+    transport: *std.http.Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+    signal: *const AbortSignal,
+) OpenRequestError!Request {
+    try signal.throwIfAborted();
+    const req = transport.request(method, uri, options) catch |err| {
+        if (signal.isAborted()) return error.Aborted;
+        return err;
+    };
+    if (signal.isAborted()) {
+        closeDiscardedRequest(req);
+        return error.Aborted;
+    }
+    return req;
+}
+
+fn waitForAbort(io: std.Io, signal: *const AbortSignal) std.Io.Cancelable!void {
+    while (!signal.isAborted()) {
+        try util_time.sleepAtLeast(io, .{ .raw = .fromMilliseconds(ABORT_POLL_MS), .clock = .awake });
+    }
+}
+
+fn drainOpenRace(race: *std.Io.Select(OpenRace)) void {
+    while (race.cancel()) |late| switch (late) {
+        .request => |req_res| if (req_res) |req| closeDiscardedRequest(req) else |_| {},
+        .aborted => {},
+    };
+}
+
+fn closeDiscardedRequest(req: Request) void {
+    var late = req;
+    if (late.connection) |connection| connection.closing = true;
+    late.deinit();
+}
 
 pub fn managerClient(normal: *std.http.Client, uri: std.Uri, auth: []const u8) !?*std.http.Client {
     const value = if (std.mem.startsWith(u8, auth, "Bearer ")) auth["Bearer ".len..] else auth;
@@ -194,4 +309,106 @@ test "keepServerOpen: a caller's own connection header stays the only one" {
     try std.testing.expectEqualStrings("close", connectionHeader(.{ .override = "close" }, &.{}).override);
     const own = [_]std.http.Header{.{ .name = "Connection", .value = "close" }};
     try std.testing.expect(connectionHeader(.default, &own) == .omit);
+}
+
+test "openRequest: pre-aborted signal returns Aborted without touching resolver" {
+    const platform = @import("platform");
+    var stalled = platform.test_support.StalledNameLookup.install();
+    defer stalled.remove();
+
+    var io_rt = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+    var client: std.http.Client = .{
+        .allocator = std.testing.allocator,
+        .io = platform.name_lookup.cancelable(io_rt.io()),
+    };
+    defer client.deinit();
+
+    var abort = AbortSignal.init();
+    abort.abort(.user_interrupt);
+    const uri = try std.Uri.parse("http://stalled.invalid/v1/messages");
+    try std.testing.expectError(error.Aborted, openRequest(&client, .POST, uri, .{ .keep_alive = false }, &abort));
+    try std.testing.expectEqual(@as(u32, 0), stalled.asked());
+    try std.testing.expectEqual(@as(u32, 0), platform.name_lookup.inFlight());
+}
+
+test "openRequest: aborting during stalled DNS resolution returns Aborted promptly and same client recovers" {
+    const platform = @import("platform");
+    var stalled = platform.test_support.StalledNameLookup.install();
+    defer stalled.remove();
+
+    var io_rt = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+    var client: std.http.Client = .{
+        .allocator = std.testing.allocator,
+        .io = platform.name_lookup.cancelable(io_rt.io()),
+    };
+    defer client.deinit();
+
+    var abort = AbortSignal.init();
+    const Aborter = struct {
+        stalled: *const platform.test_support.StalledNameLookup,
+        abort: *AbortSignal,
+        io: std.Io,
+        abort_sent_ms: std.atomic.Value(i64) = .init(0),
+        called: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            ctx.stalled.awaitAsked(ctx.io, 1) catch return;
+            ctx.abort_sent_ms.store(util_time.nowMs(), .release);
+            ctx.called.store(true, .release);
+            ctx.abort.abort(.user_interrupt);
+        }
+    };
+    var aborter = Aborter{ .stalled = &stalled, .abort = &abort, .io = io_rt.io() };
+    const thread = try std.Thread.spawn(.{}, Aborter.run, .{&aborter});
+
+    const uri = try std.Uri.parse("http://stalled.invalid/v1/messages");
+    try std.testing.expectError(error.Aborted, openRequest(&client, .POST, uri, .{ .keep_alive = false }, &abort));
+    const ended_ms = util_time.nowMs();
+    thread.join();
+    try std.testing.expect(aborter.called.load(.acquire));
+    try std.testing.expect(ended_ms - aborter.abort_sent_ms.load(.acquire) < 500);
+    try std.testing.expectEqual(@as(u32, 1), stalled.asked());
+
+    stalled.remove();
+    var waited_ms: u32 = 0;
+    while (platform.name_lookup.inFlight() != 0) : (waited_ms += 5) {
+        if (waited_ms >= 10_000) return error.TestUnexpectedResult;
+        try io_rt.io().sleep(.fromMilliseconds(5), .awake);
+    }
+
+    // Reuse the exact same http.Client to open a new request against a local
+    // loopback listener through the cancelable resolver path.
+    const loopback_addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var server = try loopback_addr.listen(io_rt.io(), .{});
+    defer server.deinit(io_rt.io());
+    const port = server.socket.address.getPort();
+
+    const LoopbackLookup = struct {
+        fn resolve(
+            _: std.Io.net.HostName,
+            io: std.Io,
+            answers: *platform.name_lookup.Answers,
+            options: std.Io.net.HostName.LookupOptions,
+        ) std.Io.net.HostName.LookupError!void {
+            defer answers.close(io);
+            answers.putOne(io, .{ .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = options.port } } }) catch return;
+        }
+    };
+    platform.name_lookup.replaceSystemLookupForTest(LoopbackLookup.resolve);
+    defer platform.name_lookup.replaceSystemLookupForTest(null);
+
+    var url_buf: [64]u8 = undefined;
+    const ok_url = try std.fmt.bufPrint(&url_buf, "http://stalled.invalid:{d}/v1/messages", .{port});
+    const ok_uri = try std.Uri.parse(ok_url);
+    var fresh_abort = AbortSignal.init();
+    var req = try openRequest(&client, .POST, ok_uri, .{ .keep_alive = false }, &fresh_abort);
+    req.deinit();
+
+    waited_ms = 0;
+    while (platform.name_lookup.inFlight() != 0) : (waited_ms += 5) {
+        if (waited_ms >= 10_000) return error.TestUnexpectedResult;
+        try io_rt.io().sleep(.fromMilliseconds(5), .awake);
+    }
 }

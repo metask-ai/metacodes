@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const protocol = @import("protocol.zig");
+const name_lookup = @import("platform").name_lookup;
 const log = @import("metacodes-base").util.log;
 const util_time = @import("metacodes-base").util.time;
 const provider = @import("metacodes-ai").api.provider;
@@ -65,7 +66,7 @@ pub const Client = struct {
         const owned_token = allocator.dupe(u8, token) catch return error.OutOfMemory;
         return .{
             .allocator = allocator,
-            .http = .{ .allocator = allocator, .io = io },
+            .http = .{ .allocator = allocator, .io = name_lookup.cancelable(io) },
             .url = owned_url,
             .uri = uri,
             .token = owned_token,
@@ -138,7 +139,7 @@ pub const Client = struct {
             extra[extra_len] = .{ .name = protocol.PROVIDER_CREDENTIAL_HEADER, .value = self.provider_credential };
             extra_len += 1;
         }
-        var request = self.http.request(.POST, self.uri, .{
+        var request = http_connection.openRequest(&self.http, .POST, self.uri, .{
             .keep_alive = false,
             // Bearer and provider credential ride in headers.
             .redirect_behavior = http_status.no_redirects,
@@ -147,7 +148,10 @@ pub const Client = struct {
                 .content_type = .{ .override = "application/json" },
             },
             .extra_headers = extra[0..extra_len],
-        }) catch return error.ConnectFailed;
+        }, abort) catch |err| {
+            if (err == error.Aborted or (abort != null and abort.?.isAborted())) return error.Aborted;
+            return error.ConnectFailed;
+        };
         defer request.deinit();
         http_connection.keepServerOpen(&request);
         self.registry.registerMonitored(self.allocator, abort, @ptrCast(&request), shutdownRequest, self.idle_limit_ms) catch
