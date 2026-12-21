@@ -43,11 +43,31 @@ const Adapter = struct {
     delegate: DecisionOverride,
 
     fn override(self: *Adapter) DecisionOverride {
-        return .{ .ctx = self, .decideFn = decide };
+        return .{ .ctx = self, .decideFn = decide, .decideCallFn = decideCall };
     }
 
     fn decide(
         raw: *anyopaque,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        imported: ImportedDecision,
+    ) ?PermissionResult {
+        return decideWithId(raw, null, tool_name, arguments_json, imported);
+    }
+
+    fn decideCall(
+        raw: *anyopaque,
+        tool_call_id: []const u8,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        imported: ImportedDecision,
+    ) ?PermissionResult {
+        return decideWithId(raw, tool_call_id, tool_name, arguments_json, imported);
+    }
+
+    fn decideWithId(
+        raw: *anyopaque,
+        tool_call_id: ?[]const u8,
         tool_name: []const u8,
         arguments_json: []const u8,
         imported: ImportedDecision,
@@ -59,7 +79,8 @@ const Adapter = struct {
         // because this scope cannot publish a Host UI request.
         self.owner.clearPending();
         defer self.owner.clearPending();
-        const result = self.delegate.decide(
+        const result = self.delegate.decideCall(
+            tool_call_id,
             tool_name,
             arguments_json,
             imported,
@@ -204,4 +225,64 @@ test "fork Permission lease preserves authority but cannot publish ask UI" {
     try std.testing.expectEqual(@as(usize, 2), probe.decisions);
     try std.testing.expect(probe.clears >= 5);
     try std.testing.expect(probe.trace == &projector);
+}
+
+test "issue #1598: fork Permission lease forwards tool_call_id through decideCallFn" {
+    const Probe = struct {
+        trace: ?*event_projection.Projector = null,
+        last_id: ?[]const u8 = null,
+
+        fn swapTrace(
+            raw: *anyopaque,
+            replacement: ?*event_projection.Projector,
+        ) ?*event_projection.Projector {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const previous = self.trace;
+            self.trace = replacement;
+            return previous;
+        }
+
+        fn clearPending(_: *anyopaque) void {}
+
+        fn decide(_: *anyopaque, _: []const u8, _: []const u8, _: ImportedDecision) ?PermissionResult {
+            return .deny;
+        }
+
+        fn decideCall(
+            raw: *anyopaque,
+            tool_call_id: []const u8,
+            _: []const u8,
+            _: []const u8,
+            _: ImportedDecision,
+        ) ?PermissionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last_id = tool_call_id;
+            return .allow;
+        }
+    };
+    const Sink = struct {
+        fn emit(_: *anyopaque, _: core.session_id.SessionId, _: core.protocol.ui_event.CoreEvent) void {}
+        fn poll(_: *anyopaque, _: core.session_id.SessionId) ?core.protocol.ui_event.UiEvent {
+            return null;
+        }
+    };
+    var marker: u8 = 0;
+    const downstream = core.protocol.ui_backend.UiBackend{ .ctx = &marker, .emit = Sink.emit, .poll = Sink.poll };
+    var projector = event_projection.Projector.init(std.testing.allocator, .model_tool, &downstream);
+    defer projector.deinit();
+    var probe = Probe{};
+    var parent = core.permission.createContext(.default, std.testing.allocator);
+    parent.decision_override = .{ .ctx = &probe, .decideFn = Probe.decide, .decideCallFn = Probe.decideCall };
+    var lease = Lease{};
+    lease.init(.{
+        .parent = &parent,
+        .ctx = &probe,
+        .swap_trace_fn = Probe.swapTrace,
+        .clear_pending_fn = Probe.clearPending,
+    }, &projector);
+    defer lease.deinit();
+    const child = lease.permissionContext();
+    child.tool_call_id = "grandchild-call-1";
+    try std.testing.expectEqual(PermissionResult.allow, core.permission.checkPermission(child, "Read", "{}"));
+    try std.testing.expectEqualStrings("grandchild-call-1", probe.last_id.?);
 }

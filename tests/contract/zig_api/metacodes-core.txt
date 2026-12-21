@@ -10688,6 +10688,7 @@ metacodes-core.permission.PermissionDecisionOverride.decideFn: *const fn ( ctx: 
 metacodes-core.permission.PermissionDecisionOverride.decideCallFn: ?*const fn ( ctx: *anyopaque, tool_call_id: []const u8, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision = null
 metacodes-core.permission.PermissionDecisionOverride.decide: fn decide( self: DecisionOverride, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision
 metacodes-core.permission.PermissionDecisionOverride.decideCall: fn decideCall( self: DecisionOverride, tool_call_id: ?[]const u8, tool_name: []const u8, arguments_json: []const u8, imported: ImportedDecision, ) ?Decision
+metacodes-core.permission.currentPublishesPolicyDecision: fn currentPublishesPolicyDecision() ?bool
 metacodes-core.permission.ToolCategory = metacodes-core.tool_context.ToolCategory
 metacodes-core.permission.RiskLevel: enum
 metacodes-core.permission.RiskLevel.low
@@ -10745,6 +10746,7 @@ metacodes-core.permission.PermissionContext.inherited: ?*LentPermissions = null
 metacodes-core.permission.PermissionContext.always_allow: AlwaysAllowScope = .session
 metacodes-core.permission.PermissionContext.decision_override: ?PermissionDecisionOverride = null
 metacodes-core.permission.PermissionContext.tool_call_id: ?[]const u8 = null
+metacodes-core.permission.PermissionContext.publishes_policy_decision: bool = false
 metacodes-core.permission.PermissionContext.ui_requester: ?@import("ui_request.zig").UiRequester = null
 metacodes-core.permission.PermissionContext.no_interactive_prompt: bool = false
 metacodes-core.permission.PermissionContext.confirm_gate: ?@import("confirm_gate.zig").ConfirmGate = null
