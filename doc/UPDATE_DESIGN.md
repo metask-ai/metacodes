@@ -578,6 +578,16 @@ under the lock.
 - **Never mistaken for part of the install.** No manifest lists `.update/`,
   so the installer's `removeDropped` never touches it, and
   `install.sh --uninstall` removes it with the prefix.
+- **Upgrading from `0.18.x` single-engine transition.** Old `0.18.x`
+  manifests omit `build.tui`, so `install.zig` allows that field to be absent
+  when reading an existing installed manifest for upgrade cleanup (while new
+  release manifests require `build.tui` to be `"embedded"` or `"off"`).
+  Whenever the target unit's manifest does not list `bin/metacodes-tui[.exe]`,
+  both `install --upgrade` and `metacodes update` remove that exact legacy
+  file (even if it was not recorded in the previous manifest) without touching
+  `bin/metacodes[.exe]`, `bin/rg[.exe]`, or neighboring files; on Windows a
+  locked legacy binary is renamed to `metacodes-tui.exe.<pid>[.<attempt>].old`
+  and removed on the next update.
 
 ## 9. Rollout
 

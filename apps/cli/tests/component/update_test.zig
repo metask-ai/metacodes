@@ -2533,3 +2533,72 @@ test "install --upgrade from 0.18.x removes the dropped bin/metacodes-runner fil
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, installed_runner, .{}));
     try testing.expect(std.mem.indexOf(u8, upgrade_log.written(), "removed ") != null);
 }
+
+test "update: upgrading from 0.18.2 removes legacy bin/metacodes-tui and preserves neighbors" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const ext = if (is_windows) ".exe" else "";
+    const legacy_tui = try std.fmt.allocPrint(a, "bin/metacodes-tui{s}", .{ext});
+    const neighbor_rg = try std.fmt.allocPrint(a, "bin/rg{s}", .{ext});
+    const neighbor_bak = try std.fmt.allocPrint(a, "bin/metacodes-tui.bak", .{});
+    const neighbor_helper = try std.fmt.allocPrint(a, "bin/metacodes-tui-helper", .{});
+    const neighbor_other = try std.fmt.allocPrint(a, "bin/other", .{});
+    const old_files = [_]ExtraFile{
+        .{ .rel = legacy_tui, .data = "old-tui", .exec = true },
+    };
+    const new_files = [_]ExtraFile{
+        .{ .rel = "share/licenses/metacodes-tui-NOTICES.md", .data = "notices\n" },
+    };
+    try env.installDirect(.{ .version = "0.18.2", .extra_files = &old_files }, try env.mirrorSource());
+    try putFile(a, env.prefix, neighbor_rg, "keep-rg");
+    try putFile(a, env.prefix, neighbor_bak, "keep-bak");
+    try putFile(a, env.prefix, neighbor_helper, "keep-helper");
+    try putFile(a, env.prefix, neighbor_other, "keep-other");
+    try testing.expectEqualStrings("old-tui", try readFile(a, env.prefix, legacy_tui));
+
+    try env.publish(.{ .version = "0.19.0", .extra_files = &new_files }, false);
+    try env.setLatest("0.19.0");
+    const result = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, result.action);
+    try expectMissing(a, env.prefix, legacy_tui);
+    try testing.expectEqualStrings("notices\n", try readFile(a, env.prefix, "share/licenses/metacodes-tui-NOTICES.md"));
+    try testing.expectEqualStrings("keep-rg", try readFile(a, env.prefix, neighbor_rg));
+    try testing.expectEqualStrings("keep-bak", try readFile(a, env.prefix, neighbor_bak));
+    try testing.expectEqualStrings("keep-helper", try readFile(a, env.prefix, neighbor_helper));
+    try testing.expectEqualStrings("keep-other", try readFile(a, env.prefix, neighbor_other));
+    try std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ env.prefix, "bin", "metacodes" ++ ext }), .{});
+
+    try env.publish(.{ .version = "0.19.1", .extra_files = &new_files }, false);
+    try env.setLatest("0.19.1");
+    const second = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, second.action);
+    try expectMissing(a, env.prefix, legacy_tui);
+    try testing.expectEqualStrings("keep-bak", try readFile(a, env.prefix, neighbor_bak));
+    try testing.expectEqualStrings("keep-helper", try readFile(a, env.prefix, neighbor_helper));
+    try testing.expectEqualStrings("keep-other", try readFile(a, env.prefix, neighbor_other));
+}
+
+test "update: removes unmanifested legacy bin/metacodes-tui and preserves neighbors" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const ext = if (is_windows) ".exe" else "";
+    const legacy_tui = try std.fmt.allocPrint(a, "bin/metacodes-tui{s}", .{ext});
+    const neighbor = "bin/metacodes-tui.bak";
+    try env.installDirect(.{ .version = "0.18.2" }, try env.mirrorSource());
+    try putFile(a, env.prefix, legacy_tui, "stray-tui");
+    try putFile(a, env.prefix, neighbor, "keep-bak");
+
+    const new_files = [_]ExtraFile{
+        .{ .rel = "share/licenses/metacodes-tui-NOTICES.md", .data = "notices\n" },
+    };
+    try env.publish(.{ .version = "0.19.0", .extra_files = &new_files }, false);
+    try env.setLatest("0.19.0");
+    const result = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, result.action);
+    try expectMissing(a, env.prefix, legacy_tui);
+    try testing.expectEqualStrings("keep-bak", try readFile(a, env.prefix, neighbor));
+}

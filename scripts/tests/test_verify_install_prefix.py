@@ -295,7 +295,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertEqual(check(root, release=True), [])
         self.assertIn("unexpected: share/licenses/metacodes-LICENSE", check(root))
         self.assertIn("unexpected: libexec/metacodes/metacodes-lean-kernel", check(root))
-        (root / "manifest.json").write_text("{}", encoding="utf-8")
+        (root / "manifest.json").write_text(json.dumps({"build": {"strip": True, "tui": "off"}}), encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
         (root / "share/doc/CHANGELOG-0.2.0-dev.md").unlink()
         self.assertIn("missing: share/doc/CHANGELOG-<version>.md", check(root, release=True))
@@ -305,15 +305,74 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertIn("missing: vendor/tinykg/tinykgd", findings)
         self.assertIn("missing: libexec/metacodes/metacodes-lean-kernel.build-receipt.json", findings)
 
-    def test_a_prefix_with_the_rust_interface_needs_its_notices(self):
+    def test_tui_layout_and_notices_are_checked_bidirectionally(self):
         root = self._make(RELEASE_FILES)
         (root / "bin/metacodes").write_bytes(macho_image((0x0F, 0x01, 0x3C)))
-        (root / "bin/metacodes-tui").write_bytes(b"tui")
-        self.assertIn("missing: share/licenses/metacodes-tui-NOTICES.md", check(root, release=True))
-        (root / "share/licenses/metacodes-tui-NOTICES.md").write_text("notices", encoding="utf-8")
+        manifest = root / "manifest.json"
+        notices = root / "share/licenses/metacodes-tui-NOTICES.md"
+        legacy = root / "bin/metacodes-tui"
+
+        manifest.write_text(json.dumps({"build": {"strip": True, "tui": "embedded"}, "files": []}), encoding="utf-8")
+        findings = check(root, release=True)
+        self.assertIn("missing: share/licenses/metacodes-tui-NOTICES.md", findings)
+        self.assertIn("missing: share/licenses/metacodes-tui-NOTICES.md in manifest.json", findings)
+
+        notices.write_text("notices", encoding="utf-8")
+        manifest.write_text(
+            json.dumps({
+                "build": {"strip": True, "tui": "embedded"},
+                "files": [{"path": "share/licenses/metacodes-tui-NOTICES.md"}],
+            }),
+            encoding="utf-8",
+        )
         self.assertEqual(check(root, release=True), [])
-        (root / "bin/metacodes-tui").unlink()
+
+        legacy.write_bytes(b"tui")
+        self.assertIn("unexpected: bin/metacodes-tui", check(root, release=True))
+        legacy.unlink()
+
+        manifest.write_text(
+            json.dumps({
+                "build": {"strip": True, "tui": "off"},
+                "files": [{"path": "share/licenses/metacodes-tui-NOTICES.md"}],
+            }),
+            encoding="utf-8",
+        )
+        findings = check(root, release=True)
+        self.assertIn("unexpected: share/licenses/metacodes-tui-NOTICES.md", findings)
+        self.assertIn("unexpected: share/licenses/metacodes-tui-NOTICES.md in manifest.json", findings)
+
+        notices.unlink()
+        manifest.write_text(json.dumps({"build": {"strip": True, "tui": "off"}, "files": []}), encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
+
+        manifest.write_text(json.dumps({"build": {"strip": True, "tui": "separate"}}), encoding="utf-8")
+        self.assertIn("invalid or missing build.tui in manifest.json: 'separate'", check(root, release=True))
+
+        manifest.write_text(json.dumps({"build": {"strip": True}}), encoding="utf-8")
+        self.assertIn("invalid or missing build.tui in manifest.json: None", check(root, release=True))
+
+        manifest.unlink()
+        self.assertIn("missing: share/licenses/metacodes-tui-NOTICES.md", check(root, release=False, tui="embedded"))
+        notices.write_text("notices", encoding="utf-8")
+        self.assertIn("unexpected: share/licenses/metacodes-tui-NOTICES.md", check(root, release=False, tui="off"))
+        self.assertIn("unexpected: share/licenses/metacodes-tui-NOTICES.md", check(root, release=False))
+        legacy.write_bytes(b"tui")
+        self.assertIn("unexpected: bin/metacodes-tui", check(root, release=False, tui="embedded"))
+        self.assertIn("unexpected: bin/metacodes-tui", check(root, release=False, tui="off"))
+        self.assertEqual(check(root, tui="bogus"), ["invalid tui mode: 'bogus', expected 'embedded' or 'off'"])
+        legacy.unlink()
+        notices.unlink()
+        self.assertEqual(check(root, release=True, tui="off"), [])
+        self.assertIn("missing: share/licenses/metacodes-tui-NOTICES.md", check(root, release=True, tui="embedded"))
+
+    def test_off_prefix_with_notices_and_no_manifest_is_rejected(self):
+        root = self._make(DEFAULT_FILES + ("share/licenses/metacodes-tui-NOTICES.md",))
+        self.assertEqual(check(root, tui="off"), ["unexpected: share/licenses/metacodes-tui-NOTICES.md"])
+        self.assertEqual(check(root, tui="embedded"), [])
+        (root / "share/licenses/metacodes-tui-NOTICES.md").unlink()
+        self.assertEqual(check(root, tui="embedded"), ["missing: share/licenses/metacodes-tui-NOTICES.md"])
+        self.assertEqual(check(root, tui="off"), [])
 
     def test_hidden_private_symbols_detects_leaks_across_elf_macho_and_pe(self):
         import struct
@@ -549,7 +608,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         manifest_path = root / "manifest.json"
 
         cli.write_bytes(elf_image((".text", ".rodata")))
-        manifest_path.write_text(json.dumps({"build": {"strip": True}}), encoding="utf-8")
+        manifest_path.write_text(json.dumps({"build": {"strip": True, "tui": "off"}}), encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
 
         cli.write_bytes(elf_image((".text", ".symtab")))
@@ -558,7 +617,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
             ["build.strip mismatch for bin/metacodes: manifest says true, binary is unstripped"],
         )
 
-        manifest_path.write_text(json.dumps({"build": {"strip": False}}), encoding="utf-8")
+        manifest_path.write_text(json.dumps({"build": {"strip": False, "tui": "off"}}), encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
 
         cli.write_bytes(elf_image((".text", ".rodata")))
@@ -573,7 +632,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         (root / "bin/busybox").unlink()
         (root / "share/licenses/busybox-LICENSE").unlink()
         cli.write_bytes(macho_image((0x0F, 0x01, 0x3C)))
-        manifest_path.write_text(json.dumps({"build": {"strip": True}}), encoding="utf-8")
+        manifest_path.write_text(json.dumps({"build": {"strip": True, "tui": "off"}}), encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
 
         cli.write_bytes(macho_image((0x0F, 0x24, 0x3C)))
@@ -583,7 +642,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         )
 
         cli.write_bytes(macho_image((0x0F, 0x64, 0x3C)))
-        manifest_path.write_text(json.dumps({"build": {"strip": False}}), encoding="utf-8")
+        manifest_path.write_text(json.dumps({"build": {"strip": False, "tui": "off"}}), encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
 
     def test_build_strip_skips_pe_and_non_elf_mach_o_files(self):

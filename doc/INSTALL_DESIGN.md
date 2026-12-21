@@ -333,9 +333,9 @@ before `--resume` is resolved, and writes `.metacodes-recovery-checked` in
 the shared root after a run without failures, so later starts stat only that
 file; an install whose record names `state` resolves another root and skips
 it without any filesystem access. The line goes to stderr, or, for an
-interactive start that hands over to `metacodes-tui`, through
-`METACODES_RECOVERED_STATE`, which the TUI removes from its environment and
-shows as a notice. `<prefix>/state` is never changed.
+interactive start, directly into the embedded terminal interface as a notice
+(in external handoff builds, via `METACODES_RECOVERED_STATE`, which the TUI
+removes from its environment). `<prefix>/state` is never changed.
 
 For a 0.16 default install (default prefix, record `state_root` `state`, no
 `--state-dir` / `-StateDir`), the two paths end in different places:
@@ -407,21 +407,21 @@ existing authenticated home state directory.
   release before the installer) is refused rather than executed: its
   executable would read `install` as a prompt;
 - **a checkout** (`--dev`, or `--source <dir>` when piped): kernels,
-  `kernel_pins.py`, `agentcore:archive`, the Rust interface and
-  `release:verify`, ReleaseSafe as release.yml builds them, into
-  `<checkout>/zig-out/dev-unit`. The AgentCore SDK is installed with `--dev`
-  only when `--with-sdk` (or `--sdk <archive>`) asks for it. The Rust interface is built when `cargo` is
-  on `PATH`: `apps/cli/tui-rs/scripts/release-build.sh` for the host's
-  release target, against the AgentCore bundle just staged, into
-  `<checkout>/zig-out/dev-unit-tui`, and `release:verify` takes it with
-  `-Dtui-bin` and `-Dtui-notices`, so the unit carries `bin/metacodes-tui`
-  as a published one does. Without `cargo` the script says in one line that
-  this install comes without the Rust interface and uses the built-in one,
-  and installs the rest. A Rust build that fails does the same: one line
-  names the build log, the failed build's output stays in that log, the
-  rest of the unit is installed and the exit code is 0. Rerunning
-  `install.sh --dev` once the build works adds the interface; `metacodes
-  update` does not rebuild a checkout ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §15). The script removes the
+  `kernel_pins.py`, the Rust static library (`release-build.sh --staticlib`)
+  and `release:verify`, ReleaseSafe as release.yml builds them, into
+  `<checkout>/zig-out/dev-unit`. The AgentCore SDK is built and installed
+  with `--dev` only when `--with-sdk` (or `--sdk <archive>`) asks for it.
+  `cargo` is required on `PATH` when `apps/cli/tui-rs/scripts/release-build.sh`
+  exists: `release-build.sh --staticlib` builds `libmetacodes_tui.a` and
+  `metacodes-tui-NOTICES.md` into `<checkout>/zig-out/dev-unit-tui`, and
+  `release:verify` links it into the single `bin/metacodes` executable with
+  `-Dtui-lib` and `-Dtui-notices` (`build.tui = "embedded"`). Without `cargo`
+  the script stops before building anything, and a Rust build that fails stops
+  the install like any other failed step. Upgrading from a `0.18.x` install
+  automatically removes the legacy `bin/metacodes-tui[.exe]` file while
+  leaving neighboring files untouched (older manifests without `build.tui` are
+  still accepted for cleanup). `metacodes update` does not rebuild a checkout
+  ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §15). The script removes the
   `dev-unit` and `dev-unit.log` of an earlier build and builds into
   `<checkout>/zig-out`, so before it deletes or builds anything it checks
   that directory, creating it when it is absent: it must be a plain
@@ -429,12 +429,10 @@ existing authenticated home state directory.
   path is the checkout's `zig-out`. Otherwise `--dev` refuses with one line
   that names the path and says to make it a plain directory or remove it,
   exits 1, and has deleted and written nothing, there or where a symlink
-  points. The script also clears the bundle an earlier build staged under
-  `zig-out/dev-unit-tui`, so it builds the interface only when that path
-  is a plain directory of the checkout too; when it is a symlink or a file
-  the script deletes and writes nothing there, says so in one line and
-  installs without the interface, and an SDK it still has to build is
-  staged in the run's temporary directory. Every other step that fails
+  points. The script also checks `zig-out/dev-unit-tui` is a plain directory
+  of the checkout before building the Rust static library into it; when it is
+  a symlink or a file the script stops without deleting or writing anything
+  there. Every other step that fails
   stops the install. The build prints one line a step and writes its
   output to `<checkout>/zig-out/dev-unit.log`; such a step prints the last 40 lines
   of that log and its path, and `install.sh` exits with the step's exit code.

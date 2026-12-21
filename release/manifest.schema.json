@@ -50,10 +50,11 @@
     "build": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["optimize", "strip"],
+      "required": ["optimize", "strip", "tui"],
       "properties": {
         "optimize": { "enum": ["Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"] },
-        "strip": { "type": "boolean" }
+        "strip": { "type": "boolean" },
+        "tui": { "enum": ["embedded", "off"] }
       }
     },
     "contract": {

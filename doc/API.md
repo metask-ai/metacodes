@@ -1016,18 +1016,19 @@ removable by running uninstall again), and 2 means a usage error.
   when `TERM` is `dumb`, in an SSH session, or with `METACODES_NO_PROBE` or
   `METACODES_NO_TERMINAL_SETUP_OFFER` set (any value)
   ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-first-start-question)).
-- **Terminal interface:** an interactive start hands the terminal to
-  `metacodes-tui` when that executable sits beside `metacodes`, with the
-  same arguments, the command name in `METACODES_INVOKED_COMMAND` and the
-  newline key in `METACODES_TUI_NEWLINE` (what `metacodes terminal-setup
-  --newline-state` prints; a value the variable already held is replaced).
-  On Windows `metacodes` gives the console its code page back before the
-  hand-over. An interactive start exits 2 instead when `metacodes-tui` is
-  missing beside `metacodes` (`error: an interactive session runs in <path>,
-  which is missing`, with a `Fix:` line that names reinstalling and
-  `scripts/install.sh --dev`) or cannot start (`error: cannot start <path>:
-  <reason>`); `-p`, `-`, `--resume-response`, `serve` and the subcommands do
-  not need it. The built-in interface was removed: `--zig-tui` (any
+- **Terminal interface:** in single-engine release builds (`-Dtui-lib`,
+  `build.tui = "embedded"`), the Rust terminal interface is statically linked
+  into `bin/metacodes[.exe]` and runs in-process with the invoked command name
+  and newline key (`metacodes terminal-setup --newline-state`). No separate
+  `bin/metacodes-tui[.exe]` is shipped, and upgrading from `0.18.x` removes the
+  legacy file automatically. Builds created with `-Dtui=off`
+  (`build.tui = "off"`) exit 2 on an interactive start with a message naming
+  `-p/--print`; `-p`, `-`, `--resume-response`, `serve` and the subcommands
+  still run. External handoff builds (without `-Dtui-lib` or `-Dtui=off`, used
+  for development tests) hand over to an adjacent `metacodes-tui` with
+  `METACODES_INVOKED_COMMAND` and `METACODES_TUI_NEWLINE` (on Windows giving
+  the console its code page back first), and exit 2 if it is missing or cannot
+  start. The built-in interface was removed: `--zig-tui` (any
   position, any mode) and, for an interactive start, `METACODES_TUI=zig`
   exit 2 with an `error:` line and a `Fix:` line that names what to drop. An
   interactive start also exits 2 before the hand-over, with `error: <flag>

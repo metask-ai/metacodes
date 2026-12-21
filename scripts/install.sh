@@ -32,7 +32,7 @@ Where the release unit comes from (one of):
   (nothing)           the latest published release, downloaded and SHA-256 checked
   --version X.Y.Z     that published release instead of the latest
   --dev               build the checkout this script belongs to (needs zig, elan, python3
-                      and cargo, which builds metacodes-tui, the terminal interface)
+                      and cargo, which builds the statically linked Rust terminal interface)
   --source DIR        build the checkout at DIR (implies --dev; use it with curl | sh)
 
 What to do:
@@ -337,14 +337,14 @@ build_from_source() { # <checkout> <unit-dir> <target>
   fi
   want_tui=0
   if [ -f "$1/apps/cli/tui-rs/scripts/release-build.sh" ]; then
-    command -v cargo >/dev/null 2>&1 || die "--dev needs cargo on PATH to build metacodes-tui, the terminal interface; install Rust (https://rustup.rs) and rerun"
+    command -v cargo >/dev/null 2>&1 || die "--dev needs cargo on PATH to build the terminal interface; install Rust (https://rustup.rs) and rerun"
     want_tui=1
   fi
   out=$(dirname "$2")
   plain_checkout_dir "$1" "$out" || die "$out is not a plain directory of this checkout (it is a symlink or a file), and --dev builds into it; make it a plain directory, or remove it, and rerun"
   tui="$2-tui"
   if [ "$want_tui" = 1 ]; then
-    plain_checkout_dir "$1" "$tui" || die "$tui is not a plain directory of this checkout (it is a symlink or a file), and --dev builds metacodes-tui into it; make it a plain directory, or remove it, and rerun"
+    plain_checkout_dir "$1" "$tui" || die "$tui is not a plain directory of this checkout (it is a symlink or a file), and --dev builds the terminal interface into it; make it a plain directory, or remove it, and rerun"
   fi
   build_log="$2.log"
   rm -rf "$2" "$build_log"
@@ -360,30 +360,19 @@ build_from_source() { # <checkout> <unit-dir> <target>
   build_sdk=0
   if [ -z "$sdk" ] && [ "$want_sdk" = 1 ]; then build_sdk=1; fi
   sdk_stage="$work/sdk-stage"
-  if [ "$want_tui" = 1 ]; then
-    sdk_stage="$tui/sdk"
-    rm -rf "$sdk_stage"
-  fi
-  if [ "$want_tui" = 1 ] || [ "$build_sdk" = 1 ]; then
+  if [ "$build_sdk" = 1 ]; then
     mkdir -p "$work/sdk-dist"
     # shellcheck disable=SC2086
     build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe --prefix "$sdk_stage" -Dagentcore-archive-dir="$work/sdk-dist" $pins
-  fi
-  if [ "$build_sdk" = 1 ]; then
     for candidate in "$work"/sdk-dist/metask-agentcore-*-"$3".tar.gz; do
       [ -f "$candidate" ] && sdk=$candidate
     done
     [ -n "$sdk" ] || die "agentcore:archive produced no SDK archive for $3"
   fi
   if [ "$want_tui" = 1 ]; then
-    bundle=""
-    for candidate in "$sdk_stage"/agentcore/*/; do
-      [ -d "$candidate" ] && bundle=${candidate%/}
-    done
-    [ -n "$bundle" ] || die "agentcore:archive staged no AgentCore bundle under $sdk_stage/agentcore"
     targets=$(tui_targets "$3")
-    build_step "building the Rust interface" "$1" env METACODES_TUI_WORK="$tui/work" sh apps/cli/tui-rs/scripts/release-build.sh "${targets% *}" "${targets#* }" "$bundle" "$tui"
-    set -- "$@" "-Dtui-bin=$tui/metacodes-tui" "-Dtui-notices=$tui/metacodes-tui-NOTICES.md"
+    build_step "building the Rust interface" "$1" env METACODES_TUI_WORK="$tui/work" sh apps/cli/tui-rs/scripts/release-build.sh --staticlib "${targets% *}" "${targets#* }" "$tui"
+    set -- "$@" "-Dtui-lib=$tui/libmetacodes_tui.a" "-Dtui-notices=$tui/metacodes-tui-NOTICES.md"
   fi
   checkout=$1; unit_dir=$2; shift 3
   # $pins is two -D options; it is split on purpose.

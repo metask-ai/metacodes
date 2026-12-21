@@ -708,17 +708,19 @@ class InstallShTest(unittest.TestCase):
             release_build.write_text(
                 "#!/bin/sh\n"
                 'printf \'%s\\n\' "$@" "$METACODES_TUI_WORK" > "$STUB_RECORD/release-build"\n'
-                'cargo build --release --locked --features kernel --target "$1" || exit $?\n'
-                'mkdir -p "$4" && : > "$4/metacodes-tui" && : > "$4/metacodes-tui-NOTICES.md"\n',
+                'if [ "$1" != --staticlib ]; then exit 9; fi\n'
+                'cargo rustc --lib --crate-type=staticlib --release --locked --features kernel --target "$2" || exit $?\n'
+                'mkdir -p "$4" && : > "$4/libmetacodes_tui.a" && : > "$4/metacodes-tui-NOTICES.md"\n',
                 encoding="utf-8",
             )
         tools = Path(tempfile.mkdtemp(dir=self.tmp, prefix="tools-"))
         (tools / "zig").write_text(
             "#!/bin/sh\n"
-            'step=$2; prefix=""; tui_bin=""; archives=""; target=""\n'
+            'step=$2; prefix=""; tui_lib=""; tui_notices=""; archives=""; target=""\n'
             'printf \'%s\\n\' "$@" > "$STUB_RECORD/zig-$step"\n'
             'for arg in "$@"; do case "$arg" in\n'
-            '  -Dtui-bin=*) tui_bin=${arg#-Dtui-bin=} ;;\n'
+            '  -Dtui-lib=*) tui_lib=${arg#-Dtui-lib=} ;;\n'
+            '  -Dtui-notices=*) tui_notices=${arg#-Dtui-notices=} ;;\n'
             '  -Dagentcore-archive-dir=*) archives=${arg#-Dagentcore-archive-dir=} ;;\n'
             '  -Dtarget=*) target=${arg#-Dtarget=} ;;\n'
             'esac; done\n'
@@ -731,7 +733,7 @@ class InstallShTest(unittest.TestCase):
             '  tar -czf "$archives/metask-agentcore-0.9.0-$target.tar.gz" -C "$prefix/agentcore/fixture-bundle" sdk\n'
             'fi\n'
             'if [ "$step" = release:verify ]; then mkdir -p "$prefix" && cp -R "$STUB_UNIT/." "$prefix"; fi\n'
-            'if [ "$step" = release:verify ] && [ -n "$tui_bin" ]; then cp "$tui_bin" "$prefix/bin/metacodes-tui"; fi\n',
+            'if [ "$step" = release:verify ] && [ -n "$tui_lib" ] && [ -n "$tui_notices" ]; then mkdir -p "$prefix/share/licenses" && cp "$tui_notices" "$prefix/share/licenses/metacodes-tui-NOTICES.md"; fi\n',
             encoding="utf-8",
         )
         (tools / "lake").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -883,21 +885,18 @@ class InstallShTest(unittest.TestCase):
                 code, err, argv, checkout, recorded = self.dev_build(tui=True, cargo=True, host=("Darwin", "arm64"), shell=shell)
                 self.assertEqual(code, 0, err)
                 tui = checkout / "zig-out" / "dev-unit-tui"
-                bundle = tui / "sdk" / "agentcore" / "fixture-bundle"
                 self.assertEqual(
                     recorded["release-build"],
-                    ["aarch64-apple-darwin", "aarch64-macos.13.0", str(bundle), str(tui), str(tui / "work")],
+                    ["--staticlib", "aarch64-apple-darwin", "aarch64-macos.13.0", str(tui), str(tui / "work")],
                 )
-                archive = recorded["zig-agentcore:archive"]
-                self.assertEqual(archive[archive.index("--prefix") + 1], str(tui / "sdk"))
-                self.assertIn("-Dtarget=aarch64-macos", archive)
-                for step in (archive, recorded["zig-release:verify"]):
-                    self.assertIn("-Dlean-kernel-sha256=lean-pin", step)
+                self.assertNotIn("zig-agentcore:archive", recorded)
                 verify = recorded["zig-release:verify"]
-                self.assertIn(f"-Dtui-bin={tui / 'metacodes-tui'}", verify)
+                self.assertIn("-Dlean-kernel-sha256=lean-pin", verify)
+                self.assertIn(f"-Dtui-lib={tui / 'libmetacodes_tui.a'}", verify)
                 self.assertIn(f"-Dtui-notices={tui / 'metacodes-tui-NOTICES.md'}", verify)
                 self.assertEqual(verify[verify.index("--prefix") + 1], str(checkout / "zig-out" / "dev-unit"))
-                self.assertTrue((checkout / "zig-out" / "dev-unit" / "bin" / "metacodes-tui").exists())
+                self.assertTrue((checkout / "zig-out" / "dev-unit" / "share" / "licenses" / "metacodes-tui-NOTICES.md").exists())
+                self.assertFalse((checkout / "zig-out" / "dev-unit" / "bin" / "metacodes-tui").exists())
                 self.assertIn("--target", recorded["cargo"])
                 lines = err.splitlines()
                 self.assertIn("install.sh: building the Rust interface...", lines)
@@ -920,7 +919,7 @@ class InstallShTest(unittest.TestCase):
                 self.assertEqual(
                     err.splitlines(),
                     [
-                        "install.sh: --dev needs cargo on PATH to build metacodes-tui, the terminal interface; "
+                        "install.sh: --dev needs cargo on PATH to build the terminal interface; "
                         "install Rust (https://rustup.rs) and rerun"
                     ],
                 )
@@ -949,12 +948,12 @@ class InstallShTest(unittest.TestCase):
                 self.assertNotIn("built-in", err)
                 self.assertIn("cargo", recorded)
                 self.assertNotIn("zig-release:verify", recorded)
-                self.assertFalse((checkout / "zig-out" / "dev-unit" / "bin" / "metacodes-tui").exists())
+                self.assertFalse((checkout / "zig-out" / "dev-unit" / "share" / "licenses" / "metacodes-tui-NOTICES.md").exists())
                 self.assertIsNone(argv)
 
     def test_a_rerun_whose_rust_build_works_installs_and_one_that_fails_installs_nothing(self):
         fixture = self.checkout(tui=True, cargo=True)
-        built = fixture[0] / "zig-out" / "dev-unit" / "bin" / "metacodes-tui"
+        built = fixture[0] / "zig-out" / "dev-unit" / "share" / "licenses" / "metacodes-tui-NOTICES.md"
         for fail_step, present in (("cargo", False), ("", True), ("cargo", False)):
             with self.subTest(fail_step=fail_step):
                 code, err, argv, _, recorded = self.dev_build("--dev", tui=True, cargo=True, fail_step=fail_step, fixture=fixture)
@@ -1068,7 +1067,7 @@ class InstallShTest(unittest.TestCase):
                     err.splitlines(),
                     [
                         f"install.sh: {stage} is not a plain directory of this checkout (it is a symlink or a file), and "
-                        "--dev builds metacodes-tui into it; make it a plain directory, or remove it, and rerun"
+                        "--dev builds the terminal interface into it; make it a plain directory, or remove it, and rerun"
                     ],
                 )
                 self.assertEqual(recorded, {})
@@ -1094,8 +1093,9 @@ class InstallShTest(unittest.TestCase):
         stale.mkdir(parents=True)
         code, err, _, _, recorded = self.dev_build(tui=True, cargo=True, fixture=fixture)
         self.assertEqual(code, 0, err)
-        self.assertFalse(stale.exists())
-        self.assertEqual(recorded["release-build"][2], str(stage / "sdk" / "agentcore" / "fixture-bundle"))
+        self.assertNotIn("zig-agentcore:archive", recorded)
+        self.assertEqual(recorded["release-build"][0], "--staticlib")
+        self.assertEqual(recorded["release-build"][3], str(stage))
 
     def test_a_bundle_directory_that_is_a_symlink_is_replaced_and_not_followed(self):
         fixture = self.checkout(tui=True, cargo=True)
@@ -1106,9 +1106,10 @@ class InstallShTest(unittest.TestCase):
         (stage / "sdk").symlink_to(outside, target_is_directory=True)
         code, err, _, _, recorded = self.dev_build(tui=True, cargo=True, fixture=fixture)
         self.assertEqual(code, 0, err)
+        self.assertNotIn("zig-agentcore:archive", recorded)
         self.assertEqual(sorted(path.name for path in outside.iterdir()), ["keep"])
-        self.assertFalse((stage / "sdk").is_symlink())
-        self.assertEqual(recorded["release-build"][2], str(stage / "sdk" / "agentcore" / "fixture-bundle"))
+        self.assertEqual(recorded["release-build"][0], "--staticlib")
+        self.assertEqual(recorded["release-build"][3], str(stage))
 
     def test_the_rust_interface_is_built_for_the_targets_release_yml_builds_it_for(self):
         import yaml
@@ -1126,8 +1127,8 @@ class InstallShTest(unittest.TestCase):
             with self.subTest(target=target):
                 code, err, _, _, recorded = self.dev_build(tui=True, cargo=True, host=host)
                 self.assertEqual(code, 0, err)
-                self.assertEqual(recorded["release-build"][:2], [rows[target]["rust_target"], rows[target]["cli_target"]])
-                self.assertIn(f"-Dtarget={target}", recorded["zig-agentcore:archive"])
+                self.assertEqual(recorded["release-build"][:3], ["--staticlib", rows[target]["rust_target"], rows[target]["cli_target"]])
+                self.assertNotIn("zig-agentcore:archive", recorded)
 
 
 class ReleaseMirror:

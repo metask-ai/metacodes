@@ -460,22 +460,45 @@ def check_hidden_symbols(prefix: Path) -> list[str]:
     return findings
 
 
-def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str]:
+TUI_MODES = ("embedded", "off")
+LEGACY_TUI_BINARIES = ("bin/metacodes-tui", "bin/metacodes-tui.exe")
+
+
+def check(prefix: Path, ripgrep: bool = True, release: bool = False, tui: str | None = None) -> list[str]:
+    if tui is not None and tui not in TUI_MODES:
+        return [f"invalid tui mode: {tui!r}, expected 'embedded' or 'off'"]
     actual = set()
     if prefix.exists():
         for path in prefix.rglob("*"):
             actual.add(path.relative_to(prefix).as_posix())
+    manifest_doc: object = None
+    manifest_error: str | None = None
+    if release and "manifest.json" in actual:
+        try:
+            manifest_doc = json.loads((prefix / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            manifest_error = f"invalid manifest.json: {exc}"
+    manifest_findings: list[str] = []
+    if manifest_error is not None:
+        manifest_findings.append(manifest_error)
+    effective_tui = tui or "off"
+    if release and manifest_doc is not None:
+        build = manifest_doc.get("build") if isinstance(manifest_doc, dict) else None
+        manifest_tui = build.get("tui") if isinstance(build, dict) else None
+        if not isinstance(manifest_tui, str) or manifest_tui not in TUI_MODES:
+            manifest_findings.append(f"invalid or missing build.tui in manifest.json: {manifest_tui!r}")
+        elif tui is not None and manifest_tui != tui:
+            manifest_findings.append(f"build.tui mismatch: manifest says {manifest_tui!r}, expected {tui!r}")
+            effective_tui = tui
+        else:
+            effective_tui = manifest_tui
     expected = set(ALLOWED_ENTRIES)
     if ripgrep:
         expected.update(RIPGREP_ENTRIES)
     busybox = ships_busybox(prefix, actual)
     if busybox:
         expected.update(BUSYBOX_ENTRIES)
-    tui = {"bin/metacodes-tui", "bin/metacodes-tui.exe"} & actual
-    if tui:
-        expected.update(TUI_ENTRIES)
-        expected.update(tui)
-    elif "share/licenses/metacodes-tui-NOTICES.md" in actual:
+    if effective_tui == "embedded":
         expected.update(TUI_ENTRIES)
     if release:
         expected.update(RELEASE_ENTRIES)
@@ -506,15 +529,23 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str
             expected.add(path + suffix)
         for kernel, sidecars in KERNEL_SIDECARS.items():
             expected.update(kernel + suffix + sidecar for sidecar in sidecars)
-    findings = ["missing: " + entry for entry in sorted(expected - actual)]
+    findings = list(manifest_findings)
+    findings.extend("missing: " + entry for entry in sorted(expected - actual))
     findings.extend("unexpected: " + entry for entry in sorted(actual - expected))
     if SANDBOX_HELPER in actual and unstripped(prefix / SANDBOX_HELPER):
         findings.append("unstripped: " + SANDBOX_HELPER)
-    if release and "manifest.json" in actual:
-        try:
-            manifest_doc = json.loads((prefix / "manifest.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            manifest_doc = None
+    if release and manifest_doc is not None and isinstance(manifest_doc, dict):
+        files = manifest_doc.get("files")
+        if isinstance(files, list):
+            listed_paths = {entry.get("path") for entry in files if isinstance(entry, dict)}
+            notices_rel = "share/licenses/metacodes-tui-NOTICES.md"
+            if effective_tui == "off" and notices_rel in listed_paths:
+                findings.append(f"unexpected: {notices_rel} in manifest.json")
+            elif effective_tui == "embedded" and notices_rel not in listed_paths:
+                findings.append(f"missing: {notices_rel} in manifest.json")
+            for legacy in LEGACY_TUI_BINARIES:
+                if legacy in listed_paths:
+                    findings.append(f"unexpected: {legacy} in manifest.json")
         findings.extend(check_build_strip(prefix, manifest_doc))
     if release:
         findings.extend(check_hidden_symbols(prefix))
@@ -661,16 +692,39 @@ def run_doctor(prefix: Path, release: bool = False, executable: str = "metacodes
 
 
 def main(argv: list[str]) -> int:
-    flags = ("--doctor", "--release", "--no-ripgrep")
-    positional = [argument for argument in argv[1:] if argument not in flags]
-    doctor = "--doctor" in argv[1:]
-    release = "--release" in argv[1:]
-    ripgrep = "--no-ripgrep" not in argv[1:]
-    if len(positional) != 1 or (release and not ripgrep):
-        print("usage: verify_install_prefix.py <prefix> [--doctor] [--release] [--no-ripgrep]", file=sys.stderr)
+    positional: list[str] = []
+    doctor = False
+    release = False
+    ripgrep = True
+    tui: str | None = None
+    index = 1
+    while index < len(argv):
+        argument = argv[index]
+        if argument == "--doctor":
+            doctor = True
+        elif argument == "--release":
+            release = True
+        elif argument == "--no-ripgrep":
+            ripgrep = False
+        elif argument == "--tui":
+            if index + 1 >= len(argv):
+                print("usage: verify_install_prefix.py <prefix> [--doctor] [--release] [--no-ripgrep] [--tui embedded|off]", file=sys.stderr)
+                return 2
+            index += 1
+            tui = argv[index]
+        elif argument.startswith("--tui="):
+            tui = argument[len("--tui="):]
+        elif argument.startswith("-"):
+            print("usage: verify_install_prefix.py <prefix> [--doctor] [--release] [--no-ripgrep] [--tui embedded|off]", file=sys.stderr)
+            return 2
+        else:
+            positional.append(argument)
+        index += 1
+    if len(positional) != 1 or (release and not ripgrep) or (tui is not None and tui not in TUI_MODES):
+        print("usage: verify_install_prefix.py <prefix> [--doctor] [--release] [--no-ripgrep] [--tui embedded|off]", file=sys.stderr)
         return 2
     prefix = Path(positional[0])
-    findings = check(prefix, ripgrep, release)
+    findings = check(prefix, ripgrep, release, tui=tui)
     if doctor and not findings:
         findings.extend(run_doctor(prefix, release))
     for finding in findings:
