@@ -102,8 +102,16 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(library.api.struct_size, 144)
 
     def test_revision_32_layouts_and_permission_mode_names(self) -> None:
-        self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 80)
+        self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 88)
         self.assertEqual(_native.SessionCreateConfig.new_session_id.offset, 64)
+        self.assertEqual(_native.SessionCreateConfig.auto_title_code.offset, 80)
+        self.assertEqual(_native.SessionCreateConfig.reserved1.offset, 84)
+        self.assertEqual(ctypes.sizeof(_native.SessionControlApi), 184)
+        self.assertEqual(_native.SessionControlApi.rename_session.offset, 176)
+        self.assertEqual(ctypes.sizeof(_native.TranscriptApi), 80)
+        self.assertEqual(_native.TranscriptApi.rename_session.offset, 56)
+        self.assertEqual(_native.TranscriptApi.set_archived.offset, 64)
+        self.assertEqual(_native.TranscriptApi.migrate_sessions.offset, 72)
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
         self.assertEqual(_native.RuntimeConfig.progress_updates.offset, 80)
         self.assertEqual(_native.RuntimeConfig.settings.offset, 88)
@@ -1708,6 +1716,101 @@ print(json.dumps(requests))
             self.assertEqual(len(transcripts), 1)
             self.assertFalse((env_sessions / "projects").exists())
             self.assertFalse((state_dir / "projects").exists())
+
+    def test_rev37_transcript_and_session_rename_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="metacodes-py-rev37-") as raw_tmp:
+            tmp = Path(raw_tmp).resolve()
+            state_dir = tmp / "state"
+            sessions_dir = tmp / "sessions"
+            migrate_src = tmp / "legacy-src"
+            workspace = tmp / "workspace"
+            workspace.mkdir()
+            migrate_src.mkdir()
+
+            script = "\n".join([
+                "import os, sys",
+                "from pathlib import Path",
+                "if os.environ.get('METACODES_PY_SDK_TEST_INSTALLED') != '1':",
+                f"    sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})",
+                f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
+                "import metacodes",
+                "from mock_provider import MockProvider",
+                "assert metacodes.ABI_REVISION == 37",
+                "sessions_dir = Path(os.environ['TEST_SESSIONS'])",
+                "migrate_src = os.environ['TEST_MIGRATE_SRC']",
+                "workspace = os.environ['TEST_WORKSPACE']",
+                "events = []",
+                "with MockProvider([('text', 'hello persisted')]) as provider:",
+                "    with metacodes.Runtime(tools=(), sessions_dir=sessions_dir) as runtime:",
+                "        session = runtime.session(",
+                "            'mock-model',",
+                "            base_url=provider.base_url,",
+                "            api_key='test-key',",
+                "            workspace=workspace,",
+                "            persist_transcript=True,",
+                "            auto_title=False,",
+                "            extended_events=True,",
+                "            on_event=events.append,",
+                "        )",
+                "        result = session.run('initial user prompt')",
+                "        assert result.transcript_outcome == 'written'",
+                "        sid = session.describe()['session_id']",
+                "        renamed = session.rename_session('Active Renamed Title')",
+                "        assert renamed['session_id'] == sid",
+                "        assert renamed['title'] == 'Active Renamed Title'",
+                "        assert renamed['custom_title'] == 'Active Renamed Title'",
+                "        assert renamed['title_source'] == 'user'",
+                "        assert renamed['display_label'] == 'Active Renamed Title'",
+                "        session.poll_events()",
+                "        title_events = [e['session_title_updated'] for e in events if 'session_title_updated' in e]",
+                "        assert len(title_events) == 1",
+                "        assert title_events[0]['session_id'] == sid",
+                "        assert title_events[0]['title'] == 'Active Renamed Title'",
+                "        assert title_events[0]['title_source'] == 'user'",
+                "        assert 'usage' not in title_events[0]",
+                "        try:",
+                "            runtime.rename_session({'cwd': workspace, 'session_id': sid, 'custom_title': 'Conflict'})",
+                "            raise AssertionError('inactive rename of active session must conflict')",
+                "        except metacodes.AgentCoreError as err:",
+                "            assert err.status_name == 'LOGICAL_SESSION_CONFLICT', err",
+                "        session.close()",
+                "        listed = runtime.list_sessions({'cwd': workspace, 'query': 'Active Renamed'})",
+                "        assert len(listed['sessions']) == 1",
+                "        entry = listed['sessions'][0]",
+                "        assert entry['session_id'] == sid",
+                "        assert entry['display_label'] == 'Active Renamed Title'",
+                "        assert entry['title_source'] == 'user'",
+                "        assert entry['archived'] is False",
+                "        resolved = runtime.resolve_session_id({'cwd': workspace, 'latest': True})",
+                "        assert resolved['session_id'] == sid",
+                "        cleared = runtime.rename_session({'cwd': workspace, 'session_id': sid, 'custom_title': ''})",
+                "        assert cleared['custom_title'] == ''",
+                "        assert cleared['title'] == 'initial user prompt'",
+                "        assert cleared['title_source'] == 'guess'",
+                "        arch = runtime.set_archived({'cwd': workspace, 'session_id': sid, 'archived': True})",
+                "        assert arch == {'session_id': sid, 'archived': True}",
+                "        assert runtime.list_sessions({'cwd': workspace})['sessions'] == []",
+                "        assert len(runtime.list_sessions({'cwd': workspace, 'include_archived': True})['sessions']) == 1",
+                "        unarch = runtime.set_archived({'cwd': workspace, 'session_id': sid, 'archived': False})",
+                "        assert unarch['archived'] is False",
+                "        migrated = runtime.migrate_sessions({'source_state_dir': migrate_src, 'dry_run': True})",
+                "        assert migrated['migrated'] == []",
+                "        assert migrated['failed'] == []",
+            ])
+            env = os.environ.copy()
+            env["METACODES_HOME"] = str(state_dir)
+            env["TEST_SESSIONS"] = str(sessions_dir)
+            env["TEST_MIGRATE_SRC"] = str(migrate_src)
+            env["TEST_WORKSPACE"] = str(workspace)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
 
 
 if __name__ == "__main__":

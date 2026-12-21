@@ -310,7 +310,7 @@ test "L2 AgentCore ABI enforces cross-runtime exclusive occupancy for create, re
     }
 
     {
-        const req = try std.json.Stringify.valueAlloc(scratch, .{ .cwd = pair.work, .query = sid[0..8] }, .{});
+        const req = try std.json.Stringify.valueAlloc(scratch, .{ .cwd = pair.work, .query = sid }, .{});
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         defer pair.api.bufferRelease()(&out);
         var diag = std.mem.zeroes(wire.OwnedBytesV1);

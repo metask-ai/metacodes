@@ -6,7 +6,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const ABI_REVISION = 36;
+const ABI_REVISION = 37;
+const AUTO_TITLE_DEFAULT = 0;
+const AUTO_TITLE_ON = 1;
+const AUTO_TITLE_OFF = 2;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -361,6 +364,26 @@ class Runtime {
   describeMcp() {
     return JSON.parse(this._native.runtimeDescribeMcp(this._handle));
   }
+
+  listSessions(request) {
+    return JSON.parse(this._native.runtimeTranscriptListSessions(this._handle, toJson(request, 'listSessions request')));
+  }
+
+  resolveSessionId(request) {
+    return JSON.parse(this._native.runtimeTranscriptResolveSessionId(this._handle, toJson(request, 'resolveSessionId request')));
+  }
+
+  renameSession(request) {
+    return JSON.parse(this._native.runtimeTranscriptRenameSession(this._handle, toJson(request, 'renameSession request')));
+  }
+
+  setArchived(request) {
+    return JSON.parse(this._native.runtimeTranscriptSetArchived(this._handle, toJson(request, 'setArchived request')));
+  }
+
+  migrateSessions(request) {
+    return JSON.parse(this._native.runtimeTranscriptMigrateSessions(this._handle, toJson(request, 'migrateSessions request')));
+  }
 }
 
 class Session {
@@ -374,6 +397,7 @@ class Session {
       newSessionId = '',
       initialGoalJson = '',
       persistTranscript = false,
+      autoTitle = undefined,
       diagnosticEvents = false,
       extendedEvents = false,
       backgroundHostTools = true,
@@ -395,6 +419,12 @@ class Session {
     if (typeof persistTranscript !== 'boolean') {
       throw new TypeError('persistTranscript must be a boolean');
     }
+    if (autoTitle !== undefined && autoTitle !== null && typeof autoTitle !== 'boolean') {
+      throw new TypeError('autoTitle must be a boolean');
+    }
+    const autoTitleCode = (autoTitle === undefined || autoTitle === null)
+      ? AUTO_TITLE_DEFAULT
+      : (autoTitle ? AUTO_TITLE_ON : AUTO_TITLE_OFF);
     if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
       throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
     }
@@ -452,6 +482,7 @@ class Session {
         newSessionId,
         initialGoalJson,
         persistTranscript: persistTranscript ? 1 : 0,
+        autoTitleCode,
         callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0) | (backgroundHostTools ? 4 : 0),
         pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,
@@ -751,6 +782,11 @@ class Session {
 
   describe() {
     return JSON.parse(this._native.sessionDescribe(this._handle));
+  }
+
+  renameSession(customTitle) {
+    if (typeof customTitle !== 'string') throw new TypeError('customTitle must be a string');
+    return JSON.parse(this._native.sessionRenameSession(this._handle, JSON.stringify({ custom_title: customTitle })));
   }
 
   setRunPolicy(policy) {

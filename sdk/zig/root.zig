@@ -515,6 +515,11 @@ pub const SessionControlApi = struct {
         if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "rollback_for_retry") + @sizeOf(?types.SessionJsonRequestFnV1)) return null;
         return self.raw.rollback_for_retry;
     }
+
+    pub fn renameSession(self: SessionControlApi) ?types.SessionJsonRequestFnV1 {
+        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "rename_session") + @sizeOf(?types.SessionJsonRequestFnV1)) return null;
+        return self.raw.rename_session;
+    }
 };
 
 pub const SkillApi = struct {
@@ -727,13 +732,15 @@ fn validateSessionApi(raw: ?*const types.SessionApiV1) bool {
 fn validateSessionControlApi(raw: ?*const types.SessionControlApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.SessionControlApiV1) != 0) return false;
+    const has_rename = api.struct_size >= @offsetOf(types.SessionControlApiV1, "rename_session") + @sizeOf(?types.SessionJsonRequestFnV1);
     return api.struct_size >= @offsetOf(types.SessionControlApiV1, "initialize") and api.struct_size % @alignOf(types.SessionControlApiV1) == 0 and api.reserved0 == 0 and
         api.restore != null and api.describe != null and api.set_model != null and
         api.update_permission_rules != null and api.compact != null and
         api.abort_compact != null and api.export_checkpoint != null and
         api.set_prompt_profile != null and api.update_permission_mode != null and
         api.rewind_to_user_message != null and api.set_run_policy != null and api.reload_hooks != null and
-        api.set_reasoning_effort != null and api.set_route != null and api.set_additional_directories != null and api.poll_events != null and api.append_input != null;
+        api.set_reasoning_effort != null and api.set_route != null and api.set_additional_directories != null and api.poll_events != null and api.append_input != null and
+        (!has_rename or api.rename_session != null);
 }
 
 fn validateSkillApi(raw: ?*const types.SkillApiV1) bool {
@@ -815,6 +822,15 @@ pub const TranscriptApi = struct {
     pub fn exportSession(self: TranscriptApi) types.JsonRequestFnV1 {
         return self.raw.export_session.?;
     }
+    pub fn renameSession(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.rename_session.?;
+    }
+    pub fn setArchived(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.set_archived.?;
+    }
+    pub fn migrateSessions(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.migrate_sessions.?;
+    }
 };
 
 fn validateTranscriptApi(raw: ?*const types.TranscriptApiV1) bool {
@@ -822,7 +838,8 @@ fn validateTranscriptApi(raw: ?*const types.TranscriptApiV1) bool {
     if (@intFromPtr(api) % @alignOf(types.TranscriptApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.TranscriptApiV1) and api.reserved0 == 0 and
         api.list_sessions != null and api.read_messages != null and api.resolve_session_id != null and
-        api.import_session != null and api.delete_session != null and api.export_session != null;
+        api.import_session != null and api.delete_session != null and api.export_session != null and
+        api.rename_session != null and api.set_archived != null and api.migrate_sessions != null;
 }
 
 pub const JobsApi = struct {

@@ -95,7 +95,7 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 | CLI | `metacodes-<version>-<target-id>/bin/metacodes` (the release unit, `release/LAYOUT.md`; `zig-out/bin/metacodes` in a development tree) | pre-1.0 | flags may evolve with changelog notice; `manifest.json` records version, commit, target, contract numbers and every file's digest |
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 36 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 37 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('metacodes')` ([sdk/node](../sdk/node/README.md)) | experimental, unpublished; macOS and Linux | same exact-revision rule; the addon is rebuilt per platform |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -151,7 +151,23 @@ on this setting.
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 36 adds `RunContextV1.job_id`, set only on a Host tool
+AgentCore ABI revision 37 extends `TranscriptApiV1` (80 bytes) with
+`rename_session`, `set_archived`, and `migrate_sessions`, extends
+`SessionControlApiV1` (184 bytes) with `rename_session` for active sessions,
+extends `SessionCreateConfigV1` (88 bytes) with `auto_title_code`
+(`DEFAULT = 0`, `ON = 1`, `OFF = 2`) and `reserved1`, adds the
+`session_title_updated` observation event delivered via `poll_events` or Run
+(never from a background thread while idle), and activates background
+auto-title for persisted interactive ABI sessions. `list_sessions` and
+`resolve_session_id` return `display_label`, `title_guess`, `auto_title`,
+`custom_title`, `title_source`, `creator_product`, `created_at_ms`,
+`byte_size`, and `archived`; duplicate titles within the same
+`(cwd_hash, effective_source)` group append a local-time suffix computed from
+UTC `created_at_ms` (note: Windows uses the current timezone offset only rather
+than historical DST offsets, so historical sessions across a DST boundary may
+shift by 1 hour in `display_label`).
+
+AgentCore ABI revision 37 carries `RunContextV1.job_id`, set only on a Host tool
 call made by a background sub-agent, and the Session callback flag
 `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4). With the flag off, a background
 sub-agent is not offered the Host tools; Python and Node default it on. A
@@ -168,7 +184,7 @@ the route's `protocol` and a displayable `message`; Anthropic Messages leaves
 out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
 `parallel_tool_calls` among others (the run policy section of
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
-AgentCore ABI revision 36 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 37 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
@@ -395,10 +411,20 @@ watchdog, pre-flight `cost_budget_usd`/`request_gate` gating, and once-only
 side-channel cost accounting.
 
 Configuration precedence: `TTY_SKIP_MODEL=1` (force off) >
+AgentCore ABI `SessionCreateConfigV1.auto_title_code` (`ON` / `OFF`) >
 `METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as
 unset) > root `"auto_title"` boolean in `<state root>/config.json` > default
 `true`. Headless `-p`, subagents (`agent_depth > 0`), and teammates/swarm
-members never trigger title generation.
+members never trigger title generation. Active in AgentCore ABI revision 37
+persisted interactive sessions; title updates are delivered via
+`session_title_updated` on `poll_events` or Run.
+
+Display labels (`display_label`) disambiguate duplicate effective titles within
+the same `(cwd_hash, effective_source)` group using the local timezone (UTC
+`created_at_ms` stays unchanged on disk). On POSIX, local timezone conversion
+uses the historical offset at `created_at_ms`; on Windows, local timezone
+conversion uses the current timezone offset only, so historical sessions
+created across a DST change may show a 1-hour offset difference.
 
 Per-provider low-cost selection matrix (`packages/coding/src/core/session_autotitle.zig`,
 keyed strictly by concrete `provider_id`, never `model_tiers`):
@@ -2869,7 +2895,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 36,
+table tails with fallback to the original profile. Both require ABI revision 37,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
