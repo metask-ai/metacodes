@@ -1222,11 +1222,17 @@ persisted a turn, and a run whose stdin is not a terminal, print nothing.
 `$METASK_HOME/sessions` when `METASK_HOME` is set to an absolute path) overrides
 only the saved-session storage root (`<sessions root>/projects/<cwd hash>/<session id>/`,
 including `meta.json`, `transcript.jsonl`, `spans.jsonl`, `session.lock`, active
-run journal, and `tool-results/` artifacts). When all three are omitted, it
-falls back to the resolved state root (`--state-dir` / `METACODES_HOME` /
-`~/.metacodes`; switching the unset default to `~/.metask/sessions` ships with
-migration in a follow-up release). Product configuration, credentials, MCP
-settings, `models.toml`, TinyKG, and memdir stay under `<state root>`.
+run journal, and `tool-results/` artifacts). When all three are omitted, an
+explicit `--state-dir` or `METACODES_HOME` keeps sessions under that
+`<state root>`, while an unset default (including default `~/.metacodes` and
+`install.json` installs) stores sessions in `~/.metask/sessions`
+(`%USERPROFILE%\.metask\sessions` on Windows). First startup under the default
+shared root runs an idempotent read-only copy migration from `<state root>`
+(preserving source originals, merging legacy-only sessions during transition
+with `~/.metask/sessions` winning on duplicate IDs, and falling back to
+`<state root>` with a warning if `~/.metask/sessions` is unwritable). Product
+configuration, credentials, MCP settings, `models.toml`, TinyKG, and memdir
+stay under `<state root>`.
 
 Saved session files (`meta.json` and `transcript.jsonl`) follow the cross-version
 contract in [doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md):

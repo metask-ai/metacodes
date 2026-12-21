@@ -7,6 +7,7 @@ const runtime_settings = @import("runtime_settings.zig");
 const pfs = @import("platform").fs;
 const pdir = @import("platform").dir;
 const transcript = @import("metacodes-coding").core.transcript;
+const state_root_mod = @import("metacodes-base").util.state_root;
 const session_import = @import("metacodes-coding").core.session_import;
 const session_bundle = @import("metacodes-coding").core.session_bundle;
 const skill_catalog_handles = @import("skill_catalog_handles.zig");
@@ -75,9 +76,9 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
     const root = try stateRoot(failure);
     const writer_product = runtime_settings.writerProduct();
     const imported = (if (foreign) |source|
-        session_import.importFileWithProduct(allocator, root, cwd, source, request.path, writer_product)
+        session_import.importFileWithProduct(allocator, root, cwd.canonical, source, request.path, writer_product)
     else
-        session_bundle.restoreWithProduct(allocator, root, cwd, request.path, request.report_id, writer_product)) catch |err| return switch (err) {
+        session_bundle.restoreWithProduct(allocator, root, cwd.canonical, request.path, request.report_id, writer_product)) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.InvalidReportId => provider.invalid(failure, "invalid_report_id", &.{.{ .key = "report_id", .value = request.report_id orelse "" }}),
         error.FileNotReadable => importRefused(failure, "the session file cannot be read", "file_not_readable", request),
@@ -88,7 +89,7 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
         error.UnsupportedTranscriptFormat => unsupportedImportRefused(arena, failure, request),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the imported session cannot be saved", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };
-    const sessions = transcript.listSessions(cwd, root, arena) catch return unreadable(failure);
+    const sessions = transcript.listSessions(cwd.canonical, root, arena) catch return unreadable(failure);
     const entry = transcript.findSession(sessions, imported.id.bytes[0..]) orelse return unreadable(failure);
     var out = Writer.init();
     defer out.deinit();
@@ -131,8 +132,8 @@ pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
     const request = try provider.parse(ListRequest, arena, request_json, failure);
     const cwd = try canonicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
-    const sessions = transcript.listSessions(cwd, root, arena) catch return unreadable(failure);
-    const project_dir = transcript.projectDir(arena, root, cwd) catch return auth.outOfMemory(failure);
+    const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
+    const project_dir = transcript.projectDir(arena, root, cwd.canonical) catch return auth.outOfMemory(failure);
     var out = Writer.init();
     defer out.deinit();
     writeList(&out, project_dir, sessions) catch return auth.outOfMemory(failure);
@@ -146,7 +147,7 @@ pub fn resolveSessionId(request_json: []const u8, failure: *Failure) Error![]u8 
     const request = try provider.parse(ResolveRequest, arena, request_json, failure);
     const cwd = try canonicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
-    const sessions = transcript.listSessions(cwd, root, arena) catch return unreadable(failure);
+    const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
     const entry = transcript.findSession(sessions, request.query) orelse
         return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "no saved session in this directory matches the query", "no_matching_session", &.{.{ .key = "query", .value = request.query }});
     var out = Writer.init();
@@ -165,7 +166,9 @@ pub fn readMessages(request_json: []const u8, failure: *Failure) Error![]u8 {
     if (request.limit == 0 or request.limit > MAX_PAGE) return provider.invalid(failure, "invalid_limit", &.{});
     const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
     if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return sessionNotFound(failure, request.session_id);
-    const dir = transcript.sessionDir(arena, root, cwd, id) catch return auth.outOfMemory(failure);
+    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
+        return sessionNotFound(failure, request.session_id);
+    const dir = found.path;
 
     const file = std.fmt.allocPrintSentinel(arena, "{s}/transcript.jsonl", .{dir}, 0) catch return auth.outOfMemory(failure);
     if (!pfs.exists(file.ptr)) return sessionNotFound(failure, request.session_id);
@@ -209,7 +212,7 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    transcript.deleteSession(arena, root, cwd, id) catch |err| return switch (err) {
+    transcript.deleteSession(arena, root, cwd.raw, id) catch |err| return switch (err) {
         error.NotFound => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
         error.SessionOpen => provider.reject(
@@ -246,7 +249,9 @@ pub fn exportSession(request_json: []const u8, failure: *Failure) Error![]u8 {
     if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return sessionNotFound(failure, request.session_id);
     if (!isExistingDir(arena, request.dest_dir))
         return provider.invalid(failure, "invalid_dest_dir", &.{.{ .key = "dest_dir", .value = request.dest_dir }});
-    const dir = transcript.sessionDir(arena, root, cwd, id) catch return auth.outOfMemory(failure);
+    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
+        return sessionNotFound(failure, request.session_id);
+    const dir = found.path;
 
     var bundle = session_bundle.collect(allocator, dir) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
@@ -300,7 +305,17 @@ fn stateRoot(failure: *Failure) Error!transcript.StateRoot {
     return .{ .path = try auth.resolvedSessionsRoot(failure) };
 }
 
-fn canonicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failure) Error![]const u8 {
+fn legacyRoot() ?transcript.StateRoot {
+    const legacy = state_root_mod.legacySessionsRoot() orelse return null;
+    return .{ .path = legacy };
+}
+
+const CwdPair = struct {
+    canonical: []const u8,
+    raw: []const u8,
+};
+
+fn canonicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failure) Error!CwdPair {
     const cwd = try host_path.fromJson(arena, failure, "cwd", host_cwd);
     if (cwd.len == 0 or !std.fs.path.isAbsolute(cwd))
         return provider.invalid(failure, "invalid_cwd", &.{.{ .key = "cwd", .value = cwd }});
@@ -312,7 +327,11 @@ fn canonicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failur
     var listing = pdir.open(root_z.ptr) orelse
         return provider.invalid(failure, "invalid_cwd", &.{.{ .key = "cwd", .value = cwd }});
     pdir.close(&listing);
-    return workspace.root;
+    const canonical = transcript.canonicalSessionCwd(arena, cwd) catch |err| return switch (err) {
+        error.OutOfMemory => auth.outOfMemory(failure),
+        error.InvalidCwd => provider.invalid(failure, "invalid_cwd", &.{.{ .key = "cwd", .value = cwd }}),
+    };
+    return .{ .canonical = canonical, .raw = cwd };
 }
 
 fn unreadable(failure: *Failure) Error {
@@ -496,4 +515,95 @@ fn writeExtraMembers(out: *Writer, arena: std.mem.Allocator, raw_members: []cons
         try out.raw(":");
         try out.raw(val_raw);
     }
+}
+
+test "agentcore transcript resolves legacy symlink hash and transitional legacy root" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const real_work = try std.fmt.allocPrint(a, "{s}/real-proj", .{base});
+    defer a.free(real_work);
+    const link_work = try std.fmt.allocPrint(a, "{s}/link-proj", .{base});
+    defer a.free(link_work);
+    const new_sessions = try std.fmt.allocPrint(a, "{s}/metask-sessions", .{base});
+    defer a.free(new_sessions);
+    const old_state = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_state);
+
+    const util_fs = @import("metacodes-base").util.fs;
+    try util_fs.mkdirParents(real_work);
+    try util_fs.mkdirParents(new_sessions);
+    try util_fs.mkdirParents(old_state);
+    try tmp.dir.symLink(std.testing.io, real_work, "link-proj", .{ .is_directory = true });
+
+    const legacy_hash = transcript.hashCwd(link_work);
+    const sid_legacy_hash = transcript.genSessionId();
+    const legacy_hash_dir = try transcript.sessionDirForHash(a, .{ .path = new_sessions }, legacy_hash[0..], sid_legacy_hash);
+    defer a.free(legacy_hash_dir);
+    try util_fs.mkdirParents(legacy_hash_dir);
+    {
+        const mp = try std.fmt.allocPrintSentinel(a, "{s}/meta.json", .{legacy_hash_dir}, 0);
+        defer a.free(mp);
+        const fd = pfs.open(mp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":200,\"message_count\":1,\"title_guess\":\"legacy-hash\",\"compact_boundary\":0,\"compact_summary\":null}\n"));
+        const tp = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{legacy_hash_dir}, 0);
+        defer a.free(tp);
+        const tfd = pfs.open(tp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(tfd >= 0);
+        defer pfs.close(tfd);
+        try std.testing.expect(pfs.writeAll(tfd, "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"legacy-hash\"}]}\n"));
+    }
+
+    const sid_old_root = transcript.genSessionId();
+    const old_root_dir = try transcript.sessionDir(a, .{ .path = old_state }, real_work, sid_old_root);
+    defer a.free(old_root_dir);
+    try util_fs.mkdirParents(old_root_dir);
+    {
+        const mp = try std.fmt.allocPrintSentinel(a, "{s}/meta.json", .{old_root_dir}, 0);
+        defer a.free(mp);
+        const fd = pfs.open(mp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":100,\"message_count\":1,\"title_guess\":\"old-root\",\"compact_boundary\":0,\"compact_summary\":null}\n"));
+        const tp = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{old_root_dir}, 0);
+        defer a.free(tp);
+        const tfd = pfs.open(tp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(tfd >= 0);
+        defer pfs.close(tfd);
+        try std.testing.expect(pfs.writeAll(tfd, "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"old-root\"}]}\n"));
+    }
+
+    state_root_mod.resetForTest();
+    defer state_root_mod.resetForTest();
+    try state_root_mod.setFlagOverride(old_state);
+    try state_root_mod.setSessionsFlagOverride(new_sessions);
+    try state_root_mod.setLegacySessionsRoot(old_state);
+
+    var req_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+    const list_req = try std.fmt.bufPrint(&req_buf, "{{\"cwd\":\"{s}\"}}", .{link_work});
+    var failure: Failure = undefined;
+    const list_json = try listSessions(list_req, &failure);
+    defer allocator.free(list_json);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, sid_legacy_hash.asSlice()) != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, sid_old_root.asSlice()) != null);
+
+    var read_buf: [std.fs.max_path_bytes + 128]u8 = undefined;
+    const read_req = try std.fmt.bufPrint(&read_buf, "{{\"cwd\":\"{s}\",\"session_id\":\"{s}\"}}", .{ link_work, sid_old_root.asSlice() });
+    const read_json = try readMessages(read_req, &failure);
+    defer allocator.free(read_json);
+    try std.testing.expect(std.mem.indexOf(u8, read_json, "old-root") != null);
+
+    var runtime = try AgentRuntime.create(a, .{});
+    defer runtime.destroy() catch {};
+    const del_req = try std.fmt.bufPrint(&read_buf, "{{\"cwd\":\"{s}\",\"session_id\":\"{s}\"}}", .{ link_work, sid_legacy_hash.asSlice() });
+    const del_json = try deleteSession(runtime, del_req, &failure);
+    defer allocator.free(del_json);
+    try std.testing.expect(std.mem.indexOf(u8, del_json, "\"deleted\":true") != null);
+    try std.testing.expect((try transcript.resolveExistingSessionDir(a, .{ .path = new_sessions }, link_work, sid_legacy_hash)) == null);
 }

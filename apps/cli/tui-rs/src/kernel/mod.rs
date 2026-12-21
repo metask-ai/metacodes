@@ -619,6 +619,8 @@ pub const SESSIONS_ENV: &str = "METACODES_SESSIONS_DIR";
 
 pub const METASK_HOME_ENV: &str = "METASK_HOME";
 
+pub const SHARED_HOME_DIR: &str = ".metask";
+
 pub const SHARED_SESSIONS_SUBDIR: &str = "sessions";
 
 pub const INSTALL_MANIFEST: &str = "etc/metacodes/install.json";
@@ -806,6 +808,21 @@ fn validate_sessions_path(
     Ok(trim_trailing_separators(plain))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionsRootSource {
+    Flag,
+    Env,
+    MetaskHome,
+    StateRoot,
+    DefaultShared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSessionsRoot {
+    pub path: std::path::PathBuf,
+    pub source: SessionsRootSource,
+}
+
 pub fn resolve_sessions_root(
     flag: Option<&std::path::Path>,
     env: Option<std::ffi::OsString>,
@@ -823,6 +840,85 @@ pub fn resolve_sessions_root(
             .map(|p| Some(p.join(SHARED_SESSIONS_SUBDIR)));
     }
     Ok(None)
+}
+
+pub fn resolve_sessions_root_with_defaults(
+    flag: Option<&std::path::Path>,
+    env: Option<std::ffi::OsString>,
+    metask_home: Option<std::ffi::OsString>,
+    state_flag: Option<&std::path::Path>,
+    state_env: Option<std::ffi::OsString>,
+    state_root: &std::path::Path,
+    home: HomeInputs,
+) -> Result<ResolvedSessionsRoot, SessionsRootError> {
+    resolve_sessions_root_with_defaults_in(
+        flag,
+        env,
+        metask_home,
+        state_flag,
+        state_env,
+        state_root,
+        home,
+        cfg!(windows),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_sessions_root_with_defaults_in(
+    flag: Option<&std::path::Path>,
+    env: Option<std::ffi::OsString>,
+    metask_home: Option<std::ffi::OsString>,
+    state_flag: Option<&std::path::Path>,
+    state_env: Option<std::ffi::OsString>,
+    state_root: &std::path::Path,
+    home: HomeInputs,
+    windows: bool,
+) -> Result<ResolvedSessionsRoot, SessionsRootError> {
+    let given = |v: Option<std::ffi::OsString>| v.filter(|d| !d.is_empty());
+    if let Some(dir) = flag.filter(|d| !d.as_os_str().is_empty()) {
+        return validate_sessions_path(dir.to_path_buf()).map(|path| ResolvedSessionsRoot {
+            path,
+            source: SessionsRootSource::Flag,
+        });
+    }
+    if let Some(dir) = given(env) {
+        return validate_sessions_path(std::path::PathBuf::from(dir)).map(|path| {
+            ResolvedSessionsRoot {
+                path,
+                source: SessionsRootSource::Env,
+            }
+        });
+    }
+    if let Some(dir) = given(metask_home) {
+        return validate_sessions_path(std::path::PathBuf::from(dir)).map(|p| {
+            ResolvedSessionsRoot {
+                path: p.join(SHARED_SESSIONS_SUBDIR),
+                source: SessionsRootSource::MetaskHome,
+            }
+        });
+    }
+    let explicit_state =
+        state_flag.is_some_and(|d| !d.as_os_str().is_empty()) || given(state_env).is_some();
+    if explicit_state {
+        return Ok(ResolvedSessionsRoot {
+            path: trim_trailing_separators(without_verbatim(state_root.to_path_buf())),
+            source: SessionsRootSource::StateRoot,
+        });
+    }
+    if let Some(home_dir) = home_from_in(home, windows) {
+        return Ok(ResolvedSessionsRoot {
+            path: trim_trailing_separators(
+                without_verbatim(home_dir)
+                    .join(SHARED_HOME_DIR)
+                    .join(SHARED_SESSIONS_SUBDIR),
+            ),
+            source: SessionsRootSource::DefaultShared,
+        });
+    }
+    Ok(ResolvedSessionsRoot {
+        path: trim_trailing_separators(without_verbatim(state_root.to_path_buf())),
+        source: SessionsRootSource::StateRoot,
+    })
 }
 
 fn manifest_root(prefix: &std::path::Path) -> Result<Option<std::path::PathBuf>, StateRootError> {

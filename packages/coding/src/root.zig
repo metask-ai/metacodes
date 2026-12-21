@@ -92,6 +92,7 @@ pub const core = struct {
     pub const session_bundle = @import("core/session_bundle.zig");
     pub const session_import = @import("core/session_import.zig");
     pub const session_lock = @import("core/session_lock.zig");
+    pub const session_migrate = @import("core/session_migrate.zig");
     pub const session_query = @import("core/session_query.zig");
     pub const system_prompt = @import("core/system_prompt.zig");
     pub const task_store = @import("core/task_store.zig");

@@ -130,6 +130,7 @@ const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const MessagePosition = @import("metacodes-kernel").conversation.MessagePosition;
 const transcript = @import("metacodes-coding").core.transcript;
 const session_lock = @import("metacodes-coding").core.session_lock;
+const session_migrate = @import("metacodes-coding").core.session_migrate;
 const workspace_policy = @import("metacodes-guard").core.workspace_policy;
 const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const wire = @import("metacodes-coding").core.protocol.wire;
@@ -923,8 +924,12 @@ pub const SessionHost = struct {
         hosted.messages = conversation.len();
 
         if (self.options.transcripts) {
+            const session_cwd = transcript.canonicalSessionCwd(request_arena.allocator(), session.workspace.root) catch session.workspace.root;
             if (spec.mode == .@"resume") {
-                const dir = try transcript.sessionDir(self.gpa, session.workspace.stateRoot(), session.workspace.root, hosted.id);
+                const dir = if (restore.resolved_dir.len > 0)
+                    try self.gpa.dupe(u8, restore.resolved_dir)
+                else
+                    try transcript.sessionDir(self.gpa, session.workspace.stateRoot(), session_cwd, hosted.id);
                 if (restore.session_lock) |held_lock| {
                     restore.session_lock = null;
                     hosted.writer = transcript.Writer.openExistingWithLock(self.gpa, dir, hosted.model, conversation.len(), held_lock);
@@ -933,7 +938,7 @@ pub const SessionHost = struct {
                     hosted.writer = try transcript.Writer.openExisting(self.gpa, dir, hosted.model, conversation.len());
                 }
             } else {
-                hosted.writer = try transcript.Writer.init(self.gpa, session.workspace.root, session.workspace.stateRoot(), hosted.model, hosted.id);
+                hosted.writer = try transcript.Writer.init(self.gpa, session_cwd, session.workspace.stateRoot(), hosted.model, hosted.id);
                 // A fresh conversation under a reused id must not resume the
                 // old one: replace the file now rather than at the first Run.
                 hosted.writer.?.rewriteOnNextFlush();
@@ -1047,11 +1052,24 @@ const HostRestore = struct {
     permission: types.PermissionMode,
     record: ?ui_request_store.Suspended = null,
     session_lock: ?session_lock.SessionLock = null,
+    resolved_dir: []const u8 = "",
 
     fn read(ctx: *anyopaque, conversation: *Conversation) agent_session.RestoredSessionState.ReadError!void {
         const self: *HostRestore = @ptrCast(@alignCast(ctx));
         const hosted = self.hosted;
-        const dir = try transcript.sessionDir(self.arena, self.policy.stateRoot(), self.policy.root, hosted.id);
+        const session_cwd = transcript.canonicalSessionCwd(self.arena, self.policy.root) catch self.policy.root;
+        const found = try transcript.resolveExistingSessionDirWithLegacyRoot(self.arena, self.policy.stateRoot(), null, self.policy.root, hosted.id);
+        var dir: []const u8 = if (found) |f| f.path else try transcript.sessionDir(self.arena, self.policy.stateRoot(), session_cwd, hosted.id);
+        if (found) |f| {
+            if (f.is_legacy_hash and hosted.host.options.transcripts) {
+                try transcript.checkWritableFormat(f.path, hosted.gpa);
+                const canonical_hash = try transcript.sessionCwdHash(self.arena, session_cwd);
+                if (session_migrate.migrateSingleSession(self.arena, f.path, self.policy.stateRoot().path, canonical_hash[0..], hosted.id)) |_| {
+                    dir = try transcript.sessionDir(self.arena, self.policy.stateRoot(), session_cwd, hosted.id);
+                } else |_| {}
+            }
+        }
+        self.resolved_dir = dir;
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;

@@ -84,6 +84,7 @@ pub const transcript = @import("metacodes-coding").core.transcript;
 pub const session_autotitle = @import("metacodes-coding").core.session_autotitle;
 pub const session_autotitle_runner = @import("metacodes-session").core.session_autotitle_runner;
 pub const session_lock = @import("metacodes-coding").core.session_lock;
+pub const session_migrate = @import("metacodes-coding").core.session_migrate;
 pub const session_query = @import("metacodes-coding").core.session_query;
 pub const event_journal = @import("metacodes-base").util.event_journal; // bounded seq+epoch event log for SSE-style replay
 pub const session_host = @import("metacodes-session").core.session_host; // multi-session service over AgentSession for network Hosts

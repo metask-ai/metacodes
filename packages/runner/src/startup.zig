@@ -49,6 +49,8 @@ const state_recovery = @import("metacodes-base").app.state_recovery;
 const abort = @import("metacodes-internal").util.abort;
 const tool_result_metrics = @import("metacodes-internal").core.tool_result_metrics;
 const transcript = @import("metacodes-internal").core.transcript;
+const session_migrate = @import("metacodes-internal").core.session_migrate;
+const state_root_mod = @import("metacodes-base").util.state_root;
 const next_step = @import("metacodes-base").next_step;
 const teamwork_command = @import("metacodes-internal").teamwork.command;
 const teamwork_mcp_server = @import("metacodes-internal").teamwork.mcp_server;
@@ -241,9 +243,27 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         };
     }
     if (config.sessions_root.len > 0 and !std.mem.eql(u8, config.sessions_root, config.state_root)) {
-        @import("metacodes-internal").util.fs.mkdirParents(config.sessions_root) catch |err| {
-            std.debug.print("warning: cannot create the sessions root {s} ({s}); sessions will not persist\n", .{ config.sessions_root, @errorName(err) });
-        };
+        const is_default_shared = if (state_root_mod.resolveSessionsRoot()) |resolved|
+            resolved.source == .default_shared
+        else |_|
+            false;
+        if (is_default_shared and config.state_root.len > 0) {
+            var mig = session_migrate.runStartupMigration(allocator, config.state_root, config.sessions_root) catch null;
+            defer if (mig) |*m| m.deinit(allocator);
+            if (mig) |m| {
+                if (m.used_fallback) {
+                    if (m.warning) |w| std.debug.print("{s}\n", .{w});
+                    _ = state_root_mod.fallbackSessionsRootToStateRoot() catch {};
+                    config.sessions_root = config.state_root;
+                } else {
+                    state_root_mod.setLegacySessionsRoot(config.state_root) catch {};
+                }
+            }
+        } else {
+            @import("metacodes-internal").util.fs.mkdirParents(config.sessions_root) catch |err| {
+                std.debug.print("warning: cannot create the sessions root {s} ({s}); sessions will not persist\n", .{ config.sessions_root, @errorName(err) });
+            };
+        }
     }
     const recovered_state = recoverOrphanedState(allocator, init.io, config.state_root);
     const hands_recovered_over = recovered_state != null and !config.check_providers and frontend.host == .terminal and sessionMode(config) == .interactive;
@@ -1500,8 +1520,8 @@ fn dumpPluginsAndExit(app: *app_mod.App) noreturn {
 /// The id of the stored session of the working directory that `--resume
 /// <query>` names, by the rule `/resume <id>` uses (`transcript.findSession`).
 /// Says why on stderr when there is none.
-fn resolveResumeSession(allocator: std.mem.Allocator, state_root: []const u8, query: []const u8) error{ResumeTargetNotFound}![]const u8 {
-    if (state_root.len == 0) {
+fn resolveResumeSession(allocator: std.mem.Allocator, sessions_root_path: []const u8, query: []const u8) error{ResumeTargetNotFound}![]const u8 {
+    if (sessions_root_path.len == 0) {
         std.debug.print("error: --resume: there is no state root, so no stored sessions (set HOME or --state-dir)\n", .{});
         return error.ResumeTargetNotFound;
     }
@@ -1510,7 +1530,8 @@ fn resolveResumeSession(allocator: std.mem.Allocator, state_root: []const u8, qu
         return error.ResumeTargetNotFound;
     };
     defer allocator.free(cwd);
-    const list = transcript.listSessions(cwd, .{ .path = state_root }, allocator) catch |err| {
+    const legacy_root: ?transcript.StateRoot = if (state_root_mod.legacySessionsRoot()) |p| .{ .path = p } else null;
+    const list = transcript.listSessionsMerged(cwd, .{ .path = sessions_root_path }, legacy_root, allocator) catch |err| {
         std.debug.print("error: --resume: cannot list the sessions of {s} ({s})\n", .{ cwd, @errorName(err) });
         return error.ResumeTargetNotFound;
     };
@@ -1519,6 +1540,21 @@ fn resolveResumeSession(allocator: std.mem.Allocator, state_root: []const u8, qu
         std.debug.print("error: no session matching '{s}' in {s} (/resume lists them)\n", .{ query, cwd });
         return error.ResumeTargetNotFound;
     };
+    if (session_id.SessionId.fromSlice(entry.id)) |parsed_id| {
+        const canonical_dir = transcript.sessionDir(allocator, .{ .path = sessions_root_path }, cwd, parsed_id) catch null;
+        defer if (canonical_dir) |d| allocator.free(d);
+        if (canonical_dir) |expected_dir| {
+            if (!std.mem.eql(u8, entry.path, expected_dir)) {
+                const can_migrate = if (transcript.checkWritableFormat(entry.path, allocator)) |_| true else |_| false;
+                if (can_migrate) {
+                    const canonical_hash = transcript.sessionCwdHash(allocator, cwd) catch null;
+                    if (canonical_hash) |h| {
+                        _ = session_migrate.migrateSingleSession(allocator, entry.path, sessions_root_path, h[0..], parsed_id) catch {};
+                    }
+                }
+            }
+        }
+    }
     return allocator.dupe(u8, entry.id) catch {
         std.debug.print("error: --resume: out of memory\n", .{});
         return error.ResumeTargetNotFound;

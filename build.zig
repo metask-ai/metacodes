@@ -3138,6 +3138,26 @@ pub fn build(b: *std.Build) void {
         session_autotitle_step.dependOn(&addTestRunArtifact(b, t).step);
     }
 
+    const session_migrate_step = b.step("test:session-migrate", "Run session_migrate_test L2 component suite");
+    {
+        const m = b.createModule(.{
+            .root_source_file = b.path("tests/component/session_migrate_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        m.addImport("harness", test_harness_mod);
+        m.addImport("test_core", test_core_mod);
+        m.addImport("test_runner", test_runner_mod);
+        addPlatform(b, m);
+        const t = addRecordedTest(b, .{
+            .name = "session-migrate-l2",
+            .root_module = m,
+            .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
+        });
+        session_migrate_step.dependOn(&addTestRunArtifact(b, t).step);
+    }
+
     const new_step = b.step("test:new", "Run only the new e2e-framework L2 component tests");
     const new_files = [_][]const u8{
         "tests/component/user_context_inject_test.zig",
@@ -3165,6 +3185,7 @@ pub fn build(b: *std.Build) void {
         "tests/component/skill_fileref_test.zig",
         "tests/component/transcript_roundtrip_test.zig",
         "tests/component/session_autotitle_test.zig",
+        "tests/component/session_migrate_test.zig",
         "tests/component/headless_json_test.zig",
         "tests/component/compound_perm_test.zig",
         "tests/component/protected_skill_inject_test.zig",

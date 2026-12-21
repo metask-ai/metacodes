@@ -487,7 +487,13 @@ pub const SessionFiles = struct {
 
     pub fn init(gpa: std.mem.Allocator, root: []const u8, id: @import("metacodes-base").util.session_id.SessionId) !SessionFiles {
         if (root.len == 0) return error.NoHome;
-        const cwd = try @import("metacodes-base").util.fs.getCwd(gpa);
+        const raw_cwd = try @import("metacodes-base").util.fs.getCwd(gpa);
+        errdefer gpa.free(raw_cwd);
+        const cwd = transcript.canonicalSessionCwd(gpa, raw_cwd) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidCwd => raw_cwd,
+        };
+        if (cwd.ptr != raw_cwd.ptr) gpa.free(raw_cwd);
         errdefer gpa.free(cwd);
         return .{ .cwd = cwd, .dir = try transcript.sessionDir(gpa, .{ .path = root }, cwd, id) };
     }
@@ -5100,10 +5106,15 @@ pub const App = struct {
         const sessions_dir = app.sessionsRoot();
         if (sessions_dir.len == 0) return error.NoHome;
 
-        const cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
-        defer app.allocator.free(cwd);
+        const raw_cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
+        defer app.allocator.free(raw_cwd);
+        const canon_cwd = transcript.canonicalSessionCwd(app.allocator, raw_cwd) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidCwd => null,
+        };
+        defer if (canon_cwd) |c| app.allocator.free(c);
 
-        const dir = try transcript.sessionDir(app.allocator, .{ .path = sessions_dir }, cwd, app.session_id);
+        const dir = try transcript.sessionDir(app.allocator, .{ .path = sessions_dir }, canon_cwd orelse raw_cwd, app.session_id);
         errdefer app.allocator.free(dir);
         try @import("metacodes-internal").util.fs.mkdirParents(dir);
         if (app.borrowed_session_dir) |prev| app.allocator.free(prev);
@@ -5126,6 +5137,26 @@ pub const App = struct {
         const sessions_dir = app.sessionsRoot();
         const files = try SessionFiles.init(app.allocator, sessions_dir, app.session_id);
         defer files.deinit(app.allocator);
+        if (!SessionFiles.hasTranscript(files.dir)) {
+            if (@import("metacodes-internal").util.fs.getCwd(app.allocator)) |raw_cwd| {
+                defer app.allocator.free(raw_cwd);
+                const legacy_root: ?transcript.StateRoot = if (@import("metacodes-base").util.state_root.legacySessionsRoot()) |p| .{ .path = p } else null;
+                if (transcript.resolveExistingSessionDirWithLegacyRoot(app.allocator, .{ .path = sessions_dir }, legacy_root, raw_cwd, app.session_id) catch null) |found| {
+                    defer found.deinit(app.allocator);
+                    if (found.is_legacy_root or found.is_legacy_hash) {
+                        transcript.checkWritableFormat(found.path, app.allocator) catch |err| {
+                            if (err == error.UnsupportedTranscriptFormat) {
+                                if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
+                                app.transcript_format_unsupported = SessionFiles.diagnosticAt(found.path, app.allocator);
+                            }
+                            return err;
+                        };
+                        const canonical_hash = try transcript.sessionCwdHash(app.allocator, files.cwd);
+                        _ = @import("metacodes-internal").core.session_migrate.migrateSingleSession(app.allocator, found.path, sessions_dir, canonical_hash[0..], app.session_id) catch {};
+                    }
+                }
+            } else |_| {}
+        }
         files.checkWritable(app.allocator) catch |err| {
             app.recordTranscriptError(files, err);
             return err;

@@ -187,7 +187,8 @@ fn reproduce(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, sessi
     const transcript_path = try std.fs.path.join(arena, &.{ extracted, "files", session_bundle.transcript_name });
     if (!isExistingFile(io, transcript_path)) return error.NoSessionAttached;
 
-    const cwd = try util_fs.getCwd(arena);
+    const raw_cwd = try util_fs.getCwd(arena);
+    const cwd = transcript.canonicalSessionCwd(arena, raw_cwd) catch raw_cwd;
     const report_id = reportId(arena, report) orelse std.fs.path.stem(target);
     const sessions: transcript.StateRoot = .{ .path = sessions_root };
     const restored = try session_bundle.restore(arena, sessions, cwd, transcript_path, report_id);

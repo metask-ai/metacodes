@@ -466,6 +466,159 @@ fn the_sessions_root_prefers_the_flag_then_the_environment_then_none() {
     );
 }
 
+#[test]
+fn the_sessions_root_matches_zig_5_level_d19_precedence() {
+    use metacodes_tui::kernel::HomeInputs;
+    use metacodes_tui::kernel::SessionsRootSource;
+    use metacodes_tui::kernel::resolve_sessions_root_with_defaults_in;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    let some = |s: &str| Some(std::ffi::OsString::from(s));
+    let posix_home = HomeInputs {
+        home: some("/home/u"),
+        ..Default::default()
+    };
+    let state_default = Path::new("/home/u/.metacodes");
+
+    let level5 = resolve_sessions_root_with_defaults_in(
+        None,
+        None,
+        None,
+        None,
+        None,
+        state_default,
+        posix_home.clone(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(level5.source, SessionsRootSource::DefaultShared);
+    assert_eq!(level5.path, PathBuf::from("/home/u/.metask/sessions"));
+
+    let install_default = resolve_sessions_root_with_defaults_in(
+        None,
+        None,
+        None,
+        None,
+        None,
+        Path::new("/opt/mc/state"),
+        posix_home.clone(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(install_default.source, SessionsRootSource::DefaultShared);
+    assert_eq!(
+        install_default.path,
+        PathBuf::from("/home/u/.metask/sessions")
+    );
+
+    let install_no_home = resolve_sessions_root_with_defaults_in(
+        None,
+        None,
+        None,
+        None,
+        None,
+        Path::new("/opt/mc/state"),
+        HomeInputs::default(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(install_no_home.source, SessionsRootSource::StateRoot);
+    assert_eq!(install_no_home.path, PathBuf::from("/opt/mc/state"));
+
+    let level4_flag = resolve_sessions_root_with_defaults_in(
+        None,
+        None,
+        None,
+        Some(Path::new("/explicit/state")),
+        None,
+        Path::new("/explicit/state"),
+        posix_home.clone(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(level4_flag.source, SessionsRootSource::StateRoot);
+    assert_eq!(level4_flag.path, PathBuf::from("/explicit/state"));
+
+    let level4_env = resolve_sessions_root_with_defaults_in(
+        None,
+        None,
+        None,
+        None,
+        some("/env/state"),
+        Path::new("/env/state"),
+        posix_home.clone(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(level4_env.source, SessionsRootSource::StateRoot);
+    assert_eq!(level4_env.path, PathBuf::from("/env/state"));
+
+    let level3 = resolve_sessions_root_with_defaults_in(
+        None,
+        None,
+        some(&abs("mk")),
+        Some(Path::new("/explicit/state")),
+        some("/env/state"),
+        Path::new("/explicit/state"),
+        posix_home.clone(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(level3.source, SessionsRootSource::MetaskHome);
+    assert_eq!(level3.path, PathBuf::from(&abs("mk")).join("sessions"));
+
+    let level2 = resolve_sessions_root_with_defaults_in(
+        None,
+        some(&abs("sess-env")),
+        some(&abs("mk")),
+        Some(Path::new("/explicit/state")),
+        None,
+        Path::new("/explicit/state"),
+        posix_home.clone(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(level2.source, SessionsRootSource::Env);
+    assert_eq!(level2.path, PathBuf::from(&abs("sess-env")));
+
+    let level1 = resolve_sessions_root_with_defaults_in(
+        Some(Path::new(&abs("sess-flag"))),
+        some(&abs("sess-env")),
+        some(&abs("mk")),
+        Some(Path::new("/explicit/state")),
+        None,
+        Path::new("/explicit/state"),
+        posix_home,
+        false,
+    )
+    .unwrap();
+    assert_eq!(level1.source, SessionsRootSource::Flag);
+    assert_eq!(level1.path, PathBuf::from(&abs("sess-flag")));
+
+    let win_default = resolve_sessions_root_with_defaults_in(
+        None,
+        None,
+        None,
+        None,
+        None,
+        Path::new(r"C:\Users\me\.metacodes"),
+        HomeInputs {
+            profile: some(r"C:\Users\me"),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(win_default.source, SessionsRootSource::DefaultShared);
+    assert_eq!(
+        win_default.path,
+        PathBuf::from(r"C:\Users\me")
+            .join(".metask")
+            .join("sessions")
+    );
+}
+
 #[cfg(feature = "kernel")]
 #[test]
 fn a_real_start_with_sessions_dir_keeps_state_files_in_state_dir() {
