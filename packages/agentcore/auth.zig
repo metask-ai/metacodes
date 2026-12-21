@@ -148,14 +148,16 @@ pub fn resolvedSessionsRoot(failure: *Failure) Error![]const u8 {
 
 pub fn sessionsRootRefusal(err: state_root.Error) []const u8 {
     return switch (err) {
-        error.StateRootVerbatimUnsupported => if (platform.paths.metacodesSessionsDirEnv()) |env|
-            if (env.len != 0)
-                @import("host_path.zig").refusal("the sessions root (METACODES_SESSIONS_DIR)")
-            else
-                @import("host_path.zig").refusal("the state root (METACODES_HOME)")
-        else
-            @import("host_path.zig").refusal("the state root (METACODES_HOME)"),
-        else => "no sessions root: pass RuntimeSettingsV1.sessions_dir, set METACODES_SESSIONS_DIR, pass RuntimeSettingsV1.state_dir, or set METACODES_HOME",
+        error.StateRootVerbatimUnsupported => blk: {
+            if (platform.paths.metacodesSessionsDirEnv()) |env| {
+                if (env.len != 0) break :blk @import("host_path.zig").refusal("the sessions root (METACODES_SESSIONS_DIR)");
+            }
+            if (platform.paths.metaskHomeEnv()) |metask| {
+                if (metask.len != 0) break :blk @import("host_path.zig").refusal("the sessions root (METASK_HOME)");
+            }
+            break :blk @import("host_path.zig").refusal("the state root (METACODES_HOME)");
+        },
+        else => "no sessions root: pass RuntimeSettingsV1.sessions_dir, set METACODES_SESSIONS_DIR, set METASK_HOME, pass RuntimeSettingsV1.state_dir, or set METACODES_HOME",
     };
 }
 

@@ -49,6 +49,61 @@ const held_until_exit: []const RelPath = if (is_windows) &.{ &.{ "bin", exe_name
 
 pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.Writer) anyerror!Outcome {
     const log: update.Log = .{ .w = out, .label = "uninstall" };
+    const shared_homes = try defaultSharedHomes(arena, log);
+    return runWithSharedHomes(arena, io, options, shared_homes, out);
+}
+
+fn defaultSharedHomes(arena: std.mem.Allocator, log: update.Log) ![]const []const u8 {
+    return collectSharedHomes(arena, platform.paths.metaskHomeEnv(), platform.paths.homeDir(), is_windows, log);
+}
+
+fn isAbsoluteForStyle(path: []const u8, windows_style: bool) bool {
+    if (windows_style == is_windows) return std.fs.path.isAbsolute(path);
+    if (windows_style) {
+        if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and (path[2] == '\\' or path[2] == '/')) return true;
+        return path.len >= 2 and ((path[0] == '\\' and path[1] == '\\') or (path[0] == '/' and path[1] == '/'));
+    }
+    return path.len >= 1 and path[0] == '/';
+}
+
+fn collectSharedHomes(
+    arena: std.mem.Allocator,
+    metask_home_opt: ?[]const u8,
+    home_opt: ?[]const u8,
+    windows_style: bool,
+    log: update.Log,
+) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    if (metask_home_opt) |metask_home| {
+        if (metask_home.len > 0) {
+            if (platform.fs.win32VerbatimForm(metask_home) == .unsupported) {
+                log.note("refused to uninstall: METASK_HOME ({s}) is an unsupported verbatim path and cannot be verified safely", .{metask_home});
+                return error.ContainsSharedSessions;
+            }
+            const stripped = try stripVerbatimNormalizedStrict(arena, metask_home, windows_style);
+            if (!isAbsoluteForStyle(stripped, windows_style)) {
+                log.note("refused to uninstall: METASK_HOME ({s}) is not a valid absolute path and cannot be verified safely", .{metask_home});
+                return error.ContainsSharedSessions;
+            }
+            try list.append(arena, try arena.dupe(u8, metask_home));
+        }
+    }
+    if (home_opt) |home| {
+        if (home.len > 0) {
+            try list.append(arena, try std.fs.path.join(arena, &.{ home, ".metask" }));
+        }
+    }
+    return list.items;
+}
+
+fn runWithSharedHomes(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    options: Options,
+    shared_homes: []const []const u8,
+    out: *std.Io.Writer,
+) anyerror!Outcome {
+    const log: update.Log = .{ .w = out, .label = "uninstall" };
     if (!std.fs.path.isAbsolute(options.prefix) or std.fs.path.dirname(options.prefix) == null) return error.UnsafePrefix;
     const expected_executable = try std.fs.path.join(arena, &.{ options.prefix, "bin", exe_name });
     if (!samePath(expected_executable, options.executable)) return error.NotAnInstall;
@@ -57,6 +112,17 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
         error.InvalidInstallRecord => error.InvalidInstallRecord,
         else => err,
     };
+    const overlaps_prefix = overlapsSharedMetask(arena, options.prefix, shared_homes) catch |err| switch (err) {
+        error.ContainsSharedSessions => {
+            log.note("refused to uninstall {s}: could not safely verify overlap with the shared metask directory", .{options.prefix});
+            return error.ContainsSharedSessions;
+        },
+        else => return err,
+    };
+    if (overlaps_prefix) {
+        log.note("refused to uninstall {s}: it overlaps the shared metask directory", .{options.prefix});
+        return error.ContainsSharedSessions;
+    }
     const self_pid: process_scan.Pid = options.self_pid orelse @intCast(platform.process.currentPid());
     try refuseSessions(arena, io, options.prefix, self_pid, log);
 
@@ -68,10 +134,17 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
     const recorded_root = switch (state) {
         inline else => |path| path,
     };
-    const kept_state_root: ?[]const u8 = switch (state) {
+    var kept_state_root: ?[]const u8 = switch (state) {
         .inside => null,
         .outside => |path| path,
     };
+    var kept_shared_metask = false;
+    if (kept_state_root == null) {
+        if (try guardInsideStateRoot(arena, recorded_root, shared_homes, log)) |kept| {
+            kept_state_root = kept;
+            kept_shared_metask = true;
+        }
+    }
     if (kept_state_root != null) {
         const previous = try std.fs.path.join(arena, &.{ options.prefix, "state" });
         if (try holdsEntries(arena, io, previous)) {
@@ -104,7 +177,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
         for (foreign) |path| log.w.print("  {s}\n", .{path}) catch {};
     }
     const removal: Removal = if (is_windows) .{
-        .after_exit = try scheduleCleanup(arena, io, self_pid, options.prefix, launcher, foreign.len == 0, log),
+        .after_exit = try scheduleCleanup(arena, io, self_pid, options.prefix, launcher, foreign.len == 0, shared_homes, log),
     } else blk: {
         for (held_until_exit) |rel| try std.Io.Dir.cwd().deleteFile(io, try joinRel(arena, options.prefix, rel));
         try pruneDirs(arena, io, options.prefix, try ancestorDirs(arena, options.prefix, held_until_exit));
@@ -116,11 +189,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
         }
         break :blk .removed;
     };
-    if (kept_state_root) |path| {
-        log.note("kept the outside state root {s}", .{path});
-    } else {
-        log.note("removed the install's state root with it", .{});
-    }
+    logKeptStateRoot(log, kept_state_root, kept_shared_metask);
     return .{
         .prefix = options.prefix,
         .kept_state_root = kept_state_root,
@@ -334,8 +403,8 @@ fn collectForeign(arena: std.mem.Allocator, io: std.Io, dir_path: []const u8, he
     }
 }
 
-fn scheduleCleanup(arena: std.mem.Allocator, io: std.Io, self_pid: process_scan.Pid, prefix: []const u8, launcher: ?[]const u8, prefix_emptied: bool, log: update.Log) !Cleanup {
-    const cleanup = try cleanupPlan(arena, prefix, held_until_exit, launcher, platform.paths.tempDir(), self_pid, prefix_emptied);
+fn scheduleCleanup(arena: std.mem.Allocator, io: std.Io, self_pid: process_scan.Pid, prefix: []const u8, launcher: ?[]const u8, prefix_emptied: bool, shared_homes: []const []const u8, log: update.Log) !Cleanup {
+    const cleanup = try cleanupPlanWithSharedHomes(arena, prefix, held_until_exit, launcher, platform.paths.tempDir(), self_pid, prefix_emptied, shared_homes);
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cleanup.log, .data = try cleanupHeader(arena, self_pid, prefix, cleanup) }) catch |err| {
         log.note("could not write the cleanup record {s}: {s}", .{ cleanup.log, @errorName(err) });
         return error.CleanupNotStarted;
@@ -356,11 +425,21 @@ fn scheduleCleanup(arena: std.mem.Allocator, io: std.Io, self_pid: process_scan.
 }
 
 fn cleanupPlan(arena: std.mem.Allocator, prefix: []const u8, held: []const RelPath, launcher: ?[]const u8, temp_dir: []const u8, self_pid: process_scan.Pid, prefix_emptied: bool) !Cleanup {
+    return cleanupPlanWithSharedHomes(arena, prefix, held, launcher, temp_dir, self_pid, prefix_emptied, &.{});
+}
+
+fn cleanupPlanWithSharedHomes(arena: std.mem.Allocator, prefix: []const u8, held: []const RelPath, launcher: ?[]const u8, temp_dir: []const u8, self_pid: process_scan.Pid, prefix_emptied: bool, shared_homes: []const []const u8) !Cleanup {
+    if (shared_homes.len > 0 and try overlapsSharedMetask(arena, prefix, shared_homes)) return error.ContainsSharedSessions;
     var files: std.ArrayList([]const u8) = .empty;
     for (held) |rel| try files.append(arena, try joinRel(arena, prefix, rel));
     var dirs: std.ArrayList([]const u8) = .empty;
     try dirs.appendSlice(arena, try ancestorDirs(arena, prefix, held));
     try dirs.append(arena, prefix);
+    if (shared_homes.len > 0) {
+        for (dirs.items) |dir| {
+            if (try overlapsSharedMetask(arena, dir, shared_homes)) return error.ContainsSharedSessions;
+        }
+    }
     if (launcher) |path| try files.append(arena, path);
     var required: std.ArrayList([]const u8) = .empty;
     try required.appendSlice(arena, files.items);
@@ -520,6 +599,147 @@ fn stripVerbatim(path: []const u8) []const u8 {
     return if (is_windows and std.mem.startsWith(u8, path, "\\\\?\\")) path[4..] else path;
 }
 
+fn logKeptStateRoot(log: update.Log, kept_state_root: ?[]const u8, kept_shared_metask: bool) void {
+    if (kept_state_root) |path| {
+        if (kept_shared_metask) {
+            log.note("kept shared metask directory {s}", .{path});
+        } else {
+            log.note("kept the outside state root {s}", .{path});
+        }
+    } else {
+        log.note("removed the install's state root with it", .{});
+    }
+}
+
+fn stripVerbatimNormalizedStrict(arena: std.mem.Allocator, path: []const u8, windows_style: bool) error{ OutOfMemory, ContainsSharedSessions }![]const u8 {
+    if (!windows_style) return path;
+    if (std.mem.startsWith(u8, path, "\\\\?\\")) {
+        if (platform.fs.win32VerbatimForm(path) == .unsupported) return error.ContainsSharedSessions;
+        if (path.len >= 8 and std.ascii.eqlIgnoreCase(path[4..8], "UNC\\")) {
+            return try std.fmt.allocPrint(arena, "\\\\{s}", .{path[8..]});
+        }
+        return path[4..];
+    }
+    return path;
+}
+
+fn normalizeForOverlapStrict(arena: std.mem.Allocator, path: []const u8, windows_style: bool) error{ OutOfMemory, ContainsSharedSessions }![]const u8 {
+    const stripped = try stripVerbatimNormalizedStrict(arena, path, windows_style);
+    const lexical = if (windows_style == is_windows)
+        try std.fs.path.resolve(arena, &.{stripped})
+    else
+        stripped;
+    const copy = try arena.dupe(u8, lexical);
+    if (windows_style) {
+        for (copy) |*ch| {
+            if (ch.* == '/') ch.* = '\\';
+        }
+    }
+    var end = copy.len;
+    while (end > 1 and (copy[end - 1] == '/' or (windows_style and copy[end - 1] == '\\'))) : (end -= 1) {
+        if (windows_style and end == 3 and std.ascii.isAlphabetic(copy[0]) and copy[1] == ':') break;
+    }
+    return copy[0..end];
+}
+
+fn resolvePhysicalStrict(arena: std.mem.Allocator, path: []const u8) error{ OutOfMemory, ContainsSharedSessions }![]const u8 {
+    if (platform.fs.win32VerbatimForm(path) == .unsupported) return error.ContainsSharedSessions;
+    const plain = try normalizeForOverlapStrict(arena, path, is_windows);
+    var tail: std.ArrayList([]const u8) = .empty;
+    var current: []const u8 = plain;
+    while (true) {
+        if (current.len >= std.fs.max_path_bytes) return error.ContainsSharedSessions;
+        const cur_z = try arena.dupeZ(u8, current);
+        var out: [std.fs.max_path_bytes + 1]u8 = undefined;
+        if (platform.fs.finalPath(cur_z.ptr, &out)) |resolved_ptr| {
+            var result = try normalizeForOverlapStrict(arena, std.mem.span(resolved_ptr), is_windows);
+            var i = tail.items.len;
+            while (i > 0) {
+                i -= 1;
+                result = try std.fs.path.join(arena, &.{ result, tail.items[i] });
+            }
+            return try normalizeForOverlapStrict(arena, result, is_windows);
+        }
+        if (platform.fs.pathKindNoFollow(cur_z.ptr) != .missing) return error.ContainsSharedSessions;
+        const parent = std.fs.path.dirname(current) orelse return error.ContainsSharedSessions;
+        if (samePath(parent, current)) return error.ContainsSharedSessions;
+        const base = std.fs.path.basename(current);
+        if (base.len > 0) try tail.append(arena, base);
+        current = parent;
+    }
+}
+
+fn sameNameIn(a: []const u8, b: []const u8, windows_style: bool) bool {
+    return if (windows_style) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
+}
+
+fn insideCanonicalIn(base: []const u8, target: []const u8, windows_style: bool) bool {
+    if (sameNameIn(base, target, windows_style)) return true;
+    if (target.len <= base.len) return false;
+    if (base.len == 1 and base[0] == '/') return target[0] == '/';
+    if (windows_style and base.len == 3 and std.ascii.isAlphabetic(base[0]) and base[1] == ':' and base[2] == '\\') {
+        return sameNameIn(base, target[0..3], windows_style);
+    }
+    if (!sameNameIn(base, target[0..base.len], windows_style)) return false;
+    return target[base.len] == '/' or (windows_style and target[base.len] == '\\');
+}
+
+fn overlapsNormalizedPaths(arena: std.mem.Allocator, a: []const u8, b: []const u8, windows_style: bool) !bool {
+    const canon_a = try normalizeForOverlapStrict(arena, a, windows_style);
+    const canon_b = try normalizeForOverlapStrict(arena, b, windows_style);
+    return sameNameIn(canon_a, canon_b, windows_style) or
+        insideCanonicalIn(canon_b, canon_a, windows_style) or
+        insideCanonicalIn(canon_a, canon_b, windows_style);
+}
+
+fn overlapsSharedMetask(arena: std.mem.Allocator, path: []const u8, shared_homes: []const []const u8) error{ OutOfMemory, ContainsSharedSessions }!bool {
+    const canon_path = try resolvePhysicalStrict(arena, path);
+    for (shared_homes) |home| {
+        if (home.len == 0) continue;
+        const canon_home = try resolvePhysicalStrict(arena, home);
+        if (sameNameIn(canon_path, canon_home, is_windows) or
+            insideCanonicalIn(canon_home, canon_path, is_windows) or
+            insideCanonicalIn(canon_path, canon_home, is_windows))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn guardInsideStateRoot(
+    arena: std.mem.Allocator,
+    recorded_root: []const u8,
+    shared_homes: []const []const u8,
+    log: update.Log,
+) !?[]const u8 {
+    const canon_root = resolvePhysicalStrict(arena, recorded_root) catch |err| switch (err) {
+        error.ContainsSharedSessions => {
+            log.note("refused to remove {s}: could not safely verify overlap with the shared metask directory", .{recorded_root});
+            return error.ContainsSharedSessions;
+        },
+        else => return err,
+    };
+    for (shared_homes) |home| {
+        if (home.len == 0) continue;
+        const canon_home = resolvePhysicalStrict(arena, home) catch |err| switch (err) {
+            error.ContainsSharedSessions => {
+                log.note("refused to remove {s}: could not safely verify shared metask directory {s}", .{ recorded_root, home });
+                return error.ContainsSharedSessions;
+            },
+            else => return err,
+        };
+        if (insideCanonicalIn(canon_root, canon_home, is_windows) and !sameNameIn(canon_root, canon_home, is_windows)) {
+            log.note("refused to remove {s}: it contains the shared metask directory {s}", .{ recorded_root, home });
+            return error.ContainsSharedSessions;
+        }
+        if (sameNameIn(canon_root, canon_home, is_windows) or insideCanonicalIn(canon_home, canon_root, is_windows)) {
+            return recorded_root;
+        }
+    }
+    return null;
+}
+
 fn ownedLauncher(arena: std.mem.Allocator, io: std.Io, candidate: ?[]const u8, executable: []const u8) !?[]const u8 {
     const path = candidate orelse return null;
     const path_z = try arena.dupeZ(u8, path);
@@ -629,4 +849,335 @@ test "a recorded state root is inside the prefix only when it resolves strictly 
     try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "mc-other", (try classifyStateRoot(arena, prefix, prefix ++ "-other")).outside);
     try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "keep", (try classifyStateRoot(arena, prefix, prefix ++ sep ++ ".." ++ sep ++ "keep")).outside);
     try std.testing.expectEqualStrings(prefix ++ sep ++ "s", (try classifyStateRoot(arena, prefix, prefix ++ sep ++ "s")).inside);
+}
+
+fn writeTestInstallForSharedGuard(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, state_root_field: []const u8) ![]const u8 {
+    const bin_dir = try std.fs.path.join(arena, &.{ prefix, "bin" });
+    const etc_dir = try std.fs.path.join(arena, &.{ prefix, "etc", "metacodes" });
+    try std.Io.Dir.cwd().createDirPath(io, bin_dir);
+    try std.Io.Dir.cwd().createDirPath(io, etc_dir);
+    const exe = try std.fs.path.join(arena, &.{ bin_dir, exe_name });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = exe, .data = "bin" });
+    const manifest = try std.fs.path.join(arena, &.{ prefix, "manifest.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = manifest,
+        .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.0.0\",\"channel\":\"stable\"},\"files\":[{\"path\":\"bin/" ++ exe_name ++ "\",\"sha256\":\"" ++ "0" ** 64 ++ "\"}]}",
+    });
+    const record_file = try std.fs.path.join(arena, &.{ etc_dir, "install.json" });
+    const record_body = try std.fmt.allocPrint(arena, "{{\"schema_version\":\"metacodes-install-v1\",\"version\":\"0.0.0\",\"state_root\":\"{s}\"}}", .{state_root_field});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = record_file, .data = record_body });
+    return exe;
+}
+
+test "uninstall removes inside state_root and preserves outside shared metask directory" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "opt", "mc" });
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const shared = try std.fs.path.join(arena, &.{ root, "home", ".metask" });
+    const marker = try std.fs.path.join(arena, &.{ shared, "sessions", "keep.txt" });
+    try std.Io.Dir.cwd().createDirPath(io, state);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(marker).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker, .data = "keep" });
+    const exe = try writeTestInstallForSharedGuard(arena, io, prefix, "state");
+
+    var out_buf: std.Io.Writer.Allocating = .init(arena);
+    if (is_windows) {
+        const log: update.Log = .{ .w = &out_buf.writer, .label = "uninstall" };
+        try std.testing.expect(!try overlapsSharedMetask(arena, prefix, &.{shared}));
+        try std.testing.expectEqual(@as(?[]const u8, null), try guardInsideStateRoot(arena, state, &.{shared}, log));
+        const owned = try ownedPaths(arena, io, prefix, state, log);
+        try std.testing.expect(!try removeOwned(arena, io, prefix, owned, log));
+        _ = try cleanupPlanWithSharedHomes(arena, prefix, held_until_exit, null, root, 42, true, &.{shared});
+    } else {
+        const outcome = try runWithSharedHomes(arena, io, .{
+            .prefix = prefix,
+            .executable = exe,
+            .self_pid = 1,
+            .stop_wait_ms = 0,
+        }, &.{shared}, &out_buf.writer);
+        try std.testing.expectEqual(@as(?[]const u8, null), outcome.kept_state_root);
+    }
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, state, .{}));
+    try std.testing.expectEqualStrings("keep", try std.Io.Dir.cwd().readFileAlloc(io, marker, arena, .limited(64)));
+}
+
+test "uninstall refuses when inside state_root strictly contains METASK_HOME" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "opt", "mc" });
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const shared = try std.fs.path.join(arena, &.{ state, ".metask" });
+    const marker = try std.fs.path.join(arena, &.{ shared, "sessions", "keep.txt" });
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(marker).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker, .data = "keep" });
+    const exe = try writeTestInstallForSharedGuard(arena, io, prefix, "state");
+
+    var out_buf: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expectError(error.ContainsSharedSessions, runWithSharedHomes(arena, io, .{
+        .prefix = prefix,
+        .executable = exe,
+        .self_pid = 1,
+        .stop_wait_ms = 0,
+    }, &.{shared}, &out_buf.writer));
+    try std.testing.expectEqualStrings("keep", try std.Io.Dir.cwd().readFileAlloc(io, marker, arena, .limited(64)));
+}
+
+test "uninstall excludes recorded state_root equal to or inside shared metask root from owned trees" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const shared = try std.fs.path.join(arena, &.{ root, "shared", ".metask" });
+    const sub = try std.fs.path.join(arena, &.{ shared, "install-state" });
+    const marker = try std.fs.path.join(arena, &.{ shared, "sessions", "keep.txt" });
+    const prefix = try std.fs.path.join(arena, &.{ root, "opt", "mc" });
+    try std.Io.Dir.cwd().createDirPath(io, sub);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(marker).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker, .data = "keep" });
+    const exe = try writeTestInstallForSharedGuard(arena, io, prefix, "state");
+
+    var out_buf: std.Io.Writer.Allocating = .init(arena);
+    const kept_equal = try guardInsideStateRoot(arena, shared, &.{shared}, .{ .w = &out_buf.writer, .label = "uninstall" });
+    try std.testing.expectEqualStrings(shared, kept_equal.?);
+    const kept_sub = try guardInsideStateRoot(arena, sub, &.{shared}, .{ .w = &out_buf.writer, .label = "uninstall" });
+    try std.testing.expectEqualStrings(sub, kept_sub.?);
+    try std.testing.expectError(error.ContainsSharedSessions, guardInsideStateRoot(arena, root, &.{shared}, .{ .w = &out_buf.writer, .label = "uninstall" }));
+    const owned = try ownedPaths(arena, io, prefix, if (kept_equal == null) shared else null, .{ .w = &out_buf.writer, .label = "uninstall" });
+    for (owned.trees) |tree| try std.testing.expect(!samePath(tree, shared));
+
+    try platform.test_support.symlinkOrSkip(tmp.dir, io, shared, "opt/mc/state", .{ .is_directory = true });
+    if (!is_windows) {
+        const outcome = try runWithSharedHomes(arena, io, .{
+            .prefix = prefix,
+            .executable = exe,
+            .self_pid = 1,
+            .stop_wait_ms = 0,
+        }, &.{shared}, &out_buf.writer);
+        try std.testing.expect(outcome.kept_state_root != null);
+    } else {
+        const state_link = try std.fs.path.join(arena, &.{ prefix, "state" });
+        const kept_link = try guardInsideStateRoot(arena, state_link, &.{shared}, .{ .w = &out_buf.writer, .label = "uninstall" });
+        try std.testing.expect(kept_link != null);
+    }
+    try std.testing.expectEqualStrings("keep", try std.Io.Dir.cwd().readFileAlloc(io, marker, arena, .limited(64)));
+}
+
+test "uninstall refuses when prefix equals, is inside, or contains shared metask root" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const shared = try std.fs.path.join(arena, &.{ root, "metask" });
+    const inside_prefix = try std.fs.path.join(arena, &.{ shared, "install" });
+    const parent_prefix = root;
+    try std.Io.Dir.cwd().createDirPath(io, inside_prefix);
+
+    for ([_][]const u8{ shared, inside_prefix, parent_prefix }) |candidate| {
+        const exe = try writeTestInstallForSharedGuard(arena, io, candidate, "state");
+        var out_buf: std.Io.Writer.Allocating = .init(arena);
+        try std.testing.expectError(error.ContainsSharedSessions, runWithSharedHomes(arena, io, .{
+            .prefix = candidate,
+            .executable = exe,
+            .self_pid = 1,
+            .stop_wait_ms = 0,
+        }, &.{shared}, &out_buf.writer));
+        try std.testing.expectError(
+            error.ContainsSharedSessions,
+            cleanupPlanWithSharedHomes(arena, candidate, held_until_exit, null, root, 42, true, &.{shared}),
+        );
+    }
+}
+
+test "uninstall shared metask overlap handles Windows case, verbatim prefixes, and symlinks" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const shared = try std.fs.path.join(arena, &.{ root, "real-metask" });
+    const marker = try std.fs.path.join(arena, &.{ shared, "sessions", "s.txt" });
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(marker).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker, .data = "ok" });
+
+    try platform.test_support.symlinkOrSkip(tmp.dir, io, shared, "link-metask", .{ .is_directory = true });
+    const link_prefix = try std.fs.path.join(arena, &.{ root, "link-metask" });
+    try std.testing.expect(try overlapsSharedMetask(arena, link_prefix, &.{shared}));
+    try std.testing.expect(try overlapsSharedMetask(arena, shared, &.{link_prefix}));
+
+    try std.testing.expect(try overlapsNormalizedPaths(arena, "\\\\?\\C:\\Users\\Dev\\.METASK", "c:/users/dev/.metask", true));
+    try std.testing.expect(try overlapsNormalizedPaths(arena, "\\\\?\\UNC\\srv\\share\\METASK\\sub", "\\\\srv\\share\\metask", true));
+    try std.testing.expect(!try overlapsNormalizedPaths(arena, "C:\\Users\\Dev\\.metask-other", "C:\\Users\\Dev\\.metask", true));
+
+    if (is_windows) {
+        try std.testing.expect(try overlapsSharedMetask(arena, "\\\\?\\C:\\Users\\Dev\\.METASK", &.{"c:/users/dev/.metask"}));
+        try std.testing.expectError(
+            error.ContainsSharedSessions,
+            overlapsSharedMetask(arena, "\\\\?\\UNC\\srv\\share\\METASK\\sub", &.{"\\\\srv\\share\\metask"}),
+        );
+        try std.testing.expect(!try overlapsSharedMetask(arena, "C:\\Users\\Dev\\.metask-other", &.{"C:\\Users\\Dev\\.metask"}));
+    } else {
+        const sibling = try std.fs.path.join(arena, &.{ root, "real-metask-other" });
+        try std.testing.expect(!try overlapsSharedMetask(arena, sibling, &.{shared}));
+    }
+}
+
+test "uninstall fails closed when shared metask normalization fails or METASK_HOME is unsupported verbatim" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "opt", "mc" });
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const marker = try std.fs.path.join(arena, &.{ state, "keep.txt" });
+    try std.Io.Dir.cwd().createDirPath(io, state);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker, .data = "keep" });
+    const exe = try writeTestInstallForSharedGuard(arena, io, prefix, "state");
+
+    const volume_metask = "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\metask";
+    for ([_]bool{ true, false }) |windows_style| {
+        var log_buf: std.Io.Writer.Allocating = .init(arena);
+        try std.testing.expectError(
+            error.ContainsSharedSessions,
+            collectSharedHomes(arena, volume_metask, root, windows_style, .{ .w = &log_buf.writer, .label = "uninstall" }),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, log_buf.written(), "unsupported verbatim path") != null);
+    }
+
+    {
+        var log_buf: std.Io.Writer.Allocating = .init(arena);
+        try std.testing.expectError(
+            error.ContainsSharedSessions,
+            collectSharedHomes(arena, "rel/metask", root, is_windows, .{ .w = &log_buf.writer, .label = "uninstall" }),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, log_buf.written(), "not a valid absolute path") != null);
+    }
+
+    try std.testing.expectError(error.ContainsSharedSessions, overlapsSharedMetask(arena, prefix, &.{volume_metask}));
+
+    var overlong = try arena.alloc(u8, std.fs.max_path_bytes + 32);
+    @memcpy(overlong[0..root.len], root);
+    @memset(overlong[root.len..], 'a');
+    overlong[root.len] = std.fs.path.sep;
+    try std.testing.expectError(error.ContainsSharedSessions, overlapsSharedMetask(arena, prefix, &.{overlong}));
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, overlapsSharedMetask(failing.allocator(), prefix, &.{root}));
+
+    const missing_target = try std.fs.path.join(arena, &.{ root, "never-created-metask" });
+    try platform.test_support.symlinkOrSkip(tmp.dir, io, missing_target, "dangling-metask", .{ .is_directory = true });
+    const dangling_shared = try std.fs.path.join(arena, &.{ root, "dangling-metask" });
+    {
+        var out_buf: std.Io.Writer.Allocating = .init(arena);
+        try std.testing.expectError(error.ContainsSharedSessions, runWithSharedHomes(arena, io, .{
+            .prefix = prefix,
+            .executable = exe,
+            .self_pid = 1,
+            .stop_wait_ms = 0,
+        }, &.{dangling_shared}, &out_buf.writer));
+        try std.testing.expectEqualStrings("keep", try std.Io.Dir.cwd().readFileAlloc(io, marker, arena, .limited(64)));
+    }
+
+    if (!is_windows) {
+        const loop_a = try std.fs.path.join(arena, &.{ root, "loop-a" });
+        const loop_b = try std.fs.path.join(arena, &.{ root, "loop-b" });
+        try tmp.dir.symLink(io, loop_b, "loop-a", .{ .is_directory = true });
+        try tmp.dir.symLink(io, loop_a, "loop-b", .{ .is_directory = true });
+        var out_buf: std.Io.Writer.Allocating = .init(arena);
+        try std.testing.expectError(error.ContainsSharedSessions, runWithSharedHomes(arena, io, .{
+            .prefix = prefix,
+            .executable = exe,
+            .self_pid = 1,
+            .stop_wait_ms = 0,
+        }, &.{loop_a}, &out_buf.writer));
+        try std.testing.expectEqualStrings("keep", try std.Io.Dir.cwd().readFileAlloc(io, marker, arena, .limited(64)));
+
+        const locked_dir = try std.fs.path.join(arena, &.{ root, "locked" });
+        const locked_child = try std.fs.path.join(arena, &.{ locked_dir, ".metask" });
+        try std.Io.Dir.cwd().createDirPath(io, locked_child);
+        const locked_z = try arena.dupeZ(u8, locked_dir);
+        try std.testing.expectEqual(@as(c_int, 0), platform.fs.chmod(locked_z.ptr, 0o000));
+        defer _ = platform.fs.chmod(locked_z.ptr, 0o755);
+        const locked_child_z = try arena.dupeZ(u8, locked_child);
+        if (platform.fs.pathKindNoFollow(locked_child_z.ptr) == .unavailable) {
+            var eacces_buf: std.Io.Writer.Allocating = .init(arena);
+            try std.testing.expectError(error.ContainsSharedSessions, runWithSharedHomes(arena, io, .{
+                .prefix = prefix,
+                .executable = exe,
+                .self_pid = 1,
+                .stop_wait_ms = 0,
+            }, &.{locked_child}, &eacces_buf.writer));
+            try std.testing.expectEqualStrings("keep", try std.Io.Dir.cwd().readFileAlloc(io, marker, arena, .limited(64)));
+        }
+    }
+}
+
+test "uninstall logs a single clear kept message when preserving a shared metask state_root" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+
+    {
+        var shared_buf: std.Io.Writer.Allocating = .init(arena);
+        logKeptStateRoot(.{ .w = &shared_buf.writer, .label = "uninstall" }, "/shared/.metask", true);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shared_buf.written(), "kept shared metask directory /shared/.metask"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, shared_buf.written(), "kept the outside state root"));
+
+        var outside_buf: std.Io.Writer.Allocating = .init(arena);
+        logKeptStateRoot(.{ .w = &outside_buf.writer, .label = "uninstall" }, "/opt/outside", false);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, outside_buf.written(), "kept the outside state root /opt/outside"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, outside_buf.written(), "kept shared metask directory"));
+    }
+
+    if (is_windows) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const shared = try std.fs.path.join(arena, &.{ root, "shared", ".metask" });
+    const marker = try std.fs.path.join(arena, &.{ shared, "sessions", "keep.txt" });
+    const prefix = try std.fs.path.join(arena, &.{ root, "opt", "mc" });
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(marker).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker, .data = "keep" });
+    const exe = try writeTestInstallForSharedGuard(arena, io, prefix, "state");
+    try platform.test_support.symlinkOrSkip(tmp.dir, io, shared, "opt/mc/state", .{ .is_directory = true });
+
+    var out_buf: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try runWithSharedHomes(arena, io, .{
+        .prefix = prefix,
+        .executable = exe,
+        .self_pid = 1,
+        .stop_wait_ms = 0,
+    }, &.{shared}, &out_buf.writer);
+    try std.testing.expect(outcome.kept_state_root != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out_buf.written(), "kept shared metask directory"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, out_buf.written(), "kept the outside state root"));
 }

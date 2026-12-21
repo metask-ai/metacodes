@@ -36,6 +36,8 @@ const sync = platform.sync;
 
 pub const env_variable = "METACODES_HOME";
 pub const sessions_env_variable = "METACODES_SESSIONS_DIR";
+pub const metask_env_variable = "METASK_HOME";
+pub const shared_sessions_subdir = "sessions";
 pub const manifest_relative_path = "etc/metacodes/install.json";
 pub const manifest_schema = "metacodes-install-v1";
 const default_dir_name = ".metacodes";
@@ -78,12 +80,14 @@ pub const Resolved = struct {
 pub const SessionRootSource = enum {
     flag,
     env,
+    metask_home,
     state_root,
 
     pub fn label(source: SessionRootSource) []const u8 {
         return switch (source) {
             .flag => "flag",
             .env => "env",
+            .metask_home => "metask_home",
             .state_root => "state_root",
         };
     }
@@ -97,6 +101,7 @@ pub const ResolvedSessionRoot = struct {
 pub const SessionInputs = struct {
     flag: ?[]const u8 = null,
     env: ?[]const u8 = null,
+    metask_home: ?[]const u8 = null,
     state_inputs: Inputs = .{},
 };
 
@@ -143,6 +148,12 @@ pub fn resolveSessionsFrom(inputs: SessionInputs, buf: []u8) Error!ResolvedSessi
     if (nonEmpty(inputs.env)) |dir| {
         const path = trimTrailingSeparators(try absoluteInto(dir, buf));
         return .{ .path = path, .source = .env };
+    }
+    if (nonEmpty(inputs.metask_home)) |dir| {
+        var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const base = trimTrailingSeparators(try absoluteInto(dir, &base_buf));
+        const path = try joinInto(buf, &.{ base, shared_sessions_subdir });
+        return .{ .path = trimTrailingSeparators(path), .source = .metask_home };
     }
     const state = try resolveFrom(inputs.state_inputs, buf);
     return .{ .path = state.path, .source = .state_root };
@@ -371,6 +382,12 @@ pub fn resolveSessionsRoot() Error!ResolvedSessionRoot {
             const path = trimTrailingSeparators(absoluteInto(dir, &resolved_sessions_buf) catch |err| break :blk err);
             break :blk .{ .path = path, .source = .env };
         }
+        if (nonEmpty(metaskEnvValue())) |dir| {
+            var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const base = trimTrailingSeparators(absoluteInto(dir, &base_buf) catch |err| break :blk err);
+            const path = joinInto(&resolved_sessions_buf, &.{ base, shared_sessions_subdir }) catch |err| break :blk err;
+            break :blk .{ .path = trimTrailingSeparators(path), .source = .metask_home };
+        }
         const state = resolveStateLocked() catch |err| break :blk err;
         break :blk .{ .path = state.path, .source = .state_root };
     };
@@ -390,6 +407,10 @@ fn envValue() ?[]const u8 {
 
 fn sessionsEnvValue() ?[]const u8 {
     return platform.paths.metacodesSessionsDirEnv();
+}
+
+fn metaskEnvValue() ?[]const u8 {
+    return platform.paths.metaskHomeEnv();
 }
 
 // ── tests ──────────────────────────────────────────────────────────────────
@@ -610,4 +631,108 @@ test "adoptFlagOverrides validates state and sessions roots atomically" {
     try std.testing.expectEqualStrings("/state/accepted", (try resolve()).path);
 
     try std.testing.expectError(error.StateRootAlreadyResolved, adoptFlagOverrides("/state/other", "/sessions/one"));
+}
+
+test "sessions root precedence includes METASK_HOME/sessions before state_root and rejects invalid values" {
+    if (is_windows) return error.SkipZigTest;
+    var install: TestInstall = .{ .tmp = undefined };
+    try install.init();
+    defer install.tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+
+    const from_metask = try resolveSessionsFrom(.{
+        .metask_home = "/shared/metask/",
+        .state_inputs = .{ .flag = "/state/root", .exe_path = install.exe, .home = "/home/u" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/shared/metask/sessions", from_metask.path);
+    try std.testing.expectEqual(SessionRootSource.metask_home, from_metask.source);
+
+    const from_root_metask = try resolveSessionsFrom(.{
+        .metask_home = "/",
+        .state_inputs = .{ .flag = "/state/root" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/sessions", from_root_metask.path);
+    try std.testing.expectEqual(SessionRootSource.metask_home, from_root_metask.source);
+
+    const env_beats_metask = try resolveSessionsFrom(.{
+        .env = "/env/sessions",
+        .metask_home = "/shared/metask",
+        .state_inputs = .{ .flag = "/state/root" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/env/sessions", env_beats_metask.path);
+    try std.testing.expectEqual(SessionRootSource.env, env_beats_metask.source);
+
+    const flag_beats_metask = try resolveSessionsFrom(.{
+        .flag = "/flag/sessions",
+        .metask_home = "/shared/metask",
+        .state_inputs = .{ .flag = "/state/root" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/flag/sessions", flag_beats_metask.path);
+    try std.testing.expectEqual(SessionRootSource.flag, flag_beats_metask.source);
+
+    const empty_metask = try resolveSessionsFrom(.{
+        .metask_home = "",
+        .state_inputs = .{ .flag = "/state/root" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/state/root", empty_metask.path);
+    try std.testing.expectEqual(SessionRootSource.state_root, empty_metask.source);
+
+    try std.testing.expectError(error.StateRootNotAbsolute, resolveSessionsFrom(.{
+        .metask_home = "rel/metask",
+        .state_inputs = .{ .flag = "/state/root" },
+    }, &buf));
+    try std.testing.expectError(error.StateRootVerbatimUnsupported, resolveSessionsFrom(.{
+        .metask_home = "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\metask",
+        .state_inputs = .{ .flag = "/state/root" },
+    }, &buf));
+    try std.testing.expectError(error.StateRootNotAbsolute, resolveSessionsFrom(.{
+        .metask_home = "\\\\?\\C:\\metask",
+        .state_inputs = .{ .flag = "/state/root" },
+    }, &buf));
+}
+
+test "resolveSessionsRoot reads METASK_HOME from the environment when higher overrides are absent" {
+    if (is_windows) return error.SkipZigTest;
+    const saved_sessions = try platform.paths.envOwnedZ(std.testing.allocator, sessions_env_variable);
+    defer {
+        defer if (saved_sessions) |v| std.testing.allocator.free(v);
+        platform.paths.setEnvUtf8(sessions_env_variable, saved_sessions) catch {};
+    }
+    const saved_metask = try platform.paths.envOwnedZ(std.testing.allocator, metask_env_variable);
+    defer {
+        defer if (saved_metask) |v| std.testing.allocator.free(v);
+        platform.paths.setEnvUtf8(metask_env_variable, saved_metask) catch {};
+    }
+    resetForTest();
+    defer resetForTest();
+
+    try platform.paths.setEnvUtf8(sessions_env_variable, null);
+    try platform.paths.setEnvUtf8(metask_env_variable, "/tmp/metask-env-test/");
+    const resolved = try resolveSessionsRoot();
+    try std.testing.expectEqualStrings("/tmp/metask-env-test/sessions", resolved.path);
+    try std.testing.expectEqual(SessionRootSource.metask_home, resolved.source);
+    try std.testing.expectEqualStrings("metask_home", resolved.source.label());
+}
+
+test "Windows: METASK_HOME verbatim drive and UNC paths strip verbatim and append sessions" {
+    if (!is_windows) return error.SkipZigTest;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const drive = try resolveSessionsFrom(.{
+        .metask_home = "\\\\?\\C:\\Users\\me\\.metask\\",
+        .state_inputs = .{ .flag = "C:\\state" },
+    }, &buf);
+    try std.testing.expectEqualStrings("C:\\Users\\me\\.metask\\sessions", drive.path);
+    try std.testing.expectEqual(SessionRootSource.metask_home, drive.source);
+
+    const unc = try resolveSessionsFrom(.{
+        .metask_home = "\\\\?\\UNC\\srv\\share\\metask\\",
+        .state_inputs = .{ .flag = "C:\\state" },
+    }, &buf);
+    try std.testing.expectEqualStrings("\\\\srv\\share\\metask\\sessions", unc.path);
+    try std.testing.expectEqual(SessionRootSource.metask_home, unc.source);
+
+    try std.testing.expectError(error.StateRootVerbatimUnsupported, resolveSessionsFrom(.{
+        .metask_home = "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\metask",
+        .state_inputs = .{ .flag = "C:\\state" },
+    }, &buf));
 }

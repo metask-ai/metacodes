@@ -1185,13 +1185,15 @@ prints, dim, `Resume this session with:` and `metacodes --resume <id>` (with
 state or saved-session root); a session that never
 persisted a turn, and a run whose stdin is not a terminal, print nothing.
 
-`--sessions-dir <dir>` (or `METACODES_SESSIONS_DIR=<dir>`) overrides only the
-saved-session storage root (`<sessions root>/projects/<cwd hash>/<session id>/`,
+`--sessions-dir <dir>` (or `METACODES_SESSIONS_DIR=<dir>`, else
+`$METASK_HOME/sessions` when `METASK_HOME` is set to an absolute path) overrides
+only the saved-session storage root (`<sessions root>/projects/<cwd hash>/<session id>/`,
 including `meta.json`, `transcript.jsonl`, `spans.jsonl`, `session.lock`, active
-run journal, and `tool-results/` artifacts). When omitted, it defaults to the
-resolved state root (`--state-dir` / `METACODES_HOME` / `~/.metacodes`).
-Product configuration, credentials, MCP settings, `models.toml`, TinyKG, and
-memdir stay under `<state root>`.
+run journal, and `tool-results/` artifacts). When all three are omitted, it
+falls back to the resolved state root (`--state-dir` / `METACODES_HOME` /
+`~/.metacodes`; switching the unset default to `~/.metask/sessions` ships with
+migration in a follow-up release). Product configuration, credentials, MCP
+settings, `models.toml`, TinyKG, and memdir stay under `<state root>`.
 
 Saved session files (`meta.json` and `transcript.jsonl`) follow the cross-version
 contract in [doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md):

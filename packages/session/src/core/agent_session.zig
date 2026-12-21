@@ -1008,6 +1008,7 @@ pub const SessionConfig = struct {
     workspace: WorkspaceConfig,
     kg_state_root: []const u8 = "",
     kg_service_executable: []const u8 = "",
+    sessions_root: []const u8 = "",
     metask_ledger: bool = false,
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a
@@ -2084,6 +2085,7 @@ pub const AgentSession = struct {
     worktree_stack: std.ArrayList(WorktreeFrame) = .empty,
     artifact_root: []u8,
     earlier_artifact_root: []u8,
+    sessions_root_abs: []u8,
     run_journal_root: []u8,
     /// `RunJournalConfig.resolveEarlierRoot`: a journal found there is settled
     /// and moved aside before a Run opens `run_journal_root`.
@@ -2550,6 +2552,9 @@ pub const AgentSession = struct {
         errdefer allocator.free(artifact_root);
         const earlier_artifact_root = try config.artifact_store.resolveEarlierRoot(allocator, workspace, session_id);
         errdefer allocator.free(earlier_artifact_root);
+        const sessions_root_src = if (config.sessions_root.len > 0) config.sessions_root else workspace.state_root;
+        const sessions_root_abs = try allocator.dupe(u8, sessions_root_src);
+        errdefer allocator.free(sessions_root_abs);
         const run_journal_root = try config.run_journal.resolve(allocator, workspace, session_id);
         errdefer allocator.free(run_journal_root);
         if (config.run_journal.enabled()) try util_fs.mkdirParents(run_journal_root);
@@ -2589,6 +2594,7 @@ pub const AgentSession = struct {
             .workspace = workspace,
             .artifact_root = artifact_root,
             .earlier_artifact_root = earlier_artifact_root,
+            .sessions_root_abs = sessions_root_abs,
             .metask_ledger = config.metask_ledger,
             .run_journal_root = run_journal_root,
             .earlier_run_journal_root = earlier_run_journal_root,
@@ -2652,6 +2658,7 @@ pub const AgentSession = struct {
         // options): autoAllowBashIfSandboxed allows only a call they really
         // confine, and a sandboxed shell ignores `dangerouslyDisableSandbox`.
         self.permission_ctx.sandbox = self.workspace.sandbox();
+        self.permission_ctx.sessions_root_abs = self.sessions_root_abs;
         self.lent_permissions.publish(self.permission_ctx.settings, self.workspace.additional_dirs);
         for (AGENT_JOB_TOOLS) |name| {
             if (selected_tools.contains(name)) {
@@ -2964,6 +2971,7 @@ pub const AgentSession = struct {
         if (self.last_prompt_manifest) |*manifest| manifest.deinit();
         allocator.free(self.artifact_root);
         allocator.free(self.earlier_artifact_root);
+        allocator.free(self.sessions_root_abs);
         allocator.free(self.run_journal_root);
         allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);

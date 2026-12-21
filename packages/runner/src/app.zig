@@ -1065,6 +1065,7 @@ pub const App = struct {
             .cron_registry = CronRegistry.init(allocator),
             .model_context = @import("metacodes-internal").api.model_context.ModelContext.init(allocator),
         };
+        app.permission_ctx.sessions_root_abs = app.sessionsRoot();
         login = null;
         errdefer if (app.oauth_session) |*session| session.deinit();
         if (owned_key) |key| app.route_strings.installSecret(key);
