@@ -4160,8 +4160,10 @@ test "removeFileWithOps renames locked bin/metacodes-tui.exe aside on Windows" {
         .delete_file = State.delete,
         .rename_aside = State.rename,
     }, 777);
-    try testing.expectEqualStrings("/prefix/bin/metacodes-tui.exe", state.renamed_from.?);
-    try testing.expectEqualStrings("/prefix/bin/metacodes-tui.exe.777.old", state.renamed_to.?);
+    const expected_from = try std.fs.path.join(a, &.{ "/prefix", "bin/metacodes-tui.exe" });
+    const expected_to = try std.fmt.allocPrint(a, "{s}.777.old", .{expected_from});
+    try testing.expectEqualStrings(expected_from, state.renamed_from.?);
+    try testing.expectEqualStrings(expected_to, state.renamed_to.?);
 }
 
 test "readUnitManifest requires build.tui while readInstalledUnitManifest accepts 0.18.x without it" {
