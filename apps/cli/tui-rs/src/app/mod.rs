@@ -333,7 +333,6 @@ pub enum Event {
         reverted: Option<String>,
         notices: Vec<String>,
         context: Option<calls::ContextReading>,
-        session_title: Option<Option<String>>,
     },
     SessionTitle {
         epoch: u64,
@@ -1447,25 +1446,13 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             reverted,
             notices,
             context,
-            session_title,
         } => {
             for notice in &notices {
                 state
                     .transcript
                     .push(CellKind::Warning, &lines::inert(notice));
             }
-            let title_changed = match session_title {
-                Some(title) if state.session_title != title => {
-                    state.session_title = title;
-                    true
-                }
-                _ => false,
-            };
-            let mut fx = run_reverted(state, reverted, context);
-            if title_changed {
-                fx.push(Effect::Redraw);
-            }
-            fx
+            run_reverted(state, reverted, context)
         }
         Event::SessionTitle { epoch, title } => {
             if epoch == state.session_epoch
@@ -2135,6 +2122,12 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     state.model_error = None;
     state.phase = Phase::Input;
     let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];
+    if state.session_title.is_none() {
+        fx.push(Effect::Kernel(calls::Ask::SessionTitle {
+            epoch: state.session_epoch,
+            id: None,
+        }));
+    }
     fx.extend(reported);
     if let Some(commit) = state.queued_commit.take() {
         state.queued_switch_pending = true;

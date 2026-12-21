@@ -729,6 +729,51 @@ fn terminal_title_is_composed_and_sanitized_like_zig() {
 }
 
 #[test]
+fn terminal_title_sanitize_matches_shared_fixture() {
+    use metacodes_tui::term::title;
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        name: String,
+        input: String,
+        expected: String,
+    }
+    let raw = include_str!("../../../../tests/fixtures/terminal_title_sanitize_vectors.json");
+    let vectors: Vec<Vector> = serde_json::from_str(raw).expect("parse sanitize vectors");
+    assert!(!vectors.is_empty());
+    for v in vectors {
+        assert_eq!(title::sanitize(&v.input), v.expected, "vector {}", v.name);
+    }
+}
+
+#[test]
+fn terminal_title_truncation_keeps_zwj_emoji_intact() {
+    use metacodes_tui::term::title;
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+    let coder = "\u{1F469}\u{200D}\u{1F4BB}";
+
+    let san_cut = format!("{}{family}", "a".repeat(238));
+    assert_eq!(title::sanitize(&san_cut), "a".repeat(238));
+
+    let san_fit = format!("{}{coder}", "a".repeat(237));
+    assert_eq!(title::sanitize(&san_fit), san_fit);
+
+    let compose_cut = format!("{}{family}", "a".repeat(226));
+    assert_eq!(
+        title::compose_for("proj", Some(&compose_cut), title::Phase::Idle),
+        format!("{} · metacodes", "a".repeat(226))
+    );
+
+    let compose_fit = format!("{}{coder}", "a".repeat(225));
+    assert_eq!(
+        title::compose_for("proj", Some(&compose_fit), title::Phase::Idle),
+        format!("{compose_fit} · metacodes")
+    );
+
+    let tagged = format!("hi\u{E0000}\u{E0041}\u{E007F}{coder}");
+    assert_eq!(title::sanitize(&tagged), format!("hi{coder}"));
+}
+
+#[test]
 fn resume_hint_matches_the_zig_exit_lines() {
     use metacodes_tui::app::run::resume_hint;
     let id = "019a2b3c4d5e6f7a8b9c0d1e";

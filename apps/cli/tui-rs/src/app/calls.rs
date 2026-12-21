@@ -290,12 +290,10 @@ pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {
     let reverted = kernel.run_finished().then(|| bound_route(&*kernel));
     let notices = kernel.take_notices();
     let context = describe_context(kernel);
-    let session_title = super::sessions::current_title(kernel, None);
     Some(Event::RunReverted {
         reverted,
         notices,
         context,
-        session_title,
     })
 }
 

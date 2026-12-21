@@ -244,8 +244,7 @@ where
     let home = crate::kernel::home_dir();
     let mut titles = Titles {
         enabled: titles_enabled,
-        dir: title::dir_label_for(&state.info.cwd, home.as_deref().and_then(|p| p.to_str()))
-            .to_string(),
+        dir: dir_label_for_run(&state.info.cwd, home.as_deref()),
         last: None,
     };
     titles.write(&mut terminal, title::SAVE)?;
@@ -828,6 +827,18 @@ fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
+fn dir_label_for_run(cwd: &str, home: Option<&std::path::Path>) -> String {
+    if let Some(home) = home
+        && let Ok(cwd_real) = crate::kernel::real_path(std::path::Path::new(cwd))
+        && let Ok(home_real) = crate::kernel::real_path(home)
+        && let (Some(cwd_str), Some(home_str)) = (cwd_real.to_str(), home_real.to_str())
+        && title::dir_label_for(cwd_str, Some(home_str)) == "~"
+    {
+        return "~".to_string();
+    }
+    title::dir_label_for(cwd, home.and_then(|p| p.to_str())).to_string()
+}
+
 struct Titles {
     enabled: bool,
     dir: String,
@@ -849,7 +860,11 @@ impl Titles {
     }
 
     fn due(&mut self, session_title: Option<&str>, phase: title::Phase) -> Option<String> {
-        let seq = title::sequence(&title::compose_for(&self.dir, session_title, phase))?;
+        let seq = title::osc_sequence(&title::compose_for_sanitized(
+            &self.dir,
+            session_title,
+            phase,
+        ))?;
         if self.last.as_deref() == Some(seq.as_str()) {
             return None;
         }
@@ -907,6 +922,31 @@ mod titles_tests {
         assert_eq!(
             t.due(None, Phase::Idle).as_deref(),
             Some("\x1b]0;metacodes metacodes\x07")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_label_for_run_matches_symlinked_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_home = dir.path().join("real-home");
+        let link_home = dir.path().join("link-home");
+        let other = dir.path().join("real-proj");
+        let link_proj = dir.path().join("link-proj");
+        std::fs::create_dir(&real_home).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+        std::os::unix::fs::symlink(&other, &link_proj).unwrap();
+
+        let real_home_str = real_home.to_str().unwrap();
+        let link_proj_str = link_proj.to_str().unwrap();
+        assert_eq!(
+            super::dir_label_for_run(real_home_str, Some(&link_home)),
+            "~"
+        );
+        assert_eq!(
+            super::dir_label_for_run(link_proj_str, Some(&link_home)),
+            "link-proj"
         );
     }
 }

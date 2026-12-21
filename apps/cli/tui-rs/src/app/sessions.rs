@@ -133,28 +133,23 @@ pub fn shown(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub fn raw_title(entry: &SessionEntry) -> Option<&str> {
+pub fn session_title(entry: &SessionEntry) -> Option<String> {
     let trimmed = entry.title.trim();
-    (!trimmed.is_empty()).then_some(trimmed)
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean = crate::term::title::sanitize(trimmed);
+    (!clean.is_empty()).then_some(clean)
 }
 
 pub fn title(entry: &SessionEntry) -> String {
-    raw_title(entry)
-        .map(shown)
-        .filter(|title| !title.is_empty())
-        .unwrap_or_else(|| NO_TITLE.to_string())
-}
-
-pub fn terminal_title(entry: &SessionEntry) -> Option<String> {
-    raw_title(entry)
-        .map(crate::term::title::sanitize)
-        .filter(|title| !title.is_empty())
+    session_title(entry).unwrap_or_else(|| NO_TITLE.to_string())
 }
 
 pub fn session_title_in(list: &[SessionEntry], session_id: &str) -> Option<String> {
     list.iter()
         .find(|entry| entry.session_id == session_id)
-        .and_then(terminal_title)
+        .and_then(session_title)
 }
 
 pub fn current_title<K: crate::kernel::Kernel + ?Sized>(
