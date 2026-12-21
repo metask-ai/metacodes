@@ -2175,3 +2175,48 @@ test "a moved index or ignore rule sends the whole workspace to git status again
     defer obs.deinit();
     try testing.expectEqual(StatusScope.everything, obs.state.watching.git.?.asked);
 }
+
+test "observation succeeds when ripgrep resolves through the vendored fallback without PATH (#1592)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const platform_paths = @import("platform").paths;
+    const a = testing.allocator;
+
+    defer toolchain.resetLayoutForTest();
+    const saved_rg = try platform_paths.envOwnedZ(a, "RG_BIN");
+    defer {
+        if (saved_rg) |v| {
+            platform_paths.setEnv("RG_BIN", v.ptr);
+            a.free(v);
+        } else {
+            platform_paths.unsetEnv("RG_BIN");
+        }
+    }
+    const saved_path = try platform_paths.envOwnedZ(a, "PATH");
+    defer {
+        if (saved_path) |v| {
+            platform_paths.setEnv("PATH", v.ptr);
+            a.free(v);
+        } else {
+            platform_paths.unsetEnv("PATH");
+        }
+    }
+
+    platform_paths.unsetEnv("RG_BIN");
+    platform_paths.setEnv("PATH", "");
+    toolchain.resetLayoutForTest();
+    const resolved = toolchain.ripgrepPath() catch return error.SkipZigTest;
+    try testing.expect(std.fs.path.isAbsolute(resolved));
+
+    var fx = Fixture.init();
+    defer fx.deinit();
+    try fx.setup();
+    var obs = Observation.begin(a, fx.root, null, .{ .limits = unhurried });
+    defer obs.deinit();
+    try fx.write("created.txt", "hello\n");
+    var got = Captured{ .allocator = a };
+    defer got.deinit();
+    obs.finish(null, got.sink(), false);
+    try testing.expect(!got.incomplete);
+    const rec = try got.get("created.txt");
+    try testing.expectEqual(file_change.Kind.created, rec.kind);
+}

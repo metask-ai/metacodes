@@ -74,6 +74,7 @@ const FALLBACK_PATHS = VENDORED_FALLBACK ++ (if (is_windows) [_][:0]const u8{
 var cache_done = std.atomic.Value(bool).init(false);
 var cached_resolution: ?RipgrepResolution = null;
 var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+var resolved_path_buf: [std.fs.max_path_bytes]u8 = undefined;
 var init_mutex: sync.Mutex = .{};
 pub const Layout = enum { development, release };
 var current_layout: Layout = .development;
@@ -237,16 +238,56 @@ pub fn ripgrepResolution() error{RipgrepNotFound}!RipgrepResolution {
 fn resolve() ?RipgrepResolution {
     for (resolutionOrder(current_layout)) |step| switch (step) {
         .env => if (platform_paths.rgBinEnv()) |env_p| {
-            if (pfs.exists(env_p.ptr)) return .{ .path = env_p, .source = .env };
+            if (pfs.exists(env_p.ptr)) {
+                if (absolutizeInto(env_p, &resolved_path_buf)) |abs| {
+                    return .{ .path = abs, .source = .env };
+                }
+            }
         },
-        .path => if (searchPath()) |p| return .{ .path = p, .source = .path },
+        .path => if (searchPath(&resolved_path_buf)) |p| return .{ .path = p, .source = .path },
         .adjacent => if (nextToExecutable()) |p| return .{ .path = p, .source = .adjacent },
         .library => if (besideSelfLibrary()) |p| return .{ .path = p, .source = .adjacent },
         .fallbacks => for (FALLBACK_PATHS) |p| {
-            if (pfs.exists(p.ptr)) return .{ .path = p, .source = .fallback };
+            if (pfs.exists(p.ptr)) {
+                if (absolutizeInto(p, &resolved_path_buf)) |abs| {
+                    return .{ .path = abs, .source = .fallback };
+                }
+            }
         },
     };
     return null;
+}
+
+/// 把已存在的 rg 路径固化成静态缓冲 `out` 里的绝对路径:开发布局的 vendored fallback
+/// (`./vendor/ripgrep/bin/rg-...`)、相对 `RG_BIN` 或含相对目录项的 `PATH` 原本会在
+/// 子进程先 `chdir(cwd)` 再 `execve(argv[0])` 时找不到二进制(#1592)。
+///
+/// 已是绝对路径时仅复制到 `out`(不改写原路径形态,并脱离环境变量缓冲生命周期);
+/// 相对路径优先走 `pfs.realpath`(POSIX 解 `.`/`..` 与 symlink;Windows `_wfullpath` 词法补全),
+/// 失败时退回 `pfs.getCwd` + `std.fs.path.resolve`。输入 `path` 不得与 `out` 重叠。
+fn absolutizeInto(path: [:0]const u8, out: *[std.fs.max_path_bytes]u8) ?[:0]const u8 {
+    if (std.fs.path.isAbsolute(path)) {
+        if (path.len >= out.len) return null;
+        @memcpy(out[0..path.len], path);
+        out[path.len] = 0;
+        return out[0..path.len :0];
+    }
+    if (pfs.realpath(path.ptr, out)) |resolved| {
+        const slice = std.mem.span(resolved);
+        if (slice.len > 0 and std.fs.path.isAbsolute(slice)) return slice;
+    }
+    return absolutizeViaCwd(path, out);
+}
+
+noinline fn absolutizeViaCwd(path: [:0]const u8, out: *[std.fs.max_path_bytes]u8) ?[:0]const u8 {
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = pfs.getCwd(&cwd_buf) orelse return null;
+    const joined = std.fs.path.resolve(std.heap.page_allocator, &.{ cwd, path }) catch return null;
+    defer std.heap.page_allocator.free(joined);
+    if (joined.len == 0 or joined.len >= out.len or !std.fs.path.isAbsolute(joined)) return null;
+    @memcpy(out[0..joined.len], joined);
+    out[joined.len] = 0;
+    return out[0..joined.len :0];
 }
 
 test "resolution order follows layout" {
@@ -370,8 +411,8 @@ pub fn kernelAdjacentPath(name: KernelName) ?[:0]const u8 {
     return lean_kernel_cached;
 }
 
-/// PATH 逐目录拼 <dir><sep>rg[.exe],存在即返回(写进 path_buf,静态)。
-fn searchPath() ?[:0]const u8 {
+/// PATH 逐目录拼 <dir><sep>rg[.exe],存在即把绝对路径写进 `out`(与 `path_buf` 独立,不互踩)。
+fn searchPath(out: *[std.fs.max_path_bytes]u8) ?[:0]const u8 {
     const path = (platform_paths.envOwned(std.heap.page_allocator, "PATH") catch return null) orelse return null;
     defer std.heap.page_allocator.free(path);
     const list_sep: u8 = if (is_windows) ';' else ':';
@@ -385,7 +426,8 @@ fn searchPath() ?[:0]const u8 {
         path_buf[dir.len] = dir_sep;
         @memcpy(path_buf[dir.len + 1 ..][0..RG_NAME.len], RG_NAME);
         path_buf[need] = 0;
-        if (pfs.exists(@ptrCast(&path_buf))) return path_buf[0..need :0];
+        if (!pfs.exists(@ptrCast(&path_buf))) continue;
+        if (absolutizeInto(path_buf[0..need :0], out)) |abs| return abs;
     }
     return null;
 }
@@ -398,13 +440,15 @@ test "ripgrepPath resolves whenever a vendored rg exists" {
     // (every dev/CI checkout running from the repo root), resolution MUST
     // succeed; only environments that genuinely lack any rg may skip.
     const vendored_reachable = if (VENDORED_RG) |vendored| pfs.exists(vendored.ptr) else false;
-    const reachable = vendored_reachable or searchPath() != null;
+    var probe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const reachable = vendored_reachable or searchPath(&probe_buf) != null;
     const resolved = ripgrepPath() catch |err| {
         try std.testing.expect(err == error.RipgrepNotFound);
         if (reachable) return error.TestUnexpectedResult;
         return error.SkipZigTest;
     };
     try std.testing.expect(resolved.len > 0);
+    try std.testing.expect(std.fs.path.isAbsolute(resolved));
 }
 
 test "a Linux ARM64 build falls back to the vendored rg" {
@@ -570,25 +614,165 @@ test "kernelPathBeside finds an adjacent Kernel without dot segments" {
     try std.testing.expect(kernelPathBeside(exe, .formal, &out) == null);
 }
 
+const SavedEnv = struct {
+    name: [:0]const u8,
+    posix_value: ?[:0]u8 = null,
+    win_name: ?[:0]u16 = null,
+    win_value: ?[:0]u16 = null,
+
+    fn capture(allocator: std.mem.Allocator, name: [:0]const u8) !SavedEnv {
+        if (is_windows) {
+            const name_w = try std.unicode.utf8ToUtf16LeAllocZ(allocator, name);
+            errdefer allocator.free(name_w);
+            var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+            const len = GetEnvironmentVariableW(name_w.ptr, &wbuf, wbuf.len);
+            const saved_w: ?[:0]u16 = if (len > 0 and len < wbuf.len) blk: {
+                const copy = try allocator.allocSentinel(u16, len, 0);
+                @memcpy(copy, wbuf[0..len]);
+                break :blk copy;
+            } else null;
+            return .{ .name = name, .win_name = name_w, .win_value = saved_w };
+        }
+        return .{ .name = name, .posix_value = try platform_paths.envOwnedZ(allocator, name) };
+    }
+
+    fn set(self: *const SavedEnv, allocator: std.mem.Allocator, value: ?[:0]const u8) !void {
+        if (is_windows) {
+            const name_w = self.win_name.?;
+            if (value) |v| {
+                const val_w = try std.unicode.utf8ToUtf16LeAllocZ(allocator, v);
+                defer allocator.free(val_w);
+                try std.testing.expect(SetEnvironmentVariableW(name_w.ptr, val_w.ptr) != 0);
+            } else {
+                _ = SetEnvironmentVariableW(name_w.ptr, null);
+            }
+            return;
+        }
+        if (value) |v| {
+            platform_paths.setEnv(self.name.ptr, v.ptr);
+        } else {
+            platform_paths.unsetEnv(self.name.ptr);
+        }
+    }
+
+    fn restore(self: *SavedEnv, allocator: std.mem.Allocator) void {
+        if (is_windows) {
+            if (self.win_name) |name_w| {
+                _ = SetEnvironmentVariableW(name_w.ptr, if (self.win_value) |v| v.ptr else null);
+                allocator.free(name_w);
+            }
+            if (self.win_value) |v| allocator.free(v);
+            return;
+        }
+        if (self.posix_value) |v| {
+            platform_paths.setEnv(self.name.ptr, v.ptr);
+            allocator.free(v);
+        } else {
+            platform_paths.unsetEnv(self.name.ptr);
+        }
+    }
+};
+
 test "searchPath returns null for empty PATH" {
-    if (is_windows) {
-        const path_w = std.unicode.utf8ToUtf16LeStringLiteral("PATH");
-        var saved: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
-        const saved_len = GetEnvironmentVariableW(path_w, &saved, saved.len);
-        if (saved_len < saved.len) saved[saved_len] = 0;
-        defer _ = SetEnvironmentVariableW(path_w, if (saved_len == 0) null else @ptrCast(&saved));
-        try std.testing.expect(SetEnvironmentVariableW(path_w, std.unicode.utf8ToUtf16LeStringLiteral("")) != 0);
-        try std.testing.expect(searchPath() == null);
-        return;
-    }
     const a = std.testing.allocator;
-    const saved = try platform_paths.envOwnedZ(a, "PATH");
-    defer {
-        defer if (saved) |v| a.free(v);
-        if (saved) |v| platform_paths.setEnv("PATH", v) else platform_paths.unsetEnv("PATH");
+    var saved = try SavedEnv.capture(a, "PATH");
+    defer saved.restore(a);
+    try saved.set(a, "");
+    var probe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expect(searchPath(&probe_buf) == null);
+}
+
+test "relative RG_BIN and relative PATH entries resolve to absolute paths" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = RG_NAME, .data = "rg" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = pfs.getCwd(&cwd_buf) orelse return error.SkipZigTest;
+    const rel_dir = try std.fs.path.relative(a, cwd, null, cwd, root);
+    defer a.free(rel_dir);
+    if (rel_dir.len == 0 or std.fs.path.isAbsolute(rel_dir)) return error.SkipZigTest;
+    const rel_dir_z = try a.dupeZ(u8, rel_dir);
+    defer a.free(rel_dir_z);
+    const rel_file_z = try std.fmt.allocPrintSentinel(a, "{s}{c}{s}", .{ rel_dir, std.fs.path.sep, RG_NAME }, 0);
+    defer a.free(rel_file_z);
+
+    defer resetLayoutForTest();
+    var saved_rg = try SavedEnv.capture(a, "RG_BIN");
+    defer saved_rg.restore(a);
+    var saved_path = try SavedEnv.capture(a, "PATH");
+    defer saved_path.restore(a);
+
+    try saved_rg.set(a, null);
+    try saved_path.set(a, rel_dir_z);
+    resetLayoutForTest();
+    const from_path = try ripgrepResolution();
+    try std.testing.expectEqual(RipgrepSource.path, from_path.source);
+    try std.testing.expect(std.fs.path.isAbsolute(from_path.path));
+    try std.testing.expect(pfs.exists(from_path.path.ptr));
+
+    try saved_rg.set(a, rel_file_z);
+    try saved_path.set(a, "");
+    resetLayoutForTest();
+    const from_env = try ripgrepResolution();
+    try std.testing.expectEqual(RipgrepSource.env, from_env.source);
+    try std.testing.expect(std.fs.path.isAbsolute(from_env.path));
+    try std.testing.expect(pfs.exists(from_env.path.ptr));
+}
+
+test "vendored fallback and relative RG_BIN spawn from another working directory (#1592)" {
+    const vendored = VENDORED_RG orelse return error.SkipZigTest;
+    if (!pfs.exists(vendored.ptr)) return error.SkipZigTest;
+
+    const a = std.testing.allocator;
+    const process = @import("platform").process;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "probe.txt", .data = "hello\n" });
+    var workspace_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const workspace = workspace_buf[0..try tmp.dir.realPath(std.testing.io, &workspace_buf)];
+
+    defer resetLayoutForTest();
+    var saved_rg = try SavedEnv.capture(a, "RG_BIN");
+    defer saved_rg.restore(a);
+    var saved_path = try SavedEnv.capture(a, "PATH");
+    defer saved_path.restore(a);
+
+    // 1. Development fallback with PATH empty and RG_BIN unset.
+    try saved_rg.set(a, null);
+    try saved_path.set(a, "");
+    resetLayoutForTest();
+    const fallback = try ripgrepResolution();
+    if (nextToExecutable() == null) {
+        try std.testing.expectEqual(RipgrepSource.fallback, fallback.source);
     }
-    try platform_paths.setEnvUtf8("PATH", "");
-    try std.testing.expect(searchPath() == null);
+    try std.testing.expect(std.fs.path.isAbsolute(fallback.path));
+    {
+        var argv = [_]?[*:0]const u8{ fallback.path.ptr, "--files", "--no-config", null };
+        const captured = try process.capture(&argv, a, .{ .cwd = workspace, .timeout_ms = 10_000 });
+        defer a.free(captured.stdout);
+        defer a.free(captured.stderr);
+        try std.testing.expectEqual(@as(i32, 0), captured.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, captured.stdout, "probe.txt") != null);
+    }
+
+    // 2. Relative RG_BIN pointing to the same vendored binary.
+    try saved_rg.set(a, vendored);
+    resetLayoutForTest();
+    const from_env = try ripgrepResolution();
+    try std.testing.expectEqual(RipgrepSource.env, from_env.source);
+    try std.testing.expect(std.fs.path.isAbsolute(from_env.path));
+    {
+        var argv = [_]?[*:0]const u8{ from_env.path.ptr, "--files", "--no-config", null };
+        const captured = try process.capture(&argv, a, .{ .cwd = workspace, .timeout_ms = 10_000 });
+        defer a.free(captured.stdout);
+        defer a.free(captured.stderr);
+        try std.testing.expectEqual(@as(i32, 0), captured.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, captured.stdout, "probe.txt") != null);
+    }
 }
 
 extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;
