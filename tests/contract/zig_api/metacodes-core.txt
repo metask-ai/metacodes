@@ -8627,6 +8627,13 @@ metacodes-core.api_stream: file
 metacodes-core.api_stream.MAX_SSE_LINE_BYTES: const usize = 16 * 1024 * 1024
 metacodes-core.api_stream.SseParser: struct
 metacodes-core.api_stream.SseParser.parseLine: fn parseLine(_: *SseParser, line: []const u8) ?[]const u8
+metacodes-core.api_stream.takeSseLine: fn takeSseLine( allocator: std.mem.Allocator, reader: *std.Io.Reader, overflow: *std.ArrayList(u8), ) error{ StreamTooLong, ReadFailed, OutOfMemory }!?[]const u8
+metacodes-core.api_stream.SseEventAssembler: struct
+metacodes-core.api_stream.SseEventAssembler.buffer: std.ArrayList(u8) = .empty
+metacodes-core.api_stream.SseEventAssembler.nesting: JsonNesting = .{}
+metacodes-core.api_stream.SseEventAssembler.delivered: bool = false
+metacodes-core.api_stream.SseEventAssembler.deinit: fn deinit(self: *SseEventAssembler, allocator: std.mem.Allocator) void
+metacodes-core.api_stream.SseEventAssembler.push: fn push( self: *SseEventAssembler, allocator: std.mem.Allocator, line: []const u8, ) error{ StreamTooLong, OutOfMemory }!?[]const u8
 metacodes-core.api_stream.SseEventType: enum
 metacodes-core.api_stream.SseEventType.message_start
 metacodes-core.api_stream.SseEventType.content_block_start

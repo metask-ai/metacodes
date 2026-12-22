@@ -26,6 +26,122 @@ pub const SseParser = struct {
     }
 };
 
+pub fn takeSseLine(
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    overflow: *std.ArrayList(u8),
+) error{ StreamTooLong, ReadFailed, OutOfMemory }!?[]const u8 {
+    const short = reader.takeDelimiter('\n') catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        error.StreamTooLong => {
+            overflow.clearRetainingCapacity();
+            var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, overflow);
+            const streamed = reader.streamDelimiterLimit(&writer.writer, '\n', .limited(MAX_SSE_LINE_BYTES + 1));
+            overflow.* = writer.toArrayList();
+            const len = streamed catch |stream_err| return switch (stream_err) {
+                error.StreamTooLong => error.StreamTooLong,
+                error.ReadFailed => error.ReadFailed,
+                error.WriteFailed => error.OutOfMemory,
+            };
+            if (reader.bufferedLen() > 0) reader.toss(1);
+            if (len > MAX_SSE_LINE_BYTES) return error.StreamTooLong;
+            return overflow.items;
+        },
+    };
+    const line = short orelse return null;
+    if (line.len > MAX_SSE_LINE_BYTES) return error.StreamTooLong;
+    return line;
+}
+
+pub const SseEventAssembler = struct {
+    buffer: std.ArrayList(u8) = .empty,
+    nesting: JsonNesting = .{},
+    delivered: bool = false,
+
+    pub fn deinit(self: *SseEventAssembler, allocator: std.mem.Allocator) void {
+        self.buffer.deinit(allocator);
+    }
+
+    pub fn push(
+        self: *SseEventAssembler,
+        allocator: std.mem.Allocator,
+        line: []const u8,
+    ) error{ StreamTooLong, OutOfMemory }!?[]const u8 {
+        if (self.delivered) {
+            self.buffer.clearRetainingCapacity();
+            self.delivered = false;
+        }
+        if (std.mem.trim(u8, line, " \r\n").len == 0) return self.deliver();
+        const value = dataValue(line) orelse return null;
+        if (self.buffer.items.len == 0) {
+            const single = std.mem.trim(u8, value, " ");
+            if (single.len == 0) return null;
+            if (single[0] != '{' and single[0] != '[') return single;
+            self.nesting = .{};
+            self.nesting.feed(value);
+            if (self.nesting.closed) return single;
+            try self.buffer.appendSlice(allocator, value);
+            return null;
+        }
+        if (self.buffer.items.len + 1 + value.len > MAX_SSE_LINE_BYTES) return error.StreamTooLong;
+        const start = self.buffer.items.len;
+        try self.buffer.ensureUnusedCapacity(allocator, 1 + value.len);
+        self.buffer.appendAssumeCapacity('\n');
+        self.buffer.appendSliceAssumeCapacity(value);
+        self.nesting.feed(self.buffer.items[start..]);
+        return if (self.nesting.closed) self.deliver() else null;
+    }
+
+    fn deliver(self: *SseEventAssembler) ?[]const u8 {
+        if (self.buffer.items.len == 0) return null;
+        self.delivered = true;
+        return self.buffer.items;
+    }
+
+    fn dataValue(line: []const u8) ?[]const u8 {
+        const field = std.mem.trimEnd(u8, std.mem.trimStart(u8, line, " \r"), "\r\n");
+        if (!std.mem.startsWith(u8, field, "data:")) return null;
+        const value = field["data:".len..];
+        return if (std.mem.startsWith(u8, value, " ")) value[1..] else value;
+    }
+};
+
+const JsonNesting = struct {
+    depth: usize = 0,
+    in_string: bool = false,
+    escaped: bool = false,
+    closed: bool = false,
+
+    fn feed(self: *JsonNesting, bytes: []const u8) void {
+        for (bytes) |byte| {
+            if (self.escaped) {
+                self.escaped = false;
+                continue;
+            }
+            if (self.in_string) {
+                switch (byte) {
+                    '\\' => self.escaped = true,
+                    '"' => self.in_string = false,
+                    else => {},
+                }
+                continue;
+            }
+            switch (byte) {
+                '"' => self.in_string = true,
+                '{', '[' => self.depth += 1,
+                '}', ']' => {
+                    self.depth -|= 1;
+                    if (self.depth == 0) {
+                        self.closed = true;
+                        return;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+};
+
 pub const SseEventType = enum {
     message_start,
     content_block_start,
@@ -2375,4 +2491,90 @@ test "extractThinkingDelta: unescape 转义内容" {
     defer if (got) |g| a.free(g);
     try std.testing.expect(got != null);
     try std.testing.expectEqualStrings("line1\nline2", got.?);
+}
+
+fn expectEvents(sse: []const u8, expected: []const []const u8) !void {
+    var reader = std.Io.Reader.fixed(sse);
+    var overflow: std.ArrayList(u8) = .empty;
+    defer overflow.deinit(std.testing.allocator);
+    var events: SseEventAssembler = .{};
+    defer events.deinit(std.testing.allocator);
+    var seen: usize = 0;
+    while (try takeSseLine(std.testing.allocator, &reader, &overflow)) |line| {
+        const payload = (try events.push(std.testing.allocator, line)) orelse continue;
+        try std.testing.expect(seen < expected.len);
+        try std.testing.expectEqualStrings(expected[seen], payload);
+        seen += 1;
+    }
+    try std.testing.expectEqual(expected.len, seen);
+}
+
+test "SSE events: single data lines pass through, with or without a blank line between them" {
+    try expectEvents("data: {\"a\":1}\ndata:{\"b\":[2,\"}\"]} \r\n\ndata: [DONE]\n", &.{ "{\"a\":1}", "{\"b\":[2,\"}\"]}", "[DONE]" });
+    try expectEvents("event: x\nid: 1\n: note\ndata:\ndata: plain\n\n", &.{"plain"});
+}
+
+test "SSE events: a single data line is borrowed, not copied" {
+    var events: SseEventAssembler = .{};
+    defer events.deinit(std.testing.allocator);
+    const line = "data: {\"a\":\"\\\"}\"}";
+    const payload = (try events.push(std.testing.failing_allocator, line)).?;
+    try std.testing.expectEqual(line.ptr + "data: ".len, payload.ptr);
+}
+
+test "SSE events: several data lines join with a newline and leave when the JSON closes" {
+    try expectEvents(
+        "event: message\ndata: {\ndata:   \"a\": \"}\\\"\",\n: keep-alive\nid: 7\ndata:   \"b\": [\r\ndata: 1]\ndata: }\n\ndata: {\"c\":3}\n\n",
+        &.{ "{\n  \"a\": \"}\\\"\",\n  \"b\": [\n1]\n}", "{\"c\":3}" },
+    );
+}
+
+test "SSE events: the last event needs no blank line, an unclosed one leaves at the blank line and never at the end" {
+    try expectEvents("data: {\ndata: \"a\":1}", &.{"{\n\"a\":1}"});
+    try expectEvents("data: {\"a\":1\n\ndata: {\"b\":2}\n", &.{ "{\"a\":1", "{\"b\":2}" });
+    try expectEvents("data: {\ndata: \"a\":1", &.{});
+}
+
+test "SSE events: a joined event stays under the line limit" {
+    const a = std.testing.allocator;
+    const half = try a.alloc(u8, MAX_SSE_LINE_BYTES / 2);
+    defer a.free(half);
+    @memset(half, 'x');
+    @memcpy(half[0.."data: [\"".len], "data: [\"");
+    var events: SseEventAssembler = .{};
+    defer events.deinit(a);
+    try std.testing.expect(try events.push(a, half) == null);
+    @memcpy(half[0.."data: xx".len], "data: xx");
+    try std.testing.expect(try events.push(a, half) == null);
+    try std.testing.expectError(error.StreamTooLong, events.push(a, half));
+    try std.testing.expect(events.buffer.items.len <= MAX_SSE_LINE_BYTES);
+}
+
+test "SSE lines: longer than the reader buffer, cut at the limit" {
+    const a = std.testing.allocator;
+    var source = std.Io.Reader.fixed("data: " ++ "y" ** 500 ++ "\nnext\n");
+    var small: [32]u8 = undefined;
+    var limited = std.Io.Reader.limited(&source, .unlimited, &small);
+    var overflow: std.ArrayList(u8) = .empty;
+    defer overflow.deinit(a);
+    try std.testing.expectEqual(@as(usize, 506), (try takeSseLine(a, &limited.interface, &overflow)).?.len);
+    try std.testing.expectEqualStrings("next", (try takeSseLine(a, &limited.interface, &overflow)).?);
+    try std.testing.expect(try takeSseLine(a, &limited.interface, &overflow) == null);
+}
+
+fn assembleAll(allocator: std.mem.Allocator, sse: []const u8) !void {
+    var source = std.Io.Reader.fixed(sse);
+    var small: [16]u8 = undefined;
+    var limited = std.Io.Reader.limited(&source, .unlimited, &small);
+    var overflow: std.ArrayList(u8) = .empty;
+    defer overflow.deinit(allocator);
+    var events: SseEventAssembler = .{};
+    defer events.deinit(allocator);
+    while (try takeSseLine(allocator, &limited.interface, &overflow)) |line| _ = try events.push(allocator, line);
+}
+
+test "SSE events: every allocation failure surfaces and frees" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, assembleAll, .{
+        "data: {\ndata: \"key\": \"" ++ "z" ** 200 ++ "\",\ndata: \"n\": [1,\ndata: 2]}\n\n",
+    });
 }
