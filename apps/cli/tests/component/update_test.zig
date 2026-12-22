@@ -36,6 +36,7 @@ const CURL_EXIT_ENV = "METACODES_UPDATE_PROBE_CURL_EXIT";
 const KG_EXIT_ENV = "METACODES_UPDATE_PROBE_KG_EXIT";
 const LEAN_PIN_ENV = "METACODES_UPDATE_PROBE_LEAN_SHA256";
 const LEAN_AUTO_ENV = "METACODES_UPDATE_PROBE_LEAN_AUTO";
+const LEAN_ACTIVE_ENV = "METACODES_UPDATE_PROBE_LEAN_ACTIVE_RULES";
 const LEAN_BASE_ENV = "METACODES_LEAN_KERNEL_BASE";
 const LEAN_KERNEL = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
 const LEGACY_KERNEL_SUFFIX = if (is_windows) ".exe" else "";
@@ -216,12 +217,14 @@ const Env = struct {
         platform.paths.unsetEnv(KG_EXIT_ENV);
         platform.paths.unsetEnv(LEAN_PIN_ENV);
         platform.paths.unsetEnv(LEAN_AUTO_ENV);
+        platform.paths.unsetEnv(LEAN_ACTIVE_ENV);
         platform.paths.unsetEnv(LEAN_BASE_ENV);
     }
 
     fn deinit(self: *Env) void {
         platform.paths.unsetEnv(LEAN_PIN_ENV);
         platform.paths.unsetEnv(LEAN_AUTO_ENV);
+        platform.paths.unsetEnv(LEAN_ACTIVE_ENV);
         platform.paths.unsetEnv(LEAN_BASE_ENV);
         platform.paths.unsetEnv(LOG_ENV);
         platform.paths.unsetEnv(EXIT_ENV);
@@ -2735,28 +2738,47 @@ test "update: an install that never had the Lean component asks for none of it" 
     try testing.expect(std.mem.indexOf(u8, env.log.written(), "Lean") == null);
 }
 
-test "update: --skip-lean and lean_kernel.auto_download false leave the Lean component of an older layout uninstalled without a request" {
+test "update: --skip-lean and lean_kernel.auto_download false keep the new version's Lean component off the install without a request" {
     for ([_]bool{ true, false }) |skip| {
         var env: Env = undefined;
         try env.init();
         defer env.deinit();
-        try env.installDirect(.{ .version = "0.18.2", .extra_files = &legacy_kernels }, null);
-        try env.publish(try leanRelease(&env, "0.19.0", "lean-0.19.0"), false);
-        try env.setLatest("0.19.0");
-        try serveLean(&env, "lean-0.19.0");
+        try env.installDirect(try leanRelease(&env, "0.19.0", "lean-0.19.0"), null);
+        try installedLean(&env, "lean-0.19.0");
+        try env.publish(try leanRelease(&env, "0.20.0", "lean-0.20.0"), false);
+        try env.setLatest("0.20.0");
+        try serveLean(&env, "lean-0.20.0");
+        platform.paths.setEnv(LEAN_ACTIVE_ENV, "true");
         if (!skip) platform.paths.setEnv(LEAN_AUTO_ENV, "false");
 
         const outcome = try env.run(.{ .skip_lean = skip });
         try testing.expectEqual(update.Action.upgrade, outcome.action);
         try testing.expect(!env.mirror.requested("/lean/kernel"));
         try testing.expect(!ranLeanInstall(&env));
-        try testing.expect(!present(try libexecPath(&env, LEAN_KERNEL)));
-        try testing.expect(!present(try libexecPath(&env, "metacodes-formal-kernel" ++ LEGACY_KERNEL_SUFFIX)));
+        try testing.expectEqualStrings("lean-0.19.0", try readText(&env, try libexecPath(&env, LEAN_KERNEL)));
         if (skip) try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--skip-lean" });
     }
 }
 
-test "update: the 0.18.2 layout with two kernels moves to the on-demand Lean component, and uninstall then leaves no Lean file and keeps project-rules" {
+test "update: the 0.18.2 layout with two kernels and no active project rules anywhere drops both and asks for no Lean component" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "0.18.2", .extra_files = &legacy_kernels }, null);
+    try env.publish(try leanRelease(&env, "0.19.0", "lean-0.19.0"), false);
+    try env.setLatest("0.19.0");
+    try serveLean(&env, "lean-0.19.0");
+
+    const outcome = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    for (legacy_kernels) |legacy| try testing.expect(!present(try std.fs.path.join(env.arena(), &.{ env.prefix, legacy.rel })));
+    try testing.expect(!env.mirror.requested("/lean/kernel"));
+    try testing.expect(!ranLeanInstall(&env));
+    try testing.expect(!present(try libexecPath(&env, LEAN_KERNEL)));
+    try testing.expect(!present(try std.fs.path.join(env.arena(), &.{ env.prefix, "libexec" })));
+}
+
+test "update: the 0.18.2 layout with two kernels gets the on-demand Lean component when a project has active rules, and uninstall then leaves no Lean file and keeps project-rules" {
     if (is_windows) return error.SkipZigTest;
     var env: Env = undefined;
     try env.init();
@@ -2766,6 +2788,7 @@ test "update: the 0.18.2 layout with two kernels moves to the on-demand Lean com
     try env.publish(try leanRelease(&env, "0.19.0", "lean-0.19.0"), false);
     try env.setLatest("0.19.0");
     try serveLean(&env, "lean-0.19.0");
+    platform.paths.setEnv(LEAN_ACTIVE_ENV, "true");
 
     const outcome = try env.run(.{});
     try testing.expectEqual(update.Action.upgrade, outcome.action);
@@ -2807,7 +2830,7 @@ test "update: the 0.18.2 layout with two kernels moves to the on-demand Lean com
     try testing.expect(std.mem.indexOf(u8, env.log.written(), "run metacodes lean remove") != null);
 }
 
-test "update: a failed Lean component download warns how to repair it and the update still succeeds" {
+test "update: a failed Lean component download for a machine with active project rules warns how to repair it and the update still succeeds" {
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
@@ -2815,6 +2838,7 @@ test "update: a failed Lean component download warns how to repair it and the up
     try env.publish(try leanRelease(&env, "0.19.0", "lean-0.19.0"), false);
     try env.setLatest("0.19.0");
     try serveLean(&env, null);
+    platform.paths.setEnv(LEAN_ACTIVE_ENV, "true");
     platform.paths.setEnv(LEAN_PIN_ENV, try env.arena().dupeZ(u8, try hexDigest(env.arena(), "lean-0.19.0")));
 
     const outcome = try env.run(.{});

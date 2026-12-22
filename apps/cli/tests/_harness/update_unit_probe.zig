@@ -20,7 +20,8 @@
 //!     `METACODES_UPDATE_PROBE_KG_EXIT` when that is set;
 //!   - `lean status --json` reports the prefix's Lean kernel against
 //!     `METACODES_UPDATE_PROBE_LEAN_SHA256` (auto_download false when
-//!     `METACODES_UPDATE_PROBE_LEAN_AUTO` is `false`), and `lean install`
+//!     `METACODES_UPDATE_PROBE_LEAN_AUTO` is `false`, active_rules true when
+//!     `METACODES_UPDATE_PROBE_LEAN_ACTIVE_RULES` is `true`), and `lean install`
 //!     fetches `<METACODES_LEAN_KERNEL_BASE>/lean/kernel` from the loopback
 //!     mirror into the prefix, failing as the real one does when it cannot;
 //!   - anything else (`kg install` without that variable, …) exits 0.
@@ -174,7 +175,8 @@ fn lean(init: std.process.Init, arena: std.mem.Allocator, args: []const []const 
             break :blk if (std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), pin)) "installed_ok" else "digest_mismatch";
         } else |_| "not_installed";
         const auto = !std.mem.eql(u8, init.environ_map.get("METACODES_UPDATE_PROBE_LEAN_AUTO") orelse "true", "false");
-        try writeStdout(init.io, try std.fmt.allocPrint(arena, "{{\"state\":\"{s}\",\"source\":\"prefix\",\"auto_download\":{s}}}\n", .{ state, if (auto) "true" else "false" }));
+        const active = std.mem.eql(u8, init.environ_map.get("METACODES_UPDATE_PROBE_LEAN_ACTIVE_RULES") orelse "false", "true");
+        try writeStdout(init.io, try std.fmt.allocPrint(arena, "{{\"state\":\"{s}\",\"source\":\"prefix\",\"auto_download\":{s},\"active_rules\":{s}}}\n", .{ state, if (auto) "true" else "false", if (active) "true" else "false" }));
         return 0;
     }
     if (!std.mem.eql(u8, args[0], "install")) return 2;

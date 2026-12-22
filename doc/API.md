@@ -1010,12 +1010,14 @@ unchanged by these selections and AgentCore Sessions do not implicitly inherit C
 the executable belongs to up to date from CloudBase, the default release base for every
 install; a development install is replaced by the release (doc/UPDATE_DESIGN.md §15).
 `--release-base` names another base for one run and is not recorded.
-- **Lean component:** an install that had the Lean kernel (bundled, as 0.18.2
-  ships it, or downloaded on demand) keeps it when it matches the new
-  version's pin and otherwise gets the new version's, unless `--skip-lean` or
-  `lean_kernel.auto_download: false`. A failed download is a `warning:` line
-  naming `metacodes lean install [--from <archive>]`; the update still exits 0.
-  An install that never had it makes no Lean request. `metacodes install
+- **Lean component:** a downloaded Lean kernel that matches the new version's
+  pin is kept. The new version's is downloaded when the install had a
+  downloaded one or any project on the machine has active project rules
+  (`metacodes lean status --json` reports `active_rules`), unless
+  `--skip-lean` or `lean_kernel.auto_download: false`. The two kernels 0.18.2
+  bundles are removed and do not count as a downloaded one. A failed download
+  is a `warning:` line naming `metacodes lean install [--from <archive>]`; the
+  update still exits 0. Otherwise no Lean request is made. `metacodes install
   --upgrade` does the same and takes `--skip-lean` too.
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is
   refused or fails, 2 for a usage error, and 3 with `--check` when an update

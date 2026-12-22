@@ -368,6 +368,62 @@ pub fn ensureActiveRulesLean(
     return lean_trigger.ensureForResolvedRules(allocator, io, rules_dir, opts);
 }
 
+pub fn anyActiveRules(io: std.Io, allocator: std.mem.Allocator, state_root: []const u8, sessions_root: ?[]const u8) error{OutOfMemory}!bool {
+    if (state_root.len > 0) {
+        const state_rules = try lean_trigger.projectRulesDir(allocator, state_root);
+        defer allocator.free(state_rules);
+        if (bundle.hasActive(state_rules)) return true;
+        const projects = try std.fs.path.join(allocator, &.{ state_root, "projects" });
+        defer allocator.free(projects);
+        if (try anyChildHasActiveRules(io, allocator, projects)) return true;
+    }
+    if (sessions_root) |root| if (root.len > 0) {
+        if (try anyChildHasActiveRules(io, allocator, root)) return true;
+    };
+    return false;
+}
+
+fn anyChildHasActiveRules(io: std.Io, allocator: std.mem.Allocator, parent: []const u8) error{OutOfMemory}!bool {
+    var dir = std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        const rules_dir = try std.fmt.allocPrint(allocator, "{s}/{s}/project-rules", .{ parent, entry.name });
+        defer allocator.free(rules_dir);
+        if (bundle.hasActive(rules_dir)) return true;
+    }
+    return false;
+}
+
+test "anyActiveRules finds the active rules that need the Lean kernel under any project of the state root or beside any project's sessions, and nothing else" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const state_root = try std.fmt.allocPrint(allocator, "{s}/state", .{base});
+    defer allocator.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(allocator, "{s}/sessions", .{base});
+    defer allocator.free(sessions_root);
+    try tmp.dir.createDirPath(std.testing.io, "state/projects/aaaa/project-rules");
+    try tmp.dir.createDirPath(std.testing.io, "sessions/bbbb/project-rules");
+    try std.testing.expect(!try anyActiveRules(std.testing.io, allocator, state_root, sessions_root));
+    try std.testing.expect(!try anyActiveRules(std.testing.io, allocator, "", null));
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sessions/bbbb/project-rules/active.json", .data = "{}" });
+    try std.testing.expect(try anyActiveRules(std.testing.io, allocator, state_root, sessions_root));
+    try std.testing.expect(!try anyActiveRules(std.testing.io, allocator, state_root, null));
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "state/projects/aaaa/project-rules/active.json", .data = "{}" });
+    try std.testing.expect(try anyActiveRules(std.testing.io, allocator, state_root, null));
+
+    try tmp.dir.deleteTree(std.testing.io, "state/projects");
+    try tmp.dir.createDirPath(std.testing.io, "state/project-rules");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "state/project-rules/active.json", .data = "{}" });
+    try std.testing.expect(try anyActiveRules(std.testing.io, allocator, state_root, null));
+}
+
 pub fn resolveActiveRulesDirectory(
     allocator: std.mem.Allocator,
     session_dir: []const u8,

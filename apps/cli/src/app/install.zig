@@ -343,7 +343,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .keep => {},
     }
     if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, detail_log);
-    if (had_lean) refreshLean(arena, executable, version, options.skip_lean, log, detail_log);
+    if (!in_place) refreshLean(arena, executable, version, had_lean, options.skip_lean, log, detail_log);
     const recovered = try recoverOrphanedState(arena, io, legacy_root, resolved_root, options.home orelse @import("platform").paths.homeDir(), options.bundled_models);
     if (options.self_check) try selfCheck(arena, io, outcome, log);
     switch (migration) {
@@ -974,10 +974,6 @@ const lean_kernel_files = [_][]const u8{
     lean_kernel_rel ++ ".provenance.json",
     lean_kernel_rel ++ ".build-receipt.json",
 };
-const legacy_kernel_rels = [_][]const u8{
-    "libexec/metacodes/metacodes-formal-kernel" ++ (if (is_windows) ".exe" else ""),
-    "libexec/metacodes/metacodes-project-kernel" ++ (if (is_windows) ".exe" else ""),
-};
 
 fn isLeanKernelFile(path: []const u8) bool {
     for (lean_kernel_files) |rel| {
@@ -996,7 +992,6 @@ fn leanPresent(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, resolve
     const cwd = std.Io.Dir.cwd();
     var candidates: std.ArrayList([]const u8) = .empty;
     try candidates.append(arena, try std.fs.path.join(arena, &.{ prefix, lean_kernel_rel }));
-    for (legacy_kernel_rels) |rel| try candidates.append(arena, try std.fs.path.join(arena, &.{ prefix, rel }));
     try candidates.append(arena, try std.fs.path.join(arena, &.{ resolved_state_root, "components", "lean-kernel", "current" }));
     for (candidates.items) |path| {
         if (cwd.access(io, path, .{})) return true else |_| {}
@@ -1008,17 +1003,18 @@ const LeanStatusJson = struct {
     state: []const u8 = "",
     source: []const u8 = "",
     auto_download: ?bool = null,
+    active_rules: bool = false,
 };
 
 const lean_install_hint = "run `metacodes lean install` when you are online, or `metacodes lean install --from <archive>` with this release's metacodes-lean-kernel archive";
 
-fn refreshLean(arena: std.mem.Allocator, executable: []const u8, version: []const u8, skip: bool, log: *std.Io.Writer, detail_log: *std.Io.Writer) void {
-    refreshLeanOrWarn(arena, executable, version, skip, log, detail_log) catch |err| {
-        log.print("warning: the Lean component for metacodes {s} was not checked ({s}); {s}\n", .{ version, @errorName(err), lean_install_hint }) catch {};
+fn refreshLean(arena: std.mem.Allocator, executable: []const u8, version: []const u8, had_lean: bool, skip: bool, log: *std.Io.Writer, detail_log: *std.Io.Writer) void {
+    refreshLeanOrWarn(arena, executable, version, had_lean, skip, log, detail_log) catch |err| {
+        if (had_lean) log.print("warning: the Lean component for metacodes {s} was not checked ({s}); {s}\n", .{ version, @errorName(err), lean_install_hint }) catch {};
     };
 }
 
-fn refreshLeanOrWarn(arena: std.mem.Allocator, executable: []const u8, version: []const u8, skip: bool, log: *std.Io.Writer, detail_log: *std.Io.Writer) !void {
+fn refreshLeanOrWarn(arena: std.mem.Allocator, executable: []const u8, version: []const u8, had_lean: bool, skip: bool, log: *std.Io.Writer, detail_log: *std.Io.Writer) !void {
     const process = @import("platform").process;
     const exe_z = try arena.dupeZ(u8, executable);
     const status_argv = [_]?[*:0]const u8{ exe_z.ptr, "lean", "status", "--json", null };
@@ -1026,13 +1022,14 @@ fn refreshLeanOrWarn(arena: std.mem.Allocator, executable: []const u8, version: 
     if (status_run.exit_code != 0) return error.LeanStatusFailed;
     const status = std.json.parseFromSliceLeaky(LeanStatusJson, arena, status_run.stdout, .{ .ignore_unknown_fields = true }) catch return error.LeanStatusUnreadable;
     if (std.mem.eql(u8, status.state, "installed_ok")) {
-        try detail_log.print("kept the Lean component: it matches metacodes {s}\n", .{version});
+        if (had_lean) try detail_log.print("kept the Lean component: it matches metacodes {s}\n", .{version});
         return;
     }
     if (std.mem.eql(u8, status.source, "env")) {
         try detail_log.writeAll("left the Lean component to METACODES_LEAN_KERNEL_PATH\n");
         return;
     }
+    if (!had_lean and !status.active_rules) return;
     if (skip) {
         try log.print("the Lean component for metacodes {s} is not installed (--skip-lean); run `metacodes lean install` when you need it\n", .{version});
         return;

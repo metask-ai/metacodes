@@ -249,7 +249,10 @@ Offline management commands:
 - `metacodes lean status [--json]`: report state (`installed_ok`,
   `not_installed`, `disabled_by_config`, `downloading`, `corrupt`,
   `digest_mismatch`, `env_override`), location, path, digest, provenance, and
-  source without making network requests.
+  source without making network requests. `--json` also reports
+  `active_rules`: whether any project under the state root or the sessions
+  root has active project rules (what `update` and `install --upgrade` use to
+  decide whether to download the new version's kernel).
 - `metacodes lean install [--from <path>]`: download and verify the pinned Lean
   kernel, or install from a local unpacked directory or archive matching this
   build's pin. Development builds without an archive pin reject network

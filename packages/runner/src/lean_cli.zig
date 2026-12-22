@@ -4,6 +4,7 @@ const platform_paths = @import("metacodes-internal").platform.paths;
 const state_root_mod = @import("metacodes-internal").util.state_root;
 const lean_config = @import("metacodes-internal").formal.lean_config;
 const lean_installer = @import("metacodes-internal").formal.lean_installer;
+const project_rule_activation = @import("metacodes-internal").core.project_rule_activation;
 const version_mod = @import("metacodes-internal").version;
 
 pub const help =
@@ -24,6 +25,7 @@ pub const help =
 pub const Config = struct {
     prefix_dir: ?[]const u8 = null,
     state_root: []const u8,
+    sessions_root: ?[]const u8 = null,
     version: []const u8 = version_mod.semver,
     binary_sha256: ?[]const u8 = null,
     binary_bytes: ?u64 = null,
@@ -88,6 +90,7 @@ pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
     state_dir: []const u8,
+    sessions_dir: []const u8,
     expected_sha256: ?[]const u8,
 ) u8 {
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -113,6 +116,7 @@ pub fn run(
         .{
             .prefix_dir = prefix,
             .state_root = state_dir,
+            .sessions_root = sessions_dir,
             .version = version_mod.semver,
             .binary_sha256 = expected_sha256,
             .inject_fallback_path = true,
@@ -240,6 +244,7 @@ fn runStatus(
             expected_sha256: ?[]const u8,
             provenance: ?bool,
             auto_download: ?bool,
+            active_rules: bool,
             archive_pin: bool,
             legacy_env: ?[]const u8,
             config_error: ?[]const u8,
@@ -255,6 +260,7 @@ fn runStatus(
             .expected_sha256 = if (status.expected_sha256) |*d| d[0..] else null,
             .provenance = status.provenance_valid,
             .auto_download = auto_download_value,
+            .active_rules = project_rule_activation.anyActiveRules(io, arena, cfg.state_root, cfg.sessions_root) catch return 1,
             .archive_pin = status.has_archive_pin,
             .legacy_env = clean_legacy,
             .config_error = clean_cfg_err,
@@ -669,4 +675,33 @@ test "lean_cli online install accepts alt_archive when primary archive is null" 
     try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{"install"}, cfg, &out.writer, &err_out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "status: installed") != null);
     try testing.expect(server.hits.load(.monotonic) >= 1);
+}
+
+test "lean status --json reports whether any project has active rules that need the Lean kernel" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const cfg: Config = .{
+        .prefix_dir = try std.fs.path.join(arena, &.{ root, "prefix" }),
+        .state_root = try std.fs.path.join(arena, &.{ root, "state" }),
+        .sessions_root = try std.fs.path.join(arena, &.{ root, "sessions" }),
+        .use_env_overrides = false,
+    };
+    for ([_]bool{ false, true }) |active| {
+        if (active) {
+            try tmp.dir.createDirPath(testing.io, "sessions/0123/project-rules");
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = "sessions/0123/project-rules/active.json", .data = "{}" });
+        }
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer err_out.deinit();
+        try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{ "status", "--json" }, cfg, &out.writer, &err_out.writer));
+        const expected = if (active) "\"active_rules\":true" else "\"active_rules\":false";
+        try testing.expect(std.mem.indexOf(u8, out.written(), expected) != null);
+    }
 }
