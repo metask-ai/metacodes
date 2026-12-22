@@ -4,7 +4,7 @@
 
 **The agent harness you can embed anywhere.**
 
-Benchmarked on WorkBuddy-Bench against CodeBuddy Code and Claude Code · a 5.5 MB native binary · a fixed kernel no plugin can bypass · graph memory · a C ABI for every host
+Benchmarked on WorkBuddy-Bench against CodeBuddy Code and Claude Code · one native binary · a fixed kernel no plugin can bypass · graph memory · a C ABI for every host
 
 [![CI](https://github.com/metask-ai/metacodes/actions/workflows/ci.yml/badge.svg?event=pull_request)](https://github.com/metask-ai/metacodes/actions/workflows/ci.yml?query=event%3Apull_request)
 [![Release](https://img.shields.io/github/v/release/metask-ai/metacodes)](https://github.com/metask-ai/metacodes/releases)
@@ -44,15 +44,16 @@ position:
 ## The numbers
 
 Measured 2026-10-18 on Apple Silicon (macOS), ReleaseSmall build of `main`,
-except the two rows that name another source:
+except the rows that name another source:
 
 | | metacodes |
 |---|---|
-| Core binary | 5.5 MB (2.6 MB gzipped) |
+| Release executable `bin/metacodes` (ReleaseSafe, terminal interface included; release dry run of 0.18.3-dev, 2026-12-22) | 19.3 MB (Linux x86_64), 20.0 MB (Windows x86_64) |
 | Warm start (`--help`) | 5–7 ms |
 | Idle process, peak RSS | 2.7 MB |
 | One headless run, 20 tool rounds against a local mock model | 23 MB peak RSS |
-| Complete release unit: CLI, TinyKG CLI and daemon, two Lean kernels, ripgrep | 16.5–20.8 MB archive (0.5.0 release assets) |
+| Release archive: CLI, TinyKG CLI and daemon, ripgrep, busybox on Linux and Windows; the Lean kernel is not in it (release dry run of 0.18.3-dev, 2026-12-22) | 12.0 MB `.tar.xz` / 18.5 MB `.tar.gz` (Linux x86_64), 10.4 / 17.2 MB (Linux arm64), 17.6 MB `.zip` (Windows x86_64) |
+| Lean kernel archive, downloaded on demand (same dry run) | 1.7 MB `.tar.xz` / 2.4 MB `.tar.gz` (Linux x86_64), 1.4 / 2.2 MB (Linux arm64), 2.3 MB `.zip` (Windows x86_64) |
 | Sealed gateway, 64 concurrent clients, mock model (2026-10-16, Windows 11, ReleaseFast) | 1,835 agent steps/s; 3 ms p50 / 9 ms p99 gateway cost per step |
 | Native targets | Linux x86_64 and arm64, macOS arm64 and x86_64, Windows x86_64 |
 
@@ -198,8 +199,11 @@ not been run yet. TinyKG is not yet exposed through the AgentCore ABI.
 ### Formal rules with Lean 4 (experimental)
 
 Project rules can be decided at tool dispatch by a Lean-compiled, hash-pinned
-kernel that ships prebuilt in every release. It stays dormant until a project
-activates a rule bundle; see [control-plane/README.md](control-plane/README.md).
+kernel that every release builds as a separate archive. It is not in the main
+archive: the first time a project activates a rule bundle, metacodes downloads
+it and checks it against the digests pinned in the executable
+(`metacodes lean install --from <archive>` works offline). Without active
+rules nothing is downloaded; see [control-plane/README.md](control-plane/README.md).
 
 ### An ontology that evolves (experimental)
 

@@ -1,4 +1,4 @@
-# Installation, per-install state, and bundled governance kernels
+# Installation, per-install state, and the on-demand governance kernel
 
 Status: implemented. Owner of the decisions below: the maintainer; this
 document records them so the implementation and reviews have one source.
@@ -8,8 +8,11 @@ document records them so the implementation and reviews have one source.
 1. **Multi-platform and complete by default.** Every supported platform
    (release targets: `x86_64-linux-gnu`, `aarch64-linux-gnu`, `aarch64-macos`,
    `x86_64-macos`, `x86_64-windows-gnu`)
-   installs with the TUI, the complete TinyKG (`tinykg` + `tinykgd`), and both
-   Lean governance kernels. No user-side Lean toolchain is required.
+   installs with the TUI and the complete TinyKG (`tinykg` + `tinykgd`). The
+   Lean governance kernel is a separate archive of the same release, pinned
+   into the executable and downloaded when a project activates project rules
+   (or `metacodes lean install [--from <archive>]`). No user-side Lean
+   toolchain is required.
 2. **The core is an SDK; the TUI is a thin shell.** `metacodes-core`
    (`src/lib.zig`) and the AgentCore binary bundle never decide *where* state
    lives. The host (the CLI/TUI `main`, or an embedding application) resolves
@@ -27,6 +30,7 @@ document records them so the implementation and reviews have one source.
 ├── bin/metacodes[.exe], bin/rg[.exe]
 ├── libexec/metacodes/
 │   └── metacodes-lean-kernel[.exe]     + .provenance.json + .build-receipt.json
+│                                       (downloaded on demand, not in the archive)
 ├── vendor/tinykg/tinykg[.exe], tinykgd[.exe]  + .provenance.json each
 ├── sdk/agentcore/                      the AgentCore bundle as built by
 │                                       `agentcore:bundle` (include/metask/agentcore.h,
@@ -36,10 +40,13 @@ document records them so the implementation and reviews have one source.
 └── state/                              default state root, created by the installer
 ```
 
-The release archive is this tree without `etc/` and `state/`. Kernel digests
-is pinned into `bin/metacodes` at build time (`-Dlean-kernel-sha256`),
-so `doctor --strict` proves every runtime asset
-beside the executable is the one this build was made with.
+The release archive is this tree without `etc/`, `state/` and the Lean
+kernel. The kernel's binary and archive digests are pinned into
+`bin/metacodes` at build time (`-Dlean-kernel-sha256`,
+`-Dlean-kernel-archive-{name,sha256,bytes}`), so `doctor --strict` proves every
+runtime asset beside the executable is the one this build was made with, and
+an installed kernel is verified against the same pin (a kernel that is not
+installed yet is not a failure).
 
 ## 3. State root
 
@@ -460,8 +467,8 @@ with separate prefixes, launchers and state roots. An install is a copy of the
 unit, each file replaced atomically, so rebuilding, switching branches or
 removing a worktree never disturbs a running install. An upgrade lets a
 session that is still running the old executable keep running, but not keep
-working fully: the Lean kernels are re-hashed against the old executable's
-pins on every use, so its next formal check fails closed until it restarts
+working fully: the Lean kernel is re-hashed against the old executable's
+pin on every use, so its next formal check fails closed until it restarts
 ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §6.1). `install.sh --dev` records its
 checkout (`--checkout <checkout>`), and `metacodes update` then brings every
 install up to date from CloudBase, whatever it was installed from
@@ -496,11 +503,16 @@ install record and executable still in place, so uninstall can run again.
 ## 5. Kernels in release builds
 
 Each release job installs the pinned elan (`scripts/ci/install-elan.sh`, under
-Git Bash on Windows), builds both kernels natively with their scripts (axiom
-audit, native smoke, `check_kernel_self_contained.py`, provenance), and builds
-the executable with the kernel digests pinned (`scripts/kernel_pins.py`). The
-kernels link the Lean runtime, GMP and libuv statically; their licence texts
-ship under `share/licenses/` (vendor/lean-runtime/). Every unit is built on a
+Git Bash on Windows), builds the kernel natively into a prefix of its own
+(`zig build kernels:stage`: axiom audit, native smoke,
+`check_kernel_self_contained.py`, provenance), packs it as the separate
+`metacodes-lean-kernel-<version>-<target>` archive, and builds the executable
+with the binary and archive digests pinned (`scripts/kernel_pins.py
+--archive`). The kernel links the Lean runtime, GMP and libuv statically; their
+licence texts ship inside the Lean archive under `share/licenses/`
+(vendor/lean-runtime/). After the unit is installed, the job installs the
+kernel from that archive and runs the rule vectors against it
+(`scripts/verify_lean_install.py`); details in `release/LAYOUT.md`. Every unit is built on a
 hosted runner of its own architecture, because the kernels, `release:verify`
 and the AgentCore gate all run what they build: aarch64-linux on the arm64
 Linux runner, x86_64-macos on the Intel macOS runner (#307). The executable is
@@ -510,12 +522,13 @@ target"). Built for the runner, the 0.8.0 units needed GLIBC_2.36 and AVX2 on
 x86_64 Linux, AVX-512 on Windows and macOS 26.6 on aarch64 macOS. The kernels
 were never affected: Lean builds them for the baseline CPU, and they need
 GLIBC_2.14 at most. `release/LAYOUT.md`,
-`release/manifest.schema.json` and `scripts/verify_install_prefix.py` list the
-kernels and `tinykgd` as required runtime assets.
+`release/manifest.schema.json` and `scripts/verify_install_prefix.py` list
+`tinykgd` as a required runtime asset and the kernel as `delivery:
+"on_demand"`.
 
 ## 6. Tests
 
-`zig build test` builds both kernels from the checkout (`kernels:stage`,
+`zig build test` builds the kernel from the checkout (`kernels:stage`,
 `-Dlean-kernels=auto|on|off`) into the build's own prefix and hands them to
 kernel-gated tests through `METACODES_TEST_<KIND>_KERNEL_PATH`; the digest
 comes from the provenance sidecar (`packages/guard/src/formal/test_kernel.zig`). CI runs with
