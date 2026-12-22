@@ -110,6 +110,10 @@ fn flag_values_are_checked_with_the_zig_wording() {
             "invalid value '-3' for --max-tokens",
         ),
         (
+            vec!["--max-tokens", "0"],
+            "invalid value '0' for --max-tokens: use 1 or more, or leave the flag out",
+        ),
+        (
             vec!["--openai-protocol"],
             "missing value for --openai-protocol",
         ),

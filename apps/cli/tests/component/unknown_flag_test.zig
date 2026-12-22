@@ -29,6 +29,21 @@ test "unknown --flag is rejected with a message naming it" {
     try parseErr(config, "unknown flag '--definitely-not-a-real-flag'");
 }
 
+test "--max-tokens 0 is rejected with the values it takes" {
+    const a = std.testing.allocator;
+    for ([_][*:0]const u8{ "0", "000" }) |zero| {
+        const argv = [_][*:0]const u8{ "metacodes", "--max-tokens", zero };
+        const config = cli_args.parse(&argv, a);
+        defer freeErr(a, config);
+        try parseErr(config, "for --max-tokens: use 1 or more, or leave the flag out");
+    }
+    const argv = [_][*:0]const u8{ "metacodes", "--max-tokens", "1" };
+    const config = cli_args.parse(&argv, a);
+    defer freeErr(a, config);
+    try std.testing.expect(config.parse_error == null);
+    try std.testing.expectEqual(@as(?u32, 1), config.max_tokens);
+}
+
 test "unknown positional word is rejected too" {
     const a = std.testing.allocator;
     const argv = [_][*:0]const u8{ "metacodes", "strayword" };
