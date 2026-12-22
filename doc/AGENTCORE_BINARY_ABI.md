@@ -1165,9 +1165,10 @@ also reported through `RunResultV1.checkpoint_outcome_code` and result flags.
 The Core `stalled` stop (the stall gate ended a run whose tool rounds kept
 returning nothing new) is a controlled breaker stop and is reported as
 `tool_loop`. The Core `max_tokens_exhausted` stop (the provider still cut the
-output at its max-token limit after the last allowed continuation) is a
-provider outcome and is reported as `api_error`. Its terminal RunState is
-`failed`, its visible text arrives as an output group that ends `partial`, and
+output at its max-token limit after the last allowed continuation, or cut the
+arguments of its tool calls in four turns in a row) is a provider outcome and is reported as `api_error`. Its terminal RunState is
+`failed`, text that was cut arrives as an output group that ends `partial`
+(text before cut tool calls ends `commentary`, as before any tool call), and
 the Session stays usable for the next Run. Internal `suspended`, `backgrounded`, and a raw unprojected Core `budget` stop
 remain unrepresentable in v1. If one of those internal states reaches the
 facade it is a contract failure, not an additional public stop code. Because
@@ -1842,7 +1843,14 @@ whose window it cannot state usually declares neither.
 The limits hold, like image input, for the Session's model, every
 `set_model` target, a route `set_route` selects, the Session's tool-scoped
 and sub-agent providers, and a restore, which uses the profiles of the Host
-config it is given. When a provider rejection states a smaller limit for a
+config it is given. A total window a provider states is remembered as such and reduced by
+the output limit of each request, so lowering or clearing `max_tokens` gives
+the input its room back. An output limit that leaves too little of the window for the system prompt and
+tools is still sent, for the provider to judge. Once the provider has refused
+it, the Run stops, and so does every later Run with the same limit, with a
+`context_window` `model_error` that says so and names what to lower; it does
+not compact.
+When a provider rejection states a smaller limit for a
 model the Host gave limits, that learned limit bounds the declared window for
 the tool-result budget and for `describe`'s `max_input_tokens`; learned
 limits already bound the compaction thresholds of every model.
@@ -4893,7 +4901,9 @@ selection, whichever is set first; neither path can extend the other's authority
 (`--temperature`, `--top-p`, `--max-tokens`, `--prompt-cache-key`,
 `--parallel-tool-calls`, `--response-format`), each null by default, which
 sends what it sent before. `temperature` is 0 to 2, `top_p` 0 to 1,
-`max_tokens` positive, `prompt_cache_key` non-empty, `response_format`
+`max_tokens` positive (0 is refused; null or leaving it out means unset) and
+sent as given, however large, so a limit the model does not allow comes back as
+the provider's own `model_error`; `prompt_cache_key` non-empty, `response_format`
 `json_object` or `json_schema`; anything else is `invalid_run_policy` with
 `problem` `request_overrides`. They reach the Session's provider through the
 same client fields the CLI sets, so each provider dialect sends the ones it

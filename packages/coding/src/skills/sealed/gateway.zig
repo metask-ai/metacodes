@@ -944,6 +944,7 @@ pub const Gateway = struct {
             // (§4.3), so the truncated answer stays on the gateway: the
             // message names the cause and quotes none of it.
             .max_tokens_exhausted => {
+                if (outcome.tool_calls_truncated) return self.emitStep(arena, state, .{ .kind = .failed, .reason = "skill_error", .message = "the Skill's tool calls were cut off at the model's output-token limit several times in a row and were not run", .usage = step_usage });
                 const message = std.fmt.allocPrint(arena, "the Skill's output was still cut off at the model's output-token limit after {d} continuations", .{outcome.continuations}) catch return error.OutOfMemory;
                 return self.emitStep(arena, state, .{ .kind = .failed, .reason = "skill_error", .message = message, .usage = step_usage });
             },

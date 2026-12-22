@@ -187,6 +187,11 @@ fn parse(argv: Vec<String>) -> Parsed {
                         Err(_) => return invalid(),
                     },
                     _ => match v.parse::<u32>() {
+                        Ok(0) => {
+                            return Parsed::Refused(format!(
+                                "invalid value '{v}' for {arg}: use 1 or more, or leave the flag out"
+                            ));
+                        }
                         Ok(n) => a.request.max_tokens = Some(n),
                         Err(_) => return invalid(),
                     },

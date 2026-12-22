@@ -117,6 +117,11 @@ pub const Detail = struct {
         out.* = .{ .category = .output_limit, .retry = .not_retryable };
         out.message.set("The model kept reaching its output token limit without completing an answer.", null);
     }
+
+    pub fn outputLimitInToolCalls(out: *Detail) void {
+        out.* = .{ .category = .output_limit, .retry = .not_retryable };
+        out.message.set("The model's tool calls were cut off at its output token limit several times in a row, so they were not run. Ask for smaller steps, or raise the output limit (--max-tokens, or max_tokens in request_overrides).", null);
+    }
 };
 
 pub const SendKind = enum { first, token_replay, transient_retry, cache_control_retry };
@@ -641,6 +646,21 @@ pub fn noteContextWindowUnrecovered(message: []const u8) void {
     detail.category = .context_window;
     detail.retry = .not_retryable;
     detail.message.set(message, capture.credential);
+}
+
+pub fn explainContextWindow(message: []const u8) void {
+    const capture = active orelse return;
+    const answered = capture.has_failure and capture.failure.category == .context_window and capture.failure.http_status != null;
+    if (!answered) {
+        const detail = capture.fresh();
+        detail.category = .context_window;
+        detail.retry = .not_retryable;
+        detail.message.set(message, capture.credential);
+        return;
+    }
+    var buf: [2 * MESSAGE_CAP]u8 = undefined;
+    const joined = std.fmt.bufPrint(&buf, "{s} The provider said: {s}", .{ message, capture.failure.message.slice() }) catch message;
+    capture.failure.message.set(joined, capture.credential);
 }
 
 /// `agent_loop`'s net under the clients: a failed send nobody described.
@@ -1508,4 +1528,23 @@ test "a request that sends more than the log holds keeps the latest sends and co
     try testing.expectEqual(@as(usize, MAX_SENDS), log.items.len);
     try testing.expectEqual(@as(u64, 2), log.items[log.items.len - 1].body_bytes);
     try testing.expectEqual(SendKind.transient_retry, log.items[0].kind);
+}
+
+test "a context window explanation keeps the provider's words, and stands alone when nothing was answered" {
+    var capture: Capture = .{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    var detail: Detail = .{};
+    noteContextWindowUnrecovered("The estimated request size reached the local context blocking limit.");
+    explainContextWindow("Lower the output limit.");
+    capture.finish(&detail);
+    try testing.expectEqualStrings("Lower the output limit.", detail.view().message);
+    try testing.expectEqual(Category.context_window, detail.category);
+
+    noteResponseHead(400, null, null, "");
+    noteHttpFailure(400, "{\"error\":{\"message\":\"maximum context length is 128000 tokens\"}}");
+    explainContextWindow("Lower the output limit.");
+    capture.finish(&detail);
+    try testing.expectEqualStrings("Lower the output limit. The provider said: maximum context length is 128000 tokens", detail.view().message);
+    try testing.expectEqual(@as(?u16, 400), detail.http_status);
 }
