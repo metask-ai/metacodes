@@ -22,7 +22,21 @@ def kernel_path(prefix: Path, stem: str) -> Path:
     return exe if exe.is_file() else base / stem
 
 
-def pins(prefix: Path) -> list[str]:
+def archive_pins(archive: Path) -> list[str]:
+    if not archive.is_file():
+        raise ValueError(f"{archive} is missing")
+    size = archive.stat().st_size
+    if size <= 0:
+        raise ValueError(f"{archive} is empty")
+    digest = _sha256(archive)
+    return [
+        f"-Dlean-kernel-archive-name={archive.name}",
+        f"-Dlean-kernel-archive-sha256={digest}",
+        f"-Dlean-kernel-archive-bytes={size}",
+    ]
+
+
+def pins(prefix: Path, archive: Path | None = None) -> list[str]:
     options = []
     for option, stem in KERNELS:
         binary = kernel_path(prefix, stem)
@@ -37,15 +51,23 @@ def pins(prefix: Path) -> list[str]:
         if recorded != actual:
             raise ValueError(f"{binary}: digest {actual} differs from its sidecar's binary_sha256 {recorded!r}")
         options.append(f"-D{option}={actual}")
+    if archive is not None:
+        options.extend(archive_pins(archive))
     return options
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print("usage: kernel_pins.py <prefix>", file=sys.stderr)
+    archive: Path | None = None
+    if len(argv) == 2:
+        prefix = Path(argv[1])
+    elif len(argv) == 4 and argv[2] == "--archive":
+        prefix = Path(argv[1])
+        archive = Path(argv[3])
+    else:
+        print("usage: kernel_pins.py <prefix> [--archive <path>]", file=sys.stderr)
         return 2
     try:
-        print(" ".join(pins(Path(argv[1]))))
+        print(" ".join(pins(prefix, archive)))
     except ValueError as error:
         print(f"kernel_pins: {error}", file=sys.stderr)
         return 1

@@ -34,9 +34,33 @@ case "$host_arch" in
     ;;
 esac
 
-if [[ "${1:-}" == "--lake" ]]; then
-  LAKE=$2
-  shift 2
+phase="both"
+lake_override=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --lake)
+      lake_override=$2
+      shift 2
+      ;;
+    --no-finalize)
+      phase="build"
+      shift
+      ;;
+    --finalize)
+      phase="finalize"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+if [[ -n "$lake_override" ]]; then
+  LAKE=$lake_override
 fi
 output=${1:-"$repo_dir/zig-out/libexec/metacodes/metacodes-lean-kernel$executable_suffix"}
 manifest=${2:-"$output.provenance.json"}
@@ -66,6 +90,13 @@ fi
 
 mkdir -p "$(dirname "$output")" "$(dirname "$manifest")" "$(dirname "$receipt")"
 
+linker="lake-default"
+if [[ "$host_os" == "Darwin" ]]; then
+  linker="apple-clang"
+fi
+strip_mode="default"
+
+run_phase_build() {
 (
   cd "$lean_dir"
   if [[ "$host_os" == "Darwin" ]]; then
@@ -152,8 +183,6 @@ if [[ "$project_axiom_audit" != "$expected_project_axioms" ]]; then
   exit 1
 fi
 
-linker="lake-default"
-strip_mode="default"
 if [[ "$host_os" == "Darwin" ]]; then
   lean_prefix=$(cd "$lean_dir" && "$lake" env lean --print-prefix)
   leanc="$lean_prefix/bin/leanc"
@@ -197,7 +226,9 @@ if [[ "$host_os" == "Darwin" ]]; then
     exit 1
   fi
   install -m 0755 "$tmp_binary" "$output"
-  linker="apple-clang"
+  rm -f "$tmp_binary" "$tmp_repro"
+  rmdir "$tmp_dir/first" "$tmp_dir/second" "$tmp_dir" 2>/dev/null || true
+  trap - EXIT
 else
   install -m 0755 "$lean_dir/.lake/build/bin/metacodes-lean-kernel$executable_suffix" "$output"
   strip "$output"
@@ -221,6 +252,9 @@ fi
   echo "build-lean-kernel: the kernel depends on a library a clean $host_os host may lack" >&2
   exit 1
 }
+}
+
+run_smoke() {
 
 if usage_stderr=$("$output" 2>&1 >/dev/null); then
   usage_status=0
@@ -475,6 +509,48 @@ aggregate_inexact_verdict=$(printf '%s' "$aggregate_inexact" | "$output" project
   echo "build-lean-kernel: aggregate RuleImpact governance smoke failed" >&2
   exit 1
 }
+}
+
+run_phase_finalize() {
+  if [[ ! -f "$output" ]]; then
+    echo "build-lean-kernel: cannot finalize missing binary: $output" >&2
+    exit 1
+  fi
+  signature_mode="none"
+  if [[ "$host_os" == "Darwin" ]]; then
+    if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+      codesign --force --options runtime --timestamp --identifier metacodes-lean-kernel --sign "$CODESIGN_IDENTITY" "$output"
+      signature_mode="developer-id"
+      if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+        notary_tmp=$(mktemp -d "${TMPDIR:-/tmp}/metacodes-lean-notary.XXXXXX")
+        trap 'rm -f "$notary_tmp/kernel.zip"; rmdir "$notary_tmp" 2>/dev/null || true' EXIT
+        ditto -c -k --keepParent "$output" "$notary_tmp/kernel.zip"
+        xcrun notarytool submit "$notary_tmp/kernel.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+        rm -f "$notary_tmp/kernel.zip"
+        rmdir "$notary_tmp" 2>/dev/null || true
+        trap - EXIT
+      fi
+    else
+      signature_mode="adhoc"
+    fi
+    codesign --verify --strict "$output"
+  elif [[ "$host_os" == "Windows" ]]; then
+    if [[ -n "${SIGNTOOL_PATH:-}" && -n "${SIGNTOOL_CERT:-}" ]]; then
+      "$SIGNTOOL_PATH" sign /f "$SIGNTOOL_CERT" /fd SHA256 "$output"
+      signature_mode="authenticode"
+    else
+      signature_mode="unsigned"
+    fi
+  else
+    signature_mode="unsigned"
+  fi
+
+  "$python" "$repo_dir/scripts/check_kernel_self_contained.py" "$output" || {
+    echo "build-lean-kernel: the kernel depends on a library a clean $host_os host may lack" >&2
+    exit 1
+  }
+  run_smoke
+  "$python" "$repo_dir/scripts/verify_lean_kernel_vectors.py" "$output"
 
 if command -v shasum >/dev/null 2>&1; then
   hash_file() { shasum -a 256 <"$1" | awk '{print $1}'; }
@@ -521,5 +597,18 @@ echo "lean kernel: $output"
 echo "sha256: $binary_sha256"
 echo "bytes: $binary_bytes"
 echo "strip_mode: $strip_mode"
+echo "signature_mode: $signature_mode"
 echo "provenance: $manifest"
 echo "build receipt: $receipt"
+}
+
+if [[ "$phase" == "build" ]]; then
+  run_phase_build
+  run_smoke
+  echo "lean kernel built (unfinalized): $output"
+elif [[ "$phase" == "finalize" ]]; then
+  run_phase_finalize
+else
+  run_phase_build
+  run_phase_finalize
+fi
