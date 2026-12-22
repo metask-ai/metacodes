@@ -175,7 +175,8 @@ const install_usage =
     \\                         [--sdk <agentcore-bundle-dir> | --no-sdk]
     \\                         [--link <bin-dir> [--link-name <name>]] [--upgrade]
     \\                         [--allow-downgrade] [--force]
-    \\                         [--release-base <url> | --checkout <dir>] [--verbose]
+    \\                         [--release-base <url> | --checkout <dir>] [--skip-lean]
+    \\                         [--verbose]
     \\
     \\Installs the release unit this executable belongs to at <dir> as one isolated
     \\install: its own state root (default <dir>/state), kernels, TinyKG and, with
@@ -202,6 +203,11 @@ const install_usage =
     \\a stable release replaces with the CloudBase release. --release-base is
     \\checked but not recorded: `metacodes update` always reads CloudBase unless
     \\it is given --release-base itself.
+    \\Replacing an install that had the Lean component keeps it when it matches
+    \\this version and otherwise downloads this version's, unless --skip-lean or
+    \\lean_kernel.auto_download is false; a failed download is a warning, and
+    \\`metacodes lean install [--from <archive>]` repairs it later. An install
+    \\that never had it downloads nothing.
     \\
 ;
 
@@ -243,6 +249,8 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
             options.allow_downgrade = true;
         } else if (std.mem.eql(u8, arg, "--force")) {
             options.force = true;
+        } else if (std.mem.eql(u8, arg, "--skip-lean")) {
+            options.skip_lean = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
             options.verbose = true;
         } else if (std.mem.eql(u8, arg, "--release-base") or std.mem.eql(u8, arg, "--checkout")) {
@@ -331,8 +339,8 @@ pub fn writeInstallNextStep(installation: process_startup.Installation, w: *std.
 
 const update_usage =
     \\usage: metacodes [--state-dir <dir>] update [--check] [--version X.Y.Z] [--release-base <url>]
-    \\                 [--allow-downgrade] [--no-sdk] [--ignore-running] [--json]
-    \\                 [--verbose]
+    \\                 [--allow-downgrade] [--no-sdk] [--ignore-running] [--skip-lean]
+    \\                 [--json] [--verbose]
     \\
     \\Brings this install up to date from CloudBase (https://metacode.metask-ai.com/metacodes):
     \\every install, a development (checkout) install included, moves to the latest
@@ -345,6 +353,10 @@ const update_usage =
     \\is unreachable or behind. Never moves an install backwards unless --allow-downgrade.
     \\Refuses while sessions run from the install (--ignore-running overrides
     \\that, except on Windows) and stops this install's TinyKG service.
+    \\An install that had the Lean component gets the new version's, unless
+    \\--skip-lean or lean_kernel.auto_download is false; when that download fails
+    \\the update still succeeds and warns how to repair it. An install that never
+    \\had it downloads nothing.
     \\--check reports and changes nothing: exit 0 when there is nothing to do,
     \\3 when there is. --json prints the result as one JSON document.
     \\A release update prints the new version and how to run it, and the
@@ -372,6 +384,8 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
             options.no_sdk = true;
         } else if (std.mem.eql(u8, arg, "--ignore-running")) {
             options.ignore_running = true;
+        } else if (std.mem.eql(u8, arg, "--skip-lean")) {
+            options.skip_lean = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {

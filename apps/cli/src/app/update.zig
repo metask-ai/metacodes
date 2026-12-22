@@ -42,6 +42,7 @@ pub const Options = struct {
     allow_downgrade: bool = false,
     no_sdk: bool = false,
     ignore_running: bool = false,
+    skip_lean: bool = false,
     verbose: bool = false,
     command: ?[]const u8 = null,
     /// A leading `--state-dir`: the TinyKG repin must look at the same root
@@ -353,9 +354,9 @@ fn removeLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, upd
             if (entry.kind == .directory and std.mem.startsWith(u8, entry.name, "run-")) dir.deleteTree(io, entry.name) catch {};
         }
     } else |_| {}
+    removeLibexecOldLeftovers(arena, io, prefix);
     if (!is_windows) return;
     if (std.fs.path.join(arena, &.{ prefix, "bin" })) |bin| removeOldExecutables(io, bin) else |_| {}
-    removeLibexecOldLeftovers(arena, io, prefix);
 }
 
 fn stagingDir(arena: std.mem.Allocator, io: std.Io, update_dir: []const u8) ![]const u8 {
@@ -470,6 +471,7 @@ fn runRelease(
     const older_than_installed = install.isOlder(plan.tag, installed);
     if (older_than_installed and std.mem.indexOf(u8, help, "--allow-downgrade") != null) try argv.append(arena, "--allow-downgrade");
     if (options.verbose and std.mem.indexOf(u8, help, "--verbose") != null) try argv.append(arena, "--verbose");
+    if (options.skip_lean and std.mem.indexOf(u8, help, "--skip-lean") != null) try argv.append(arena, "--skip-lean");
     if (older_than_installed and std.mem.indexOf(u8, try commandHelp(arena, unit_exe, &.{"--help"}), "  update") == null) {
         log.note("metacodes {s} has no `update`; coming back needs scripts/install.sh", .{plan.tag});
     }
@@ -627,7 +629,7 @@ fn checkSessions(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, self_
     }
     log.note("these processes run from {s}:", .{prefix});
     for (classes.sessions) |session| log.note("  pid {d}  {s}", .{ session.pid, session.exe });
-    log.note("exit them first{s}", .{if (is_windows) "" else ", or pass --ignore-running (their next formal-kernel check then fails closed until they restart)"});
+    log.note("exit them first{s}", .{if (is_windows) "" else ", or pass --ignore-running (they keep running the previous version, and their Lean checks fail closed until they restart; they never reinstall the previous version's Lean component)"});
     return error.SessionsRunning;
 }
 
