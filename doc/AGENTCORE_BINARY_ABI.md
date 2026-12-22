@@ -4135,10 +4135,10 @@ does not save a transcript; it restores the checkpoint's own state.
 | `transcript->resolve_session_id(runtime, request_json, out_result_json, out_error)` | `{"cwd","query":"","latest":false,"include_archived":false}` (`latest: true` and non-empty `query` are mutually exclusive) | exact match by `latest`, silent full 24-hex id, exact effective title, `display_label`, or `[<source>]` qualifier as one `sessions` entry; failures return `INVALID_ARGUMENT` with structured JSON (`ambiguous_session` with `cross_source`, `candidates`, `truncated_count`; `no_matching_session`; `no_sessions`; `empty_query`) and ID-free diagnostic text |
 | `transcript->read_messages(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","offset":0,"limit":100}` | `{"session_id","total","offset","next_offset","compact_boundary","compact_summary","messages":[{"index","role","origin","blocks":[…]}]}` |
 | `transcript->import_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","source","path"}`, and `"report_id"` with the `metacodes` source | the new saved session, as one `sessions` entry |
-| `transcript->delete_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id"}` | `{"session_id","deleted":true}` |
+| `transcript->delete_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id"}` | `{"session_id","deleted":true}`, plus `"legacy_retained"` (revision 37) only when a copy stays on disk behind a deletion marker |
 | `transcript->export_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","dest_dir"}` | `{"session_id","dest_dir","total_bytes","files":[{"name","bytes","masked_lines"}]}` |
-| `transcript->rename_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","custom_title"}` (`""` clears `custom_title`, falling back `auto_title` -> `title_guess`) | `{"session_id","title","custom_title","auto_title","title_source","display_label"}`; active/locked sessions return `LOGICAL_SESSION_CONFLICT`, newer formats return `TRANSCRIPT_FORMAT_UNSUPPORTED` without mutating disk |
-| `transcript->set_archived(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","archived":true}` | `{"session_id","archived":true}`; active/locked sessions return `LOGICAL_SESSION_CONFLICT`, newer formats return `TRANSCRIPT_FORMAT_UNSUPPORTED` without mutating disk |
+| `transcript->rename_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","custom_title"}` (`""` clears `custom_title`, falling back `auto_title` -> `title_guess`) | `{"session_id","title","custom_title","auto_title","title_source","display_label"}`; a session only the merged legacy state root holds is first moved into the sessions root; active/locked sessions return `LOGICAL_SESSION_CONFLICT`, newer formats return `TRANSCRIPT_FORMAT_UNSUPPORTED` without mutating disk, and a failed move returns the same codes (`session_open` or `transcript_rename_failed`) with the reason as message |
+| `transcript->set_archived(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","archived":true}` | `{"session_id","archived":true}`; a legacy-only session is first moved as for `rename_session`; active/locked sessions return `LOGICAL_SESSION_CONFLICT`, newer formats return `TRANSCRIPT_FORMAT_UNSUPPORTED` without mutating disk, and a failed move returns `session_open` or `transcript_archive_failed` with the reason as message |
 | `transcript->migrate_sessions(runtime, request_json, out_result_json, out_error)` | `{"source_state_dir","legacy_blobs_only":false,"session_cwd_map":[{"session_id","cwd"}],"dry_run":false}` | `{"migrated":[{"session_id","blobs_copied","bytes_copied"}],"missing_meta":[],"skipped_locked":[],"unmapped_orphans":[],"failed":[{"session_id","reason"}]}`; `dry_run: true` performs zero disk writes |
 | `session_control->rename_session(session, request_json, out_result_json, out_error)` | `{"custom_title"}` (`""` falls back `auto_title` -> `title_guess`) | `{"session_id","title","custom_title","auto_title","title_source","display_label"}`; cancels in-flight auto-title, writes atomically under `Writer.flush_mutex`, bumps `title_revision`, and queues `session_title_updated`. Returns `BUSY` during an active Run/compact, `INVALID_STATE` when non-persistent, and `TRANSCRIPT_FORMAT_UNSUPPORTED` on newer formats |
 
@@ -4213,7 +4213,17 @@ listed, and no lock file the delete created is left behind. Once the
 directory is moved, the session is deleted: the call reports `"deleted":true`
 even if removing the moved directory fails part way (a file another process
 holds open, a permission change inside it), and the next `delete_session` in
-the same `cwd` removes whatever it left. When no saved session directory
+the same `cwd` removes whatever it left. When the Runtime merges a legacy
+state root with a shared sessions root (revision 37), `delete_session` removes
+the session from both: the shared copy and the legacy original. If another
+process holds the legacy original open it refuses with `session_open` and
+removes nothing. If the legacy original, or a second shared copy under a
+legacy CWD hash, cannot be removed after the first copy is gone (a read-only
+directory), a marker `<sessions root>/.deleted-sessions/<session id>` keeps
+what is left out of `list_sessions`, `resolve_session_id`, `read_messages`,
+resume and migration, and the result adds `"legacy_retained"`, the path of
+the copy left on disk; otherwise the result is exactly
+`{"session_id","deleted":true}`. When no saved session directory
 exists for that id in `cwd`, it returns `INVALID_ARGUMENT`
 (`session_not_found`); filesystem errors or a non-directory entry (including a
 symlink, which is never followed) return `CORE_ERROR`

@@ -1281,6 +1281,49 @@ const darwin_rename = struct {
     extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
 };
 
+pub const CloneResult = union(enum) {
+    cloned: Fd,
+    already_exists,
+    unsupported,
+};
+
+pub fn cloneFileNoReplace(src_fd: Fd, to: [*:0]const u8, mode: c_uint) CloneResult {
+    if (builtin.os.tag.isDarwin()) {
+        var src_stat: std.c.Stat = undefined;
+        if (std.c.fstat(src_fd, &src_stat) != 0 or src_stat.flags != 0) return .unsupported;
+        const at_fdcwd: c_int = -2;
+        if (darwin_clone.fclonefileat(src_fd, at_fdcwd, to, 0) != 0) {
+            return if (lastErrnoIs(.EXIST)) .already_exists else .unsupported;
+        }
+        const fd = open(to, .{ .ACCMODE = .RDWR, .NOFOLLOW = true }, 0);
+        if (fd < 0) {
+            unlinkPath(to) catch {};
+            return .unsupported;
+        }
+        if (std.c.fchmod(fd, @intCast(mode)) != 0) {
+            close(fd);
+            unlinkPath(to) catch {};
+            return .unsupported;
+        }
+        return .{ .cloned = fd };
+    }
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const fd = open(to, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, mode);
+        if (fd < 0) return if (lastErrnoIs(.EXIST)) .already_exists else .unsupported;
+        const ficlone: u32 = 0x40049409;
+        if (linux.errno(linux.ioctl(fd, ficlone, @intCast(src_fd))) == .SUCCESS) return .{ .cloned = fd };
+        close(fd);
+        unlinkPath(to) catch {};
+        return .unsupported;
+    }
+    return .unsupported;
+}
+
+const darwin_clone = struct {
+    extern "c" fn fclonefileat(src_fd: c_int, dst_dir_fd: c_int, dst: [*:0]const u8, flags: u32) c_int;
+};
+
 test "renameNoReplace moves a file or a directory to a free name and never onto an existing one" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1846,6 +1889,49 @@ pub const StatError = error{
     /// the platform rejects, an unavailable syscall. Callers that must not
     /// mistake "could not look" for "absent" keep the two apart.
     Unavailable,
+};
+
+pub fn statNoFollowByHandle(path_z: [*:0]const u8) StatError!PathStat {
+    if (!is_windows) return statNoFollow(path_z);
+    var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+    const wide = toWide(std.mem.span(path_z), &wbuf) catch return error.Unavailable;
+    const handle = CreateFileW(
+        wide.ptr,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        null,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | PIN_FLAG_OPEN_REPARSE_POINT,
+        null,
+    );
+    if (handle == std.os.windows.INVALID_HANDLE_VALUE) {
+        const code = GetLastError();
+        return if (code == 2 or code == 3) error.NotFound else error.Unavailable;
+    }
+    defer std.os.windows.CloseHandle(handle);
+    var info: BY_HANDLE_FILE_INFORMATION = undefined;
+    if (GetFileInformationByHandle(handle, &info) == 0) return error.Unavailable;
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return statNoFollow(path_z);
+    var basic: FileBasicInfo = undefined;
+    const file_basic_info_class: u32 = 0;
+    if (GetFileInformationByHandleEx(handle, file_basic_info_class, &basic, @sizeOf(FileBasicInfo)) == 0) return error.Unavailable;
+    return .{
+        .kind = if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) .directory else .regular,
+        .size = (@as(u64, info.nFileSizeHigh) << 32) | info.nFileSizeLow,
+        .modified_ns = (@as(i128, basic.last_write_time) - 116_444_736_000_000_000) * 100,
+        .changed_ns = (@as(i128, basic.change_time) - 116_444_736_000_000_000) * 100,
+        .device = info.dwVolumeSerialNumber,
+        .inode = (@as(u64, info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+        .created_ns = (@as(i128, basic.creation_time) - 116_444_736_000_000_000) * 100,
+    };
+}
+
+const FileBasicInfo = extern struct {
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    file_attributes: u32,
 };
 
 /// lstat-semantics observation of `path_z`. Windows reads the directory entry
