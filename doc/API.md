@@ -1311,6 +1311,13 @@ or Ctrl+D twice, EOF), the CLI prints, dim, `Resume this session with:` and
 `--sessions-dir <dir>` when those flags chose the state or saved-session root,
 or bare `--resume` if the label cannot be targeted uniquely); a session that
 never persisted a turn, and a run whose stdin is not a terminal, print nothing.
+On Windows the label is in double quotes, `metacodes --resume "<display_label>"`,
+which cmd.exe and PowerShell both read; a label containing `"`, `$`, `` ` ``,
+`%`, `!`, `^`, a control character or a trailing `\` gets bare `--resume` and
+the line `This title cannot be quoted for every Windows shell; pick the session
+from the list.`, and a `--state-dir`/`--sessions-dir` that cannot be quoted that
+way drops the hint. The rule is pinned by
+`tests/fixtures/resume_hint_quote_vectors.json`.
 
 `--sessions-dir <dir>` (or `METACODES_SESSIONS_DIR=<dir>`, else
 `$METASK_HOME/sessions` when `METASK_HOME` is set to an absolute path) overrides
