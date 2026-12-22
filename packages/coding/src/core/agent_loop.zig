@@ -10982,8 +10982,8 @@ test "a call whose arguments arrived cut is not prefetched before the stream say
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "r.txt", .data = "hello\n" });
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPathFile(std.testing.io, ".", &root_buf)];
-    const path = try std.fs.path.join(a, &.{ root, "r.txt" });
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPathFile(std.testing.io, ".", &root_buf)]);
+    const path = try std.fmt.allocPrint(a, "{s}/r.txt", .{root});
     defer a.free(path);
     var input: std.ArrayList(u8) = .empty;
     defer input.deinit(a);
@@ -11218,6 +11218,7 @@ const ScriptedStopRun = struct {
         errdefer self.deinit();
         try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in.txt", .data = "hello\n" });
         self.root_len = try self.tmp.dir.realPathFile(std.testing.io, ".", &self.root_buf);
+        _ = tt.normalizeSlashes(self.root_buf[0..self.root_len]);
         try self.conversation.appendText(.user, "write it");
     }
 
@@ -11248,7 +11249,7 @@ const ScriptedStopRun = struct {
     }
 
     fn didRead(self: *ScriptedStopRun, arena: std.mem.Allocator) !bool {
-        const path = try std.fs.path.join(arena, &.{ self.root_buf[0..self.root_len], "in.txt" });
+        const path = try std.fmt.allocPrint(arena, "{s}/in.txt", .{self.root_buf[0..self.root_len]});
         return self.read_state.get(path) != null;
     }
 };

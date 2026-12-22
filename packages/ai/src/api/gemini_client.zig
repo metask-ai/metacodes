@@ -2096,16 +2096,27 @@ test "GeminiStream separates thought parts, keeps text alongside functionCall, a
     try std.testing.expectEqual(StopReason.end_turn, stream.last_stop);
 }
 
+fn unsentResponse(request: *std.http.Client.Request) std.http.Client.Response {
+    request.reader.body_err = null;
+    request.connection = null;
+    var response: std.http.Client.Response = .{ .request = request, .head = undefined };
+    response.head.transfer_encoding = .none;
+    response.head.content_length = null;
+    response.head.keep_alive = false;
+    return response;
+}
+
 const GeminiSeen = struct {
     log: std.ArrayList(u8) = .empty,
 
     fn read(a: std.mem.Allocator, sse: []const u8) !GeminiSeen {
         var store = gemini_signatures.Store.init(a);
         defer store.deinit();
+        var request: std.http.Client.Request = undefined;
         var stream = GeminiStream{
             .allocator = a,
-            .request = undefined,
-            .response = undefined,
+            .request = &request,
+            .response = unsentResponse(&request),
             .id = .{ .bytes = .{0} ** 12 },
             .credential = null,
             .signatures = &store,
@@ -2157,8 +2168,19 @@ test "GeminiStream: a line over the limit is StreamTooLong, then terminal" {
     @memset(wire, 'x');
     @memcpy(wire[0.."data: [\"".len], "data: [\"");
     wire[wire.len - 1] = '\n';
-    var stop: StopReason = .unknown;
-    try std.testing.expectError(error.StreamTooLong, replayGemini(a, wire, &stop));
+    var request: std.http.Client.Request = undefined;
+    var stream = GeminiStream{
+        .allocator = a,
+        .request = &request,
+        .response = unsentResponse(&request),
+        .id = .{ .bytes = .{0} ** 12 },
+        .credential = null,
+    };
+    defer stream.releaseParseState();
+    var body = std.Io.Reader.fixed(wire);
+    stream.reader = &body;
+    try std.testing.expectError(error.StreamTooLong, stream.next());
+    try std.testing.expect((try stream.next()) == null);
 }
 
 test "GeminiStream: a surrogate pair cut at any byte arrives whole, a lone one is a single U+FFFD" {
