@@ -12,7 +12,7 @@ python scripts/verify_tinykg_binary.py
 echo "::endgroup::"
 
 echo "::group::Runner from the SDK archive"
-unzip -q "$dist"/metask-agentcore-*.zip -d "$temp/sdk"
+python -m zipfile -e "$dist"/metask-agentcore-*.zip "$temp/sdk"
 "$temp"/sdk/*/bin/metacodes-runner.exe doctor --strict
 echo "::endgroup::"
 
