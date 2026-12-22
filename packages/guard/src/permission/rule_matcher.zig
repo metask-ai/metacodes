@@ -568,6 +568,20 @@ test "#1558 a deny or ask path_glob reads both separators and ignores ASCII case
     try expectMatch1558(.deny, &nb, "NotebookEdit", "{\"notebook_path\":\"secrets/a.ipynb\",\"new_source\":\"x\"}");
 }
 
+test "a deny or ask path_glob compares names the way a case-insensitive, normalization-insensitive volume does" {
+    for ([_]Decision{ .deny, .ask }) |decision| {
+        var rs = try pathRules1558(std.testing.allocator, "Write", &.{ .{ "**/.profile", decision }, .{ "caf\u{E9}/**", decision } });
+        defer rs.deinit();
+        try expectMatch1558(decision, &rs, "Write", "{\"file_path\":\"home/.pro\u{FB01}le\"}");
+        try expectMatch1558(decision, &rs, "Write", "{\"file_path\":\"CAFE\u{301}/a.txt\"}");
+        try expectMatch1558(null, &rs, "Write", "{\"file_path\":\"cafe/a.txt\"}");
+    }
+    var allow = try pathRules1558(std.testing.allocator, "Write", &.{.{ "cafe/**", .allow }});
+    defer allow.deinit();
+    try expectMatch1558(null, &allow, "Write", "{\"file_path\":\"caf\u{E9}/a.txt\"}");
+    try expectMatch1558(null, &allow, "Write", "{\"file_path\":\"\u{FF43}afe/a.txt\"}");
+}
+
 test "#1558 an allow path_glob keeps the host's own reading" {
     var rs = try pathRules1558(std.testing.allocator, "Write", &.{.{ "src/**", .allow }});
     defer rs.deinit();

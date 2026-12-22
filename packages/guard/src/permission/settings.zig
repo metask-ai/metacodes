@@ -886,6 +886,14 @@ test "isProtectedSessionPath protects meta.json and session.lock under sessions_
     try testing.expect(!isProtectedSessionPath("/shared/sessions", "/repo/session.lock"));
 }
 
+test "isProtectedSessionPath compares a sessions root the way a normalization-insensitive volume does" {
+    try testing.expect(isProtectedSessionPath("/data/caf\u{E9}/sessions", "/data/cafe\u{301}/sessions/projects/abcd/0001/meta.json"));
+    try testing.expect(isProtectedSessionPath("/data/cafe\u{301}/sessions", "/data/CAF\u{C9}/Sessions/projects/abcd/0001/session.lock"));
+    try testing.expect(isProtectedSessionPath("/data/\u{434}\u{43E}\u{43A}/sessions", "/data/\u{414}\u{41E}\u{41A}/sessions/projects/abcd/0001/meta.json"));
+    try testing.expect(isProtectedSessionPath("/data/sessions", "/data/sessions/projects/abcd/0001/meta.j\u{17F}on"));
+    try testing.expect(!isProtectedSessionPath("/data/cafe/sessions", "/data/caf\u{E9}x/sessions/projects/abcd/0001/meta.json"));
+}
+
 test "isProtectedSessionPath handles deep paths over 64/128 segments and clamps UNC .. at server/share" {
     const a = testing.allocator;
 

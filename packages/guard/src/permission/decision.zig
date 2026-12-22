@@ -1638,6 +1638,15 @@ test "Write, Edit, and NotebookEdit to session metadata or lock are denied in ev
     try std.testing.expectEqual(Decision.allow, check(&bypass, "Write", ordinary_json));
 }
 
+test "session write protection reads the sessions root the way a normalization-insensitive volume does" {
+    const a = std.testing.allocator;
+    for ([_]Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
+        const ctx = Context{ .mode = mode, .sessions_root_abs = "/data/caf\u{E9}/sessions", .path_check_allocator = a };
+        try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", "{\"file_path\":\"/data/cafe\u{301}/sessions/projects/abcd/0001/meta.json\",\"content\":\"x\"}"));
+        try std.testing.expectEqual(Decision.deny, check(&ctx, "Edit", "{\"file_path\":\"/data/CAF\u{C9}/sessions/projects/abcd/0001/session.lock\",\"old_string\":\"a\",\"new_string\":\"b\"}"));
+    }
+}
+
 test "isProtectedSessionTarget fails closed on OOM and active_skill cannot bypass dangling symlink session write protection" {
     const a = std.testing.allocator;
     var fail_root = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });

@@ -1700,6 +1700,32 @@ test "#1558 Windows: a drive-anchored rule matches the full drive path, case and
     try expectRule1558(true, "Write(src/**)", &mctx, "Write", "{\"file_path\":\"c:\\\\PROJ\\\\Src\\\\a.zig\"}", .allow);
 }
 
+test "deny and ask path rules compare names the way a case-insensitive, normalization-insensitive volume does" {
+    const mctx = MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u", .alloc = testing.allocator };
+    for ([_]RuleMode{ .deny, .ask }) |mode| {
+        try expectRule1558(true, "Write(.profile)", &mctx, "Write", "{\"file_path\":\".pro\u{FB01}le\"}", mode);
+        try expectRule1558(true, "Write(.profile)", &mctx, "Write", "{\"file_path\":\"sub/.PRO\u{FB01}LE\"}", mode);
+        try expectRule1558(true, "Write(.config/kit/**)", &mctx, "Write", "{\"file_path\":\".config/\u{212A}it/a.toml\"}", mode);
+        try expectRule1558(true, "Write(stra\u{DF}e/**)", &mctx, "Write", "{\"file_path\":\"STRASSE/a.txt\"}", mode);
+        try expectRule1558(true, "Write(caf\u{E9}.txt)", &mctx, "Write", "{\"file_path\":\"cafe\u{301}.txt\"}", mode);
+        try expectRule1558(true, "Write(cafe\u{301}.txt)", &mctx, "Write", "{\"file_path\":\"CAF\u{C9}.txt\"}", mode);
+        try expectRule1558(true, "Write(\u{414}\u{43E}\u{43A}/**)", &mctx, "Write", "{\"file_path\":\"\u{434}\u{43E}\u{43A}/a.txt\"}", mode);
+        try expectRule1558(true, "Read(~/.ssh/**)", &mctx, "Read", "{\"file_path\":\"~/.\u{17F}sh/id_rsa\"}", mode);
+        try expectRule1558(false, "Write(.env)", &mctx, "Write", "{\"file_path\":\".env\u{301}\"}", mode);
+        try expectRule1558(false, "Write(secret.txt)", &mctx, "Write", "{\"file_path\":\"s\u{E9}cret.txt\"}", mode);
+    }
+}
+
+test "allow path rules never widen through Unicode case or normalization folding" {
+    const mctx = MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u", .alloc = testing.allocator };
+    try expectRule1558(false, "Write(kit/**)", &mctx, "Write", "{\"file_path\":\"\u{212A}it/a.txt\"}", .allow);
+    try expectRule1558(false, "Write(cafe.txt)", &mctx, "Write", "{\"file_path\":\"caf\u{E9}.txt\"}", .allow);
+    try expectRule1558(false, "Write(caf\u{E9}.txt)", &mctx, "Write", "{\"file_path\":\"cafe\u{301}.txt\"}", .allow);
+    try expectRule1558(false, "Write(fi/**)", &mctx, "Write", "{\"file_path\":\"\u{FB01}/a.txt\"}", .allow);
+    try expectRule1558(false, "Write(\u{434}\u{43E}\u{43A}/**)", &mctx, "Write", "{\"file_path\":\"\u{444}\u{430}\u{439}/a.txt\"}", .allow);
+    try expectRule1558(true, "Write(caf\u{E9}.txt)", &mctx, "Write", "{\"file_path\":\"caf\u{E9}.txt\"}", .allow);
+}
+
 test "#1558 a path rule's anchor is a whole directory, not a name prefix" {
     const mctx = MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u", .alloc = testing.allocator };
     for ([_]RuleMode{ .allow, .deny }) |mode| {
