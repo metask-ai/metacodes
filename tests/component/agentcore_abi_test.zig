@@ -38884,7 +38884,24 @@ test "L2 rev 37 an untitled session carries the (untitled session) display_label
 
     const rename_fn = fixture.api.sessionControl().renameSession().?;
     const active_renamed = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"\"}"));
-    try std.testing.expectStringStartsWith(active_renamed.get("display_label").?.string, "(untitled session) \xc2\xb7 ");
+    const active_label = active_renamed.get("display_label").?.string;
+    const lead = "(untitled session) \xc2\xb7 ";
+    try std.testing.expectStringStartsWith(active_label, lead);
+    const suffix = active_label[lead.len..];
+    try std.testing.expectEqual(@as(usize, "MM-DD HH:MM".len), suffix.len);
+    for (suffix, 0..) |ch, i| switch (i) {
+        2 => try std.testing.expectEqual(@as(u8, '-'), ch),
+        5 => try std.testing.expectEqual(@as(u8, ' '), ch),
+        8 => try std.testing.expectEqual(@as(u8, ':'), ch),
+        else => try std.testing.expect(std.ascii.isDigit(ch)),
+    };
+    const active_id = active_renamed.get("session_id").?.string;
+    const relisted = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_req));
+    var listed_label: ?[]const u8 = null;
+    for (relisted.get("sessions").?.array.items) |item| {
+        if (std.mem.eql(u8, item.object.get("session_id").?.string, active_id)) listed_label = item.object.get("display_label").?.string;
+    }
+    try std.testing.expectEqualStrings(active_label, listed_label orelse return error.TestUnexpectedResult);
 }
 
 fn expectFormatUnsupportedSession(
