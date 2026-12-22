@@ -403,13 +403,15 @@ and how many characters were copied, right-aligned above the input box:
 | `✓ Copied 2,207 chars` (accent color) | `pbcopy` took the text (a local macOS session), or `metacodes-tui` put it in the Windows clipboard (a local Windows session: a mouse drag, or Ctrl+Y on a login link) |
 | `✓ Sent 2,207 chars to the terminal's clipboard` (accent color) | OSC 52 was the only way: whether it arrived depends on the terminal |
 | `! tmux did not pass it on: set-clipboard on` (warning color) | inside tmux, whose `set-clipboard` is not `on` (metacodes asks tmux once at start) |
+| `! The system clipboard timed out; sent 2,207 chars to the terminal's clipboard` (warning color) | the system clipboard did not take the text within 2 seconds: `pbcopy`, `wl-copy`, `xclip` or `xsel` neither finished nor read it, or another Windows program kept the clipboard open. metacodes stops the helper with any processes it started, tries no further helper, and sends the text with OSC 52 instead |
 
 The count is in characters, so `中文` counts as 2, and a single character
 reads `1 char`. The monochrome theme writes `+` for `✓`, and without color
 the text stays the same. A terminal too narrow for the whole notice gets a
 shorter one on the same row: `✓ Sent 2,207 chars`, then `✓ 2,207 chars`
-(`! tmux: set-clipboard on`, then `! set-clipboard on`), cut to the width
-as a last resort.
+(`! tmux: set-clipboard on`, then `! set-clipboard on`; `! Copy timed out;
+sent 2,207 chars`, then `! Copy timed out`), cut to the width as a last
+resort.
 
 ### On Windows
 

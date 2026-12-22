@@ -195,6 +195,20 @@ class InstallShTest(unittest.TestCase):
         os.close(leader)
         return completed.returncode, b"".join(chunks).decode("utf-8", errors="replace"), argv
 
+    def test_accepts_manifest_schema_2_and_rejects_unknown_versions(self):
+        for schema, ok in ((2, True), (1, False), (3, False), (4, False)):
+            with self.subTest(schema=schema):
+                unit = self.unit("0.19.0", guards=True, sources=True, shared_state=True, drops_sdk=True)
+                manifest = unit / "manifest.json"
+                manifest.write_text(manifest.read_text(encoding="utf-8").replace('"schema_version": 2', f'"schema_version": {schema}'), encoding="utf-8")
+                prefix = self.prefix(None)
+                code, err, _ = self.install(unit, prefix, "--no-link")
+                if ok:
+                    self.assertEqual(code, 0, err)
+                else:
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("predates", err)
+
     def test_uninstall_protects_previous_state_after_switch_to_shared_state(self):
         prefix = self.prefix("0.6.0")
         shared = self.tmp / "home" / ".metacodes"
@@ -698,9 +712,30 @@ class InstallShTest(unittest.TestCase):
         for rel in ("build.zig", "release/manifest_contract.zig"):
             (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
             (checkout / rel).write_text("// fixture\n", encoding="utf-8")
+        (checkout / "build.zig.zon").write_text('.{ .version = "0.9.0-dev" }\n', encoding="utf-8")
         (checkout / "scripts").mkdir()
         (checkout / "scripts" / "kernel_pins.py").write_text(
-            'print("-Dlean-kernel-sha256=lean-pin")\n', encoding="utf-8"
+            'import os, pathlib, sys\n'
+            'record = pathlib.Path(os.environ["STUB_RECORD"])\n'
+            'name = "kernel_pins-archive" if "--archive" in sys.argv else "kernel_pins"\n'
+            '(record / name).write_text("\\n".join(sys.argv[1:]) + "\\n", encoding="utf-8")\n'
+            'if "--archive" in sys.argv:\n'
+            '    print("-Dlean-kernel-sha256=lean-pin -Dlean-kernel-archive-name=lean.tar.xz -Dlean-kernel-archive-sha256=arc-pin -Dlean-kernel-archive-bytes=12")\n'
+            'else:\n'
+            '    print("-Dlean-kernel-sha256=lean-pin")\n',
+            encoding="utf-8",
+        )
+        (checkout / "scripts" / "release_version.py").write_text(
+            'print("0.9.0-dev+0123456789ab")\n', encoding="utf-8"
+        )
+        (checkout / "scripts" / "release_archive.py").write_text(
+            'import pathlib, sys\n'
+            'out = pathlib.Path(sys.argv[sys.argv.index("lean-kernel") + 2])\n'
+            'version = sys.argv[sys.argv.index("--version") + 1]\n'
+            'target = sys.argv[sys.argv.index("--target-id") + 1]\n'
+            'out.mkdir(parents=True, exist_ok=True)\n'
+            '(out / f"metacodes-lean-kernel-{version}-{target}.tar.xz").write_bytes(b"lean-archive")\n',
+            encoding="utf-8",
         )
         if tui:
             release_build = checkout / "apps" / "cli" / "tui-rs" / "scripts" / "release-build.sh"
@@ -725,6 +760,9 @@ class InstallShTest(unittest.TestCase):
             '  -Dtarget=*) target=${arg#-Dtarget=} ;;\n'
             'esac; done\n'
             'while [ $# -gt 0 ]; do if [ "$1" = --prefix ]; then prefix=$2; fi; shift; done\n'
+            'lean_rel=libexec/metacodes/metacodes-lean-kernel\n'
+            'if [ "$step" = kernels:stage ]; then mkdir -p "$prefix/libexec/metacodes" && : > "$prefix/$lean_rel"; fi\n'
+            'if [ "$step" = release:verify ] && [ -e "$prefix/$lean_rel" ]; then echo "check 1 (files): file not named by the manifest: $lean_rel" >&2; exit 1; fi\n'
             'i=1; while [ $i -le 100 ]; do echo "$step output line $i"; i=$((i + 1)); done\n'
             'echo "$step diagnostic" >&2\n'
             '[ "$step" != "$STUB_FAIL_STEP" ] || exit 7\n'
@@ -848,6 +886,24 @@ class InstallShTest(unittest.TestCase):
                 self.assertIn("release:verify diagnostic", written)
                 self.assertIn("--checkout", argv)
                 self.assertNotIn("--verbose", argv)
+
+    def test_a_dev_build_stages_the_lean_kernel_outside_the_unit_it_verifies(self):
+        code, err, argv, checkout, recorded = self.dev_build()
+        self.assertEqual(code, 0, err)
+        self.assertIsNotNone(argv)
+        unit_dir = checkout / "zig-out" / "dev-unit"
+        lean_prefix = checkout / "zig-out" / "dev-unit-lean"
+        stage = recorded["zig-kernels:stage"]
+        verify = recorded["zig-release:verify"]
+        self.assertEqual(stage[stage.index("--prefix") + 1], str(lean_prefix))
+        self.assertEqual(verify[verify.index("--prefix") + 1], str(unit_dir))
+        self.assertTrue((lean_prefix / "libexec" / "metacodes" / "metacodes-lean-kernel").is_file())
+        self.assertFalse((unit_dir / "libexec" / "metacodes" / "metacodes-lean-kernel").exists())
+        self.assertEqual(recorded["kernel_pins"][0], str(lean_prefix))
+        self.assertEqual(recorded["kernel_pins-archive"][0], str(lean_prefix))
+        archive = recorded["kernel_pins-archive"][recorded["kernel_pins-archive"].index("--archive") + 1]
+        self.assertTrue(Path(archive).name.startswith("metacodes-lean-kernel-0.9.0-dev+0123456789ab-"))
+        self.assertIn("-Dlean-kernel-archive-name=lean.tar.xz", verify)
 
     def test_a_failed_dev_build_prints_the_last_40_lines_of_its_log_and_keeps_the_exit_code(self):
         for shell in posix_shells():

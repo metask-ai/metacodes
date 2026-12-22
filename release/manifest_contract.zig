@@ -20,7 +20,12 @@ pub const Compat = struct {
     store_schema_version: []const u8,
 };
 
-/// One array carries both roles; a field a role does not use is null.
+pub const ArchiveRef = struct {
+    name: []const u8,
+    sha256: []const u8,
+    bytes: u64,
+};
+
 pub const Component = struct {
     role: []const u8,
     name: []const u8,
@@ -33,6 +38,8 @@ pub const Component = struct {
     license: ?[]const u8 = null,
     license_path: ?[]const u8 = null,
     provenance_path: ?[]const u8 = null,
+    delivery: ?[]const u8 = null,
+    archive: ?ArchiveRef = null,
     compat: ?Compat = null,
     purpose: ?[]const u8 = null,
 };
@@ -93,8 +100,6 @@ pub const Manifest = struct {
 
 pub const Channel = enum { stable, pre };
 
-/// v2 (doc/INSTALL_DESIGN.md §2): the unit also ships the TinyKG daemon and
-/// both Lean governance kernels, so a release is complete on every platform.
 pub const SCHEMA_VERSION: u32 = 2;
 
 pub const degraded_components = [_][]const u8{ "tinykg", "tinykgd", "lean_kernel" };
@@ -264,9 +269,28 @@ pub fn validateComponents(components: []const Component, files: []const FileEntr
     var tinykgd_count: usize = 0;
     var kernel_counts = [_]usize{0} ** kernels.len;
     for (components) |component| {
+        const runtime_asset = std.mem.eql(u8, component.role, "runtime_asset");
+        if (runtime_asset and kernelIndex(component.name) != null) {
+            const index = kernelIndex(component.name).?;
+            kernel_counts[index] += 1;
+            if (component.sha256.len != 64 or !isLowerHex(component.sha256)) return error.InvalidDigest;
+            var path_buffer: [MAX_COMPONENT_PATH]u8 = undefined;
+            if (!std.mem.eql(u8, component.path, kernelPath(os, kernels[index].stem, &path_buffer))) return error.KernelComponentInvalid;
+            if (component.version.len == 0 or component.license == null) return error.KernelComponentInvalid;
+            const license_path = component.license_path orelse return error.KernelComponentInvalid;
+            if (fileSha256(files, license_path) == null) return error.KernelComponentInvalid;
+            const delivery = component.delivery orelse return error.KernelComponentInvalid;
+            if (!std.mem.eql(u8, delivery, "on_demand")) return error.KernelComponentInvalid;
+            if (component.provenance_path != null) return error.KernelComponentInvalid;
+            const archive = component.archive orelse return error.KernelComponentInvalid;
+            if (!isSafeArchiveName(archive.name) or archive.sha256.len != 64 or !isLowerHex(archive.sha256) or archive.bytes == 0)
+                return error.KernelComponentInvalid;
+            continue;
+        }
         const listed = fileSha256(files, component.path) orelse return error.ComponentDigestMismatch;
         if (!std.mem.eql(u8, listed, component.sha256)) return error.ComponentDigestMismatch;
-        const runtime_asset = std.mem.eql(u8, component.role, "runtime_asset");
+        if (component.delivery != null and !std.mem.eql(u8, component.delivery.?, "bundled")) return error.UnknownComponent;
+        if (component.archive != null) return error.UnknownComponent;
 
         if (std.mem.eql(u8, component.role, "primary_executable") and std.mem.eql(u8, component.name, "metacodes")) {
             primary_count += 1;
@@ -293,19 +317,6 @@ pub fn validateComponents(components: []const Component, files: []const FileEntr
             tinykgd_count += 1;
             if (!std.mem.eql(u8, component.path, tinykgd_path)) return error.TinykgdComponentInvalid;
             if (!tinykgBundleMember(component, files, "vendor/tinykg/tinykgd.provenance.json")) return error.TinykgdComponentInvalid;
-        } else if (runtime_asset and kernelIndex(component.name) != null) {
-            const index = kernelIndex(component.name).?;
-            kernel_counts[index] += 1;
-            var path_buffer: [MAX_COMPONENT_PATH]u8 = undefined;
-            if (!std.mem.eql(u8, component.path, kernelPath(os, kernels[index].stem, &path_buffer))) return error.KernelComponentInvalid;
-            if (component.version.len == 0 or component.license == null) return error.KernelComponentInvalid;
-            const license_path = component.license_path orelse return error.KernelComponentInvalid;
-            if (fileSha256(files, license_path) == null) return error.KernelComponentInvalid;
-            // The sidecar the kernel's own loader reads: `<path>.provenance.json`.
-            const provenance_path = component.provenance_path orelse return error.KernelComponentInvalid;
-            if (!std.mem.startsWith(u8, provenance_path, component.path) or
-                !std.mem.eql(u8, provenance_path[component.path.len..], ".provenance.json")) return error.KernelComponentInvalid;
-            if (fileSha256(files, provenance_path) == null) return error.KernelComponentInvalid;
         } else {
             return error.UnknownComponent;
         }
@@ -397,6 +408,16 @@ fn isLowerHex(bytes: []const u8) bool {
     return true;
 }
 
+pub fn isSafeArchiveName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    if (name[0] == '-' or name[0] == '.') return false;
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
+    for (name) |c| {
+        if (c < 0x20 or c == 0x7f or c == '/' or c == '\\' or c == ':' or c == '?' or c == '#') return false;
+    }
+    return true;
+}
+
 /// Licence texts of the Lean runtime the kernels statically link
 /// (vendor/lean-runtime/manifest.json), shipped under `share/licenses/`.
 pub const lean_runtime_licenses = [_][]const u8{
@@ -408,7 +429,8 @@ pub const lean_runtime_licenses = [_][]const u8{
     "share/licenses/libuv-LICENSE-extra",
 };
 
-pub const MAX_EXPECTED_FILES: usize = 25;
+pub const MAX_EXPECTED_FILES: usize = 16;
+pub const MAX_LEAN_EXPECTED_FILES: usize = 9;
 
 pub const tui_notices_path = "share/licenses/metacodes-tui-NOTICES.md";
 
@@ -438,17 +460,12 @@ pub fn expectedFiles(
     buffer: *[MAX_EXPECTED_FILES][]const u8,
     path_storage: *[5][MAX_COMPONENT_PATH]u8,
 ) []const []const u8 {
+    _ = path_storage;
     const is_windows = std.mem.eql(u8, os, "windows");
-    const kernel = kernelPath(os, kernels[0].stem, &path_storage[0]);
-    const kernel_provenance = std.fmt.bufPrint(&path_storage[1], "{s}.provenance.json", .{kernel}) catch unreachable;
-    const kernel_receipt = std.fmt.bufPrint(&path_storage[2], "{s}.build-receipt.json", .{kernel}) catch unreachable;
     var count: usize = 0;
     const fixed = [_][]const u8{
         if (is_windows) "bin/metacodes.exe" else "bin/metacodes",
         if (is_windows) "bin/rg.exe" else "bin/rg",
-        kernel,
-        kernel_provenance,
-        kernel_receipt,
         changelog_name,
         "share/doc/README.md",
         "share/licenses/THIRD_PARTY_NOTICES.md",
@@ -462,10 +479,6 @@ pub fn expectedFiles(
     };
     for (fixed) |path| {
         if (!include_license and std.mem.eql(u8, path, "share/licenses/metacodes-LICENSE")) continue;
-        buffer[count] = path;
-        count += 1;
-    }
-    for (lean_runtime_licenses) |path| {
         buffer[count] = path;
         count += 1;
     }
@@ -484,6 +497,29 @@ pub fn expectedFiles(
             buffer[count] = tui_notices_path;
             count += 1;
         },
+    }
+    std.mem.sort([]const u8, buffer[0..count], {}, lessThanPath);
+    return buffer[0..count];
+}
+
+pub fn expectedLeanFiles(
+    os: []const u8,
+    buffer: *[MAX_LEAN_EXPECTED_FILES][]const u8,
+    path_storage: *[3][MAX_COMPONENT_PATH]u8,
+) []const []const u8 {
+    const kernel = kernelPath(os, kernels[0].stem, &path_storage[0]);
+    const kernel_provenance = std.fmt.bufPrint(&path_storage[1], "{s}.provenance.json", .{kernel}) catch unreachable;
+    const kernel_receipt = std.fmt.bufPrint(&path_storage[2], "{s}.build-receipt.json", .{kernel}) catch unreachable;
+    var count: usize = 0;
+    buffer[count] = kernel;
+    count += 1;
+    buffer[count] = kernel_provenance;
+    count += 1;
+    buffer[count] = kernel_receipt;
+    count += 1;
+    for (lean_runtime_licenses) |path| {
+        buffer[count] = path;
+        count += 1;
     }
     std.mem.sort([]const u8, buffer[0..count], {}, lessThanPath);
     return buffer[0..count];
@@ -513,19 +549,10 @@ const linux_files = [_]FileEntry{
     .{ .path = "bin/metacodes", .sha256 = digest_a },
     .{ .path = "bin/metacodes-fs-helper", .sha256 = digest_a },
     .{ .path = "bin/rg", .sha256 = digest_b },
-    .{ .path = "libexec/metacodes/metacodes-lean-kernel", .sha256 = digest_e },
-    .{ .path = "libexec/metacodes/metacodes-lean-kernel.build-receipt.json", .sha256 = digest_d },
-    .{ .path = "libexec/metacodes/metacodes-lean-kernel.provenance.json", .sha256 = digest_d },
     .{ .path = "share/doc/CHANGELOG-0.1.0.md", .sha256 = digest_d },
     .{ .path = "share/doc/README.md", .sha256 = digest_d },
     .{ .path = "share/licenses/THIRD_PARTY_NOTICES.md", .sha256 = digest_d },
     .{ .path = "share/licenses/busybox-LICENSE", .sha256 = digest_d },
-    .{ .path = "share/licenses/gmp-COPYING.LESSERv3", .sha256 = digest_d },
-    .{ .path = "share/licenses/gmp-COPYINGv2", .sha256 = digest_d },
-    .{ .path = "share/licenses/gmp-COPYINGv3", .sha256 = digest_d },
-    .{ .path = "share/licenses/lean4-LICENSE", .sha256 = digest_d },
-    .{ .path = "share/licenses/libuv-LICENSE", .sha256 = digest_d },
-    .{ .path = "share/licenses/libuv-LICENSE-extra", .sha256 = digest_d },
     .{ .path = "share/licenses/metacodes-LICENSE", .sha256 = digest_d },
     .{ .path = "share/licenses/ripgrep-LICENSE-MIT", .sha256 = digest_d },
     .{ .path = "share/licenses/tinykg-LICENSE", .sha256 = digest_d },
@@ -587,7 +614,12 @@ fn linuxComponents(version: []const u8) [6]Component {
             .version = "metacodes-lean-kernel-artifact-v1",
             .license = kernel_license,
             .license_path = "share/licenses/THIRD_PARTY_NOTICES.md",
-            .provenance_path = "libexec/metacodes/metacodes-lean-kernel.provenance.json",
+            .delivery = "on_demand",
+            .archive = .{
+                .name = "metacodes-lean-kernel-0.1.0-x86_64-linux-gnu.tar.xz",
+                .sha256 = digest_f,
+                .bytes = 123456,
+            },
             .purpose = "Lean formal and project-harness governance kernel",
         },
         .{
@@ -677,9 +709,6 @@ test "a valid Windows manifest names the .exe files and their sidecars and no sa
             .{ "bin/metacodes", "bin/metacodes.exe" },
             .{ "bin/rg", "bin/rg.exe" },
             .{ "bin/busybox", "bin/busybox.exe" },
-            .{ "libexec/metacodes/metacodes-lean-kernel", "libexec/metacodes/metacodes-lean-kernel.exe" },
-            .{ "libexec/metacodes/metacodes-lean-kernel.build-receipt.json", "libexec/metacodes/metacodes-lean-kernel.exe.build-receipt.json" },
-            .{ "libexec/metacodes/metacodes-lean-kernel.provenance.json", "libexec/metacodes/metacodes-lean-kernel.exe.provenance.json" },
             .{ "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe" },
             .{ "vendor/tinykg/tinykgd", "vendor/tinykg/tinykgd.exe" },
         };
@@ -698,7 +727,11 @@ test "a valid Windows manifest names the .exe files and their sidecars and no sa
     components[2].path = "vendor/tinykg/tinykg.exe";
     components[3].path = "vendor/tinykg/tinykgd.exe";
     components[4].path = "libexec/metacodes/metacodes-lean-kernel.exe";
-    components[4].provenance_path = "libexec/metacodes/metacodes-lean-kernel.exe.provenance.json";
+    components[4].archive = .{
+        .name = "metacodes-lean-kernel-0.1.0-x86_64-windows-gnu.zip",
+        .sha256 = digest_f,
+        .bytes = 234567,
+    };
     components[5].path = "bin/busybox.exe";
     var manifest = validManifest(&components, &files);
     manifest.target = .{ .id = "x86_64-windows-gnu", .architecture = "x86_64", .os = "windows", .abi = "gnu", .zig_target = "x86_64-windows-gnu" };
@@ -769,6 +802,8 @@ test "identity rules each have their own error" {
 
     var m = base;
     m.schema_version = 1;
+    try testing.expectError(error.UnsupportedSchemaVersion, validateIdentity(m, expected));
+    m.schema_version = 3;
     try testing.expectError(error.UnsupportedSchemaVersion, validateIdentity(m, expected));
     m = base;
     m.vendor = "someone";
@@ -890,19 +925,19 @@ test "file rules each have their own error" {
     try testing.expectError(error.FilesNotSorted, validateFiles(&files, paths));
 
     files = linux_files;
-    files[8].path = "share/doc/EXTRA.md";
+    files[5].path = "share/doc/EXTRA.md";
     try testing.expectError(error.UnexpectedFile, validateFiles(&files, paths));
 
-    // Every v2 runtime asset is required: dropping the daemon is not a release.
     try testing.expectError(error.MissingFile, validateFiles(linux_files[0 .. linux_files.len - 2], paths));
-    var without_kernel: [linux_files.len - 1]FileEntry = undefined;
-    var kept: usize = 0;
-    for (linux_files) |file| {
-        if (std.mem.eql(u8, file.path, "libexec/metacodes/metacodes-lean-kernel")) continue;
-        without_kernel[kept] = file;
-        kept += 1;
-    }
-    try testing.expectError(error.MissingFile, validateFiles(&without_kernel, paths));
+    var with_bundled_kernel: [linux_files.len + 1]FileEntry = undefined;
+    @memcpy(with_bundled_kernel[0..linux_files.len], &linux_files);
+    with_bundled_kernel[linux_files.len] = .{ .path = "libexec/metacodes/metacodes-lean-kernel", .sha256 = digest_e };
+    std.mem.sort(FileEntry, &with_bundled_kernel, {}, struct {
+        fn less(_: void, lhs: FileEntry, rhs: FileEntry) bool {
+            return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+        }
+    }.less);
+    try testing.expectError(error.UnexpectedFile, validateFiles(&with_bundled_kernel, paths));
 
     // The pre channel may ship without the licence; stable never does.
     var pre_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
@@ -962,11 +997,38 @@ test "component rules each have their own error" {
     try testing.expectError(error.TinykgdComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
 
     components = base;
-    components[4].provenance_path = "libexec/metacodes/metacodes-lean-kernel.build-receipt.json";
+    components[4].provenance_path = "libexec/metacodes/metacodes-lean-kernel.provenance.json";
     try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
     components = base;
     components[4].license = null;
     try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
+    components = base;
+    components[4].delivery = null;
+    try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
+    components = base;
+    components[4].delivery = "bundled";
+    try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
+    components = base;
+    components[4].archive = null;
+    try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
+    components = base;
+    components[4].archive = .{ .name = "../evil.tar.xz", .sha256 = digest_f, .bytes = 123 };
+    try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
+    components = base;
+    components[4].archive = .{ .name = "ok.tar.xz", .sha256 = "BAD", .bytes = 123 };
+    try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
+    components = base;
+    components[4].archive = .{ .name = "ok.tar.xz", .sha256 = digest_f, .bytes = 0 };
+    try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
+    components = base;
+    components[4].sha256 = "not-hex";
+    try testing.expectError(error.InvalidDigest, validateComponents(&components, &linux_files, "linux", "0.1.0"));
+    components = base;
+    components[0].archive = .{ .name = "a.tar.xz", .sha256 = digest_f, .bytes = 1 };
+    try testing.expectError(error.UnknownComponent, validateComponents(&components, &linux_files, "linux", "0.1.0"));
+    components = base;
+    components[1].delivery = "on_demand";
+    try testing.expectError(error.UnknownComponent, validateComponents(&components, &linux_files, "linux", "0.1.0"));
 
     components = base;
     components[5].path = "bin/rg";
@@ -988,6 +1050,39 @@ test "component rules each have their own error" {
     try testing.expectError(error.TinykgdComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[4], base[5] }, &linux_files, "linux", "0.1.0"));
     try testing.expectError(error.KernelComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[3], base[5] }, &linux_files, "linux", "0.1.0"));
     try testing.expectError(error.PrimaryExecutableInvalid, validateComponents(base[1..], &linux_files, "linux", "0.1.0"));
+}
+
+test "main bundle manifest stays readable by 0.18.2 UnitManifest schema 2 parser" {
+    const Legacy0182UnitManifest = struct {
+        schema_version: u32,
+        name: []const u8,
+        release: struct { version: []const u8, channel: []const u8 = "" },
+        source: struct { commit: []const u8 = "", dirty: bool = false } = .{},
+        target: struct { id: []const u8 = "" } = .{},
+        files: []const FileEntry,
+    };
+    const components = linuxComponents("0.1.0");
+    const manifest = validManifest(&components, &linux_files);
+    var buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
+    var storage: PathStorage = undefined;
+    try validateManifest(manifest, expectedStable(), linuxExpectedPaths(&buffer, &storage));
+    const encoded = try std.json.Stringify.valueAlloc(testing.allocator, manifest, .{ .emit_null_optional_fields = false });
+    defer testing.allocator.free(encoded);
+    const parsed = try std.json.parseFromSlice(Legacy0182UnitManifest, testing.allocator, encoded, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try testing.expectEqual(@as(u32, 2), parsed.value.schema_version);
+    try testing.expectEqualStrings("metacodes-cli", parsed.value.name);
+    try testing.expectEqualStrings("0.1.0", parsed.value.release.version);
+    try testing.expectEqualStrings("stable", parsed.value.release.channel);
+    try testing.expectEqualStrings("x86_64-linux-gnu", parsed.value.target.id);
+    try testing.expectEqual(linux_files.len, parsed.value.files.len);
+    var bad = manifest;
+    bad.schema_version = 3;
+    const bad_encoded = try std.json.Stringify.valueAlloc(testing.allocator, bad, .{ .emit_null_optional_fields = false });
+    defer testing.allocator.free(bad_encoded);
+    const bad_parsed = try std.json.parseFromSlice(Legacy0182UnitManifest, testing.allocator, bad_encoded, .{ .ignore_unknown_fields = true });
+    defer bad_parsed.deinit();
+    try testing.expect(bad_parsed.value.schema_version != 2);
 }
 
 test "compatibility rules each have their own error" {
@@ -1046,15 +1141,37 @@ test "the expected file list is sorted and target-specific" {
     try testing.expectEqual(MAX_EXPECTED_FILES - 2, windows.len);
     try testing.expectEqualStrings("bin/busybox.exe", windows[0]);
     try testing.expectEqualStrings("bin/metacodes.exe", windows[1]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-lean-kernel.exe", windows[3]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-lean-kernel.exe.build-receipt.json", windows[4]);
     for (windows) |path| try testing.expect(std.mem.indexOf(u8, path, "fs-helper") == null);
+    for (windows) |path| try testing.expect(std.mem.indexOf(u8, path, "lean-kernel") == null);
+    for (windows) |path| try testing.expect(std.mem.indexOf(u8, path, "lean4-LICENSE") == null);
+    for (linux) |path| try testing.expect(std.mem.indexOf(u8, path, "lean-kernel") == null);
     try testing.expectEqualStrings("vendor/tinykg/tinykgd.exe", windows[windows.len - 2]);
     var macos_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var macos_storage: PathStorage = undefined;
     const macos = expectedFiles("macos", "share/doc/CHANGELOG-0.1.0.md", true, .off, &macos_buffer, &macos_storage);
     try testing.expectEqual(MAX_EXPECTED_FILES - 3, macos.len);
     for (macos) |path| try testing.expect(std.mem.indexOf(u8, path, "busybox") == null);
+}
+
+test "the expected lean archive file list is sorted and target-specific" {
+    var linux_buf: [MAX_LEAN_EXPECTED_FILES][]const u8 = undefined;
+    var linux_storage: [3][MAX_COMPONENT_PATH]u8 = undefined;
+    const linux = expectedLeanFiles("linux", &linux_buf, &linux_storage);
+    try testing.expectEqual(@as(usize, MAX_LEAN_EXPECTED_FILES), linux.len);
+    for (linux[1..], 0..) |path, index| try testing.expect(std.mem.order(u8, linux[index], path) == .lt);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-lean-kernel", linux[0]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-lean-kernel.build-receipt.json", linux[1]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-lean-kernel.provenance.json", linux[2]);
+    try testing.expectEqualStrings("share/licenses/gmp-COPYING.LESSERv3", linux[3]);
+    try testing.expectEqualStrings("share/licenses/libuv-LICENSE-extra", linux[linux.len - 1]);
+
+    var win_buf: [MAX_LEAN_EXPECTED_FILES][]const u8 = undefined;
+    var win_storage: [3][MAX_COMPONENT_PATH]u8 = undefined;
+    const windows = expectedLeanFiles("windows", &win_buf, &win_storage);
+    try testing.expectEqual(@as(usize, MAX_LEAN_EXPECTED_FILES), windows.len);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-lean-kernel.exe", windows[0]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-lean-kernel.exe.build-receipt.json", windows[1]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-lean-kernel.exe.provenance.json", windows[2]);
 }
 
 test "embedded and off tui layouts validate notices and forbid a separate binary" {
@@ -1107,17 +1224,14 @@ test "embedded and off tui layouts validate notices and forbid a separate binary
     for (linux_files) |file| {
         if (std.mem.eql(u8, file.path, "bin/metacodes-fs-helper")) continue;
         var entry = file;
-        const renames = [_][2][]const u8{
+        const renames_tui = [_][2][]const u8{
             .{ "bin/metacodes", "bin/metacodes.exe" },
             .{ "bin/rg", "bin/rg.exe" },
             .{ "bin/busybox", "bin/busybox.exe" },
-            .{ "libexec/metacodes/metacodes-lean-kernel", "libexec/metacodes/metacodes-lean-kernel.exe" },
-            .{ "libexec/metacodes/metacodes-lean-kernel.build-receipt.json", "libexec/metacodes/metacodes-lean-kernel.exe.build-receipt.json" },
-            .{ "libexec/metacodes/metacodes-lean-kernel.provenance.json", "libexec/metacodes/metacodes-lean-kernel.exe.provenance.json" },
             .{ "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe" },
             .{ "vendor/tinykg/tinykgd", "vendor/tinykg/tinykgd.exe" },
         };
-        for (renames) |rename| if (std.mem.eql(u8, file.path, rename[0])) {
+        for (renames_tui) |rename| if (std.mem.eql(u8, file.path, rename[0])) {
             entry.path = rename[1];
         };
         win_base_files[win_count] = entry;

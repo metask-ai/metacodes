@@ -577,6 +577,7 @@ fn a_tab_in_a_paste_without_markers_stays_in_the_draft_in_pty() {
             .is_some_and(|l| l.starts_with("col1") && l.trim_end().ends_with("col2"))
     });
     s.settle(Duration::from_millis(100));
+    assert_eq!(s.draft_lines(), ["col1    col2"]);
     s.send_slowly(&[LEFT, LEFT, LEFT, LEFT, BACKSPACE]);
     s.wait_for("the Tab before col2 deleted", |s| {
         s.draft_lines() == ["col1col2"]

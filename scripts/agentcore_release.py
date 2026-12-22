@@ -54,6 +54,7 @@ import npm_publish  # noqa: E402
 import release_archive  # noqa: E402
 import release_common as common  # noqa: E402
 import verify_install_prefix  # noqa: E402
+import verify_release_bundle  # noqa: E402
 from release_common import CutError  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1354,24 +1355,36 @@ def verify_dist(
     return findings
 
 
+def _check_lean_archive(path: Path, expected_coordinate: str, is_windows: bool, members: Dict[str, bytes]) -> List[str]:
+    findings, _, _ = verify_release_bundle.check_lean_archive_contents(path.name, expected_coordinate, is_windows, members)
+    return findings
+
+
 def verify_main_dist(root: Path, dist: Path, main_version: str, published_sums: Iterable[Path] = ()) -> List[str]:
     if not contract.BARE_RE.match(main_version):
         return [f"main-project version {main_version!r} is not a final X.Y.Z; development builds are never drafted"]
     revision = contract.abi_revision(root)
     findings = []
     prefix = f"metacodes-{main_version}-"
+    lean_prefix = f"metacodes-lean-kernel-{main_version}-"
     assets = assets_in(dist)
+    lean_assets: Dict[str, Path] = {}
     for path in assets:
         if is_agentcore_asset(path):
             findings.append(f"{path.name} is an AgentCore deliverable; AgentCore is released under its own tag")
+        elif path.name.startswith(lean_prefix) and path.name.endswith((".tar.gz", ".tar.xz", ".zip")):
+            lean_assets[path.name] = path
         elif not path.name.startswith(prefix):
             findings.append(f"{path.name} is not a metacodes {main_version} deliverable")
     units = [p for p in assets if p.name.startswith(prefix) and p.name.endswith((".tar.gz", ".tar.xz", ".zip")) and not p.name.endswith("-debug.tar.gz")]
     if not units:
         findings.append(f"this release has no metacodes {main_version} unit")
+    expected_lean: Set[str] = set()
     for path in units:
         suffix = next(suffix for suffix in (".zip", ".tar.gz", ".tar.xz") if path.name.endswith(suffix))
         coordinate = path.name[: -len(suffix)]
+        target_id = coordinate[len(prefix) :]
+        expected_lean.add(f"{lean_prefix}{target_id}{suffix}")
         members, archive_problems = _inspect_archive(path, allow_dirs=True)
         if archive_problems:
             findings.extend(archive_problems)
@@ -1390,6 +1403,24 @@ def verify_main_dist(root: Path, dist: Path, main_version: str, published_sums: 
         stated = (manifest.get("contract") or {}).get("binary_abi_revision")
         if stated != revision:
             findings.append(f"{path.name} states ABI revision {stated}, but {contract.ABI_AUTHORITY} at this release says {revision}")
+    for name in sorted(expected_lean - set(lean_assets)):
+        findings.append(f"this release is missing Lean kernel archive {name}")
+    for name in sorted(set(lean_assets) - expected_lean):
+        findings.append(f"unexpected Lean kernel archive with no matching CLI unit: {name}")
+    for name, path in sorted(lean_assets.items()):
+        suffix = next(suffix for suffix in (".zip", ".tar.gz", ".tar.xz") if name.endswith(suffix))
+        coordinate = name[: -len(suffix)]
+        members, archive_problems = _inspect_archive(path, allow_dirs=True)
+        if archive_problems:
+            findings.extend(archive_problems)
+            continue
+        if suffix == ".tar.xz":
+            sibling = path.with_name(f"{coordinate}.tar.gz")
+            if not sibling.is_file():
+                findings.append(f"{path.name} has no {sibling.name} beside it")
+            elif _inspect_archive(sibling, allow_dirs=True)[0] != members:
+                findings.append(f"{path.name} does not hold the files of {sibling.name}")
+        findings.extend(_check_lean_archive(path, coordinate, suffix == ".zip", members))
     findings.extend(check_published(dist, published_sums))
     return findings
 

@@ -191,6 +191,7 @@ fn copy_notices_fit_a_narrow_terminal() {
         CopyNotice::SystemClipboard { chars },
         CopyNotice::TerminalClipboard { chars },
         CopyNotice::TmuxDropped,
+        CopyNotice::TimedOut { chars },
     ];
     for (width, expected) in [
         (
@@ -199,6 +200,7 @@ fn copy_notices_fit_a_narrow_terminal() {
                 "✓ Copied 2,207 chars",
                 "✓ Sent 2,207 chars",
                 "! tmux: set-clipboard on",
+                "! Copy timed out; sent 2,207 chars",
             ],
         ),
         (
@@ -207,6 +209,7 @@ fn copy_notices_fit_a_narrow_terminal() {
                 "✓ Copied 2,207 chars",
                 "✓ Sent 2,207 chars",
                 "! set-clipboard on",
+                "! Copy timed out",
             ],
         ),
     ] {

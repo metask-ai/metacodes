@@ -67,7 +67,7 @@ fn reportUnread(allocator: std.mem.Allocator, diagnostics: *hooks.Diagnostics, l
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = @import("loader.zig").openSettingsFile(path_z.ptr);
     if (fd < 0) return error.FileNotFound;
     defer _ = pfs.close(fd);
     var content: std.ArrayList(u8) = .empty;

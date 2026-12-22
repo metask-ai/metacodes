@@ -62,10 +62,6 @@ pub fn detectPrefixDir(buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
     return state_root_util.prefixOf(exe);
 }
 
-pub fn projectRulesDir(arena: std.mem.Allocator, state_root: []const u8) error{OutOfMemory}![]const u8 {
-    return std.fs.path.join(arena, &.{ state_root, "project-rules" });
-}
-
 pub fn isRefusalError(err: anyerror) bool {
     if (err == error.OutOfMemory) return false;
     inline for (@typeInfo(Error).error_set.?) |field| {
@@ -168,15 +164,45 @@ fn loadStatus(kind: KernelKind) enum { missing, invalid, configured } {
     };
 }
 
+fn resolvePinFromValues(
+    version: []const u8,
+    binary_sha_opt: ?[]const u8,
+    archive_name_opt: ?[]const u8,
+    archive_sha_opt: ?[]const u8,
+    archive_bytes_opt: ?u64,
+) Error!lean_installer.Pin {
+    const sha_raw = binary_sha_opt orelse return error.ArchivePinMissing;
+    if (!lean_installer.isLowerHex64(sha_raw)) return error.InvalidArchivePin;
+    const archive_name = archive_name_opt orelse return error.ArchivePinMissing;
+    const archive_sha_raw = archive_sha_opt orelse return error.ArchivePinMissing;
+    const archive_bytes = archive_bytes_opt orelse return error.ArchivePinMissing;
+    if (!lean_installer.isLowerHex64(archive_sha_raw) or archive_bytes == 0) return error.InvalidArchivePin;
+    const pin = lean_installer.Pin{
+        .version = version,
+        .binary_sha256 = sha_raw[0..64].*,
+        .archive = .{
+            .name = archive_name,
+            .sha256 = archive_sha_raw[0..64].*,
+            .bytes = archive_bytes,
+        },
+    };
+    _ = try lean_installer.validatePin(pin);
+    return pin;
+}
+
 fn resolvePin(opts: EnsureOptions) Error!lean_installer.Pin {
     if (opts.pin_override) |pin| {
         if (pin.archive == null and pin.alt_archive == null) return error.ArchivePinMissing;
         _ = try lean_installer.validatePin(pin);
         return pin;
     }
-    const sha_raw = opts.binary_sha256_override orelse build_options.lean_kernel_expected_sha256 orelse return error.ArchivePinMissing;
-    if (!lean_installer.isLowerHex64(sha_raw)) return error.InvalidArchivePin;
-    return error.ArchivePinMissing;
+    return resolvePinFromValues(
+        opts.version_override orelse base_version.semver,
+        opts.binary_sha256_override orelse build_options.lean_kernel_expected_sha256,
+        build_options.lean_kernel_archive_name,
+        build_options.lean_kernel_archive_sha256,
+        build_options.lean_kernel_archive_bytes,
+    );
 }
 
 fn checkPolicyAndPin(arena: std.mem.Allocator, opts: EnsureOptions) Error!lean_installer.Pin {
@@ -242,17 +268,6 @@ pub fn ensureFormalKernel(
     opts: EnsureOptions,
 ) Error!EnsureResult {
     return ensureKernel(allocator, io, .formal, opts);
-}
-
-pub fn ensureForActiveRules(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    opts: EnsureOptions,
-) Error!EnsureResult {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const rules_dir = projectRulesDir(arena_state.allocator(), opts.state_root) catch return error.OutOfMemory;
-    return ensureForResolvedRules(allocator, io, rules_dir, opts);
 }
 
 pub fn ensureForResolvedRules(
@@ -351,14 +366,6 @@ pub const Prefetcher = struct {
 
     pub fn isRunning(self: *const Prefetcher) bool {
         return self.running.load(.acquire);
-    }
-
-    pub fn startForActiveRules(self: *Prefetcher, opts: EnsureOptions) bool {
-        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena_state.deinit();
-        if (opts.state_root.len == 0) return false;
-        const rules_dir = projectRulesDir(arena_state.allocator(), opts.state_root) catch return false;
-        return self.startForResolvedRules(rules_dir, opts);
     }
 
     pub fn startForResolvedRules(self: *Prefetcher, rules_dir: []const u8, opts: EnsureOptions) bool {
@@ -618,6 +625,19 @@ fn clearKernelEnv() void {
     platform_paths.setEnvUtf8(lean_installer.env_fallback_base, null) catch {};
 }
 
+fn ensureForStateRootRulesForTest(allocator: std.mem.Allocator, io: std.Io, opts: EnsureOptions) Error!EnsureResult {
+    const rules_dir = std.fs.path.join(allocator, &.{ opts.state_root, "project-rules" }) catch return error.OutOfMemory;
+    defer allocator.free(rules_dir);
+    return ensureForResolvedRules(allocator, io, rules_dir, opts);
+}
+
+fn startForStateRootRulesForTest(prefetcher: *Prefetcher, opts: EnsureOptions) bool {
+    if (opts.state_root.len == 0) return false;
+    const rules_dir = std.fs.path.join(testing.allocator, &.{ opts.state_root, "project-rules" }) catch return false;
+    defer testing.allocator.free(rules_dir);
+    return prefetcher.startForResolvedRules(rules_dir, opts);
+}
+
 fn writeActivePointer(io: std.Io, tmp: *testing.TmpDir) !void {
     try tmp.dir.createDirPath(io, "project-rules");
     try tmp.dir.writeFile(io, .{ .sub_path = "project-rules/active.json", .data = "{}" });
@@ -652,10 +672,10 @@ test "no active project rules performs zero requests and spawns no prefetch" {
         .inject_fallback_path = false,
     };
 
-    try testing.expectEqual(EnsureResult.not_needed, try ensureForActiveRules(testing.allocator, testing.io, opts));
+    try testing.expectEqual(EnsureResult.not_needed, try ensureForStateRootRulesForTest(testing.allocator, testing.io, opts));
     var prefetcher = Prefetcher{};
     defer prefetcher.deinit();
-    try testing.expect(!prefetcher.startForActiveRules(opts));
+    try testing.expect(!startForStateRootRulesForTest(&prefetcher, opts));
     try testing.expectEqual(@as(u32, 0), server.requests.load(.acquire));
 }
 
@@ -688,7 +708,7 @@ test "active rules trigger silent prefetch and blocking wait downloads cleanly" 
     const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
 
     var prefetcher = Prefetcher{};
-    const started = prefetcher.startForActiveRules(.{
+    const started = startForStateRootRulesForTest(&prefetcher, .{
         .prefix_dir = prefix,
         .state_root = state,
         .pin_override = test_bundle.pin,
@@ -736,7 +756,7 @@ test "auto_download false and missing archive pin fail closed with zero requests
         .use_env_overrides = false,
         .inject_fallback_path = false,
     };
-    try testing.expectError(error.AutoDownloadDisabled, ensureForActiveRules(testing.allocator, testing.io, disabled_opts));
+    try testing.expectError(error.AutoDownloadDisabled, ensureForStateRootRulesForTest(testing.allocator, testing.io, disabled_opts));
     var msg_buf: [256]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, formatFailure(&msg_buf, error.AutoDownloadDisabled), "lean install --from") != null);
 
@@ -783,7 +803,7 @@ test "timeout, abort, http failure, and tampered archive all fail closed" {
         try server.start();
         defer server.deinit();
         const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
-        const err = ensureForActiveRules(testing.allocator, testing.io, .{
+        const err = ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
             .prefix_dir = root,
             .state_root = root,
             .pin_override = test_bundle.pin,
@@ -815,7 +835,7 @@ test "timeout, abort, http failure, and tampered archive all fail closed" {
         var cancel_ctx = CancelCtx{ .srv = &server, .abort_sig = &sig };
         const canceller = try thread.spawn(.waiter, CancelCtx.run, .{&cancel_ctx});
         defer canceller.join();
-        const err = ensureForActiveRules(testing.allocator, testing.io, .{
+        const err = ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
             .prefix_dir = root,
             .state_root = root,
             .pin_override = test_bundle.pin,
@@ -835,7 +855,7 @@ test "timeout, abort, http failure, and tampered archive all fail closed" {
         try server.start();
         defer server.deinit();
         const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
-        const res = ensureForActiveRules(testing.allocator, testing.io, .{
+        const res = ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
             .prefix_dir = root,
             .state_root = root,
             .pin_override = test_bundle.pin,
@@ -854,7 +874,7 @@ test "timeout, abort, http failure, and tampered archive all fail closed" {
         try server.start();
         defer server.deinit();
         const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
-        const res = ensureForActiveRules(testing.allocator, testing.io, .{
+        const res = ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
             .prefix_dir = root,
             .state_root = root,
             .pin_override = test_bundle.pin,
@@ -920,4 +940,31 @@ test "isRefusalError matches Lean refusal errors and excludes OOM and unrelated 
     try testing.expect(isRefusalError(error.DigestMismatch));
     try testing.expect(!isRefusalError(error.OutOfMemory));
     try testing.expect(!isRefusalError(error.JournalBusy));
+}
+
+test "resolvePinFromValues reads injected build archive pin and rejects partial or invalid pins" {
+    const bin_sha = "a" ** 64;
+    const arc_sha = "b" ** 64;
+    const pin = try resolvePinFromValues(
+        "0.19.0",
+        bin_sha,
+        "metacodes-lean-kernel-0.19.0-aarch64-macos.tar.xz",
+        arc_sha,
+        1309828,
+    );
+    try testing.expectEqualStrings("0.19.0", pin.version);
+    try testing.expectEqualStrings(bin_sha, &pin.binary_sha256);
+    try testing.expect(pin.archive != null);
+    try testing.expectEqualStrings("metacodes-lean-kernel-0.19.0-aarch64-macos.tar.xz", pin.archive.?.name);
+    try testing.expectEqualStrings(arc_sha, &pin.archive.?.sha256);
+    try testing.expectEqual(@as(u64, 1309828), pin.archive.?.bytes);
+
+    try testing.expectError(error.ArchivePinMissing, resolvePinFromValues("0.19.0", null, "a.tar.xz", arc_sha, 10));
+    try testing.expectError(error.ArchivePinMissing, resolvePinFromValues("0.19.0", bin_sha, null, arc_sha, 10));
+    try testing.expectError(error.ArchivePinMissing, resolvePinFromValues("0.19.0", bin_sha, "a.tar.xz", null, 10));
+    try testing.expectError(error.ArchivePinMissing, resolvePinFromValues("0.19.0", bin_sha, "a.tar.xz", arc_sha, null));
+    try testing.expectError(error.InvalidArchivePin, resolvePinFromValues("0.19.0", "bad", "a.tar.xz", arc_sha, 10));
+    try testing.expectError(error.InvalidArchivePin, resolvePinFromValues("0.19.0", bin_sha, "../evil.tar.xz", arc_sha, 10));
+    try testing.expectError(error.InvalidArchivePin, resolvePinFromValues("0.19.0", bin_sha, "a.tar.xz", "bad", 10));
+    try testing.expectError(error.InvalidArchivePin, resolvePinFromValues("0.19.0", bin_sha, "a.tar.xz", arc_sha, 0));
 }

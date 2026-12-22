@@ -150,7 +150,7 @@ const Fixture = struct {
         var report: core.tool_observation_journal.OpenReport = .{};
         if (source == .macro) return null;
         const dir = self.app.sessionDir() orelse return null;
-        return try core.project_rule_activation.RunControl.init(a, dir, self.app.session_id, self.app.cwdAbs(), &self.app.abort, &report);
+        return try core.project_rule_activation.RunControl.initWithOptions(a, dir, self.app.session_id, .{ .project_root = self.app.cwdAbs(), .abandoned_run = .record_abandoned, .abort = &self.app.abort, .report = &report });
     }
 };
 

@@ -17,6 +17,9 @@ pub const eval = @import("build/eval.zig");
 // (doc/BASE_PACKAGE.md)。tree-sitter 已于 2026-07-13 整体移除。
 var g_code_mod: ?*std.Build.Module = null;
 var g_lean_kernel_sha256: ?[]const u8 = null;
+var g_lean_kernel_archive_name: ?[]const u8 = null;
+var g_lean_kernel_archive_sha256: ?[]const u8 = null;
+var g_lean_kernel_archive_bytes: ?u64 = null;
 var g_sandbox_helper_install: ?*std.Build.Step = null;
 var g_sandbox_helper_path: ?[]const u8 = null;
 fn addHl(b: *std.Build, mod: *std.Build.Module) void {
@@ -69,6 +72,9 @@ fn addProjectHarnessOptions(b: *std.Build, mod: *std.Build.Module, evaluation_sh
         const project_harness_options = b.addOptions();
         project_harness_options.addOption(bool, "evaluation_shadow", evaluation_shadow);
         project_harness_options.addOption(?[]const u8, "lean_kernel_expected_sha256", g_lean_kernel_sha256);
+        project_harness_options.addOption(?[]const u8, "lean_kernel_archive_name", g_lean_kernel_archive_name);
+        project_harness_options.addOption(?[]const u8, "lean_kernel_archive_sha256", g_lean_kernel_archive_sha256);
+        project_harness_options.addOption(?u64, "lean_kernel_archive_bytes", g_lean_kernel_archive_bytes);
         slot.* = project_harness_options.createModule();
     }
     mod.addImport("project_harness_build_options", slot.*.?);
@@ -546,6 +552,9 @@ fn buildInfoOptions(
         null;
     options.addOption(?[]const u8, "tinykgd_expected_sha256", daemon_pin);
     options.addOption(?[]const u8, "lean_kernel_expected_sha256", g_lean_kernel_sha256);
+    options.addOption(?[]const u8, "lean_kernel_archive_name", g_lean_kernel_archive_name);
+    options.addOption(?[]const u8, "lean_kernel_archive_sha256", g_lean_kernel_archive_sha256);
+    options.addOption(?u64, "lean_kernel_archive_bytes", g_lean_kernel_archive_bytes);
     return options;
 }
 
@@ -1424,6 +1433,20 @@ pub fn build(b: *std.Build) void {
     g_lean_kernel_sha256 = b.option([]const u8, "lean-kernel-sha256", "SHA-256 of the adjacent Lean governance kernel");
     if (g_lean_kernel_sha256) |value| if (!isLowerSha256(value))
         @panic("-Dlean-kernel-sha256 must be 64 lowercase hex characters");
+    g_lean_kernel_archive_name = b.option([]const u8, "lean-kernel-archive-name", "Filename of the on-demand Lean governance kernel archive");
+    g_lean_kernel_archive_sha256 = b.option([]const u8, "lean-kernel-archive-sha256", "SHA-256 of the on-demand Lean governance kernel archive");
+    g_lean_kernel_archive_bytes = b.option(u64, "lean-kernel-archive-bytes", "Exact byte size of the on-demand Lean governance kernel archive");
+    const archive_pin_count: u8 = @as(u8, @intFromBool(g_lean_kernel_archive_name != null)) +
+        @as(u8, @intFromBool(g_lean_kernel_archive_sha256 != null)) +
+        @as(u8, @intFromBool(g_lean_kernel_archive_bytes != null));
+    if (archive_pin_count != 0 and archive_pin_count != 3)
+        @panic("-Dlean-kernel-archive-name, -Dlean-kernel-archive-sha256, and -Dlean-kernel-archive-bytes must be supplied together");
+    if (g_lean_kernel_archive_name) |value| if (!release_contract.isSafeArchiveName(value))
+        @panic("-Dlean-kernel-archive-name must be a safe filename");
+    if (g_lean_kernel_archive_sha256) |value| if (!isLowerSha256(value))
+        @panic("-Dlean-kernel-archive-sha256 must be 64 lowercase hex characters");
+    if (g_lean_kernel_archive_bytes) |value| if (value == 0)
+        @panic("-Dlean-kernel-archive-bytes must be greater than zero");
     // TinyKG source remains outside the Metacodes graph. Normal builds select a
     // checked-in, manifest-pinned target binary. A maintainer may override it
     // with an absolute path plus digest. Native staging validates version and a
@@ -1699,7 +1722,7 @@ pub fn build(b: *std.Build) void {
     const ripgrep_bundle = ripgrepBundleInfo(b, target.result);
     const release_stage_step = b.step(
         "release:stage",
-        "Install the release layout (bin/metacodes, bin/rg, bin/busybox on Linux and Windows, libexec/metacodes kernels, vendor/tinykg CLI + daemon, share/licenses); requires -Drelease-layout=true, a Lean toolchain and pinned kernel digests, and fails closed for a target without vendored runtime assets",
+        "Install the release layout (bin/metacodes, bin/rg, bin/busybox on Linux and Windows, vendor/tinykg CLI + daemon, share/licenses); requires -Drelease-layout=true and pinned Lean kernel + archive digests, and fails closed for a target without vendored runtime assets",
     );
     // Shared file-copy steps: the docs gate exercises exactly the release's
     // documents, without depending on install, executables or Lean kernels.
@@ -1749,10 +1772,9 @@ pub fn build(b: *std.Build) void {
             "release:stage needs the vendored TinyKG daemon for this target (it is disabled or unavailable)",
         ).step);
     }
-    release_stage_step.dependOn(kernels_stage_step);
-    if (release_layout and g_lean_kernel_sha256 == null) {
+    if (release_layout and (g_lean_kernel_sha256 == null or g_lean_kernel_archive_name == null or g_lean_kernel_archive_sha256 == null or g_lean_kernel_archive_bytes == null)) {
         release_stage_step.dependOn(&b.addFail(
-            "release:stage pins the kernel it ships: build it first (`zig build kernels:stage --prefix <dir>`) and pass its digest, e.g. `$(python3 scripts/kernel_pins.py <dir>)`",
+            "release:stage requires the Lean kernel and archive pins: build `zig build lean:archive --prefix <dir>` first and pass `$(python3 scripts/kernel_pins.py <dir> --archive <archive>)`",
         ).step);
     }
     const target_family = b.fmt("{s}-{s}", .{ @tagName(target.result.cpu.arch), @tagName(target.result.os.tag) });
@@ -2130,6 +2152,11 @@ pub fn build(b: *std.Build) void {
         .release_tui_layout = release_tui_layout,
         .cli_install_debug_file = cli_install.debug_file,
         .release_stage_step = release_stage_step,
+        .kernels_stage_step = kernels_stage_step,
+        .lean_kernel_sha256 = g_lean_kernel_sha256,
+        .lean_kernel_archive_name = g_lean_kernel_archive_name,
+        .lean_kernel_archive_sha256 = g_lean_kernel_archive_sha256,
+        .lean_kernel_archive_bytes = g_lean_kernel_archive_bytes,
         .agentcore_manifest_types_mod = agentcore_manifest_types_mod,
     });
     const release_test_step = release_outputs.release_test_step;

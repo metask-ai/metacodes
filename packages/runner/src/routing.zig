@@ -1130,6 +1130,7 @@ pub fn applyStartupOutcome(
                 config.provider_profile = config.resolved_provider_id;
             }
             alignOpenAiEndpoint(config, allocator);
+            const protocol_id = sentProtocolId(route.protocol_id, route.transport, route.openai_protocol, config.openai_protocol);
             // Setup/doctor visibility: the selected region, protocol, and
             // endpoint are shown before any request is sent. The endpoint is a
             // channel base URL and carries no credential; the credential itself
@@ -1140,7 +1141,7 @@ pub fn applyStartupOutcome(
                 .{
                     route.provider_id.slice(),
                     route.channel_id.slice(),
-                    route.protocol_id,
+                    protocol_id,
                     route.region orelse "-",
                     route.request_model_id,
                     config.base_url orelse route.endpoint_url,
@@ -1153,7 +1154,7 @@ pub fn applyStartupOutcome(
                     .{
                         route.provider_id.slice(),
                         route.channel_id.slice(),
-                        route.protocol_id,
+                        protocol_id,
                         route.region orelse "-",
                         route.request_model_id,
                         config.base_url orelse route.endpoint_url,
@@ -1257,17 +1258,64 @@ pub fn alignOpenAiEndpoint(config: *types.Config, allocator: std.mem.Allocator) 
     config.base_url = aligned orelse return;
 }
 
+fn sentProtocolId(
+    route_protocol_id: []const u8,
+    transport: types.ProviderKind,
+    route_protocol: types.OpenAIProtocol,
+    sent_protocol: types.OpenAIProtocol,
+) []const u8 {
+    if (transport != .openai or sent_protocol == route_protocol) return route_protocol_id;
+    return switch (sent_protocol) {
+        .chat_completions => "openai_chat",
+        .responses => "openai_responses",
+    };
+}
+
 fn openAiWireEndpoint(allocator: std.mem.Allocator, endpoint: []const u8, protocol: types.OpenAIProtocol) !?[]const u8 {
-    const url = std.mem.trimEnd(u8, endpoint, "/");
+    const tail_start = std.mem.indexOfAny(u8, endpoint, "?#") orelse endpoint.len;
+    const url = std.mem.trimEnd(u8, endpoint[0..tail_start], "/");
+    const tail = endpoint[tail_start..];
     const path: []const u8 = switch (protocol) {
         .chat_completions => "/chat/completions",
         .responses => "/responses",
     };
     if (std.mem.endsWith(u8, url, path)) return null;
     for ([_][]const u8{ "/chat/completions", "/responses" }) |suffix| {
-        if (std.mem.endsWith(u8, url, suffix)) return try std.fmt.allocPrint(allocator, "{s}{s}", .{ url[0 .. url.len - suffix.len], path });
+        if (std.mem.endsWith(u8, url, suffix)) return try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ url[0 .. url.len - suffix.len], path, tail });
     }
     return null;
+}
+
+test "openAiWireEndpoint swaps the wire path in front of the query and fragment and leaves an address without one as before" {
+    const a = std.testing.allocator;
+    for ([_]struct { endpoint: []const u8, protocol: types.OpenAIProtocol, want: ?[]const u8 }{
+        .{ .endpoint = "https://r.example/v1/chat/completions", .protocol = .responses, .want = "https://r.example/v1/responses" },
+        .{ .endpoint = "https://r.example/v1/chat/completions/", .protocol = .responses, .want = "https://r.example/v1/responses" },
+        .{ .endpoint = "https://r.example/v1/responses", .protocol = .chat_completions, .want = "https://r.example/v1/chat/completions" },
+        .{ .endpoint = "https://r.example/v1/responses", .protocol = .responses, .want = null },
+        .{ .endpoint = "https://r.example/v1", .protocol = .responses, .want = null },
+        .{ .endpoint = "https://r.example/openai/deployments/d/chat/completions?api-version=2024-10-21", .protocol = .responses, .want = "https://r.example/openai/deployments/d/responses?api-version=2024-10-21" },
+        .{ .endpoint = "https://r.example/openai/deployments/d/responses?api-version=2024-10-21", .protocol = .chat_completions, .want = "https://r.example/openai/deployments/d/chat/completions?api-version=2024-10-21" },
+        .{ .endpoint = "https://r.example/openai/deployments/d/chat/completions?api-version=2024-10-21&user=a", .protocol = .responses, .want = "https://r.example/openai/deployments/d/responses?api-version=2024-10-21&user=a" },
+        .{ .endpoint = "https://r.example/openai/deployments/d/chat/completions?user=a&api-version=2024-10-21", .protocol = .responses, .want = "https://r.example/openai/deployments/d/responses?user=a&api-version=2024-10-21" },
+        .{ .endpoint = "https://r.example/openai/deployments/d/chat/completions/?api-version=2024-10-21", .protocol = .responses, .want = "https://r.example/openai/deployments/d/responses?api-version=2024-10-21" },
+        .{ .endpoint = "https://r.example/v1/chat/completions?api-version=2024-10-21#top", .protocol = .responses, .want = "https://r.example/v1/responses?api-version=2024-10-21#top" },
+        .{ .endpoint = "https://r.example/v1/responses?api-version=2024-10-21", .protocol = .responses, .want = null },
+        .{ .endpoint = "https://r.example/v1?next=/chat/completions", .protocol = .responses, .want = null },
+    }) |case| {
+        const got = try openAiWireEndpoint(a, case.endpoint, case.protocol);
+        defer if (got) |value| a.free(value);
+        if (case.want) |want| {
+            try std.testing.expectEqualStrings(want, got orelse return error.TestExpectedEndpoint);
+        } else try std.testing.expect(got == null);
+    }
+}
+
+test "sentProtocolId names the OpenAI wire the request uses when an explicit protocol moved it off the route's own" {
+    try std.testing.expectEqualStrings("openai_responses", sentProtocolId("openai_chat", .openai, .chat_completions, .responses));
+    try std.testing.expectEqualStrings("openai_chat", sentProtocolId("openai_responses", .openai, .responses, .chat_completions));
+    try std.testing.expectEqualStrings("relay_openai", sentProtocolId("relay_openai", .openai, .chat_completions, .chat_completions));
+    try std.testing.expectEqualStrings("anthropic_messages", sentProtocolId("anthropic_messages", .anthropic, .chat_completions, .responses));
 }
 
 pub fn inferProviderKind(model: []const u8) types.ProviderKind {

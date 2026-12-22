@@ -118,5 +118,10 @@
     "name": "zwj_emoji_preserved",
     "input": "ship \ud83d\udc69\u200d\ud83d\udcbb and \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66",
     "expected": "ship \ud83d\udc69\u200d\ud83d\udcbb and \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66"
+  },
+  {
+    "name": "replacement_character",
+    "input": "\ufffdbad\ufffd by\ufffdte \ufffd",
+    "expected": "bad byte"
   }
 ]
