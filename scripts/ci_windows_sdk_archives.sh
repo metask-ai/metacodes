@@ -13,7 +13,8 @@ echo "::endgroup::"
 
 echo "::group::Runner from the SDK archive"
 python -m zipfile -e "$dist"/metask-agentcore-*.zip "$temp/sdk"
-"$temp"/sdk/*/bin/metacodes-runner.exe doctor --strict
+runner=("$temp"/sdk/*/bin/metacodes-runner.exe)
+"${runner[0]}" doctor --strict
 echo "::endgroup::"
 
 echo "::group::Node package end-to-end suite"
