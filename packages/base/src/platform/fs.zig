@@ -797,8 +797,16 @@ fn linuxOpenWithoutLinks(path: [:0]u8, flags: O, mode: c_uint) NoLinkOpenError!F
         if (end > start) {
             path[end] = 0;
             const next = std.c.openat(dir, path[start..end :0].ptr, dir_flags, @as(std.c.mode_t, 0));
+            if (next < 0) {
+                const replaced_by_link = lastErrnoIs(.LOOP) or (lastErrnoIs(.NOTDIR) and linuxIsLinkAt(dir, path[start..end :0].ptr));
+                path[end] = '/';
+                if (replaced_by_link) {
+                    setErrno(.LOOP);
+                    return error.PathChanged;
+                }
+                return error.OpenFailed;
+            }
             path[end] = '/';
-            if (next < 0) return if (lastErrnoIs(.LOOP) or lastErrnoIs(.NOTDIR)) error.PathChanged else error.OpenFailed;
             _ = std.c.close(dir);
             dir = next;
         }
@@ -810,6 +818,14 @@ fn linuxOpenWithoutLinks(path: [:0]u8, flags: O, mode: c_uint) NoLinkOpenError!F
     const fd = std.c.openat(dir, path[base_start..].ptr, final, mode);
     if (fd >= 0) return fd;
     return if (lastErrnoIs(.LOOP)) error.PathChanged else error.OpenFailed;
+}
+
+fn linuxIsLinkAt(dir: Fd, name: [*:0]const u8) bool {
+    if (builtin.os.tag != .linux) return false;
+    var stx: std.os.linux.Statx = undefined;
+    const rc = std.os.linux.statx(dir, name, 0x100, std.os.linux.STATX.BASIC_STATS, &stx);
+    if (@as(isize, @bitCast(rc)) < 0) return false;
+    return (@as(u32, stx.mode) & S_IFMT) == S_IFLNK;
 }
 
 fn windowsOpenWithoutLinks(path: []const u8, path_z: [*:0]const u8, flags: O, mode: c_uint) NoLinkOpenError!Fd {

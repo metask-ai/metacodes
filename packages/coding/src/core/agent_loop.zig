@@ -8781,6 +8781,68 @@ test "a write admitted through a link whose target does not exist is denied, not
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing.txt", .{}));
 }
 
+test "a relative write admitted before the working root moves lands under the new root" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/checkout");
+    const notebook =
+        \\{"cells":[{"cell_type":"code","id":"c1","metadata":{},"source":"x = 1","outputs":[],"execution_count":null}],"metadata":{"language_info":{"name":"python"}},"nbformat":4,"nbformat_minor":5}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/checkout/edited.txt", .data = "before\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/checkout/book.ipynb", .data = notebook });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+
+    var pc = permission_mod.createContext(.bypass_permissions, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+    const write_input = try std.json.Stringify.valueAlloc(a, .{ .file_path = "written.txt", .content = "written" }, .{});
+    defer a.free(write_input);
+    const edit_input = try std.json.Stringify.valueAlloc(a, .{ .file_path = "edited.txt", .old_string = "before", .new_string = "after" }, .{});
+    defer a.free(edit_input);
+    const notebook_input = try std.json.Stringify.valueAlloc(a, .{ .notebook_path = "book.ipynb", .cell_id = "c1", .new_source = "x = 2" }, .{});
+    defer a.free(notebook_input);
+    const patch_input = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Add File: patched.txt\n+patched\n*** End Patch\n" }, .{});
+    defer a.free(patch_input);
+    const calls = [_]struct { []const u8, []const u8 }{
+        .{ "Write", write_input },
+        .{ "Edit", edit_input },
+        .{ "NotebookEdit", notebook_input },
+        .{ "ApplyPatch", patch_input },
+    };
+    var slots: [calls.len]tool_exec_mod.Slot = undefined;
+    var admitted: usize = 0;
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    for (calls, 0..) |call, i| {
+        slots[i] = try admission.admit(.{ .id = "r", .name = call[0], .input = call[1] }, a);
+        admitted += 1;
+        try std.testing.expect(slots[i].decision == .run);
+    }
+    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = checkout, .resolve_relative_paths = true };
+    for (slots[0..admitted]) |*slot| {
+        try tool_exec_mod.executeSlots(slot[0..1], &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+        std.testing.expect(!slot.is_error) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ slot.name, slot.content orelse "" });
+            return err;
+        };
+    }
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("written", try tmp.dir.readFile(io, "ws/checkout/written.txt", &buf));
+    try std.testing.expectEqualStrings("after\n", try tmp.dir.readFile(io, "ws/checkout/edited.txt", &buf));
+    try std.testing.expect(std.mem.indexOf(u8, try tmp.dir.readFile(io, "ws/checkout/book.ipynb", &buf), "x = 2") != null);
+    try std.testing.expectEqualStrings("patched\n", try tmp.dir.readFile(io, "ws/checkout/patched.txt", &buf));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/written.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/patched.txt", .{}));
+}
+
 test "a write admitted through a link that points inside the workspace still lands at the link's target" {
     const a = std.testing.allocator;
     const io = std.testing.io;

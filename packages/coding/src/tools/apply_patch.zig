@@ -508,7 +508,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     //    路径当 Write 语义逐个喂回权限引擎,任一 deny 或 protected → 整批拒(对齐 Linus 要求)。
     //    批量的单次 tool 审批不覆盖 explicit deny/protected。
     const targets = (try plannedTargets(arena, ctx, args)) orelse return error.EmptyPatch;
-    const binding = if (ctx.write_binding == .paths) ctx.write_binding else try filesystem.bindTargets(ctx, targets, arena);
+    const admitted = ctx.write_binding == .paths and try filesystem.bindingCovers(ctx, ctx.write_binding, targets);
+    const binding = if (admitted) ctx.write_binding else try filesystem.bindTargets(ctx, targets, arena);
     var bound_ctx = ctx.*;
     bound_ctx.write_binding = binding;
     if (ctx.permission_ctx) |pctx| {
@@ -1286,10 +1287,12 @@ test "execute: a deny rule on the source of a move blocks ApplyPatch" {
     const dest = tt.path(&db, "moved-dest.txt");
     defer pfs.unlinkPath(dest.ptr) catch {};
 
+    const workdir = std.fs.path.dirname(source).?;
     var pctx = permission.createContext(.default, a);
     pctx.settings = &deny_locks;
+    pctx.match_ctx = .{ .cwd = workdir, .project_root = workdir, .alloc = a };
     var ctx = ToolContext.simple(a);
-    ctx.cwd_abs = "/";
+    ctx.cwd_abs = workdir;
     ctx.permission_ctx = &pctx;
     const body = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n*** Move to: {s}\n@@\n-ORIGINAL\n+CHANGED\n*** End Patch\n", .{ source, dest });
     defer a.free(body);

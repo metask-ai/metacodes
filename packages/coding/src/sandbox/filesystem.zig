@@ -134,7 +134,7 @@ pub fn openForWrite(
     defer if (before) |physical| allocator.free(physical);
     try expectBound(ctx, path, absolute, true, before);
     const physical = before orelse return refuse(ctx, "writing '{s}' refused: the file system reports no drive, volume or device path for its target, or it is a symbolic link whose target does not exist.", path);
-    if (ctx.write_binding == .none and !std.mem.eql(u8, physical, absolute)) try recheckPathRules(ctx, tool_name, path, physical);
+    if (ctx.write_binding.find(absolute, true) == null and !std.mem.eql(u8, physical, absolute)) try recheckPathRules(ctx, tool_name, path, physical);
     if (mkdir_parents) {
         const parents_on = if (pfs.volumeNameForm(physical) == .dos) physical else absolute;
         try @import("metacodes-base").util.fs.mkdirParentsOf(parents_on);
@@ -206,6 +206,18 @@ pub fn bindTargets(ctx: *const ToolContext, targets: []const Target, gpa: std.me
     return .{ .paths = try bound.toOwnedSlice(gpa) };
 }
 
+pub fn bindingCovers(ctx: *const ToolContext, binding: WriteBinding, targets: []const Target) error{OutOfMemory}!bool {
+    for (targets) |target| {
+        const absolute = absolutePath(ctx, ctx.allocator, target.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        defer ctx.allocator.free(absolute);
+        if (binding.find(absolute, target.follow_final_link) == null) return false;
+    }
+    return true;
+}
+
 pub fn deleteBound(ctx: *const ToolContext, path: []const u8) anyerror!void {
     const allocator = ctx.allocator;
     const absolute = try absolutePath(ctx, allocator, path);
@@ -250,9 +262,7 @@ fn resolvePhysicalNoting(allocator: std.mem.Allocator, absolute: []const u8, fol
 }
 
 fn expectBound(ctx: *const ToolContext, path: []const u8, absolute: []const u8, follow_final_link: bool, now: ?[]const u8) error{PermissionDenied}!void {
-    if (ctx.write_binding == .none) return;
-    const bound = ctx.write_binding.find(absolute, follow_final_link) orelse
-        return refuse(ctx, "writing '{s}' refused: it is not among the paths checked for this call.", path);
+    const bound = ctx.write_binding.find(absolute, follow_final_link) orelse return;
     if ((bound.physical == null) == (now == null)) {
         if (now == null or std.mem.eql(u8, bound.physical.?, now.?)) return;
     }
