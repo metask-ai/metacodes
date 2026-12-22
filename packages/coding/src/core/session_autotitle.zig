@@ -83,6 +83,21 @@ pub fn resolveEnabled(input: EnablementInput) bool {
     return true;
 }
 
+pub fn adoptsTitleStop(stop: ai.api.stream.StopReason) bool {
+    return switch (stop) {
+        .end_turn, .stop_sequence, .unknown => true,
+        .tool_use,
+        .max_tokens,
+        .pause_turn,
+        .refusal,
+        .content_filtered,
+        .context_window_exceeded,
+        .malformed_tool_call,
+        .cancelled,
+        => false,
+    };
+}
+
 pub fn parseEnvBool(raw: []const u8) ?bool {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return null;
@@ -1108,6 +1123,22 @@ test "T2: stripTerminalUnsafe matches shared terminal_title_sanitize_vectors.jso
     const cleaned_malformed = try stripTerminalUnsafe(a, &malformed);
     defer a.free(cleaned_malformed);
     try testing.expectEqualStrings("oktest", cleaned_malformed);
+}
+
+test "T11: adoptsTitleStop keeps only a normally finished title response" {
+    const StopReason = ai.api.stream.StopReason;
+    for (std.enums.values(StopReason)) |stop| {
+        const expected = switch (stop) {
+            .end_turn, .stop_sequence, .unknown => true,
+            else => false,
+        };
+        try std.testing.expectEqual(expected, adoptsTitleStop(stop));
+    }
+    try std.testing.expect(!adoptsTitleStop(.cancelled));
+    try std.testing.expect(!adoptsTitleStop(.refusal));
+    try std.testing.expect(!adoptsTitleStop(.content_filtered));
+    try std.testing.expect(!adoptsTitleStop(.malformed_tool_call));
+    try std.testing.expect(!adoptsTitleStop(.max_tokens));
 }
 
 test "T10: selectProfile enforces per-provider low-cost matrix and never enables unsafe providers" {

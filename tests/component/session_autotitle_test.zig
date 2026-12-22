@@ -482,6 +482,202 @@ test "T5: HTTP 500, 401, and empty stream silently fall back to title_guess with
     }
 }
 
+fn anthropicTitleStopSse(allocator: std.mem.Allocator, stop_reason: ?[]const u8) ![]u8 {
+    const delta = if (stop_reason) |sr|
+        try std.fmt.allocPrint(allocator, "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":7}}}}\n\n", .{sr})
+    else
+        try allocator.dupe(u8, "");
+    defer allocator.free(delta);
+    return std.fmt.allocPrint(
+        allocator,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_t\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{{\"input_tokens\":50,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Flaky Parser Investigation\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "{s}" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{delta},
+    );
+}
+
+test "T11: a title response that stops on refusal, content filter, truncation, pause, or an incomplete stream falls back to title_guess and still debits its cost" {
+    const a = testing.allocator;
+    const saved_env = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_env.restore(a);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    const cases = [_]struct {
+        stop_reason: ?[]const u8,
+        adopted: bool,
+    }{
+        .{ .stop_reason = "end_turn", .adopted = true },
+        .{ .stop_reason = "stop_sequence", .adopted = true },
+        .{ .stop_reason = "refusal", .adopted = false },
+        .{ .stop_reason = "content_filter", .adopted = false },
+        .{ .stop_reason = "max_tokens", .adopted = false },
+        .{ .stop_reason = "model_context_window_exceeded", .adopted = false },
+        .{ .stop_reason = "pause_turn", .adopted = false },
+        .{ .stop_reason = null, .adopted = false },
+    };
+
+    for (cases) |c| {
+        var ws: WorkspaceFixture = undefined;
+        try ws.init();
+        defer ws.deinit();
+
+        const turn1 = try anthropicSse(a, "Turn 1 answer", 20, 10);
+        defer a.free(turn1);
+        const title_body = try anthropicTitleStopSse(a, c.stop_reason);
+        defer a.free(title_body);
+
+        const bodies = [_][]const u8{ turn1, title_body };
+        var server = try harness.MockServer.startCassette(&bodies, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+
+        const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+        defer runtime.destroy() catch unreachable;
+        const session = try runtime.createSession(.{
+            .provider_kind = .anthropic,
+            .provider_id = "metask",
+            .api_key = "test-key",
+            .model = "claude-sonnet-4-6",
+            .base_url = url,
+            .workspace = ws.config(),
+            .allowed_tools = &.{},
+        });
+        defer session.destroy() catch unreachable;
+
+        var sink_state: u8 = 0;
+        const r1 = try session.runText(1, "Investigate flaky parser test", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+        var writer = try cc.transcript.Writer.init(a, session.workspace.root, session.workspace.stateRoot(), session.model, session.session_id);
+        defer writer.deinit();
+        {
+            var lease = try session.snapshotCommitted();
+            defer lease.deinit();
+            writer.flush(lease.conversation);
+        }
+
+        var runner = AutoTitleRunner.init(a);
+        defer runner.deinit();
+        try testing.expect(runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
+            .tty_skip_model_override = false,
+        }));
+        runner.waitIdle();
+
+        try testing.expectEqual(@as(usize, 2), server.requestCount());
+        const meta = try cc.transcript.readSessionMeta(writer.dir, a);
+        defer meta.deinit(a);
+        try testing.expectEqualStrings("Investigate flaky parser test", meta.title_guess);
+        const cost = session.sideChannelCostSnapshot();
+        try testing.expectEqual(@as(u64, 1), cost.request_count);
+        if (c.stop_reason != null) {
+            const expected_cost = cc.session_autotitle.computeActualCostUsd("claude-sonnet-4-6", 50, 7, 0, 0);
+            try testing.expectApproxEqAbs(expected_cost, cost.total_usd, 1e-9);
+        } else {
+            try testing.expect(cost.total_usd > 0);
+        }
+        if (c.adopted) {
+            try testing.expectEqualStrings("Flaky Parser Investigation", meta.auto_title);
+            const update = runner.takePendingUpdate() orelse return error.TestExpectedTitleUpdate;
+            update.deinit(a);
+        } else {
+            try testing.expectEqualStrings("", meta.auto_title);
+            try testing.expect(runner.takePendingUpdate() == null);
+        }
+    }
+}
+
+fn geminiSse(allocator: std.mem.Allocator, text: []const u8, finish_reason: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"{s}\"}}]}},\"finishReason\":\"{s}\"}}],\"usageMetadata\":{{\"promptTokenCount\":40,\"candidatesTokenCount\":6}}}}\n\n",
+        .{ text, finish_reason },
+    );
+}
+
+test "T11: a Gemini title response that stops on a malformed function call or a safety block falls back to title_guess and still debits its cost" {
+    const a = testing.allocator;
+    const saved_env = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_env.restore(a);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    const cases = [_]struct {
+        finish_reason: []const u8,
+        adopted: bool,
+    }{
+        .{ .finish_reason = "STOP", .adopted = true },
+        .{ .finish_reason = "MALFORMED_FUNCTION_CALL", .adopted = false },
+        .{ .finish_reason = "SAFETY", .adopted = false },
+        .{ .finish_reason = "MAX_TOKENS", .adopted = false },
+    };
+
+    for (cases) |c| {
+        var ws: WorkspaceFixture = undefined;
+        try ws.init();
+        defer ws.deinit();
+
+        const turn1 = try geminiSse(a, "Turn 1 answer", "STOP");
+        defer a.free(turn1);
+        const title_body = try geminiSse(a, "Flaky Parser Investigation", c.finish_reason);
+        defer a.free(title_body);
+
+        const bodies = [_][]const u8{ turn1, title_body };
+        var server = try harness.MockServer.startCassette(&bodies, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+
+        const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+        defer runtime.destroy() catch unreachable;
+        const session = try runtime.createSession(.{
+            .provider_kind = .gemini,
+            .provider_id = "gemini",
+            .api_key = "test-key",
+            .model = "gemini-3.8-flash",
+            .base_url = url,
+            .workspace = ws.config(),
+            .allowed_tools = &.{},
+        });
+        defer session.destroy() catch unreachable;
+
+        var sink_state: u8 = 0;
+        const r1 = try session.runText(1, "Investigate flaky parser test", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+        try testing.expectEqual(cc.agent_loop.StopReason.end_turn, r1.stop_reason);
+        var writer = try cc.transcript.Writer.init(a, session.workspace.root, session.workspace.stateRoot(), session.model, session.session_id);
+        defer writer.deinit();
+        {
+            var lease = try session.snapshotCommitted();
+            defer lease.deinit();
+            writer.flush(lease.conversation);
+        }
+
+        var runner = AutoTitleRunner.init(a);
+        defer runner.deinit();
+        try testing.expect(runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
+            .tty_skip_model_override = false,
+        }));
+        runner.waitIdle();
+
+        try testing.expectEqual(@as(usize, 2), server.requestCount());
+        const meta = try cc.transcript.readSessionMeta(writer.dir, a);
+        defer meta.deinit(a);
+        try testing.expectEqualStrings("Investigate flaky parser test", meta.title_guess);
+        const cost = session.sideChannelCostSnapshot();
+        try testing.expectEqual(@as(u64, 1), cost.request_count);
+        try testing.expect(cost.input_tokens > 0);
+        if (c.adopted) {
+            try testing.expectEqualStrings("Flaky Parser Investigation", meta.auto_title);
+            const update = runner.takePendingUpdate() orelse return error.TestExpectedTitleUpdate;
+            update.deinit(a);
+        } else {
+            try testing.expectEqualStrings("", meta.auto_title);
+            try testing.expect(runner.takePendingUpdate() == null);
+        }
+    }
+}
+
 test "T6: timeout abort, rapid destroy stopAndJoin under 500ms, and pre-aborted zero-connect exit with zero leaks" {
     const a = testing.allocator;
     const saved_env = try SavedEnv.save(a, "METACODES_AUTO_TITLE");

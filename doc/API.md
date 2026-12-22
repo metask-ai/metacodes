@@ -415,14 +415,23 @@ side-channel cost accounting. Lock edges are strictly acyclic:
 `Writer.flush_mutex`, and independent `AutoTitleRunner.sink_mutex` ->
 `AutoTitleRunner.pending_title_mutex`.
 
+Only a title response that finishes normally (`end_turn`, `stop_sequence`, or
+a stop reason this build does not recognize) is used. A response that stops on a
+refusal, a content filter, `max_tokens`, a context-window overflow,
+`pause_turn`, a malformed tool call, or a cancellation is discarded, and so
+is a stream that fails before it finishes: `auto_title` stays empty, the session
+keeps its first-prompt title, and the request's cost is still recorded. The
+Run that started the request reads `config.json` and `METACODES_AUTO_TITLE`
+once, and the background request follows that decision.
+
 Host opt-in and configuration precedence: in AgentCore ABI revision 37,
 `SessionCreateConfigV1.auto_title_code` defaults to `DEFAULT` (0), which leaves
 background auto-title off until a Host explicitly opts in with `ON` (1)
 (`OFF` (2) also disables it, and checkpoint-restored sessions keep it off).
-When a Host opts in with `ON` (1), precedence is `TTY_SKIP_MODEL=1` (force off)
-> `METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as
-unset) > root `"auto_title"` boolean in `<state root>/config.json` > default
-`true`, still subject to `cost_budget_usd`/`request_gate` and the low-cost
+When a Host opts in with `ON` (1), precedence is `TTY_SKIP_MODEL=1` (force
+off), then `METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid
+treated as unset), then the root `"auto_title"` boolean in
+`<state root>/config.json`, then the default `true`, still subject to `cost_budget_usd`/`request_gate` and the low-cost
 provider matrix. Headless `-p`, subagents (`agent_depth > 0`), and
 teammates/swarm members never trigger title generation. Title updates are
 delivered via `session_title_updated` on `poll_events` or Run (when

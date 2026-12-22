@@ -4077,7 +4077,12 @@ background auto-title, still subject to `config.json` `"auto_title": false`,
 `request_gate`, and the low-cost provider matrix;
 `METASK_AGENTCORE_AUTO_TITLE_OFF` (2) explicitly disables it; any other code or
 non-zero `reserved1` returns `INVALID_ARGUMENT`. Checkpoint-restored sessions
-(`session_control->restore`) never enable auto-title.
+(`session_control->restore`) never enable auto-title. `METACODES_AUTO_TITLE=1`
+and `config.json` `"auto_title": true` cannot turn auto-title on for `DEFAULT`
+(0) or `OFF` (2). For `ON` (1), the Run that ends with `end_turn` reads
+`TTY_SKIP_MODEL`, `METACODES_AUTO_TITLE` and `config.json` once, before the
+`request_gate` preflight, and the background title request follows that
+decision; a configuration change after it applies from the next Run.
 
 A session's `title` is the first text the user typed, cut to at most 80
 bytes: the rendered context envelope a Run's context blocks lead its record
