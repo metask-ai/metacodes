@@ -429,8 +429,12 @@ delivered via `session_title_updated` on `poll_events` or Run (when
 `CALLBACK_FLAG_EXTENDED_EVENTS` is set). `metacodes-tui` opts in with `ON` for
 every session that persists its transcript, so `"auto_title": false`,
 `METACODES_AUTO_TITLE=0` and the limits above still turn it off there; while
-idle after the first reply it polls `poll_events` every 300 ms for at most 7
-seconds.
+idle after the first normal reply it polls `poll_events` every 300 ms for at
+most 7 seconds, once per session. A session resumed through
+`saved_session_id` polls the same way after its next normal reply only when it
+has neither a custom nor an automatic title (the engine titles it from its
+first real user prompt); a titled resumed session is never polled and the
+engine sends no title request for it.
 
 Display labels (`display_label`) disambiguate duplicate effective titles within
 the same `(cwd_hash, effective_source)` group using the local timezone (UTC
@@ -1315,8 +1319,9 @@ written in a newer transcript format gets its own one-line hint. A session in a
 newer format is marked `[v<N> read-only]` and `Enter` only says to upgrade.
 The terminal tab title follows the open session as `<title> · metacodes`
 (`✳ ` while a reply runs, `● ` while it waits for you): it shows the generated
-title a few seconds after the first reply of a new session and the new name
-right after a rename. Without a full-screen terminal (piped input or
+title a few seconds after the first normal reply of a new session (and of a
+resumed session that has neither a custom nor an automatic title, once) and the
+new name right after a rename. Without a full-screen terminal (piped input or
 `TERM=dumb`), `/resume` lists saved sessions without IDs or numeric indices.
 When an interactive session whose transcript is on disk exits (`/exit`, Ctrl+C
 or Ctrl+D twice, EOF), the CLI prints, dim, `Resume this session with:` and

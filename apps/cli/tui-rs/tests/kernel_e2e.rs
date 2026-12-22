@@ -1549,3 +1549,138 @@ fn metacodes_auto_title_0_keeps_the_session_to_its_own_requests() {
     assert!(bodies.iter().all(|b| !is_title_request(b)), "{bodies:#?}");
     quit(&mut s);
 }
+
+#[test]
+fn a_bare_resume_in_a_terminal_lists_the_real_saved_sessions_and_enter_resumes_the_latest() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let provider = MockProvider::start(vec![
+        Step::Text("older reply".into()),
+        Step::Text("latest reply".into()),
+        Step::Text("resumed reply".into()),
+    ]);
+    let mut dir = tempfile::tempdir().expect("workspace");
+    for prompt in ["older notes", "fix the build"] {
+        let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+        s.wait_for("first frame", |s| s.status().contains("input"));
+        type_line(&mut s, prompt);
+        s.wait_for("run ended", |s| {
+            s.status().contains("input") && provider.bodies().len() >= 1
+        });
+        s.wait_for("answer", |s| {
+            screen_has(s, "⏺ older reply") || screen_has(s, "⏺ latest reply")
+        });
+        dir = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+        quit(&mut s);
+    }
+    assert_eq!(provider.bodies().len(), 2);
+
+    let mut spec = kernel_spawn(&provider, state.path(), None);
+    spec.args.push("--resume".to_string());
+    let mut s = Session::start(spec, dir);
+    s.wait_for("picker at startup", |s| screen_has(s, "Resume a session"));
+    s.wait_for("latest row highlighted", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains('❯') && l.contains("fix the build"))
+    });
+    assert!(screen_has(&s, "older notes"), "{}", s.dump());
+    assert!(
+        !s.lines().iter().any(|l| l
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|tok| tok.len() == 24)),
+        "{}",
+        s.dump()
+    );
+    s.send(ENTER);
+    s.wait_for("picker closed", |s| !screen_has(s, "Resume a session"));
+    s.wait_for("resumed history", |s| screen_has(s, "⏺ latest reply"));
+    type_line(&mut s, "and now?");
+    s.wait_for("answer", |s| screen_has(s, "⏺ resumed reply"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    quit(&mut s);
+    let texts = kernel_support::user_texts(&provider.bodies()[2]);
+    assert!(texts.iter().any(|t| t == "fix the build"), "{texts:#?}");
+    assert!(!texts.iter().any(|t| t == "older notes"), "{texts:#?}");
+}
+
+fn metask_resume_spawn(
+    provider: &MockProvider,
+    state: &std::path::Path,
+    title: &str,
+) -> Spawn<'static> {
+    let mut spec = metask_spawn(provider, state);
+    spec.args.push(format!("--resume={title}"));
+    spec
+}
+
+#[test]
+fn a_resumed_session_without_a_title_asks_once_after_its_next_turn_and_a_titled_one_never_does() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let provider = MockProvider::start(vec![
+        Step::Text("first reply".into()),
+        Step::Text("second reply".into()),
+        Step::Text("构建失败排查".into()),
+        Step::Text("third reply".into()),
+    ]);
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut spec = metask_spawn(&provider, state.path());
+    spec.env
+        .push(("METACODES_AUTO_TITLE".to_string(), "0".to_string()));
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "please investigate the build failure in CI");
+    s.wait_for("first reply", |s| screen_has(s, "⏺ first reply"));
+    s.wait_for("first turn ended", |s| s.status().contains("input"));
+    let dir = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+    quit(&mut s);
+    assert_eq!(provider.bodies().len(), 1);
+
+    let mut s = Session::start(
+        metask_resume_spawn(
+            &provider,
+            state.path(),
+            "please investigate the build failure in CI",
+        ),
+        dir,
+    );
+    s.wait_for("resumed", |s| screen_has(s, "⏺ first reply"));
+    type_line(&mut s, "and the second step");
+    s.wait_for("second reply", |s| screen_has(s, "⏺ second reply"));
+    s.wait_for("auto title in the window title", |s| {
+        s.count("\x1b]0;构建失败排查 · metacodes\x07".as_bytes()) == 1
+    });
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 3, "{}", s.dump());
+    assert!(is_title_request(&bodies[2]), "{}", bodies[2]);
+    let excerpt = bodies[2].to_string();
+    assert!(
+        excerpt.contains("please investigate the build failure in CI"),
+        "{excerpt}"
+    );
+    assert!(!excerpt.contains("and the second step"), "{excerpt}");
+    let dir = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+    quit(&mut s);
+
+    let mut s = Session::start(
+        metask_resume_spawn(&provider, state.path(), "构建失败排查"),
+        dir,
+    );
+    s.wait_for("resumed", |s| screen_has(s, "⏺ second reply"));
+    type_line(&mut s, "one more step");
+    s.wait_for("third reply", |s| screen_has(s, "⏺ third reply"));
+    s.wait_for("third turn ended", |s| s.status().contains("input"));
+    quit(&mut s);
+    let bodies = provider.bodies();
+    assert_eq!(
+        bodies.len(),
+        4,
+        "a titled resumed session asked for a title"
+    );
+    assert!(!is_title_request(&bodies[3]), "{}", bodies[3]);
+}
