@@ -1429,19 +1429,13 @@ fn is_title_request(body: &serde_json::Value) -> bool {
     body["tools"].as_array().is_none_or(|t| t.is_empty()) && body["max_tokens"].as_u64() == Some(64)
 }
 
-fn first_turn_then_second(
-    s: &mut Session,
-    provider: &MockProvider,
-    first_reply: &str,
-    second_reply: &str,
-) {
+fn first_turn_then_second(s: &mut Session, first_reply: &str, second_reply: &str) {
     s.wait_for("first frame", |s| s.status().contains("input"));
     type_line(s, "please investigate the build failure in CI");
     s.wait_for("first reply", |s| {
         screen_has(s, &format!("⏺ {first_reply}"))
     });
     s.wait_for("first turn ended", |s| s.status().contains("input"));
-    let _ = provider;
     type_line(s, "and the second step");
     s.wait_for("second reply", |s| {
         screen_has(s, &format!("⏺ {second_reply}"))
@@ -1464,7 +1458,7 @@ fn a_new_interactive_session_asks_once_for_an_auto_title_and_the_window_title_sh
     s.wait_for("first reply", |s| screen_has(s, "⏺ first reply"));
     s.wait_for("first turn ended", |s| s.status().contains("input"));
     s.wait_for("auto title in the window title", |s| {
-        s.count(b"\x1b]0;\xe6\x8e\x92\xe6\x9f\xa5\xe6\x9e\x84\xe5\xbb\xba\xe5\xa4\xb1\xe8\xb4\xa5 \xc2\xb7 metacodes\x07") == 1
+        s.count("\x1b]0;排查构建失败 · metacodes\x07".as_bytes()) == 1
     });
     let bodies = provider.bodies();
     assert_eq!(bodies.len(), 2, "{}", s.dump());
@@ -1491,7 +1485,7 @@ fn auto_title_false_in_config_json_keeps_the_session_to_its_own_requests() {
     ]);
     let dir = tempfile::tempdir().expect("workspace");
     let mut s = Session::start(metask_spawn(&provider, state.path()), dir);
-    first_turn_then_second(&mut s, &provider, "first reply", "second reply");
+    first_turn_then_second(&mut s, "first reply", "second reply");
     let bodies = provider.bodies();
     assert_eq!(bodies.len(), 2, "{}", s.dump());
     assert!(bodies.iter().all(|b| !is_title_request(b)), "{bodies:#?}");
@@ -1515,7 +1509,7 @@ fn metacodes_auto_title_0_keeps_the_session_to_its_own_requests() {
     spec.env
         .push(("METACODES_AUTO_TITLE".to_string(), "0".to_string()));
     let mut s = Session::start(spec, dir);
-    first_turn_then_second(&mut s, &provider, "first reply", "second reply");
+    first_turn_then_second(&mut s, "first reply", "second reply");
     let bodies = provider.bodies();
     assert_eq!(bodies.len(), 2, "{}", s.dump());
     assert!(bodies.iter().all(|b| !is_title_request(b)), "{bodies:#?}");
