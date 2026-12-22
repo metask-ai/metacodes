@@ -3990,7 +3990,9 @@ impl RealKernel {
         loop {
             let mut diagnostic = self.api.owned_buffer();
             let status = unsafe { abort(self.session, job.id, diagnostic.as_mut_ptr()) };
-            if status != raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT || job.handle.is_finished() {
+            let not_yet_compacting = status == raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT
+                || status == raw::METASK_AGENTCORE_STATUS_INVALID_STATE;
+            if !not_yet_compacting || job.handle.is_finished() {
                 return;
             }
             std::thread::sleep(COMPACT_ABORT_RETRY);

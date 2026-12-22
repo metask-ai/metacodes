@@ -2356,8 +2356,7 @@ fn compaction_ended(
     }
     if let Some(applied) = apply_queued_effort(state) {
         fx.extend(applied);
-    }
-    if takes_queued(state) {
+    } else if takes_queued(state) {
         fx.extend(submit_next_queued(state));
     }
     fx

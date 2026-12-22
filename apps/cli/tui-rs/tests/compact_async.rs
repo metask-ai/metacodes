@@ -59,6 +59,10 @@ const OFFERS: &str = r#"{"offers":[
 
 const SKILL_LIST: &str = r#"{"schema":"metask.skill-catalog/v1","health":"healthy","skills":[{"invocation_name":"tidy","description":"Tidies files","source":{"source_scope":"workspace"},"user_invocable":true},{"invocation_name":"release","description":"Cuts a release","source":{"source_scope":"user"},"user_invocable":true}],"issues":[]}"#;
 
+fn queued(d: &Driver) -> Vec<&str> {
+    d.state.queued.iter().map(|q| q.text.as_str()).collect()
+}
+
 fn last_text(d: &Driver) -> String {
     d.state.transcript.cells().last().unwrap().text.clone()
 }
@@ -301,4 +305,29 @@ fn permission_rules_left_unsent_are_sent_when_compaction_ends() {
     let rules = d.kernel.rule_updates.last().expect("rules sent");
     assert!(rules.allow.contains(&"Bash".to_string()), "{rules:?}");
     assert!(!d.state.rules_dirty);
+}
+
+#[test]
+fn a_held_command_after_a_queued_effort_goes_alone_when_compaction_ends() {
+    let mut d = held_compaction();
+    d.kernel
+        .json
+        .insert(Slot::SetReasoningEffort, Ok("{}".into()));
+    let sent = d.kernel.inputs.clone();
+    send(&mut d, "/effort high");
+    send(&mut d, "!echo held");
+    send(&mut d, "after the shell");
+    assert_eq!(queued(&d), vec!["!echo held", "after the shell"]);
+    d.kernel.release_compact();
+    d.event(Event::Tick);
+    assert_eq!(d.state.effort.as_deref(), Some("high"));
+    assert_eq!(d.kernel.shell, vec!["echo held".to_string()]);
+    assert_eq!(d.kernel.inputs, sent);
+    assert_eq!(queued(&d), vec!["after the shell"]);
+    d.event(Event::Tick);
+    assert_eq!(
+        d.kernel.inputs[sent.len()..],
+        ["after the shell".to_string()]
+    );
+    assert!(d.state.queued.is_empty());
 }
