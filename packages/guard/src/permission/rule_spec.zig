@@ -546,8 +546,7 @@ pub fn physicalTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemor
         const prefix: []const u8 = if (end == 0) "." else path[0..end];
         @memcpy(query[0..prefix.len], prefix);
         query[prefix.len] = 0;
-        if (pfs.finalPath(@ptrCast(query.ptr), found.ptr)) |resolved_z| {
-            const resolved = std.mem.span(resolved_z);
+        if (pfs.finalPathAnyVolume(@ptrCast(query.ptr), found)) |resolved| {
             const tail = path[end..];
             const joiner: []const u8 = if (joinNeedsSeparator(host_windows, resolved, tail)) std.fs.path.sep_str else "";
             const out = try gpa.alloc(u8, resolved.len + joiner.len + tail.len);

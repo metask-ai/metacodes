@@ -129,12 +129,13 @@ pub fn openForWrite(
     try expectBound(ctx, path, before);
     const physical = switch (before) {
         .path => |physical| physical,
-        .unresolvable => return refuse(ctx, "writing '{s}' refused: its target cannot be resolved, or it is a symbolic link whose target does not exist.", path),
+        .unresolvable => return refuse(ctx, "writing '{s}' refused: the file system reports no drive, volume or device path for its target, or it is a symbolic link whose target does not exist.", path),
         .none => unreachable,
     };
     if (ctx.write_binding == .none and !std.mem.eql(u8, physical, absolute)) try recheckPathRules(ctx, tool_name, path, physical);
     if (mkdir_parents) {
-        try @import("metacodes-base").util.fs.mkdirParentsOf(physical);
+        const parents_on = if (pfs.volumeNameForm(physical) == .dos) physical else absolute;
+        try @import("metacodes-base").util.fs.mkdirParentsOf(parents_on);
         var after = try resolveBinding(allocator, absolute, !flags.NOFOLLOW);
         defer after.deinit(allocator);
         if (!before.eql(after)) return refuse(ctx, "writing '{s}' refused: a directory or link on its path changed while it was being opened.", path);

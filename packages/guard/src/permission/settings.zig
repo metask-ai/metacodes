@@ -301,7 +301,7 @@ pub fn isProtectedSessionPath(sessions_root: []const u8, path: []const u8) bool 
     return segmentNames(leaf, "meta.json") or segmentNames(leaf, "session.lock");
 }
 
-const SessionPathRootKind = enum { relative, posix, drive, unc };
+const SessionPathRootKind = enum { relative, posix, drive, unc, volume, device };
 
 fn stripSessionVerbatim(path: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, path, "\\\\?\\")) return path;
@@ -314,6 +314,8 @@ fn sessionPathRootKind(path: []const u8) SessionPathRootKind {
         if (path.len >= 8 and std.ascii.eqlIgnoreCase(path[4..8], "UNC\\")) return .unc;
         const rest = path[4..];
         if (rest.len >= 2 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':') return .drive;
+        if (rest.len >= 7 and std.ascii.eqlIgnoreCase(rest[0..7], "Volume{")) return .volume;
+        if (rest.len >= 11 and std.ascii.eqlIgnoreCase(rest[0..11], "GLOBALROOT\\")) return .device;
         return .relative;
     }
     if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') {
@@ -332,8 +334,9 @@ fn collectSessionSegments(
 ) error{OutOfMemory}!std.ArrayList([]const u8) {
     const trimmed = stripSessionVerbatim(path);
     const min_pop: usize = switch (root_kind) {
-        .drive => 1,
+        .drive, .volume => 1,
         .unc => 2,
+        .device => 3,
         .posix, .relative => 0,
     };
     var out: std.ArrayList([]const u8) = .empty;
@@ -854,6 +857,13 @@ test "isProtectedSessionPath compares a sessions root the way a normalization-in
     try testing.expect(!isProtectedSessionPath("/data/cafe/sessions", "/data/caf\u{E9}x/sessions/projects/abcd/0001/meta.json"));
     try testing.expect(isProtectedSessionPath("/home/\u{5F20}\u{4E09}/sessions", "/home/\u{5F20}\u{4E09}/sessions/projects/abcd/0001/meta.json"));
     try testing.expect(!isProtectedSessionPath("/home/\u{5F20}\u{4E09}/sessions", "/home/\u{674E}\u{56DB}/sessions/projects/abcd/0001/meta.json"));
+}
+
+test "isProtectedSessionPath reads volume GUID and device paths as rooted paths" {
+    try testing.expect(isProtectedSessionPath("\\\\?\\Volume{0a1b}\\data\\sessions", "\\\\?\\volume{0A1B}\\data\\sessions\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(isProtectedSessionPath("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\data\\sessions", "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\data\\sessions\\projects\\abcd\\0001\\session.lock"));
+    try testing.expect(!isProtectedSessionPath("\\\\?\\Volume{0a1b}\\data\\sessions", "\\\\?\\Volume{ffff}\\data\\sessions\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(!isProtectedSessionPath("\\\\?\\Volume{0a1b}\\data\\sessions", "\\\\?\\Volume{0a1b}\\..\\..\\data\\other\\projects\\abcd\\0001\\meta.json"));
 }
 
 test "isProtectedSessionPath handles deep paths over 64/128 segments and clamps UNC .. at server/share" {

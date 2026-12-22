@@ -1647,6 +1647,69 @@ test "session write protection reads the sessions root the way a normalization-i
     }
 }
 
+test "with no drive path reported, a junction into a protected directory still asks and one onto session metadata is denied" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const test_support = @import("platform").test_support;
+    const platform_fs = @import("platform").fs;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "home/.ssh");
+    try tmp.dir.createDirPath(io, "sessions/projects/abcd/0001");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sessions/projects/abcd/0001/meta.json", .data = "{}" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(home);
+    const ssh = try std.fs.path.join(a, &.{ home, ".ssh" });
+    defer a.free(ssh);
+    const sessions = try std.fs.path.join(a, &.{ root, "sessions" });
+    defer a.free(sessions);
+    const session_dir = try std.fs.path.join(a, &.{ sessions, "projects", "abcd", "0001" });
+    defer a.free(session_dir);
+    const keys_junction = try std.fs.path.join(a, &.{ ws, "keys" });
+    defer a.free(keys_junction);
+    const meta_junction = try std.fs.path.join(a, &.{ ws, "meta" });
+    defer a.free(meta_junction);
+    try test_support.junction(a, keys_junction, ssh);
+    defer if (a.dupeZ(u8, keys_junction)) |z| {
+        defer a.free(z);
+        _ = platform_fs.rmdir(z.ptr);
+    } else |_| {};
+    try test_support.junction(a, meta_junction, session_dir);
+    defer if (a.dupeZ(u8, meta_junction)) |z| {
+        defer a.free(z);
+        _ = platform_fs.rmdir(z.ptr);
+    } else |_| {};
+
+    platform_fs.volume_name_failures_for_test = .initMany(&.{.dos});
+    defer platform_fs.volume_name_failures_for_test = .initEmpty();
+    const ctx = Context{
+        .mode = .bypass_permissions,
+        .match_ctx = .{ .cwd = ws, .project_root = ws, .home = home, .alloc = a },
+        .sessions_root_abs = sessions,
+        .path_check_allocator = a,
+    };
+    const Probe = struct { rel: []const []const u8, expected: Decision };
+    for ([_]Probe{
+        .{ .rel = &.{"plain.txt"}, .expected = .allow },
+        .{ .rel = &.{ "keys", "authorized_keys" }, .expected = .ask },
+        .{ .rel = &.{ "meta", "meta.json" }, .expected = .deny },
+    }) |probe| {
+        const parts = try std.mem.concat(a, []const u8, &.{ &.{ws}, probe.rel });
+        defer a.free(parts);
+        const target = try std.fs.path.join(a, parts);
+        defer a.free(target);
+        const args = try std.json.Stringify.valueAlloc(a, .{ .file_path = target, .content = "x" }, .{});
+        defer a.free(args);
+        try expectDecision1558(probe.expected, &ctx, .{ .tool = "Write", .args = args });
+    }
+}
+
 test "isProtectedSessionTarget fails closed on OOM and active_skill cannot bypass dangling symlink session write protection" {
     const a = std.testing.allocator;
     var fail_root = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });

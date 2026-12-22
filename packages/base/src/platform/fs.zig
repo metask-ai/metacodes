@@ -807,7 +807,7 @@ fn windowsOpenWithoutLinks(path: []const u8, path_z: [*:0]const u8, flags: O, mo
     if (fd < 0) return if (lastErrnoIs(.LOOP)) error.PathChanged else error.OpenFailed;
     errdefer close(fd);
     var final_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const final = windowsFdFinalPath(fd, &final_buf) orelse return error.OpenFailed;
+    const final = windowsFdFinalPath(fd, volumeNameForm(path), &final_buf) orelse return error.OpenFailed;
     if (!sameWindowsPath(final, path)) {
         setErrno(.LOOP);
         return error.PathChanged;
@@ -816,15 +816,96 @@ fn windowsOpenWithoutLinks(path: []const u8, path_z: [*:0]const u8, flags: O, mo
     return fd;
 }
 
-fn windowsFdFinalPath(fd: Fd, out: []u8) ?[]const u8 {
+fn windowsFdFinalPath(fd: Fd, form: VolumeNameForm, out: []u8) ?[]const u8 {
     if (!is_windows) return null;
     const raw = _get_osfhandle(fd);
     if (raw == -1) return null;
-    var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
-    const n = GetFinalPathNameByHandleW(@ptrFromInt(@as(usize, @bitCast(raw))), &wbuf, wbuf.len, 0);
-    if (n == 0 or n >= wbuf.len) return null;
-    const plain = fromWide(stripWin32ExtendedPrefix(wbuf[0..n]), out) orelse return null;
-    return std.mem.span(plain);
+    const fetcher = HandleNames{ .handle = @ptrFromInt(@as(usize, @bitCast(raw))) };
+    if (builtin.is_test and volume_name_failures_for_test.contains(form)) return null;
+    const reported = fetcher.fetch(form, out) orelse return null;
+    return spellVolumeName(form, reported, out);
+}
+
+pub const VolumeNameForm = enum(u32) { dos = 0, guid = 1, nt = 2 };
+
+pub var volume_name_failures_for_test: std.EnumSet(VolumeNameForm) = .initEmpty();
+
+const verbatim_volume_prefix = "\\\\?\\Volume{";
+const nt_device_root = "\\\\?\\GLOBALROOT";
+
+pub fn volumeNameForm(path: []const u8) VolumeNameForm {
+    if (startsWithIgnoreCase(path, verbatim_volume_prefix)) return .guid;
+    if (startsWithIgnoreCase(path, nt_device_root ++ "\\")) return .nt;
+    return .dos;
+}
+
+fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
+}
+
+pub fn spellVolumeName(form: VolumeNameForm, reported: []const u8, out: []u8) ?[]const u8 {
+    switch (form) {
+        .dos => {
+            if (!std.mem.startsWith(u8, reported, verbatim_prefix)) return copyInto(out, 0, reported);
+            const rest = reported[verbatim_prefix.len..];
+            if (!startsWithIgnoreCase(rest, verbatim_unc_marker)) return copyInto(out, 0, rest);
+            const spelled = copyInto(out, 2, rest[verbatim_unc_marker.len..]) orelse return null;
+            out[0] = '\\';
+            out[1] = '\\';
+            return spelled;
+        },
+        .guid => return if (startsWithIgnoreCase(reported, verbatim_volume_prefix)) copyInto(out, 0, reported) else null,
+        .nt => {
+            if (reported.len == 0 or reported[0] != '\\') return null;
+            const spelled = copyInto(out, nt_device_root.len, reported) orelse return null;
+            @memcpy(out[0..nt_device_root.len], nt_device_root);
+            return spelled;
+        },
+    }
+}
+
+fn copyInto(out: []u8, offset: usize, text: []const u8) ?[]const u8 {
+    if (out.len < offset + text.len) return null;
+    const dest = out[offset..][0..text.len];
+    if (@intFromPtr(dest.ptr) <= @intFromPtr(text.ptr)) std.mem.copyForwards(u8, dest, text) else std.mem.copyBackwards(u8, dest, text);
+    return out[0 .. offset + text.len];
+}
+
+pub fn firstVolumeSpelling(fetcher: anytype, out: []u8) ?[]const u8 {
+    for ([_]VolumeNameForm{ .dos, .guid, .nt }) |form| {
+        if (builtin.is_test and volume_name_failures_for_test.contains(form)) continue;
+        const reported = fetcher.fetch(form, out) orelse continue;
+        if (spellVolumeName(form, reported, out)) |spelled| return spelled;
+    }
+    return null;
+}
+
+const HandleNames = struct {
+    handle: std.os.windows.HANDLE,
+
+    fn fetch(self: HandleNames, form: VolumeNameForm, out: []u8) ?[]const u8 {
+        if (!is_windows) return null;
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const n = GetFinalPathNameByHandleW(self.handle, &wbuf, wbuf.len, @intFromEnum(form));
+        if (n == 0 or n >= wbuf.len) return null;
+        const plain = fromWide(wbuf[0..n], out) orelse return null;
+        return std.mem.span(plain);
+    }
+};
+
+pub fn finalPathAnyVolume(file_name: [*:0]const u8, resolved_name: []u8) ?[]const u8 {
+    if (is_windows) {
+        const win = std.os.windows;
+        var wbuf: [win.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(std.mem.span(file_name), &wbuf) catch return null;
+        const handle = CreateFileW(wide.ptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null);
+        if (handle == win.INVALID_HANDLE_VALUE) return null;
+        defer win.CloseHandle(handle);
+        return firstVolumeSpelling(HandleNames{ .handle = handle }, resolved_name);
+    } else {
+        const resolved = std.c.realpath(file_name, resolved_name.ptr) orelse return null;
+        return std.mem.span(resolved);
+    }
 }
 
 fn sameWindowsPath(opened: []const u8, expected: []const u8) bool {
@@ -2271,6 +2352,49 @@ test "sameWindowsPath reads a trailing dot or space the way Win32 opens the name
     try std.testing.expect(sameWindowsPath("\\\\srv\\share\\a.txt", "\\\\srv\\share\\a.txt"));
     try std.testing.expect(!sameWindowsPath("C:\\some\\dirnew.txt", "C:\\some\\dir\\new.txt"));
     try std.testing.expect(!sameWindowsPath("C:\\other\\new.txt", "C:\\some\\new.txt"));
+}
+
+const FakeVolumeNames = struct {
+    fn fetch(_: FakeVolumeNames, form: VolumeNameForm, out: []u8) ?[]const u8 {
+        const reported: []const u8 = switch (form) {
+            .dos => "\\\\?\\C:\\work\\a.txt",
+            .guid => "\\\\?\\Volume{0a1b2c3d}\\work\\a.txt",
+            .nt => "\\Device\\HarddiskVolume3\\work\\a.txt",
+        };
+        if (out.len < reported.len) return null;
+        @memcpy(out[0..reported.len], reported);
+        return out[0..reported.len];
+    }
+};
+
+test "a final path falls back from the drive name to the volume GUID and then the device name" {
+    defer volume_name_failures_for_test = .initEmpty();
+    var out: [256]u8 = undefined;
+    volume_name_failures_for_test = .initEmpty();
+    try std.testing.expectEqualStrings("C:\\work\\a.txt", firstVolumeSpelling(FakeVolumeNames{}, &out).?);
+    volume_name_failures_for_test = .initMany(&.{.dos});
+    const guid = firstVolumeSpelling(FakeVolumeNames{}, &out).?;
+    try std.testing.expectEqualStrings("\\\\?\\Volume{0a1b2c3d}\\work\\a.txt", guid);
+    try std.testing.expectEqual(VolumeNameForm.guid, volumeNameForm(guid));
+    volume_name_failures_for_test = .initMany(&.{ .dos, .guid });
+    const device = firstVolumeSpelling(FakeVolumeNames{}, &out).?;
+    try std.testing.expectEqualStrings("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\work\\a.txt", device);
+    try std.testing.expectEqual(VolumeNameForm.nt, volumeNameForm(device));
+    volume_name_failures_for_test = .initMany(&.{ .dos, .guid, .nt });
+    try std.testing.expect(firstVolumeSpelling(FakeVolumeNames{}, &out) == null);
+}
+
+test "a reported final path keeps its own spelling for each volume name form" {
+    var out: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("\\\\srv\\share\\a.txt", spellVolumeName(.dos, "\\\\?\\UNC\\srv\\share\\a.txt", &out).?);
+    try std.testing.expectEqualStrings("C:\\", spellVolumeName(.dos, "\\\\?\\C:\\", &out).?);
+    try std.testing.expect(spellVolumeName(.guid, "\\Device\\X\\a", &out) == null);
+    try std.testing.expect(spellVolumeName(.nt, "C:\\a", &out) == null);
+    try std.testing.expectEqual(VolumeNameForm.dos, volumeNameForm("C:\\work"));
+    var in_place: [64]u8 = undefined;
+    const reported = "\\Device\\HarddiskVolume3\\a";
+    @memcpy(in_place[0..reported.len], reported);
+    try std.testing.expectEqualStrings("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\a", spellVolumeName(.nt, in_place[0..reported.len], &in_place).?);
 }
 
 test "plainWin32Path gives a verbatim drive or UNC path its plain spelling on every platform" {

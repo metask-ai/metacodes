@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import re
 import sys
 import unicodedata
 from pathlib import Path
@@ -16,6 +17,8 @@ HANGUL_T = 0x11A7
 HANGUL_V_COUNT = 21
 HANGUL_T_COUNT = 28
 FOLD_RUN_MAX = 1023
+SOURCE = "Unicode Character Database %s (UnicodeData, CaseFolding, DerivedCoreProperties Default_Ignorable_Code_Point), read through Python unicodedata"
+SOURCE_LICENSE = "Unicode License v3, https://www.unicode.org/license.txt"
 
 DEFAULT_IGNORABLE_CODE_POINTS_UNICODE_16 = (
     (0x00AD, 0x00AD),
@@ -117,6 +120,13 @@ def fold_runs(singles):
     return runs
 
 
+def expand(ranges):
+    out = set()
+    for lo, hi in ranges:
+        out.update(range(lo, hi + 1))
+    return out
+
+
 class Tables:
     def __init__(self):
         self.ignorable = DEFAULT_IGNORABLE_CODE_POINTS_UNICODE_16
@@ -126,12 +136,19 @@ class Tables:
         self.fold_runs = fold_runs(singles)
         self.decomposition_of = {cp: (first, second) for cp, first, second in self.decompositions}
         self.multi_of = dict(self.fold_multi)
+        self.ignorable_set = expand(self.ignorable)
+        self.mark_set = expand(self.marks)
+        self.fold_of = {}
+        for start, count, stride, delta in self.fold_runs:
+            for index in range(count):
+                cp = start + index * stride
+                self.fold_of[cp] = cp + delta
 
     def ignored(self, cp):
-        return any(lo <= cp <= hi for lo, hi in self.ignorable)
+        return cp in self.ignorable_set
 
     def is_mark(self, cp):
-        return any(lo <= cp <= hi for lo, hi in self.marks)
+        return cp in self.mark_set
 
     def decompose(self, cp, out):
         if HANGUL_FIRST <= cp <= HANGUL_LAST:
@@ -152,11 +169,7 @@ class Tables:
     def case_fold(self, cp):
         if cp in self.multi_of:
             return self.multi_of[cp]
-        for start, count, stride, delta in self.fold_runs:
-            offset = cp - start
-            if 0 <= offset < count * stride and offset % stride == 0:
-                return [cp + delta]
-        return [cp]
+        return [self.fold_of.get(cp, cp)]
 
     def key(self, text):
         folded = []
@@ -220,6 +233,9 @@ def self_check(tables):
 def zig_table(tables):
     lines = [
         'pub const unicode_version = "%s";' % unicodedata.unidata_version,
+        'pub const source = "%s";' % SOURCE % unicodedata.unidata_version,
+        'pub const source_license = "%s";' % SOURCE_LICENSE,
+        'pub const generator = "scripts/gen_path_fold_table.py";',
         "",
         "pub const ignorable = [_][2]u21{",
     ]
@@ -248,12 +264,26 @@ def zig_table(tables):
     return "\n".join(lines) + "\n"
 
 
+def recorded_unicode_version(text):
+    first = text.split("\n", 1)[0]
+    match = re.fullmatch(r'pub const unicode_version = "([0-9]+\.[0-9]+\.[0-9]+)";', first)
+    return match.group(1) if match else None
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Write the path name fold tables (case folding and canonical decomposition) from this Python's unicodedata."
     )
     parser.add_argument("--check", action="store_true", help="fail when the written table differs from what this Python generates")
     args = parser.parse_args()
+    if args.check and TABLE.exists():
+        recorded = recorded_unicode_version(TABLE.read_text(encoding="utf-8"))
+        if recorded is not None and recorded != unicodedata.unidata_version:
+            print(
+                "skipped: this Python reads Unicode %s and %s was generated from Unicode %s; run the check with a Python that reads Unicode %s"
+                % (unicodedata.unidata_version, TABLE.relative_to(ROOT), recorded, recorded)
+            )
+            return 0
     tables = Tables()
     mismatches = self_check(tables)
     if mismatches:

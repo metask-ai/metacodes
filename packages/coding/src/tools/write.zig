@@ -661,3 +661,39 @@ test "WriteTool creates files at the root of a drive mapped onto a directory, a 
         try std.testing.expectEqualStrings("x", try tmp.dir.readFile(io, case[1], &got_buf));
     }
 }
+
+test "WriteTool writes when the file system reports no drive path, falls back to the volume and device names, and refuses with neither" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    defer pfs.volume_name_failures_for_test = .initEmpty();
+    const Case = struct { failing: []const pfs.VolumeNameForm, name: []const u8, writes: bool };
+    for ([_]Case{
+        .{ .failing = &.{.dos}, .name = "no-drive.txt", .writes = true },
+        .{ .failing = &.{ .dos, .guid }, .name = "device-only.txt", .writes = true },
+        .{ .failing = &.{ .dos, .guid, .nt }, .name = "no-name.txt", .writes = false },
+    }) |case| {
+        pfs.volume_name_failures_for_test = .initMany(case.failing);
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx = ToolContext{ .allocator = a, .error_detail = &detail };
+        const target = try std.fs.path.join(a, &.{ root, case.name });
+        defer a.free(target);
+        const args = try writeArgsFor(a, target, "x");
+        defer a.free(args);
+        if (case.writes) {
+            const result = try execute(&ctx, args);
+            defer a.free(result);
+            var got_buf: [8]u8 = undefined;
+            try std.testing.expectEqualStrings("x", try tmp.dir.readFile(io, case.name, &got_buf));
+        } else {
+            try std.testing.expectError(error.PermissionDenied, execute(&ctx, args));
+            try std.testing.expect(std.mem.indexOf(u8, detail.?, case.name) != null);
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, case.name, .{}));
+        }
+    }
+}

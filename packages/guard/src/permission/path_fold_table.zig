@@ -1,4 +1,7 @@
 pub const unicode_version = "16.0.0";
+pub const source = "Unicode Character Database 16.0.0 (UnicodeData, CaseFolding, DerivedCoreProperties Default_Ignorable_Code_Point), read through Python unicodedata";
+pub const source_license = "Unicode License v3, https://www.unicode.org/license.txt";
+pub const generator = "scripts/gen_path_fold_table.py";
 
 pub const ignorable = [_][2]u21{
     .{ 0x00AD, 0x00AD },
