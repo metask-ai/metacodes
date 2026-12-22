@@ -29,3 +29,18 @@
   token limit is kept with a note instead of being dropped (#1742).
 - `WebSearch` reports a search the service refused or stopped early as
   incomplete instead of "No search results found".
+- **Emoji and other characters split between two stream chunks arrive whole**
+  instead of as replacement characters, in answers, thinking and the arguments
+  of tool calls such as `Write`, on Anthropic Messages, OpenAI Chat Completions
+  and Responses, and Gemini (#1741).
+- Gemini responses with a single stream line over 8 KB, such as a large file
+  passed to `Write`, no longer fail with `StreamTooLong` (#1741).
+- Stream events written over several `data:` lines are read on all three
+  interfaces, and an event cut off at the end of the stream counts as an
+  interrupted answer (#1741).
+- A tool call still incomplete when the answer is refused or filtered is no
+  longer started, and such a refusal is no longer reported as an interrupted
+  stream (#1741).
+- A chat endpoint that streams `message` instead of `delta` shows its answer
+  again (#1741).
+- PLACEHOLDER for the output token limit of #1741 (replace this item when the phase-two branches are combined).
