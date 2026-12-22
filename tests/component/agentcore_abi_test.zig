@@ -39182,10 +39182,15 @@ const RulesGateEvents = struct {
     }
 
     fn notificationWith(self: *const @This(), needle: []const u8) bool {
+        return self.notificationCount(needle) > 0;
+    }
+
+    fn notificationCount(self: *const @This(), needle: []const u8) usize {
+        var count: usize = 0;
         for (self.events.items) |event| {
-            if (std.mem.indexOf(u8, event, "\"notification\"") != null and std.mem.indexOf(u8, event, needle) != null) return true;
+            if (std.mem.indexOf(u8, event, "\"notification\"") != null and std.mem.indexOf(u8, event, needle) != null) count += 1;
         }
-        return false;
+        return count;
     }
 
     fn deinit(self: *@This()) void {
@@ -39222,7 +39227,7 @@ fn rulesGateRun(
     constraints_json: ?[]const u8,
     fork_skill: bool,
 ) !RulesGateRun {
-    return rulesGateRunWithEvents(fixture, rt, workspace, sid_text, file_name, constraints_json, fork_skill, null);
+    return rulesGateRunWithEvents(fixture, rt, workspace, sid_text, file_name, constraints_json, fork_skill, null, 1);
 }
 
 fn rulesGateRunWithEvents(
@@ -39234,12 +39239,13 @@ fn rulesGateRunWithEvents(
     constraints_json: ?[]const u8,
     fork_skill: bool,
     events: ?*RulesGateEvents,
+    runs: u64,
 ) !RulesGateRun {
     const a = std.testing.allocator;
     const arena = fixture.arena();
     const target_file = try std.fs.path.join(arena, &.{ workspace, file_name });
     const write_sse = try rulesGateWriteSse(arena, target_file);
-    const direct = [_][]const u8{ write_sse, FINAL_SSE, FINAL_SSE };
+    const direct = [_][]const u8{ write_sse, FINAL_SSE, write_sse, FINAL_SSE, FINAL_SSE };
     const forked = [_][]const u8{ FORK_SKILL_SSE, write_sse, FINAL_SSE, FINAL_SSE, FINAL_SSE };
     var server = try harness.MockServer.startCassette(if (fork_skill) &forked else &direct, 0);
     defer server.stop();
@@ -39318,7 +39324,13 @@ fn rulesGateRunWithEvents(
         constraints.struct_size = @sizeOf(wire.RunConstraintsV1);
         constraints.policy_json = sdk.bytesView(json);
         break :status fixture.api.session().runInputConstrained().?(session, 1, &input, &options, &constraints, &result, &run_err);
-    } else fixture.api.session().runText(session, 1, sdk.bytesView("use the forked skill"), &options, &result, &run_err);
+    } else status: {
+        var run_id: u64 = 1;
+        while (run_id < runs) : (run_id += 1) {
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, run_id, sdk.bytesView("write the file"), &options, &result, &run_err));
+        }
+        break :status fixture.api.session().runText(session, runs, sdk.bytesView("use the forked skill"), &options, &result, &run_err);
+    };
     const run_diagnostic = if (run_err.ptr) |ptr| try arena.dupe(u8, ptr[0..@intCast(run_err.len)]) else "";
     return .{ .status = status, .file_written = pathExists(target_file), .requests = server.requestCount(), .diagnostic = run_diagnostic };
 }
@@ -39464,10 +39476,11 @@ test "L2 project_rules: a Host sees which rules a Run enforces when another acti
 
     var shadow_events: RulesGateEvents = .{};
     defer shadow_events.deinit();
-    const shadowed = try rulesGateRunWithEvents(&fixture, rt, workspace, "c3d4c3d4c3d4c3d4c3d40001", "shadowed.txt", null, false, &shadow_events);
+    const shadowed = try rulesGateRunWithEvents(&fixture, rt, workspace, "c3d4c3d4c3d4c3d4c3d40001", "shadowed.txt", null, false, &shadow_events, 2);
     try std.testing.expectEqual(wire.STATUS_OK, shadowed.status);
+    try std.testing.expectEqual(@as(usize, 4), shadowed.requests);
     try std.testing.expect(!shadowed.file_written);
-    try std.testing.expect(shadow_events.notificationWith("are not enforced"));
+    try std.testing.expectEqual(@as(usize, 1), shadow_events.notificationCount("are not enforced"));
     try std.testing.expect(shadow_events.notificationWith(beside));
 
     try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(state_project.ptr, 0));
