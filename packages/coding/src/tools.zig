@@ -38,6 +38,7 @@ const call_tool = @import("tools/call_tool.zig");
 const web_search_tool = @import("tools/web_search.zig");
 
 pub const ToolContext = @import("tools/context.zig").ToolContext;
+pub const WriteBinding = @import("tools/context.zig").WriteBinding;
 pub const ToolDispatcher = @import("tools/context.zig").ToolDispatcher;
 pub const ToolExecutorKind = @import("tools/context.zig").ToolExecutorKind;
 pub const ToolMeta = @import("tools/context.zig").ToolMeta;

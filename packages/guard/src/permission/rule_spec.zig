@@ -548,8 +548,8 @@ pub fn physicalTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemor
         query[prefix.len] = 0;
         if (pfs.finalPath(@ptrCast(query.ptr), found.ptr)) |resolved_z| {
             const resolved = std.mem.span(resolved_z);
-            const joiner: []const u8 = if (end == 0) "/" else "";
             const tail = path[end..];
+            const joiner: []const u8 = if (joinNeedsSeparator(host_windows, resolved, tail)) std.fs.path.sep_str else "";
             const out = try gpa.alloc(u8, resolved.len + joiner.len + tail.len);
             @memcpy(out[0..resolved.len], resolved);
             @memcpy(out[resolved.len .. resolved.len + joiner.len], joiner);
@@ -563,6 +563,11 @@ pub fn physicalTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemor
         }
         end = parentPrefixEnd(path, end) orelse return .unresolved;
     }
+}
+
+fn joinNeedsSeparator(windows: bool, resolved: []const u8, tail: []const u8) bool {
+    if (resolved.len == 0 or tail.len == 0) return false;
+    return !isPathSeparator(windows, resolved[resolved.len - 1]) and !isPathSeparator(windows, tail[0]);
 }
 
 fn parentPrefixEnd(path: []const u8, end: usize) ?usize {
@@ -1709,6 +1714,19 @@ fn expectRule1558(expected: bool, rule: []const u8, mctx: *const MatchContext, t
         std.debug.print("rule={s} mode={s} tool={s} args={s}\n", .{ rule, @tagName(mode), tool, args });
         return err;
     };
+}
+
+test "a resolved prefix and the rest of the path join with one separator, whatever root the prefix resolves to" {
+    try testing.expect(joinNeedsSeparator(true, "C:\\some\\dir", "new.txt"));
+    try testing.expect(!joinNeedsSeparator(true, "C:\\", "new.txt"));
+    try testing.expect(!joinNeedsSeparator(true, "\\\\srv\\share\\", "new.txt"));
+    try testing.expect(joinNeedsSeparator(true, "\\\\srv\\share", "new.txt"));
+    try testing.expect(!joinNeedsSeparator(true, "C:\\some\\dir", "\\new.txt"));
+    try testing.expect(!joinNeedsSeparator(false, "/", "etc/passwd"));
+    try testing.expect(!joinNeedsSeparator(false, "/proj", "/src/a.zig"));
+    try testing.expect(joinNeedsSeparator(false, "/proj", "a.zig"));
+    try testing.expect(joinNeedsSeparator(false, "/proj\\", "a.zig"));
+    try testing.expect(!joinNeedsSeparator(false, "/proj", ""));
 }
 
 test "#1558 deny and ask path rules read both separators and ignore ASCII case on every platform" {

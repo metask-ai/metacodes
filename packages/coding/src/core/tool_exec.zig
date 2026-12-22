@@ -92,6 +92,7 @@ pub const Slot = struct {
     input: []const u8, // borrowed
     /// Canonical arguments (including PreToolUse rewrites), owned by this slot.
     admitted_input: ?[]u8 = null,
+    write_binding: tools_mod.WriteBinding = .none,
     /// 执行后填:成功内容 或 错误内容(均 owned by caller allocator)。
     content: ?[]u8 = null,
     /// Sealed handle published at the batch commit boundary; deinit discards
@@ -131,6 +132,7 @@ pub const Slot = struct {
     pub fn deinit(self: *Slot, allocator: std.mem.Allocator) void {
         if (self.admitted_input) |input| allocator.free(input);
         self.admitted_input = null;
+        self.write_binding.deinit(allocator);
         self.sealed.deinit();
         if (self.content) |c| allocator.free(c);
         self.content = null;
@@ -1471,7 +1473,9 @@ fn hostToolErrorJson(
 
 fn runJob(job: *Job) void {
     const s = job.slot;
-    const result = executeOne(job.ctx, s.name, s.input, s.id, job.parent_allocator, job.rid) catch {
+    var bound_ctx = job.ctx.*;
+    bound_ctx.write_binding = s.write_binding;
+    const result = executeOne(&bound_ctx, s.name, s.input, s.id, job.parent_allocator, job.rid) catch {
         job.out_of_memory = true;
         job.done = true;
         return;

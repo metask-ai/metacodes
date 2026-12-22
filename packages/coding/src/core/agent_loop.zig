@@ -20,6 +20,7 @@ const execution_effect = @import("metacodes-guard").core.execution_effect;
 const response_candidate = @import("response_candidate.zig");
 const json_mod = @import("metacodes-ai").json;
 const tools_mod = @import("../tools.zig");
+const write_target = @import("../sandbox/filesystem.zig");
 const tools_common = @import("metacodes-guard").tools.common;
 const permission_mod = @import("metacodes-guard").permission_root;
 const message_repair_mod = @import("message_repair.zig");
@@ -1654,17 +1655,35 @@ const ToolAdmission = struct {
             offered_category orelse .execute
         else
             legacyToolCategory(opts.dyn_registry, opts.host_run, canonical_name);
+        var bind_ctx = tools_mod.ToolContext{ .allocator = allocator, .host_services = opts.host_services };
+        @import("child_environment.zig").ChildEnvironment.from(opts).apply(&bind_ctx);
+        if (opts.host_services) |hs| if (hs.workingRoot()) |root| {
+            bind_ctx.cwd_abs = root;
+        };
+        var write_binding = try write_target.bindWriteTarget(&bind_ctx, canonical_name, eff_input, allocator);
+        var binding_moved = false;
         var perm_result: permission_mod.PermissionResult = if (not_offered)
             .deny
         else
             permission_mod.checkPermissionClassified(&pc_nohooks, canonical_name, eff_input, classified);
+        if (write_binding != .none) {
+            var rebound = write_target.bindWriteTarget(&bind_ctx, canonical_name, eff_input, allocator) catch |err| {
+                write_binding.deinit(allocator);
+                return err;
+            };
+            defer rebound.deinit(allocator);
+            if (!write_binding.eql(rebound)) {
+                binding_moved = true;
+                perm_result = .deny;
+            }
+        }
         // A confirmation demanded from outside the chain (sealed `confirm:
         // true`) only tightens: an allow becomes an ask whose prompt skips
         // "allow always" memory; deny and ask are untouched.
         const forced_confirm = if (permission_ctx.confirm_gate) |gate| gate.requires(tu.id, canonical_name) else false;
         if (forced_confirm and perm_result == .allow) perm_result = .ask;
         log.infoId("permission", rid, "tool={s} decision={s}{s}", .{ tu.name, @tagName(perm_result), if (forced_confirm) " (confirm required)" else "" });
-        var slot = tool_exec.Slot{ .decision = .run, .name = tu.name, .id = tu.id, .input = eff_input };
+        var slot = tool_exec.Slot{ .decision = .run, .name = tu.name, .id = tu.id, .input = eff_input, .write_binding = write_binding };
         var policy_allowed = perm_result == .allow;
         switch (perm_result) {
             .deny => {
@@ -1672,6 +1691,8 @@ const ToolAdmission = struct {
                 slot.decision = .denied;
                 slot.content = if (not_offered)
                     try tool_error.errorToJson("UnknownTool", "tool '{s}' is not offered in this session; call only the tools this request lists", .{tu.name}, allocator)
+                else if (binding_moved)
+                    try tool_error.errorToJson("PermissionDenied", "tool '{s}' denied: its target path changed while permissions were being checked", .{tu.name}, allocator)
                 else
                     try tool_error.errorToJson("PermissionDenied", "tool '{s}' denied by permission rule or permission mode", .{tu.name}, allocator);
                 slot.is_error = true;
@@ -10840,4 +10861,86 @@ test "issue #1731: abnormal provider stop reasons end as api_error with modelErr
             }
         }
     }
+}
+
+fn writeAdmission(opts: Options, pc: *const permission_mod.PermissionContext, backend: *const UiBackend) ToolAdmission {
+    return .{
+        .opts = opts,
+        .permission_ctx = pc,
+        .backend = backend,
+        .sess = .single,
+        .trace_id = [_]u8{0} ** 12,
+        .depth = 0,
+        .rid = .{ .bytes = [_]u8{'0'} ** 12 },
+        .learning_pass = false,
+        .verifier_leads = false,
+    };
+}
+
+test "a write admitted for a workspace path is refused when a directory on that path becomes a link before it runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/a");
+    try tmp.dir.createDirPath(io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    const target = try std.fs.path.join(a, &.{ ws, "a", "authorized_keys" });
+    defer a.free(target);
+
+    var pc = permission_mod.createContext(.accept_edits, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = target, .content = "planted" }, .{});
+    defer a.free(input);
+    var slots = [_]tool_exec_mod.Slot{try admission.admit(.{ .id = "w1", .name = "Write", .input = input }, a)};
+    defer slots[0].deinit(a);
+    try std.testing.expect(slots[0].decision == .run);
+
+    try tmp.dir.deleteTree(io, "ws/a");
+    try tmp.dir.symLink(io, outside, "ws/a", .{ .is_directory = true });
+    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
+    try tool_exec_mod.executeSlots(&slots, &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+    try std.testing.expect(slots[0].is_error);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/authorized_keys", .{}));
+}
+
+test "a write admitted through a link that points inside the workspace still lands at the link's target" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/real.txt", .data = "old" });
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, io, "real.txt", "ws/alias.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const alias = try std.fs.path.join(a, &.{ ws, "alias.txt" });
+    defer a.free(alias);
+
+    var pc = permission_mod.createContext(.accept_edits, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = alias, .content = "new" }, .{});
+    defer a.free(input);
+    var slots = [_]tool_exec_mod.Slot{try admission.admit(.{ .id = "w2", .name = "Write", .input = input }, a)};
+    defer slots[0].deinit(a);
+    try std.testing.expect(slots[0].decision == .run);
+    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
+    try tool_exec_mod.executeSlots(&slots, &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+    try std.testing.expect(!slots[0].is_error);
+    var real_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("new", try tmp.dir.readFile(io, "ws/real.txt", &real_buf));
 }

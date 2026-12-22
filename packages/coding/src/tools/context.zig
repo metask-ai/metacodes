@@ -403,6 +403,25 @@ pub const ToolSetExecutionPolicy = struct {
     }
 };
 
+pub const WriteBinding = union(enum) {
+    none,
+    unresolvable,
+    path: []const u8,
+
+    pub fn deinit(self: *WriteBinding, allocator: std.mem.Allocator) void {
+        if (self.* == .path) allocator.free(self.path);
+        self.* = .none;
+    }
+
+    pub fn eql(a: WriteBinding, b: WriteBinding) bool {
+        return switch (a) {
+            .none => b == .none,
+            .unresolvable => b == .unresolvable,
+            .path => |path| b == .path and std.mem.eql(u8, path, b.path),
+        };
+    }
+};
+
 pub const ToolContext = struct {
     pub fn childEnv(self: *const ToolContext) @import("../core/child_environment.zig").ChildEnvironment {
         return @import("../core/child_environment.zig").ChildEnvironment.from(self.*);
@@ -442,6 +461,7 @@ pub const ToolContext = struct {
     /// tool_exec 读到后用它替代通用的 "<tool> failed with X" 作为模型可见 detail。
     /// msg 用 ctx.allocator 分配(errorToJson 会拷贝,arena 释放前读取安全)。null = 不支持。
     error_detail: ?*?[]const u8 = null,
+    write_binding: WriteBinding = .none,
     /// L3 挂起:工具发起的 custom UI 请求拿到 RequestOutcome.pending 时,在 `return error.UiPending`
     /// 前把 `{kind, payload_json}` 写进这个槽;tool_exec(runJob)读到后填 Slot.pending_payload,
     /// agent_loop 据此 emit ui_request_pending + 挂起。null = 不支持挂起(同步/无异步 backend)。

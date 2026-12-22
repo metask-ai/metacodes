@@ -167,7 +167,7 @@ fn finalizeWrite(
     content: []const u8,
 ) ![]u8 {
     try @import("comment_check.zig").checkFile(ctx, file_path, old_content, content);
-    const write_fd = filesystem.open(ctx, file_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false) catch |err| {
+    const write_fd = filesystem.openForWrite(ctx, "Edit", file_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false) catch |err| {
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         return error.WriteError;
     };
@@ -211,8 +211,9 @@ fn executeWholeFileExact(
     if (replace_all != null and std.mem.eql(u8, replace_all.?, "true"))
         return error.ExactRecoveryReplaceAllForbidden;
 
-    const fd = filesystem.open(
+    const fd = filesystem.openForWrite(
         ctx,
+        "Edit",
         file_path,
         .{ .ACCMODE = .RDWR, .NOFOLLOW = true },
         0,

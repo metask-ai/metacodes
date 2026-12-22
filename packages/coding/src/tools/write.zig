@@ -71,7 +71,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     else
         .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
     // Parent creation and O_TRUNC happen only after the helper is confined.
-    const fd = filesystem.open(ctx, path, write_flags, 0o666, true) catch |err| {
+    const fd = filesystem.openForWrite(ctx, "Write", path, write_flags, 0o666, true) catch |err| {
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         // EACCES/EROFS 与其他 open 失败对模型是不同的可行动作:权限失败应换目标
         // 路径或报告权限问题,而不是盲目重试。带 errno 的富 detail 走 error_detail

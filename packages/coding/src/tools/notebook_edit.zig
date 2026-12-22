@@ -261,7 +261,7 @@ fn readFile(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const
 }
 
 fn writeFile(ctx: *const ToolContext, path: []const u8, content: []const u8) !void {
-    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false) catch |err| {
+    const fd = filesystem.openForWrite(ctx, "NotebookEdit", path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false) catch |err| {
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         return error.WriteError;
     };
