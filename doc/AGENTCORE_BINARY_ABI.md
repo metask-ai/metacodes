@@ -1270,8 +1270,10 @@ In-flight provider cancellation also retains its existing busy boundary.
 A checkpoint is resumable model state, not a raw transcript archive. Before
 compact it contains the complete Conversation. After compact it contains the
 summary plus active messages and omits the hidden raw prefix already replaced
-by that summary. Restore materializes the summary as leading assistant context,
-so continued Runs and later compaction preserve the same model-visible state.
+by that summary. Restore materializes the summary as a leading assistant
+message of the Conversation, and requests send it as leading user text, exactly
+as the live Session does after compaction, so continued Runs and later
+compaction preserve the same model-visible state.
 The checkpoint `max_messages` limit counts that materialized summary as one
 message in addition to the encoded active-message count.
 
@@ -1353,6 +1355,30 @@ body idle limits), `connection` (no response head), `stream_interrupted` (an
 accepted stream dropped, died or ended without saying how it stopped),
 `output_limit` (`max_tokens_exhausted`, the one `STOP_API_ERROR` that is not a
 failed request) and `unknown`.
+
+A response the provider accepted (HTTP 200) and then ended without completing an
+answer is a model failure too: a refusal, a safety or content filter, a paused
+server turn, a context window that filled mid-answer, a malformed tool call or
+output, or a cancelled response. Its Run stops with `STOP_API_ERROR`, its last
+output segment is `partial`, nothing of that response enters the Conversation,
+and none of its tool calls is committed or gets a result (a read-only call may
+already have been prefetched). Its `model_error` reads:
+
+- `code`: the provider's own stop identifier, verbatim (`refusal`,
+  `content_filter`, `SAFETY`, `malformed_tool_use`, ...). A refusal OpenAI sends
+  through its dedicated refusal field has no such identifier and reports
+  `refusal`. An unrecognized stop identifier is accepted as a completed answer,
+  except when a tool call's arguments are not valid JSON: that reports
+  `malformed_tool_call`.
+- `message`: the provider's explanation when it sent one (OpenAI's refusal text,
+  Anthropic's `stop_details.explanation`, Gemini's `finishMessage` or
+  `blockReasonMessage`), else a sentence of AgentCore's own.
+- `category`: `context_window` for a full context window, otherwise `unknown`;
+  `retry` is `not_retryable` and `http_status` is 200.
+
+A chat endpoint that names a failure of its own as the finish reason
+(`insufficient_system_resource`, `aborted`, `error`) is handled as a failure
+inside the stream instead, with that `code` and the usual retry rules.
 
 AgentCore implements no billing, balance, quota or access rules. It does not
 read meaning into `code`: the business answer is the Host's to draw from `code`
@@ -1510,12 +1536,13 @@ of a tool batch. Three pressures start it:
 | Pressure | When | `auto_compact.cause` |
 |---|---|---|
 | Model window | The pending request reaches the auto-compact threshold derived from the model's real input window and output reservation | `pre_sampling_pending_turn_threshold`, `post_tool_follow_up_threshold` |
-| Provider refusal | The provider rejects the request as exceeding its context window | `context_window_exceeded_recovery` |
+| Provider refusal | The provider rejects the request as exceeding its context window. A window that fills while the answer is streaming does not start one: that Run ends (see "Model failure detail") | `context_window_exceeded_recovery` |
 | Checkpoint capacity | The durable estimate reaches `soft_bytes` (what `RUN_RESULT_COMPACTION_RECOMMENDED` reports), or the next sampling request would not fit under `hard_bytes` (or `provider_request_cap_bytes`) beside the durable state | `durable_capacity_threshold`, `durable_capacity_recovery` |
 
 `summary_fallback` and `tool_result_pressure` replace the cause when the
 summary request failed (the kernel's degraded replacement, which keeps the
-user's own requests) or oversized tool results had to be cut as well. The cause
+user's own requests) or oversized tool results had to be cut as well. A summary
+the provider cut at its output token limit is kept, with a note saying so. The cause
 set is open; a Host must accept one it does not know. While a compaction runs,
 `run_state.phase` is `compacting`.
 
