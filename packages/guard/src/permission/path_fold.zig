@@ -112,16 +112,6 @@ fn decompose(out: *std.ArrayList(u21), gpa: std.mem.Allocator, cp: u21) error{Ou
     if (mapping[1] != 0) try decompose(out, gpa, mapping[1]);
 }
 
-fn foldCodePoint(out: *std.ArrayList(u21), gpa: std.mem.Allocator, cp: u21) error{OutOfMemory}!void {
-    var parts: std.ArrayList(u21) = .empty;
-    defer parts.deinit(gpa);
-    try decompose(&parts, gpa, cp);
-    for (parts.items) |part| {
-        const folded = caseFold(part);
-        for (folded.cps[0..folded.len]) |folded_cp| try decompose(out, gpa, folded_cp);
-    }
-}
-
 pub fn isAscii(bytes: []const u8) bool {
     for (bytes) |byte| if (byte >= 0x80) return false;
     return true;
@@ -132,8 +122,6 @@ const raw_byte_base: u21 = 0x110000;
 pub fn keyAlloc(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]u8 {
     var cps: std.ArrayList(u21) = .empty;
     defer cps.deinit(gpa);
-    var raw: std.ArrayList(u8) = .empty;
-    defer raw.deinit(gpa);
     try cps.ensureTotalCapacity(gpa, bytes.len);
     var index: usize = 0;
     while (index < bytes.len) {
@@ -146,18 +134,30 @@ pub fn keyAlloc(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]
         const len = std.unicode.utf8ByteSequenceLength(lead) catch 0;
         const cp: ?u21 = if (len == 0 or index + len > bytes.len) null else std.unicode.utf8Decode(bytes[index..][0..len]) catch null;
         if (cp) |valid| {
-            try foldCodePoint(&cps, gpa, valid);
+            if (valid < 0x80) try cps.append(gpa, valid) else try decompose(&cps, gpa, valid);
             index += len;
         } else {
             try cps.append(gpa, raw_byte_base + lead);
             index += 1;
         }
     }
-    const kept = sortMarkRuns(cps.items);
+    orderMarkRuns(cps.items);
+    var folded: std.ArrayList(u21) = .empty;
+    defer folded.deinit(gpa);
+    try folded.ensureTotalCapacity(gpa, cps.items.len);
+    for (cps.items) |cp| {
+        if (cp < 0x80 or cp >= raw_byte_base) {
+            try folded.append(gpa, cp);
+            continue;
+        }
+        const case_folded = caseFold(cp);
+        for (case_folded.cps[0..case_folded.len]) |folded_cp| try decompose(&folded, gpa, folded_cp);
+    }
+    const kept = sortMarkRuns(folded.items);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.ensureTotalCapacity(gpa, bytes.len);
-    for (cps.items[0..kept]) |cp| {
+    for (folded.items[0..kept]) |cp| {
         if (cp >= raw_byte_base) {
             try out.append(gpa, @intCast(cp - raw_byte_base));
             continue;
@@ -170,6 +170,26 @@ pub fn keyAlloc(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]
 }
 
 const dot_above: u21 = 0x0307;
+const ypogegrammeni: u21 = 0x0345;
+
+fn markOrder(_: void, a: u21, b: u21) bool {
+    if (a == ypogegrammeni or b == ypogegrammeni) return b == ypogegrammeni and a != ypogegrammeni;
+    return a < b;
+}
+
+fn orderMarkRuns(cps: []u21) void {
+    var start: usize = 0;
+    while (start < cps.len) {
+        if (!isMark(cps[start])) {
+            start += 1;
+            continue;
+        }
+        var end = start;
+        while (end < cps.len and isMark(cps[end])) end += 1;
+        std.mem.sort(u21, cps[start..end], {}, markOrder);
+        start = end;
+    }
+}
 
 fn sortMarkRuns(cps: []u21) usize {
     var write: usize = 0;
@@ -237,6 +257,10 @@ test "names a case-insensitive, normalization-insensitive volume treats as one c
     try expectSame("\u{FEFF}.git", ".git");
     try expectSame(".g\u{131}t", ".git");
     try expectSame(".G\u{130}T", ".git");
+    try expectSame("\u{1FB3}\u{301}", "\u{1FB4}");
+    try expectSame("\u{3B1}\u{345}\u{323}", "\u{3B1}\u{323}\u{345}");
+    try expectSame("\u{1FC3}\u{301}", "\u{1FC4}");
+    try expectSame("\u{1FF3}\u{342}", "\u{1FF7}");
 }
 
 test "names a volume keeps apart compare distinct, character by character" {

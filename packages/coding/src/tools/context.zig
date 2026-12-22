@@ -403,22 +403,44 @@ pub const ToolSetExecutionPolicy = struct {
     }
 };
 
+pub const BoundPath = @import("metacodes-guard").permission.rule_spec.BoundPath;
+
 pub const WriteBinding = union(enum) {
     none,
-    unresolvable,
-    path: []const u8,
+    paths: []const BoundPath,
 
     pub fn deinit(self: *WriteBinding, allocator: std.mem.Allocator) void {
-        if (self.* == .path) allocator.free(self.path);
+        if (self.* == .paths) {
+            for (self.paths) |bound| {
+                allocator.free(bound.path);
+                if (bound.physical) |physical| allocator.free(physical);
+            }
+            allocator.free(self.paths);
+        }
         self.* = .none;
     }
 
     pub fn eql(a: WriteBinding, b: WriteBinding) bool {
-        return switch (a) {
-            .none => b == .none,
-            .unresolvable => b == .unresolvable,
-            .path => |path| b == .path and std.mem.eql(u8, path, b.path),
-        };
+        if (a == .none or b == .none) return a == .none and b == .none;
+        if (a.paths.len != b.paths.len) return false;
+        for (a.paths, b.paths) |x, y| {
+            if (x.follow_final_link != y.follow_final_link or !std.mem.eql(u8, x.path, y.path)) return false;
+            if ((x.physical == null) != (y.physical == null)) return false;
+            if (x.physical) |physical| if (!std.mem.eql(u8, physical, y.physical.?)) return false;
+        }
+        return true;
+    }
+
+    pub fn find(self: WriteBinding, path: []const u8, follow_final_link: bool) ?BoundPath {
+        if (self == .none) return null;
+        for (self.paths) |bound| {
+            if (bound.follow_final_link == follow_final_link and std.mem.eql(u8, bound.path, path)) return bound;
+        }
+        return null;
+    }
+
+    pub fn boundPaths(self: WriteBinding) []const BoundPath {
+        return if (self == .paths) self.paths else &.{};
     }
 };
 

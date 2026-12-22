@@ -172,22 +172,43 @@ class Tables:
         return [self.fold_of.get(cp, cp)]
 
     def key(self, text):
-        folded = []
+        decomposed = []
         for ch in text:
             cp = ord(ch)
             if cp < 0x80:
+                decomposed.append(cp)
+            else:
+                parts = []
+                self.decompose(cp, parts)
+                decomposed.extend(p for p in parts if not self.ignored(p))
+        decomposed = order_mark_runs(decomposed, self.is_mark)
+        folded = []
+        for cp in decomposed:
+            if cp < 0x80:
                 folded.append(cp)
                 continue
-            decomposed = []
-            self.decompose(cp, decomposed)
-            for part in decomposed:
-                if self.ignored(part):
-                    continue
-                for case_part in self.case_fold(part):
-                    again = []
-                    self.decompose(case_part, again)
-                    folded.extend(p for p in again if not self.ignored(p))
+            for case_part in self.case_fold(cp):
+                again = []
+                self.decompose(case_part, again)
+                folded.extend(p for p in again if not self.ignored(p))
         return sort_mark_runs(folded, self.is_mark)
+
+
+YPOGEGRAMMENI = 0x0345
+
+
+def order_mark_runs(cps, is_mark):
+    out = []
+    run = []
+    for cp in cps + [None]:
+        if cp is not None and is_mark(cp):
+            run.append(cp)
+            continue
+        out.extend(sorted(run, key=lambda m: (m == YPOGEGRAMMENI, m)))
+        run = []
+        if cp is not None:
+            out.append(cp)
+    return out
 
 
 DOT_ABOVE = 0x0307
@@ -219,14 +240,42 @@ def reference_key(text, tables):
     return sort_mark_runs(kept, tables.is_mark)
 
 
-def self_check(tables):
+def ascii_lowered(cps):
+    return [cp + 32 if ord("A") <= cp <= ord("Z") else cp for cp in cps]
+
+
+def self_check(tables, combined):
     mismatches = []
     for cp in code_points():
         if cp < 0x80:
             continue
         text = chr(cp)
-        if tables.key(text) != reference_key(text, tables):
-            mismatches.append(cp)
+        if ascii_lowered(tables.key(text)) != reference_key(text, tables):
+            mismatches.append(text)
+    if not combined:
+        return mismatches
+    representatives = {}
+    for lo, hi in tables.marks:
+        for cp in range(lo, hi + 1):
+            representatives.setdefault(unicodedata.combining(chr(cp)), cp)
+    marks = sorted(representatives.values())
+    bases = sorted(
+        set(cp for cp, _, _ in tables.decompositions)
+        | set(tables.fold_of)
+        | set(tables.multi_of)
+        | tables.mark_set
+        | set(range(ord("A"), ord("Z") + 1))
+        | set(range(ord("a"), ord("z") + 1))
+    )
+    for base in bases:
+        for mark in marks:
+            for text in (
+                chr(base) + chr(mark),
+                chr(base) + chr(mark) + chr(YPOGEGRAMMENI),
+                chr(base) + chr(YPOGEGRAMMENI) + chr(mark),
+            ):
+                if ascii_lowered(tables.key(text)) != reference_key(text, tables):
+                    mismatches.append(text)
     return mismatches
 
 
@@ -285,9 +334,10 @@ def main():
             )
             return 0
     tables = Tables()
-    mismatches = self_check(tables)
+    mismatches = self_check(tables, combined=not args.check)
     if mismatches:
-        print("fold tables disagree with unicodedata at %d code points, first U+%04X" % (len(mismatches), mismatches[0]), file=sys.stderr)
+        first = " ".join("U+%04X" % ord(ch) for ch in mismatches[0])
+        print("fold tables disagree with unicodedata on %d strings, first %s" % (len(mismatches), first), file=sys.stderr)
         return 1
     text = zig_table(tables)
     if args.check:

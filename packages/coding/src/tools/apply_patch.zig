@@ -36,7 +36,6 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const filesystem = @import("../sandbox/filesystem.zig");
-const WriteBinding = @import("context.zig").WriteBinding;
 const common = @import("metacodes-guard").tools.common;
 const path_mod = @import("metacodes-base").util.path;
 const util_json = @import("metacodes-base").util.json;
@@ -426,8 +425,6 @@ const PlannedWrite = struct {
     new_content: []const u8,
     kind: enum { add, update, delete, move },
     move_from: ?[]const u8 = null, // move:原文件绝对路径(需删除)
-    target_binding: WriteBinding = .none,
-    source_binding: WriteBinding = .none,
     /// phase 2 落盘时算出的本文件 gitDiff(arena owned)。同时喂稳定文件修改契约与结果 JSON,
     /// 避免同一份 LCS 算两遍。delete 无 diff。
     diff: ?[]const u8 = null,
@@ -510,12 +507,16 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     //    tool_name 或 file_path 都匹配不到 → 会绕过整套细粒度权限。补救:phase 2 前把每个计划
     //    路径当 Write 语义逐个喂回权限引擎,任一 deny 或 protected → 整批拒(对齐 Linus 要求)。
     //    批量的单次 tool 审批不覆盖 explicit deny/protected。
-    for (plans.items) |*pl| {
-        pl.target_binding = try filesystem.bindPath(ctx, pl.path, pl.kind != .delete, arena);
-        if (pl.move_from) |from| pl.source_binding = try filesystem.bindPath(ctx, from, false, arena);
-    }
+    const targets = (try plannedTargets(arena, ctx, args)) orelse return error.EmptyPatch;
+    const binding = if (ctx.write_binding == .paths) ctx.write_binding else try filesystem.bindTargets(ctx, targets, arena);
+    var bound_ctx = ctx.*;
+    bound_ctx.write_binding = binding;
     if (ctx.permission_ctx) |pctx| {
         const decision_mod = @import("metacodes-guard").permission.decision;
+        const rule_spec = @import("metacodes-guard").permission.rule_spec;
+        const saved = rule_spec.bound_paths;
+        rule_spec.bound_paths = binding.boundPaths();
+        defer rule_spec.bound_paths = saved;
         for (plans.items) |pl| {
             for ([_]?[]const u8{ pl.move_from, pl.path }) |touched| {
                 const path = touched orelse continue;
@@ -546,15 +547,11 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         }
     }
 
-    for (plans.items) |pl| {
-        var target_now = try filesystem.bindPath(ctx, pl.path, pl.kind != .delete, arena);
-        defer target_now.deinit(arena);
-        var source_now = if (pl.move_from) |from| try filesystem.bindPath(ctx, from, false, arena) else WriteBinding.none;
-        defer source_now.deinit(arena);
-        if (!pl.target_binding.eql(target_now) or !pl.source_binding.eql(source_now)) {
-            setDetail(ctx, allocator, "apply_patch denied: '{s}' changed while its permissions were being checked.", .{pl.path});
-            return error.PermissionDenied;
-        }
+    var fresh = try filesystem.bindTargets(ctx, targets, arena);
+    defer fresh.deinit(arena);
+    if (!binding.eql(fresh)) {
+        setDetail(ctx, allocator, "apply_patch denied: a planned path changed after its permissions were checked.", .{});
+        return error.PermissionDenied;
     }
 
     // ── 事务 phase 2:全部校验通过 → 逐个落盘 ──
@@ -564,7 +561,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     for (plans.items) |pl| try @import("comment_check.zig").checkFile(ctx, pl.path, pl.old_content, pl.new_content);
     phase2_started = true;
     for (plans.items, 0..) |*pl, plan_index| {
-        const landed = applyOnePlan(ctx, pl);
+        const landed = applyOnePlan(&bound_ctx, pl);
         if (landed) |_| {
             publishPlanChange(ctx, arena, pl, .applied);
             continue;
@@ -620,6 +617,49 @@ pub fn publishRejectedTargets(ctx: *const ToolContext, args: []const u8) void {
     }
 }
 
+pub fn plannedTargets(gpa: std.mem.Allocator, ctx: *const ToolContext, args: []const u8) error{OutOfMemory}!?[]filesystem.Target {
+    const patch_raw = common.extractJsonArg(args, "patch") orelse
+        common.extractJsonArg(args, "input") orelse return null;
+    const patch_text = util_json.unescapeString(patch_raw, gpa) catch return error.OutOfMemory;
+    defer gpa.free(patch_text);
+    var arena_inst = std.heap.ArenaAllocator.init(gpa);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    const hunks = Parser.parse(arena, patch_text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var targets: std.ArrayList(filesystem.Target) = .empty;
+    errdefer {
+        for (targets.items) |target| gpa.free(target.path);
+        targets.deinit(gpa);
+    }
+    for (hunks.items) |h| {
+        switch (h) {
+            .add_file => |af| try appendTarget(gpa, &targets, ctx, af.path, true),
+            .delete_file => |df| try appendTarget(gpa, &targets, ctx, df.path, false),
+            .update_file => |uf| {
+                if (uf.move_path) |mp| {
+                    try appendTarget(gpa, &targets, ctx, mp, true);
+                    try appendTarget(gpa, &targets, ctx, uf.path, false);
+                } else {
+                    try appendTarget(gpa, &targets, ctx, uf.path, true);
+                }
+            },
+        }
+    }
+    return try targets.toOwnedSlice(gpa);
+}
+
+fn appendTarget(gpa: std.mem.Allocator, targets: *std.ArrayList(filesystem.Target), ctx: *const ToolContext, raw: []const u8, follow_final_link: bool) error{OutOfMemory}!void {
+    const normalized = path_mod.normalizeChecked(gpa, raw, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    errdefer gpa.free(normalized);
+    try targets.append(gpa, .{ .path = normalized, .follow_final_link = follow_final_link });
+}
+
 /// 归一化一条**只用于上报**的路径。归一化失败 → 跳过该条:一条连路径都解析不出来的目标,
 /// 报出去只会让消费者看到垃圾。
 fn normalizeForReport(arena: std.mem.Allocator, ctx: *const ToolContext, raw: []const u8) ?[]const u8 {
@@ -629,11 +669,11 @@ fn normalizeForReport(arena: std.mem.Allocator, ctx: *const ToolContext, raw: []
 /// 落一个计划(写/删/移),并把本文件的 gitDiff 算进 plan(供上报与结果 JSON 共用)。
 fn applyOnePlan(ctx: *const ToolContext, pl: *PlannedWrite) !void {
     switch (pl.kind) {
-        .delete => try deleteFile(ctx, pl.target_binding, pl.path),
+        .delete => try deleteFile(ctx, pl.path),
         .add, .update, .move => {
-            try writeFileMkParents(ctx, pl.target_binding, pl.new_content, pl.path);
+            try writeFileMkParents(ctx, pl.new_content, pl.path);
             // Move = 写新 + 删旧。删旧失败**不吞**——否则源和目标同时存在(内容重复)却报成功。
-            if (pl.kind == .move) if (pl.move_from) |from| try deleteFile(ctx, pl.source_binding, from);
+            if (pl.kind == .move) if (pl.move_from) |from| try deleteFile(ctx, from);
             // 刷新 read_state(避免紧接着 Edit 报 stale)。
             if (ctx.read_state) |rs| {
                 if (read_state.statPath(pl.path) catch null) |st| {
@@ -716,10 +756,8 @@ fn readFileArena(arena: std.mem.Allocator, abs: []const u8) ![]u8 {
     return common.readAllFromFd(fd, arena);
 }
 
-fn writeFileMkParents(ctx: *const ToolContext, binding: WriteBinding, content: []const u8, abs: []const u8) !void {
-    var bound = ctx.*;
-    bound.write_binding = binding;
-    const fd = filesystem.openForWrite(&bound, "Write", abs, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, true) catch |err| switch (err) {
+fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const u8) !void {
+    const fd = filesystem.openForWrite(ctx, "Write", abs, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, true) catch |err| switch (err) {
         error.PermissionDenied => return err,
         else => return error.WriteError,
     };
@@ -740,10 +778,8 @@ fn writeFileMkParents(ctx: *const ToolContext, binding: WriteBinding, content: [
 
 /// 删除文件走 `pfs.unlinkPath`(Windows DeleteFileW):窄字符 `unlink` 按 ANSI 代码页解码路径,删掉
 /// 的可能是中文路径的乱码对偶而不是 patch 指名的文件(#121)。
-fn deleteFile(ctx: *const ToolContext, binding: WriteBinding, abs: []const u8) !void {
-    var bound = ctx.*;
-    bound.write_binding = binding;
-    filesystem.deleteBound(&bound, abs) catch |err| switch (err) {
+fn deleteFile(ctx: *const ToolContext, abs: []const u8) !void {
+    filesystem.deleteBound(ctx, abs) catch |err| switch (err) {
         error.PermissionDenied => return err,
         else => return error.WriteError,
     };

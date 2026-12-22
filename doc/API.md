@@ -2241,16 +2241,22 @@ rule matches as the host opens files: ASCII case-insensitively with both
 separators on Windows, and byte for byte with `/` only elsewhere, where a
 differently spelled path asks instead.
 
-Write, Edit, NotebookEdit and ApplyPatch write only the file that was checked.
-The physical path of the target is worked out when the call is checked, before
-and after the decision, and again when the file is opened, before and after
-any missing parent directories are created on that physical path; when the
-two differ the call is denied or the write refused, and nothing is written.
-The file is then opened so that no link can appear on the way (`O_NOFOLLOW_ANY`
-on macOS, a per-directory `openat` walk with `O_NOFOLLOW` on Linux, and on
+Write, Edit, NotebookEdit and ApplyPatch write only the files that were
+checked. When the call is admitted, the physical path of every target is
+worked out (for ApplyPatch every file the patch adds, updates or deletes, and
+both ends of a move), and the permission check reads those physical paths. When
+the file is opened or deleted, the path is worked out again, before and after
+any missing parent directories are created; when it resolves differently the
+call is denied or the write refused before any content is written. The file
+is then opened so that no link can appear on the way (`O_NOFOLLOW_ANY` on
+macOS, a per-directory `openat` walk with `O_NOFOLLOW` on Linux, and on
 Windows an open that refuses reparse points, compares the handle's final path
-and truncates only after that check). A link that already points inside the
-workspace keeps receiving the write at its target.
+and truncates only after that check; a refused open there can leave an empty
+new file behind). A link that already points inside the workspace keeps
+receiving the write at its target. On Windows the physical path comes from the
+drive path, or, on a volume that reports none, from the volume GUID path and
+then the device path; only when none can be read is the write refused, and the
+error names the path.
 
 AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
 and `disableAutoMode` do not apply to them; the host decides which modes it offers.

@@ -1662,10 +1662,14 @@ const ToolAdmission = struct {
         };
         var write_binding = try write_target.bindWriteTarget(&bind_ctx, canonical_name, eff_input, allocator);
         var binding_moved = false;
+        const rule_spec = @import("metacodes-guard").permission.rule_spec;
+        const saved_bound_paths = rule_spec.bound_paths;
+        rule_spec.bound_paths = write_binding.boundPaths();
         var perm_result: permission_mod.PermissionResult = if (not_offered)
             .deny
         else
             permission_mod.checkPermissionClassified(&pc_nohooks, canonical_name, eff_input, classified);
+        rule_spec.bound_paths = saved_bound_paths;
         if (write_binding != .none) {
             var rebound = write_target.bindWriteTarget(&bind_ctx, canonical_name, eff_input, allocator) catch |err| {
                 write_binding.deinit(allocator);
@@ -10943,4 +10947,53 @@ test "a write admitted through a link that points inside the workspace still lan
     try std.testing.expect(!slots[0].is_error);
     var real_buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("new", try tmp.dir.readFile(io, "ws/real.txt", &real_buf));
+}
+
+test "an ApplyPatch admitted for workspace paths is refused when a directory on those paths becomes a link before it runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/a");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/a/victim.txt", .data = "workspace copy\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/victim.txt", .data = "keep\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+
+    var pc = permission_mod.createContext(.bypass_permissions, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+    const patches = [_][]const u8{
+        "*** Begin Patch\n*** Add File: a/tool\n+planted\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: a/victim.txt\n*** End Patch\n",
+    };
+    var slots: [patches.len]tool_exec_mod.Slot = undefined;
+    var admitted: usize = 0;
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    for (patches, 0..) |patch, i| {
+        const input = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+        defer a.free(input);
+        slots[i] = try admission.admit(.{ .id = "p", .name = "ApplyPatch", .input = input }, a);
+        admitted += 1;
+        try std.testing.expect(slots[i].decision == .run);
+    }
+
+    try tmp.dir.deleteTree(io, "ws/a");
+    try tmp.dir.symLink(io, outside, "ws/a", .{ .is_directory = true });
+    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
+    for (slots[0..admitted]) |*slot| {
+        try tool_exec_mod.executeSlots(slot[0..1], &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+        try std.testing.expect(slot.is_error);
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/tool", .{}));
+    var keep_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("keep\n", try tmp.dir.readFile(io, "outside/victim.txt", &keep_buf));
 }

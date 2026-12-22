@@ -535,8 +535,31 @@ pub fn physicalPath(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}
     };
 }
 
+pub const BoundPath = struct {
+    path: []const u8,
+    follow_final_link: bool,
+    physical: ?[]const u8,
+};
+
+pub threadlocal var bound_paths: []const BoundPath = &.{};
+
+fn boundTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?PhysicalPath {
+    var want_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const want = normalizeLexical(&want_buf, path) orelse return null;
+    for (bound_paths) |bound| {
+        if (!bound.follow_final_link) continue;
+        var have_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const have = normalizeLexical(&have_buf, bound.path) orelse continue;
+        if (!std.mem.eql(u8, have, want)) continue;
+        const physical = bound.physical orelse return .unresolved;
+        return .{ .resolved = try gpa.dupe(u8, physical) };
+    }
+    return null;
+}
+
 pub fn physicalTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!PhysicalPath {
     if (path.len == 0 or path.len > std.fs.max_path_bytes) return .unresolved;
+    if (bound_paths.len > 0) if (try boundTarget(gpa, path)) |bound| return bound;
     const scratch = try gpa.alloc(u8, 2 * (std.fs.max_path_bytes + 1));
     defer gpa.free(scratch);
     const query = scratch[0 .. std.fs.max_path_bytes + 1];
@@ -1713,6 +1736,29 @@ fn expectRule1558(expected: bool, rule: []const u8, mctx: *const MatchContext, t
         std.debug.print("rule={s} mode={s} tool={s} args={s}\n", .{ rule, @tagName(mode), tool, args });
         return err;
     };
+}
+
+test "a bound path stands in for its own physical target and for no other path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const target = try std.fs.path.join(testing.allocator, &.{ root, "a.txt" });
+    defer testing.allocator.free(target);
+    const other = try std.fs.path.join(testing.allocator, &.{ root, "b.txt" });
+    defer testing.allocator.free(other);
+    const bound = [_]BoundPath{
+        .{ .path = target, .follow_final_link = true, .physical = "/bound/elsewhere/a.txt" },
+        .{ .path = other, .follow_final_link = false, .physical = "/bound/elsewhere/b.txt" },
+    };
+    bound_paths = &bound;
+    defer bound_paths = &.{};
+    const hit = try physicalTarget(testing.allocator, target);
+    defer if (hit == .resolved) testing.allocator.free(hit.resolved);
+    try testing.expectEqualStrings("/bound/elsewhere/a.txt", hit.resolved);
+    const miss = try physicalTarget(testing.allocator, other);
+    defer if (miss == .resolved) testing.allocator.free(miss.resolved);
+    try testing.expect(std.mem.indexOf(u8, miss.resolved, "bound") == null);
 }
 
 test "a resolved prefix and the rest of the path join with one separator, whatever root the prefix resolves to" {
