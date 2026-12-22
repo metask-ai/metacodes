@@ -1408,3 +1408,116 @@ fn a_bare_resume_without_a_terminal_in_an_empty_directory_fails_without_an_id() 
     assert!(!has_session_id(&stderr), "{stderr}");
     assert!(provider.bodies().is_empty());
 }
+
+fn metask_spawn(provider: &MockProvider, state: &std::path::Path) -> Spawn<'static> {
+    let mut spec = kernel_spawn(provider, state, None);
+    let at = |spec: &Spawn<'static>, flag: &str| {
+        spec.args
+            .iter()
+            .position(|a| a == flag)
+            .expect("flag in kernel_spawn")
+            + 1
+    };
+    let provider_at = at(&spec, "--provider");
+    spec.args[provider_at] = "metask".to_string();
+    let model_at = at(&spec, "--model");
+    spec.args[model_at] = "claude-sonnet-4-6".to_string();
+    spec
+}
+
+fn is_title_request(body: &serde_json::Value) -> bool {
+    body["tools"].as_array().is_none_or(|t| t.is_empty()) && body["max_tokens"].as_u64() == Some(64)
+}
+
+fn first_turn_then_second(
+    s: &mut Session,
+    provider: &MockProvider,
+    first_reply: &str,
+    second_reply: &str,
+) {
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(s, "please investigate the build failure in CI");
+    s.wait_for("first reply", |s| {
+        screen_has(s, &format!("⏺ {first_reply}"))
+    });
+    s.wait_for("first turn ended", |s| s.status().contains("input"));
+    let _ = provider;
+    type_line(s, "and the second step");
+    s.wait_for("second reply", |s| {
+        screen_has(s, &format!("⏺ {second_reply}"))
+    });
+    s.wait_for("second turn ended", |s| s.status().contains("input"));
+}
+
+#[test]
+fn a_new_interactive_session_asks_once_for_an_auto_title_and_the_window_title_shows_it() {
+    let state = tempfile::tempdir().expect("state");
+    let provider = MockProvider::start(vec![
+        Step::Text("first reply".into()),
+        Step::Text("排查构建失败".into()),
+        Step::Text("second reply".into()),
+    ]);
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut s = Session::start(metask_spawn(&provider, state.path()), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "please investigate the build failure in CI");
+    s.wait_for("first reply", |s| screen_has(s, "⏺ first reply"));
+    s.wait_for("first turn ended", |s| s.status().contains("input"));
+    s.wait_for("auto title in the window title", |s| {
+        s.count(b"\x1b]0;\xe6\x8e\x92\xe6\x9f\xa5\xe6\x9e\x84\xe5\xbb\xba\xe5\xa4\xb1\xe8\xb4\xa5 \xc2\xb7 metacodes\x07") == 1
+    });
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2, "{}", s.dump());
+    assert!(!is_title_request(&bodies[0]), "{}", bodies[0]);
+    assert!(is_title_request(&bodies[1]), "{}", bodies[1]);
+
+    type_line(&mut s, "and the second step");
+    s.wait_for("second reply", |s| screen_has(s, "⏺ second reply"));
+    s.wait_for("second turn ended", |s| s.status().contains("input"));
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 3, "{}", s.dump());
+    assert!(!is_title_request(&bodies[2]), "{}", bodies[2]);
+    quit(&mut s);
+}
+
+#[test]
+fn auto_title_false_in_config_json_keeps_the_session_to_its_own_requests() {
+    let state = tempfile::tempdir().expect("state");
+    std::fs::write(state.path().join("config.json"), "{\"auto_title\":false}\n")
+        .expect("config.json");
+    let provider = MockProvider::start(vec![
+        Step::Text("first reply".into()),
+        Step::Text("second reply".into()),
+    ]);
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut s = Session::start(metask_spawn(&provider, state.path()), dir);
+    first_turn_then_second(&mut s, &provider, "first reply", "second reply");
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2, "{}", s.dump());
+    assert!(bodies.iter().all(|b| !is_title_request(b)), "{bodies:#?}");
+    let texts = kernel_support::user_texts(&bodies[1]);
+    assert!(
+        texts.iter().any(|t| t == "and the second step"),
+        "{texts:#?}"
+    );
+    quit(&mut s);
+}
+
+#[test]
+fn metacodes_auto_title_0_keeps_the_session_to_its_own_requests() {
+    let state = tempfile::tempdir().expect("state");
+    let provider = MockProvider::start(vec![
+        Step::Text("first reply".into()),
+        Step::Text("second reply".into()),
+    ]);
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut spec = metask_spawn(&provider, state.path());
+    spec.env
+        .push(("METACODES_AUTO_TITLE".to_string(), "0".to_string()));
+    let mut s = Session::start(spec, dir);
+    first_turn_then_second(&mut s, &provider, "first reply", "second reply");
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2, "{}", s.dump());
+    assert!(bodies.iter().all(|b| !is_title_request(b)), "{bodies:#?}");
+    quit(&mut s);
+}

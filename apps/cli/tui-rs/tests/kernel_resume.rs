@@ -1080,3 +1080,41 @@ fn renaming_the_active_session_while_its_run_is_going_answers_busy() {
             .expect("rename after the run");
     });
 }
+
+#[test]
+fn a_session_that_does_not_persist_its_transcript_asks_for_no_auto_title() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![
+            Step::Text("first answer".into()),
+            Step::Text("second answer".into()),
+        ]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.persist_transcript = false;
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        kernel
+            .run_input("please investigate the build failure in CI")
+            .expect("run 1");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        kernel.poll_events().expect("poll_events");
+        kernel.run_input("and the second step").expect("run 2");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        kernel.poll_events().expect("poll_events");
+        let bodies = provider.bodies();
+        assert_eq!(bodies.len(), 2, "{bodies:#?}");
+        let texts = kernel_support::user_texts(&bodies[1]);
+        assert!(
+            texts.iter().any(|t| t == "and the second step"),
+            "{texts:#?}"
+        );
+        assert!(
+            !inbox.seen.iter().any(|m| matches!(
+                m,
+                KernelMsg::Event(metacodes_tui::kernel::CoreEvent::SessionTitleUpdated(_))
+            )),
+            "{:#?}",
+            inbox.seen
+        );
+    });
+}
