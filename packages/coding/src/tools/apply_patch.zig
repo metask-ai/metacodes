@@ -528,10 +528,13 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                     },
                 }
             }
-            const fp_args = try std.fmt.allocPrint(arena, "{{\"file_path\":\"{s}\"}}", .{pl.path});
-            if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) {
-                setDetail(ctx, allocator, "apply_patch denied: writing '{s}' is blocked by a permission deny rule.", .{pl.path});
-                return error.PermissionDenied;
+            for ([_]?[]const u8{ pl.move_from, pl.path }) |touched| {
+                const path = touched orelse continue;
+                const fp_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = path }, .{});
+                if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) {
+                    setDetail(ctx, allocator, "apply_patch denied: writing '{s}' is blocked by a permission deny rule.", .{path});
+                    return error.PermissionDenied;
+                }
             }
         }
     }
