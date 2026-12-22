@@ -1062,6 +1062,8 @@ pub fn mapStopReason(reason: []const u8) StopReason {
         .{ "stop_sequence", .stop_sequence },
         .{ "guardrail_intervened", .refusal },
         .{ "content_filtered", .content_filtered },
+        .{ "malformed_tool_use", .malformed_tool_call },
+        .{ "malformed_model_output", .malformed_output },
         .{ "model_context_window_exceeded", .context_window_exceeded },
     };
     for (table) |row| if (std.mem.eql(u8, reason, row[0])) return row[1];
@@ -1265,6 +1267,8 @@ test "Converse stop reasons map onto the neutral set" {
     try testing.expectEqual(StopReason.refusal, mapStopReason("guardrail_intervened"));
     try testing.expectEqual(StopReason.content_filtered, mapStopReason("content_filtered"));
     try testing.expectEqual(StopReason.context_window_exceeded, mapStopReason("model_context_window_exceeded"));
+    try testing.expectEqual(StopReason.malformed_tool_call, mapStopReason("malformed_tool_use"));
+    try testing.expectEqual(StopReason.malformed_output, mapStopReason("malformed_model_output"));
     try testing.expectEqual(StopReason.unknown, mapStopReason("something_new"));
 }
 

@@ -927,6 +927,7 @@ pub const StopReason = enum {
     context_window_exceeded,
     malformed_tool_call,
     cancelled,
+    malformed_output,
 
     pub fn fromStr(s: []const u8) StopReason {
         if (std.mem.eql(u8, s, "end_turn")) return .end_turn;
@@ -948,6 +949,7 @@ pub const StopReason = enum {
             .context_window_exceeded,
             .malformed_tool_call,
             .cancelled,
+            .malformed_output,
             => true,
             .unknown, .end_turn, .tool_use, .max_tokens, .stop_sequence => false,
         };

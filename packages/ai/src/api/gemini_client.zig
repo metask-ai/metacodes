@@ -841,11 +841,19 @@ fn mapGeminiFinish(fr: []const u8) StopReason {
         std.mem.eql(u8, fr, "PROHIBITED_CONTENT") or
         std.mem.eql(u8, fr, "SPII") or
         std.mem.eql(u8, fr, "IMAGE_SAFETY") or
+        std.mem.eql(u8, fr, "IMAGE_PROHIBITED_CONTENT") or
+        std.mem.eql(u8, fr, "IMAGE_RECITATION") or
+        std.mem.eql(u8, fr, "ESCALATION") or
+        std.mem.eql(u8, fr, "PUP_LIMITED_DISABLED") or
         std.mem.eql(u8, fr, "LANGUAGE")) return .content_filtered;
     if (std.mem.eql(u8, fr, "MALFORMED_FUNCTION_CALL") or
         std.mem.eql(u8, fr, "UNEXPECTED_TOOL_CALL") or
         std.mem.eql(u8, fr, "TOO_MANY_TOOL_CALLS")) return .malformed_tool_call;
-    if (std.mem.eql(u8, fr, "OTHER")) return .refusal;
+    if (std.mem.eql(u8, fr, "MALFORMED_RESPONSE")) return .malformed_output;
+    if (std.mem.eql(u8, fr, "OTHER") or
+        std.mem.eql(u8, fr, "IMAGE_OTHER") or
+        std.mem.eql(u8, fr, "NO_IMAGE") or
+        std.mem.eql(u8, fr, "MISSING_THOUGHT_SIGNATURE")) return .refusal;
     return .unknown;
 }
 
@@ -1872,6 +1880,14 @@ test "Gemini finishReason maps safety filters and malformed function calls to ab
         .{ .fr = "PROHIBITED_CONTENT", .expected = .content_filtered },
         .{ .fr = "MALFORMED_FUNCTION_CALL", .expected = .malformed_tool_call },
         .{ .fr = "UNEXPECTED_TOOL_CALL", .expected = .malformed_tool_call },
+        .{ .fr = "ESCALATION", .expected = .content_filtered },
+        .{ .fr = "PUP_LIMITED_DISABLED", .expected = .content_filtered },
+        .{ .fr = "IMAGE_PROHIBITED_CONTENT", .expected = .content_filtered },
+        .{ .fr = "IMAGE_RECITATION", .expected = .content_filtered },
+        .{ .fr = "MALFORMED_RESPONSE", .expected = .malformed_output },
+        .{ .fr = "MISSING_THOUGHT_SIGNATURE", .expected = .refusal },
+        .{ .fr = "IMAGE_OTHER", .expected = .refusal },
+        .{ .fr = "NO_IMAGE", .expected = .refusal },
     }) |case| {
         var capture: model_error.Capture = .{};
         const scope = model_error.Scope.enter(&capture);

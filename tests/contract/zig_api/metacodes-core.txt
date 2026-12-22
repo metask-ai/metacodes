@@ -8709,6 +8709,7 @@ metacodes-core.api_stream.StopReason.content_filtered
 metacodes-core.api_stream.StopReason.context_window_exceeded
 metacodes-core.api_stream.StopReason.malformed_tool_call
 metacodes-core.api_stream.StopReason.cancelled
+metacodes-core.api_stream.StopReason.malformed_output
 metacodes-core.api_stream.StopReason.fromStr: fn fromStr(s: []const u8) StopReason
 metacodes-core.api_stream.StopReason.isAbnormalTerminal: fn isAbnormalTerminal(self: StopReason) bool
 metacodes-core.api_stream.StreamEvent = metacodes-core.client.StreamEvent

@@ -984,13 +984,17 @@ const OpenAIStream = struct {
         if (finish_reason) |fr| {
             // 空串与 null 同义:部分兼容端在中间块里发 `"finish_reason":""`,它不是停止报告。
             if (fr.len > 0 and !std.mem.eql(u8, fr, "null")) {
+                if (interruptedAnswer(fr)) |failure| {
+                    self.done = true;
+                    return client_mod.reportServerError("openai", self.id, failure, self.credential);
+                }
                 var mapped = mapFinish(fr);
                 if (self.saw_refusal and mapped == .end_turn and !self.tc_active) mapped = .refusal;
                 self.last_stop = mapped;
                 self.stop_reported = true;
                 if (mapped.isAbnormalTerminal()) {
                     model_error.noteAbnormalStop(
-                        .unknown,
+                        if (mapped == .context_window_exceeded) .context_window else .unknown,
                         if (mapped == .refusal) "refusal" else fr,
                         self.refusal_buf.items,
                     );
@@ -1637,7 +1641,18 @@ fn mapFinish(fr: []const u8) StopReason {
     if (std.mem.eql(u8, fr, "tool_calls") or std.mem.eql(u8, fr, "function_call")) return .tool_use;
     if (std.mem.eql(u8, fr, "length")) return .max_tokens;
     if (std.mem.eql(u8, fr, "content_filter")) return .content_filtered;
-    return .unknown;
+    if (std.mem.eql(u8, fr, "model_length")) return .context_window_exceeded;
+    return StopReason.fromStr(fr);
+}
+
+fn interruptedAnswer(finish_reason: []const u8) ?[]const u8 {
+    const failures = [_]struct { []const u8, []const u8 }{
+        .{ "insufficient_system_resource", "{\"code\":\"insufficient_system_resource\",\"message\":\"The provider ran out of inference capacity and interrupted the answer.\"}" },
+        .{ "aborted", "{\"code\":\"aborted\",\"message\":\"The provider interrupted the answer before it finished.\"}" },
+        .{ "error", "{\"code\":\"error\",\"message\":\"The provider failed while it was generating the answer.\"}" },
+    };
+    for (failures) |failure| if (std.mem.eql(u8, finish_reason, failure[0])) return failure[1];
+    return null;
 }
 
 /// chat chunk 携带的 usage 对象(含两端花括号,借用 data);没有则 null。
@@ -4301,4 +4316,59 @@ test "reasoning_details: allocation failures across held escapes and the item ne
             if (!failing.has_induced_failure) break;
         }
     }
+}
+
+test "chat finish reasons outside the OpenAI set map to a known stop or a provider failure" {
+    const a = std.testing.allocator;
+    const half = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"Write\",\"arguments\":\"{\\\"file_path\\\":\\\"a\\\"\"}}]}}]}\n\n";
+    const tail = "\"}]}\n\ndata: [DONE]\n\n";
+    const finish = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"";
+
+    inline for (.{
+        .{ "insufficient_system_resource", error.ServiceUnavailable, model_error.Category.overloaded, model_error.Retry.retryable },
+        .{ "aborted", error.ApiError, model_error.Category.server_error, model_error.Retry.retryable },
+        .{ "error", error.ApiError, model_error.Category.unknown, model_error.Retry.unknown },
+    }) |case| {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        try std.testing.expectError(case[1], replaySse(a, "deepseek-reasoner", .chat_completions, half ++ finish ++ case[0] ++ tail));
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings(case[0], detail.view().code.?);
+        try std.testing.expectEqual(case[2], detail.category);
+        try std.testing.expectEqual(case[3], detail.retry);
+    }
+
+    inline for (.{
+        .{ "tool_use", StopReason.tool_use },
+        .{ "end_turn", StopReason.end_turn },
+        .{ "max_tokens", StopReason.max_tokens },
+        .{ "refusal", StopReason.refusal },
+        .{ "model_context_window_exceeded", StopReason.context_window_exceeded },
+        .{ "model_length", StopReason.context_window_exceeded },
+        .{ "future_finish_reason", StopReason.unknown },
+    }) |case| {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var got = try replaySse(a, "mistral-large-latest", .chat_completions, finish ++ case[0] ++ tail);
+        defer got.deinit(a);
+        try std.testing.expectEqual(case[1], got.stop);
+        try std.testing.expectEqual(case[1].isAbnormalTerminal(), capture.has_failure);
+        if (case[1] == .context_window_exceeded) try std.testing.expectEqual(model_error.Category.context_window, capture.failure.category);
+    }
+}
+
+fn replayInterruptedAnswer(a: std.mem.Allocator) !void {
+    var got = replaySse(a, "deepseek-reasoner", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\",\"content\":\"text\"},\"finish_reason\":\"aborted\"}]}\n\n") catch |err| {
+        if (err == error.ApiError) return;
+        return err;
+    };
+    got.deinit(a);
+    return error.TestUnexpectedResult;
+}
+
+test "an interrupted chat answer releases everything it queued when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, replayInterruptedAnswer, .{});
 }

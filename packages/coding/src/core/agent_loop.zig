@@ -95,6 +95,8 @@ pub const MAX_ENVIRONMENT_FAULTS: u32 = 3;
 /// manual /retry finished the same request in 18.7 s.
 pub const STREAM_RETRIES_PER_REQUEST: u8 = 1;
 
+const MALFORMED_UNEXPLAINED_STOP = "The provider ended the answer with a stop reason this version does not recognize while a tool call's arguments were not valid JSON, so no tool was run.";
+
 pub const CONTINUE_AFTER_TRUNCATION = @import("metacodes-base").transcript_continuation;
 pub const RESPOND_AFTER_SILENT_TRUNCATION = "Your previous response reached the output token limit before producing any visible output. Stop deliberating: give a brief response or make a tool call right away.";
 pub const RESTART_AFTER_STREAM_CUT = "Your previous response was cut off mid-stream and none of it was kept. Answer again from the start and get to the point: reason briefly, then give the response or make a tool call.";
@@ -3775,6 +3777,7 @@ const TurnDriver = struct {
             if (opts.response_observer) |observer| observer.begin(candidate);
             candidate_open = opts.response_observer != null;
             var candidate_rejected = false;
+            var tool_arguments_malformed = false;
             var aborted_during_stream = false;
             var stream_error = false;
             // Which error ended the stream (null = none, or a context-window frame).
@@ -3885,6 +3888,7 @@ const TurnDriver = struct {
                         // tu.input_json 是 owned(stream 转移),修复则 free 旧、换 owned repaired。
                         const arrived_whole = message_repair_mod.isValidJson(tu.input_json);
                         if (!arrived_whole) {
+                            tool_arguments_malformed = true;
                             if (message_repair_mod.repairToolArgs(allocator, tu.input_json)) |repaired| {
                                 log.warnId("agent", rid, "tool input repaired name={s}: {s} → {s}", .{ tu.name, tu.input_json, repaired });
                                 allocator.free(tu.input_json);
@@ -4276,6 +4280,8 @@ const TurnDriver = struct {
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
             }
 
+            const malformed_unexplained_stop = turn_stop_reason == .unknown and tool_arguments_malformed;
+            if (malformed_unexplained_stop) turn_stop_reason = .malformed_tool_call;
             if (turn_stop_reason.isAbnormalTerminal()) {
                 settleCandidate(
                     opts.response_observer,
@@ -4293,7 +4299,7 @@ const TurnDriver = struct {
                 model_error.ensureAbnormalStop(
                     if (turn_stop_reason == .context_window_exceeded) .context_window else .unknown,
                     if (turn_stop_reason == .context_window_exceeded) "model_context_window_exceeded" else @tagName(turn_stop_reason),
-                    "",
+                    if (malformed_unexplained_stop) MALFORMED_UNEXPLAINED_STOP else "",
                 );
                 log.warnId("agent", rid, "provider stopped abnormally with {s} at turn {d} ({d} partial bytes)", .{ @tagName(turn_stop_reason), turns + 1, assistant_text.items.len });
                 backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
@@ -10946,4 +10952,195 @@ test "a call whose arguments arrived cut is not prefetched before the stream say
         try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
         try std.testing.expectEqual(whole, reads.get(path) != null);
     }
+}
+
+const ScriptedStopFake = struct {
+    const Ev = union(enum) { text: []const u8, thinking: []const u8, reasoning: []const u8, tool: struct { id: []const u8, name: []const u8, input: []const u8 }, usage: u64 };
+    allocator: std.mem.Allocator,
+    script: []const Ev,
+    stop_reason: api_stream.StopReason,
+    sends: u32 = 0,
+    step: usize = 0,
+    leaked_fragment: bool = false,
+    rid: log.RequestId = undefined,
+    fn state(ctx: *anyopaque) *@This() {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+        const self = state(ctx);
+        if (self.step >= self.script.len) {
+            return null;
+        }
+        defer self.step += 1;
+        const a = self.allocator;
+        return switch (self.script[self.step]) {
+            .text => |t| .{ .text = try a.dupe(u8, t) },
+            .thinking => |t| .{ .thinking = try a.dupe(u8, t) },
+            .reasoning => |t| .{ .reasoning_item = try a.dupe(u8, t) },
+            .usage => |n| .{ .usage = .{ .input_tokens = n, .output_tokens = 5 } },
+            .tool => |t| blk: {
+                const id = try a.dupe(u8, t.id);
+                errdefer a.free(id);
+                const name = try a.dupe(u8, t.name);
+                errdefer a.free(name);
+                break :blk .{ .tool_use_start = .{ .id = id, .name = name, .input_json = try a.dupe(u8, t.input) } };
+            },
+        };
+    }
+    fn streamDeinit(_: *anyopaque) void {}
+    fn stop(ctx: *anyopaque) api_stream.StopReason {
+        return state(ctx).stop_reason;
+    }
+    fn requestId(ctx: *anyopaque) log.RequestId {
+        return state(ctx).rid;
+    }
+    fn sendStreamRetry(ctx: *anyopaque, messages: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+        const self = state(ctx);
+        self.sends += 1;
+        self.step = 0;
+        for (messages) |m| {
+            if (m.role == .assistant) self.leaked_fragment = true;
+            for (m.content) |c| if (c == .text and std.mem.indexOf(u8, c.text, "FRAGMENT") != null) {
+                self.leaked_fragment = true;
+            };
+        }
+        self.rid = log.genRequestId();
+        return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+    }
+    fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+        return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+    }
+    fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+        return error.UnexpectedTestCall;
+    }
+    fn model(_: *anyopaque) []const u8 {
+        return "scripted-stop-fake";
+    }
+    fn maxTokens(_: *anyopaque) u32 {
+        return 16_384;
+    }
+    fn maxInputTokens(_: *anyopaque) u32 {
+        return 200_000;
+    }
+    fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+        return null;
+    }
+    fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+        return false;
+    }
+    fn endpointId(_: *anyopaque) []const u8 {
+        return "https://scripted.stop";
+    }
+    fn provider(self: *@This()) provider_mod.Provider {
+        return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = maxTokens, .maxInputTokensFn = maxInputTokens, .reasoningEffortFn = reasoningEffort, .supportsFn = supports, .endpointIdFn = endpointId };
+    }
+};
+
+const ScriptedStopRun = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    root_len: usize = 0,
+    conversation: Conversation,
+    read_state: ReadState,
+    segments: CandidateSegments,
+    detail: ?model_error.Detail = null,
+    sends: u32 = 0,
+
+    fn init(self: *ScriptedStopRun) !void {
+        const a = std.testing.allocator;
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .conversation = Conversation.init(a), .read_state = ReadState.init(a), .segments = .{ .allocator = a } };
+        errdefer self.deinit();
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in.txt", .data = "hello\n" });
+        self.root_len = try self.tmp.dir.realPathFile(std.testing.io, ".", &self.root_buf);
+        try self.conversation.appendText(.user, "write it");
+    }
+
+    fn deinit(self: *ScriptedStopRun) void {
+        self.segments.deinit();
+        self.read_state.deinit();
+        self.conversation.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn input(self: *ScriptedStopRun, arena: std.mem.Allocator, comptime format: []const u8) ![]const u8 {
+        const escaped = try std.json.Stringify.valueAlloc(arena, self.root_buf[0..self.root_len], .{});
+        return std.fmt.allocPrint(arena, format, .{escaped[1 .. escaped.len - 1]});
+    }
+
+    fn go(self: *ScriptedStopRun, stop_reason: api_stream.StopReason, script: []const ScriptedStopFake.Ev) !RunResult {
+        const a = std.testing.allocator;
+        var fake = ScriptedStopFake{ .allocator = a, .script = script, .stop_reason = stop_reason };
+        const backend = UiBackend{ .ctx = @ptrCast(&self.segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const perm = permission_mod.createContext(.bypass_permissions, a);
+        defer self.sends = fake.sends;
+        return run(&self.conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .read_state = &self.read_state, .model_error_out = &self.detail }, &backend, a);
+    }
+
+    fn wrote(self: *ScriptedStopRun) bool {
+        self.tmp.dir.access(std.testing.io, "out.txt", .{}) catch return false;
+        return true;
+    }
+
+    fn didRead(self: *ScriptedStopRun, arena: std.mem.Allocator) !bool {
+        const path = try std.fs.path.join(arena, &.{ self.root_buf[0..self.root_len], "in.txt" });
+        return self.read_state.get(path) != null;
+    }
+};
+
+const MALFORMED_WRITE = "{{\"file_path\":\"{s}/out.txt\",\"content\":\"half\"";
+const MALFORMED_READ = "{{\"file_path\":\"{s}/in.txt\"";
+
+test "an unrecognized stop reason with malformed tool arguments runs nothing and commits nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const result = try fixture.go(.unknown, &.{
+        .{ .text = "Writing it now." },
+        .{ .tool = .{ .id = "call_r", .name = "Read", .input = try fixture.input(arena, MALFORMED_READ) } },
+        .{ .tool = .{ .id = "call_w", .name = "Write", .input = try fixture.input(arena, MALFORMED_WRITE) } },
+    });
+    try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+    try std.testing.expect(!fixture.wrote());
+    try std.testing.expect(!try fixture.didRead(arena));
+    try std.testing.expectEqual(@as(u32, 1), fixture.sends);
+    try std.testing.expectEqual(@as(usize, 1), fixture.conversation.len());
+    try std.testing.expectEqualSlices(output_semantics.Disposition, &.{.partial}, fixture.segments.dispositions.items);
+    try std.testing.expectEqualStrings("malformed_tool_call", fixture.detail.?.view().code.?);
+    try std.testing.expectEqualStrings(MALFORMED_UNEXPLAINED_STOP, fixture.detail.?.view().message);
+}
+
+test "malformed tool arguments are still repaired and run when the provider said how it stopped" {
+    for ([_]api_stream.StopReason{ .tool_use, .end_turn }) |stop_reason| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const result = try fixture.go(stop_reason, &.{
+            .{ .tool = .{ .id = "call_r", .name = "Read", .input = try fixture.input(arena, MALFORMED_READ) } },
+            .{ .tool = .{ .id = "call_w", .name = "Write", .input = try fixture.input(arena, MALFORMED_WRITE) } },
+        });
+        try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+        try std.testing.expect(fixture.wrote());
+        try std.testing.expect(try fixture.didRead(arena));
+        try std.testing.expectEqual(@as(usize, 3), fixture.conversation.len());
+    }
+}
+
+test "an unrecognized stop reason with valid tool arguments still runs the call" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const result = try fixture.go(.unknown, &.{
+        .{ .tool = .{ .id = "call_w", .name = "Write", .input = try fixture.input(arena, MALFORMED_WRITE ++ "}}") } },
+    });
+    try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+    try std.testing.expect(fixture.wrote());
 }
