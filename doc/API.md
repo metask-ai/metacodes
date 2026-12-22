@@ -1273,8 +1273,25 @@ clears the screen after confirmation and does the same, then shows the command
 and what it restored. In `metacodes-tui`, `/resume` opens a picker of the
 directory's saved sessions, newest first, showing each session's
 `display_label`, age, source, and message count without session IDs or numeric
-indices. Without a full-screen terminal (piped input or `TERM=dumb`), `/resume`
-lists saved sessions without IDs or numeric indices. When an interactive
+indices. Typing filters the list (the engine does the matching), `Tab` and
+`Shift+Tab` cycle the source tab (`All`, the default, then `metacodes` and
+`metawork`), `Ctrl+S` sorts by creation instead of last update and back,
+`Ctrl+U` and `Ctrl+W` clear the filter or its last word, `Esc` clears the
+filter and closes the picker when it is empty, and `Enter` resumes the
+highlighted session; a filter with a single match still waits for `Enter`.
+`Ctrl+R` renames the highlighted session in place: the new name is checked as
+it is typed (at most 256 bytes, no control characters), renaming the open
+session while a reply or compact runs says `Cannot rename active session while
+a run or compact is in progress.`, and a session open in another process or
+written in a newer transcript format gets its own one-line hint. A session in a
+newer format is marked `[v<N> read-only]` and `Enter` only says to upgrade.
+`metacodes-tui --resume` without a title opens the same picker at startup on
+the most recent session. The terminal tab title follows the open session as
+`<title> · metacodes` (`✳ ` while a reply runs, `● ` while it waits for you): it
+shows the generated title a few seconds after the first reply of a new session
+and the new name right after a rename. Without a full-screen terminal (piped
+input or `TERM=dumb`), `/resume` lists saved sessions without IDs or numeric
+indices. When an interactive
 session whose transcript is on disk exits (`/exit`, Ctrl+C or Ctrl+D twice,
 EOF), the CLI prints, dim, `Resume this session with:` and
 `metacodes --resume '<display_label>'` (with `--state-dir <dir>` and/or
