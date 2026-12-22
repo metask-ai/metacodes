@@ -53,6 +53,7 @@ pub const result_projection = @import("metacodes-coding").core.result_projection
 pub const run_input = @import("metacodes-coding").core.run_input;
 pub const sandbox_config = @import("metacodes-guard").sandbox.config;
 pub const sandbox_exec = @import("metacodes-guard").sandbox.exec;
+pub const file_config = @import("metacodes-coding").core.file_config;
 pub const session_autotitle = @import("metacodes-coding").core.session_autotitle;
 pub const session_autotitle_runner = @import("metacodes-session").core.session_autotitle_runner;
 pub const session_id = @import("metacodes-kernel").session_id;

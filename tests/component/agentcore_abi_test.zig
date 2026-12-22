@@ -38274,14 +38274,68 @@ test "L2 rev 37 SessionCreateConfigV1.auto_title_code validation, active session
     try std.testing.expectEqualStrings("guess", cleared.get("title_source").?.string);
 }
 
+const SavedAbiEnv = struct {
+    name: []const u8,
+    previous: ?[]u8,
+
+    fn save(allocator: std.mem.Allocator, name: []const u8) !SavedAbiEnv {
+        var buf: [256]u8 = undefined;
+        const prev: ?[]u8 = switch (@import("platform").paths.envRaw(name, &buf)) {
+            .value => |v| try allocator.dupe(u8, v),
+            .empty => try allocator.dupe(u8, ""),
+            .unset, .too_long => null,
+        };
+        return .{ .name = name, .previous = prev };
+    }
+
+    fn restore(self: SavedAbiEnv, allocator: std.mem.Allocator) void {
+        defer if (self.previous) |p| allocator.free(p);
+        @import("platform").paths.setEnvUtf8(self.name, self.previous) catch {};
+    }
+};
+
+fn configureMetaskLoopbackRoute(
+    fixture: *AuthFixture,
+    session: ?*wire.SessionHandle,
+    url: []const u8,
+    model: []const u8,
+) !void {
+    const arena = fixture.arena();
+    const url_json = try quoted(fixture, url);
+    const model_json = try quoted(fixture, model);
+    const req = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider_kind_code\":{d},\"base_url\":{s},\"api_key\":\"test-key\",\"model\":{s},\"dialect\":{{\"route\":\"metask\"}}}}",
+        .{ wire.PROVIDER_ANTHROPIC, url_json, model_json },
+    );
+    _ = try expectProviderOk(fixture, try sessionJson(fixture, fixture.api.sessionControl().setRoute(), session.?, req));
+}
+
+fn readFileBytesForTest(allocator: std.mem.Allocator, path: [:0]const u8) ![]u8 {
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (fd < 0) return error.FileNotFound;
+    defer pfs.close(fd);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, &chunk);
+        if (n < 0) return error.ReadFailed;
+        if (n == 0) break;
+        try out.appendSlice(allocator, chunk[0..@intCast(n)]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 test "L2 rev 37 auto_title_code ON delivers auto session_title_updated via poll_events and OFF suppresses it" {
-    var tty_buf: [16]u8 = undefined;
-    const tty_skip = switch (@import("platform").paths.envRaw("TTY_SKIP_MODEL", &tty_buf)) {
-        .value => |v| std.mem.eql(u8, v, "1"),
-        else => false,
-    };
-    if (tty_skip) return;
     const a = std.testing.allocator;
+    const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");
+    defer saved_skip.restore(a);
+    const saved_auto = try SavedAbiEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try @import("platform").paths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -38358,6 +38412,7 @@ test "L2 rev 37 auto_title_code ON delivers auto session_title_updated via poll_
     defer fixture.api.bufferRelease()(&diag);
     try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_on, &callbacks, &session_on, &diag));
     defer destroyTranscriptSession(&fixture, &session_on);
+    try configureMetaskLoopbackRoute(&fixture, session_on, url_on, "claude-sonnet-4-6");
 
     try runTranscriptText(&fixture, session_on, 1, "please investigate the build failure in CI");
 
@@ -38381,6 +38436,32 @@ test "L2 rev 37 auto_title_code ON delivers auto session_title_updated via poll_
     try std.testing.expectEqualStrings("auto", stu_obj.get("title_source").?.string);
     try std.testing.expectEqual(@as(usize, 2), server_on.requestCount());
 
+    var server_default = try harness.MockServer.startCassette(&.{ FINAL_SSE, title_sse }, 0);
+    defer server_default.stop();
+    const url_default = try server_default.urlOwned(a);
+    defer a.free(url_default);
+    host_cfg.base_url = sdk.bytesView(url_default);
+
+    var default_collector = Collector{};
+    defer default_collector.deinit();
+    var default_callbacks = callbacks;
+    default_callbacks.ctx = &default_collector;
+
+    var create_default = create_on;
+    create_default.auto_title_code = wire.AUTO_TITLE_DEFAULT;
+    var session_default: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_default, &default_callbacks, &session_default, &diag));
+    defer destroyTranscriptSession(&fixture, &session_default);
+    try configureMetaskLoopbackRoute(&fixture, session_default, url_default, "claude-sonnet-4-6");
+    try runTranscriptText(&fixture, session_default, 1, "prompt with default auto title off");
+    {
+        var poll_diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&poll_diag);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(session_default.?, &poll_diag));
+    }
+    try std.testing.expectEqual(@as(usize, 1), server_default.requestCount());
+    try std.testing.expect(default_collector.title_json == null);
+
     var server_off = try harness.MockServer.startCassette(&.{ FINAL_SSE, title_sse }, 0);
     defer server_off.stop();
     const url_off = try server_off.urlOwned(a);
@@ -38392,6 +38473,541 @@ test "L2 rev 37 auto_title_code ON delivers auto session_title_updated via poll_
     var session_off: ?*wire.SessionHandle = null;
     try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_off, &callbacks, &session_off, &diag));
     defer destroyTranscriptSession(&fixture, &session_off);
+    try configureMetaskLoopbackRoute(&fixture, session_off, url_off, "claude-sonnet-4-6");
     try runTranscriptText(&fixture, session_off, 1, "second prompt with auto title disabled");
     try std.testing.expectEqual(@as(usize, 1), server_off.requestCount());
+}
+
+test "L2 rev 37 poll_events gates session_title_updated on CALLBACK_FLAG_EXTENDED_EVENTS" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const cwd = try transcriptWorkspace(&fixture);
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const Counter = struct {
+        seen: usize = 0,
+        fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const raw = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+            if (std.mem.indexOf(u8, raw, "\"session_title_updated\"") != null) self.seen += 1;
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    const rename_fn = fixture.api.sessionControl().renameSession().?;
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_OFF;
+
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+
+    var without_flag = Counter{};
+    var cb_off = std.mem.zeroes(wire.SessionCallbacksV1);
+    cb_off.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    cb_off.ctx = &without_flag;
+    cb_off.on_event = Counter.onEvent;
+    cb_off.flags = 0;
+
+    var s_off: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &cb_off, &s_off, &diag));
+    defer destroyTranscriptSession(&fixture, &s_off);
+    try runTranscriptText(&fixture, s_off, 1, "turn without extended flag");
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, s_off.?, "{\"custom_title\":\"Silent Rename\"}"));
+    var poll_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&poll_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(s_off.?, &poll_diag));
+    try std.testing.expectEqual(@as(usize, 0), without_flag.seen);
+
+    var with_flag = Counter{};
+    var cb_on = cb_off;
+    cb_on.ctx = &with_flag;
+    cb_on.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var s_on: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &cb_on, &s_on, &diag));
+    defer destroyTranscriptSession(&fixture, &s_on);
+    try runTranscriptText(&fixture, s_on, 1, "turn with extended flag");
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, s_on.?, "{\"custom_title\":\"Visible Rename\"}"));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(s_on.?, &poll_diag));
+    try std.testing.expectEqual(@as(usize, 1), with_flag.seen);
+}
+
+test "L2 rev 37 display_label matches across rename_session, session_title_updated, and default list_sessions with an archived same-title sibling" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+
+    const sid_archived = "000001a25100000000000201";
+    _ = try writeRawMetaAndTranscript(
+        arena,
+        fixture.settings.root,
+        cwd,
+        sid_archived,
+        "{\"format_version\":1,\"writer_product\":\"metacodes-agentcore\",\"creator_product\":\"metacodes-agentcore\",\"kernel_version\":\"0.23.0\",\"model\":\"m\",\"created_at_ms\":1767225600000,\"last_modified_ns\":200,\"message_count\":2,\"title_guess\":\"old\",\"auto_title\":\"\",\"custom_title\":\"Shared Title\",\"archived\":true,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"old\"}]}\n",
+    );
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const Collector = struct {
+        last_label: ?[]u8 = null,
+        fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const raw = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+            if (std.mem.indexOf(u8, raw, "\"session_title_updated\"") != null) {
+                var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return wire.EVENT_FATAL;
+                defer parsed.deinit();
+                const label = parsed.value.object.get("session_title_updated").?.object.get("display_label").?.string;
+                if (self.last_label) |old| a.free(old);
+                self.last_label = a.dupe(u8, label) catch return wire.EVENT_FATAL;
+            }
+            return wire.EVENT_CONTINUE;
+        }
+        fn deinit(self: *@This()) void {
+            if (self.last_label) |buf| a.free(buf);
+        }
+    };
+    var collector = Collector{};
+    defer collector.deinit();
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &collector;
+    callbacks.on_event = Collector.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_OFF;
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    try runTranscriptText(&fixture, session, 1, "active prompt");
+
+    const rename_fn = fixture.api.sessionControl().renameSession().?;
+    const active_renamed = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"Shared Title\"}"));
+    const active_id = try fixture.arena().dupe(u8, active_renamed.get("session_id").?.string);
+    try std.testing.expectEqualStrings("Shared Title", active_renamed.get("display_label").?.string);
+
+    var poll_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&poll_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(session.?, &poll_diag));
+    try std.testing.expect(collector.last_label != null);
+    try std.testing.expectEqualStrings("Shared Title", collector.last_label.?);
+
+    destroyTranscriptSession(&fixture, &session);
+
+    const t_api = fixture.api.transcript();
+    const list_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json});
+    const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_req));
+    const sessions = listed.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sessions.len);
+    try std.testing.expectEqualStrings(active_id, sessions[0].object.get("session_id").?.string);
+    try std.testing.expectEqualStrings("Shared Title", sessions[0].object.get("display_label").?.string);
+
+    const rename_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"Shared Title\"}}",
+        .{ cwd_json, active_id },
+    );
+    const inactive_renamed = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.renameSession(), rename_req));
+    try std.testing.expectEqualStrings("Shared Title", inactive_renamed.get("display_label").?.string);
+}
+
+fn expectFormatUnsupportedSession(
+    fixture: *AuthFixture,
+    answer: ProviderAnswer,
+    expected_session_id: []const u8,
+) !void {
+    try std.testing.expectEqual(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, answer.code);
+    try std.testing.expect(answer.diagnostic.len > 0);
+    const parsed = try std.json.parseFromSlice(std.json.Value, fixture.arena(), answer.json, .{});
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("unsupported_transcript_format", obj.get("error").?.string);
+    try std.testing.expectEqualStrings(expected_session_id, obj.get("session_id").?.string);
+    try std.testing.expectEqualStrings("2", obj.get("format_version").?.string);
+    try std.testing.expectEqualStrings("1", obj.get("max_supported_format_version").?.string);
+    try std.testing.expectEqualStrings("future-cli", obj.get("writer_product").?.string);
+    try std.testing.expectEqualStrings("9.9.9", obj.get("kernel_version").?.string);
+}
+
+test "L2 rev 37 rename_session, set_archived, and session_control->rename_session refuse format_version=2 without modifying disk" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+    const t_api = fixture.api.transcript();
+
+    const sid_v2 = "000001a25100000000000301";
+    const v2_meta =
+        "{\"format_version\":2,\"writer_product\":\"future-cli\",\"creator_product\":\"future-cli\",\"kernel_version\":\"9.9.9\",\"model\":\"m\",\"created_at_ms\":1767225600000,\"last_modified_ns\":200,\"message_count\":1,\"title_guess\":\"future\",\"auto_title\":\"\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const v2_dir = try writeRawMetaAndTranscript(
+        arena,
+        fixture.settings.root,
+        cwd,
+        sid_v2,
+        v2_meta,
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"future\"}]}\n",
+    );
+    const v2_meta_path = try std.fmt.allocPrintSentinel(arena, "{s}/meta.json", .{v2_dir}, 0);
+
+    const rename_v2_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"Blocked\"}}",
+        .{ cwd_json, sid_v2 },
+    );
+    try expectFormatUnsupportedSession(&fixture, try runtimeJson(&fixture, t_api.renameSession(), rename_v2_req), sid_v2);
+    const after_rename_bytes = try readFileBytesForTest(a, v2_meta_path);
+    defer a.free(after_rename_bytes);
+    try std.testing.expectEqualStrings(v2_meta, after_rename_bytes);
+
+    const arch_v2_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"cwd\":{s},\"session_id\":\"{s}\",\"archived\":true}}",
+        .{ cwd_json, sid_v2 },
+    );
+    try expectFormatUnsupportedSession(&fixture, try runtimeJson(&fixture, t_api.setArchived(), arch_v2_req), sid_v2);
+    const after_arch_bytes = try readFileBytesForTest(a, v2_meta_path);
+    defer a.free(after_arch_bytes);
+    try std.testing.expectEqualStrings(v2_meta, after_arch_bytes);
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const NoopCb = struct {
+        fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = NoopCb.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_OFF;
+
+    const active_id_str = "000001a25100000000000302";
+    create_cfg.new_session_id = sdk.bytesView(active_id_str);
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    try runTranscriptText(&fixture, session, 1, "active session before external v2 bump");
+    const active_sid = core.session_id.SessionId.fromSlice(active_id_str).?;
+    const active_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, cwd, active_sid);
+    const active_meta_path = try std.fmt.allocPrintSentinel(arena, "{s}/meta.json", .{active_dir}, 0);
+    {
+        const fd = pfs.open(active_meta_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, v2_meta));
+    }
+
+    const rename_fn = fixture.api.sessionControl().renameSession().?;
+    try expectFormatUnsupportedSession(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"Blocked Active\"}"), active_id_str);
+    const after_active_bytes = try readFileBytesForTest(a, active_meta_path);
+    defer a.free(after_active_bytes);
+    try std.testing.expectEqualStrings(v2_meta, after_active_bytes);
+}
+
+test "L2 rev 37 request_gate preflight skips auto-title check when disabled by config.json or METACODES_AUTO_TITLE=0" {
+    const a = std.testing.allocator;
+    const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");
+    defer saved_skip.restore(a);
+    const saved_auto = try SavedAbiEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try @import("platform").paths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    const title_sse =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Gated Title\"}}\n\n" ++
+        "event: content_block_stop\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n" ++
+        "event: message_stop\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    const GateCounter = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn retain(_: ?*anyopaque) callconv(.c) u32 {
+            return wire.STATUS_OK;
+        }
+        fn release(_: ?*anyopaque) callconv(.c) void {}
+        fn onRequest(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: ?*const wire.RequestBoundV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return 1;
+        }
+        fn descriptor(self: *@This()) wire.RunConstraintsV1 {
+            var d = std.mem.zeroes(wire.RunConstraintsV1);
+            d.struct_size = @sizeOf(wire.RunConstraintsV1);
+            d.ctx = self;
+            d.on_request = onRequest;
+            d.retain = retain;
+            d.release = release;
+            return d;
+        }
+    };
+
+    const Case = struct {
+        auto_title_code: u32,
+        config_json: []const u8,
+        env_auto: ?[]const u8,
+        expected_gate_calls: usize,
+        expected_requests: usize,
+    };
+    const cases = [_]Case{
+        .{ .auto_title_code = wire.AUTO_TITLE_DEFAULT, .config_json = "{\"auto_title\":true}\n", .env_auto = null, .expected_gate_calls = 1, .expected_requests = 1 },
+        .{ .auto_title_code = wire.AUTO_TITLE_ON, .config_json = "{\"auto_title\":false}\n", .env_auto = null, .expected_gate_calls = 1, .expected_requests = 1 },
+        .{ .auto_title_code = wire.AUTO_TITLE_ON, .config_json = "{\"auto_title\":true}\n", .env_auto = "0", .expected_gate_calls = 1, .expected_requests = 1 },
+        .{ .auto_title_code = wire.AUTO_TITLE_OFF, .config_json = "{\"auto_title\":true}\n", .env_auto = "1", .expected_gate_calls = 1, .expected_requests = 1 },
+        .{ .auto_title_code = wire.AUTO_TITLE_ON, .config_json = "{\"auto_title\":true}\n", .env_auto = null, .expected_gate_calls = 2, .expected_requests = 2 },
+    };
+
+    for (cases) |c| {
+        try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", c.env_auto);
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const cwd = try transcriptWorkspace(&fixture);
+        const cfg_path = try std.fmt.allocPrintSentinel(fixture.arena(), "{s}/config.json", .{fixture.settings.root}, 0);
+        {
+            const fd = pfs.open(cfg_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+            try std.testing.expect(fd >= 0);
+            defer pfs.close(fd);
+            try std.testing.expect(pfs.writeAll(fd, c.config_json));
+        }
+
+        var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, title_sse }, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+
+        var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+        host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+        host_cfg.api_key = sdk.bytesView("test-key");
+        host_cfg.base_url = sdk.bytesView(url);
+        host_cfg.workspace_root = sdk.bytesView(cwd);
+        host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+        const NoopCb = struct {
+            fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+                return wire.EVENT_CONTINUE;
+            }
+        };
+
+        var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+        callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+        callbacks.on_event = NoopCb.onEvent;
+        callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+        var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+        create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+        create_cfg.host = &host_cfg;
+        create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+        create_cfg.persist_transcript = 1;
+        create_cfg.auto_title_code = c.auto_title_code;
+
+        var session: ?*wire.SessionHandle = null;
+        var diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diag);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+        defer destroyTranscriptSession(&fixture, &session);
+        try configureMetaskLoopbackRoute(&fixture, session, url, "claude-sonnet-4-6");
+
+        var gate = GateCounter{};
+        const desc = gate.descriptor();
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_TEXT;
+        input.text = sdk.bytesView("check request gate preflight");
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 1;
+        options.time_context_code = wire.TIME_CONTEXT_OFF;
+        var result = std.mem.zeroes(wire.RunResultV1);
+        var run_diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&run_diag);
+        const run_fn = fixture.api.session().runInputConstrained().?;
+        try std.testing.expectEqual(wire.STATUS_OK, run_fn(session.?, 1, &input, &options, &desc, &result, &run_diag));
+
+        if (c.expected_requests == 2) {
+            const deadline = core.util_time.nowMs() + 5_000;
+            while (server.requestCount() < 2 and core.util_time.nowMs() < deadline) {
+                std.Thread.yield() catch {};
+            }
+        }
+        try std.testing.expectEqual(c.expected_gate_calls, gate.calls.load(.acquire));
+        try std.testing.expectEqual(c.expected_requests, server.requestCount());
+    }
+}
+
+test "L2 rev 37 checkpoint-restored session never triggers auto-title requests" {
+    const a = std.testing.allocator;
+    const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");
+    defer saved_skip.restore(a);
+    const saved_auto = try SavedAbiEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try @import("platform").paths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const cwd = try transcriptWorkspace(&fixture);
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const Counter = struct {
+        title_events: usize = 0,
+        fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const raw = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+            if (std.mem.indexOf(u8, raw, "\"session_title_updated\"") != null) self.title_events += 1;
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    var counter = Counter{};
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &counter;
+    callbacks.on_event = Counter.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_DEFAULT;
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+    try configureMetaskLoopbackRoute(&fixture, session, url, "claude-sonnet-4-6");
+    try runTranscriptText(&fixture, session, 1, "first turn before checkpoint");
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    var limits = publicCheckpointLimits();
+    var sink = checkpoint.sink();
+    var export_cfg = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    export_cfg.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    export_cfg.limits = &limits;
+    export_cfg.sink = &sink;
+    var export_res = std.mem.zeroes(wire.CheckpointExportResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().exportCheckpoint()(session.?, &export_cfg, &export_res, &diag));
+    destroyTranscriptSession(&fixture, &session);
+
+    var source = checkpoint.source();
+    var restore_cfg = std.mem.zeroes(wire.SessionRestoreConfigV1);
+    restore_cfg.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+    restore_cfg.host = &host_cfg;
+    restore_cfg.source = &source;
+    restore_cfg.limits = &limits;
+    var report = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&report);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().restore()(fixture.runtime, &restore_cfg, &callbacks, &session, &report, &diag));
+    try configureMetaskLoopbackRoute(&fixture, session, url, "claude-sonnet-4-6");
+    try runTranscriptText(&fixture, session, 2, "second turn after checkpoint restore");
+    {
+        var poll_diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&poll_diag);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(session.?, &poll_diag));
+    }
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), counter.title_events);
 }

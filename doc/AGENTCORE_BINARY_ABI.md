@@ -9,7 +9,7 @@ ABI v1 is an experimental in-process embedding contract for synchronous,
 stateful AgentSession execution. It does not expose or define a host product
 model.
 
-**Status: experimental.** Revision 36 is one exact hard-cut Agent Runtime wire
+**Status: experimental.** Revision 37 is one exact hard-cut Agent Runtime wire
 shape. It keeps the existing checkpoint/restore, durable budget, MCP
 Runtime/Session seams, Workspace Skill source/identity/policy binding,
 hash-pinned process-tool packages, Host/MCP byte-zero Tool Result streaming,
@@ -172,8 +172,10 @@ optional-capability negotiation, or compatibility shim:
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
   40, 72, 144, 40, 112, 40, 48, 80, 56, 40, 16, 80, 56, 32, and 48 bytes
   (with 88-byte Session and 184-byte Session Control negotiated extension tables);
-- the root plus child tables expose 96 functions: root `buffer_release` and
-  95 domain slots;
+- the root plus child tables expose 99 functions on the base `ABI_V1` profile
+  (root `buffer_release` and 98 domain slots) and 106 functions on the
+  negotiated `ABI_V1_EXTENSIONS` profile (root `buffer_release` and 105 domain
+  slots);
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -276,7 +278,7 @@ optional-capability negotiation, or compatibility shim:
   144. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
-Revision 36 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
+Revision 37 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
 table layout. Consumers update the header, SDK, manifest, and library
 atomically, validate the stable
 `struct_size`/`abi_version` prefix before reading later fields, then validate
@@ -285,13 +287,13 @@ per-Run callback validates and copies any retained `RunContext`
 fields during the callback, and Host registries bind/compare `session_id`
 atomically under their per-Session lock.
 
-Revision 36 deliberately exposes explicit process-package sources, their
+Revision 37 deliberately exposes explicit process-package sources, their
 namespaced `host_tool` contributions, and explicit Host stream-tool
 descriptors. It does not expose the generic
 data/static plugin grouping model or `metacodes.plugin-inventory/v1`; those
 remain available through the source-level Zig Runtime plus CLI/Web JSON Host
 interfaces. Projecting generic inventory into this binary table requires a
-later explicit ABI revision. A revision-36 consumer must not infer plugin
+later explicit ABI revision. A revision-37 consumer must not infer plugin
 identity from tool or Skill names, and every reserved field remains zero.
 
 ### Revision 37 table topology
@@ -970,11 +972,11 @@ unobserved, or unavailable executions do not emit write-class references.
 ## Contract
 
 `metask_agentcore_get_api` is the only discovery symbol. Argument 1 preserves
-the base Revision 36 tables, including the exact 72-byte Session table.
+the base Revision 37 tables, including the exact 72-byte Session table.
 Argument `METASK_AGENTCORE_ABI_V1_EXTENSIONS` (`0x00010001`) explicitly requests
-optional table tails. Both roots retain ABI version 1 and revision 36. A new SDK
+optional table tails. Both roots retain ABI version 1 and revision 37. A new SDK
 tries the extension profile first, then falls back to argument 1 if unavailable;
-a revision 36 Host using only the base profile can still discover argument 1.
+a revision 37 Host using only the base profile can still discover argument 1.
 ABI v1 exposes
 opaque Runtime, Session, and Skill-catalog handles, synchronous typed Runs,
 abort, built-in and synchronous Host tools, tagged CoreEvent JSON, and
@@ -1134,7 +1136,7 @@ version, pinned executable SHA-256, global tool name and validated reserialized
 input schema.
 The binding—not the display name alone—enters Permission provenance and
 checkpoint authority resolution. Process tools deliberately have no
-`allow_session`/`deny_session` candidate in revision 36, so a Host may answer
+`allow_session`/`deny_session` candidate in revision 37, so a Host may answer
 only the offered one-shot choices unless an independent native rule decides
 first. Changing executable/package/schema authority invalidates a restored
 binding instead of silently reauthorizing the new implementation.
@@ -2304,7 +2306,7 @@ or another Host running the same saved session, refuses only this Run:
 since when (`Another metacodes process (pid N) has been running a turn in this
 session since …`), no provider request made and the Session still usable; the
 next Run after that process finishes goes ahead;
-revision 36 does **not** expose in-place active-Run resume, automatic
+revision 37 does **not** expose in-place active-Run resume, automatic
 tool replay, or exactly-once external effects. It provides durable evidence
 and deterministic recovery classification for a later explicit recovery API,
 not authority to guess whether an external side effect occurred.
@@ -3004,7 +3006,7 @@ Tools to the current catalog's, and the permission section's grants restore
 only where their binding names that connection. MCP grants in checkpoints
 exported before #389 carry the earlier connection-free binding, so restore
 invalidates them.
-The outer AgentCore ABI Revision 36 remains the sole compatibility boundary.
+The outer AgentCore ABI Revision 37 remains the sole compatibility boundary.
 
 ### Model-visible MCP diagnostics
 
@@ -3200,7 +3202,7 @@ needed.
   (`disableBypassPermissionsMode`, `disableAutoMode`) would also return
   `INVALID_ARGUMENT`, diagnostic `PermissionModeDisabled`; a Session's
   settings are the Host-imported rules, which cannot disable a mode, so this
-  does not occur in revision 36. None of these changes anything.
+  does not occur in revision 37. None of these changes anything.
 - **Effective point.** The first permission decision after the call returns
   `OK`: the first Tool call of the next Run, or, during a Run, the next Tool
   call that Run decides. A Tool call already decided runs to completion under
@@ -4067,12 +4069,15 @@ shifted by 1 hour.
 
 `SessionCreateConfigV1.auto_title_code` (offset 80, followed by zero
 `reserved1` at offset 84) controls background one-shot auto-title for persisted
-root sessions: `METASK_AGENTCORE_AUTO_TITLE_DEFAULT` (0) follows `config.json`
-/ `METACODES_AUTO_TITLE` / default on; `METASK_AGENTCORE_AUTO_TITLE_ON` (1)
-forces it on (still subject to `TTY_SKIP_MODEL=1`, `cost_budget_usd` /
-`request_gate`, and the low-cost provider matrix);
-`METASK_AGENTCORE_AUTO_TITLE_OFF` (2) forces it off; any other code or non-zero
-`reserved1` returns `INVALID_ARGUMENT`.
+root sessions: `METASK_AGENTCORE_AUTO_TITLE_DEFAULT` (0) means the Host did not
+opt in, so background auto-title stays off (no title request and no auto-title
+`request_gate` preflight); `METASK_AGENTCORE_AUTO_TITLE_ON` (1) opts in to
+background auto-title, still subject to `config.json` `"auto_title": false`,
+`METACODES_AUTO_TITLE=0`, `TTY_SKIP_MODEL=1`, `cost_budget_usd` /
+`request_gate`, and the low-cost provider matrix;
+`METASK_AGENTCORE_AUTO_TITLE_OFF` (2) explicitly disables it; any other code or
+non-zero `reserved1` returns `INVALID_ARGUMENT`. Checkpoint-restored sessions
+(`session_control->restore`) never enable auto-title.
 
 A session's `title` is the first text the user typed, cut to at most 80
 bytes: the rendered context envelope a Run's context blocks lead its record
@@ -5583,7 +5588,7 @@ reliable automatic classification.
 ### ABI evolution
 
 All v1 POD descriptors and the API table require their exact documented
-`struct_size`; every reserved field must be zero. While Revision 36 remains
+`struct_size`; every reserved field must be zero. While Revision 37 remains
 unreleased and experimental, an explicitly approved hard cut may replace its
 wire shape in place only when the library, headers, SDKs, consumers, tests, and
 documentation move atomically; the replaced bundle is void and no compatibility
@@ -5614,11 +5619,11 @@ names the script or test enforcing each rule):
 - A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
   branch (§4 of the release design).
 
-Revision 36's published POD offsets and sizes require a 64-bit pointer ABI.
+Revision 37's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 36 has no root capability mask. The fifteen typed table pointers and
+Revision 37 has no root capability mask. The fifteen typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.

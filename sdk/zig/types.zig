@@ -9,7 +9,7 @@ pub const ABI_REVISION: u32 = 37;
 
 comptime {
     if (@sizeOf(usize) != 8)
-        @compileError("AgentCore ABI v1 revision 36 requires a 64-bit pointer ABI");
+        @compileError("AgentCore ABI v1 revision 37 requires a 64-bit pointer ABI");
 }
 
 pub const Status = enum(u32) {

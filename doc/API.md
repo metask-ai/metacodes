@@ -155,10 +155,12 @@ AgentCore ABI revision 37 extends `TranscriptApiV1` (80 bytes) with
 `rename_session`, `set_archived`, and `migrate_sessions`, extends
 `SessionControlApiV1` (184 bytes) with `rename_session` for active sessions,
 extends `SessionCreateConfigV1` (88 bytes) with `auto_title_code`
-(`DEFAULT = 0`, `ON = 1`, `OFF = 2`) and `reserved1`, adds the
+(`DEFAULT = 0` off when the Host does not opt in, `ON = 1` opt in subject to
+`config.json` / `METACODES_AUTO_TITLE` / `TTY_SKIP_MODEL=1` / budget / low-cost
+provider matrix, `OFF = 2` off) and `reserved1`, adds the
 `session_title_updated` observation event delivered via `poll_events` or Run
-(never from a background thread while idle), and activates background
-auto-title for persisted interactive ABI sessions. `list_sessions` and
+(never from a background thread while idle), and supports background auto-title
+for persisted interactive ABI sessions that opt in via `AUTO_TITLE_ON`. `list_sessions` and
 `resolve_session_id` return `display_label`, `title_guess`, `auto_title`,
 `custom_title`, `title_source`, `creator_product`, `created_at_ms`,
 `byte_size`, and `archived`; duplicate titles within the same
@@ -413,14 +415,18 @@ side-channel cost accounting. Lock edges are strictly acyclic:
 `Writer.flush_mutex`, and independent `AutoTitleRunner.sink_mutex` ->
 `AutoTitleRunner.pending_title_mutex`.
 
-Configuration precedence: `TTY_SKIP_MODEL=1` (force off) >
-AgentCore ABI `SessionCreateConfigV1.auto_title_code` (`ON` / `OFF`) >
-`METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as
+Host opt-in and configuration precedence: in AgentCore ABI revision 37,
+`SessionCreateConfigV1.auto_title_code` defaults to `DEFAULT` (0), which leaves
+background auto-title off until a Host explicitly opts in with `ON` (1)
+(`OFF` (2) also disables it, and checkpoint-restored sessions keep it off).
+When a Host opts in with `ON` (1), precedence is `TTY_SKIP_MODEL=1` (force off)
+> `METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as
 unset) > root `"auto_title"` boolean in `<state root>/config.json` > default
-`true`. Headless `-p`, subagents (`agent_depth > 0`), and teammates/swarm
-members never trigger title generation. Active in AgentCore ABI revision 37
-persisted interactive sessions; title updates are delivered via
-`session_title_updated` on `poll_events` or Run.
+`true`, still subject to `cost_budget_usd`/`request_gate` and the low-cost
+provider matrix. Headless `-p`, subagents (`agent_depth > 0`), and
+teammates/swarm members never trigger title generation. Title updates are
+delivered via `session_title_updated` on `poll_events` or Run (when
+`CALLBACK_FLAG_EXTENDED_EVENTS` is set).
 
 Display labels (`display_label`) disambiguate duplicate effective titles within
 the same `(cwd_hash, effective_source)` group using the local timezone (UTC

@@ -188,10 +188,10 @@ once after the first completed assistant turn and save it as `auto_title` in
 `meta.json`. Headless `-p`, subagents (`agent_depth > 0`), teammates/swarm
 members, and `TTY_SKIP_MODEL=1` never generate titles.
 
-Note: PR-2b lands the underlying auto-title engine only without modifying
-AgentCore ABI rev 36 (`AbiSession.auto_title_enabled` remains `false` by
-default). Interactive TUI and ABI hosts do not automatically generate titles
-yet until PR-4 (ABI rev 37) wires and enables it.
+In AgentCore ABI revision 37, Hosts opt in per session by setting
+`SessionCreateConfigV1.auto_title_code` to `METASK_AGENTCORE_AUTO_TITLE_ON` (1);
+`METASK_AGENTCORE_AUTO_TITLE_DEFAULT` (0) and `OFF` (2) leave auto-title off.
+Even when a Host opts in with `ON` (1), user configuration remains authoritative.
 
 Set the top-level `"auto_title": false` boolean in `<state root>/config.json`
 to turn it off (nested `"auto_title"` keys are ignored). `METACODES_AUTO_TITLE`
