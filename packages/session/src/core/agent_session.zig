@@ -2147,6 +2147,7 @@ pub const AgentSession = struct {
     /// Why the last Run was turned away before it began, as
     /// `tool_observation_journal.describeRefusal` says it; owned.
     run_refusal_notice: ?[]u8 = null,
+    reported_rules_notice: ?[]u8 = null,
     lean_prefetch: lean_trigger.Prefetcher = .{},
     session_zone: time_context.Zone = time_context.Zone.utc_unknown,
     announcer: ?time_context.Announcer = null,
@@ -3145,6 +3146,7 @@ pub const AgentSession = struct {
         if (self.agents) |*set| set.deinit();
         if (self.abandoned_run_notice) |notice| self.allocator.free(notice);
         if (self.run_refusal_notice) |notice| self.allocator.free(notice);
+        if (self.reported_rules_notice) |notice| self.allocator.free(notice);
         self.tasks.deinit();
         self.provider.deinit();
         if (self.model_catalog) |*catalog| catalog.deinit();
@@ -5161,7 +5163,8 @@ pub const AgentSession = struct {
             return err;
         };
         self.announceUnsentOverrides();
-        if (rules_notice) |notice| backendEmit(@ptrCast(self), self.session_id, .{ .notification = .{ .message = notice } });
+        if (rules_notice) |notice| self.announceRulesNotice(notice);
+        rules_notice = null;
 
         const policy = if (constraints.policy) |policy| policy.* else self.run_policy.policy;
         const kg_recall: ?[]u8 = switch (input) {
@@ -5510,6 +5513,18 @@ pub const AgentSession = struct {
         log.warn("agent_session", "{s}", .{notice});
         self.clearRunRefusal();
         self.run_refusal_notice = self.allocator.dupe(u8, notice) catch null;
+    }
+
+    fn announceRulesNotice(self: *AgentSession, notice: []u8) void {
+        if (self.reported_rules_notice) |reported| {
+            if (std.mem.eql(u8, reported, notice)) {
+                self.allocator.free(notice);
+                return;
+            }
+            self.allocator.free(reported);
+        }
+        self.reported_rules_notice = notice;
+        backendEmit(@ptrCast(self), self.session_id, .{ .notification = .{ .message = notice } });
     }
 
     fn noteLookupUnavailable(self: *AgentSession, path: []const u8) void {
