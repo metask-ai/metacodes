@@ -6865,6 +6865,10 @@ metacodes-core.context_caps.Source: enum
 metacodes-core.context_caps.Source.server_message
 metacodes-core.context_caps.Source.observed
 metacodes-core.context_caps.Source.label: fn label(self: Source) []const u8
+metacodes-core.context_caps.Basis: union(enum)
+metacodes-core.context_caps.Basis.input_limit
+metacodes-core.context_caps.Basis.observed_with: u64
+metacodes-core.context_caps.Basis.window: struct { tokens: u64, output_tokens: u64 }
 metacodes-core.context_caps.LearnOutcome: enum
 metacodes-core.context_caps.LearnOutcome.inserted
 metacodes-core.context_caps.LearnOutcome.replaced
@@ -6879,13 +6883,17 @@ metacodes-core.context_caps.Snapshot: struct
 metacodes-core.context_caps.Snapshot.input_cap: u64
 metacodes-core.context_caps.Snapshot.source: Source
 metacodes-core.context_caps.Snapshot.learned_at_ms: i64
+metacodes-core.context_caps.Snapshot.basis: Basis = .input_limit
 metacodes-core.context_caps.MAX_MODEL_BYTES: const = 256
 metacodes-core.context_caps.learnedInputCap: fn learnedInputCap(endpoint: []const u8, model: []const u8) ?u64
+metacodes-core.context_caps.inputCapAt: fn inputCapAt(endpoint: []const u8, model: []const u8, output_tokens: u64) ?u64
 metacodes-core.context_caps.reportedProfileInputCap: fn reportedProfileInputCap(provider: Provider, model_override: ?[]const u8) ?u64
 metacodes-core.context_caps.boundedInputTokens: fn boundedInputTokens(window: u32, provider: Provider, model_override: ?[]const u8) u32
 metacodes-core.context_caps.lookup: fn lookup(endpoint: []const u8, model: []const u8) ?Snapshot
 metacodes-core.context_caps.learnInputCap: fn learnInputCap(endpoint: []const u8, model: []const u8, cap: u64, source: Source) LearnOutcome
+metacodes-core.context_caps.learnInputCapWith: fn learnInputCapWith(endpoint: []const u8, model: []const u8, cap: u64, source: Source, basis: Basis) LearnOutcome
 metacodes-core.context_caps.noteAccepted: fn noteAccepted(endpoint: []const u8, model: []const u8, prompt_tokens: u64) AcceptOutcome
+metacodes-core.context_caps.noteAcceptedWith: fn noteAcceptedWith(endpoint: []const u8, model: []const u8, prompt_tokens: u64, output_tokens: ?u64) AcceptOutcome
 metacodes-core.context_caps.configureStateRoot: fn configureStateRoot(root: []const u8) void
 metacodes-core.context_caps.configuredStateRoot: fn configuredStateRoot(buf: []u8) []const u8
 metacodes-core.context_caps.resetForTest: fn resetForTest() void
@@ -8961,6 +8969,7 @@ metacodes-core.api_model_error.noteStreamFailure: fn noteStreamFailure(category:
 metacodes-core.api_model_error.noteAbnormalStop: fn noteAbnormalStop(category: Category, code: []const u8, message: []const u8) void
 metacodes-core.api_model_error.ensureAbnormalStop: fn ensureAbnormalStop(category: Category, code: []const u8, message: []const u8) void
 metacodes-core.api_model_error.noteContextWindowUnrecovered: fn noteContextWindowUnrecovered(message: []const u8) void
+metacodes-core.api_model_error.explainContextWindow: fn explainContextWindow(message: []const u8) void
 metacodes-core.api_model_error.noteRequestError: fn noteRequestError(err: anyerror) void
 metacodes-core.api_model_error.noteStreamReadError: fn noteStreamReadError(err: anyerror) void
 metacodes-core.api_model_error.SecretPrint: struct

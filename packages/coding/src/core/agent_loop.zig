@@ -4057,7 +4057,7 @@ const TurnDriver = struct {
                 conversation.setUsageAnchor(@intCast(response_usage.promptTokens()));
                 // An accepted prompt is a measurement too: a stated cap below it
                 // was wrong (forget it), an observed bound below it was low (raise it).
-                switch (context_caps.noteAccepted(provider.endpointId(), opts.model_override orelse provider.model(), response_usage.promptTokens())) {
+                switch (context_caps.noteAcceptedWith(provider.endpointId(), opts.model_override orelse provider.model(), response_usage.promptTokens(), provider.maxTokensFor(opts.model_override))) {
                     .invalidated => log.warnId("agent", rid, "learned context cap invalidated: server accepted {d} prompt tokens above its stated limit", .{response_usage.promptTokens()}),
                     .raised => log.debugId("agent", rid, "learned context cap raised to {d} accepted prompt tokens", .{response_usage.promptTokens()}),
                     .none => {},
@@ -6351,16 +6351,68 @@ fn pressureFor(
     configured_threshold: ?usize,
     request_tokens: usize,
 ) context_pressure_mod.ContextPressure {
+    return pressureWithReserve(provider, model_override, configured_threshold, request_tokens, provider.outputReserveFor(model_override));
+}
+
+fn pressureWithReserve(
+    provider: provider_mod.Provider,
+    model_override: ?[]const u8,
+    configured_threshold: ?usize,
+    request_tokens: usize,
+    output_reserve: u32,
+) context_pressure_mod.ContextPressure {
     const model = model_override orelse provider.model();
-    const learned = context_caps.learnedInputCap(provider.endpointId(), model);
+    const learned = context_caps.inputCapAt(provider.endpointId(), model, provider.maxTokensFor(model_override));
     return context_pressure_mod.ContextPressure.fromModelWithCap(
         provider.maxInputTokensFor(model_override),
-        provider.outputReserveFor(model_override),
+        output_reserve,
         configured_threshold,
         request_tokens,
         if (learned) |cap| @intCast(@min(cap, @as(u64, std.math.maxInt(usize)))) else null,
     );
 }
+
+const OutputCrowding = struct {
+    output_tokens: u64,
+    window_tokens: u64,
+    refused_before: bool,
+
+    fn of(provider: provider_mod.Provider, model_override: ?[]const u8, pressure: context_pressure_mod.ContextPressure, input_tokens: usize) ?OutputCrowding {
+        const output_tokens: u64 = provider.maxTokensFor(model_override);
+        const basis: context_caps.Basis = if (context_caps.lookup(provider.endpointId(), model_override orelse provider.model())) |learned| learned.basis else .input_limit;
+        const window_tokens: u64 = switch (basis) {
+            .window => |window| window.tokens,
+            .input_limit, .observed_with => pressure.raw_context_window,
+        };
+        const usual_reserve = @min(context_pressure_mod.OUTPUT_RESERVE_TOKENS, window_tokens / 2);
+        if (output_tokens <= usual_reserve or input_tokens < pressure.blocking_limit) return null;
+        if (input_tokens >= window_tokens - usual_reserve) return null;
+        return .{
+            .output_tokens = output_tokens,
+            .window_tokens = window_tokens,
+            .refused_before = switch (basis) {
+                .input_limit => false,
+                .observed_with => |observed| observed == output_tokens,
+                .window => true,
+            },
+        };
+    }
+
+    fn explain(self: OutputCrowding, buf: *[320]u8) []const u8 {
+        return std.fmt.bufPrint(
+            buf,
+            "The output limit of {d} tokens leaves only {d} of the model's {d}-token context window for input, too little for this request. Lower the output limit (--max-tokens, or max_tokens in request_overrides), or leave it unset.",
+            .{ self.output_tokens, self.window_tokens -| self.output_tokens, self.window_tokens },
+        ) catch unreachable;
+    }
+
+    fn report(self: OutputCrowding) void {
+        var buf: [320]u8 = undefined;
+        const message = self.explain(&buf);
+        log.err("agent", "{s}", .{message});
+        model_error.explainContextWindow(message);
+    }
+};
 
 /// Per-turn context-window recovery state.
 const ContextRecoveryState = struct {
@@ -6451,7 +6503,13 @@ fn recoverContextWindowExceeded(args: RecoveryArgs) ?StopReason {
         break :blk @intCast(local_estimate);
     };
     const source: context_caps.Source = if (server_cap != null) .server_message else .observed;
-    const learn = context_caps.learnInputCap(endpoint, model, input_cap, source);
+    const basis: context_caps.Basis = if (args.numbers.input_limit != null)
+        .input_limit
+    else if (args.numbers.total_limit orelse args.numbers.unspecified_limit) |window|
+        .{ .window = .{ .tokens = window, .output_tokens = assumed_completion } }
+    else
+        .{ .observed_with = assumed_completion };
+    const learn = context_caps.learnInputCapWith(endpoint, model, input_cap, source, basis);
     const pressure = pressureFor(provider, args.model_override, null, local_estimate);
     log.warn("agent", "context window exceeded turn={d} attempt={d} model={s} server_limit={?d} server_actual={?d} input_cap={d} cap_source={s} learn={s} anchor={?d} local_estimate={d} catalog_effective={d} effective={d} auto_threshold={d}", .{
         args.turn_number,
@@ -6854,6 +6912,22 @@ fn runAutoCompactControlled(
 
     var request_tokens_before = estimateNextRequestTokensOrFallback(allocator, provider, conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
     var pressure = pressureFor(provider, model_override, configured_threshold, request_tokens_before);
+    var output_reserve = provider.outputReserveFor(model_override);
+    if (forced or request_tokens_before >= autoCompactThreshold(pressure)) {
+        var empty = Conversation.init(allocator);
+        defer empty.deinit();
+        const fixed_tokens = estimateNextRequestTokensOrFallback(allocator, provider, &empty, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
+        if (OutputCrowding.of(provider, model_override, pressure, fixed_tokens)) |crowding| {
+            if (crowding.refused_before or (forced and !durable_recovery)) {
+                if (abort) |signal| if (signal.isAborted()) return .aborted;
+                log.info("agent", "output limit leaves no room for input: fixed_tokens={d} cause={s}", .{ fixed_tokens, trigger_cause });
+                crowding.report();
+                return .api_error;
+            }
+            output_reserve = context_pressure_mod.requestOutputTokens(output_reserve, @intCast(@min(pressure.raw_context_window, std.math.maxInt(u32))));
+            pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
+        }
+    }
     emitContextWarningIfNeeded(backend, sess, pressure, context_warning_emitted);
     // 正常:auto=min(max(formula, 32K floor), blocking limit);micro=其下一档,不高于 auto。强制旋钮(仅测试/power-user)存在时,
     // auto/micro 一起钉到强制值——让短对话也能触发真实 summary 压缩+投影。一次 getenv,不在热路径重复读。
@@ -6885,7 +6959,7 @@ fn runAutoCompactControlled(
             log.info("agent", "microcompact: cleared={d} truncated={d} old tool_results bytes={d}->{d} keep_recent_results={d} threshold={d} cause={s}", .{ reduced.cleared, reduced.truncated, reduced.bytes_before, reduced.bytes_after, conversation_mod.DEFAULT_RECENT_TOOL_RESULTS_TO_KEEP, micro_threshold, trigger_cause });
             emitContextProjection(backend, sess, conversation, "stale_tool_result_microcompact", trigger_cause, reduced);
             request_tokens_before = estimateNextRequestTokensOrFallback(allocator, provider, conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
-            pressure = pressureFor(provider, model_override, configured_threshold, request_tokens_before);
+            pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
         }
     }
 
@@ -6904,7 +6978,7 @@ fn runAutoCompactControlled(
         if (conversation.compactBoundary(eff_keep_recent) <= conversation.compact_boundary) {
             if (durable_pressure) if (control) |c| c.settle(.durable_capacity, .nothing_to_compact);
             if (forced or durable_recovery) return outcome;
-            return checkContextBlockingLimit(pressure, outcome, trigger_cause, abort);
+            return blockedByContext(provider, model_override, pressure, outcome, trigger_cause, abort);
         }
         // 任务锚:进行中的任务确定性追加到摘要尾(压缩有损,闭环纪律硬保底)。
         const task_anchor: ?[]u8 = if (tasks) |ts| compact_summary.buildTaskAnchor(allocator, ts) else null;
@@ -7046,7 +7120,7 @@ fn runAutoCompactControlled(
                 log.warn("agent", "auto-compact skipped: summary savings below {d}% before_tokens={d} after_tokens={d} summary_reserve_tokens={d} paid_request={} cause={s}", .{ COMPACT_MIN_SAVED_PERCENT, report.before_tokens, report.after_tokens, active_reserve, report.summary_request != null, trigger_cause });
                 compact_lifecycle_outcome = "no_change";
                 if (forced or durable_recovery) return .skipped_no_savings;
-                return checkContextBlockingLimit(pressure, .skipped_no_savings, trigger_cause, abort);
+                return blockedByContext(provider, model_override, pressure, .skipped_no_savings, trigger_cause, abort);
             },
             .compacted, .degraded => {
                 compact_lifecycle_outcome = if (report.outcome == .compacted) "compacted" else "degraded";
@@ -7082,7 +7156,7 @@ fn runAutoCompactControlled(
                 } });
                 outcome = .compacted;
                 request_tokens_before = report.after_tokens;
-                pressure = pressureFor(provider, model_override, configured_threshold, request_tokens_before);
+                pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
             },
         }
     }
@@ -7102,7 +7176,7 @@ fn runAutoCompactControlled(
                 outcome = .compacted;
                 const before_block_tokens = request_tokens_before;
                 request_tokens_before = estimateNextRequestTokensOrFallback(allocator, provider, conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
-                pressure = pressureFor(provider, model_override, configured_threshold, request_tokens_before);
+                pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
                 log.warn("agent", "blocking-limit recovery microcompact: bytes={d}->{d} before_tokens={d} after_tokens={d} cause={s}", .{ reduced.bytes_before, reduced.bytes_after, before_block_tokens, request_tokens_before, trigger_cause });
                 // This is the same lossy operation as the earlier stale-result
                 // pressure valve.  Keep the mechanism kind stable; the trigger
@@ -7115,11 +7189,26 @@ fn runAutoCompactControlled(
     // caller is about to make is the real test, not this local model
     // (whose learned cap may be a small observed lower bound).
     if (forced and outcome == .compacted) return outcome;
-    return checkContextBlockingLimit(pressure, outcome, trigger_cause, abort);
+    return blockedByContext(provider, model_override, pressure, outcome, trigger_cause, abort);
 }
 
 fn autoCompactThreshold(pressure: context_pressure_mod.ContextPressure) usize {
     return @min(@max(pressure.auto_compact_threshold, MIN_AUTO_COMPACT_THRESHOLD), pressure.blocking_limit);
+}
+
+fn blockedByContext(
+    provider: provider_mod.Provider,
+    model_override: ?[]const u8,
+    pressure: context_pressure_mod.ContextPressure,
+    outcome: AutoCompactOutcome,
+    cause: []const u8,
+    abort: ?*const AbortSignal,
+) AutoCompactOutcome {
+    const checked = checkContextBlockingLimit(pressure, outcome, cause, abort);
+    if (checked == .api_error) {
+        if (OutputCrowding.of(provider, model_override, pressure, pressure.current_context_tokens)) |crowding| crowding.report();
+    }
+    return checked;
 }
 
 fn checkContextBlockingLimit(

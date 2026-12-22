@@ -642,3 +642,122 @@ test "L2 output limit: a turn that is not cut off starts the count of cut tool c
     try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, case.stop_reason);
     try std.testing.expectEqual(@as(usize, 8), case.server.requestCount());
 }
+
+const CAPPED = Route{ .kind = .openai, .dialect = .{ .route = .deepseek }, .model = "deepseek-chat" };
+const CAPPED_REJECT = "{\"error\":{\"message\":\"This model's maximum context length is 128000 tokens. However, you requested 140000 tokens (40000 in the messages, 100000 in the completion). Please reduce the length of the messages or completion.\",\"type\":\"invalid_request_error\"}}";
+const ANTHROPIC_WORDING_REJECT = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"input length and `max_tokens` exceed context limit: 40000 + 100000 > 128000, decrease input length or `max_tokens` and try again\"}}";
+const UNNUMBERED_REJECT = "{\"error\":{\"message\":\"context length exceeded\",\"type\":\"invalid_request_error\"}}";
+const BAD_REQUEST = "HTTP/1.1 400 Bad Request";
+const OK = "HTTP/1.1 200 OK";
+
+const CappedRun = struct {
+    stop_reason: cc.agent_loop.StopReason,
+    compactions: u32,
+    detail: ?cc.api_model_error.Detail,
+
+    fn go(url: []const u8, limit: ?u32, model_context: *const cc.api_model_context.ModelContext, conv: *cc.conversation.Conversation, system: ?[]const u8) !CappedRun {
+        const a = std.testing.allocator;
+        var owned = try cc.api_provider_factory.makeProviderWithOptions(a, CAPPED.kind, .{ .fixed = "key" }, CAPPED.model, url, CAPPED.protocol, .builtin(), .{
+            .dialect = CAPPED.dialect,
+            .limits = .{ .max_tokens_override = limit, .model_context = model_context },
+        });
+        defer owned.deinit();
+        var probe = LoopProbe{};
+        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&probe), .emit = LoopProbe.emit, .poll = LoopProbe.poll };
+        const perm = cc.permission.createContext(.bypass_permissions, a);
+        var detail: ?cc.api_model_error.Detail = null;
+        const result = try cc.agent_loop.run(conv, owned.provider(), &.{}, &perm, .{
+            .max_turns = 2,
+            .colorize = false,
+            .auto_compact_keep_recent = 1,
+            .system_prompt = system,
+            .model_error_out = &detail,
+        }, &backend, a);
+        return .{ .stop_reason = result.stop_reason, .compactions = probe.compactions, .detail = detail };
+    }
+};
+
+fn longConversation(conv: *cc.conversation.Conversation) !void {
+    try conv.appendText(.user, "ORIGINAL_TASK");
+    try conv.appendText(.assistant, "FIRST_ANSWER " ++ "f" ** 75_000);
+    try conv.appendText(.user, "follow-up");
+    try conv.appendText(.assistant, "SECOND_ANSWER " ++ "f" ** 75_000);
+    try conv.appendText(.user, "current request");
+}
+
+test "L2 output limit: what a large limit taught about the window no longer holds once the limit is lowered or gone" {
+    const a = std.testing.allocator;
+    var bundled = cc.api_model_context.ModelContext.init(a);
+    defer bundled.deinit();
+    bundled.parse(cc.api_model_context.BUNDLED);
+    const reply = comptime usageSse(CAPPED, "500");
+    for ([_][]const u8{ CAPPED_REJECT, ANTHROPIC_WORDING_REJECT, UNNUMBERED_REJECT }) |reject| for ([_]?u32{ null, 8_000 }) |later| {
+        errdefer std.debug.print("reject: {s} later: {?d}\n", .{ reject, later });
+        cc.core_context_caps.resetForTest();
+        defer cc.core_context_caps.resetForTest();
+        var server = try harness.MockServer.startHttpCassette(&.{ reject, reply, reply, reply }, &.{ BAD_REQUEST, OK, OK, OK });
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        {
+            var conv = cc.conversation.Conversation.init(a);
+            defer conv.deinit();
+            try longConversation(&conv);
+            const limited = try CappedRun.go(url, 100_000, &bundled, &conv, null);
+            try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, limited.stop_reason);
+            try std.testing.expectEqual(@as(u32, 1), limited.compactions);
+            try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+        }
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try longConversation(&conv);
+        const free = try CappedRun.go(url, later, &bundled, &conv, null);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, free.stop_reason);
+        try std.testing.expectEqual(@as(u32, 0), free.compactions);
+        try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+        const sent = server.requestAt(3) orelse return error.NoRequestCaptured;
+        try std.testing.expect(std.mem.indexOf(u8, sent.body(), "FIRST_ANSWER") != null);
+    };
+}
+
+test "L2 output limit: a limit that fills the window ends the run with that reason, keeps the history, and stops mattering once it is lowered" {
+    const a = std.testing.allocator;
+    cc.core_context_caps.resetForTest();
+    defer cc.core_context_caps.resetForTest();
+    var bundled = cc.api_model_context.ModelContext.init(a);
+    defer bundled.deinit();
+    bundled.parse(cc.api_model_context.BUNDLED);
+    const reject = "{\"error\":{\"message\":\"This model's maximum context length is 128000 tokens. However, you requested 139000 tokens (12000 in the messages, 127000 in the completion). Please reduce the length of the messages or completion.\",\"type\":\"invalid_request_error\"}}";
+    const reply = comptime usageSse(CAPPED, "12000");
+    var server = try harness.MockServer.startHttpCassette(&.{ reject, reply, reply, reply, reply, reply }, &.{ BAD_REQUEST, OK, OK, OK, OK, OK });
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const system = "s" ** 40_000;
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "ORIGINAL_TASK");
+    try conv.appendText(.assistant, "FIRST_ANSWER " ++ "f" ** 4_000);
+    try conv.appendText(.user, "current request");
+    for (0..2) |attempt| {
+        if (attempt > 0) try conv.appendText(.user, "try again");
+        const crowded = try CappedRun.go(url, 127_000, &bundled, &conv, system);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, crowded.stop_reason);
+        try std.testing.expectEqual(@as(u32, 0), crowded.compactions);
+        try std.testing.expectEqual(@as(usize, 0), conv.compact_boundary);
+        const detail = crowded.detail orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(cc.api_model_error.Category.context_window, detail.category);
+        const message = detail.view().message;
+        for ([_][]const u8{ "output limit", "127000", "128000", "--max-tokens", "max_tokens" }) |part| {
+            errdefer std.debug.print("attempt {d} message: {s}\n", .{ attempt, message });
+            try std.testing.expect(std.mem.indexOf(u8, message, part) != null);
+        }
+        if (attempt == 0) try std.testing.expect(std.mem.indexOf(u8, message, "However, you requested 139000 tokens") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+
+    try conv.appendText(.user, "without the limit");
+    const free = try CappedRun.go(url, null, &bundled, &conv, system);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, free.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+}

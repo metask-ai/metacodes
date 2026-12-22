@@ -59,6 +59,20 @@ pub const Source = enum {
     }
 };
 
+pub const Basis = union(enum) {
+    input_limit,
+    observed_with: u64,
+    window: struct { tokens: u64, output_tokens: u64 },
+
+    fn capAt(self: Basis, input_cap: u64, output_tokens: u64) ?u64 {
+        return switch (self) {
+            .input_limit => input_cap,
+            .observed_with => |observed| if (observed == output_tokens) input_cap else null,
+            .window => |window| if (window.output_tokens == output_tokens) input_cap else window.tokens -| output_tokens,
+        };
+    }
+};
+
 pub const LearnOutcome = enum { inserted, replaced, tightened, unchanged, rejected_key };
 pub const AcceptOutcome = enum { none, raised, invalidated };
 
@@ -66,6 +80,7 @@ pub const Snapshot = struct {
     input_cap: u64,
     source: Source,
     learned_at_ms: i64,
+    basis: Basis = .input_limit,
 };
 
 const MAX_ENTRIES = 32;
@@ -81,6 +96,7 @@ const Entry = struct {
     input_cap: u64 = 0,
     source: Source = .observed,
     learned_at_ms: i64 = 0,
+    basis: Basis = .input_limit,
 
     fn endpoint(self: *const Entry) []const u8 {
         return self.endpoint_buf[0..self.endpoint_len];
@@ -121,18 +137,24 @@ pub fn learnedInputCap(endpoint: []const u8, model: []const u8) ?u64 {
     return snap.input_cap;
 }
 
+pub fn inputCapAt(endpoint: []const u8, model: []const u8, output_tokens: u64) ?u64 {
+    const snap = lookup(endpoint, model) orelse return null;
+    return snap.basis.capAt(snap.input_cap, output_tokens);
+}
+
 pub fn reportedProfileInputCap(provider: Provider, model_override: ?[]const u8) ?u64 {
     const declarations = provider.host_capabilities orelse return null;
     const model = model_override orelse provider.model();
     const declaration = declarations.forModel(model) orelse return null;
     if (!declaration.hasTokenLimits()) return null;
     const learned = lookup(provider.endpointId(), model) orelse return null;
-    return if (learned.source == .server_message) learned.input_cap else null;
+    if (learned.source != .server_message) return null;
+    return learned.basis.capAt(learned.input_cap, provider.maxTokensFor(model_override));
 }
 
 pub fn boundedInputTokens(window: u32, provider: Provider, model_override: ?[]const u8) u32 {
     const cap = reportedProfileInputCap(provider, model_override) orelse return window;
-    return @intCast(@min(window, cap));
+    return @intCast(@min(window, @max(cap, 1)));
 }
 
 pub fn lookup(endpoint: []const u8, model: []const u8) ?Snapshot {
@@ -140,7 +162,7 @@ pub fn lookup(endpoint: []const u8, model: []const u8) ?Snapshot {
     defer unlock();
     ensureLoadedLocked();
     const e = findLocked(endpoint, model) orelse return null;
-    return .{ .input_cap = e.input_cap, .source = e.source, .learned_at_ms = e.learned_at_ms };
+    return .{ .input_cap = e.input_cap, .source = e.source, .learned_at_ms = e.learned_at_ms, .basis = e.basis };
 }
 
 /// Record a measurement taken from a rejection.
@@ -152,19 +174,30 @@ pub fn lookup(endpoint: []const u8, model: []const u8) ?Snapshot {
 ///     the wall again is not. A later accepted prompt raises it back (see
 ///     `noteAccepted`).
 pub fn learnInputCap(endpoint: []const u8, model: []const u8, cap: u64, source: Source) LearnOutcome {
-    if (cap == 0) return .unchanged;
+    return learnInputCapWith(endpoint, model, cap, source, .input_limit);
+}
+
+pub fn learnInputCapWith(endpoint: []const u8, model: []const u8, cap: u64, source: Source, basis: Basis) LearnOutcome {
+    if (cap == 0 and basis != .window) return .unchanged;
     lock();
     defer unlock();
     ensureLoadedLocked();
     const now_ms = nowMs();
     if (findLocked(endpoint, model)) |e| {
         const outcome: LearnOutcome = switch (source) {
-            .server_message => if (e.input_cap == cap and e.source == .server_message) .unchanged else .replaced,
-            .observed => if (cap < e.input_cap) .tightened else .unchanged,
+            .server_message => if (e.input_cap == cap and e.source == .server_message and std.meta.eql(e.basis, basis)) .unchanged else .replaced,
+            .observed => observed: {
+                const known = switch (basis) {
+                    .observed_with => |output_tokens| e.basis.capAt(e.input_cap, output_tokens) orelse break :observed .replaced,
+                    else => e.input_cap,
+                };
+                break :observed if (cap < known) .tightened else .unchanged;
+            },
         };
         if (outcome == .unchanged) return .unchanged;
         e.input_cap = cap;
         e.source = source;
+        e.basis = basis;
         e.learned_at_ms = now_ms;
         saveLocked();
         return outcome;
@@ -172,6 +205,7 @@ pub fn learnInputCap(endpoint: []const u8, model: []const u8, cap: u64, source: 
     const slot = allocateLocked(endpoint, model) orelse return .rejected_key;
     slot.input_cap = cap;
     slot.source = source;
+    slot.basis = basis;
     slot.learned_at_ms = now_ms;
     saveLocked();
     return .inserted;
@@ -182,12 +216,17 @@ pub fn learnInputCap(endpoint: []const u8, model: []const u8, cap: u64, source: 
 /// take over until the next rejection re-learns. An observed bound below it is
 /// simply raised; it was only ever a lower bound.
 pub fn noteAccepted(endpoint: []const u8, model: []const u8, prompt_tokens: u64) AcceptOutcome {
+    return noteAcceptedWith(endpoint, model, prompt_tokens, null);
+}
+
+pub fn noteAcceptedWith(endpoint: []const u8, model: []const u8, prompt_tokens: u64, output_tokens: ?u64) AcceptOutcome {
     if (prompt_tokens == 0) return .none;
     lock();
     defer unlock();
     ensureLoadedLocked();
     const e = findLocked(endpoint, model) orelse return .none;
-    if (prompt_tokens <= e.input_cap) return .none;
+    const cap = if (output_tokens) |output| e.basis.capAt(e.input_cap, output) orelse return .none else e.input_cap;
+    if (prompt_tokens <= cap) return .none;
     switch (e.source) {
         .server_message => {
             removeLocked(e);
@@ -355,11 +394,30 @@ fn loadLocked() !void {
         const cap = uintOf(item.object.get("input_cap")) orelse continue;
         const source = Source.parse(stringOf(item.object.get("source")) orelse "") orelse continue;
         const at = intOf(item.object.get("learned_at_ms")) orelse 0;
-        if (cap == 0) continue;
+        const basis = basisOf(item.object) orelse continue;
+        if (cap == 0 and basis != .window) continue;
         const slot = allocateLocked(endpoint, model) orelse continue;
+        slot.basis = basis;
         slot.input_cap = cap;
         slot.source = source;
         slot.learned_at_ms = at;
+    }
+}
+
+fn basisOf(item: std.json.ObjectMap) ?Basis {
+    const limit = stringOf(item.get("limit")) orelse return null;
+    if (std.mem.eql(u8, limit, "input")) return .input_limit;
+    const output_tokens = uintOf(item.get("output_tokens")) orelse return null;
+    if (std.mem.eql(u8, limit, "observed")) return .{ .observed_with = output_tokens };
+    if (!std.mem.eql(u8, limit, "window")) return null;
+    return .{ .window = .{ .tokens = uintOf(item.get("window")) orelse return null, .output_tokens = output_tokens } };
+}
+
+fn writeBasis(writer: *std.Io.Writer, basis: Basis) !void {
+    switch (basis) {
+        .input_limit => try writer.writeAll(",\"limit\":\"input\""),
+        .observed_with => |output_tokens| try writer.print(",\"limit\":\"observed\",\"output_tokens\":{d}", .{output_tokens}),
+        .window => |window| try writer.print(",\"limit\":\"window\",\"window\":{d},\"output_tokens\":{d}", .{ window.tokens, window.output_tokens }),
     }
 }
 
@@ -380,7 +438,9 @@ fn saveLockedInner() !void {
         try util_json.writeJsonString(&aw.writer, e.endpoint());
         try aw.writer.writeAll(",\"model\":");
         try util_json.writeJsonString(&aw.writer, e.model());
-        try aw.writer.print(",\"input_cap\":{d},\"source\":\"{s}\",\"learned_at_ms\":{d}}}", .{ e.input_cap, e.source.label(), e.learned_at_ms });
+        try aw.writer.print(",\"input_cap\":{d},\"source\":\"{s}\",\"learned_at_ms\":{d}", .{ e.input_cap, e.source.label(), e.learned_at_ms });
+        try writeBasis(&aw.writer, e.basis);
+        try aw.writer.writeAll("}");
     }
     try aw.writer.writeAll("]}\n");
 
@@ -531,4 +591,56 @@ test "context caps: persistence round-trips through the file and ignores foreign
     setPersistPathForTest(path);
     try std.testing.expectEqual(@as(?u64, null), learnedInputCap("e", "m"));
     try std.testing.expectEqual(@as(?u64, null), learnedInputCap("https://other", "m"));
+}
+
+test "context caps: a stated window is reduced by the output limit in use, and by the server's own count at the limit it was stated for" {
+    resetForTest();
+    defer resetForTest();
+    try std.testing.expectEqual(LearnOutcome.inserted, learnInputCapWith("e", "m", 198_144, .server_message, .{ .window = .{ .tokens = 262_144, .output_tokens = 4_096 } }));
+    try std.testing.expectEqual(@as(?u64, 198_144), inputCapAt("e", "m", 4_096));
+    try std.testing.expectEqual(@as(?u64, 254_144), inputCapAt("e", "m", 8_000));
+    try std.testing.expectEqual(@as(?u64, 162_144), inputCapAt("e", "m", 100_000));
+    try std.testing.expectEqual(@as(?u64, 0), inputCapAt("e", "m", 300_000));
+
+    try std.testing.expectEqual(AcceptOutcome.none, noteAcceptedWith("e", "m", 200_000, 8_000));
+    try std.testing.expectEqual(AcceptOutcome.invalidated, noteAcceptedWith("e", "m", 200_000, 4_096));
+}
+
+test "context caps: an observed bound holds only at the output limit it was observed with" {
+    resetForTest();
+    defer resetForTest();
+    try std.testing.expectEqual(LearnOutcome.inserted, learnInputCapWith("e", "m", 40_000, .observed, .{ .observed_with = 100_000 }));
+    try std.testing.expectEqual(@as(?u64, 40_000), inputCapAt("e", "m", 100_000));
+    try std.testing.expectEqual(@as(?u64, null), inputCapAt("e", "m", 8_000));
+    try std.testing.expectEqual(AcceptOutcome.none, noteAcceptedWith("e", "m", 90_000, 8_000));
+    try std.testing.expectEqual(@as(?u64, 40_000), inputCapAt("e", "m", 100_000));
+    try std.testing.expectEqual(LearnOutcome.replaced, learnInputCapWith("e", "m", 120_000, .observed, .{ .observed_with = 8_000 }));
+    try std.testing.expectEqual(@as(?u64, 120_000), inputCapAt("e", "m", 8_000));
+    try std.testing.expectEqual(@as(?u64, null), inputCapAt("e", "m", 100_000));
+}
+
+test "context caps: a file from an earlier version is read without applying limits whose output limit it does not say, and new entries round-trip" {
+    resetForTest();
+    defer resetForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/context_caps.json", .{dir});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "context_caps.json", .data = "{\"schema\":\"" ++ SCHEMA ++ "\",\"entries\":[" ++
+        "{\"endpoint\":\"e\",\"model\":\"old\",\"input_cap\":1000,\"source\":\"server_message\",\"learned_at_ms\":5}," ++
+        "{\"endpoint\":\"e\",\"model\":\"new\",\"input_cap\":28000,\"source\":\"server_message\",\"learned_at_ms\":6,\"limit\":\"window\",\"window\":128000,\"output_tokens\":100000}]}" });
+    setPersistPathForTest(path);
+    try std.testing.expectEqual(@as(?u64, null), inputCapAt("e", "old", 100_000));
+    try std.testing.expectEqual(@as(?u64, 28_000), inputCapAt("e", "new", 100_000));
+    try std.testing.expectEqual(@as(?u64, 120_000), inputCapAt("e", "new", 8_000));
+
+    _ = learnInputCapWith("e", "seen", 40_000, .observed, .{ .observed_with = 32_000 });
+    _ = learnInputCap("e", "stated", 150_000, .server_message);
+    setPersistPathForTest(path);
+    try std.testing.expectEqual(@as(?u64, 120_000), inputCapAt("e", "new", 8_000));
+    try std.testing.expectEqual(@as(?u64, 40_000), inputCapAt("e", "seen", 32_000));
+    try std.testing.expectEqual(@as(?u64, null), inputCapAt("e", "seen", 31_999));
+    try std.testing.expectEqual(@as(?u64, 150_000), inputCapAt("e", "stated", 1));
 }
