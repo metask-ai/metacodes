@@ -18,6 +18,15 @@ echo "::group::Build this tree's launcher"
 zig build dev
 echo "::endgroup::"
 
+echo "::group::Put the repository's pinned ripgrep on PATH"
+rg_arch=${target%%-*}
+rg_os=${target#*-}
+rg_os=${rg_os%%-*}
+python3 scripts/stage_ripgrep_binary.py "$rg_arch" "$rg_os" "$temp/tui-kernel-rg"
+export PATH="$temp/tui-kernel-rg:$PATH"
+rg --version
+echo "::endgroup::"
+
 export METASK_AGENTCORE_BUNDLE_DIR="$bundle"
 export TTY_SKIP_MODEL=1
 cd apps/cli/tui-rs
