@@ -53,6 +53,7 @@ pub enum Step {
         args: String,
         hard: bool,
         reason: Option<String>,
+        server: Option<String>,
     },
     Ask(Vec<AskQuestion>),
     AwaitInput,
@@ -142,6 +143,18 @@ impl Script {
                         hard: word != "permission",
                         reason: (word == "permission-credential")
                             .then(|| "credential_to_file".to_string()),
+                        server: None,
+                    }
+                }
+                "permission-mcp" => {
+                    let (server, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+                    let (tool, args) = rest.split_once(' ').unwrap_or((rest, ""));
+                    Step::Permission {
+                        tool: tool.to_string(),
+                        args: unescape(args),
+                        hard: false,
+                        reason: None,
+                        server: Some(server.to_string()),
                     }
                 }
                 "ask" => Step::Ask(
@@ -674,6 +687,7 @@ impl FakeKernel {
                 args,
                 hard,
                 reason,
+                server,
             } => {
                 self.close_segment(Disposition::Commentary);
                 let request = PermissionRequest {
@@ -681,10 +695,10 @@ impl FakeKernel {
                     tool_call_id: format!("toolu_{}", self.tool_ids),
                     hard_to_undo: hard,
                     tool: PermissionTool {
-                        namespace: "builtin".into(),
+                        namespace: if server.is_some() { "mcp" } else { "builtin" }.into(),
                         name: tool,
                         binding: String::new(),
-                        server: None,
+                        server,
                     },
                     policy_generation: 1,
                     arguments_json: args,

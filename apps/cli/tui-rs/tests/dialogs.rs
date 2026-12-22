@@ -309,6 +309,35 @@ fn always_allow_writes_the_project_settings_and_imports_the_rules_after_the_run(
 }
 
 #[test]
+fn always_allow_for_an_mcp_tool_saves_no_rule_that_names_another_tool_by_its_bare_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, home) = project(dir.path());
+    let mut d = permission_driver(&root, "user q\npermission-mcp srv Bash {}\nend\n");
+    with_places(&mut d, &root, &home);
+    d.advance(2);
+    d.event(key(KeyCode::Char('a')));
+    assert!(matches!(
+        d.kernel.answers.last(),
+        Some(UiResponse::Permission {
+            choice: PermissionChoice::AllowSession,
+            ..
+        })
+    ));
+    assert!(!root.join(".claude").join("settings.local.json").exists());
+    assert!(!d.state.session_rules.allow.iter().any(|r| r == "Bash"));
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    assert!(
+        d.kernel
+            .rule_updates
+            .iter()
+            .all(|rules| !rules.allow.iter().any(|r| r == "Bash")),
+        "{:?}",
+        d.kernel.rule_updates
+    );
+}
+
+#[test]
 fn settings_rewrite_keeps_other_keys_in_order_and_skips_a_rule_already_there() {
     let out = settings::rewrite_with_allow(
         Some(r#"{"model":"x","permissions":{"deny":["Y"],"allow":["Read"]},"z":[1, 2]}"#),
