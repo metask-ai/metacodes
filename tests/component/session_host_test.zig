@@ -2282,6 +2282,7 @@ test "L2 #445 SessionHost project rules: an enforced Session opens the daemon's 
     try std.testing.expectError(error.RunControlRequiresRunJournal, host.open(.{ .config = ephemeral }));
 
     var enforced_config = baseConfig(url, workspace, home, &.{});
+    enforced_config.rules_state_root = state;
     enforced_config.run_journal = .{ .exact_root = enforced_root };
     enforced_config.run_control = .{ .project_rules = .enforced };
     const enforced = try host.open(.{ .config = enforced_config });
@@ -2375,6 +2376,7 @@ test "L2 #445 SessionHost project rules: a resumption the rules refuse fails tha
     const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &tools });
     defer runtime.destroy() catch unreachable;
     var config = baseConfig(url, workspace, home, &tools);
+    config.rules_state_root = state;
     config.run_journal = .{ .exact_root = journal_root };
     config.run_control = .{ .project_rules = .enforced };
 

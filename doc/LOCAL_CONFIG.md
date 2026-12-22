@@ -194,10 +194,10 @@ once after the first completed assistant turn and save it as `auto_title` in
 `meta.json`. Headless `-p`, subagents (`agent_depth > 0`), teammates/swarm
 members, and `TTY_SKIP_MODEL=1` never generate titles.
 
-Note: PR-2b lands the underlying auto-title engine only without modifying
-AgentCore ABI rev 36 (`AbiSession.auto_title_enabled` remains `false` by
-default). Interactive TUI and ABI hosts do not automatically generate titles
-yet until PR-4 (ABI rev 37) wires and enables it.
+In AgentCore ABI revision 37, Hosts opt in per session by setting
+`SessionCreateConfigV1.auto_title_code` to `METASK_AGENTCORE_AUTO_TITLE_ON` (1);
+`METASK_AGENTCORE_AUTO_TITLE_DEFAULT` (0) and `OFF` (2) leave auto-title off.
+Even when a Host opts in with `ON` (1), user configuration remains authoritative.
 
 Set the top-level `"auto_title": false` boolean in `<state root>/config.json`
 to turn it off (nested `"auto_title"` keys are ignored). `METACODES_AUTO_TITLE`
@@ -229,11 +229,21 @@ object in `<state root>/config.json`:
   `config.json` when set; invalid values are rejected.
 - `metacodes lean status` and `metacodes doctor` parse, validate, and report
   this setting.
-- When a project has active project rules (resolved via
-  `project_rule_activation.resolveActiveRulesDirectory` across
-  `<state root>/projects/<cwd hash>/project-rules/active.json`, legacy hash
-  paths, and `<dirname(session_dir)>/project-rules/active.json`), opening a
-  session starts a silent background prefetch without prompting. When
+- When a project has active project rules, opening a session starts a silent
+  background prefetch without prompting. `project_rule_activation.lookupActiveRules`
+  finds them by checking, in order, for `project-rules/active.json` under:
+  `<state root>/projects/<hash>/`; the session directory's parent (beside the
+  session); the sibling `<sessions root>/projects/<hash>/`; and the old
+  sessions root's `projects/<session hash>/` and `projects/<hash>/`. Each
+  `<hash>` runs over the canonical hash, then the legacy hashes (the path as
+  given and, on Windows, the backslash spelling) of the git repository root
+  found from the working directory, the project root and the working
+  directory. The first location with an active pointer is enforced, verified
+  against whichever of those roots its pointer records (a pointer recorded for
+  another project is refused); a later location with a different pointer is
+  named in a one-line note and not enforced. A location that cannot be
+  checked (permission or IO error) refuses the Run with
+  `ProjectRulesLookupUnavailable` and its path. When
   `require_state_root` is set and `state_root` is unavailable, lookup fails
   closed with `ProjectRulesStateRootUnavailable` and performs zero network
   requests. Headless (`-p`), enforced `agent_session` Runs, `FormalAuditTask`
