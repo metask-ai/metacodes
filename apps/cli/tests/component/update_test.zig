@@ -34,6 +34,11 @@ const EXIT_ENV = "METACODES_UPDATE_PROBE_EXIT";
 const HELP_ENV = "METACODES_UPDATE_PROBE_HELP";
 const CURL_EXIT_ENV = "METACODES_UPDATE_PROBE_CURL_EXIT";
 const KG_EXIT_ENV = "METACODES_UPDATE_PROBE_KG_EXIT";
+const LEAN_PIN_ENV = "METACODES_UPDATE_PROBE_LEAN_SHA256";
+const LEAN_AUTO_ENV = "METACODES_UPDATE_PROBE_LEAN_AUTO";
+const LEAN_BASE_ENV = "METACODES_LEAN_KERNEL_BASE";
+const LEAN_KERNEL = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
+const LEGACY_KERNEL_SUFFIX = if (is_windows) ".exe" else "";
 
 // ── the mirror ───────────────────────────────────────────────────────────────
 
@@ -174,6 +179,7 @@ const Release = struct {
     manifest_version: ?[]const u8 = null,
     target: []const u8 = update.hostTargetId(),
     extra_files: []const ExtraFile = &.{},
+    lean_pin: ?[]const u8 = null,
 };
 
 const Env = struct {
@@ -208,9 +214,15 @@ const Env = struct {
         platform.paths.unsetEnv(HELP_ENV);
         platform.paths.unsetEnv(CURL_EXIT_ENV);
         platform.paths.unsetEnv(KG_EXIT_ENV);
+        platform.paths.unsetEnv(LEAN_PIN_ENV);
+        platform.paths.unsetEnv(LEAN_AUTO_ENV);
+        platform.paths.unsetEnv(LEAN_BASE_ENV);
     }
 
     fn deinit(self: *Env) void {
+        platform.paths.unsetEnv(LEAN_PIN_ENV);
+        platform.paths.unsetEnv(LEAN_AUTO_ENV);
+        platform.paths.unsetEnv(LEAN_BASE_ENV);
         platform.paths.unsetEnv(LOG_ENV);
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
@@ -259,6 +271,14 @@ const Env = struct {
             try files.append(a, .{ .path = item.rel, .sha256 = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) });
             try members.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_name, item.rel }), .kind = if (item.exec) .executable else .file, .data = item.data });
         }
+        const Component = struct { role: []const u8, name: []const u8, path: []const u8, sha256: []const u8, delivery: []const u8 };
+        const components: []const Component = if (release.lean_pin) |pin| &.{.{
+            .role = "runtime_asset",
+            .name = "lean_kernel",
+            .path = "libexec/metacodes/" ++ LEAN_KERNEL,
+            .sha256 = pin,
+            .delivery = "on_demand",
+        }} else &.{};
         const manifest = try std.json.Stringify.valueAlloc(a, .{
             .schema_version = 2,
             .name = "metacodes-cli",
@@ -266,6 +286,7 @@ const Env = struct {
             .source = .{ .commit = "0123456789ab", .dirty = false },
             .target = .{ .id = release.target },
             .build = .{ .tui = "embedded" },
+            .components = components,
             .files = files.items,
         }, .{ .whitespace = .indent_2 });
         try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "manifest.json" }), .data = manifest });
@@ -413,6 +434,7 @@ const Env = struct {
         ignore_running: bool = false,
         verbose: bool = false,
         curl: ?[]const u8 = null,
+        skip_lean: bool = false,
     };
 
     fn run(self: *Env, options: RunOptions) !update.Outcome {
@@ -425,6 +447,7 @@ const Env = struct {
             .allow_downgrade = options.allow_downgrade,
             .no_sdk = options.no_sdk,
             .ignore_running = options.ignore_running,
+            .skip_lean = options.skip_lean,
             .verbose = options.verbose,
             .hooks = .{ .curl = options.curl, .release_base = try self.defaultBase() },
         }, &self.log.writer);
@@ -2631,4 +2654,230 @@ test "update: legacy bin/metacodes-tui cleanup failure warns, preserves entry, s
     try testing.expectEqualStrings("keep", try readFile(a, env.prefix, blocker));
     try testing.expect(std.mem.indexOf(u8, env.log.written(), "warning: could not remove legacy ") != null);
     try testing.expect(std.mem.indexOf(u8, env.log.written(), legacy_tui) != null);
+}
+
+// ── the Lean component (on demand) ───────────────────────────────────────────
+
+const legacy_kernels = [_]ExtraFile{
+    .{ .rel = "libexec/metacodes/metacodes-formal-kernel" ++ LEGACY_KERNEL_SUFFIX, .data = "formal-0.18.2", .exec = true },
+    .{ .rel = "libexec/metacodes/metacodes-formal-kernel" ++ LEGACY_KERNEL_SUFFIX ++ ".provenance.json", .data = "{}" },
+    .{ .rel = "libexec/metacodes/metacodes-project-kernel" ++ LEGACY_KERNEL_SUFFIX, .data = "project-0.18.2", .exec = true },
+    .{ .rel = "libexec/metacodes/metacodes-project-kernel" ++ LEGACY_KERNEL_SUFFIX ++ ".provenance.json", .data = "{}" },
+};
+
+fn hexDigest(a: std.mem.Allocator, data: []const u8) ![]const u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+}
+
+fn libexecPath(env: *Env, name: []const u8) ![]const u8 {
+    return std.fs.path.join(env.arena(), &.{ env.prefix, "libexec", "metacodes", name });
+}
+
+fn present(path: []const u8) bool {
+    std.Io.Dir.cwd().access(testing.io, path, .{}) catch return false;
+    return true;
+}
+
+fn readText(env: *Env, path: []const u8) ![]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(testing.io, path, env.arena(), .limited(1 << 20));
+}
+
+fn leanRelease(env: *Env, version: []const u8, kernel: []const u8) !Release {
+    return .{ .version = version, .lean_pin = try hexDigest(env.arena(), kernel) };
+}
+
+fn serveLean(env: *Env, kernel: ?[]const u8) !void {
+    const a = env.arena();
+    if (kernel) |bytes| {
+        try env.mirror.route(.{ .path = "/lean/kernel", .body = bytes });
+        platform.paths.setEnv(LEAN_PIN_ENV, try a.dupeZ(u8, try hexDigest(a, bytes)));
+    }
+    platform.paths.setEnv(LEAN_BASE_ENV, try a.dupeZ(u8, try env.base()));
+}
+
+fn installWithState(env: *Env, release: Release, state_dir: []const u8) !install.Outcome {
+    const staged = try env.stage(release);
+    return install.run(env.arena(), testing.io, staged.dir, .{
+        .prefix = env.prefix,
+        .state_dir = state_dir,
+        .upgrade = true,
+        .allow_downgrade = true,
+        .self_check = false,
+    }, &env.log.writer);
+}
+
+fn installedLean(env: *Env, kernel: []const u8) !void {
+    const path = try libexecPath(env, LEAN_KERNEL);
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = kernel });
+}
+
+fn ranLeanInstall(env: *Env) bool {
+    return std.mem.indexOf(u8, env.probeLog(), "lean\tinstall") != null;
+}
+
+test "update: an install that never had the Lean component asks for none of it" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    try env.publish(try leanRelease(&env, "1.1.0", "lean-1.1.0"), false);
+    try env.setLatest("1.1.0");
+    try serveLean(&env, "lean-1.1.0");
+
+    const outcome = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    try testing.expect(!env.mirror.requested("/lean/kernel"));
+    try testing.expect(!ranLeanInstall(&env));
+    try testing.expect(!present(try libexecPath(&env, LEAN_KERNEL)));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "Lean") == null);
+}
+
+test "update: --skip-lean and lean_kernel.auto_download false leave the Lean component of an older layout uninstalled without a request" {
+    for ([_]bool{ true, false }) |skip| {
+        var env: Env = undefined;
+        try env.init();
+        defer env.deinit();
+        try env.installDirect(.{ .version = "0.18.2", .extra_files = &legacy_kernels }, null);
+        try env.publish(try leanRelease(&env, "0.19.0", "lean-0.19.0"), false);
+        try env.setLatest("0.19.0");
+        try serveLean(&env, "lean-0.19.0");
+        if (!skip) platform.paths.setEnv(LEAN_AUTO_ENV, "false");
+
+        const outcome = try env.run(.{ .skip_lean = skip });
+        try testing.expectEqual(update.Action.upgrade, outcome.action);
+        try testing.expect(!env.mirror.requested("/lean/kernel"));
+        try testing.expect(!ranLeanInstall(&env));
+        try testing.expect(!present(try libexecPath(&env, LEAN_KERNEL)));
+        try testing.expect(!present(try libexecPath(&env, "metacodes-formal-kernel" ++ LEGACY_KERNEL_SUFFIX)));
+        if (skip) try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--skip-lean" });
+    }
+}
+
+test "update: the 0.18.2 layout with two kernels moves to the on-demand Lean component, and uninstall then leaves no Lean file and keeps project-rules" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const state = try std.fs.path.join(env.arena(), &.{ env.root, "state" });
+    _ = try installWithState(&env, .{ .version = "0.18.2", .extra_files = &legacy_kernels }, state);
+    try env.publish(try leanRelease(&env, "0.19.0", "lean-0.19.0"), false);
+    try env.setLatest("0.19.0");
+    try serveLean(&env, "lean-0.19.0");
+
+    const outcome = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    for (legacy_kernels) |legacy| try testing.expect(!present(try std.fs.path.join(env.arena(), &.{ env.prefix, legacy.rel })));
+    try testing.expect(env.mirror.requested("/lean/kernel"));
+    try testing.expectEqualStrings("lean-0.19.0", try readText(&env, try libexecPath(&env, LEAN_KERNEL)));
+
+    const rules = try std.fs.path.join(env.arena(), &.{ state, "project-rules", "active.json" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(rules).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = rules, .data = "{}" });
+    const shared_current = try std.fs.path.join(env.arena(), &.{ state, "components", "lean-kernel", "current" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(shared_current).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = shared_current, .data = "gen-0123456789abcdef\n" });
+    for ([_][]const u8{
+        LEAN_KERNEL ++ ".provenance.json",
+        LEAN_KERNEL ++ ".build-receipt.json",
+        "install.lock",
+        "staging" ++ std.fs.path.sep_str ++ "payload",
+        "downloads" ++ std.fs.path.sep_str ++ "archive.partial",
+        "retired-0123" ++ std.fs.path.sep_str ++ LEAN_KERNEL,
+        ".tmp-lean-1",
+        LEAN_KERNEL ++ ".4242.old",
+        LEAN_KERNEL ++ ".4242.3.old",
+    }) |rel| {
+        const path = try libexecPath(&env, rel);
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "x" });
+    }
+
+    env.log.clearRetainingCapacity();
+    const removed = try uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = try std.fs.path.join(env.arena(), &.{ env.prefix, "bin", EXE }),
+    }, &env.log.writer);
+    try testing.expect(removed.removal == .removed);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+    try std.Io.Dir.cwd().access(testing.io, rules, .{});
+    try std.Io.Dir.cwd().access(testing.io, shared_current, .{});
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "run metacodes lean remove") != null);
+}
+
+test "update: a failed Lean component download warns how to repair it and the update still succeeds" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "0.18.2", .extra_files = &legacy_kernels }, null);
+    try env.publish(try leanRelease(&env, "0.19.0", "lean-0.19.0"), false);
+    try env.setLatest("0.19.0");
+    try serveLean(&env, null);
+    platform.paths.setEnv(LEAN_PIN_ENV, try env.arena().dupeZ(u8, try hexDigest(env.arena(), "lean-0.19.0")));
+
+    const outcome = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    try testing.expect(env.mirror.requested("/lean/kernel"));
+    try testing.expect(!present(try libexecPath(&env, LEAN_KERNEL)));
+    try testing.expectEqualStrings("0.19.0", (try install.measure(env.arena(), testing.io, env.prefix)).installedVersion());
+    const log = env.log.written();
+    try testing.expect(std.mem.indexOf(u8, log, "warning: the Lean component for metacodes 0.19.0 could not be installed") != null);
+    try testing.expect(std.mem.indexOf(u8, log, "metacodes lean install --from <archive>") != null);
+}
+
+test "update: a repair of the same version keeps a Lean component that matches its pin and asks for nothing" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const release = try leanRelease(&env, "0.19.0", "lean-0.19.0");
+    try env.installDirect(release, null);
+    try installedLean(&env, "lean-0.19.0");
+    try env.publish(release, false);
+    try env.setLatest("0.19.0");
+    try serveLean(&env, "lean-0.19.0");
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(env.arena(), &.{ env.prefix, "share", "doc", "README.md" }), .data = "damaged" });
+
+    const outcome = try env.run(.{});
+    try testing.expectEqual(update.Action.repair, outcome.action);
+    try testing.expect(!env.mirror.requested("/lean/kernel"));
+    try testing.expect(!ranLeanInstall(&env));
+    try testing.expectEqualStrings("lean-0.19.0", try readText(&env, try libexecPath(&env, LEAN_KERNEL)));
+}
+
+test "update: an installed Lean component that does not match the new release's pin is replaced" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(try leanRelease(&env, "0.19.0", "lean-0.19.0"), null);
+    try installedLean(&env, "lean-0.19.0");
+    try env.publish(try leanRelease(&env, "0.20.0", "lean-0.20.0"), false);
+    try env.setLatest("0.20.0");
+    try serveLean(&env, "lean-0.20.0");
+
+    const outcome = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    try testing.expect(env.mirror.requested("/lean/kernel"));
+    try testing.expectEqualStrings("lean-0.20.0", try readText(&env, try libexecPath(&env, LEAN_KERNEL)));
+}
+
+test "update: Lean kernels an earlier run moved aside as .old are removed, and other files there are kept" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+    const leftovers = [_][]const u8{ "metacodes-lean-kernel.exe.4242.old", "metacodes-formal-kernel.exe.4242.7.old" };
+    const kept = [_][]const u8{ "notes.old", "metacodes-lean-kernel.exe.old" };
+    for (leftovers ++ kept) |name| {
+        const path = try libexecPath(&env, name);
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "x" });
+    }
+
+    _ = try env.run(.{});
+    for (leftovers) |name| try testing.expect(!present(try libexecPath(&env, name)));
+    for (kept) |name| try testing.expect(present(try libexecPath(&env, name)));
 }
