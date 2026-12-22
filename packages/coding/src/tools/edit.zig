@@ -832,9 +832,10 @@ test "EditTool after a ranged read of a file of 10 MB or more succeeds" {
     const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
     try std.testing.expect(fd >= 0);
     try std.testing.expect(pfs.writeAll(fd, "first line to change\n"));
-    const filler = "filler line that the edit never touches\n" ** 1024;
+    const filler = "x" ** 65536;
     var written: u64 = 0;
     while (written < read.STREAM_PATH_MIN_SIZE) : (written += filler.len) try std.testing.expect(pfs.writeAll(fd, filler));
+    try std.testing.expect(pfs.writeAll(fd, "\n"));
     _ = pfs.close(fd);
 
     var rs = @import("../core/read_state.zig").ReadState.init(a);

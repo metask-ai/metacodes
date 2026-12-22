@@ -22,10 +22,9 @@ use metacodes_tui::transcript::CellKind;
 const FORK_SENTINEL: &str = "FORK_SKILL_RULES_SENTINEL";
 
 fn workspace_hash(sandbox: &kernel_support::Sandbox) -> String {
-    metacodes_tui::kernel::lean_wait::workspace_cwd_hashes(&sandbox.workspace)
-        .into_iter()
-        .next()
-        .expect("a workspace hash")
+    metacodes_tui::kernel::lean_wait::session_cwd_hash(
+        sandbox.workspace.to_str().expect("utf-8 workspace"),
+    )
 }
 
 fn state_project(sandbox: &kernel_support::Sandbox) -> PathBuf {
