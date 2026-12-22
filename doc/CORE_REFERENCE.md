@@ -908,13 +908,22 @@ glm-5.3-flash:catalog 推出的可用输入 917,504,实测 ≈883K 就拒)。所
 (`MIN_AUTO_COMPACT_THRESHOLD`)不高于 blocking limit:可用输入不到 35K 时(小窗口,或学到的上限很小),
 请求到 blocking limit 先做摘要压缩,压不下来才在本地停下。三个 buffer 按
 `effective/200K` 线性放大(`context_pressure.scaledBuffer`,1M 窗口上仍是 6.5%/10%/1.5%,而不是
-1.3%/2%/0.3%)。学到的上限按 (endpoint, model) 记在 `~/.metacodes/context_caps.json`
+1.3%/2%/0.3%)。输出上限占满窗口时(可用输入连系统提示词和工具都放不下,而换成常规的输出预留就放得下),服务端还没表态就
+照原样发出去,本地只按窗口的一半预留,由服务端决定收不收;服务端已经因此拒过、max_tokens 又没变时,
+Run 直接停下,`model_error` 写明输出上限、窗口和该改什么(`agent_loop.OutputCrowding`,#1749),
+不做压缩:压缩只会丢历史,腾不出这个空间。学到的上限按 (endpoint, model) 记在 `~/.metacodes/context_caps.json`
 (`METACODES_CONTEXT_CAPS_FILE` 覆盖,置空则不落盘;测试构建默认不落盘),下个 session 从第一轮起就
 在墙内。
 
+**学到的上限跟着当前的输出上限走**(#1749)。服务端说的若是总窗口,记下总窗口和当时的 max_tokens,用的时候
+再减去当前请求的 max_tokens;max_tokens 没变时沿用服务端自己算出的输入上限(它计入的输出可能不等于我们的
+值)。只有观测值、没有数字时,这个下界只在 max_tokens 相同的请求上生效。服务端明说是输入上限的,与
+max_tokens 无关,照原样用。每条记录用 `limit`(`input` / `window` / `observed`)写明是哪一种;旧版本写的
+记录没有这个字段,读得懂但不套用,下一次被拒时重新学。旧版本读新文件只看 `input_cap`,行为与以前相同。
+
 **撞墙是一次测量,不是一个要绕过的坑**。采样请求被拒为 context-window-exceeded 时
 (`recoverContextWindowExceeded`):① 从错误正文解析数字(`error_class.parseContextWindowNumbers`,
-多方言尽力而为),有则记 `.server_message`,没有则用上次被接受的 prompt 大小记 `.observed`(任何后端
+多方言尽力而为,含 Anthropic 的 `exceed context limit: A + B > C`),有则记 `.server_message`,没有则用上次被接受的 prompt 大小记 `.observed`(任何后端
 都提供的下界)。只有紧跟在措辞后面、写成上限的数字才算数:`context length exceeded. Request ID: 987654`
 里的请求 ID 不是上限(#1296);`Input exceeds the context limit (N tokens)` 没说 N 是输入上限还是总上限
 (`unspecified_limit`),按总上限读,扣掉请求的 max_tokens。模型名不超过 256 字节
@@ -938,7 +947,7 @@ glm-5.3-flash:catalog 推出的可用输入 917,504,实测 ≈883K 就拒)。所
 `context length (N tokens)` 一直按总上限读,压力模型对每个窗口也先扣输出预留。Host 从 fork 换到官方包
 (MetaWork)要知道三件事:同一条拒绝学到的上限比 fork 小 max_tokens,自动压缩相应提前;给了
 `ModelProfileV1` 的模型,`describe` 的 `max_input_tokens` 和工具结果预算跟着这个较小的值;fork 写下的
-`context_caps.json` 这里读得懂,其中按输入上限存的值沿用到下一次被拒,那时换成 N − max_tokens。
+`context_caps.json` 这里读得懂,但没有写明口径的记录不套用,等下一次被拒重新学。
 
 模型可用 `ReadArtifact` 指定偏移量分段读取已保存的输出。
 读取失败时分四种情况告诉模型,只有 store 里确实没有才说没有:ID 不在 store 里(含本 session 还没存过
@@ -1241,7 +1250,7 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
   `insufficient_system_resource`、`aborted`、`network_error`、`error` 收尾是供应商自己的失败,走流内失败与重发规则,
   不算异常终止。压缩摘要同样拒收异常终止的文本;只被 `max_tokens` 截断的摘要保留并注明被截断。
 - **续写额度用尽后仍被截断 = 显式未完成**(issue #394):一个 `run` 至多**连续**续写
-  `MAX_CONTINUATIONS`(3)次;某轮不再以 max-token 收尾或带了 tool_use(模型已恢复)时连续计数
+  `MAX_CONTINUATIONS`(3)次;某轮不再以 max-token 收尾,或带了 tool_use 且参数都完整(模型已恢复)时连续计数
   归零,所以长任务里分散的截断不会累计耗尽额度(`RunResult.continuations` 仍记总数)。额度用尽后,没有 tool_use 的一轮仍以 max-token 终止(Anthropic `max_tokens`、chat
   `length`、Responses `response.incomplete` + `max_output_tokens`、Gemini `MAX_TOKENS`)→
   `stop_reason=max_tokens_exhausted`,该段定性 `partial`,不再走主机门、Stop hook 与 `final`
@@ -1252,6 +1261,15 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
   可接着跑下一个 Run(`AGENTCORE_BINARY_ABI.md`)。此前只有无正文的一轮走这里,带正文的被当成完成的回答
   (`end_turn` / `final`,退出码 0)。完整的 tool_use 照常执行,不算耗尽;续写中途正常收尾
   的仍是一个 `final` 回答。
+- **参数没收完的工具调用不执行**(issue #1745):一轮以 max-token 终止,且某个 tool_use 收到的参数不是
+  合法 JSON 时,这个调用不修补、不执行,回一条 `invalid_args` 错误(`ToolArgumentsTruncated`),告诉模型
+  输出被截断、请缩短或拆分后重发;同一轮里参数完整的调用照常执行。以其他已知原因收尾的一轮不变,参数照旧
+  修补后执行。历史里存的是修补后的合法 JSON。此前残缺参数按修补结果执行:截在字符串中间时变成 `{}`,工具
+  报缺参数,模型不知道自己被截断;截在字段边界时缺掉后面的可选参数,或数字被截短。连续计数与续写共用:
+  连续第 4 轮仍有被截断的调用时,结果提交进对话后以 `max_tokens_exhausted` 停下
+  (`RunResult.tool_calls_truncated=true`,`model_error` 的 `message` 说明是工具调用被截断)。工具名之后
+  一个参数字节都没到时,适配层给的是 `{}`:本轮最后一个调用是 `{}`、而这个工具有必填参数,同样算被截断;
+  没有必填参数的工具照常执行。Gemini 的调用整块到达,不会残缺。
 - **permission 门不可挂起**:权限确认是 `executeSlots` 前的同步门,异步挂起暂不覆盖(out of scope)。
 - **Bash 的文件修改是工作区观测,不是命令自报**(§3.2.2)。被忽略的文件、symlink、工作区根之外
   的路径看不见;同一执行窗口里其他写者的修改会算进这次调用(包括此前转入后台、仍在运行的作业);
