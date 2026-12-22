@@ -544,6 +544,7 @@ pub fn openPrivateWrite(path_z: [*:0]const u8) pfs.Fd {
 }
 
 pub fn openPrivateRead(path_z: [*:0]const u8) pfs.Fd {
+    if (@import("builtin").os.tag == .windows) return pfs.openReadShared(path_z);
     return pfs.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
 }
 
@@ -602,29 +603,26 @@ test "a child spawned while a private file is open for writing cannot write into
     try std.testing.expectEqualStrings("", try tmp.dir.readFile(std.testing.io, "auth.json", &read_buf));
 }
 
-test "a private reader does not stop an atomic replace of the file it holds, and keeps the bytes it opened" {
+test "writeAtomicPrivate replaces a file while a private reader still holds it open, and that reader keeps the bytes it opened" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "old-bytes" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json.tmp", .data = "new-bytes" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old-bytes" });
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
-    var target_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const target = try std.fmt.bufPrintZ(&target_buf, "{s}/config.json", .{dir});
-    var staged_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const staged = try std.fmt.bufPrintZ(&staged_buf, "{s}/config.json.tmp", .{dir});
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, "{s}/auth.json", .{dir});
 
-    const reader = openPrivateRead(target);
+    const reader = openPrivateRead(path);
     try std.testing.expect(reader >= 0);
     defer pfs.close(reader);
-    try std.testing.expectEqual(@as(c_int, 0), pfs.renameReplace(staged, target));
+    try writeAtomicPrivate(std.testing.allocator, path, "new-bytes");
 
     var held_buf: [32]u8 = undefined;
     const held = pfs.read(reader, &held_buf);
     try std.testing.expect(held >= 0);
     try std.testing.expectEqualStrings("old-bytes", held_buf[0..@intCast(held)]);
     var fresh_buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("new-bytes", try tmp.dir.readFile(std.testing.io, "config.json", &fresh_buf));
+    try std.testing.expectEqualStrings("new-bytes", try tmp.dir.readFile(std.testing.io, "auth.json", &fresh_buf));
 }
 
 test "a child spawned while a private file is open for reading cannot read it" {
