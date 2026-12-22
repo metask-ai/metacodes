@@ -678,24 +678,14 @@ test "T11: a Gemini title response that stops on a malformed function call or a 
     }
 }
 
-const VendorSwitchHook = struct {
-    session: *cc.agent_session.AgentSession,
-    new_url: []const u8,
-    err: ?anyerror = null,
-    ran: bool = false,
+const ConnectGate = struct {
+    entered: std.atomic.Value(bool) = .init(false),
+    release: std.atomic.Value(bool) = .init(false),
 
     fn run(ctx: *anyopaque) void {
-        const self: *VendorSwitchHook = @ptrCast(@alignCast(ctx));
-        self.session.setRoute(.{
-            .provider_kind = .openai,
-            .provider_id = "deepseek",
-            .api_key = "new-vendor-key-2222",
-            .model = "deepseek-chat",
-            .base_url = self.new_url,
-        }) catch |e| {
-            self.err = e;
-        };
-        self.ran = true;
+        const self: *ConnectGate = @ptrCast(@alignCast(ctx));
+        self.entered.store(true, .release);
+        while (!self.release.load(.acquire)) std.Thread.yield() catch {};
     }
 };
 
@@ -748,17 +738,26 @@ test "T12: a vendor switch that lands between the end of the reply and the title
         writer.flush(lease.conversation);
     }
 
-    var hook = VendorSwitchHook{ .session = session, .new_url = new_url };
+    var gate = ConnectGate{};
     var runner = AutoTitleRunner.init(a);
     defer runner.deinit();
     try testing.expect(runner.maybeStartAfterRunForTest(session, &writer, r1.stop_reason, .{
         .base = .{ .tty_skip_model_override = false },
-        .before_connect_hook = .{ .ctx = &hook, .runFn = VendorSwitchHook.run },
+        .before_connect_hook = .{ .ctx = &gate, .runFn = ConnectGate.run },
     }));
+    {
+        defer gate.release.store(true, .release);
+        try waitForFlag(&gate.entered, 5_000);
+        try session.setRoute(.{
+            .provider_kind = .openai,
+            .provider_id = "deepseek",
+            .api_key = "new-vendor-key-2222",
+            .model = "deepseek-chat",
+            .base_url = new_url,
+        });
+    }
     runner.waitIdle();
 
-    try testing.expect(hook.ran);
-    try testing.expectEqual(@as(?anyerror, null), hook.err);
     try testing.expectEqualStrings("deepseek-chat", session.model);
     try testing.expectEqual(@as(usize, 0), new_server.requestCount());
     try testing.expectEqual(@as(usize, 2), old_server.requestCount());
@@ -807,9 +806,7 @@ test "T14: a Metask session whose own gateway catalog says its model serves Mess
         const bodies = [_][]const u8{ turn1, title_body };
         var server = try harness.MockServer.startCassette(&bodies, 0);
         defer server.stop();
-        const origin = try server.urlOwned(a);
-        defer a.free(origin);
-        const base_url = try std.fmt.allocPrint(a, "{s}{s}", .{ origin, c.path });
+        const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ server.port, c.path });
         defer a.free(base_url);
 
         const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
@@ -857,6 +854,10 @@ test "T14: a Metask session whose own gateway catalog says its model serves Mess
         runner.waitIdle();
 
         try testing.expectEqual(@as(usize, 2), server.requestCount());
+        const turn_req = server.requestAt(0) orelse return error.TestMissingRequest;
+        const turn_line = try std.fmt.allocPrint(a, "POST {s} ", .{c.path});
+        defer a.free(turn_line);
+        try testing.expectStringStartsWith(turn_req.raw, turn_line);
         const title_req = server.requestAt(1) orelse return error.TestMissingRequest;
         try testing.expectStringStartsWith(title_req.raw, "POST /v1/messages ");
         try testing.expect(std.mem.indexOf(u8, title_req.raw, "Bearer gateway-key-3333") != null);
@@ -888,9 +889,7 @@ test "T14: a Metask session whose own gateway catalog cannot vouch for turning r
     const bodies = [_][]const u8{ turn1, turn1 };
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
-    const origin = try server.urlOwned(a);
-    defer a.free(origin);
-    const base_url = try std.fmt.allocPrint(a, "{s}/v1/messages", .{origin});
+    const base_url = try server.urlOwned(a);
     defer a.free(base_url);
 
     const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
