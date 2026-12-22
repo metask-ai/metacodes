@@ -549,6 +549,11 @@
     "session_id": "0196b2c0a1f2000000000001",
     "deleted": true
   },
+  "transcript_delete_session_legacy_retained": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "deleted": true,
+    "legacy_retained": "/home/user/.metacodes/projects/3f2a9c1d5e7b8a04/0196b2c0a1f2000000000001"
+  },
   "transcript_export_session": {
     "session_id": "0196b2c0a1f2000000000001",
     "dest_dir": "/host/outbox/report-1",
