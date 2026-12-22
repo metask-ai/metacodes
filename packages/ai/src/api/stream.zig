@@ -792,6 +792,10 @@ pub const StopReason = enum {
     stop_sequence,
     pause_turn,
     refusal,
+    content_filtered,
+    context_window_exceeded,
+    malformed_tool_call,
+    cancelled,
 
     pub fn fromStr(s: []const u8) StopReason {
         if (std.mem.eql(u8, s, "end_turn")) return .end_turn;
@@ -800,7 +804,22 @@ pub const StopReason = enum {
         if (std.mem.eql(u8, s, "stop_sequence")) return .stop_sequence;
         if (std.mem.eql(u8, s, "pause_turn")) return .pause_turn;
         if (std.mem.eql(u8, s, "refusal")) return .refusal;
+        if (std.mem.eql(u8, s, "content_filter") or std.mem.eql(u8, s, "content_filtered")) return .content_filtered;
+        if (std.mem.eql(u8, s, "model_context_window_exceeded")) return .context_window_exceeded;
         return .unknown;
+    }
+
+    pub fn isAbnormalTerminal(self: StopReason) bool {
+        return switch (self) {
+            .pause_turn,
+            .refusal,
+            .content_filtered,
+            .context_window_exceeded,
+            .malformed_tool_call,
+            .cancelled,
+            => true,
+            .unknown, .end_turn, .tool_use, .max_tokens, .stop_sequence => false,
+        };
     }
 };
 
@@ -1389,6 +1408,13 @@ pub const EventIterator = struct {
                         if (findTopLevelStringField(delta_obj, "stop_reason")) |sr| {
                             self.last_stop_reason = StopReason.fromStr(sr);
                             if (sr.len > 0) self.stop_reported = true;
+                            if (self.last_stop_reason.isAbnormalTerminal()) {
+                                model_error.noteAbnormalStop(
+                                    if (self.last_stop_reason == .context_window_exceeded) .context_window else .unknown,
+                                    sr,
+                                    "",
+                                );
+                            }
                             if (std.mem.eql(u8, sr, "max_tokens")) {
                                 self.logWarn("response hit max_tokens limit — increase max_tokens in request to get longer replies", .{});
                             } else {
@@ -1922,11 +1948,41 @@ test "EventIterator: incomplete stream before stop_reason does not emit speculat
 
 test "EventIterator: an unrecognized stop_reason still counts as reported" {
     const sse =
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"}}\n\n";
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"future_unrecognized_stop\"}}\n\n";
     var reader = std.Io.Reader.fixed(sse);
     var it = EventIterator.init(&reader);
     try std.testing.expect(try it.next(std.testing.allocator) == null);
     try std.testing.expect(it.last_stop_reason == .unknown);
+}
+
+test "EventIterator: model_context_window_exceeded and refusal record abnormal stop and model_error" {
+    for ([_]struct { raw: []const u8, expected: StopReason, cat: model_error.Category }{
+        .{ .raw = "model_context_window_exceeded", .expected = .context_window_exceeded, .cat = .context_window },
+        .{ .raw = "refusal", .expected = .refusal, .cat = .unknown },
+        .{ .raw = "pause_turn", .expected = .pause_turn, .cat = .unknown },
+    }) |case| {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        model_error.noteResponseHead(200, "req_test_1731", null, "");
+
+        var sse_buf: [256]u8 = undefined;
+        const sse = try std.fmt.bufPrint(
+            &sse_buf,
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}}}}\n\n",
+            .{case.raw},
+        );
+        var reader = std.Io.Reader.fixed(sse);
+        var it = EventIterator.init(&reader);
+        try std.testing.expect(try it.next(std.testing.allocator) == null);
+        try std.testing.expectEqual(case.expected, it.last_stop_reason);
+        try std.testing.expect(capture.has_failure);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqual(case.cat, detail.category);
+        try std.testing.expectEqualStrings(case.raw, detail.view().code.?);
+        try std.testing.expectEqual(@as(?u16, 200), detail.http_status);
+    }
 }
 
 test "EventIterator: message_stop without any stop_reason is StreamIncomplete" {

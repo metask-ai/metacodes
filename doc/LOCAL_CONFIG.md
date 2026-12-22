@@ -222,7 +222,37 @@ object in `<state root>/config.json`:
 - `METACODES_LEAN_KERNEL_AUTO_DOWNLOAD` (`1`/`true` or `0`/`false`) overrides
   `config.json` when set; invalid values are rejected.
 - `metacodes lean status` and `metacodes doctor` parse, validate, and report
-  this setting. Automatic download triggers are wired in a later change.
+  this setting.
+- When a project has active project rules, opening a session starts a silent
+  background prefetch without prompting. `project_rule_activation.lookupActiveRules`
+  finds them by checking, in order, for `project-rules/active.json` under:
+  `<state root>/projects/<hash>/`; the session directory's parent (beside the
+  session); the sibling `<sessions root>/projects/<hash>/`; and the old
+  sessions root's `projects/<session hash>/` and `projects/<hash>/`. Each
+  `<hash>` runs over the canonical hash, then the legacy hashes (the path as
+  given and, on Windows, the backslash spelling) of the git repository root
+  found from the working directory, the project root and the working
+  directory. The first location with an active pointer is enforced, verified
+  against whichever of those roots its pointer records (a pointer recorded for
+  another project is refused); a later location with a different pointer is
+  named in a one-line note and not enforced. A location that cannot be
+  checked (permission or IO error) refuses the Run with
+  `ProjectRulesLookupUnavailable` and its path. When
+  `require_state_root` is set and `state_root` is unavailable, lookup fails
+  closed with `ProjectRulesStateRootUnavailable` and performs zero network
+  requests. Headless (`-p`), enforced `agent_session` Runs, `FormalAuditTask`
+  (`task_audit`), and the `promoteEnsuringKernel` / `rule_evaluation` ensure
+  helpers wait up to 60 seconds (cancellable via `Esc` in the TUI) for Lean to
+  become ready, then fail closed with a `metacodes lean install` hint if
+  download fails, times out, is cancelled, is disabled via `auto_download: false`,
+  or lacks a compile-time archive pin. `self_evolution.loadProvisionalGate`
+  checks `collectEnvelopes()` first so an empty KG triggers zero requests and
+  degrades gracefully on failure. Projects without active project rules perform
+  zero network requests.
+- Headless (`-p`) writes progress and failure hints as single lines to stderr
+  only, keeping stdout and `--json` clean. The TUI shows a transient single-line
+  `正在准备 Lean 组件` indicator only while a Run is actively waiting on Lean
+  installation (never during silent idle prefetch).
 
 Offline management commands:
 

@@ -1533,8 +1533,7 @@ test "L2 #933 SessionHost suspend mode: a request recorded without its Run's set
     const state_root = try subdir(&dirs.tmp, "state", &state_buf);
     const journal_root = try std.fmt.allocPrint(a, "{s}/sessions", .{state_root});
     defer a.free(journal_root);
-    const ws_hash = try cc.transcript.sessionCwdHash(a, dirs.workspace);
-    const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, ws_hash[0..] });
+    const rules_dir = try std.fmt.allocPrint(a, "{s}/project-rules", .{state_root});
     defer a.free(rules_dir);
     const active = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ rules_dir, cc.project_rule_bundle.ACTIVE_FILE }, 0);
     defer a.free(active);
