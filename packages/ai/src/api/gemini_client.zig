@@ -672,6 +672,12 @@ const GeminiStream = struct {
         }
     }
 
+    fn noteAbnormalFinish(self: *GeminiStream, code: []const u8, raw_message: ?[]const u8) !void {
+        const message = try util_json.unescapeString(raw_message orelse "", self.allocator);
+        defer self.allocator.free(message);
+        model_error.noteAbnormalStop(.unknown, code, message);
+    }
+
     /// 解析一个 Gemini SSE chunk(完整 GenerateContentResponse JSON)→ 中立 StreamEvent。
     fn parseChunk(self: *GeminiStream, data: []const u8) !?StreamEvent {
         // 流中途的服务端报错:`data: {"error":{"code":…,"message":…,"status":…}}`,没有候选。
@@ -685,13 +691,13 @@ const GeminiStream = struct {
             self.last_stop = mapGeminiFinish(fr);
             self.stop_reported = true;
             if (self.last_stop.isAbnormalTerminal()) {
-                model_error.noteAbnormalStop(.unknown, fr, "");
+                try self.noteAbnormalFinish(fr, report.message);
             }
         } else if (report.block_reason) |br| {
             // 整条 prompt 被拒:没有候选、也就没有 finishReason,但流确实说清了它为什么停。
             self.last_stop = .content_filtered;
             self.stop_reported = true;
-            model_error.noteAbnormalStop(.unknown, br, "");
+            try self.noteAbnormalFinish(br, report.message);
         }
 
         // usageMetadata → 中立 UsageDelta(含 cachedContentTokenCount → cache_read,经 cache.zig)。
@@ -902,6 +908,7 @@ fn firstCandidateParts(data: []const u8) ?[]const u8 {
 const StopReport = struct {
     finish_reason: ?[]const u8 = null,
     block_reason: ?[]const u8 = null,
+    message: ?[]const u8 = null,
 };
 
 fn stopReport(data: []const u8) StopReport {
@@ -917,13 +924,17 @@ fn stopReport(data: []const u8) StopReport {
             if (jsonString(util_json.topLevelField(candidate.obj, "finishReason"))) |fr| {
                 if (fr.len == 0 or std.mem.eql(u8, fr, "FINISH_REASON_UNSPECIFIED")) continue;
                 report.finish_reason = fr;
+                report.message = util_json.topLevelStringField(candidate.obj, "finishMessage");
                 break;
             }
         }
     };
     if (util_json.topLevelObjectField(data, "promptFeedback")) |feedback| {
         if (jsonString(util_json.topLevelField(feedback, "blockReason"))) |reason| {
-            if (reason.len != 0) report.block_reason = reason;
+            if (reason.len != 0) {
+                report.block_reason = reason;
+                if (report.finish_reason == null) report.message = util_json.topLevelStringField(feedback, "blockReasonMessage");
+            }
         }
     }
     return report;
@@ -2179,4 +2190,28 @@ test "GeminiStream: every allocation failure surfaces and frees" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, readGeminiAndDrop, .{
         "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"t\\uD83D\"},{\"text\":\"x\\uD83D\"}]}}]}\n\n" ++ GEMINI_PRETTY,
     });
+}
+
+fn replayGeminiAbnormal(a: std.mem.Allocator, sse: []const u8, code: []const u8, message: []const u8) !void {
+    var capture: model_error.Capture = .{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
+    var stop: StopReason = .unknown;
+    a.free(try replayGemini(a, sse, &stop));
+    try std.testing.expect(stop.isAbnormalTerminal());
+    var detail: model_error.Detail = .{};
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings(code, detail.view().code.?);
+    try std.testing.expectEqualStrings(message, detail.view().message);
+}
+
+test "Gemini finishMessage and blockReasonMessage reach the recorded failure" {
+    const a = std.testing.allocator;
+    try std.testing.checkAllAllocationFailures(a, replayGeminiAbnormal, .{
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"cut\"}]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"finishMessage\":\"Malformed call: \\\"print(\\\"\"}]}\n\n",
+        "MALFORMED_FUNCTION_CALL",
+        "Malformed call: \"print(\"",
+    });
+    try replayGeminiAbnormal(a, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"Blocked.\"}}\n\n", "SAFETY", "Blocked.");
+    try replayGeminiAbnormal(a, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n", "SAFETY", "The model stopped before completing an answer (SAFETY).");
 }

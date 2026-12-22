@@ -1825,10 +1825,12 @@ pub const EventIterator = struct {
                             self.last_stop_reason = StopReason.fromStr(sr);
                             if (sr.len > 0) self.stop_reported = true;
                             if (self.last_stop_reason.isAbnormalTerminal()) {
+                                const explanation = try stopExplanation(allocator, delta_obj);
+                                defer if (explanation) |text| allocator.free(text);
                                 model_error.noteAbnormalStop(
                                     if (self.last_stop_reason == .context_window_exceeded) .context_window else .unknown,
                                     sr,
-                                    "",
+                                    explanation orelse "",
                                 );
                             }
                             if (std.mem.eql(u8, sr, "max_tokens")) {
@@ -1897,6 +1899,12 @@ pub const EventIterator = struct {
         if (self.req_id) |id| log.warnId("stream", id, fmt, args) else log.warn("stream", fmt, args);
     }
 };
+
+fn stopExplanation(allocator: std.mem.Allocator, delta: []const u8) !?[]u8 {
+    const details = findTopLevelObjectField(delta, "stop_details") orelse return null;
+    const raw = util_json.topLevelStringField(details, "explanation") orelse return null;
+    return try util_json.unescapeString(raw, allocator);
+}
 
 /// 用 std.json.Scanner 校验累加后的 input_json 是否是合法 JSON object。
 /// 成功返 void；失败返 error.InvalidJson。用 Scanner 而不是 parseFromSlice 是因为
@@ -3230,4 +3238,32 @@ test "signed thinking: an abnormal stop keeps the item back, with the tool call 
 test "signed thinking: allocation failures across held escapes, joined events and the item never leak" {
     inline for (.{ SIGNED_TOOL_TURN ++ BLOCK_END ++ comptime stopWith("tool_use"), SIGNED_TOOL_TURN ++ comptime stopWith("refusal") }) |wire|
         try std.testing.checkAllAllocationFailures(std.testing.allocator, SignedRead.readAndFree, .{@as([]const u8, wire)});
+}
+
+fn replayRefusalDetails(a: std.mem.Allocator, details: []const u8, expected: []const u8) !void {
+    var capture: model_error.Capture = .{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
+    var sse_buf: [512]u8 = undefined;
+    const sse = try std.fmt.bufPrint(&sse_buf, "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"refusal\"{s}}}}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n", .{details});
+    var reader = std.Io.Reader.fixed(sse);
+    var it = EventIterator.init(&reader);
+    defer it.deinit(a);
+    while (try it.next(a)) |event| event.deinit(a);
+    var detail: model_error.Detail = .{};
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings("refusal", detail.view().code.?);
+    try std.testing.expectEqualStrings(expected, detail.view().message);
+}
+
+test "EventIterator: a refusal carries the provider's explanation, or a message of our own without one" {
+    const fallback = "The model stopped before completing an answer (refusal).";
+    const a = std.testing.allocator;
+    try std.testing.checkAllAllocationFailures(a, replayRefusalDetails, .{
+        ",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"Declined: \\\"cyber\\\" \\u4e2d.\"}",
+        "Declined: \"cyber\" 中.",
+    });
+    try replayRefusalDetails(a, ",\"stop_details\":{\"type\":\"refusal\",\"category\":null,\"explanation\":null}", fallback);
+    try replayRefusalDetails(a, ",\"stop_details\":null", fallback);
+    try replayRefusalDetails(a, "", fallback);
 }
