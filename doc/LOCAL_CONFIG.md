@@ -279,6 +279,13 @@ Offline management commands:
 - `metacodes lean remove`: remove installed Lean kernel files and installer
   leftovers while preserving `<state root>/project-rules/`.
 
+The kernel goes into `<prefix>/libexec/metacodes/` when that directory can be
+created and written, and into `<state root>/components/lean-kernel/` otherwise
+(a read-only install, or only its `libexec` read-only); when neither can be
+written, `lean install` names both directories and why. An installed kernel in
+either place is used before `auto_download` is looked at: the switch only
+decides whether a missing kernel may be downloaded.
+
 An installed kernel that no longer matches this build's pin (left by an
 upgrade, replaced by hand, or damaged; `lean status` and `doctor` report
 `corrupt` or `digest_mismatch`) is reinstalled the next time Lean is needed,
