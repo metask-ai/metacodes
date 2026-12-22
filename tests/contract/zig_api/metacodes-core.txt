@@ -1228,6 +1228,16 @@ metacodes-core.conversation.MessagePosition.ordinal: fn ordinal(self: MessagePos
 metacodes-core.conversation.MessagePosition.index: fn index(self: MessagePosition) usize
 metacodes-core.conversation.RewindError: const = error{ PositionOutOfRange, NotUserMessage, PositionCompacted, }
 metacodes-core.conversation.isUserPrompt: fn isUserPrompt(m: msg.Message) bool
+metacodes-core.conversation.SignedReplays: struct
+metacodes-core.conversation.SignedReplays.entries: [16]Entry = @splat(.{})
+metacodes-core.conversation.SignedReplays.next: usize = 0
+metacodes-core.conversation.SignedReplays.Route: enum(u64)
+metacodes-core.conversation.SignedReplays.Route.none = 0
+metacodes-core.conversation.SignedReplays.Route._
+metacodes-core.conversation.SignedReplays.Route.of: fn of(endpoint: []const u8, model: []const u8) Route
+metacodes-core.conversation.SignedReplays.noteRefused: fn noteRefused(self: *SignedReplays, route: Route) void
+metacodes-core.conversation.SignedReplays.noteAccepted: fn noteAccepted(self: *SignedReplays, route: Route) void
+metacodes-core.conversation.SignedReplays.stopped: fn stopped(self: *const SignedReplays, route: Route) bool
 metacodes-core.conversation.Conversation: struct
 metacodes-core.conversation.Conversation.allocator: std.mem.Allocator
 metacodes-core.conversation.Conversation.messages: std.ArrayList(msg.Message)
@@ -1237,6 +1247,7 @@ metacodes-core.conversation.Conversation.compact_summary: ?[]u8 = null
 metacodes-core.conversation.Conversation.mutation_version: u64 = 0
 metacodes-core.conversation.Conversation.shrink_epoch: u64 = 0
 metacodes-core.conversation.Conversation.usage_anchor: ?UsageAnchor = null
+metacodes-core.conversation.Conversation.signed_replays: SignedReplays = .{}
 metacodes-core.conversation.Conversation.snapshot_mutex: sync.Mutex = .{}
 metacodes-core.conversation.Conversation.init: fn init(allocator: std.mem.Allocator) Conversation
 metacodes-core.conversation.Conversation.deinit: fn deinit(self: *Conversation) void
@@ -1319,6 +1330,7 @@ metacodes-core.compact_summary.summarize: fn summarize( allocator: std.mem.Alloc
 metacodes-core.compact_summary.summarizeWithModel: fn summarizeWithModel( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, ) ?[]u8
 metacodes-core.compact_summary.summarizeAbortable: fn summarizeAbortable( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, abort: *const AbortSignal, usage_out: *UsageDelta, ) error{Aborted}!?[]u8
 metacodes-core.compact_summary.summarizeAbortableWithGate: fn summarizeAbortableWithGate( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, abort: *const AbortSignal, usage_out: *UsageDelta, gate: ?@import("request_gate.zig").Gate, ) error{ Aborted, RequestBudgetDenied }!?[]u8
+metacodes-core.compact_summary.isCompactedHistory: fn isCompactedHistory(allocator: std.mem.Allocator, text: []const u8) bool
 metacodes-core.compact_summary.applySummaryPrefix: fn applySummaryPrefix(allocator: std.mem.Allocator, summary_suffix: []const u8) ![]u8
 metacodes-core.compact_summary.buildTaskAnchor: fn buildTaskAnchor(allocator: std.mem.Allocator, tasks: *task_store.TaskStore) ?[]u8
 metacodes-core.compact_summary.appendTaskAnchor: fn appendTaskAnchor(allocator: std.mem.Allocator, summary: []u8, anchor: ?[]const u8) []u8
@@ -6823,6 +6835,11 @@ metacodes-core.context_pressure.TOKEN_WARNING_BUFFER_TOKENS: const usize = 20_00
 metacodes-core.context_pressure.BUFFER_REFERENCE_WINDOW_TOKENS: const usize = 200_000
 metacodes-core.context_pressure.scaledBuffer: fn scaledBuffer(base: usize, effective_window: usize) usize
 metacodes-core.context_pressure.requestOutputTokens: fn requestOutputTokens(listed_output_tokens: u32, raw_context_window: u32) u32
+metacodes-core.context_pressure.Window: union(enum)
+metacodes-core.context_pressure.Window.host_declared: u32
+metacodes-core.context_pressure.Window.estimated: u32
+metacodes-core.context_pressure.Window.tokens: fn tokens(self: Window) u32
+metacodes-core.context_pressure.Window.outputReserve: fn outputReserve(self: Window, output_tokens: u32) u32
 metacodes-core.context_pressure.ContextPressure: struct
 metacodes-core.context_pressure.ContextPressure.Level: enum
 metacodes-core.context_pressure.ContextPressure.Level.low
@@ -8406,6 +8423,7 @@ metacodes-core.client.AnthropicProvider.maxTokensFn: *const fn (ctx: *anyopaque)
 metacodes-core.client.AnthropicProvider.maxInputTokensFn: *const fn (ctx: *anyopaque) u32
 metacodes-core.client.AnthropicProvider.maxTokensForFn: ?*const fn (ctx: *anyopaque, model: []const u8) u32 = null
 metacodes-core.client.AnthropicProvider.maxInputTokensForFn: ?*const fn (ctx: *anyopaque, model: []const u8) u32 = null
+metacodes-core.client.AnthropicProvider.outputReserveForFn: ?*const fn (ctx: *anyopaque, model: []const u8) u32 = null
 metacodes-core.client.AnthropicProvider.reasoningEffortFn: *const fn (ctx: *anyopaque) ?types.ReasoningEffort
 metacodes-core.client.AnthropicProvider.setReasoningEffortFn: ?*const fn (ctx: *anyopaque, effort: ?types.ReasoningEffort) void = null
 metacodes-core.client.AnthropicProvider.requestOverridesFn: *const fn (ctx: *anyopaque) request_overrides.RequestOverrides = defaultRequestOverrides
@@ -8433,6 +8451,7 @@ metacodes-core.client.AnthropicProvider.maxTokens: fn maxTokens(self: Provider) 
 metacodes-core.client.AnthropicProvider.maxInputTokens: fn maxInputTokens(self: Provider) u32
 metacodes-core.client.AnthropicProvider.maxInputTokensFor: fn maxInputTokensFor(self: Provider, model_override: ?[]const u8) u32
 metacodes-core.client.AnthropicProvider.maxTokensFor: fn maxTokensFor(self: Provider, model_override: ?[]const u8) u32
+metacodes-core.client.AnthropicProvider.outputReserveFor: fn outputReserveFor(self: Provider, model_override: ?[]const u8) u32
 metacodes-core.client.AnthropicProvider.reasoningEffort: fn reasoningEffort(self: Provider) ?types.ReasoningEffort
 metacodes-core.client.AnthropicProvider.setReasoningEffort: fn setReasoningEffort(self: Provider, effort: ?types.ReasoningEffort) !void
 metacodes-core.client.AnthropicProvider.requestOverrides: fn requestOverrides(self: Provider) request_overrides.RequestOverrides
@@ -8613,6 +8632,8 @@ metacodes-core.client.StreamResponse.abort: ?*const AbortSignal = null
 metacodes-core.client.StreamResponse.done: bool = false
 metacodes-core.client.StreamResponse.user_query: []const u8 = ""
 metacodes-core.client.StreamResponse.image_placeholder_ids: ?[]const []const u8 = null
+metacodes-core.client.StreamResponse.request_prefix: ?api_reasoning_item.Digest = null
+metacodes-core.client.StreamResponse.signed_thinking_sent: bool = false
 metacodes-core.client.StreamResponse.id: log.RequestId
 metacodes-core.client.StreamResponse.http_status: u16 = 0
 metacodes-core.client.StreamResponse.retry_attempt: u32 = 0
@@ -8636,6 +8657,13 @@ metacodes-core.api_stream: file
 metacodes-core.api_stream.MAX_SSE_LINE_BYTES: const usize = 16 * 1024 * 1024
 metacodes-core.api_stream.SseParser: struct
 metacodes-core.api_stream.SseParser.parseLine: fn parseLine(_: *SseParser, line: []const u8) ?[]const u8
+metacodes-core.api_stream.takeSseLine: fn takeSseLine( allocator: std.mem.Allocator, reader: *std.Io.Reader, overflow: *std.ArrayList(u8), ) error{ StreamTooLong, ReadFailed, OutOfMemory }!?[]const u8
+metacodes-core.api_stream.SseEventAssembler: struct
+metacodes-core.api_stream.SseEventAssembler.buffer: std.ArrayList(u8) = .empty
+metacodes-core.api_stream.SseEventAssembler.nesting: JsonNesting = .{}
+metacodes-core.api_stream.SseEventAssembler.delivered: bool = false
+metacodes-core.api_stream.SseEventAssembler.deinit: fn deinit(self: *SseEventAssembler, allocator: std.mem.Allocator) void
+metacodes-core.api_stream.SseEventAssembler.push: fn push( self: *SseEventAssembler, allocator: std.mem.Allocator, line: []const u8, ) error{ StreamTooLong, OutOfMemory }!?[]const u8
 metacodes-core.api_stream.SseEventType: enum
 metacodes-core.api_stream.SseEventType.message_start
 metacodes-core.api_stream.SseEventType.content_block_start
@@ -8669,6 +8697,7 @@ metacodes-core.api_stream.Event.thinking_delta: []u8
 metacodes-core.api_stream.Event.tool_use_start: ToolUseResult
 metacodes-core.api_stream.Event.web_search_result: WebSearchResultEvent
 metacodes-core.api_stream.Event.web_search_query: []u8
+metacodes-core.api_stream.Event.reasoning_item: []u8
 metacodes-core.api_stream.Event.usage: UsageDelta
 metacodes-core.api_stream.Event.done: void
 metacodes-core.api_stream.Event.deinit: fn deinit(self: Event, allocator: std.mem.Allocator) void
@@ -8709,6 +8738,7 @@ metacodes-core.api_stream.StopReason.content_filtered
 metacodes-core.api_stream.StopReason.context_window_exceeded
 metacodes-core.api_stream.StopReason.malformed_tool_call
 metacodes-core.api_stream.StopReason.cancelled
+metacodes-core.api_stream.StopReason.malformed_output
 metacodes-core.api_stream.StopReason.fromStr: fn fromStr(s: []const u8) StopReason
 metacodes-core.api_stream.StopReason.isAbnormalTerminal: fn isAbnormalTerminal(self: StopReason) bool
 metacodes-core.api_stream.StreamEvent = metacodes-core.client.StreamEvent
@@ -8717,6 +8747,7 @@ metacodes-core.api_stream.ApiResponse = metacodes-core.client.ApiResponse
 metacodes-core.api_stream.StreamHandle: struct
 metacodes-core.api_stream.StreamHandle.ctx: *anyopaque
 metacodes-core.api_stream.StreamHandle.image_placeholder_ids: ?[]const []const u8 = null
+metacodes-core.api_stream.StreamHandle.signed_thinking_sent: bool = false
 metacodes-core.api_stream.StreamHandle.nextFn: *const fn (ctx: *anyopaque) anyerror!?StreamEvent
 metacodes-core.api_stream.StreamHandle.deinitFn: *const fn (ctx: *anyopaque) void
 metacodes-core.api_stream.StreamHandle.stopReasonFn: *const fn (ctx: *anyopaque) StopReason
@@ -8747,6 +8778,15 @@ metacodes-core.api_stream.ProgressHook: struct
 metacodes-core.api_stream.ProgressHook.ctx: *anyopaque
 metacodes-core.api_stream.ProgressHook.call: *const fn (*anyopaque) void
 metacodes-core.api_stream.ProgressHook.keepalive: ?*const fn (*anyopaque) void = null
+metacodes-core.api_stream.reasoning_capture: struct
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails: struct
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.prefix: reasoning_item.Digest
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.arena: std.heap.ArenaAllocator
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.details: std.ArrayList(Detail) = .empty
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.init: fn init(allocator: std.mem.Allocator, prefix: reasoning_item.Digest) ReasoningDetails
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.deinit: fn deinit(self: *ReasoningDetails) void
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.observe: fn observe(self: *ReasoningDetails, delta: []const u8) !void
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.finish: fn finish(self: *ReasoningDetails) !?[]u8
 metacodes-core.api_stream.EventIterator: struct
 metacodes-core.api_stream.EventIterator.reader: *std.Io.Reader
 metacodes-core.api_stream.EventIterator.abort: ?*const AbortSignal = null
@@ -8757,11 +8797,18 @@ metacodes-core.api_stream.EventIterator.req_id: ?log.RequestId = null
 metacodes-core.api_stream.EventIterator.credential: ?model_error.SecretPrint = null
 metacodes-core.api_stream.EventIterator.last_stop_reason: StopReason = .unknown
 metacodes-core.api_stream.EventIterator.stop_reported: bool = false
+metacodes-core.api_stream.EventIterator.null_stop_seen: bool = false
 metacodes-core.api_stream.EventIterator.usage_reports: UsageReportCursor = .{}
 metacodes-core.api_stream.EventIterator.pending_done: bool = false
 metacodes-core.api_stream.EventIterator.pending_tool: ?PendingTool = null
 metacodes-core.api_stream.EventIterator.tool_call_started: bool = false
 metacodes-core.api_stream.EventIterator.line_overflow: std.ArrayList(u8) = .empty
+metacodes-core.api_stream.EventIterator.events: SseEventAssembler = .{}
+metacodes-core.api_stream.EventIterator.replay: ?[]const u8 = null
+metacodes-core.api_stream.EventIterator.text_decoder: util_json.FragmentDecoder = .{}
+metacodes-core.api_stream.EventIterator.thinking_decoder: util_json.FragmentDecoder = .{}
+metacodes-core.api_stream.EventIterator.request_prefix: ?reasoning_item.Digest = null
+metacodes-core.api_stream.EventIterator.signed_thinking: ?reasoning_capture.SignedThinking = null
 metacodes-core.api_stream.EventIterator.ws_start_ms: ?i64 = null
 metacodes-core.api_stream.EventIterator.ws_query: std.ArrayList(u8) = .empty
 metacodes-core.api_stream.EventIterator.ws_in_server_tool: bool = false
@@ -8773,6 +8820,7 @@ metacodes-core.api_stream.EventIterator.setCredential: fn setCredential(self: *E
 metacodes-core.api_stream.EventIterator.setUserQuery: fn setUserQuery(self: *EventIterator, q: []const u8) void
 metacodes-core.api_stream.EventIterator.setProgressHook: fn setProgressHook(self: *EventIterator, hook: ProgressHook) void
 metacodes-core.api_stream.EventIterator.deinit: fn deinit(self: *EventIterator, allocator: std.mem.Allocator) void
+metacodes-core.api_stream.EventIterator.captureSignedThinking: fn captureSignedThinking(self: *EventIterator, request_prefix: reasoning_item.Digest) void
 metacodes-core.api_stream.EventIterator.next: fn next(self: *EventIterator, allocator: std.mem.Allocator) !?Event
 metacodes-core.api_http_status: file
 metacodes-core.api_http_status.ResponseStatus: struct
@@ -8788,6 +8836,7 @@ metacodes-core.api_error_class: file
 metacodes-core.api_error_class.isContextWindowExceeded: fn isContextWindowExceeded(body: []const u8) bool
 metacodes-core.api_error_class.isImageRejected: fn isImageRejected(message: []const u8) bool
 metacodes-core.api_error_class.isImageRejection: fn isImageRejection(status_code: u16, body: []const u8) bool
+metacodes-core.api_error_class.isThinkingRejected: fn isThinkingRejected(message: []const u8) bool
 metacodes-core.api_error_class.ContextWindowNumbers: struct
 metacodes-core.api_error_class.ContextWindowNumbers.input_limit: ?u64 = null
 metacodes-core.api_error_class.ContextWindowNumbers.total_limit: ?u64 = null
@@ -8874,6 +8923,7 @@ metacodes-core.api_model_error.Capture.attempts: u32 = 0
 metacodes-core.api_model_error.Capture.credential: ?SecretPrint = null
 metacodes-core.api_model_error.Capture.sends: SendLog = .{}
 metacodes-core.api_model_error.Capture.image_rejected: bool = false
+metacodes-core.api_model_error.Capture.thinking_rejected: bool = false
 metacodes-core.api_model_error.Capture.finish: fn finish(self: *const Capture, out: *Detail) void
 metacodes-core.api_model_error.Scope: struct
 metacodes-core.api_model_error.Scope.previous: ?*Capture
@@ -8891,6 +8941,7 @@ metacodes-core.api_model_error.noteHttpFailure: fn noteHttpFailure(status: u16, 
 metacodes-core.api_model_error.failureRejectsImage: fn failureRejectsImage() bool
 metacodes-core.api_model_error.failureCode: fn failureCode() ?[]const u8
 metacodes-core.api_model_error.rejectedImageMessage: fn rejectedImageMessage() ?[]const u8
+metacodes-core.api_model_error.failureRejectsThinking: fn failureRejectsThinking() bool
 metacodes-core.api_model_error.restateFailureMessage: fn restateFailureMessage(message: []const u8) void
 metacodes-core.api_model_error.noteRetryAfterInBody: fn noteRetryAfterInBody(ms: u64) void
 metacodes-core.api_model_error.noteRedirect: fn noteRedirect(status: u16, location: []const u8) void
@@ -9360,6 +9411,7 @@ metacodes-core.api_openai.OpenAIClient.abort_registry: provider_mod.RequestAbort
 metacodes-core.api_openai.OpenAIClient.stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS
 metacodes-core.api_openai.OpenAIClient.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.api_openai.OpenAIClient.max_tokens: u32 = 4096
+metacodes-core.api_openai.OpenAIClient.max_tokens_override: ?u32 = null
 metacodes-core.api_openai.OpenAIClient.context_window: u32 = 128_000
 metacodes-core.api_openai.OpenAIClient.model_context: ?*const model_context_mod.ModelContext = null
 metacodes-core.api_openai.OpenAIClient.reasoning_effort: ?types.ReasoningEffort = null
@@ -9382,6 +9434,7 @@ metacodes-core.api_openai.OpenAIClient.deinit: fn deinit(self: *OpenAIClient) vo
 metacodes-core.api_openai.OpenAIClient.serverRequestId: fn serverRequestId(self: *const OpenAIClient) []const u8
 metacodes-core.api_openai.OpenAIClient.setRefreshCallback: fn setRefreshCallback(self: *OpenAIClient, ctx: *anyopaque, callback: RefreshFn) void
 metacodes-core.api_openai.OpenAIClient.provider: fn provider(self: *OpenAIClient) provider_mod.Provider
+metacodes-core.api_openai.OpenAIClient.outputBudgetFor: fn outputBudgetFor(self: *const OpenAIClient, model: []const u8) request_overrides.OutputBudget
 metacodes-core.api_openai.OpenAIClient.dialectFor: fn dialectFor(self: *const OpenAIClient, model: []const u8) dialect_mod.Dialect
 metacodes-core.api_openai.OpenAIClient.supportsForModel: fn supportsForModel(self: *const OpenAIClient, cap: provider_mod.Capability, model: []const u8) bool
 metacodes-core.api_openai.serializeOpenAIRequest: fn serializeOpenAIRequest(allocator: std.mem.Allocator, model: []const u8, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, reasoning_effort: ?types.ReasoningEffort, tool_choice: ?json_mod.ToolChoice) ![]u8
@@ -9407,6 +9460,7 @@ metacodes-core.api_gemini.GeminiClient.abort_registry: provider_mod.RequestAbort
 metacodes-core.api_gemini.GeminiClient.stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS
 metacodes-core.api_gemini.GeminiClient.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.api_gemini.GeminiClient.max_tokens: u32 = 8192
+metacodes-core.api_gemini.GeminiClient.max_tokens_override: ?u32 = null
 metacodes-core.api_gemini.GeminiClient.model_context: ?*const model_context_mod.ModelContext = null
 metacodes-core.api_gemini.GeminiClient.context_window: u32 = 1_048_576
 metacodes-core.api_gemini.GeminiClient.reasoning_effort: ?types.ReasoningEffort = null
@@ -9424,6 +9478,7 @@ metacodes-core.api_gemini.GeminiClient.deinit: fn deinit(self: *GeminiClient) vo
 metacodes-core.api_gemini.GeminiClient.lookupCache: fn lookupCache(self: *GeminiClient, prefix_hash: u64, now_mono_ms: i64) ?[]const u8
 metacodes-core.api_gemini.GeminiClient.registerCache: fn registerCache(self: *GeminiClient, prefix_hash: u64, cache_name: []const u8, expire_mono_ms: i64) !void
 metacodes-core.api_gemini.GeminiClient.provider: fn provider(self: *GeminiClient) provider_mod.Provider
+metacodes-core.api_gemini.GeminiClient.outputBudgetFor: fn outputBudgetFor(self: *const GeminiClient, model: []const u8) request_overrides.OutputBudget
 metacodes-core.api_gemini.GeminiClient.dialectFor: fn dialectFor(self: *const GeminiClient, model: []const u8) dialect_mod.Dialect
 metacodes-core.api_gemini.GeminiClient.supportsForModel: fn supportsForModel(self: *const GeminiClient, cap: provider_mod.Capability, model: []const u8) bool
 metacodes-core.api_gemini.hashPrefixForTest: fn hashPrefixForTest(model: []const u8, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition) u64
@@ -9614,6 +9669,8 @@ metacodes-core.api_dialect.ModelProfile.image_input_source: image_capability.Sou
 metacodes-core.api_dialect.ModelProfile.supports_multimodal_function_response: bool = false
 metacodes-core.api_dialect.ModelProfile.tool_result_images_as_blocks: bool = false
 metacodes-core.api_dialect.ModelProfile.thinking_switch: ThinkingSwitch = .family
+metacodes-core.api_dialect.ModelProfile.thinking_bound_to_prefix: bool = true
+metacodes-core.api_dialect.ModelProfile.echoes_reasoning_details: bool = false
 metacodes-core.api_dialect.ContentChunks: enum
 metacodes-core.api_dialect.ContentChunks.none
 metacodes-core.api_dialect.ContentChunks.read
@@ -9645,6 +9702,7 @@ metacodes-core.api_dialect.Dialect.injectSystemModsFn: *const fn ( ctx: *anyopaq
 metacodes-core.api_dialect.Dialect.activateCapabilitiesFn: *const fn ( ctx: *anyopaque, profile: ModelProfile, capabilities: VisibleCapabilities, system_buf: *std.ArrayList(u8), allocator: std.mem.Allocator, ) anyerror!void = defaultActivateCapabilities
 metacodes-core.api_dialect.Dialect.routeToolChoiceFn: *const fn ( ctx: *anyopaque, profile: ModelProfile, capabilities: VisibleCapabilities, already_invoked: bool, requested: ?ToolChoice, ) ?ToolChoice = defaultRouteToolChoice
 metacodes-core.api_dialect.Dialect.extractThinkingDeltaFn: *const fn ( ctx: *anyopaque, raw_chunk: []const u8, allocator: std.mem.Allocator, ) anyerror!?[]u8 = defaultExtractThinkingDelta
+metacodes-core.api_dialect.Dialect.rawThinkingDeltaFn: ?*const fn (ctx: *anyopaque, raw_chunk: []const u8) ?[]const u8 = null
 metacodes-core.api_dialect.Dialect.supportsToolChoiceFn: *const fn ( ctx: *anyopaque, profile: ModelProfile, kind: ToolChoiceKind, ) bool = defaultSupportsToolChoice
 metacodes-core.api_dialect.Dialect.supportsResponseFormatFn: *const fn ( ctx: *anyopaque, profile: ModelProfile, kind: ResponseFormatKind, ) bool = defaultSupportsResponseFormat
 metacodes-core.api_dialect.Dialect.serializeToolChoiceFn: *const fn ( ctx: *anyopaque, profile: ModelProfile, tc: ?ToolChoice, out: *std.ArrayList(u8), allocator: std.mem.Allocator, ) anyerror!bool = defaultSerializeToolChoice
@@ -9703,6 +9761,41 @@ metacodes-core.api_dialect.DialectRegistry.register: fn register(self: *DialectR
 metacodes-core.api_dialect.DialectRegistry.lookup: fn lookup(self: *DialectRegistry, kind: ProviderKind, model: []const u8) ?Dialect
 metacodes-core.api_dialect.registry: var DialectRegistry = .{}
 metacodes-core.api_request: file
+metacodes-core.api_request.reasoning_item: struct
+metacodes-core.api_request.reasoning_item.BEDROCK_PREFIX: const = "{\"reasoningContent\":"
+metacodes-core.api_request.reasoning_item.Digest: const = [32]u8
+metacodes-core.api_request.reasoning_item.Wire: enum
+metacodes-core.api_request.reasoning_item.Wire.anthropic_messages
+metacodes-core.api_request.reasoning_item.Wire.openrouter_chat
+metacodes-core.api_request.reasoning_item.Wire.bedrock_converse
+metacodes-core.api_request.reasoning_item.Wire.openai_responses
+metacodes-core.api_request.reasoning_item.Wire.unknown
+metacodes-core.api_request.reasoning_item.Wire.carriesClaudeSignature: fn carriesClaudeSignature(self: Wire) bool
+metacodes-core.api_request.reasoning_item.wireOf: fn wireOf(json: []const u8) Wire
+metacodes-core.api_request.reasoning_item.RequestPrefix: struct
+metacodes-core.api_request.reasoning_item.RequestPrefix.sha: Sha256
+metacodes-core.api_request.reasoning_item.RequestPrefix.init: fn init(system: []const u8, tools: []const u8) RequestPrefix
+metacodes-core.api_request.reasoning_item.RequestPrefix.addMessage: fn addMessage(self: *RequestPrefix, serialized: []const u8) void
+metacodes-core.api_request.reasoning_item.RequestPrefix.digest: fn digest(self: RequestPrefix) Digest
+metacodes-core.api_request.reasoning_item.Gate: struct
+metacodes-core.api_request.reasoning_item.Gate.model: []const u8
+metacodes-core.api_request.reasoning_item.Gate.prefix: ?Digest
+metacodes-core.api_request.reasoning_item.openRouterDetails: fn openRouterDetails(item: types.ReasoningItemBlock, gate: Gate) ?[]const u8
+metacodes-core.api_request.reasoning_item.AnthropicRecorder: struct
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.allocator: std.mem.Allocator
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.entries: std.ArrayList(u8) = .empty
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.through_last_thinking: usize = 0
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.gap: bool = false
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.replayable: bool = true
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.init: fn init(allocator: std.mem.Allocator) AnthropicRecorder
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.deinit: fn deinit(self: *AnthropicRecorder) void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.thinking: fn thinking(self: *AnthropicRecorder, text_value: []const u8, signature: []const u8) !void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.redactedThinking: fn redactedThinking(self: *AnthropicRecorder, data: []const u8) !void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.text: fn text(self: *AnthropicRecorder, value: []const u8) !void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.toolUse: fn toolUse(self: *AnthropicRecorder, id: []const u8, name: []const u8, input: []const u8) !void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.otherBlock: fn otherBlock(self: *AnthropicRecorder) void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.finish: fn finish(self: *const AnthropicRecorder, prefix: Digest) !?[]u8
+metacodes-core.api_request.reasoning_item.wrapReasoningDetails: fn wrapReasoningDetails(allocator: std.mem.Allocator, prefix: Digest, details: []const u8) ![]u8
 metacodes-core.api_request.MessagesRequest: struct
 metacodes-core.api_request.MessagesRequest.model: []const u8
 metacodes-core.api_request.MessagesRequest.max_tokens: u32 = 16384
@@ -9713,6 +9806,10 @@ metacodes-core.api_request.MessagesRequest.tools: ?[]const ToolDefinition = null
 metacodes-core.api_request.MessagesRequest.tool_choice: ?ToolChoice = null
 metacodes-core.api_request.MessagesRequest.reasoning_effort: ?types.ReasoningEffort = null
 metacodes-core.api_request.MessagesRequest.cache_control: ?CacheControl = .{ .type = "ephemeral" }
+metacodes-core.api_request.MessagesRequest.signed_thinking: SignedThinking = .prefix_checked
+metacodes-core.api_request.SignedThinking: enum
+metacodes-core.api_request.SignedThinking.prefix_checked
+metacodes-core.api_request.SignedThinking.measured_in_full
 metacodes-core.api_request.CacheControl: struct
 metacodes-core.api_request.CacheControl.type: []const u8 = "ephemeral"
 metacodes-core.api_request.CacheControl.ttl: ?[]const u8 = null
@@ -9755,6 +9852,8 @@ metacodes-core.api_request.SerializationReport: struct
 metacodes-core.api_request.SerializationReport.image_results: usize = 0
 metacodes-core.api_request.SerializationReport.image_placeholders: usize = 0
 metacodes-core.api_request.SerializationReport.placeholder_ids: std.ArrayList([]const u8) = .empty
+metacodes-core.api_request.SerializationReport.request_prefix: ?reasoning_item.Digest = null
+metacodes-core.api_request.SerializationReport.signed_thinking_sent: bool = false
 metacodes-core.api_request.SerializationReport.deinit: fn deinit(self: *SerializationReport, allocator: std.mem.Allocator) void
 metacodes-core.api_request.SerializationReport.notePlaceholder: fn notePlaceholder(self: *SerializationReport, allocator: std.mem.Allocator, tool_use_id: []const u8) !void
 metacodes-core.api_request.SerializationReport.imagesNative: fn imagesNative(self: SerializationReport) bool
@@ -9773,6 +9872,7 @@ metacodes-core.api_request_overrides.ResponseFormatRequest = metacodes-core.api_
 metacodes-core.api_request_overrides.RequestOverrides: struct
 metacodes-core.api_request_overrides.RequestOverrides.reasoning_effort: ?ReasoningEffort = null
 metacodes-core.api_request_overrides.RequestOverrides.tool_choice: ?ToolChoice = null
+metacodes-core.api_request_overrides.RequestOverrides.output_limit: ?OutputLimit = null
 metacodes-core.api_request_overrides.RequestOverrides.response_format: ?ResponseFormatRequest = null
 metacodes-core.api_request_overrides.RequestOverrides.prompt_cache_key: ?[]const u8 = null
 metacodes-core.api_request_overrides.RequestOverrides.parallel_tool_calls: ?bool = null
@@ -9798,6 +9898,22 @@ metacodes-core.api_request_overrides.OverrideFields.isEmpty: fn isEmpty(self: Ov
 metacodes-core.api_request_overrides.OverrideFields.eql: fn eql(self: OverrideFields, other: OverrideFields) bool
 metacodes-core.api_request_overrides.OverrideFields.has: fn has(self: OverrideFields, field: Field) bool
 metacodes-core.api_request_overrides.OverrideFields.intersect: fn intersect(self: OverrideFields, other: OverrideFields) OverrideFields
+metacodes-core.api_request_overrides.OutputLimitField: enum
+metacodes-core.api_request_overrides.OutputLimitField.max_tokens
+metacodes-core.api_request_overrides.OutputLimitField.max_completion_tokens
+metacodes-core.api_request_overrides.OutputLimitField.max_output_tokens
+metacodes-core.api_request_overrides.OutputLimitField.gemini_max_output_tokens
+metacodes-core.api_request_overrides.OutputLimitField.wireName: fn wireName(self: OutputLimitField) []const u8
+metacodes-core.api_request_overrides.OutputLimit: struct
+metacodes-core.api_request_overrides.OutputLimit.field: OutputLimitField
+metacodes-core.api_request_overrides.OutputLimit.tokens: u32
+metacodes-core.api_request_overrides.OutputLimit.appendMember: fn appendMember(self: OutputLimit, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !void
+metacodes-core.api_request_overrides.OutputBudget: struct
+metacodes-core.api_request_overrides.OutputBudget.tokens: u32
+metacodes-core.api_request_overrides.OutputBudget.sent: ?OutputLimit = null
+metacodes-core.api_request_overrides.OutputBudget.resolve: fn resolve(field: ?OutputLimitField, requested: ?u32, host_declared: ?u32, assumed: u32) OutputBudget
+metacodes-core.api_request_overrides.openaiOutputLimitField: fn openaiOutputLimitField(protocol: types.OpenAIProtocol, declared: ?vendor_mod.Vendor, request_profile: ?vendor_mod.RequestProfile) ?OutputLimitField
+metacodes-core.api_request_overrides.geminiOutputLimitField: fn geminiOutputLimitField(declared: ?vendor_mod.Vendor) ?OutputLimitField
 metacodes-core.model_adapter: file
 metacodes-core.model_adapter.ThinkingMode: enum
 metacodes-core.model_adapter.ThinkingMode.none
@@ -9840,6 +9956,7 @@ metacodes-core.model_adapter.ToolChoiceSupport.auto_only
 metacodes-core.model_adapter.ModelProfile = metacodes-core.api_dialect.ModelProfile
 metacodes-core.model_adapter.ProviderKind = metacodes-core.api_dialect.ProviderKind
 metacodes-core.model_adapter.profileFor: fn profileFor(kind: ProviderKind, model: []const u8) ModelProfile
+metacodes-core.model_adapter.knownNotClaude: fn knownNotClaude(model: []const u8) bool
 metacodes-core.model_adapter.familyImageInput: fn familyImageInput(model: []const u8) ?bool
 metacodes-core.model_adapter.knownVisionFamily: fn knownVisionFamily(model: []const u8) bool
 metacodes-core.model_adapter.glmVisionVariant: fn glmVisionVariant(model: []const u8) bool
@@ -14333,6 +14450,12 @@ metacodes-core.util_time.sleepMs: fn sleepMs(ms: u64) void
 metacodes-core.util_time.sleepAtLeast: fn sleepAtLeast(io: std.Io, duration: std.Io.Clock.Duration) std.Io.Cancelable!void
 metacodes-core.util_json: file
 metacodes-core.util_json.unescapeString: fn unescapeString(data: []const u8, allocator: std.mem.Allocator) ![]u8
+metacodes-core.util_json.FragmentDecoder: struct
+metacodes-core.util_json.FragmentDecoder.held: [max_held]u8 = undefined
+metacodes-core.util_json.FragmentDecoder.held_len: u8 = 0
+metacodes-core.util_json.FragmentDecoder.holding: fn holding(self: *const FragmentDecoder) bool
+metacodes-core.util_json.FragmentDecoder.decode: fn decode(self: *FragmentDecoder, raw: []const u8, allocator: std.mem.Allocator) ![]u8
+metacodes-core.util_json.FragmentDecoder.finish: fn finish(self: *FragmentDecoder, allocator: std.mem.Allocator) !?[]u8
 metacodes-core.util_json.serializeString: fn serializeString(s: []const u8, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void
 metacodes-core.util_json.serializeStringContents: fn serializeStringContents(s: []const u8, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void
 metacodes-core.util_json.writeJsonString: fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void
@@ -14347,6 +14470,19 @@ metacodes-core.util_json.extractStringOrNumberField: fn extractStringOrNumberFie
 metacodes-core.util_json.extractBoolField: fn extractBoolField(data: []const u8, field: []const u8) ?bool
 metacodes-core.util_json.extractIntField: fn extractIntField(data: []const u8, field: []const u8) u64
 metacodes-core.util_json.topLevelField: fn topLevelField(data: []const u8, key: []const u8) ?[]const u8
+metacodes-core.util_json.ArrayElements: struct
+metacodes-core.util_json.ArrayElements.data: []const u8
+metacodes-core.util_json.ArrayElements.index: usize = 0
+metacodes-core.util_json.ArrayElements.next: fn next(self: *ArrayElements) ?[]const u8
+metacodes-core.util_json.arrayElements: fn arrayElements(data: []const u8) ArrayElements
+metacodes-core.util_json.ObjectMembers: struct
+metacodes-core.util_json.ObjectMembers.data: []const u8
+metacodes-core.util_json.ObjectMembers.index: usize = 0
+metacodes-core.util_json.ObjectMembers.Member: struct
+metacodes-core.util_json.ObjectMembers.Member.key: []const u8
+metacodes-core.util_json.ObjectMembers.Member.value: []const u8
+metacodes-core.util_json.ObjectMembers.next: fn next(self: *ObjectMembers) ?Member
+metacodes-core.util_json.objectMembers: fn objectMembers(data: []const u8) ObjectMembers
 metacodes-core.util_json.topLevelObjectField: fn topLevelObjectField(data: []const u8, key: []const u8) ?[]const u8
 metacodes-core.util_json.topLevelStringField: fn topLevelStringField(data: []const u8, key: []const u8) ?[]const u8
 metacodes-core.util_json.topLevelBoolField: fn topLevelBoolField(data: []const u8, key: []const u8) ?bool

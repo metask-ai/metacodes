@@ -236,6 +236,8 @@ pub const Dialect = struct {
         allocator: std.mem.Allocator,
     ) anyerror!?[]u8 = defaultExtractThinkingDelta,
 
+    rawThinkingDeltaFn: ?*const fn (ctx: *anyopaque, raw_chunk: []const u8) ?[]const u8 = null,
+
     /// 能力查询:tool_choice 支持(none/auto/required/指定函数)。
     /// default = 查 profile.tool_choice_support。
     supportsToolChoiceFn: *const fn (

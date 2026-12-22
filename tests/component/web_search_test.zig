@@ -164,6 +164,33 @@ test "L2: WebSearch paused before any result is an error, not an empty search" {
     try std.testing.expect(std.mem.indexOf(u8, out, "No search results found") == null);
 }
 
+test "L2 #1742: WebSearch stopped by a refusal or a full window is never reported as an empty or finished search" {
+    const a = std.testing.allocator;
+    for ([_][2][]const u8{ .{ "refusal", "refusal" }, .{ "model_context_window_exceeded", "context_window_exceeded" } }) |stop| {
+        const partial = try std.mem.replaceOwned(u8, a, WEB_SEARCH_PAUSED_PARTIAL_SSE, "pause_turn", stop[0]);
+        defer a.free(partial);
+        var kept = cc.tool_exec.Slot{ .decision = .run, .name = "WebSearch", .id = "ws-stopped", .input = "{\"query\":\"zig\"}" };
+        defer kept.deinit(a);
+        try runPausedSearch(a, partial, &kept);
+        try std.testing.expect(!kept.is_error);
+        const out = kept.content orelse return error.MissingToolResult;
+        const note = std.mem.indexOf(u8, out, "NOTE: The search service stopped this search before it finished") orelse return error.MissingStopNote;
+        try std.testing.expect(note < std.mem.indexOf(u8, out, "Partial summary.").?);
+        try std.testing.expect(std.mem.indexOf(u8, out, stop[1]) != null);
+
+        const empty = try std.mem.replaceOwned(u8, a, WEB_SEARCH_PAUSED_EMPTY_SSE, "pause_turn", stop[0]);
+        defer a.free(empty);
+        var failed = cc.tool_exec.Slot{ .decision = .run, .name = "WebSearch", .id = "ws-stopped-empty", .input = "{\"query\":\"zig\"}" };
+        defer failed.deinit(a);
+        try runPausedSearch(a, empty, &failed);
+        try std.testing.expect(failed.is_error);
+        const refused = failed.content orelse return error.MissingToolResult;
+        try std.testing.expect(std.mem.indexOf(u8, refused, "ended before it returned any result") != null);
+        try std.testing.expect(std.mem.indexOf(u8, refused, stop[1]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, refused, "No search results found") == null);
+    }
+}
+
 test "L2: provider factory returns distinct WebSearch clients" {
     var registry = try cc.agent_job_registry.AgentJobRegistry.init(
         std.heap.c_allocator,
@@ -225,6 +252,28 @@ test "L2: WebSearch content:[] 时靠模型摘要作答(非 no-results)" {
     try std.testing.expect(std.mem.indexOf(u8, out, "Summary from model only.") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "No search results found") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "REMINDER") != null);
+}
+
+test "L2: WebSearch releases the thinking and the signed block its answer opened with" {
+    const a = std.testing.allocator;
+    const thinking =
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"search it\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+    var srv = try harness.MockServer.start(thinking ++ WEB_SEARCH_EMPTY_CONTENT_SSE, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = makeClient(a, io_runtime.io(), url);
+    defer client.deinit();
+    var ctx = cc.tools.ToolContext{ .allocator = a, .api_client = &client };
+    const out = try dispatchOk(&ctx, "WebSearch", "{\"query\":\"q\"}");
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Summary from model only.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "search it") == null);
 }
 
 // progress 捕获:验证 web_search.zig 在两阶段 SSE 下驱动 reportProgress

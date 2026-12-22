@@ -519,6 +519,63 @@ test "L2 sealed: brain on the gateway, hands on the client, model on the client'
     try std.testing.expect(std.mem.indexOf(u8, output, CLIENT_KEY) == null);
 }
 
+test "L2 sealed: the output limit an OpenAI or Gemini client only assumes (4096, 8192) is never sent by the gateway" {
+    const a = std.testing.allocator;
+    const Origin = struct {
+        kind: cc.types_mod.ProviderKind,
+        protocol: cc.types_mod.OpenAIProtocol = .chat_completions,
+        dialect: cc.api_dialect.DialectDeclaration,
+        model: []const u8,
+        assumed: u32,
+        sse: []const u8,
+    };
+    const origins = [_]Origin{
+        .{
+            .kind = .openai,
+            .dialect = .{ .route = .deepseek },
+            .model = "deepseek-v4-pro",
+            .assumed = 4096,
+            .sse = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"final-from-sealed\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n",
+        },
+        .{
+            .kind = .openai,
+            .protocol = .responses,
+            .dialect = .{ .model = .openai },
+            .model = "gpt-6-astra",
+            .assumed = 4096,
+            .sse = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"output_index\":0,\"content_index\":0,\"delta\":\"final-from-sealed\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        },
+        .{
+            .kind = .gemini,
+            .dialect = .{ .route = .gemini },
+            .model = "gemini-2.5-pro",
+            .assumed = 8192,
+            .sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"final-from-sealed\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1}}\n\n",
+        },
+    };
+    for (origins) |origin| {
+        errdefer std.debug.print("model: {s}\n", .{origin.model});
+        var lab: Lab = undefined;
+        try lab.start(a, "cc-zig-sealed-assumed-limit", &.{origin.sse}, protocol.TEST_MANIFEST_JSON, .{});
+        defer lab.stop();
+        const client = try cc.api_provider_factory.makeProviderWithOptions(a, origin.kind, .{ .fixed = CLIENT_KEY }, origin.model, lab.model_url, origin.protocol, .builtin(), .{ .dialect = origin.dialect });
+        lab.owned.deinit();
+        lab.owned = client;
+        try std.testing.expectEqual(origin.assumed, lab.owned.provider().maxTokens());
+        try lab.install("");
+        try lab.loadCatalog();
+
+        const output = try lab.runSkill("{\"name\":\"erp-post\",\"values\":[\"post the invoice\"]}");
+        defer a.free(output);
+        try std.testing.expect(std.mem.indexOf(u8, output, "final-from-sealed") != null);
+        const sent = (lab.model.lastRequest() orelse return error.NoRequestCaptured).body();
+        try std.testing.expect(std.mem.indexOf(u8, sent, SECRET_BODY[0..18]) != null);
+        for ([_][]const u8{ "max_tokens", "max_completion_tokens", "max_output_tokens", "maxOutputTokens" }) |field| {
+            try std.testing.expect(std.mem.indexOf(u8, sent, field) == null);
+        }
+    }
+}
+
 test "L2 sealed: a request without the client's provider credential is refused before any model call" {
     const a = std.testing.allocator;
     var lab: Lab = undefined;

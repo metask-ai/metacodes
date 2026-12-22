@@ -60,14 +60,14 @@
 //! - Kimi Code 的 Responses wire:reasoning item 由 OpenAI 通用序列化逐字节回传。
 //! - `prompt_cache_key`:profile 声明支持(`supports_prompt_cache_key`),请求覆盖里有 key
 //!   时才发;Kimi Code 订阅要求必发。
-//! - Anthropic wire 要求把响应里的 thinking 块(含 `signature`)原样带回;中立 IR 不保存
-//!   签名,本方言不回传 thinking 块(与 Claude 方言相同)。
+//! - Anthropic wire 要求把响应里的 thinking 块(含 `signature`)原样带回:带签名的块原样
+//!   回传,没有签名的不回传(与 Claude 方言相同)。
 //!
 //! ## 已知差异
 //!
 //! - 回传的是会话里存的思考文本,换过模型的会话里也包括别的模型的思考。
-//! - 输出上限字段是 `max_completion_tokens`(`max_tokens` 已弃用);本仓库的 OpenAI
-//!   chat 序列化器两者都不发,用服务端默认。
+//! - 输出上限字段是 `max_completion_tokens`(`max_tokens` 已弃用);OpenAI
+//!   chat 渠道只在用户给了上限时发它,没给时用服务端默认。
 //! - 旧名推断里 `k2` 子串会认成 Kimi:那是没声明方言的路由的兼容行为,声明了方言的
 //!   路由不受影响。Kimi Code 的 `k3*` 名字不参与推断(不含 `kimi`),只经声明了方言的路由。
 //! - Kimi Code 的 `prompt_cache_key` 本仓库不自动生成,配置了才发。
@@ -272,9 +272,17 @@ const Messages = struct {
         try out.append(a, '}');
     }
 
+    fn messagesProfile(ctx: *anyopaque, kind: ProviderKind, model: []const u8) ModelProfile {
+        _ = ctx;
+        var p = model_adapter.profileFor(kind, model);
+        p.thinking_bound_to_prefix = false;
+        return p;
+    }
+
     const dialect = blk: {
         var d = claude.wire;
         d.serializeThinkingFn = serializeThinking;
+        d.profileFn = messagesProfile;
         break :blk d;
     };
 };

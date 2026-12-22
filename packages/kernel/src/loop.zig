@@ -117,6 +117,7 @@ fn runTurn(options: Options, events: *types.Dispatcher, turn: u32) !Step {
     const conversation = options.conversation;
     const reply = try streamReply(options, events);
     defer options.stream_gpa.free(reply.offered);
+    if (reply.stop_reason.isAbnormalTerminal()) return .{ .stop_reason = reply.stop_reason, .stop = .{ .failed = error.AbnormalStop } };
     var calls: std.ArrayList(types.ToolCall) = .empty;
     defer calls.deinit(options.stream_gpa);
     if (reply.message) |assistant| {
@@ -282,8 +283,13 @@ fn streamReply(options: Options, events: *types.Dispatcher) !Reply {
     defer draft.deinit();
     errdefer if (draft.started) events.emit(.{ .message_discarded = .assistant });
     while (try handle.next()) |event| try draft.take(events, event);
+    const stop_reason = handle.stopReason();
+    if (stop_reason.isAbnormalTerminal()) {
+        if (draft.started) events.emit(.{ .message_discarded = .assistant });
+        return .{ .message = null, .stop_reason = stop_reason, .offered = offered };
+    }
     const model = request.model_override orelse options.provider.model();
-    return .{ .message = try draft.finish(model), .stop_reason = handle.stopReason(), .offered = offered };
+    return .{ .message = try draft.finish(model), .stop_reason = stop_reason, .offered = offered };
 }
 
 fn buildRequest(arena: std.mem.Allocator, options: Options) !types.Request {
