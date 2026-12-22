@@ -402,8 +402,9 @@ normative model; the entry points are:
 
 ### Session auto-title
 
-Persisted interactive sessions generate a one-shot background title after the
-first completed assistant turn (`end_turn`), persisting it to `meta.json` as
+A persisted interactive session whose Host asks for a title (see the opt-in
+paragraph below) generates a one-shot background title after the first
+completed assistant turn (`end_turn`), persisting it to `meta.json` as
 `auto_title` without modifying `Conversation`, `transcript.jsonl`, or the
 main-conversation prompt cache prefix. Requests use an isolated system prompt,
 `tools = null`, a 1,000-byte user excerpt (expanding Skill invocations to
