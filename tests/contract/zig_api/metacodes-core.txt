@@ -4988,6 +4988,7 @@ metacodes-core.session_query.DisplayLabelInfo.has_time_suffix: bool
 metacodes-core.session_query.DisplayLabelInfo.source: []const u8
 metacodes-core.session_query.DisplayLabelInfo.title_source: TitleSource
 metacodes-core.session_query.freeDisplayLabels: fn freeDisplayLabels(allocator: std.mem.Allocator, labels: []DisplayLabelInfo) void
+metacodes-core.session_query.formatTimeSuffix: fn formatTimeSuffix(allocator: std.mem.Allocator, dt: LocalDateTime, with_year: bool, with_seconds: bool) error{OutOfMemory}![]u8
 metacodes-core.session_query.computeDisplayLabels: fn computeDisplayLabels( allocator: std.mem.Allocator, entries: []const transcript.SessionListEntry, include_archived: bool, time_ctx: ?TimeContext, ) error{OutOfMemory}![]DisplayLabelInfo
 metacodes-core.session_query.MatchReason: enum
 metacodes-core.session_query.MatchReason.latest
