@@ -1335,3 +1335,22 @@ fn a_rename_to_only_spaces_or_text_direction_marks_is_refused_with_its_own_hint(
         Call::RenameSession { custom_title, .. } if custom_title.is_empty()
     )));
 }
+
+#[test]
+fn resume_with_text_during_a_reply_opens_the_prefilled_picker_at_once() {
+    let mut d = with_two_sessions("assistant working\nend\n");
+    send(&mut d, "go");
+    assert!(d.state.is_generating());
+    send(&mut d, "/resume fix");
+    assert_eq!(
+        d.state.resume_picker.as_ref().map(|p| p.query.as_str()),
+        Some("fix")
+    );
+    assert!(screen(&d).contains(TITLE), "{}", screen(&d));
+    assert!(
+        !screen(&d).contains("will run when this reply finishes"),
+        "{}",
+        screen(&d)
+    );
+    assert!(d.state.queued.is_empty(), "{:#?}", d.state.queued);
+}

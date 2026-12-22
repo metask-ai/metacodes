@@ -160,7 +160,7 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
             ],
         ),
         ("permissions", &[("", Now)]),
-        ("resume", &[("", Now), ("2", AfterReply)]),
+        ("resume", &[("", Now), ("fix the build", Now)]),
         ("retry", &[("", AfterReply)]),
         ("review", &[("", AfterReply)]),
         ("skills", &[("", Now)]),
