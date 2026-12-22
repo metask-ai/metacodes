@@ -1122,7 +1122,10 @@ removable by running uninstall again), and 2 means a usage error.
   help and user-facing messages), and stops with an ID-free error when none
   matches or when multiple sessions match. `metacodes-tui --resume [<title>]`
   resolves a title the same way and without one opens its session picker (or
-  resumes the latest session when it has no full-screen terminal). `metacodes-tui` exits 2
+  resumes the latest session when it has no full-screen terminal); without a
+  full-screen terminal it prints `Resuming: <display_label>` to stderr in both
+  cases, and a query the engine refuses exits 1 with the engine's single
+  `error: --resume: ...` line, as the CLI does. `metacodes-tui` exits 2
   on an argument it does not take (`error: unknown flag '<argument>' (use
   --help to list supported flags)`), on an argument that is not UTF-8, and
   when `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` or
