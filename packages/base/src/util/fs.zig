@@ -602,6 +602,31 @@ test "a child spawned while a private file is open for writing cannot write into
     try std.testing.expectEqualStrings("", try tmp.dir.readFile(std.testing.io, "auth.json", &read_buf));
 }
 
+test "a private reader does not stop an atomic replace of the file it holds, and keeps the bytes it opened" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "old-bytes" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json.tmp", .data = "new-bytes" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    var target_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const target = try std.fmt.bufPrintZ(&target_buf, "{s}/config.json", .{dir});
+    var staged_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const staged = try std.fmt.bufPrintZ(&staged_buf, "{s}/config.json.tmp", .{dir});
+
+    const reader = openPrivateRead(target);
+    try std.testing.expect(reader >= 0);
+    defer pfs.close(reader);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.renameReplace(staged, target));
+
+    var held_buf: [32]u8 = undefined;
+    const held = pfs.read(reader, &held_buf);
+    try std.testing.expect(held >= 0);
+    try std.testing.expectEqualStrings("old-bytes", held_buf[0..@intCast(held)]);
+    var fresh_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("new-bytes", try tmp.dir.readFile(std.testing.io, "config.json", &fresh_buf));
+}
+
 test "a child spawned while a private file is open for reading cannot read it" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
