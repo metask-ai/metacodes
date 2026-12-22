@@ -7,4 +7,6 @@
 - Teamwork (preview) refuses to prepare, interview or start while the project
   has active project rules, since its seats run outside the rules; the
   message names the rules directory, or the path the lookup could not check.
-  This covers `/teamwork` in the interactive interface.
+  This covers `/teamwork` in the interactive interface, and
+  `metacodes teamwork run`, `resume` and `mcp`, which exit 1 before any model
+  request; `metacodes teamwork status` keeps working.

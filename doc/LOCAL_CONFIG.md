@@ -278,6 +278,12 @@ object in `<state root>/config.json`:
   active rules (`ProjectRulesUnsupportedForTeamwork`, naming the rules
   directory) or while the lookup cannot check a location (the path is in
   the refusal); this covers `/teamwork` in the interactive interface.
+  `metacodes teamwork run`, `resume` and `mcp` check the same locations for
+  the working directory (the state root, the repository root, the working
+  directory and the legacy root; there is no session directory, so the
+  location beside a session is skipped) and exit 1 with the same messages
+  before any model request; `metacodes teamwork status` keeps working, so a
+  run that is already going can still be inspected.
 - Headless (`-p`) writes progress and failure hints as single lines to stderr
   only, keeping stdout and `--json` clean. The TUI shows a transient single-line
   `正在准备 Lean 组件` indicator only while a Run is actively waiting on Lean

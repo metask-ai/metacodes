@@ -575,7 +575,10 @@ pub fn rulesPlan(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle
 }
 
 fn planFor(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle, repo_root: ?[]const u8) !RulesPlan {
-    const session_parent = std.fs.path.dirname(lookup.session_dir) orelse return error.InvalidSessionDirectory;
+    const session_parent: ?[]const u8 = if (lookup.session_dir.len == 0)
+        null
+    else
+        std.fs.path.dirname(lookup.session_dir) orelse return error.InvalidSessionDirectory;
     var roots: std.ArrayList([]const u8) = .empty;
     if (repo_root) |root| try appendUniqueRoot(arena, &roots, root);
     try appendUniqueRoot(arena, &roots, lookup.project_root);
@@ -606,13 +609,15 @@ fn planFor(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle, repo
             try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state_root, tagged.hash[0..] }), .root_index = tagged.root_index });
         }
     }
-    try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/project-rules", .{session_parent}), .root_index = null });
-    const session_hash = std.fs.path.basename(session_parent);
+    const session_hash = if (session_parent) |parent| std.fs.path.basename(parent) else "";
     const session_hash_is_cwd_hash = isCwdHash(session_hash);
-    if (session_hash_is_cwd_hash) {
-        if (std.fs.path.dirname(session_parent)) |projects_dir| {
-            for (hashes.items) |tagged| {
-                try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/{s}/project-rules", .{ projects_dir, tagged.hash[0..] }), .root_index = tagged.root_index });
+    if (session_parent) |parent| {
+        try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/project-rules", .{parent}), .root_index = null });
+        if (session_hash_is_cwd_hash) {
+            if (std.fs.path.dirname(parent)) |projects_dir| {
+                for (hashes.items) |tagged| {
+                    try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/{s}/project-rules", .{ projects_dir, tagged.hash[0..] }), .root_index = tagged.root_index });
+                }
             }
         }
     }
