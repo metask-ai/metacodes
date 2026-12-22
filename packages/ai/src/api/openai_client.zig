@@ -694,6 +694,8 @@ const OpenAIStream = struct {
     /// (服务端漏发任一个都不能丢推理状态),靠键去重保证只回传一次。
     /// 键 = item 的 `id`;无 id 时退化为 item 全文。
     reasoning_keys: std.ArrayList([]u8) = .empty,
+    refusal_buf: std.ArrayList(u8) = .empty,
+    saw_refusal: bool = false,
 
     fn handle(self: *OpenAIStream) StreamHandle {
         return .{ .ctx = @ptrCast(self), .image_placeholder_ids = self.image_placeholder_ids, .nextFn = &hNext, .deinitFn = &hDeinit, .stopReasonFn = &hStop, .requestIdFn = &hRid, .serverRequestIdFn = &hServerRid, .httpStatusFn = &hHttpStatus, .retryAttemptFn = &hRetryAttempt, .toolCallStartedFn = &hToolCallStarted };
@@ -763,6 +765,7 @@ const OpenAIStream = struct {
         self.content_q.deinit(self.allocator);
         for (self.reasoning_keys.items) |key| self.allocator.free(key);
         self.reasoning_keys.deinit(self.allocator);
+        self.refusal_buf.deinit(self.allocator);
         self.line_overflow.deinit(self.allocator);
     }
 
@@ -926,67 +929,87 @@ const OpenAIStream = struct {
         return try self.parseChatDelta(data);
     }
 
-    /// chat chunk 的内容侧:finish_reason、content、reasoning(方言)、tool_calls 增量。
+    /// chat chunk 的内容侧:finish_reason、refusal、content、reasoning(方言)、tool_calls 增量。
     /// 返回至多一个内容事件(text/thinking),或 null(无可 emit 内容 / 增量累积中)。
     fn parseChatDelta(self: *OpenAIStream, data: []const u8) !?StreamEvent {
-        // finish_reason → StopReason(末 chunk)。
-        if (util_json.extractStringField(data, "finish_reason")) |fr| {
+        const has_choices = util_json.topLevelField(data, "choices") != null;
+        const delta_scope: ?[]const u8 = chatFirstChoiceDelta(data) orelse
+            if (!has_choices) (util_json.topLevelObjectField(data, "delta") orelse data) else null;
+
+        if (delta_scope) |delta_obj| {
+            if (util_json.topLevelStringField(delta_obj, "refusal")) |raw_refusal| {
+                const unescaped = try util_json.unescapeString(raw_refusal, self.allocator);
+                defer self.allocator.free(unescaped);
+                if (unescaped.len > 0) {
+                    self.saw_refusal = true;
+                    try self.refusal_buf.appendSlice(self.allocator, unescaped);
+                }
+            }
+
+            // delta.reasoning_content → thinking(DeepSeek/Kimi/Qwen/GLM-5/OpenRouter)。
+            // 先于 delta.content 入队:过渡 chunk 同时携带思考收尾与首段正文时保持"先思考后正文"的语义顺序,
+            // 且不再提前 return 以免丢弃同 chunk 的 content 或 tool_calls。
+            if (try self.dialect.extractThinkingDelta(delta_obj, self.allocator)) |reasoning| {
+                if (reasoning.len > 0) {
+                    errdefer self.allocator.free(reasoning);
+                    try self.content_q.append(self.allocator, .{ .thinking = reasoning });
+                } else {
+                    self.allocator.free(reasoning);
+                }
+            }
+
+            // list 型 delta.content(Mistral,issue #437) 与 string 型 delta.content(限定在 delta_obj 顶层,
+            // 防止外层网关 citations/metadata 的同名 `"content"` 字段遮蔽或注入噪声)。
+            if (self.content_chunks != .none) {
+                if (deltaContentList(data)) |list| try self.queueContentChunks(list);
+            }
+            try self.queueContent(.text, util_json.topLevelField(delta_obj, "content"));
+
+            // delta.tool_calls 增量(P0.1 并行):按 `index` 分槽累积。与 thinking/content 共存于同一 chunk
+            // 时照常累积进槽,待流尾 finishFlush 统一吐出 tool_use_start。
+            if (findToolCallsArray(delta_obj)) |arr| {
+                self.tc_active = true;
+                var it = ElemIter{ .s = arr };
+                while (it.next()) |elem| {
+                    const idx = util_json.extractIntField(elem, "index"); // OpenAI 恒发 index;缺失→0
+                    const acc = self.accFor(idx) catch continue;
+                    // id:整个 tool_call 只发一次;仅在本槽尚未填时写(防重复拼接)。
+                    if (util_json.topLevelStringField(elem, "id") orelse util_json.extractStringField(elem, "id")) |id| {
+                        if (id.len > 0 and acc.id.items.len == 0) acc.id.appendSlice(self.allocator, id) catch {};
+                    }
+                    const fn_obj = util_json.topLevelObjectField(elem, "function") orelse elem;
+                    if (util_json.topLevelStringField(fn_obj, "name") orelse util_json.extractStringField(fn_obj, "name")) |name| {
+                        acc.name.appendSlice(self.allocator, name) catch {};
+                    }
+                    // arguments 片段按**原始转义字节**拼接,flush 时一次解码(decode-once,见 buildFlush)。
+                    if (util_json.topLevelStringField(fn_obj, "arguments") orelse util_json.extractRawStringField(fn_obj, "arguments")) |args| {
+                        try acc.args.appendSlice(self.allocator, args);
+                    }
+                }
+            }
+        }
+
+        // finish_reason → StopReason(放在 tool_calls 累积之后,保证单 chunk tool_calls+finish_reason 时 tc_active 已置位)。
+        const finish_reason = chatFirstChoiceFinishReason(data) orelse
+            if (!has_choices) util_json.extractStringField(data, "finish_reason") else null;
+        if (finish_reason) |fr| {
             // 空串与 null 同义:部分兼容端在中间块里发 `"finish_reason":""`,它不是停止报告。
             if (fr.len > 0 and !std.mem.eql(u8, fr, "null")) {
-                self.last_stop = mapFinish(fr);
+                var mapped = mapFinish(fr);
+                if (self.saw_refusal and mapped == .end_turn and !self.tc_active) mapped = .refusal;
+                self.last_stop = mapped;
                 self.stop_reported = true;
-            }
-        }
-        // delta.content → text。OpenAI: {"choices":[{"delta":{"content":"hi"},...}]}
-        // SSE string 片段带一层 JSON 转义(\n/\"/\uXXXX):必须解除后再交对话/UI,
-        // 否则转义序列以字面量进入 assistant 文本(issue #4)。空片段 free 不发事件。
-        // 已知局限(review F3 登记):文本走逐片段解码,`\uXXXX` 代理对若被 chunk 边界
-        // 拆开会变两个 U+FFFD——修复需跨 chunk 解码状态;arguments 有缓冲故已修,文本暂不。
-        // list 型 delta.content(Mistral,issue #437):思考装在 thinking chunk 里,过渡块
-        // 同时带收尾的思考和第一段正文,之后 content 又变回字符串。只有声明了
-        // `content_chunks` 的方言才读;其余方言照旧忽略 list(下方字符串提取对 list 返回 null)。
-        if (self.content_chunks != .none) {
-            if (deltaContentList(data)) |list| try self.queueContentChunks(list);
-        }
-        if (try util_json.extractAndUnescapeStringField(data, "content", self.allocator)) |content| {
-            if (content.len > 0) return StreamEvent{ .text = content };
-            self.allocator.free(content);
-        }
-        // delta.reasoning_content → thinking(DeepSeek/Kimi/Qwen/GLM-5)。
-        // OpenAI 原生不返回此字段(仅 reasoning_tokens 计数);兼容端点把它作为平级字符串返回。
-        // 委托给 dialect(按 model 选解析逻辑;OpenAI 原生 dialect 返 null)。
-        if (try self.dialect.extractThinkingDelta(data, self.allocator)) |reasoning| {
-            if (reasoning.len > 0) {
-                return StreamEvent{ .thinking = reasoning };
-            }
-            self.allocator.free(reasoning);
-        }
-        // delta.tool_calls 增量(P0.1 并行):按 `index` 分槽累积。OpenAI 流式对每个并行 tool_call
-        // 用独立 index;同一 chunk 的 tool_calls array 可含多个元素,元素跨 chunk 续拼 arguments。
-        // 逐元素定位/新建对应 index 的槽,追加 id/name/arguments 片段。done 时全部 flush。
-        if (findToolCallsArray(data)) |arr| {
-            self.tc_active = true;
-            var it = ElemIter{ .s = arr };
-            while (it.next()) |elem| {
-                const idx = util_json.extractIntField(elem, "index"); // OpenAI 恒发 index;缺失→0
-                const acc = self.accFor(idx) catch continue;
-                // id:整个 tool_call 只发一次;仅在本槽尚未填时写(防重复拼接)。
-                if (util_json.extractStringField(elem, "id")) |id| {
-                    if (id.len > 0 and acc.id.items.len == 0) acc.id.appendSlice(self.allocator, id) catch {};
-                }
-                // name = function.name(元素内首个 "name");arguments = function.arguments 片段。
-                if (util_json.extractStringField(elem, "name")) |name| {
-                    acc.name.appendSlice(self.allocator, name) catch {};
-                }
-                // arguments 片段按**原始转义字节**拼接,flush 时一次解码(decode-once,
-                // 见 buildFlush):片段可在 `\uXXXX` 代理对中间断开,逐片段解码会把拆开
-                // 的高/低代理各变成一个 U+FFFD(review F3)。
-                if (util_json.extractRawStringField(elem, "arguments")) |args| {
-                    try acc.args.appendSlice(self.allocator, args);
+                if (mapped.isAbnormalTerminal()) {
+                    model_error.noteAbnormalStop(
+                        .unknown,
+                        if (mapped == .refusal) "refusal" else fr,
+                        self.refusal_buf.items,
+                    );
                 }
             }
         }
-        // list 型 content 排进队的第一个事件;其余由 takeQueued 在读下一行之前吐出。
+
+        // 按到达顺序弹出本 chunk 入队的首个事件;其余由 takeQueued 在读下一行之前逐个吐出。
         return self.takeContent();
     }
 
@@ -1049,7 +1072,8 @@ const OpenAIStream = struct {
         // delta 是 JSON string 片段 → 解除一层转义(同 chat content 分支);空片段 free 不发。
         // 已知局限(同 chat content,review F3):逐片段解码,拆开的代理对会变 U+FFFD。
         if (std.mem.eql(u8, ev_type, "response.output_text.delta")) {
-            if (try util_json.extractAndUnescapeStringField(data, "delta", self.allocator)) |text| {
+            if (util_json.topLevelStringField(data, "delta")) |raw_delta| {
+                const text = try util_json.unescapeString(raw_delta, self.allocator);
                 if (text.len > 0) return StreamEvent{ .text = text };
                 self.allocator.free(text);
             }
@@ -1100,19 +1124,72 @@ const OpenAIStream = struct {
             }
             return null;
         }
+        if (std.mem.eql(u8, ev_type, "response.refusal.delta")) {
+            if (util_json.topLevelStringField(data, "delta")) |raw_delta| {
+                const text = try util_json.unescapeString(raw_delta, self.allocator);
+                defer self.allocator.free(text);
+                self.saw_refusal = true;
+                if (text.len > 0) try self.refusal_buf.appendSlice(self.allocator, text);
+            }
+            return null;
+        }
+        if (std.mem.eql(u8, ev_type, "response.refusal.done")) {
+            self.saw_refusal = true;
+            if (self.refusal_buf.items.len == 0) {
+                if (util_json.topLevelStringField(data, "refusal")) |raw_ref| {
+                    const text = try util_json.unescapeString(raw_ref, self.allocator);
+                    defer self.allocator.free(text);
+                    if (text.len > 0) try self.refusal_buf.appendSlice(self.allocator, text);
+                }
+            }
+            return null;
+        }
         // 正常终止:usage + stop 归一 + flush tool_call 槽 + 排队 done(Responses 无 [DONE] 行)。
         if (std.mem.eql(u8, ev_type, "response.completed")) {
-            self.last_stop = if (self.tc_active) .tool_use else .end_turn;
+            if (!self.saw_refusal) try self.captureTerminalResponsesRefusal(data);
+            if (self.saw_refusal and !self.tc_active) {
+                self.last_stop = .refusal;
+                model_error.noteAbnormalStop(.unknown, "refusal", self.refusal_buf.items);
+            } else {
+                self.last_stop = if (self.tc_active) .tool_use else .end_turn;
+            }
             self.stop_reported = true;
             return self.finishResponsesTerminal(data);
         }
-        // 截断终止:incomplete_details.reason=max_output_tokens → .max_tokens,其余 .unknown。
+        // 截断或受限终止:按结构读 `response.incomplete_details.reason`,避免被回显的 tools schema
+        // 里的 `"reason"` 属性名遮蔽。
         if (std.mem.eql(u8, ev_type, "response.incomplete")) {
-            self.last_stop = if (util_json.extractStringField(data, "reason")) |reason|
-                (if (std.mem.eql(u8, reason, "max_output_tokens")) StopReason.max_tokens else .unknown)
-            else
-                .unknown;
+            if (!self.saw_refusal) try self.captureTerminalResponsesRefusal(data);
+            const reason = responsesIncompleteReason(data);
+            if (reason) |r| {
+                if (std.mem.eql(u8, r, "max_output_tokens")) {
+                    self.last_stop = .max_tokens;
+                } else if (std.mem.eql(u8, r, "content_filter")) {
+                    self.last_stop = .content_filtered;
+                    model_error.noteAbnormalStop(.unknown, r, self.refusal_buf.items);
+                } else if (std.mem.eql(u8, r, "max_input_tokens") or
+                    std.mem.eql(u8, r, "context_window_exceeded") or
+                    std.mem.eql(u8, r, "model_context_window_exceeded"))
+                {
+                    self.last_stop = .context_window_exceeded;
+                    model_error.noteAbnormalStop(.context_window, r, "");
+                } else if (std.mem.eql(u8, r, "pause_turn")) {
+                    self.last_stop = .pause_turn;
+                    model_error.noteAbnormalStop(.unknown, r, "");
+                } else {
+                    self.last_stop = .refusal;
+                    model_error.noteAbnormalStop(.unknown, r, self.refusal_buf.items);
+                }
+            } else {
+                self.last_stop = .unknown;
+            }
             self.stop_reported = true;
+            return self.finishResponsesTerminal(data);
+        }
+        if (std.mem.eql(u8, ev_type, "response.cancelled")) {
+            self.last_stop = .cancelled;
+            self.stop_reported = true;
+            model_error.noteAbnormalStop(.unknown, "cancelled", "The response was cancelled by the provider.");
             return self.finishResponsesTerminal(data);
         }
         // 失败终止(response.failed)/流级 error 事件:服务端声明的失败 → ApiError(不是断连,
@@ -1256,6 +1333,10 @@ const OpenAIStream = struct {
 
     fn finishFlush(self: *OpenAIStream) ?StreamEvent {
         if (!self.flushed) {
+            if (self.saw_refusal and self.last_stop == .end_turn and !self.tc_active) {
+                self.last_stop = .refusal;
+                model_error.noteAbnormalStop(.unknown, "refusal", self.refusal_buf.items);
+            }
             if (self.usage_reports.finish()) |u| {
                 self.flush_q.append(self.allocator, StreamEvent{ .usage = u }) catch {};
             }
@@ -1268,6 +1349,30 @@ const OpenAIStream = struct {
             return ev;
         }
         return null;
+    }
+
+    fn captureTerminalResponsesRefusal(self: *OpenAIStream, data: []const u8) !void {
+        const response = util_json.topLevelObjectField(data, "response") orelse return;
+        const output = util_json.topLevelField(response, "output") orelse return;
+        if (output.len == 0 or output[0] != '[') return;
+        var item_it = ElemIter{ .s = output[1 .. output.len - 1] };
+        while (item_it.next()) |item| {
+            const content = util_json.topLevelField(item, "content") orelse continue;
+            if (content.len == 0 or content[0] != '[') continue;
+            var part_it = ElemIter{ .s = content[1 .. content.len - 1] };
+            while (part_it.next()) |part| {
+                const ptype = util_json.topLevelStringField(part, "type") orelse continue;
+                if (!std.mem.eql(u8, ptype, "refusal")) continue;
+                self.saw_refusal = true;
+                if (self.refusal_buf.items.len == 0) {
+                    if (util_json.topLevelStringField(part, "refusal")) |raw_ref| {
+                        const text = try util_json.unescapeString(raw_ref, self.allocator);
+                        defer self.allocator.free(text);
+                        if (text.len > 0) try self.refusal_buf.appendSlice(self.allocator, text);
+                    }
+                }
+            }
+        }
     }
 };
 
@@ -1467,10 +1572,40 @@ const ElemIter = struct {
     }
 };
 
+fn chatFirstChoiceObject(data: []const u8) ?[]const u8 {
+    const choices = util_json.topLevelField(data, "choices") orelse return null;
+    if (choices.len == 0 or choices[0] != '[') return null;
+    var it = ElemIter{ .s = choices[1..choices.len -| 1] };
+    return it.next();
+}
+
+fn chatFirstChoiceDelta(data: []const u8) ?[]const u8 {
+    const choice = chatFirstChoiceObject(data) orelse return null;
+    return util_json.topLevelObjectField(choice, "delta");
+}
+
+fn chatFirstChoiceFinishReason(data: []const u8) ?[]const u8 {
+    const choice = chatFirstChoiceObject(data) orelse return null;
+    return util_json.topLevelStringField(choice, "finish_reason");
+}
+
+fn responsesIncompleteReason(data: []const u8) ?[]const u8 {
+    if (util_json.topLevelObjectField(data, "response")) |response| {
+        if (util_json.topLevelObjectField(response, "incomplete_details")) |details| {
+            if (util_json.topLevelStringField(details, "reason")) |r| return r;
+        }
+    }
+    if (util_json.topLevelObjectField(data, "incomplete_details")) |details| {
+        if (util_json.topLevelStringField(details, "reason")) |r| return r;
+    }
+    return null;
+}
+
 fn mapFinish(fr: []const u8) StopReason {
     if (std.mem.eql(u8, fr, "stop")) return .end_turn;
-    if (std.mem.eql(u8, fr, "tool_calls")) return .tool_use;
+    if (std.mem.eql(u8, fr, "tool_calls") or std.mem.eql(u8, fr, "function_call")) return .tool_use;
     if (std.mem.eql(u8, fr, "length")) return .max_tokens;
+    if (std.mem.eql(u8, fr, "content_filter")) return .content_filtered;
     return .unknown;
 }
 
@@ -1861,9 +1996,10 @@ fn serializeOpenAIMessage(
         };
         try util_json.serializeString(text_buf.items, out, allocator);
     }
-    // 思考回传:声明了回传的方言(DeepSeek 在请求带 tools 时要求回传全部历史思考,
-    // 否则 400)把 assistant 消息的 thinking 块按序拼成 `reasoning_content`。其余方言
-    // 不发,请求字节与投影 thinking 之前相同。
+    // 思考回传:声明了回传的方言(DeepSeek/Kimi 在启用 thinking 且历史含 tool_calls 时强制要求
+    // 每条 assistant tool-call 消息都携带 `reasoning_content` 键,哪怕思考为空串 `""`,缺键直接 400)
+    // 把 assistant 消息的 thinking 块按序拼成 `reasoning_content`。无思考且无 tool_use 的普通
+    // 历史文本消息仍省略该键,保持跨普通对话轮次的既有请求形态。
     if (m.role == .assistant and profile.echoes_reasoning_content and !echo_think_chunks) {
         var reasoning: std.ArrayList(u8) = .empty;
         defer reasoning.deinit(allocator);
@@ -1871,7 +2007,7 @@ fn serializeOpenAIMessage(
             .thinking => |t| try reasoning.appendSlice(allocator, t),
             else => {},
         };
-        if (reasoning.items.len > 0) {
+        if (reasoning.items.len > 0 or has_tool_use) {
             try out.appendSlice(allocator, ",\"reasoning_content\":");
             try util_json.serializeString(reasoning.items, out, allocator);
         }
@@ -3343,11 +3479,105 @@ test "issue #269 chat: an empty finish_reason on an intermediate chunk is not a 
 
 test "issue #269 chat: an unrecognized finish_reason still counts as reported" {
     const a = std.testing.allocator;
-    var got = try replaySse(a, "m", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"content_filter\"}]}\n\n" ++
+    var got = try replaySse(a, "m", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"future_finish_reason\"}]}\n\n" ++
         "data: [DONE]\n\n");
     defer got.deinit(a);
     try std.testing.expectEqualSlices(std.meta.Tag(StreamEvent), &.{ .text, .done }, got.kinds.items);
     try std.testing.expectEqual(StopReason.unknown, got.stop);
+}
+
+test "OpenAI Chat and Responses classify content_filter, refusal, and cancelled as abnormal stops (#1731)" {
+    const a = std.testing.allocator;
+
+    // 1. Chat finish_reason: content_filter
+    {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var got = try replaySse(a, "gpt-4o", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.content_filtered, got.stop);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings("content_filter", detail.view().code.?);
+    }
+
+    // 2. Chat delta.refusal with finish_reason: stop
+    {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var got = try replaySse(a, "gpt-4o", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"Cannot help with that.\"},\"finish_reason\":null}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.refusal, got.stop);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings("refusal", detail.view().code.?);
+        try std.testing.expectEqualStrings("Cannot help with that.", detail.view().message);
+    }
+
+    // 3. Responses response.incomplete(content_filter) & echoed tool schema "reason" does NOT shadow max_output_tokens
+    {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var got = try replaySse(a, "gpt-5", .responses, "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r1\",\"tools\":[{\"type\":\"function\",\"name\":\"t\",\"parameters\":{\"properties\":{\"reason\":{\"type\":\"string\"}}}}],\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.content_filtered, got.stop);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings("content_filter", detail.view().code.?);
+    }
+    {
+        var got = try replaySse(a, "gpt-5", .responses, "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r2\",\"tools\":[{\"type\":\"function\",\"name\":\"t\",\"parameters\":{\"properties\":{\"reason\":{\"type\":\"string\"}}}}],\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.max_tokens, got.stop);
+    }
+
+    // 4. Responses response.refusal.delta + response.completed & response.cancelled
+    {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var got = try replaySse(a, "gpt-5", .responses, "data: {\"type\":\"response.refusal.delta\",\"delta\":\"Policy refusal.\"}\n\n" ++
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r3\",\"status\":\"completed\"}}\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.refusal, got.stop);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings("Policy refusal.", detail.view().message);
+    }
+    {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var got = try replaySse(a, "gpt-5", .responses, "data: {\"type\":\"response.cancelled\",\"response\":{\"id\":\"r4\",\"status\":\"cancelled\"}}\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.cancelled, got.stop);
+    }
+}
+
+test "OpenAIStream preserves reasoning_content, content, and tool_calls in one chunk and ignores outer metadata" {
+    const a = std.testing.allocator;
+    var got = try replaySse(
+        a,
+        "deepseek-reasoner",
+        .chat_completions,
+        "data: {\"citations\":[{\"content\":\"NOISE\",\"finish_reason\":\"stop\"}],\"reasoning_content\":\"OUTER_NOISE\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think-tail\",\"content\":\"Let me read it.\",\"tool_calls\":[{\"index\":0,\"id\":\"call_mixed\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.zig\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+            "data: [DONE]\n\n",
+    );
+    defer got.deinit(a);
+
+    try std.testing.expectEqual(StopReason.tool_use, got.stop);
+    try std.testing.expectEqualStrings("think-tail", got.thinking.items);
+    try std.testing.expectEqualStrings("Let me read it.", got.text.items);
+    try std.testing.expectEqual(@as(usize, 1), got.tools.items.len);
+    try std.testing.expectEqualStrings("call_mixed", got.tools.items[0].id);
+    try std.testing.expectEqualStrings("Read", got.tools.items[0].name);
+    try std.testing.expectEqualStrings("{\"path\":\"a.zig\"}", got.tools.items[0].input);
+    try std.testing.expectEqualSlices(std.meta.Tag(StreamEvent), &.{ .thinking, .text, .tool_use_start }, got.kinds.items);
 }
 
 test "issue #269 Responses: EOF without response.completed/incomplete is StreamIncomplete" {
@@ -3705,5 +3935,27 @@ test "OpenAIClient: aborting during stalled DNS resolution returns Aborted promp
             if (waited_ms >= 10_000) return error.TestUnexpectedResult;
             try io_rt.io().sleep(.fromMilliseconds(5), .awake);
         }
+    }
+}
+
+test "DeepSeek and Kimi serialize empty reasoning_content on assistant tool_calls without thinking" {
+    const a = std.testing.allocator;
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "check file" }} },
+        .{ .role = .assistant, .content = &[_]types.ApiContent{
+            .{ .tool_use = .{ .id = "call_1", .name = "Read", .input = "{\"path\":\"a.zig\"}" } },
+        } },
+        .{ .role = .user, .content = &[_]types.ApiContent{
+            .{ .tool_result = .{ .tool_use_id = "call_1", .content = "ok" } },
+        } },
+        .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .text = "done" }} },
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "next" }} },
+    };
+    inline for (.{ "deepseek-reasoner", "kimi-k2.5" }) |model| {
+        const body = try serializeOpenAIRequest(a, model, &msgs, null, null, null, null);
+        defer a.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"reasoning_content\":\"\",\"tool_calls\":[{\"id\":\"call_1\"") != null);
+        // Plain assistant text message without tool_use still omits empty reasoning_content.
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\"reasoning_content\":"));
     }
 }
