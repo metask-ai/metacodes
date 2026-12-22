@@ -1543,7 +1543,7 @@ const RootChangeReadmission = struct {
             slot.decision = .denied;
             slot.is_error = true;
             if (slot.content) |old| self.allocator.free(old);
-            slot.content = try tool_error.errorToJson("PermissionDenied", "'{s}' did not run: the working directory changed after it was checked; please issue this write again", .{slot.name}, self.allocator);
+            slot.content = tool_error.errorToJson("PermissionDenied", "'{s}' did not run: the working directory changed after it was checked; please issue this write again", .{slot.name}, self.allocator) catch return error.OutOfMemory;
             return;
         };
         if (fresh.admitted_input == null and fresh.input.ptr == input.ptr) {
