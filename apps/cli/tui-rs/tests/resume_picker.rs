@@ -1268,3 +1268,70 @@ fn a_message_typed_while_the_resume_waits_for_the_reply_is_not_sent_into_the_res
         screen(&d)
     );
 }
+
+#[test]
+fn ctrl_r_on_a_session_whose_first_prompt_had_several_lines_starts_from_a_clean_title() {
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [
+                {"session_id": FIRST, "title": "fix the build\nthen\trun the tests", "model": "m1", "last_modified_ns": ns_ago(60), "message_count": 4},
+            ]
+        })
+        .to_string(),
+    );
+    send(&mut d, "/resume");
+    d.event(ctrl('r'));
+    let draft = d
+        .state
+        .resume_picker
+        .as_ref()
+        .and_then(|p| p.renaming.as_ref())
+        .expect("rename draft");
+    assert_eq!(draft.input, "fix the build then run the tests");
+    assert_eq!(draft.hint, None);
+    assert!(!screen(&d).contains("control characters"), "{}", screen(&d));
+    d.event(key(KeyCode::Enter));
+    assert!(d.kernel.calls.iter().any(|c| matches!(
+        c,
+        Call::RenameSession { custom_title, .. } if custom_title == "fix the build then run the tests"
+    )));
+}
+
+#[test]
+fn a_rename_to_only_spaces_or_text_direction_marks_is_refused_with_its_own_hint() {
+    let mut d = with_two_sessions("");
+    send(&mut d, "/resume");
+    d.event(ctrl('r'));
+    d.event(ctrl('u'));
+    d.event(Event::Paste("   \u{3000} ".into()));
+    d.event(key(KeyCode::Enter));
+    assert!(
+        screen(&d).contains("Title cannot be only spaces."),
+        "{}",
+        screen(&d)
+    );
+    d.event(ctrl('u'));
+    d.event(Event::Paste("abc\u{202E}def".into()));
+    assert!(
+        screen(&d).contains("Title cannot contain text-direction characters."),
+        "{}",
+        screen(&d)
+    );
+    d.event(key(KeyCode::Enter));
+    assert!(
+        !d.kernel
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::RenameSession { .. })),
+        "{:#?}",
+        d.kernel.calls
+    );
+    d.event(ctrl('u'));
+    d.event(key(KeyCode::Enter));
+    assert!(d.kernel.calls.iter().any(|c| matches!(
+        c,
+        Call::RenameSession { custom_title, .. } if custom_title.is_empty()
+    )));
+}

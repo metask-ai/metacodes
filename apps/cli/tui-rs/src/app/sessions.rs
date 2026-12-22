@@ -368,11 +368,11 @@ impl Picker {
                     ));
                     return Step::Redraw;
                 }
-                let initial = if !entry.custom_title.is_empty() {
-                    entry.custom_title.clone()
+                let initial = crate::term::title::sanitize(if !entry.custom_title.is_empty() {
+                    &entry.custom_title
                 } else {
-                    entry.title.clone()
-                };
+                    &entry.title
+                });
                 let hint = validate_rename_input(&initial);
                 self.renaming = Some(RenameDraft {
                     session_id: entry.session_id.clone(),
@@ -455,7 +455,7 @@ impl Picker {
                 Step::Redraw
             }
             Key::Enter => {
-                if let Some(err) = validate_rename_input(&draft.input) {
+                if let Some(err) = validate_rename_submit(&draft.input) {
                     draft.hint = Some(err);
                     return Step::Redraw;
                 }
@@ -553,8 +553,33 @@ pub fn validate_rename_input(input: &str) -> Option<String> {
             input.len()
         ));
     }
-    if input.chars().any(char::is_control) {
+    if input
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return Some("Title cannot contain control characters.".to_string());
+    }
+    if input.chars().any(|c| {
+        matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
+    }) {
+        return Some("Title cannot contain text-direction characters.".to_string());
+    }
+    None
+}
+
+pub fn validate_rename_submit(input: &str) -> Option<String> {
+    if let Some(err) = validate_rename_input(input) {
+        return Some(err);
+    }
+    let title_space = |c: char| {
+        matches!(
+            c,
+            ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+                ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}'
+        )
+    };
+    if !input.is_empty() && input.chars().all(title_space) {
+        return Some("Title cannot be only spaces.".to_string());
     }
     None
 }
