@@ -68,6 +68,7 @@ pub enum Step {
     SessionTitle(String),
     Tasks(String),
     Event(CoreEvent),
+    PollEvent(CoreEvent),
     Stderr(String),
     Panic,
 }
@@ -79,6 +80,8 @@ pub struct Script {
     pub cycle: bool,
     pub startup: Option<Duration>,
     pub refuse_new_session: Option<String>,
+    pub sessions: Option<String>,
+    pub saved_sessions: Vec<(String, String)>,
 }
 
 impl Script {
@@ -87,6 +90,8 @@ impl Script {
         let mut pace = None;
         let mut startup = None;
         let mut refuse_new_session = None;
+        let mut sessions = None;
+        let mut saved_sessions = Vec::new();
         for (no, raw) in source.lines().enumerate() {
             let line = raw.trim_end_matches('\r');
             if line.trim().is_empty() || line.starts_with('#') {
@@ -106,6 +111,19 @@ impl Script {
                 }
                 "refuse-new-session" => {
                     refuse_new_session = Some(unescape(rest));
+                    continue;
+                }
+                "sessions" => {
+                    serde_json::from_str::<serde_json::Value>(rest)
+                        .map_err(|e| err(&format!("bad sessions: {e}")))?;
+                    sessions = Some(rest.to_string());
+                    continue;
+                }
+                "saved-session" => {
+                    let (id, text) = rest
+                        .split_once(' ')
+                        .ok_or_else(|| err("saved-session needs an id and a text"))?;
+                    saved_sessions.push((id.to_string(), unescape(text)));
                     continue;
                 }
                 "user" => Step::User(unescape(rest)),
@@ -182,6 +200,7 @@ impl Script {
                 "adopt" => Step::Adopt,
                 "tasks" => Step::Tasks(rest.to_string()),
                 "event" => Step::Event(CoreEvent::decode(rest).map_err(|e| err(&e))?),
+                "poll-event" => Step::PollEvent(CoreEvent::decode(rest).map_err(|e| err(&e))?),
                 "stderr" => Step::Stderr(unescape(rest)),
                 "panic" => Step::Panic,
                 other => return Err(err(&format!("unknown step `{other}`"))),
@@ -194,6 +213,8 @@ impl Script {
             cycle: false,
             startup,
             refuse_new_session,
+            sessions,
+            saved_sessions,
         })
     }
 
@@ -204,6 +225,8 @@ impl Script {
             cycle: false,
             startup: None,
             refuse_new_session: None,
+            sessions: None,
+            saved_sessions: Vec::new(),
         });
         script.cycle = true;
         script
@@ -350,6 +373,26 @@ pub struct FakeKernel {
 impl FakeKernel {
     pub fn new(script: Script, pace: Pace, sink: KernelSink) -> Self {
         let refuse_new_session = script.refuse_new_session.clone();
+        let sessions_json = script.sessions.clone();
+        let saved_sessions = script
+            .saved_sessions
+            .iter()
+            .map(|(id, text)| {
+                (
+                    id.clone(),
+                    vec![super::event::SavedMessage {
+                        role: "user".into(),
+                        origin: "participant".into(),
+                        blocks: vec![super::event::SavedBlock {
+                            kind: "text".into(),
+                            text: text.clone(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                )
+            })
+            .collect();
         let mut kernel = Self {
             model_choice_pending: false,
             script,
@@ -415,8 +458,8 @@ impl FakeKernel {
             adopted: 0,
             history: Vec::new(),
             calls: Vec::new(),
-            sessions_json: None,
-            saved_sessions: std::collections::HashMap::new(),
+            sessions_json,
+            saved_sessions,
             saved_goals: std::collections::HashMap::new(),
             saved_messages: Vec::new(),
             resume_id: None,
@@ -768,6 +811,7 @@ impl FakeKernel {
                 }
             }
             Step::Event(event) => self.send(KernelMsg::Event(event)),
+            Step::PollEvent(event) => self.pending_poll_events.push_back(event),
             Step::Tasks(json) => {
                 self.tasks_json = Some(json);
                 self.send(KernelMsg::Event(CoreEvent::TasksChanged(
