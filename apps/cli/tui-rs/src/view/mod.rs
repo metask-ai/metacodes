@@ -284,7 +284,27 @@ pub fn soft_wraps(state: &UiState) -> Vec<crate::app::terminal::Joint> {
     }
     let mut joints = transcript_wraps(state);
     joints.extend(link_wraps(state));
+    joints.extend(composer_tabs(state));
     joints
+}
+
+fn composer_tabs(state: &UiState) -> Vec<crate::app::terminal::Joint> {
+    let area = layout(state)
+        .input
+        .intersection(Rect::new(0, 0, state.width, state.height));
+    if area.is_empty() || state.composer.is_empty() {
+        return Vec::new();
+    }
+    state
+        .composer
+        .tab_cells(area)
+        .into_iter()
+        .map(|(col, row)| crate::app::terminal::Joint::Tab {
+            row,
+            col,
+            width: (crate::composer::TAB_COLUMNS as u16).min(area.right() - col),
+        })
+        .collect()
 }
 
 pub fn overlay_link(state: &UiState) -> Option<String> {
@@ -314,7 +334,7 @@ fn link_wraps(state: &UiState) -> Vec<crate::app::terminal::Joint> {
             let (prev, line) = (&lines[i - 1], &lines[i]);
             link_of(prev).is_some() && link_of(prev) == link_of(line)
         })
-        .map(|i| crate::app::terminal::Joint {
+        .map(|i| crate::app::terminal::Joint::Wrap {
             row: area.y + i as u16,
             skip: 0,
             gap: String::new(),
@@ -337,7 +357,7 @@ fn transcript_wraps(state: &UiState) -> Vec<crate::app::terminal::Joint> {
             continue;
         }
         let prev_end = prev.start + prev.text.len();
-        joints.push(crate::app::terminal::Joint {
+        joints.push(crate::app::terminal::Joint::Wrap {
             row: area.y + row as u16 + 1,
             skip: line.prefix.width() as u16,
             gap: " ".repeat(line.start.saturating_sub(prev_end)),

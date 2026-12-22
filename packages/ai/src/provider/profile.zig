@@ -349,11 +349,15 @@ pub const ChannelDescriptor = struct {
             .base_origin => "",
             .absolute_request_url => selected.suffix(),
         };
-        const base = withoutRepeatedVersion(withoutSuffix(std.mem.trimEnd(u8, base_raw, "/"), suffix), suffix);
-        if (base.len + suffix.len > buffer.len) return error.EndpointBufferTooSmall;
+        const tail_start = std.mem.indexOfAny(u8, base_raw, "?#") orelse base_raw.len;
+        const tail = base_raw[tail_start..];
+        const base = withoutRepeatedVersion(withoutSuffix(std.mem.trimEnd(u8, base_raw[0..tail_start], "/"), suffix), suffix);
+        const len = base.len + suffix.len + tail.len;
+        if (len > buffer.len) return error.EndpointBufferTooSmall;
         @memcpy(buffer[0..base.len], base);
         @memcpy(buffer[base.len..][0..suffix.len], suffix);
-        return buffer[0 .. base.len + suffix.len];
+        @memcpy(buffer[base.len + suffix.len ..][0..tail.len], tail);
+        return buffer[0..len];
     }
 
     fn withoutSuffix(base: []const u8, suffix: []const u8) []const u8 {
@@ -364,7 +368,6 @@ pub const ChannelDescriptor = struct {
         const authority_start = scheme_end + "://".len;
         const path_start = std.mem.indexOfAnyPos(u8, base, authority_start, "/?#") orelse return base;
         if (base[path_start] != '/' or cut < path_start) return base;
-        if (std.mem.indexOfAny(u8, base[path_start..cut], "?#") != null) return base;
         return base[0..cut];
     }
 
@@ -1009,6 +1012,62 @@ test "a Messages base ending in /v1 drops it before the route appends /v1/messag
     );
 }
 
+test "endpointFor adds the route suffix to the path and keeps the query and fragment after it" {
+    var buffer: [256]u8 = undefined;
+    const chat_routes = [_]ProtocolRoute{.{ .protocol = .openai_chat }};
+    const chat_channels = [_]ChannelDescriptor{.{
+        .id = Slug.lit("default"),
+        .display_name = "Default",
+        .base_url = "https://relay.example/v1",
+        .routes = &chat_routes,
+    }};
+    const chat_profile = testProfile(&chat_channels, .{});
+    for ([_]struct { override: []const u8, want: []const u8 }{
+        .{ .override = "http://127.0.0.1:8123/openai/deployments/d?api-version=2024-10-21", .want = "http://127.0.0.1:8123/openai/deployments/d/chat/completions?api-version=2024-10-21" },
+        .{ .override = "http://127.0.0.1:8123/openai/deployments/d/chat/completions?api-version=2024-10-21", .want = "http://127.0.0.1:8123/openai/deployments/d/chat/completions?api-version=2024-10-21" },
+        .{ .override = "http://127.0.0.1:8123/openai/deployments/d?api-version=2024-10-21&user=a", .want = "http://127.0.0.1:8123/openai/deployments/d/chat/completions?api-version=2024-10-21&user=a" },
+        .{ .override = "http://127.0.0.1:8123/openai/deployments/d?user=a&api-version=2024-10-21", .want = "http://127.0.0.1:8123/openai/deployments/d/chat/completions?user=a&api-version=2024-10-21" },
+        .{ .override = "http://127.0.0.1:8123/openai/deployments/d/?api-version=2024-10-21", .want = "http://127.0.0.1:8123/openai/deployments/d/chat/completions?api-version=2024-10-21" },
+        .{ .override = "http://127.0.0.1:8123/openai/deployments/d/chat/completions/?api-version=2024-10-21", .want = "http://127.0.0.1:8123/openai/deployments/d/chat/completions?api-version=2024-10-21" },
+        .{ .override = "http://127.0.0.1:8123/v1?api-version=2024-10-21", .want = "http://127.0.0.1:8123/v1/chat/completions?api-version=2024-10-21" },
+        .{ .override = "http://127.0.0.1:8123/v1/?api-version=2024-10-21#top", .want = "http://127.0.0.1:8123/v1/chat/completions?api-version=2024-10-21#top" },
+        .{ .override = "http://127.0.0.1:8123/v1#top", .want = "http://127.0.0.1:8123/v1/chat/completions#top" },
+        .{ .override = "http://127.0.0.1:8123?api-version=2024-10-21", .want = "http://127.0.0.1:8123/chat/completions?api-version=2024-10-21" },
+    }) |case| {
+        try std.testing.expectEqualStrings(
+            case.want,
+            try chat_channels[0].endpointFor(chat_profile.endpoint_policy, .openai_chat, case.override, &buffer),
+        );
+    }
+
+    const messages_routes = [_]ProtocolRoute{.{ .protocol = .anthropic_messages }};
+    const messages_channels = [_]ChannelDescriptor{.{
+        .id = Slug.lit("anthropic"),
+        .display_name = "Anthropic",
+        .base_url = "https://relay.example/anthropic",
+        .routes = &messages_routes,
+    }};
+    const messages_profile = testProfile(&messages_channels, .{});
+    for ([_][]const u8{
+        "http://127.0.0.1:8123/anthropic?api-version=1",
+        "http://127.0.0.1:8123/anthropic/?api-version=1",
+        "http://127.0.0.1:8123/anthropic/v1?api-version=1",
+        "http://127.0.0.1:8123/anthropic/v1/?api-version=1",
+        "http://127.0.0.1:8123/anthropic/v1/messages?api-version=1",
+    }) |override| {
+        try std.testing.expectEqualStrings(
+            "http://127.0.0.1:8123/anthropic/v1/messages?api-version=1",
+            try messages_channels[0].endpointFor(messages_profile.endpoint_policy, .anthropic_messages, override, &buffer),
+        );
+    }
+
+    var small: [50]u8 = undefined;
+    try std.testing.expectError(
+        error.EndpointBufferTooSmall,
+        chat_channels[0].endpointFor(chat_profile.endpoint_policy, .openai_chat, "http://127.0.0.1:8123/v1?api-version=2024-10-21", &small),
+    );
+}
+
 test "endpointFor strips the route's own suffix for every protocol, leaving other suffixes alone" {
     var buffer: [256]u8 = undefined;
     const chat_routes = [_]ProtocolRoute{.{ .protocol = .openai_chat }};
@@ -1057,11 +1116,11 @@ test "endpointFor strips the route's own suffix for every protocol, leaving othe
         try chat_channels[0].endpointFor(chat_profile.endpoint_policy, .openai_chat, "http://127.0.0.1:8123/v1/CHAT/COMPLETIONS", &buffer),
     );
     try std.testing.expectEqualStrings(
-        "http://127.0.0.1:8123/v1/chat/completions?api-version=2024-01/chat/completions",
+        "http://127.0.0.1:8123/v1/chat/completions?api-version=2024-01",
         try chat_channels[0].endpointFor(chat_profile.endpoint_policy, .openai_chat, "http://127.0.0.1:8123/v1/chat/completions?api-version=2024-01", &buffer),
     );
     try std.testing.expectEqualStrings(
-        "http://127.0.0.1:8123/v1?next=/chat/completions/chat/completions",
+        "http://127.0.0.1:8123/v1/chat/completions?next=/chat/completions",
         try chat_channels[0].endpointFor(chat_profile.endpoint_policy, .openai_chat, "http://127.0.0.1:8123/v1?next=/chat/completions", &buffer),
     );
 
