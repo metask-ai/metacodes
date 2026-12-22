@@ -15,8 +15,10 @@ const projection = @import("../kg/task_projection.zig");
 const ToolContext = @import("../tools/context.zig").ToolContext;
 const pfs = @import("platform").fs;
 const paths = @import("platform").paths;
+const platform_signal = @import("platform").signal;
 const time = @import("metacodes-base").util.time;
 const util_json = @import("metacodes-base").util.json;
+const lean_trigger = @import("lean_trigger.zig");
 
 pub const RECEIPT_SCHEMA = "metacodes-formal-audit-receipt-v1";
 pub const PROPOSAL_SCHEMA = "metacodes-formal-proposal-v1";
@@ -189,10 +191,37 @@ const Args = struct {
 };
 
 pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
+    var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return executeWithLeanOptions(ctx, args_json, .{
+        .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+        .state_root = ctx.state_root,
+        .abort = ctx.abort,
+    });
+}
+
+pub fn executeWithLeanOptions(
+    ctx: *const ToolContext,
+    args_json: []const u8,
+    lean_opts: lean_trigger.EnsureOptions,
+) anyerror![]u8 {
     return switch (runtime.loadConfig()) {
         .configured => |config| executeWithConfig(ctx, args_json, config, null),
-        .missing => renderPreflight(ctx, args_json, .config_missing, null),
         .invalid => renderPreflight(ctx, args_json, .config_invalid, null),
+        .missing => blk: {
+            var threaded = platform_signal.threadedIo(ctx.allocator, .{});
+            defer threaded.deinit();
+            var opts = lean_opts;
+            if (opts.abort == null) opts.abort = ctx.abort;
+            _ = lean_trigger.ensureFormalKernel(ctx.allocator, threaded.io(), opts) catch |err| {
+                var msg_buf: [256]u8 = undefined;
+                break :blk renderPreflight(ctx, args_json, .config_missing, lean_trigger.formatFailure(&msg_buf, err));
+            };
+            break :blk switch (runtime.loadConfig()) {
+                .configured => |config| executeWithConfig(ctx, args_json, config, null),
+                .invalid => renderPreflight(ctx, args_json, .config_invalid, null),
+                .missing => renderPreflight(ctx, args_json, .config_missing, "Lean component is not installed; run metacodes lean install"),
+            };
+        },
     };
 }
 
@@ -1547,4 +1576,57 @@ test "task audit execute ignores legacy kernel env instead of failing config_inv
     try std.testing.expectEqualStrings("configure_pinned_formal_kernel", parsed.value.work_cell.andon.permitted_recovery[0]);
     try std.testing.expect(!parsed.value.pipeline.admitted);
     try std.testing.expect(!std.mem.eql(u8, "config_invalid", parsed.value.pipeline.failure_kind));
+}
+
+test "task_audit execute fails closed with install hint when auto_download is disabled" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+
+    paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    paths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", null) catch {};
+    paths.setEnvUtf8("METACODES_LEAN_KERNEL_AUTO_DOWNLOAD", null) catch {};
+    defer {
+        paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+        paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+        paths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", null) catch {};
+        paths.setEnvUtf8("METACODES_LEAN_KERNEL_AUTO_DOWNLOAD", null) catch {};
+    }
+
+    var ctx = ToolContext{
+        .allocator = a,
+        .state_root = root,
+    };
+    const result = try executeWithLeanOptions(&ctx, "{\"root_task_id\":1}", .{
+        .prefix_dir = root,
+        .state_root = root,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer a.free(result);
+    const Probe = struct {
+        pipeline: struct {
+            admitted: bool,
+            failure_kind: []const u8,
+            source_error: ?[]const u8,
+        },
+        work_cell: struct {
+            phase: []const u8,
+            andon: struct {
+                reason_code: []const u8,
+            },
+        },
+    };
+    var parsed = try std.json.parseFromSlice(Probe, a, result, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expect(!parsed.value.pipeline.admitted);
+    try std.testing.expectEqualStrings("config_missing", parsed.value.pipeline.failure_kind);
+    try std.testing.expectEqualStrings("blocked", parsed.value.work_cell.phase);
+    try std.testing.expectEqualStrings("formal_configuration_unavailable", parsed.value.work_cell.andon.reason_code);
+    const detail = parsed.value.pipeline.source_error orelse return error.MissingSourceError;
+    try std.testing.expect(std.mem.indexOf(u8, detail, "metacodes lean install --from") != null);
 }

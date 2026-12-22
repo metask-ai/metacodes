@@ -117,6 +117,7 @@ pub const core = struct {
 pub const formal = struct {
     pub const lean_config = @import("formal/lean_config.zig");
     pub const lean_installer = @import("formal/lean_installer.zig");
+    pub const lean_trigger = @import("formal/lean_trigger.zig");
     pub const task_audit = @import("formal/task_audit.zig");
 };
 pub const kg = struct {

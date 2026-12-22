@@ -14,6 +14,7 @@ const spec_mod = @import("metacodes-guard").core.project_rule_spec;
 const journal_mod = @import("metacodes-guard").core.tool_observation_journal;
 const kernel = @import("metacodes-guard").formal.project_harness_runtime;
 const test_kernel = @import("metacodes-guard").formal.test_kernel;
+const lean_trigger = @import("../formal/lean_trigger.zig");
 
 pub const REPLAY_CORPUS_SCHEMA = "metacodes-project-rule-replay-corpus-v2";
 pub const REPLAY_RESULT_SCHEMA = "metacodes-project-rule-replay-result-v2";
@@ -134,6 +135,101 @@ pub const RevalidationSummary = struct {
 /// authority by themselves: reopen every raw artifact, reconstruct shadow
 /// signals from the exact host journal interval, and ask the pinned Lean kernel
 /// to recompute every decision before promotion may proceed.
+fn ensureProjectKernelConfig(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lean_opts: lean_trigger.EnsureOptions,
+) !kernel.Config {
+    _ = try lean_trigger.ensureProjectKernel(allocator, io, lean_opts);
+    return switch (kernel.loadConfig()) {
+        .configured => |value| value,
+        .missing => error.ProjectKernelConfigurationMissing,
+        .invalid => error.ProjectKernelConfigurationInvalid,
+    };
+}
+
+pub fn ensureAndRevalidateForPromotion(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lean_opts: lean_trigger.EnsureOptions,
+    session_dir: []const u8,
+    artifact_dir: []const u8,
+    candidate_id: [64]u8,
+    project_sha256: [64]u8,
+    replay_evidence: lifecycle.ReplayEvidence,
+    shadow_evidence: lifecycle.ShadowEvidence,
+    abort: ?*const @import("metacodes-base").util.abort.AbortSignal,
+) !RevalidationSummary {
+    var opts = lean_opts;
+    if (opts.abort == null) opts.abort = abort;
+    const config = try ensureProjectKernelConfig(allocator, io, opts);
+    return revalidateForPromotion(
+        allocator,
+        session_dir,
+        artifact_dir,
+        candidate_id,
+        project_sha256,
+        replay_evidence,
+        shadow_evidence,
+        config,
+        abort,
+    );
+}
+
+pub fn ensureAndEvaluateReplay(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lean_opts: lean_trigger.EnsureOptions,
+    session_dir: []const u8,
+    artifact_dir: []const u8,
+    candidate_id: [64]u8,
+    project_sha256: [64]u8,
+    predecessor_receipt_id: [64]u8,
+    evaluator_sha256: [64]u8,
+    cases: []const ReplayCase,
+) !ReplayRecorded {
+    const config = try ensureProjectKernelConfig(allocator, io, lean_opts);
+    return evaluateAndRecordReplay(
+        allocator,
+        session_dir,
+        artifact_dir,
+        candidate_id,
+        project_sha256,
+        predecessor_receipt_id,
+        evaluator_sha256,
+        config,
+        cases,
+    );
+}
+
+pub fn ensureAndEvaluateShadow(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lean_opts: lean_trigger.EnsureOptions,
+    session_dir: []const u8,
+    artifact_dir: []const u8,
+    candidate_id: [64]u8,
+    project_sha256: [64]u8,
+    predecessor_receipt_id: [64]u8,
+    evaluator_sha256: [64]u8,
+    binding: journal_mod.RunBinding,
+    decisions: []const ShadowDecision,
+) !ShadowRecorded {
+    const config = try ensureProjectKernelConfig(allocator, io, lean_opts);
+    return evaluateAndRecordShadow(
+        allocator,
+        session_dir,
+        artifact_dir,
+        candidate_id,
+        project_sha256,
+        predecessor_receipt_id,
+        evaluator_sha256,
+        config,
+        binding,
+        decisions,
+    );
+}
+
 pub fn revalidateForPromotion(
     allocator: std.mem.Allocator,
     session_dir: []const u8,
@@ -982,4 +1078,42 @@ test "replay and shadow require mixed cases and a completed grounded interval" {
 fn testKernelConfig() !?kernel.Config {
     const resolved = (try test_kernel.resolve(std.testing.io, .project)) orelse return null;
     return .{ .checker_path = resolved.path, .expected_sha256 = resolved.expected_sha256 };
+}
+
+test "rule_evaluation ensure wrappers fail closed when auto_download is disabled" {
+    const ppaths = @import("platform").paths;
+    const lean_config = @import("../formal/lean_config.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    defer {
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+        ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    }
+
+    const res = ensureAndEvaluateReplay(
+        std.testing.allocator,
+        std.testing.io,
+        .{
+            .prefix_dir = root,
+            .state_root = root,
+            .use_env_overrides = false,
+            .inject_fallback_path = false,
+        },
+        root,
+        root,
+        .{'0'} ** 64,
+        .{'0'} ** 64,
+        .{'0'} ** 64,
+        .{'0'} ** 64,
+        &.{},
+    );
+    try std.testing.expectError(error.AutoDownloadDisabled, res);
 }
