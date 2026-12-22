@@ -54,7 +54,7 @@ impl Unreadable {
     fn new(dir: PathBuf) -> Self {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
         Unreadable(dir)
     }
 }
