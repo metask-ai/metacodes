@@ -1491,6 +1491,10 @@ fn prepareMetaBytes(
     return aw.toOwnedSlice();
 }
 
+fn openSessionFile(path: [*:0]const u8) pfs.Fd {
+    return pfs.openReadShared(path);
+}
+
 fn writePreparedMetaFile(dir: []const u8, bytes: []const u8) !void {
     if (bytes.len > MAX_META_BYTES) return error.MetaTooLarge;
     var tpath_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -1576,7 +1580,7 @@ pub const Claim = struct {
         try checkRestorableFormat(self.dir, allocator);
         var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{self.dir});
-        const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        const fd = openSessionFile(@ptrCast(path.ptr));
         if (fd < 0) {
             if (pfs.lastErrnoIs(.NOENT)) return .absent;
             return error.OpenFailed;
@@ -1939,7 +1943,7 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
     }
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{session_dir});
-    const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = openSessionFile(@ptrCast(path.ptr));
     if (fd < 0) return error.OpenFailed;
     var source_open = true;
     defer {
@@ -2709,7 +2713,7 @@ fn parseFormatVersionValue(v: ?std.json.Value) error{InvalidMeta}!u32 {
 fn readMetaBytes(session_dir: []const u8, allocator: std.mem.Allocator) ![]u8 {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/meta.json\x00", .{session_dir});
-    const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = openSessionFile(@ptrCast(path.ptr));
     if (fd < 0) return if (isNotFoundErrno()) error.NotFound else error.OpenFailed;
     defer _ = pfs.close(fd);
 
@@ -3028,7 +3032,7 @@ pub fn readSessionMeta(session_dir: []const u8, allocator: std.mem.Allocator) !S
 fn rederivedTitle(session_dir: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{session_dir}) catch return null;
-    const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = openSessionFile(@ptrCast(path.ptr));
     if (fd < 0) return null;
     defer _ = pfs.close(fd);
 
@@ -3080,7 +3084,7 @@ fn readMetaJson(session_dir: []const u8, allocator: std.mem.Allocator, persist_r
 fn readMetaJsonWithSize(session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !MetaJsonWithSize {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/meta.json\x00", .{session_dir});
-    const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = openSessionFile(@ptrCast(path.ptr));
     if (fd < 0) return if (isNotFoundErrno()) error.NotFound else error.OpenFailed;
     var source_open = true;
     defer {
@@ -3461,6 +3465,48 @@ test "hashCwd deterministic" {
     try std.testing.expectEqualSlices(u8, &a, &b);
     const c = hashCwd("/other");
     try std.testing.expect(!std.mem.eql(u8, &a, &c));
+}
+
+test "a flush replaces meta.json while a session reader still holds it open, and that reader keeps the bytes it opened" {
+    const a = std.testing.allocator;
+    const tmp_home = blk_home: {
+        var tmp_buf: [512]u8 = undefined;
+        break :blk_home try std.fmt.allocPrint(a, "{s}/cc-zig-transcript-held-meta-{d}", .{ @import("metacodes-base").tools.test_tmp.dir(&tmp_buf), util_time.nowMs() });
+    };
+    defer {
+        util_fs.testing.rmrfBestEffort(tmp_home);
+        a.free(tmp_home);
+    }
+    var writer = try Writer.init(a, "/dummy/cwd", .{ .path = tmp_home }, "claude-sonnet-4-20250514", genSessionId());
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "hello");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    const opened = try readMetaForTest(a, writer.dir);
+    defer a.free(opened);
+
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, "{s}/meta.json", .{writer.dir});
+    const reader = openSessionFile(path.ptr);
+    try std.testing.expect(reader >= 0);
+    defer pfs.close(reader);
+    try conv.appendText(.assistant, "hi there");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    var held: std.ArrayList(u8) = .empty;
+    defer held.deinit(a);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = pfs.read(reader, &buf);
+        try std.testing.expect(n >= 0);
+        if (n == 0) break;
+        try held.appendSlice(a, buf[0..@intCast(n)]);
+    }
+    try std.testing.expectEqualStrings(opened, held.items);
+    const landed = try readMetaForTest(a, writer.dir);
+    defer a.free(landed);
+    try std.testing.expect(!std.mem.eql(u8, opened, landed));
 }
 
 test "write then load roundtrip" {
