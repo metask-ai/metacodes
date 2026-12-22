@@ -4059,6 +4059,8 @@ metacodes-core.project_rule_activation.RunGate.loadWithOptions: fn loadWithOptio
 metacodes-core.project_rule_activation.RunGate.gate: fn gate(self: *RunGate) protocol.Gate
 metacodes-core.project_rule_activation.RunGate.deinit: fn deinit(self: *RunGate) void
 metacodes-core.project_rule_activation.shadowed_rules_format: const = "note: enforcing the project rules at {s}; the different active project rules at {s} are not enforced"
+metacodes-core.project_rule_activation.shadowed_unavailable_format: const = "note: enforcing the project rules at {s}; {s} could not be checked for other active project rules"
+metacodes-core.project_rule_activation.shadowNotice: fn shadowNotice(allocator: std.mem.Allocator, rules: ActiveRules) !?[]u8
 metacodes-core.project_rule_activation.lookup_unavailable_format: const = "error: ProjectRulesLookupUnavailable: cannot check {s} for active project rules"
 metacodes-core.project_rule_activation.prefetchActiveRules: fn prefetchActiveRules( prefetcher: *lean_trigger.Prefetcher, allocator: std.mem.Allocator, lookup: RulesLookup, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) bool
 metacodes-core.project_rule_activation.ensureActiveRulesLean: fn ensureActiveRulesLean( allocator: std.mem.Allocator, io: std.Io, lookup: RulesLookup, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) (error{ ProjectRulesStateRootUnavailable, ProjectRulesLookupUnavailable, InvalidSessionDirectory } || lean_trigger.Error)!lean_trigger.EnsureResult
@@ -4072,10 +4074,14 @@ metacodes-core.project_rule_activation.HashStyle: enum
 metacodes-core.project_rule_activation.HashStyle.host
 metacodes-core.project_rule_activation.HashStyle.posix
 metacodes-core.project_rule_activation.HashStyle.windows
+metacodes-core.project_rule_activation.ShadowKind: enum
+metacodes-core.project_rule_activation.ShadowKind.different
+metacodes-core.project_rule_activation.ShadowKind.unavailable
 metacodes-core.project_rule_activation.ActiveRules: struct
 metacodes-core.project_rule_activation.ActiveRules.directory: []u8
 metacodes-core.project_rule_activation.ActiveRules.identity_root: []u8
 metacodes-core.project_rule_activation.ActiveRules.shadowed: ?[]u8
+metacodes-core.project_rule_activation.ActiveRules.shadow_kind: ShadowKind = .different
 metacodes-core.project_rule_activation.ActiveRules.deinit: fn deinit(self: *ActiveRules, allocator: std.mem.Allocator) void
 metacodes-core.project_rule_activation.RulesLookupResult: union(enum)
 metacodes-core.project_rule_activation.RulesLookupResult.none
