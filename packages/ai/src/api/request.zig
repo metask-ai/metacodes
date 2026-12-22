@@ -589,6 +589,7 @@ fn appendSignedThinking(
             .text => |ref| {
                 if (ref.bytes == 0 or ref.bytes > text.len - placed.text_bytes) return withdraw(buf, mark);
                 const part = text[placed.text_bytes..][0..ref.bytes];
+                if (isBlank(part)) return withdraw(buf, mark);
                 if (!std.mem.eql(u8, ref.digest, &reasoning_item.textDigest(part))) return withdraw(buf, mark);
                 try writeTextBlock(part, buf, allocator);
                 placed.text_bytes += ref.bytes;
@@ -602,7 +603,13 @@ fn appendSignedThinking(
             },
         }
     }
+    const rest = text[placed.text_bytes..];
+    if (placed.text_bytes > 0 and rest.len > 0 and isBlank(rest)) return withdraw(buf, mark);
     return placed;
+}
+
+fn isBlank(text: []const u8) bool {
+    return std.mem.trim(u8, text, &std.ascii.whitespace).len == 0;
 }
 
 fn withdraw(buf: *std.ArrayList(u8), mark: usize) ?PlacedBlocks {
@@ -1686,4 +1693,30 @@ test "an item is admitted for its own wire, its own model and an unchanged prefi
     try std.testing.expect(reasoning_item.openRouterDetails(item, .{ .model = "m", .prefix = other }) == null);
     try std.testing.expect(reasoning_item.openRouterDetails(item, .{ .model = "n", .prefix = prefix }) == null);
     try std.testing.expect(reasoning_item.anthropicContent(item, .{ .model = "m", .prefix = prefix }) == null);
+}
+
+test "an item whose rebuilt answer would hold a text block of whitespace alone is withheld, and the text goes out whole" {
+    const a = std.testing.allocator;
+    const prefix = reasoning_item.digestParts(&.{"p"});
+    inline for (.{
+        .{ "", "\n\n", "answer", false },
+        .{ "\n", "between", "answer", false },
+        .{ "before", "between", " \t\r\n", false },
+        .{ "before", "\nbetween", "", true },
+    }) |case| {
+        var recorder = reasoning_item.AnthropicRecorder.init(a);
+        defer recorder.deinit();
+        if (case[0].len > 0) try recorder.text(case[0]);
+        try recorder.thinking("", "sig-1");
+        try recorder.text(case[1]);
+        try recorder.thinking("", "sig-2");
+        const json = (try recorder.finish(prefix)).?;
+        defer a.free(json);
+        const entries = reasoning_item.anthropicContent(.{ .model = "m", .json = json }, .{ .model = "m", .prefix = prefix }).?;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        const placed = try appendSignedThinking(entries, &.{.{ .text = case[0] ++ case[1] ++ case[2] }}, true, &out, a);
+        try std.testing.expectEqual(case[3], placed != null);
+        try std.testing.expectEqual(case[3], out.items.len > 0);
+    }
 }

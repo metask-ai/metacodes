@@ -501,6 +501,35 @@ test "L2 Anthropic: a tool turn's signed, empty and redacted blocks return in th
     }
 }
 
+fn signedBlock(comptime signature: []const u8) [2][]const u8 {
+    return .{ "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"" ++ signature ++ "\"}}", STOP };
+}
+
+fn textBlock(comptime text: []const u8) [3][]const u8 {
+    return .{
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ text ++ "\"}}",
+        STOP,
+    };
+}
+
+test "L2 Anthropic: a turn with only whitespace between two signed blocks goes back unsigned, its text whole" {
+    const a = testing.allocator;
+    const first = comptime anthropicStream(&(signedBlock("SIG-1") ++ textBlock("\\n\\n") ++ signedBlock("SIG-2") ++ textBlock("it is 42")), "end_turn");
+    var server = try harness.MockServer.startCassette(&.{ first, ANTHROPIC_FINAL_TURN }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try anthropicProvider(a, CLAUDE, url, null);
+    defer owned.deinit();
+    var session = try Session.init(a);
+    defer session.deinit();
+    for (0..2) |_| try testing.expectEqual(cc.agent_loop.StopReason.end_turn, try session.run(owned.provider(), "what time is it", "sys"));
+    const body = server.requestAt(1).?.body();
+    try testing.expect(has(body, "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\\n\\nit is 42\"}]}"));
+    try testing.expect(!has(body, "\"signature\""));
+}
+
 test "L2 Anthropic: a changed system prompt keeps Claude's blocks home, and Kimi's still go back" {
     const a = testing.allocator;
     inline for (.{ .{ CLAUDE, null, false }, .{ "kimi-k3.1-pro", dialect_mod.Vendor.kimi, true } }) |case| {

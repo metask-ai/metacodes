@@ -1946,7 +1946,8 @@ the model or its route is known not to be Claude, the same digest still holds:
 Claude 5.5 and later bind a signature to exactly that prefix and answer 400
 once it changed. A withheld item leaves the request as it was before items
 existed, with OpenRouter getting `reasoning_content` again. An item whose text
-or call in between was changed since is withheld as well.
+or call in between was changed since is withheld as well, and so is one that
+would split the answer into a text block of whitespace alone.
 
 When a provider refuses a signature all the same (`is bound to a different
 conversation`, `Invalid signature in thinking block`), the agent loop removes
