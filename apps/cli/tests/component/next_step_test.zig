@@ -90,6 +90,10 @@ const Case = struct {
     /// `metacodes-dev --state-dir <state> -p hi` in `work`, with only `env`
     /// (and a home, a PATH, no TinyKG start, no advisor, no model probe) set.
     fn run(self: *Case, env: []const []const u8) !Run {
+        return self.runWith(env, &.{});
+    }
+
+    fn runWith(self: *Case, env: []const []const u8, flags: []const []const u8) !Run {
         const a = self.arena();
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
         const base = [_][]const u8{
@@ -103,6 +107,7 @@ const Case = struct {
         for (base) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (env) |assignment| try argv.append(a, (try a.dupeZ(u8, assignment)).ptr);
         for ([_][]const u8{ self.command, "--state-dir", self.state, "-p", "hi" }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        for (flags) |flag| try argv.append(a, (try a.dupeZ(u8, flag)).ptr);
         try argv.append(a, null);
         const out = try core.tools_common.spawnCaptureWithStderrTimed(
             argv.items,
@@ -219,6 +224,51 @@ test "-p: a failure that is neither adds no next step" {
     try testing.expectEqual(@as(usize, 1), server.requestCount());
     try testing.expect(std.mem.indexOf(u8, run.stderr, "HTTP 400") != null);
     for (NEXT_STEP_OPENINGS) |opening| try testing.expect(std.mem.indexOf(u8, run.stderr, opening) == null);
+}
+
+test "-p: an output limit the model does not allow is sent as given, and the server's own words reach the user" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const words = "max_tokens: 999999 > 64000, which is the maximum allowed number of output tokens for this model";
+    const body = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" ++ words ++ "\"}}";
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    for ([_][]const []const u8{ &.{ "--max-tokens", "999999" }, &.{ "--max-tokens", "999999", "--json" } }) |flags| {
+        var server = try harness.MockServer.startRepeatingStatus(body, BAD_REQUEST, "");
+        defer server.stop();
+        const run = try case.runWith(&.{
+            "METASK_API_KEY=" ++ metask_key,
+            try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}/v1/messages", .{try originOf(a, server)}),
+        }, flags);
+        errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ run.exit_code, run.stderr });
+        try testing.expectEqual(@as(i32, 1), run.exit_code);
+        try testing.expectEqual(@as(usize, 1), server.requestCount());
+        try testing.expectEqualStrings("999999", server.lastRequest().?.jsonField("max_tokens") orelse "");
+        try testing.expect(std.mem.indexOf(u8, run.stderr, words) != null);
+    }
+}
+
+test "-p: tool calls cut off at the output limit turn after turn stop with that reason" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const cut = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"cut\",\"name\":\"Read\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"notes\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startCassette(&([_][]const u8{cut} ** 8), 0);
+    defer server.stop();
+    const run = try case.run(&.{
+        "METASK_API_KEY=" ++ metask_key,
+        try std.fmt.allocPrint(case.arena(), "METACODES_BASE_URL={s}/v1/messages", .{try originOf(case.arena(), server)}),
+    });
+    errdefer std.debug.print("exit {d}; requests {d}; stderr:\n{s}\n", .{ run.exit_code, server.requestCount(), run.stderr });
+    try testing.expectEqual(@as(i32, 1), run.exit_code);
+    try testing.expectEqual(@as(usize, 4), server.requestCount());
+    try testing.expect(std.mem.indexOf(u8, run.stderr, "error: stopped (max_tokens_exhausted): the model's tool calls were cut off at the output token limit") != null);
 }
 
 // ── in process: the route a /model pick moved to ─────────────────────────────

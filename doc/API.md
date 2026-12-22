@@ -1669,7 +1669,9 @@ vendor dialect and that vendor documents a field for it:
 `max_output_tokens` (raised to its minimum of 16) on Responses for `openai`,
 except the ChatGPT sign-in, which refuses one; `generation_config.maxOutputTokens`
 for `gemini`. On every other such route, the Metask gateway included, the
-user's limit is not applied. On all these routes the window checks reserve
+user's limit is not applied. The limit is never lowered to fit the model: one
+the model does not allow is refused by the provider, whose message the user
+sees. `--max-tokens 0` is refused at startup. On all these routes the window checks reserve
 the output limit whole only inside a window the Host declares, and at most
 half of a `models.toml` or default window. These vendors count reasoning tokens toward the
 limit, so a small one can end a reply before any visible text. An AgentCore

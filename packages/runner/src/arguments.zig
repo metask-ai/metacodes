@@ -512,6 +512,11 @@ fn parseArgsIntoWithStdin(
                 setParseError(config, allocator, "invalid value '{s}' for --max-tokens", .{s});
                 return;
             };
+            if (config.max_tokens == 0) {
+                config.max_tokens = null;
+                setParseError(config, allocator, "invalid value '{s}' for --max-tokens: use 1 or more, or leave the flag out", .{s});
+                return;
+            }
         } else if (std.mem.eql(u8, arg, "--no-theme")) {
             config.no_theme = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {

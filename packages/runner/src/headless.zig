@@ -1303,8 +1303,14 @@ fn stopNotice(buf: []u8, stop_reason: agent_loop.StopReason, continuations: u32)
 
 const STOP_NOTICE_BUF_LEN = 200;
 
+const TRUNCATED_TOOL_CALLS_NOTICE = "error: stopped (max_tokens_exhausted): the model's tool calls were cut off at the output token limit several times in a row and were not run. Ask for smaller steps, or raise --max-tokens.";
+
 /// Plain-text mode only: `--json` reports the stop in its result line.
 fn printStopNotice(result: agent_loop.RunResult, abort_reason: AbortReason) void {
+    if (result.tool_calls_truncated) {
+        std.debug.print("{s}\n", .{TRUNCATED_TOOL_CALLS_NOTICE});
+        return;
+    }
     var buf: [STOP_NOTICE_BUF_LEN]u8 = undefined;
     if (runStopNotice(&buf, result.stop_reason, abort_reason, result.continuations)) |notice| std.debug.print("{s}\n", .{notice});
 }
