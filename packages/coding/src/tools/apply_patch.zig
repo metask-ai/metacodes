@@ -564,7 +564,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     for (plans.items) |pl| try @import("comment_check.zig").checkFile(ctx, pl.path, pl.old_content, pl.new_content);
     phase2_started = true;
     for (plans.items, 0..) |*pl, plan_index| {
-        const landed = applyOnePlan(ctx, arena, pl);
+        const landed = applyOnePlan(ctx, pl);
         if (landed) |_| {
             publishPlanChange(ctx, arena, pl, .applied);
             continue;
@@ -627,7 +627,7 @@ fn normalizeForReport(arena: std.mem.Allocator, ctx: *const ToolContext, raw: []
 }
 
 /// 落一个计划(写/删/移),并把本文件的 gitDiff 算进 plan(供上报与结果 JSON 共用)。
-fn applyOnePlan(ctx: *const ToolContext, arena: std.mem.Allocator, pl: *PlannedWrite) !void {
+fn applyOnePlan(ctx: *const ToolContext, pl: *PlannedWrite) !void {
     switch (pl.kind) {
         .delete => try deleteFile(ctx, pl.target_binding, pl.path),
         .add, .update, .move => {
