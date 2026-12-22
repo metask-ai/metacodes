@@ -933,12 +933,7 @@ const OpenAIStream = struct {
             if (self.dialect.rawThinkingDeltaFn) |rawThinkingDelta| {
                 if (rawThinkingDelta(self.dialect.ctx, delta_obj)) |raw| try self.queueFragment(.thinking, raw);
             } else if (try self.dialect.extractThinkingDelta(delta_obj, self.allocator)) |reasoning| {
-                if (reasoning.len > 0) {
-                    errdefer self.allocator.free(reasoning);
-                    try self.content_q.append(self.allocator, .{ .thinking = reasoning });
-                } else {
-                    self.allocator.free(reasoning);
-                }
+                try self.queueDecoded(.thinking, reasoning);
             }
 
             // list 型 delta.content(Mistral,issue #437) 与 string 型 delta.content(限定在 delta_obj 顶层,
@@ -4133,4 +4128,28 @@ test "OpenAIStream: allocation failures anywhere in a joined, held or refused st
             if (!failing.has_induced_failure) break;
         }
     }
+}
+
+test "OpenAIStream: a dialect without a raw thinking reader still marks the answer as started" {
+    const a = std.testing.allocator;
+    var dialect = dialect_mod.dialectFor(.openai, "deepseek-reasoner");
+    dialect.rawThinkingDeltaFn = null;
+    var stream = OpenAIStream{
+        .allocator = a,
+        .model = "deepseek-reasoner",
+        .dialect = dialect,
+        .content_chunks = .none,
+        .request = undefined,
+        .response = undefined,
+        .id = .{ .bytes = .{0} ** 12 },
+        .credential = null,
+    };
+    defer stream.releaseParseState();
+    var body = std.Io.Reader.fixed("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"t\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"message\":{\"reasoning_content\":\"t\"},\"finish_reason\":\"stop\"}]}\n\n" ++ DONE_LINE);
+    stream.reader = &body;
+    const first = (try stream.next()).?;
+    defer a.free(first.thinking);
+    try std.testing.expectEqualStrings("t", first.thinking);
+    try std.testing.expectEqual(StreamEvent.done, (try stream.next()).?);
 }
