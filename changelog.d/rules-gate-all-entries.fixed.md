@@ -15,3 +15,6 @@
 - A rules lookup that cannot tell whether a parent of the working directory
   is the git repository root now refuses the Run with that path, instead of
   skipping the rules activated for the repository root.
+- Windows: reading a project's active rules pointer or a rule lifecycle head
+  no longer blocks another process (such as a second host sharing the
+  session) from replacing it; the reader keeps the version it opened.
