@@ -29683,6 +29683,10 @@ test "L2 session control: set_route's auth_scheme presents the credential in the
 }
 
 fn bedrockEndTurn(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    return bedrockTurn(allocator, text, "end_turn");
+}
+
+fn bedrockTurn(allocator: std.mem.Allocator, text: []const u8, comptime stop_reason: []const u8) ![]u8 {
     const es = core.api_aws_event_stream;
     const delta = try std.fmt.allocPrint(allocator, "{{\"contentBlockIndex\":0,\"delta\":{{\"text\":\"{s}\"}}}}", .{text});
     defer allocator.free(delta);
@@ -29690,7 +29694,7 @@ fn bedrockEndTurn(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
         .{ "messageStart", "{\"role\":\"assistant\"}" },
         .{ "contentBlockDelta", delta },
         .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
-        .{ "messageStop", "{\"stopReason\":\"end_turn\"}" },
+        .{ "messageStop", "{\"stopReason\":\"" ++ stop_reason ++ "\"}" },
         .{ "metadata", "{\"usage\":{\"inputTokens\":3,\"outputTokens\":1}}" },
     };
     var out: std.ArrayList(u8) = .empty;
@@ -39163,4 +39167,129 @@ test "L2 rev 37 checkpoint-restored session never triggers auto-title requests" 
     }
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     try std.testing.expectEqual(@as(usize, 0), counter.title_events);
+}
+
+const AbnormalStopCase = struct {
+    provider: u32,
+    protocol: u32 = wire.PROTOCOL_DEFAULT,
+    model: []const u8 = "test-model",
+    reply: []const u8,
+    code: []const u8,
+    message: ?[]const u8 = null,
+    category: sdk.protocol.ModelErrorCategory = .unknown,
+};
+
+const ABNORMAL_PARTIAL = "PARTIAL_LEAK_MARK";
+
+fn anthropicAbnormalSse(comptime delta: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ ABNORMAL_PARTIAL ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{" ++ delta ++ "},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+}
+
+fn expectAbnormalStop(case: AbnormalStopCase) !void {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ case.reply, case.reply }, 0);
+    defer server.stop();
+    server.extra_response_headers = "x-request-id: req-1742\r\n";
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const base = if (case.provider == wire.PROVIDER_BEDROCK) url[0..std.mem.indexOf(u8, url, "/v1/").?] else url;
+    var probe = ModelErrorProbe{};
+    var fixture = try PublicSessionFixture.initObservedProviderConfigured(root, base, case.model, null, wire.RUN_JOURNAL_EPHEMERAL, case.provider, case.protocol, &.{}, &probe, ModelErrorProbe.event);
+    defer fixture.deinit();
+
+    const result = try fixture.runTextTurns(1, "first question", 4);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    var message_buf: [160]u8 = undefined;
+    try probe.expect(1, .{
+        .category = case.category,
+        .code = case.code,
+        .message = case.message orelse try std.fmt.bufPrint(&message_buf, "The model stopped before completing an answer ({s}).", .{case.code}),
+        .http_status = 200,
+        .request_id = "req-1742",
+        .retry = .not_retryable,
+    });
+
+    _ = try fixture.runTextTurns(2, "second question", 1);
+    const body = try requestBody(server, 1);
+    try std.testing.expect(contains(body, "second question"));
+    try std.testing.expect(!contains(body, ABNORMAL_PARTIAL));
+}
+
+test "L2 #1742 an answer the provider stops abnormally ends the Run with its own stop code and leaves no fragment behind" {
+    const a = std.testing.allocator;
+    const filtered = try bedrockTurn(a, ABNORMAL_PARTIAL, "content_filtered");
+    defer a.free(filtered);
+    const malformed = try bedrockTurn(a, ABNORMAL_PARTIAL, "malformed_tool_use");
+    defer a.free(malformed);
+    const bedrock_model = "us.anthropic.claude-sonnet-4-6";
+    const chat_text = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" ++ ABNORMAL_PARTIAL ++ "\"}}]}\n\n";
+    for ([_]AbnormalStopCase{
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .code = "refusal", .reply = anthropicAbnormalSse("\"stop_reason\":\"refusal\"") },
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .code = "refusal", .message = "Declined for safety.", .reply = anthropicAbnormalSse("\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"Declined for safety.\"}") },
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .code = "model_context_window_exceeded", .category = .context_window, .reply = anthropicAbnormalSse("\"stop_reason\":\"model_context_window_exceeded\"") },
+        .{ .provider = wire.PROVIDER_OPENAI, .code = "content_filter", .reply = chat_text ++ "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n" },
+        .{ .provider = wire.PROVIDER_OPENAI, .code = "refusal", .message = "I cannot help.", .reply = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"I cannot \"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"help.\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .code = "content_filter", .reply = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"" ++ ABNORMAL_PARTIAL ++ "\"}\n\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n" },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .code = "refusal", .message = "I cannot help.", .reply = "data: {\"type\":\"response.refusal.delta\",\"delta\":\"I cannot help.\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\"}}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "SAFETY", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" ++ ABNORMAL_PARTIAL ++ "\"}]},\"finishReason\":\"SAFETY\"}]}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "MALFORMED_FUNCTION_CALL", .message = "Malformed function call.", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"finishMessage\":\"Malformed function call.\"}]}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "SAFETY", .reply = "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n" },
+        .{ .provider = wire.PROVIDER_BEDROCK, .model = bedrock_model, .code = "content_filtered", .reply = filtered },
+        .{ .provider = wire.PROVIDER_BEDROCK, .model = bedrock_model, .code = "malformed_tool_use", .reply = malformed },
+    }) |case| {
+        errdefer std.debug.print("provider {d} protocol {d} code {s}\n", .{ case.provider, case.protocol, case.code });
+        try expectAbnormalStop(case);
+    }
+}
+
+fn firstMessageJson(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+    const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    return std.json.Stringify.valueAlloc(arena, request.object.get("messages").?.array.items[0], .{});
+}
+
+test "L2 #1742 a compacted Session sends the same leading user summary live, restored, and restored again" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&([_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{FULL_CONTEXT_SSE} ++ [_][]const u8{FINAL_SSE} ** 4), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+    const old_context = [_]u8{'A'} ** 8192;
+    _ = try fixture.runText(1, &old_context, 1);
+    for (2..7) |id| _ = try fixture.runText(id, "recent context", 1);
+    var compact_result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(fixture.session, 1, &compact_result, &fixture.diagnostic));
+    try std.testing.expectEqual(wire.COMPACT_COMPACTED, compact_result.outcome_code);
+
+    _ = try fixture.runText(7, "live after compact", 1);
+    try fixture.reopen();
+    try expectRewind(fixture.api, fixture.session, 1, wire.STATUS_NOT_USER_MESSAGE);
+    _ = try fixture.runText(8, "restored after compact", 1);
+    try fixture.reopen();
+    try expectRewind(fixture.api, fixture.session, 1, wire.STATUS_NOT_USER_MESSAGE);
+    _ = try fixture.runText(9, "restored again", 1);
+
+    const live = try firstMessageJson(arena, try requestBody(server, 7));
+    try std.testing.expect(std.mem.startsWith(u8, live, "{\"role\":\"user\""));
+    try std.testing.expect(contains(live, "Another language model started"));
+    try std.testing.expectEqualStrings(live, try firstMessageJson(arena, try requestBody(server, 8)));
+    try std.testing.expectEqualStrings(live, try firstMessageJson(arena, try requestBody(server, 9)));
 }
