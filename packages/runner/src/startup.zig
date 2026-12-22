@@ -1603,6 +1603,7 @@ fn refuseTeamworkUnderProjectRules(arena: std.mem.Allocator, state_root: []const
         .project_root = cwd,
         .cwd = cwd,
         .legacy_root = @import("metacodes-internal").util.state_root.legacySessionsRoot(),
+        .sessions_root = if (@import("metacodes-internal").util.state_root.resolveSessionsRoot()) |resolved| resolved.path else |_| null,
     }) catch |err| {
         std.debug.print("error: teamwork: cannot check the project rules: {s}\n", .{@errorName(err)});
         platform_term.exitProcess(1);

@@ -614,12 +614,16 @@ fn planFor(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle, repo
     const session_hash_is_cwd_hash = isCwdHash(session_hash);
     if (session_parent) |parent| {
         try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/project-rules", .{parent}), .root_index = null });
-        if (session_hash_is_cwd_hash) {
-            if (std.fs.path.dirname(parent)) |projects_dir| {
-                for (hashes.items) |tagged| {
-                    try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/{s}/project-rules", .{ projects_dir, tagged.hash[0..] }), .root_index = tagged.root_index });
-                }
-            }
+    }
+    const sessions_projects: ?[]const u8 = if (session_parent) |parent|
+        (if (session_hash_is_cwd_hash) std.fs.path.dirname(parent) else null)
+    else if (nonEmptyRoot(lookup.sessions_root)) |sessions_root|
+        try std.fmt.allocPrint(arena, "{s}/projects", .{sessions_root})
+    else
+        null;
+    if (sessions_projects) |projects_dir| {
+        for (hashes.items) |tagged| {
+            try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/{s}/project-rules", .{ projects_dir, tagged.hash[0..] }), .root_index = tagged.root_index });
         }
     }
     if (nonEmptyRoot(lookup.legacy_root)) |legacy_root| {

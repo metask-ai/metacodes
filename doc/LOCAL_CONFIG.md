@@ -280,8 +280,10 @@ object in `<state root>/config.json`:
   the refusal); this covers `/teamwork` in the interactive interface.
   `metacodes teamwork run`, `resume` and `mcp` check the same locations for
   the working directory (the state root, the repository root, the working
-  directory and the legacy root; there is no session directory, so the
-  location beside a session is skipped) and exit 1 with the same messages
+  directory, the legacy root, and, as there is no session directory, the
+  location beside a session derived from the sessions root and the working
+  directory's canonical and legacy hashes; a sessions root that does not
+  exist holds no rules) and exit 1 with the same messages
   before any model request; `metacodes teamwork status` keeps working, so a
   run that is already going can still be inspected.
 - Headless (`-p`) writes progress and failure hints as single lines to stderr
