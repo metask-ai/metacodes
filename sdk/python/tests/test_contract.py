@@ -90,7 +90,7 @@ class SetRouteFixtureTest(unittest.TestCase):
         from metacodes import _client
         from metacodes import WebSearchBackend
 
-        fixture = json.loads((ROOT / "sdk/fixtures/agentcore-json-tables-v1.json").read_text(encoding="utf-8"))["session_set_route_request"]
+        fixture = json.loads((ROOT / "sdk/fixtures/agentcore-json-tables-v1.json").read_text())["session_set_route_request"]
         backend = WebSearchBackend(
             fixture["web_search"]["base_url"], model=fixture["web_search"]["model"], api_key=fixture["web_search"]["api_key"]
         )
