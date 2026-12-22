@@ -1,6 +1,7 @@
 - More of the stop codes that end an answer early are recognized: Bedrock's
   `malformed_tool_use` and `malformed_model_output`, Mistral's `model_length`,
-  and Gemini's `MALFORMED_RESPONSE`, `MISSING_THOUGHT_SIGNATURE`, `ESCALATION`,
+  GLM's `sensitive`, and Gemini's `MALFORMED_RESPONSE`,
+  `MISSING_THOUGHT_SIGNATURE`, `ESCALATION`,
   `PUP_LIMITED_DISABLED`, `IMAGE_PROHIBITED_CONTENT`, `IMAGE_RECITATION`,
   `IMAGE_OTHER` and `NO_IMAGE`. They used to pass for a finished answer.
 - The explanation Anthropic (`stop_details.explanation`) or Gemini
@@ -9,9 +10,10 @@
 - **A tool call with broken arguments is no longer repaired and run after a stop
   reason metacodes does not know:** the run stops instead. Calls the provider
   finished normally are still repaired as before.
-- Chat endpoints that finish with `insufficient_system_resource`, `aborted` or
-  `error` now count as a provider failure inside the stream, which is retried
-  where a dropped stream is, instead of as a finished answer.
+- Chat endpoints that finish with `insufficient_system_resource`, `aborted`,
+  `error` or GLM's `network_error` now count as a provider failure inside the
+  stream instead of as a finished answer. The first is retried like an
+  overloaded service, the others where any failed stream is, as with `-p`.
 - The compaction summary is separated from the prompt that follows it, a restored
   session sends it as a user message too, and a summary cut at the output token
   limit is kept with a note instead of being dropped.

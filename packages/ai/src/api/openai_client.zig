@@ -1659,7 +1659,7 @@ fn mapFinish(fr: []const u8) StopReason {
     if (std.mem.eql(u8, fr, "stop")) return .end_turn;
     if (std.mem.eql(u8, fr, "tool_calls") or std.mem.eql(u8, fr, "function_call")) return .tool_use;
     if (std.mem.eql(u8, fr, "length")) return .max_tokens;
-    if (std.mem.eql(u8, fr, "content_filter")) return .content_filtered;
+    if (std.mem.eql(u8, fr, "content_filter") or std.mem.eql(u8, fr, "sensitive")) return .content_filtered;
     if (std.mem.eql(u8, fr, "model_length")) return .context_window_exceeded;
     return StopReason.fromStr(fr);
 }
@@ -1668,6 +1668,7 @@ fn interruptedAnswer(finish_reason: []const u8) ?[]const u8 {
     const failures = [_]struct { []const u8, []const u8 }{
         .{ "insufficient_system_resource", "{\"code\":\"insufficient_system_resource\",\"message\":\"The provider ran out of inference capacity and interrupted the answer.\"}" },
         .{ "aborted", "{\"code\":\"aborted\",\"message\":\"The provider interrupted the answer before it finished.\"}" },
+        .{ "network_error", "{\"code\":\"network_error\",\"message\":\"The provider reported an inference failure and interrupted the answer.\"}" },
         .{ "error", "{\"code\":\"error\",\"message\":\"The provider failed while it was generating the answer.\"}" },
     };
     for (failures) |failure| if (std.mem.eql(u8, finish_reason, failure[0])) return failure[1];
@@ -4354,6 +4355,7 @@ test "chat finish reasons outside the OpenAI set map to a known stop or a provid
     inline for (.{
         .{ "insufficient_system_resource", error.ServiceUnavailable, model_error.Category.overloaded, model_error.Retry.retryable },
         .{ "aborted", error.ApiError, model_error.Category.server_error, model_error.Retry.retryable },
+        .{ "network_error", error.ApiError, model_error.Category.server_error, model_error.Retry.retryable },
         .{ "error", error.ApiError, model_error.Category.unknown, model_error.Retry.unknown },
     }) |case| {
         var capture: model_error.Capture = .{};
@@ -4374,6 +4376,7 @@ test "chat finish reasons outside the OpenAI set map to a known stop or a provid
         .{ "refusal", StopReason.refusal },
         .{ "model_context_window_exceeded", StopReason.context_window_exceeded },
         .{ "model_length", StopReason.context_window_exceeded },
+        .{ "sensitive", StopReason.content_filtered },
         .{ "future_finish_reason", StopReason.unknown },
     }) |case| {
         var capture: model_error.Capture = .{};

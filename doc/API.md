@@ -2552,7 +2552,7 @@ context window:
 | Why it stopped | Anthropic Messages | Bedrock Converse | OpenAI Chat Completions | OpenAI Responses | Gemini |
 |---|---|---|---|---|---|
 | refusal | `refusal` | `guardrail_intervened` | `refusal` (the text came in the refusal field) | `refusal` (likewise), and any other `incomplete_details.reason` except `max_output_tokens` | `OTHER`, `IMAGE_OTHER`, `NO_IMAGE`, `MISSING_THOUGHT_SIGNATURE` |
-| safety or content filter | `content_filter`, `content_filtered` | `content_filtered` | `content_filter` | `content_filter` | `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `LANGUAGE`, `ESCALATION`, `PUP_LIMITED_DISABLED`, `IMAGE_SAFETY`, `IMAGE_PROHIBITED_CONTENT`, `IMAGE_RECITATION`, and any `promptFeedback.blockReason` |
+| safety or content filter | `content_filter`, `content_filtered` | `content_filtered` | `content_filter`, `sensitive` (GLM) | `content_filter` | `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `LANGUAGE`, `ESCALATION`, `PUP_LIMITED_DISABLED`, `IMAGE_SAFETY`, `IMAGE_PROHIBITED_CONTENT`, `IMAGE_RECITATION`, and any `promptFeedback.blockReason` |
 | paused server turn | `pause_turn` | | | `pause_turn` | |
 | context window full while answering | `model_context_window_exceeded` | `model_context_window_exceeded` | `model_length` (Mistral) | `max_input_tokens`, `context_window_exceeded`, `model_context_window_exceeded` | |
 | malformed tool call or output | | `malformed_tool_use`, `malformed_model_output` | | | `MALFORMED_FUNCTION_CALL`, `UNEXPECTED_TOOL_CALL`, `TOO_MANY_TOOL_CALLS`, `MALFORMED_RESPONSE` |
@@ -2575,9 +2575,11 @@ one exception: when a tool call of that response has arguments that are not vali
 JSON, no tool runs and the turn ends with `api_error` and `code`
 `malformed_tool_call`. After a recognized normal stop such arguments are repaired
 and the call runs. A Chat Completions endpoint that finishes with
-`insufficient_system_resource`, `aborted` or `error` reports a failure of its
-own: it is retried like a dropped stream, and `code` is that word if the retries
-run out.
+`insufficient_system_resource`, `aborted`, `network_error` (GLM) or `error`
+reports a failure of its own, and `code` is that word. The first is retried like
+an overloaded service. The others are sent again only where a Run may repeat any
+failed stream, as `metacodes -p` does; the interactive interface shows the
+failure at once.
 
 `metacodes -p` exits 1 on `api_error`. It still writes the text that arrived to
 stdout, and with `--json` the result line has `"stop_reason":"api_error"` and

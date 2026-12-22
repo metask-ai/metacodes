@@ -776,6 +776,7 @@ fn technicalCategory(name: ?[]const u8) ?Category {
         .{ "internal_error", .server_error },
         .{ "internal_server_error", .server_error },
         .{ "aborted", .server_error },
+        .{ "network_error", .server_error },
         .{ "INTERNAL", .server_error },
         .{ "timeout_error", .timeout },
         .{ "request_timeout", .timeout },

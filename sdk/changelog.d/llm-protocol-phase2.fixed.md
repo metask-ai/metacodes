@@ -6,8 +6,8 @@
   arguments are not valid JSON: that Run stops with `malformed_tool_call` and
   runs no tool.
 - A Chat Completions endpoint that finishes with `insufficient_system_resource`,
-  `aborted` or `error` is a failure inside the stream with that `code`, under the
-  usual retry rules, instead of a finished answer.
+  `aborted`, `network_error` or `error` is a failure inside the stream with that
+  `code`, under the usual retry rules, instead of a finished answer.
 - The compaction summary is separated from the prompt that follows it. A Session
   restored from a checkpoint taken after compaction sends the same leading user
   message as the live one; before, its first message was an assistant message.

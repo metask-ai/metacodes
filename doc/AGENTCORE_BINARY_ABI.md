@@ -1378,8 +1378,8 @@ already have been prefetched). Its `model_error` reads:
   `retry` is `not_retryable` and `http_status` is 200.
 
 A chat endpoint that names a failure of its own as the finish reason
-(`insufficient_system_resource`, `aborted`, `error`) is handled as a failure
-inside the stream instead, with that `code` and the usual retry rules.
+(`insufficient_system_resource`, `aborted`, `network_error`, `error`) is handled
+as a failure inside the stream instead, with that `code` and the usual retry rules.
 
 AgentCore implements no billing, balance, quota or access rules. It does not
 read meaning into `code`: the business answer is the Host's to draw from `code`

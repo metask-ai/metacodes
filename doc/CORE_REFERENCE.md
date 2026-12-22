@@ -1238,7 +1238,7 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
   不进 Conversation,已预取的只读结果作废,不学习输入上限,也不触发自动压缩重试。
   `model_error` 的 `code` 是上游原始停止码,`message` 优先用上游说明(OpenAI refusal 原文、Anthropic
   `stop_details.explanation`、Gemini `finishMessage` / `blockReasonMessage`)。chat 端点以
-  `insufficient_system_resource`、`aborted`、`error` 收尾是供应商自己的失败,走流内失败与重发规则,
+  `insufficient_system_resource`、`aborted`、`network_error`、`error` 收尾是供应商自己的失败,走流内失败与重发规则,
   不算异常终止。压缩摘要同样拒收异常终止的文本;只被 `max_tokens` 截断的摘要保留并注明被截断。
 - **续写额度用尽后仍被截断 = 显式未完成**(issue #394):一个 `run` 至多**连续**续写
   `MAX_CONTINUATIONS`(3)次;某轮不再以 max-token 收尾或带了 tool_use(模型已恢复)时连续计数

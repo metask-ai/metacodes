@@ -653,3 +653,39 @@ test "L2 stream errors ⑤: an HTTP 529 after an in-stream overload continues th
     try std.testing.expect(notices.delays[1] >= 1000 and notices.delays[1] <= 1250);
     clearLastError();
 }
+
+const HalfAnswer = struct {
+    fn run(a: std.mem.Allocator, provider: cc.api_provider.Provider) anyerror!void {
+        clearLastError();
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+        var render = cc.writer_backend.WriterBackend.initNull();
+        const be = render.backend();
+        const result = try cc.agent_loop.run(&conv, provider, defs, &perm, .{
+            .max_turns = 1,
+            .auto_compact_threshold = std.math.maxInt(usize),
+        }, &be, a);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, result.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), conv.len());
+        try std.testing.expectEqual(cc.types_mod.MessageRole.user, conv.messages.items[0].role);
+        clearLastError();
+    }
+};
+
+test "L2 stream errors: a half answer GLM ends with sensitive or network_error stays out of the conversation" {
+    const a = std.testing.allocator;
+    inline for (.{ "sensitive", "network_error" }) |reason| {
+        errdefer std.debug.print("finish_reason {s} failed\n", .{reason});
+        const half = CHAT_TEXT ++ "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" ++ reason ++ "\"}]}\n\ndata: [DONE]\n\n";
+        var srv = try harness.MockServer.startCassette(&[_][]const u8{ half, complete(.openai_chat) }, 0);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        try withProvider(.openai_chat, a, url, HalfAnswer.run);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+    }
+}
