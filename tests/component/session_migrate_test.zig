@@ -1523,7 +1523,6 @@ test "L2 project_rules: headless -p enforces real active bundle from state_root 
     try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
 }
 
-
 const UpgradeRulesScenario = enum { repo_subdir, repo_subdir_p_activated, custom_sessions_dir, moved_session_legacy_root, repo_root, copied_pointer };
 const UpgradeRulesEntry = enum { agent_session, headless };
 
