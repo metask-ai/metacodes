@@ -161,6 +161,39 @@ fn unsupportedImportRefused(arena: std.mem.Allocator, failure: *Failure, request
     );
 }
 
+fn mutationRoots(root: transcript.StateRoot) session_migrate.MutationRoots {
+    return .{ .sessions_root = root.path, .legacy_root = if (legacyRoot()) |legacy| legacy.path else null };
+}
+
+fn moveRefused(
+    arena: std.mem.Allocator,
+    failure: *Failure,
+    dir: []const u8,
+    session_id: []const u8,
+    reason: []const u8,
+    err: transcript.MetaMutationError,
+    code: []const u8,
+) Error {
+    return switch (err) {
+        error.OutOfMemory => auth.outOfMemory(failure),
+        error.UnsupportedTranscriptFormat => unsupportedDirRefused(arena, failure, dir, session_id),
+        error.SessionOpen, error.LockBusy => provider.reject(
+            failure,
+            wire.STATUS_LOGICAL_SESSION_CONFLICT,
+            reason,
+            "session_open",
+            &.{.{ .key = "session_id", .value = session_id }},
+        ),
+        else => provider.reject(
+            failure,
+            wire.STATUS_CORE_ERROR,
+            reason,
+            code,
+            &.{ .{ .key = "session_id", .value = session_id }, .{ .key = "cause", .value = @errorName(err) } },
+        ),
+    };
+}
+
 fn unsupportedDirRefused(arena: std.mem.Allocator, failure: *Failure, dir: []const u8, session_id: []const u8) Error {
     const info = transcript.readFormatInfo(dir, arena) catch transcript.FormatInfo{ .format_version = transcript.FORMAT_VERSION + 1 };
     const owned_msg = transcript.formatUnsupportedDiagnostic(allocator, info) catch null;
@@ -370,10 +403,12 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    const dir = (transcript.resolveExistingSessionDir(arena, root, cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
+    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
         return sessionNotFound(failure, request.session_id);
+    const dir = found.path;
 
-    transcript.renameSessionDir(arena, dir, request.custom_title) catch |err| return switch (err) {
+    var move_reason: ?[]const u8 = null;
+    session_migrate.renameSessionMigrating(arena, mutationRoots(root), cwd.raw, id, request.custom_title, &move_reason) catch |err| return if (move_reason) |why| moveRefused(arena, failure, dir, request.session_id, why, err, "transcript_rename_failed") else switch (err) {
         error.InvalidCustomTitle, error.TitleTooLong => provider.reject(
             failure,
             wire.STATUS_INVALID_ARGUMENT,
@@ -436,10 +471,12 @@ pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failur
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    const dir = (transcript.resolveExistingSessionDir(arena, root, cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
+    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
         return sessionNotFound(failure, request.session_id);
+    const dir = found.path;
 
-    transcript.setArchivedDir(arena, dir, request.archived) catch |err| return switch (err) {
+    var move_reason: ?[]const u8 = null;
+    session_migrate.setArchivedMigrating(arena, mutationRoots(root), cwd.raw, id, request.archived, &move_reason) catch |err| return if (move_reason) |why| moveRefused(arena, failure, dir, request.session_id, why, err, "transcript_archive_failed") else switch (err) {
         error.NotFound => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
         error.SessionOpen => provider.reject(
@@ -572,7 +609,7 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    transcript.deleteSession(arena, root, cwd.raw, id) catch |err| return switch (err) {
+    const outcome = transcript.deleteSessionEverywhere(arena, root, legacyRoot(), cwd.raw, id) catch |err| return switch (err) {
         error.NotFound => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
         error.SessionOpen => provider.reject(
@@ -593,7 +630,7 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
 
     var out = Writer.init();
     defer out.deinit();
-    writeDeleted(&out, request.session_id) catch return auth.outOfMemory(failure);
+    writeDeleted(&out, request.session_id, outcome.legacy_retained) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
@@ -721,10 +758,15 @@ fn sessionNotFound(failure: *Failure, session_id: []const u8) Error {
     return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "no saved session with this id in this directory", "session_not_found", &.{.{ .key = "session_id", .value = session_id }});
 }
 
-fn writeDeleted(out: *Writer, session_id: []const u8) !void {
+fn writeDeleted(out: *Writer, session_id: []const u8, legacy_retained: ?[]const u8) !void {
     try out.raw("{\"session_id\":");
     try out.string(session_id);
-    try out.raw(",\"deleted\":true}");
+    try out.raw(",\"deleted\":true");
+    if (legacy_retained) |path| {
+        try out.raw(",\"legacy_retained\":");
+        try out.string(path);
+    }
+    try out.raw("}");
 }
 
 fn writeListed(out: *Writer, project_dir: []const u8, sessions: []const session_query.ListedSession) !void {

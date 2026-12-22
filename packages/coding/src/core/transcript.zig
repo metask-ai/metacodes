@@ -369,8 +369,10 @@ pub fn resolveExistingSessionDirWithLegacyRoot(
     sid: SessionId,
 ) error{OutOfMemory}!?ResolvedSessionPath {
     const hashes = try sessionCwdHashes(allocator, cwd);
+    const marked_deleted = isSessionDeleted(sessions_root.path, sid.asSlice());
+    const legacy_hashes: []const [16]u8 = if (marked_deleted) &.{} else hashes.legacySlice();
     const has_distinct_legacy = if (legacy_root) |lr|
-        lr.path.len > 0 and !std.mem.eql(u8, lr.path, sessions_root.path)
+        lr.path.len > 0 and !std.mem.eql(u8, lr.path, sessions_root.path) and !marked_deleted
     else
         false;
 
@@ -380,7 +382,7 @@ pub fn resolveExistingSessionDirWithLegacyRoot(
     }
     allocator.free(canon_new);
 
-    for (hashes.legacySlice()) |legacy_hash| {
+    for (legacy_hashes) |legacy_hash| {
         const legacy_new = try sessionDirForHash(allocator, sessions_root, legacy_hash[0..], sid);
         if (sessionDirHasPayload(legacy_new)) {
             return .{ .path = legacy_new, .cwd_hash = legacy_hash, .is_legacy_root = false, .is_legacy_hash = true };
@@ -396,7 +398,7 @@ pub fn resolveExistingSessionDirWithLegacyRoot(
         }
         allocator.free(canon_old);
 
-        for (hashes.legacySlice()) |legacy_hash| {
+        for (legacy_hashes) |legacy_hash| {
             const legacy_old = try sessionDirForHash(allocator, lr, legacy_hash[0..], sid);
             if (sessionDirHasPayload(legacy_old)) {
                 return .{ .path = legacy_old, .cwd_hash = legacy_hash, .is_legacy_root = true, .is_legacy_hash = true };
@@ -411,7 +413,7 @@ pub fn resolveExistingSessionDirWithLegacyRoot(
     }
     allocator.free(canon_new_dir);
 
-    for (hashes.legacySlice()) |legacy_hash| {
+    for (legacy_hashes) |legacy_hash| {
         const legacy_new_dir = try sessionDirForHash(allocator, sessions_root, legacy_hash[0..], sid);
         if (sessionDirIsDirectory(legacy_new_dir)) {
             return .{ .path = legacy_new_dir, .cwd_hash = legacy_hash, .is_legacy_root = false, .is_legacy_hash = true };
@@ -2553,6 +2555,7 @@ fn appendProjectDirSessions(
     list: *std.ArrayList(SessionListEntry),
     seen_ids: *std.StringHashMapUnmanaged(void),
     project_dir: []const u8,
+    deleted_markers_root: ?[]const u8,
 ) !void {
     const root_path = try allocator.dupeZ(u8, project_dir);
     defer allocator.free(root_path);
@@ -2566,6 +2569,7 @@ fn appendProjectDirSessions(
         const parsed_id = SessionId.fromSlice(name) orelse continue;
         if (std.mem.eql(u8, &parsed_id.bytes, &SessionId.single.bytes)) continue;
         if (seen_ids.contains(name)) continue;
+        if (deleted_markers_root) |markers_root| if (isSessionDeleted(markers_root, name)) continue;
 
         const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ project_dir, parsed_id.bytes[0..] });
         errdefer allocator.free(full_path);
@@ -2624,10 +2628,11 @@ fn appendProjectHashSessions(
     seen_ids: *std.StringHashMapUnmanaged(void),
     root: StateRoot,
     cwd_hash: []const u8,
+    deleted_markers_root: ?[]const u8,
 ) !void {
     const project_dir = try projectDirForHash(allocator, root, cwd_hash);
     defer allocator.free(project_dir);
-    try appendProjectDirSessions(allocator, list, seen_ids, project_dir);
+    try appendProjectDirSessions(allocator, list, seen_ids, project_dir, deleted_markers_root);
 }
 
 pub fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.Allocator) ![]SessionListEntry {
@@ -2643,7 +2648,7 @@ pub fn listSessionsInProjectDir(project_dir: []const u8, allocator: std.mem.Allo
     var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
     defer seen_ids.deinit(allocator);
 
-    try appendProjectDirSessions(allocator, &list, &seen_ids, project_dir);
+    try appendProjectDirSessions(allocator, &list, &seen_ids, project_dir, null);
     const out = try list.toOwnedSlice(allocator);
     std.sort.heap(SessionListEntry, out, {}, struct {
         fn lt(_: void, a: SessionListEntry, b: SessionListEntry) bool {
@@ -2668,15 +2673,15 @@ pub fn listSessionsMerged(
     var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
     defer seen_ids.deinit(allocator);
 
-    try appendProjectHashSessions(allocator, &list, &seen_ids, sessions_root, hashes.canonical[0..]);
+    try appendProjectHashSessions(allocator, &list, &seen_ids, sessions_root, hashes.canonical[0..], null);
     for (hashes.legacySlice()) |legacy_hash| {
-        try appendProjectHashSessions(allocator, &list, &seen_ids, sessions_root, legacy_hash[0..]);
+        try appendProjectHashSessions(allocator, &list, &seen_ids, sessions_root, legacy_hash[0..], sessions_root.path);
     }
     if (legacy_root) |lr| {
         if (lr.path.len > 0 and !std.mem.eql(u8, lr.path, sessions_root.path)) {
-            try appendProjectHashSessions(allocator, &list, &seen_ids, lr, hashes.canonical[0..]);
+            try appendProjectHashSessions(allocator, &list, &seen_ids, lr, hashes.canonical[0..], sessions_root.path);
             for (hashes.legacySlice()) |legacy_hash| {
-                try appendProjectHashSessions(allocator, &list, &seen_ids, lr, legacy_hash[0..]);
+                try appendProjectHashSessions(allocator, &list, &seen_ids, lr, legacy_hash[0..], sessions_root.path);
             }
         }
     }
@@ -3350,15 +3355,247 @@ const testing_hooks = struct {
     var before_rename: ?*const fn (session_dir: []const u8, tombstone: [:0]const u8) void = null;
 };
 
+pub const MergeMetaError = error{ OutOfMemory, InvalidLegacyMeta, InvalidSharedMeta, MetaTooLarge };
+
+const transcript_bound_meta_keys = [_][]const u8{
+    "format_version",
+    "writer_product",
+    "kernel_version",
+    "model",
+    "last_modified_ns",
+    "message_count",
+    "title_guess",
+    "compact_boundary",
+    "compact_summary",
+};
+
+const user_meta_keys = [_][]const u8{ "custom_title", "archived", "auto_title" };
+
+fn keyIn(comptime keys: []const []const u8, key: []const u8) bool {
+    inline for (keys) |k| if (std.mem.eql(u8, k, key)) return true;
+    return false;
+}
+
+fn jsonScalarEql(a: std.json.Value, b: std.json.Value) bool {
+    return switch (a) {
+        .null => b == .null,
+        .bool => |x| b == .bool and b.bool == x,
+        .integer => |x| b == .integer and b.integer == x,
+        .string => |x| b == .string and std.mem.eql(u8, b.string, x),
+        else => false,
+    };
+}
+
+fn isDefaultUserMetaValue(value: std.json.Value) bool {
+    return switch (value) {
+        .null => true,
+        .bool => |b| !b,
+        .string => |text| text.len == 0,
+        else => false,
+    };
+}
+
+pub fn mergeRefreshedMeta(
+    allocator: std.mem.Allocator,
+    legacy_bytes: []const u8,
+    shared_bytes: []const u8,
+    legacy_written_later: bool,
+) MergeMetaError![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const legacy = std.json.parseFromSliceLeaky(std.json.Value, arena, legacy_bytes, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidLegacyMeta,
+    };
+    if (legacy != .object) return error.InvalidLegacyMeta;
+    const shared = std.json.parseFromSliceLeaky(std.json.Value, arena, shared_bytes, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidSharedMeta,
+    };
+    if (shared != .object) return error.InvalidSharedMeta;
+
+    var merged: std.json.ObjectMap = .empty;
+    var legacy_it = legacy.object.iterator();
+    while (legacy_it.next()) |entry| try merged.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    var shared_it = shared.object.iterator();
+    while (shared_it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const shared_value = entry.value_ptr.*;
+        if (keyIn(&transcript_bound_meta_keys, key)) {
+            if (!merged.contains(key)) try merged.put(arena, key, shared_value);
+            continue;
+        }
+        if (keyIn(&user_meta_keys, key)) {
+            const legacy_value = merged.get(key) orelse {
+                try merged.put(arena, key, shared_value);
+                continue;
+            };
+            if (jsonScalarEql(legacy_value, shared_value)) continue;
+            if (legacy_written_later and !(isDefaultUserMetaValue(legacy_value) and !isDefaultUserMetaValue(shared_value))) continue;
+            try merged.put(arena, key, shared_value);
+            continue;
+        }
+        try merged.put(arena, key, shared_value);
+    }
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    std.json.Stringify.value(std.json.Value{ .object = merged }, .{}, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeAll("\n") catch return error.OutOfMemory;
+    if (out.written().len > MAX_META_BYTES) return error.MetaTooLarge;
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+pub const DELETED_MARKERS_DIR = ".deleted-sessions";
+
+pub fn isSessionDeleted(sessions_root: []const u8, sid: []const u8) bool {
+    if (sessions_root.len == 0 or SessionId.fromSlice(sid) == null) return false;
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const marker_z = std.fmt.bufPrintZ(&path_buf, "{s}/" ++ DELETED_MARKERS_DIR ++ "/{s}", .{ sessions_root, sid }) catch return false;
+    return pfs.exists(marker_z.ptr);
+}
+
+fn writeDeletionMarker(allocator: std.mem.Allocator, sessions_root: []const u8, id: SessionId) error{ OutOfMemory, WriteFailed }!void {
+    const markers_dir = try std.fmt.allocPrint(allocator, "{s}/" ++ DELETED_MARKERS_DIR, .{sessions_root});
+    defer allocator.free(markers_dir);
+    util_fs.mkdirParents(markers_dir) catch return error.WriteFailed;
+    const marker_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ markers_dir, id.asSlice() }, 0);
+    defer allocator.free(marker_z);
+    const fd = pfs.open(marker_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return error.WriteFailed;
+    defer pfs.close(fd);
+    pfs.fsyncChecked(fd) catch return error.WriteFailed;
+}
+
+pub const DeleteOutcome = struct {
+    legacy_retained: ?[]u8 = null,
+
+    pub fn deinit(self: *DeleteOutcome, allocator: std.mem.Allocator) void {
+        if (self.legacy_retained) |p| allocator.free(p);
+        self.legacy_retained = null;
+    }
+};
+
 pub fn deleteSession(
     allocator: std.mem.Allocator,
     state_root: StateRoot,
     cwd: []const u8,
     id: SessionId,
 ) DeleteError!void {
-    const dir = (try resolveExistingSessionDir(allocator, state_root, cwd, id)) orelse
-        try sessionDir(allocator, state_root, cwd, id);
-    defer allocator.free(dir);
+    var outcome = try deleteSessionEverywhere(allocator, state_root, null, cwd, id);
+    outcome.deinit(allocator);
+}
+
+fn existingSessionDirs(
+    allocator: std.mem.Allocator,
+    root: StateRoot,
+    hashes: *const CwdHashes,
+    id: SessionId,
+    out: *std.ArrayList([]u8),
+    include_legacy_hashes: bool,
+) error{OutOfMemory}!void {
+    const canonical = try sessionDirForHash(allocator, root, hashes.canonical[0..], id);
+    try appendIfPresent(allocator, out, canonical);
+    if (!include_legacy_hashes) return;
+    for (hashes.legacySlice()) |legacy_hash| {
+        const legacy = try sessionDirForHash(allocator, root, legacy_hash[0..], id);
+        try appendIfPresent(allocator, out, legacy);
+    }
+}
+
+fn appendIfPresent(allocator: std.mem.Allocator, out: *std.ArrayList([]u8), dir: []u8) error{OutOfMemory}!void {
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const dir_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{dir}) catch {
+        allocator.free(dir);
+        return;
+    };
+    _ = pfs.statNoFollow(dir_z.ptr) catch |err| switch (err) {
+        error.NotFound => {
+            allocator.free(dir);
+            return;
+        },
+        error.Unavailable => {},
+    };
+    for (out.items) |existing| if (std.mem.eql(u8, existing, dir)) {
+        allocator.free(dir);
+        return;
+    };
+    errdefer allocator.free(dir);
+    try out.append(allocator, dir);
+}
+
+fn sessionLockHeldElsewhere(dir: []const u8) bool {
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const lock_z = std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ dir, session_lock.FILE_NAME }) catch return false;
+    const fd = pfs.open(lock_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    if (fd < 0) return false;
+    defer pfs.close(fd);
+    pfs.tryLockExclusive(fd) catch |err| return err == error.WouldBlock;
+    return false;
+}
+
+pub fn deleteSessionEverywhere(
+    allocator: std.mem.Allocator,
+    sessions_root: StateRoot,
+    legacy_root: ?StateRoot,
+    cwd: []const u8,
+    id: SessionId,
+) DeleteError!DeleteOutcome {
+    const hashes = try sessionCwdHashes(allocator, cwd);
+    var shared_dirs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (shared_dirs.items) |d| allocator.free(d);
+        shared_dirs.deinit(allocator);
+    }
+    var legacy_dirs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (legacy_dirs.items) |d| allocator.free(d);
+        legacy_dirs.deinit(allocator);
+    }
+    const already_marked = isSessionDeleted(sessions_root.path, id.asSlice());
+    try existingSessionDirs(allocator, sessions_root, &hashes, id, &shared_dirs, !already_marked);
+    const legacy_distinct = if (legacy_root) |lr| lr.path.len > 0 and !std.mem.eql(u8, lr.path, sessions_root.path) else false;
+    if (legacy_distinct and !already_marked) {
+        try existingSessionDirs(allocator, legacy_root.?, &hashes, id, &legacy_dirs, true);
+    }
+    if (shared_dirs.items.len == 0 and legacy_dirs.items.len == 0) return error.NotFound;
+    for (legacy_dirs.items) |dir| if (sessionLockHeldElsewhere(dir)) return error.SessionOpen;
+
+    var retained: ?[]u8 = null;
+    errdefer if (retained) |p| allocator.free(p);
+    var removed_shared = false;
+    for (shared_dirs.items) |dir| {
+        deleteSessionDir(allocator, dir, id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotFound => continue,
+            else => {
+                if (!removed_shared) return err;
+                if (retained == null) retained = try allocator.dupe(u8, dir);
+                continue;
+            },
+        };
+        removed_shared = true;
+    }
+    for (legacy_dirs.items) |dir| {
+        deleteSessionDir(allocator, dir, id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotFound => {},
+            else => if (retained == null) {
+                retained = try allocator.dupe(u8, dir);
+            },
+        };
+    }
+    if (retained != null) {
+        writeDeletionMarker(allocator, sessions_root.path, id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => log.warn("transcript", "deleted session {s} keeps its legacy copy and no deletion marker could be written", .{id.asSlice()}),
+        };
+    }
+    return .{ .legacy_retained = retained };
+}
+
+fn deleteSessionDir(allocator: std.mem.Allocator, dir: []const u8, id: SessionId) DeleteError!void {
     const dir_z = try allocator.dupeZ(u8, dir);
     defer allocator.free(dir_z);
 
@@ -5577,7 +5814,13 @@ test "canonical CWD writes and legacy-hash fallback read/list/rename/archive/del
     }
 
     try deleteSession(a, root, link_dir, legacy_sid);
-    try deleteSession(a, root, link_dir, legacy_sid);
+    const dup_canon_z = try a.dupeZ(u8, dup_canon_dir);
+    defer a.free(dup_canon_z);
+    const legacy_dir_z = try a.dupeZ(u8, legacy_dir);
+    defer a.free(legacy_dir_z);
+    try std.testing.expect(!pfs.exists(dup_canon_z.ptr));
+    try std.testing.expect(!pfs.exists(legacy_dir_z.ptr));
+    try std.testing.expectError(error.NotFound, deleteSession(a, root, link_dir, legacy_sid));
     try std.testing.expect((try resolveExistingSessionDir(a, root, link_dir, legacy_sid)) == null);
 }
 

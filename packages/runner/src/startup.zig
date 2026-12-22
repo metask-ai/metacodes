@@ -243,13 +243,20 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             std.debug.print("warning: cannot create the state root {s} ({s}); sessions, credentials and memory will not persist\n", .{ config.state_root, @errorName(err) });
         };
     }
+    var migration_notice: ?[]const u8 = null;
     if (config.sessions_root.len > 0 and !std.mem.eql(u8, config.sessions_root, config.state_root)) {
-        const is_default_shared = if (state_root_mod.resolveSessionsRoot()) |resolved|
-            resolved.source == .default_shared
-        else |_|
-            false;
-        if (is_default_shared and config.state_root.len > 0) {
-            var mig = session_migrate.runStartupMigration(allocator, config.state_root, config.sessions_root) catch null;
+        const migrates_legacy = blk: {
+            const resolved_sessions = state_root_mod.resolveSessionsRoot() catch break :blk false;
+            const resolved_state = state_root_mod.resolve() catch break :blk false;
+            break :blk state_root_mod.legacyStateRootFor(resolved_state, resolved_sessions) != null;
+        };
+        if (migrates_legacy and config.state_root.len > 0) {
+            var progress: MigrationProgress = .{ .started_ms = @import("metacodes-base").util.time.nowMs(), .tty = platform_term.isatty(2) };
+            var mig = session_migrate.runStartupMigrationWith(allocator, config.state_root, config.sessions_root, .{
+                .progress = progress.handle(),
+                .once_per_process = true,
+            }) catch null;
+            progress.finish();
             defer if (mig) |*m| m.deinit(allocator);
             if (mig) |m| {
                 if (m.used_fallback) {
@@ -259,6 +266,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 } else {
                     state_root_mod.setLegacySessionsRoot(config.state_root) catch {};
                 }
+                if (m.notice) |n| migration_notice = allocator.dupe(u8, n) catch null;
             }
         } else {
             @import("metacodes-internal").util.fs.mkdirParents(config.sessions_root) catch |err| {
@@ -266,7 +274,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             };
         }
     }
-    const recovered_state = recoverOrphanedState(allocator, init.io, config.state_root);
+    const recovered_state = joinStartupNotices(allocator, recoverOrphanedState(allocator, init.io, config.state_root), migration_notice);
     const hands_recovered_over = recovered_state != null and !config.check_providers and frontend.host == .terminal and sessionMode(config) == .interactive;
     if (!hands_recovered_over) if (recovered_state) |text| std.debug.print("{s}\n", .{text});
 
@@ -1250,6 +1258,45 @@ pub fn storedDefaultOn(
 }
 pub const baseUrlFollowsFlag = routing.baseUrlFollowsFlag;
 pub const applyAuthPrecedenceEnv = routing.applyAuthPrecedenceEnv;
+const MigrationProgress = struct {
+    started_ms: i64,
+    tty: bool,
+    last_print_ms: i64 = 0,
+    printed: bool = false,
+
+    const delay_ms: i64 = 1000;
+
+    fn handle(self: *MigrationProgress) session_migrate.Progress {
+        return .{ .context = self, .report = report };
+    }
+
+    fn report(context: *anyopaque, update: session_migrate.ProgressUpdate) void {
+        const self: *MigrationProgress = @ptrCast(@alignCast(context));
+        const now = @import("metacodes-base").util.time.nowMs();
+        if (update.total == 0 or now - self.started_ms < delay_ms) return;
+        const interval: i64 = if (self.tty) 100 else 2000;
+        if (self.printed and update.done != update.total and now - self.last_print_ms < interval) return;
+        const mib = update.bytes / (1024 * 1024);
+        if (self.tty) {
+            std.debug.print("\r" ++ session_migrate.PROGRESS_LABEL ++ " {d}/{d} ({d} MiB)", .{ update.done, update.total, mib });
+        } else {
+            std.debug.print(session_migrate.PROGRESS_LABEL ++ " {d}/{d} ({d} MiB)\n", .{ update.done, update.total, mib });
+        }
+        self.printed = true;
+        self.last_print_ms = now;
+    }
+
+    fn finish(self: *MigrationProgress) void {
+        if (self.printed and self.tty) std.debug.print("\n", .{});
+    }
+};
+
+fn joinStartupNotices(arena: std.mem.Allocator, recovered: ?[:0]const u8, migration_notice: ?[]const u8) ?[:0]const u8 {
+    const notice = migration_notice orelse return recovered;
+    const head = recovered orelse return arena.dupeZ(u8, notice) catch recovered;
+    return std.fmt.allocPrintSentinel(arena, "{s}\n{s}", .{ head, notice }, 0) catch recovered;
+}
+
 fn recoverOrphanedState(arena: std.mem.Allocator, io: std.Io, state_root: []const u8) ?[:0]const u8 {
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const report = state_recovery.atStartup(arena, io, .{
