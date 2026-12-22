@@ -9381,6 +9381,7 @@ metacodes-core.api_openai.OpenAIClient.abort_registry: provider_mod.RequestAbort
 metacodes-core.api_openai.OpenAIClient.stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS
 metacodes-core.api_openai.OpenAIClient.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.api_openai.OpenAIClient.max_tokens: u32 = 4096
+metacodes-core.api_openai.OpenAIClient.max_tokens_override: ?u32 = null
 metacodes-core.api_openai.OpenAIClient.context_window: u32 = 128_000
 metacodes-core.api_openai.OpenAIClient.model_context: ?*const model_context_mod.ModelContext = null
 metacodes-core.api_openai.OpenAIClient.reasoning_effort: ?types.ReasoningEffort = null
@@ -9403,6 +9404,7 @@ metacodes-core.api_openai.OpenAIClient.deinit: fn deinit(self: *OpenAIClient) vo
 metacodes-core.api_openai.OpenAIClient.serverRequestId: fn serverRequestId(self: *const OpenAIClient) []const u8
 metacodes-core.api_openai.OpenAIClient.setRefreshCallback: fn setRefreshCallback(self: *OpenAIClient, ctx: *anyopaque, callback: RefreshFn) void
 metacodes-core.api_openai.OpenAIClient.provider: fn provider(self: *OpenAIClient) provider_mod.Provider
+metacodes-core.api_openai.OpenAIClient.outputBudgetFor: fn outputBudgetFor(self: *const OpenAIClient, model: []const u8) request_overrides.OutputBudget
 metacodes-core.api_openai.OpenAIClient.dialectFor: fn dialectFor(self: *const OpenAIClient, model: []const u8) dialect_mod.Dialect
 metacodes-core.api_openai.OpenAIClient.supportsForModel: fn supportsForModel(self: *const OpenAIClient, cap: provider_mod.Capability, model: []const u8) bool
 metacodes-core.api_openai.serializeOpenAIRequest: fn serializeOpenAIRequest(allocator: std.mem.Allocator, model: []const u8, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, reasoning_effort: ?types.ReasoningEffort, tool_choice: ?json_mod.ToolChoice) ![]u8
@@ -9428,6 +9430,7 @@ metacodes-core.api_gemini.GeminiClient.abort_registry: provider_mod.RequestAbort
 metacodes-core.api_gemini.GeminiClient.stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS
 metacodes-core.api_gemini.GeminiClient.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.api_gemini.GeminiClient.max_tokens: u32 = 8192
+metacodes-core.api_gemini.GeminiClient.max_tokens_override: ?u32 = null
 metacodes-core.api_gemini.GeminiClient.model_context: ?*const model_context_mod.ModelContext = null
 metacodes-core.api_gemini.GeminiClient.context_window: u32 = 1_048_576
 metacodes-core.api_gemini.GeminiClient.reasoning_effort: ?types.ReasoningEffort = null
@@ -9445,6 +9448,7 @@ metacodes-core.api_gemini.GeminiClient.deinit: fn deinit(self: *GeminiClient) vo
 metacodes-core.api_gemini.GeminiClient.lookupCache: fn lookupCache(self: *GeminiClient, prefix_hash: u64, now_mono_ms: i64) ?[]const u8
 metacodes-core.api_gemini.GeminiClient.registerCache: fn registerCache(self: *GeminiClient, prefix_hash: u64, cache_name: []const u8, expire_mono_ms: i64) !void
 metacodes-core.api_gemini.GeminiClient.provider: fn provider(self: *GeminiClient) provider_mod.Provider
+metacodes-core.api_gemini.GeminiClient.outputBudgetFor: fn outputBudgetFor(self: *const GeminiClient, model: []const u8) request_overrides.OutputBudget
 metacodes-core.api_gemini.GeminiClient.dialectFor: fn dialectFor(self: *const GeminiClient, model: []const u8) dialect_mod.Dialect
 metacodes-core.api_gemini.GeminiClient.supportsForModel: fn supportsForModel(self: *const GeminiClient, cap: provider_mod.Capability, model: []const u8) bool
 metacodes-core.api_gemini.hashPrefixForTest: fn hashPrefixForTest(model: []const u8, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition) u64
@@ -9837,6 +9841,7 @@ metacodes-core.api_request_overrides.ResponseFormatRequest = metacodes-core.api_
 metacodes-core.api_request_overrides.RequestOverrides: struct
 metacodes-core.api_request_overrides.RequestOverrides.reasoning_effort: ?ReasoningEffort = null
 metacodes-core.api_request_overrides.RequestOverrides.tool_choice: ?ToolChoice = null
+metacodes-core.api_request_overrides.RequestOverrides.output_limit: ?OutputLimit = null
 metacodes-core.api_request_overrides.RequestOverrides.response_format: ?ResponseFormatRequest = null
 metacodes-core.api_request_overrides.RequestOverrides.prompt_cache_key: ?[]const u8 = null
 metacodes-core.api_request_overrides.RequestOverrides.parallel_tool_calls: ?bool = null
@@ -9862,6 +9867,22 @@ metacodes-core.api_request_overrides.OverrideFields.isEmpty: fn isEmpty(self: Ov
 metacodes-core.api_request_overrides.OverrideFields.eql: fn eql(self: OverrideFields, other: OverrideFields) bool
 metacodes-core.api_request_overrides.OverrideFields.has: fn has(self: OverrideFields, field: Field) bool
 metacodes-core.api_request_overrides.OverrideFields.intersect: fn intersect(self: OverrideFields, other: OverrideFields) OverrideFields
+metacodes-core.api_request_overrides.OutputLimitField: enum
+metacodes-core.api_request_overrides.OutputLimitField.max_tokens
+metacodes-core.api_request_overrides.OutputLimitField.max_completion_tokens
+metacodes-core.api_request_overrides.OutputLimitField.max_output_tokens
+metacodes-core.api_request_overrides.OutputLimitField.gemini_max_output_tokens
+metacodes-core.api_request_overrides.OutputLimitField.wireName: fn wireName(self: OutputLimitField) []const u8
+metacodes-core.api_request_overrides.OutputLimit: struct
+metacodes-core.api_request_overrides.OutputLimit.field: OutputLimitField
+metacodes-core.api_request_overrides.OutputLimit.tokens: u32
+metacodes-core.api_request_overrides.OutputLimit.appendMember: fn appendMember(self: OutputLimit, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !void
+metacodes-core.api_request_overrides.OutputBudget: struct
+metacodes-core.api_request_overrides.OutputBudget.tokens: u32
+metacodes-core.api_request_overrides.OutputBudget.sent: ?OutputLimit = null
+metacodes-core.api_request_overrides.OutputBudget.resolve: fn resolve(field: ?OutputLimitField, requested: ?u32, host_declared: ?u32, assumed: u32) OutputBudget
+metacodes-core.api_request_overrides.openaiOutputLimitField: fn openaiOutputLimitField(protocol: types.OpenAIProtocol, declared: ?vendor_mod.Vendor, request_profile: ?vendor_mod.RequestProfile) ?OutputLimitField
+metacodes-core.api_request_overrides.geminiOutputLimitField: fn geminiOutputLimitField(declared: ?vendor_mod.Vendor) ?OutputLimitField
 metacodes-core.model_adapter: file
 metacodes-core.model_adapter.ThinkingMode: enum
 metacodes-core.model_adapter.ThinkingMode.none

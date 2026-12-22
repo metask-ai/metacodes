@@ -30,7 +30,7 @@
 //!     inline_data part,issue #10;图像 **tool_result**(Read 工具)也已做——Gemini 3 系发
 //!     官方 multimodal functionResponse,旧世代发同级 inline_data part,见
 //!     serializeGeminiContent;图像输出/其它媒体仍未做。)
-//!   - **max_tokens/context_window**:output 取 Host 声明(`host_capabilities`),未声明保持原生 8192 默认(序列化器不发送 max_output_tokens,所以不接 `--max-tokens` 和 run policy 的 max_tokens override;Host 声明只进本地预算);context window 取 Host 声明,再按 ModelContext 解析,未命中以 1M 兜底。
+//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明了 gemini 方言时,`--max-tokens` 和 run policy 的 max_tokens override 作为 `maxOutputTokens` 外发并作本地预算;没声明的路由不接这个覆盖值。Host 声明和 8192 默认只进本地预算,从不外发;context window 取 Host 声明,再按 ModelContext 解析,未命中以 1M 兜底。
 //!
 //! 取舍登记:keep_alive=false(每请求新连接)——牺牲真后端连接池(省 TLS 握手)换稳定性;
 //! 流式请求被长流独占,池化收益本就小,且当前 per-job client 用法几乎不复用连接。
@@ -102,6 +102,7 @@ pub const GeminiClient = struct {
     /// 正文阶段空闲上限的平覆盖;null = 按 max_tokens 自动(client.zig bodyIdleLimitMs)。
     stream_body_idle_timeout_ms: ?u64 = null,
     max_tokens: u32 = 8192,
+    max_tokens_override: ?u32 = null,
     model_context: ?*const model_context_mod.ModelContext = null,
     context_window: u32 = 1_048_576, // Gemini 1.5/2.x 默认 1M(保守;未按 model 区分)
     /// thinking 控制(effort 档位)。null = 自适应(Gemini 2.5 默认开 thinking,无需显式)。
@@ -272,9 +273,15 @@ pub const GeminiClient = struct {
         return pMaxInputTokensFor(ctx, self.model);
     }
     fn pMaxTokensFor(ctx: *anyopaque, model: []const u8) u32 {
-        const self = cast(ctx);
-        if (self.host_capabilities.maxTokensFor(model)) |declared| return declared;
-        return self.max_tokens;
+        return cast(ctx).outputBudgetFor(model).tokens;
+    }
+    pub fn outputBudgetFor(self: *const GeminiClient, model: []const u8) request_overrides.OutputBudget {
+        return .resolve(
+            request_overrides.geminiOutputLimitField(self.declared_dialect.vendorFor(self.model, model)),
+            self.max_tokens_override,
+            self.host_capabilities.maxTokensFor(model),
+            self.max_tokens,
+        );
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
@@ -355,6 +362,8 @@ pub const GeminiClient = struct {
         var overrides = self.overrides;
         if (overrides.reasoning_effort == null) overrides.reasoning_effort = self.reasoning_effort;
         overrides.tool_choice = tool_choice;
+        overrides.output_limit = self.outputBudgetFor(model).sent;
+        const generation_tokens = if (overrides.output_limit) |limit| limit.tokens else self.max_tokens;
         const dialect = self.dialectFor(model);
         // 图像 tool_result 定案(原生块 / 占位)由序列化器实际报告,随流句柄回传。
         var report = json_mod.SerializationReport{};
@@ -378,7 +387,7 @@ pub const GeminiClient = struct {
         errdefer self.allocator.free(placeholder_ids);
         while (true) {
             var retry_hint = client_mod.RetryHint{};
-            if (self.doStream(model, body, abort, placeholder_ids, &retry_hint)) |handle| {
+            if (self.doStream(model, body, abort, placeholder_ids, generation_tokens, &retry_hint)) |handle| {
                 return handle;
             } else |err| {
                 const policy = retry orelse return err;
@@ -389,7 +398,7 @@ pub const GeminiClient = struct {
 
     /// 发 HTTP POST + 包成中立 StreamHandle。URL 拼 model + :streamGenerateContent?alt=sse。
     /// `image_placeholder_ids` 成功后归 GeminiStream;失败时仍归调用方(下一次尝试还要用)。
-    fn doStream(self: *GeminiClient, model: []const u8, body: []const u8, abort: ?*const AbortSignal, image_placeholder_ids: []const []const u8, retry_hint: *client_mod.RetryHint) !StreamHandle {
+    fn doStream(self: *GeminiClient, model: []const u8, body: []const u8, abort: ?*const AbortSignal, image_placeholder_ids: []const []const u8, generation_tokens: u32, retry_hint: *client_mod.RetryHint) !StreamHandle {
         const rid = log.genRequestId();
         model_error.noteSend(body);
         // {base}/v1beta/models/{model}:streamGenerateContent?alt=sse
@@ -496,7 +505,7 @@ pub const GeminiClient = struct {
         client_mod.noteRequestAccepted();
         self.last_context_window_numbers = .{};
         // 响应头已接受 → 正文阶段上限(见 client.zig bodyIdleLimitMs);字节级续命由 LivenessReader 负责。
-        self.abort_registry.setIdleLimit(req_ptr, client_mod.bodyIdleLimitMs(self.stream_body_idle_timeout_ms, self.stream_idle_timeout_ms, self.max_tokens), .sse);
+        self.abort_registry.setIdleLimit(req_ptr, client_mod.bodyIdleLimitMs(self.stream_body_idle_timeout_ms, self.stream_idle_timeout_ms, generation_tokens), .sse);
         // receiveHead 成功后,req_ptr.* 是个开着连接的完整 Request。到 heap 转移所有权之前若出错
         // (create(GeminiStream) OOM),必须 deinit 它(否则泄漏 socket fd + 连接状态,非纯字节)。
         // errdefer LIFO:此 deinit 先跑、顶部 destroy 后跑 = 正确的 deinit()→destroy() 顺序。
@@ -1188,6 +1197,10 @@ pub fn serializeGeminiRequestSigned(
         if (gen_cfg.items.len > 0) try gen_cfg.append(allocator, ',');
         try gen_cfg.appendSlice(allocator, "\"top_p\":");
         try util_json.serializeNumber(p, &gen_cfg, allocator);
+    }
+    if (overrides.output_limit) |limit| {
+        if (gen_cfg.items.len > 0) try gen_cfg.append(allocator, ',');
+        try limit.appendMember(&gen_cfg, allocator);
     }
     // 注:prompt_cache_key / parallel_tool_calls Gemini 协议不支持,忽略(能力守门)。
     if (gen_cfg.items.len > 0) {

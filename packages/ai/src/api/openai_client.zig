@@ -20,7 +20,7 @@
 //! **诚实登记——以下未做**:
 //!   - **非流式 pSend**:返回 error.NotImplemented → auto-compact summary 在 OpenAI 路径退化成
 //!     纯丢老消息(compact_summary.summarize catch 兜底,不崩)。
-//!   - **max_tokens/context_window**:output 取 Host 声明(`host_capabilities`),未声明保持原生 4096 默认(序列化器不发送该字段,所以不接 `--max-tokens` 和 run policy 的 max_tokens override,否则本地预算与服务端脱节;Host 声明只进本地预算);context window 取 Host 声明,再按 ModelContext 解析,未命中以 128000 兜底。
+//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明的厂商有文档字段时(`request_overrides.zig`),`--max-tokens` 和 run policy 的 max_tokens override 既外发也作本地预算;其余路由不接这个覆盖值,否则本地预算与服务端脱节。Host 声明和 4096 默认只进本地预算,从不外发;context window 取 Host 声明,再按 ModelContext 解析,未命中以 128000 兜底。
 //!   - **keep_alive=false**(每请求新连接):牺牲连接池(省 TLS 握手)换稳定性;流式池化收益小。
 //!   - thinking/o1-reasoning、prompt cache、completion(非 chat)。
 //!
@@ -97,6 +97,7 @@ pub const OpenAIClient = struct {
     /// 正文阶段空闲上限的平覆盖;null = 按 max_tokens 自动(client.zig bodyIdleLimitMs)。
     stream_body_idle_timeout_ms: ?u64 = null,
     max_tokens: u32 = 4096,
+    max_tokens_override: ?u32 = null,
     context_window: u32 = 128_000,
     model_context: ?*const model_context_mod.ModelContext = null,
     reasoning_effort: ?types.ReasoningEffort = null,
@@ -251,9 +252,16 @@ pub const OpenAIClient = struct {
         return pMaxInputTokensFor(ctx, self.model);
     }
     fn pMaxTokensFor(ctx: *anyopaque, model: []const u8) u32 {
-        const self = cast(ctx);
-        if (self.host_capabilities.maxTokensFor(model)) |declared| return declared;
-        return self.max_tokens;
+        return cast(ctx).outputBudgetFor(model).tokens;
+    }
+    pub fn outputBudgetFor(self: *const OpenAIClient, model: []const u8) request_overrides.OutputBudget {
+        const vendor = self.declared_dialect.vendorFor(self.model, model);
+        return .resolve(
+            request_overrides.openaiOutputLimitField(self.protocol, vendor, self.declared_dialect.request_profile),
+            self.max_tokens_override,
+            self.host_capabilities.maxTokensFor(model),
+            self.max_tokens,
+        );
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
@@ -353,6 +361,8 @@ pub const OpenAIClient = struct {
         var o = self.overrides;
         if (o.reasoning_effort == null) o.reasoning_effort = self.reasoning_effort;
         o.tool_choice = tool_choice;
+        o.output_limit = self.outputBudgetFor(model).sent;
+        const generation_tokens = if (o.output_limit) |limit| limit.tokens else self.max_tokens;
         const dialect = self.dialectFor(model);
         // 流按这次请求的型号读 list 型 content(子代理的 model_override 可与绑定型号不同)。
         const content_chunks = dialect.profileFor(.openai, model).content_chunks;
@@ -371,7 +381,7 @@ pub const OpenAIClient = struct {
         errdefer self.allocator.free(placeholder_ids);
         while (true) {
             var retry_hint = client_mod.RetryHint{};
-            if (self.doStreamWithAuthReplay(body, abort, dialect, content_chunks, placeholder_ids, &retry_hint)) |handle| {
+            if (self.doStreamWithAuthReplay(body, abort, dialect, content_chunks, placeholder_ids, generation_tokens, &retry_hint)) |handle| {
                 const stream: *OpenAIStream = @ptrCast(@alignCast(handle.ctx));
                 if (report.request_prefix) |prefix| stream.reasoning_details = .init(self.allocator, prefix);
                 return handle;
@@ -391,11 +401,12 @@ pub const OpenAIClient = struct {
         dialect: dialect_mod.Dialect,
         content_chunks: dialect_mod.ContentChunks,
         image_placeholder_ids: []const []const u8,
+        generation_tokens: u32,
         retry_hint: *client_mod.RetryHint,
     ) !StreamHandle {
         self.last_retry_attempt = 0;
         self.token_refresh.renewBeforeSend(self.allocator, &self.credential, &self.base_url, "openai");
-        return self.doStream(body, abort, dialect, content_chunks, image_placeholder_ids, 0, retry_hint) catch |err| {
+        return self.doStream(body, abort, dialect, content_chunks, image_placeholder_ids, generation_tokens, 0, retry_hint) catch |err| {
             if (err != error.TokenExpired and err != error.CredentialRejected) return err;
             try self.token_refresh.refreshExpired(self.allocator, &self.credential, &self.base_url);
             self.last_retry_attempt = 1;
@@ -403,7 +414,7 @@ pub const OpenAIClient = struct {
             model_error.nextSendIs(.token_replay);
             // No event has been delivered: the body is still the exact slice
             // produced by the serializer, so this is a byte-for-byte replay.
-            return self.doStream(body, abort, dialect, content_chunks, image_placeholder_ids, 1, retry_hint) catch |replay_err|
+            return self.doStream(body, abort, dialect, content_chunks, image_placeholder_ids, generation_tokens, 1, retry_hint) catch |replay_err|
                 return if (replay_err == error.TokenExpired or replay_err == error.CredentialRejected) error.Unauthorized else replay_err;
         };
     }
@@ -452,7 +463,7 @@ pub const OpenAIClient = struct {
 
     /// 发 HTTP POST + 包成中立 StreamHandle(堆框 OpenAIStream,地址稳定)。
     /// `image_placeholder_ids` 成功后归 OpenAIStream;失败时仍归调用方(下一次尝试还要用)。
-    fn doStream(self: *OpenAIClient, body: []const u8, abort: ?*const AbortSignal, dialect: dialect_mod.Dialect, content_chunks: dialect_mod.ContentChunks, image_placeholder_ids: []const []const u8, retry_attempt: u32, retry_hint: *client_mod.RetryHint) !StreamHandle {
+    fn doStream(self: *OpenAIClient, body: []const u8, abort: ?*const AbortSignal, dialect: dialect_mod.Dialect, content_chunks: dialect_mod.ContentChunks, image_placeholder_ids: []const []const u8, generation_tokens: u32, retry_attempt: u32, retry_hint: *client_mod.RetryHint) !StreamHandle {
         const rid = log.genRequestId();
         self.last_request_id = rid;
         model_error.noteSend(body);
@@ -572,7 +583,7 @@ pub const OpenAIClient = struct {
         client_mod.noteRequestAccepted();
         self.last_context_window_numbers = .{};
         // 响应头已接受 → 正文阶段上限(见 client.zig bodyIdleLimitMs);字节级续命由 LivenessReader 负责。
-        self.abort_registry.setIdleLimit(req_ptr, client_mod.bodyIdleLimitMs(self.stream_body_idle_timeout_ms, self.stream_idle_timeout_ms, self.max_tokens), .sse);
+        self.abort_registry.setIdleLimit(req_ptr, client_mod.bodyIdleLimitMs(self.stream_body_idle_timeout_ms, self.stream_idle_timeout_ms, generation_tokens), .sse);
 
         const heap = try self.allocator.create(OpenAIStream);
         heap.* = .{
@@ -1885,6 +1896,10 @@ pub fn serializeOpenAIRequestWithOverridesAndDialectReport(
     if (overrides.parallel_tool_calls) |b| {
         _ = try dialect.serializeParallelToolCalls(profile, b, &out, allocator);
     }
+    if (overrides.output_limit) |limit| {
+        try out.append(allocator, ',');
+        try limit.appendMember(&out, allocator);
+    }
     try out.append(allocator, '}');
     return out.toOwnedSlice(allocator);
 }
@@ -2175,8 +2190,8 @@ fn noteCodexUsageRefusal(status: u16, body: []const u8) bool {
 ///   - tools 扁平:{"type":"function",name,description,parameters,strict:false}(无嵌套 function)。
 ///   - response_format → 顶层 `text:{format:{...}}`(chat 的 response_format 字段形态
 ///     Responses 不认);prompt_cache_key / parallel_tool_calls 与 chat 同名顶层字段。
-///   - `store:false`(agent loop 自管上下文,不用服务端存储);无 max_output_tokens、
-///     无 stream_options(Responses 流式默认带 usage)。
+///   - `store:false`(agent loop 自管上下文,不用服务端存储);`max_output_tokens` 只在
+///     `overrides.output_limit` 非空时发;无 stream_options(Responses 流式默认带 usage)。
 pub fn serializeOpenAIResponsesRequest(
     allocator: std.mem.Allocator,
     model: []const u8,
@@ -2321,6 +2336,10 @@ pub fn serializeOpenAIResponsesRequestProfiled(
     if (overrides.parallel_tool_calls) |b| {
         try out.appendSlice(allocator, ",\"parallel_tool_calls\":");
         try out.appendSlice(allocator, if (b) "true" else "false");
+    }
+    if (overrides.output_limit) |limit| {
+        try out.append(allocator, ',');
+        try limit.appendMember(&out, allocator);
     }
     try out.append(allocator, '}');
     return out.toOwnedSlice(allocator);
