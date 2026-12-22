@@ -1550,6 +1550,7 @@ test "L2 #933 SessionHost suspend mode: a request recorded without its Run's set
     const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &TOOLS });
     defer runtime.destroy() catch unreachable;
     var config = baseConfig(url, dirs.workspace, dirs.home);
+    config.rules_state_root = state_root;
     config.run_journal = .{ .exact_root = journal_root };
     config.run_control = .{ .project_rules = .enforced };
 

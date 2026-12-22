@@ -424,6 +424,16 @@ impl SessionControlApi {
         }
         unsafe { ptr::addr_of!((*self.raw.as_ptr()).rollback_for_retry).read() }
     }
+
+    pub fn rename_session(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        if (self.table().struct_size as usize)
+            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, rename_session)
+                + size_of::<raw::metask_agentcore_session_json_request_fn_v1>()
+        {
+            return None;
+        }
+        unsafe { ptr::addr_of!((*self.raw.as_ptr()).rename_session).read() }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -768,6 +778,15 @@ impl TranscriptApi {
     pub fn export_session(self) -> raw::metask_agentcore_json_request_fn_v1 {
         self.table().export_session
     }
+    pub fn rename_session(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().rename_session
+    }
+    pub fn set_archived(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().set_archived
+    }
+    pub fn migrate_sessions(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().migrate_sessions
+    }
 }
 
 unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_api_v1) -> bool {
@@ -785,6 +804,9 @@ unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_a
         && table.import_session.is_some()
         && table.delete_session.is_some()
         && table.export_session.is_some()
+        && table.rename_session.is_some()
+        && table.set_archived.is_some()
+        && table.migrate_sessions.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -1003,6 +1025,10 @@ unsafe fn validate_session_control_api(
         && table.set_additional_directories.is_some()
         && table.poll_events.is_some()
         && table.append_input.is_some()
+        && ((table.struct_size as usize)
+            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, rename_session)
+                + size_of::<raw::metask_agentcore_session_json_request_fn_v1>()
+            || unsafe { ptr::addr_of!((*ptr).rename_session).read() }.is_some())
 }
 
 unsafe fn validate_skill_api(ptr: *const raw::metask_agentcore_skill_api_v1) -> bool {
@@ -1480,7 +1506,7 @@ mod tests {
 
     #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 36);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 37);
         assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
         assert_eq!(
             std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(),
@@ -1516,8 +1542,19 @@ mod tests {
         );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_create_config_v1>(),
+            88
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_create_config_v1, auto_title_code),
             80
         );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_create_config_v1, reserved1),
+            84
+        );
+        assert_eq!(raw::METASK_AGENTCORE_AUTO_TITLE_DEFAULT, 0);
+        assert_eq!(raw::METASK_AGENTCORE_AUTO_TITLE_ON, 1);
+        assert_eq!(raw::METASK_AGENTCORE_AUTO_TITLE_OFF, 2);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_SKILL_CATALOG_INCOMPLETE, 27);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_IMAGE_INPUT_UNSUPPORTED, 28);
         assert_eq!(
@@ -1607,6 +1644,10 @@ mod tests {
         );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),
+            184
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, rename_session),
             176
         );
         assert_eq!(size_of::<SessionControlPrefixV1>(), 144);
@@ -1645,10 +1686,22 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_provider_api_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_models_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_agents_api_v1>(), 16);
-        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 56);
+        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 80);
         assert_eq!(
             std::mem::offset_of!(raw::metask_agentcore_transcript_api_v1, export_session),
             48
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_transcript_api_v1, rename_session),
+            56
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_transcript_api_v1, set_archived),
+            64
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_transcript_api_v1, migrate_sessions),
+            72
         );
         assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 56);
         assert_eq!(

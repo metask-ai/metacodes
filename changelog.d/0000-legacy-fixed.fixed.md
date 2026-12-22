@@ -2,11 +2,15 @@
   falling back to `/` or an invalid configuration:** `METACODES_LEDGER_DIR=""`
   no longer resolves the billing or sealed ledger to `/metask.ndjson` or
   `/sealed.ndjson` — it falls back to `<state_root>/ledger/`. Empty values for
-  `METACODES_FORMAL_KERNEL_PATH`, `METACODES_PROJECT_KERNEL_PATH`,
-  `METACODES_FORMAL_TELEMETRY_PATH`, `RG_BIN` and `PATH` are likewise treated
-  as unset and read as UTF-16 on Windows through `platform.paths`. On Windows,
-  formal and project kernel SHA256 and timeout variables are read from the
-  same environment block as the path variables
+  `METACODES_LEAN_KERNEL_PATH`, `METACODES_FORMAL_TELEMETRY_PATH`, `RG_BIN`
+  and `PATH` are likewise treated as unset and read as UTF-16 on Windows
+  through `platform.paths`. On Windows, the Lean kernel SHA256 and timeout
+  variables are read from the same environment block as the path variables.
+  `METACODES_LEAN_KERNEL_PATH` replaces `METACODES_FORMAL_KERNEL_PATH` and
+  `METACODES_PROJECT_KERNEL_PATH` in this release, and the retired variables
+  are no longer read: one with a value is ignored with a one-time
+  `warning: ignoring legacy env <name>; use METACODES_LEAN_KERNEL_*`, and
+  `metacodes doctor` reports it (see Changed)
   ([#1603](https://github.com/metask-ai/metacodes/issues/1603)).
 - **An escape character in a paste no longer reaches the draft or the
   model in `metacodes-tui`:** a paste holding `ESC CR` showed two lines but

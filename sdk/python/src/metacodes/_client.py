@@ -562,6 +562,32 @@ class Runtime:
         self._lib.check("mcp.describe", status, diagnostic)
         return json.loads(data.decode("utf-8"))
 
+    def _transcript_call(self, operation: str, fn: Any, request: Dict[str, Any]) -> Dict[str, Any]:
+        if not self._handle:
+            raise RuntimeError("the Runtime is closed")
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        status = fn(self._handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic))
+        data = self._lib.take_bytes(output)
+        self._lib.check(operation, status, diagnostic)
+        return json.loads(data.decode("utf-8"))
+
+    def list_sessions(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return self._transcript_call("transcript.list_sessions", self._lib.api.transcript.contents.list_sessions, request)
+
+    def resolve_session_id(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return self._transcript_call("transcript.resolve_session_id", self._lib.api.transcript.contents.resolve_session_id, request)
+
+    def rename_session(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return self._transcript_call("transcript.rename_session", self._lib.api.transcript.contents.rename_session, request)
+
+    def set_archived(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return self._transcript_call("transcript.set_archived", self._lib.api.transcript.contents.set_archived, request)
+
+    def migrate_sessions(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return self._transcript_call("transcript.migrate_sessions", self._lib.api.transcript.contents.migrate_sessions, request)
+
     def close(self, timeout: Optional[float] = None) -> None:
         """Close every Session (see :meth:`Session.close`; ``timeout`` applies
         to each), then destroy the Runtime. The handle is kept when AgentCore
@@ -694,6 +720,7 @@ class Session:
         new_session_id: str = "",
         initial_goal_json: str = "",
         persist_transcript: bool = False,
+        auto_title: Optional[bool] = None,
         diagnostic_events: bool = False,
         extended_events: bool = False,
         background_host_tools: bool = True,
@@ -712,6 +739,8 @@ class Session:
     ) -> None:
         if not isinstance(persist_transcript, bool):
             raise TypeError("persist_transcript must be a boolean")
+        if auto_title is not None and not isinstance(auto_title, bool):
+            raise TypeError("auto_title must be a boolean or None")
         if not isinstance(diagnostic_events, bool) or not isinstance(extended_events, bool):
             raise TypeError("diagnostic_events and extended_events must be booleans")
         if not isinstance(background_host_tools, bool):
@@ -797,6 +826,11 @@ class Session:
         config.model = arena.view(model)
         config.new_session_id = arena.view(new_session_id)
         config.persist_transcript = 1 if persist_transcript else 0
+        if auto_title is None:
+            config.auto_title_code = n.AUTO_TITLE_DEFAULT
+        else:
+            config.auto_title_code = n.AUTO_TITLE_ON if auto_title else n.AUTO_TITLE_OFF
+        config.reserved1 = 0
 
         self._event_fn = n.OnEventFn(self._event)
         self._ui_fn = n.OnUiRequestFn(self._ui_request)
@@ -1206,6 +1240,25 @@ class Session:
             self._lib.take_bytes(output)
         self._lib.check("session.describe", status, diagnostic)
         return json.loads(self._lib.take_bytes(output).decode("utf-8"))
+
+    def rename_session(self, custom_title: str) -> Dict[str, Any]:
+        if not isinstance(custom_title, str):
+            raise TypeError("custom_title must be a string")
+        control = self._lib.api.session_control.contents
+        if control.struct_size < n.SessionControlApi.rename_session.offset + ctypes.sizeof(ctypes.c_void_p) or not control.rename_session:
+            raise RuntimeError("session.rename_session is unavailable in this library")
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        with self._handle_lock:
+            if not self._handle:
+                raise RuntimeError("the Session is closed")
+            status = control.rename_session(
+                self._handle, arena.view(json.dumps({"custom_title": custom_title})), ctypes.byref(output), ctypes.byref(diagnostic)
+            )
+        data = self._lib.take_bytes(output)
+        self._lib.check("session.rename_session", status, diagnostic)
+        return json.loads(data.decode("utf-8"))
 
     def set_run_policy(self, policy: Dict[str, Any]) -> Dict[str, Any]:
         arena = n.ViewArena()

@@ -417,7 +417,7 @@ existing authenticated home state directory.
   `release:verify` links it into the single `bin/metacodes` executable with
   `-Dtui-lib` and `-Dtui-notices` (`build.tui = "embedded"`). Without `cargo`
   the script stops before building anything, and a Rust build that fails stops
-  the install like any other failed step. Upgrading from a `0.18.x` install
+  the install like any other failed step. Upgrading from a `0.18.2` or earlier install
   automatically removes the legacy `bin/metacodes-tui[.exe]` file while
   leaving neighboring files untouched (older manifests without `build.tui` are
   still accepted for cleanup). `metacodes update` does not rebuild a checkout

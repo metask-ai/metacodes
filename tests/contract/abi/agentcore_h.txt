@@ -1,4 +1,4 @@
-agentcore.h sha256 c48747173fdabe468b65ff186fa322e137cfd93d16f81cef39117a8135186189
+agentcore.h sha256 221cb31dc47c3b3501a5e1508c905a791cc148de26d5581f74ed06716a9f5511
 
 opaque metask_agentcore_runtime
 
@@ -369,7 +369,7 @@ struct metask_agentcore_context_block_v1 size 56 align 8
     24  16 text: metask_agentcore_bytes_view_v1
     40  16 reserved: [2]u64
 
-struct metask_agentcore_session_create_config_v1 size 80 align 8
+struct metask_agentcore_session_create_config_v1 size 88 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 host: [*c]const metask_agentcore_session_host_config_v1
@@ -379,6 +379,8 @@ struct metask_agentcore_session_create_config_v1 size 80 align 8
     44   4 run_control_flags: u32
     48  16 saved_session_id: metask_agentcore_bytes_view_v1
     64  16 new_session_id: metask_agentcore_bytes_view_v1
+    80   4 auto_title_code: u32
+    84   4 reserved1: u32
 
 struct metask_agentcore_skill_source_v1 size 64 align 8
      0   4 struct_size: u32
@@ -700,7 +702,7 @@ struct metask_agentcore_session_api_v1 size 88 align 8
     72   8 run_input_constrained: metask_agentcore_session_run_input_constrained_fn_v1
     80   8 abort_shell: metask_agentcore_session_abort_compact_fn_v1
 
-struct metask_agentcore_session_control_api_v1 size 176 align 8
+struct metask_agentcore_session_control_api_v1 size 184 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 restore: metask_agentcore_session_restore_fn_v1
@@ -724,6 +726,7 @@ struct metask_agentcore_session_control_api_v1 size 176 align 8
    152   8 export_state: metask_agentcore_session_export_checkpoint_fn_v1
    160   8 rollback_for_retry: metask_agentcore_session_json_request_fn_v1
    168   8 export_increment: metask_agentcore_session_export_increment_fn_v1
+   176   8 rename_session: metask_agentcore_session_json_request_fn_v1
 
 struct metask_agentcore_skill_api_v1 size 40 align 8
      0   4 struct_size: u32
@@ -803,7 +806,7 @@ struct metask_agentcore_agents_api_v1 size 16 align 8
      4   4 reserved0: u32
      8   8 list: metask_agentcore_auth_logout_fn_v1
 
-struct metask_agentcore_transcript_api_v1 size 56 align 8
+struct metask_agentcore_transcript_api_v1 size 80 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 list_sessions: metask_agentcore_auth_logout_fn_v1
@@ -812,6 +815,9 @@ struct metask_agentcore_transcript_api_v1 size 56 align 8
     32   8 import_session: metask_agentcore_auth_logout_fn_v1
     40   8 delete_session: metask_agentcore_auth_logout_fn_v1
     48   8 export_session: metask_agentcore_auth_logout_fn_v1
+    56   8 rename_session: metask_agentcore_auth_logout_fn_v1
+    64   8 set_archived: metask_agentcore_auth_logout_fn_v1
+    72   8 migrate_sessions: metask_agentcore_auth_logout_fn_v1
 
 struct metask_agentcore_jobs_api_v1 size 56 align 8
      0   4 struct_size: u32
@@ -875,7 +881,7 @@ fn metask_agentcore_owned_bytes_v1_release: fn ([*c]const metask_agentcore_api_v
 const METASK_AGENTCORE_H: *const [0]u8
 const METASK_AGENTCORE_ABI_V1 = 1
 const METASK_AGENTCORE_ABI_V1_EXTENSIONS = 65537
-const METASK_AGENTCORE_ABI_REVISION = 36
+const METASK_AGENTCORE_ABI_REVISION = 37
 const METASK_AGENTCORE_STATUS_OK = 0
 const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT = 1
 const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY = 2
@@ -1138,6 +1144,10 @@ const METASK_AGENTCORE_CALLBACK_FLAGS_ALL = 7
 const METASK_AGENTCORE_EVENT_TAG_TEAMWORK_SNAPSHOT: *const [17]u8
 const METASK_AGENTCORE_EVENT_TAG_TEAMWORK_EVENT: *const [14]u8
 const METASK_AGENTCORE_EVENT_TAG_REQUEST_OVERRIDES_UNSENT: *const [24]u8
+const METASK_AGENTCORE_EVENT_TAG_SESSION_TITLE_UPDATED: *const [21]u8
+const METASK_AGENTCORE_AUTO_TITLE_DEFAULT = 0
+const METASK_AGENTCORE_AUTO_TITLE_ON = 1
+const METASK_AGENTCORE_AUTO_TITLE_OFF = 2
 const METASK_AGENTCORE_EVENT_CONTINUE = 0
 const METASK_AGENTCORE_EVENT_FATAL = 1
 const METASK_AGENTCORE_UI_ANSWERED = 0

@@ -95,7 +95,7 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 | CLI | `metacodes-<version>-<target-id>/bin/metacodes` (the release unit, `release/LAYOUT.md`; `zig-out/bin/metacodes` in a development tree) | pre-1.0 | flags may evolve with changelog notice; `manifest.json` records version, commit, target, contract numbers and every file's digest |
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 36 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 37 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('metacodes')` ([sdk/node](../sdk/node/README.md)) | experimental, unpublished; macOS and Linux | same exact-revision rule; the addon is rebuilt per platform |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -151,7 +151,25 @@ on this setting.
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 36 adds `RunContextV1.job_id`, set only on a Host tool
+AgentCore ABI revision 37 extends `TranscriptApiV1` (80 bytes) with
+`rename_session`, `set_archived`, and `migrate_sessions`, extends
+`SessionControlApiV1` (184 bytes) with `rename_session` for active sessions,
+extends `SessionCreateConfigV1` (88 bytes) with `auto_title_code`
+(`DEFAULT = 0` off when the Host does not opt in, `ON = 1` opt in subject to
+`config.json` / `METACODES_AUTO_TITLE` / `TTY_SKIP_MODEL=1` / budget / low-cost
+provider matrix, `OFF = 2` off) and `reserved1`, adds the
+`session_title_updated` observation event delivered via `poll_events` or Run
+(never from a background thread while idle), and supports background auto-title
+for persisted interactive ABI sessions that opt in via `AUTO_TITLE_ON`. `list_sessions` and
+`resolve_session_id` return `display_label`, `title_guess`, `auto_title`,
+`custom_title`, `title_source`, `creator_product`, `created_at_ms`,
+`byte_size`, and `archived`; duplicate titles within the same
+`(cwd_hash, effective_source)` group append a local-time suffix computed from
+UTC `created_at_ms` (note: Windows uses the current timezone offset only rather
+than historical DST offsets, so historical sessions across a DST boundary may
+shift by 1 hour in `display_label`).
+
+AgentCore ABI revision 37 carries `RunContextV1.job_id`, set only on a Host tool
 call made by a background sub-agent, and the Session callback flag
 `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4). With the flag off, a background
 sub-agent is not offered the Host tools; Python and Node default it on. A
@@ -168,7 +186,7 @@ the route's `protocol` and a displayable `message`; Anthropic Messages leaves
 out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
 `parallel_tool_calls` among others (the run policy section of
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
-AgentCore ABI revision 36 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 37 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
@@ -357,8 +375,8 @@ normative model; the entry points are:
 | `METACODES_MODEL` | the model, as `--model` gives it (the flag wins) |
 | `--preset <name>` / `METACODES_PRESET` | a named setup from `config.json` `presets` (#489; [LOCAL_CONFIG.md](LOCAL_CONFIG.md#presets)), applied as the flags naming its route would: `--model`, `--channel` and `--reasoning-effort` replace one field for that run, `--provider`/`--offer` set it aside, nothing is written back. Below a preset named at start comes the one `directory_presets` remembers for the working directory (its git worktree root, else the directory), then the `/model` default. A name `config.json` does not define stops `-p` and `serve` with exit 2, listing the presets; the TUI starts without it and says so under its banner. With `"global_default": false` in `config.json` nothing below the directory's preset applies (the `/model` default, a Metask sign-in, `.env`'s choice; `--api-key` still does): in a directory that remembers none the TUI opens without a model, and `-p` and `serve` stop with exit 2 before any request |
 | `<state root>/.env` | the install's local configuration ([LOCAL_CONFIG.md](LOCAL_CONFIG.md)), read once at start and never `setenv`: a layer below the process environment for the names it may set — every registered profile's `env_aliases`, the variables `config.json` names (`providers.<id>.credentials[].env`, `provider_catalogs.<id>.credential_env`), `METACODES_PROVIDER`, `METACODES_MODEL`, `METACODES_PRESET`; a provider's aliases are read from it only when the environment sets none of them. Request addresses (`METACODES_BASE_URL`, `METASK_GATEWAY_URL`, `METASK_SITE_URL`, `METACODES_KEY_CHECK_URL`, `METACODES_KG_URL`, any `*_URL`) are refused; other names are ignored with one warning listing them. Its `METACODES_PRESET`, else its `METACODES_PROVIDER` (else the one provider whose key it holds), applies only when no flag or environment variable names a provider or a preset, the working directory remembers no preset, no `global_selection` is stored and no Metask sign-in exists (`--api-key`, `METASK_API_KEY`, a key or older sign-in in `auth.json`, the Metask session `oauth/metask.json`); keys of several providers and no name choose none, and the run lists them. A `.env` anywhere else, the working directory included, is never read. `metacodes install` writes `<state root>/.env.example` on every install and upgrade and never touches `.env` |
-| no credential at all | the interactive TUI opens without a model (#484): its banner reads `not set — /login, or configure .env`; a prompt, `/retry`, `/edit <n>`, `/init`, `/commit`, `/review` and a Skill are refused with a note before any request is assembled (in `metacodes-tui`, `/btw`, `/recap` and `/edit` are plain text and are refused the same way); nothing is probed; no session directory is made until a route binds (`/model`, `/login`). A Metask sign-in in `auth.json` older than #527 with no key and model chosen opens it the same way, and so does a provider named by `--provider`, `--offer`, `METACODES_PROVIDER`, a preset or `.env` that has no credential: the note names that provider's variables, and no other provider is used in its place (#485). `-p`, `-`, `serve` and a REPL whose input is a pipe exit non-zero with the sign-in hint (or the named provider's help) instead. The banner names where a bound route's credential came from (`· Metask`, `· from .env`, `· from shell`, `· saved key`, `· signed in`, `· --api-key`) |
-| Metask credential, no chosen model | a start that uses the Metask session or names Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`'s provider) with no `--model`, `METACODES_MODEL`, `.env` `METACODES_MODEL`, `auth.json` `selected_model` or stored `global_selection` binds none of the compiled Claude entries (#1276). After the credential resolves it lists the models of that credential's gateway (`GET <gateway>/v1/models`, where the start's requests go: the session's gateway with the session token, or the Metask address `--base-url` routes to, with the session token or the key), within one 5 s deadline for the whole list, pages included (a name lookup that hangs ends at the deadline too, #1285); the list is kept on this machine (`<state root>/cache/models/`, never the credential), and with no answer the copy kept from an earlier start is used. A chosen model is never replaced by the list. A Metask sign-in with no chosen model starts on a DeepSeek model from the list: `deepseek-v4-pro` when the gateway lists it, otherwise the first listed model whose id starts with `deepseek` in any ASCII case (`DeepSeek-V3.2` counts; `deepseek-v4-pro` itself is matched exactly). The start says so once: the TUI shows, and a headless start prints on stderr, `No model was chosen; started on <model>. /model chooses another.` That model is not saved as the chosen model, so the next such start takes it from the list again. When the list has no DeepSeek model, or there is no list, the interactive TUI opens unbound (its banner reads `not set — /model chooses one`), and on a terminal the first-start chooser asks for a model once (`/login metask` chooses at once); a headless start (`-p`, `-`, `serve`, teammates, a REPL whose input is a pipe) exits 2 before any turn with `error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.` `METACODES_NO_PROBE` skips the request and uses only the kept copy. Scope boundary: this changes only the sign-in flow. The Metask API key route (`--api-key`, or `METASK_API_KEY` alone) is unchanged: with no model it still binds the first listed model, as before. A start that names the `anthropic` alias rather than `metask` (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model keeps the earlier behavior: it binds the first compiled entry, `claude-opus-4-6`, and lists nothing |
+| no credential at all | the interactive TUI opens without a model (#484): its banner reads `not set — /login, or configure .env`; a prompt, `/retry`, `/edit <n>`, `/init`, `/commit`, `/review` and a Skill are refused with a note before any request is assembled (in `metacodes-tui`, `/btw`, `/recap` and `/edit` are plain text and are refused the same way); nothing is probed; no session directory is made until a route binds (`/model`, `/login`). A Metask sign-in in `auth.json` older than #527 with no key and model chosen opens it the same way, and so does a provider named by `--provider`, `--offer`, `METACODES_PROVIDER`, a preset or `.env` that has no credential: the note names that provider's variables, and no other provider is used in its place (#485). `-p`, `-` and `serve` exit non-zero with the sign-in hint (or the named provider's help) instead. The banner names where a bound route's credential came from (`· Metask`, `· from .env`, `· from shell`, `· saved key`, `· signed in`, `· --api-key`) |
+| Metask credential, no chosen model | a start that uses the Metask session or names Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`'s provider) with no `--model`, `METACODES_MODEL`, `.env` `METACODES_MODEL`, `auth.json` `selected_model` or stored `global_selection` binds none of the compiled Claude entries (#1276). After the credential resolves it lists the models of that credential's gateway (`GET <gateway>/v1/models`, where the start's requests go: the session's gateway with the session token, or the Metask address `--base-url` routes to, with the session token or the key), within one 5 s deadline for the whole list, pages included (a name lookup that hangs ends at the deadline too, #1285); the list is kept on this machine (`<state root>/cache/models/`, never the credential), and with no answer the copy kept from an earlier start is used. A chosen model is never replaced by the list. A Metask sign-in with no chosen model starts on a DeepSeek model from the list: `deepseek-v4-pro` when the gateway lists it, otherwise the first listed model whose id starts with `deepseek` in any ASCII case (`DeepSeek-V3.2` counts; `deepseek-v4-pro` itself is matched exactly). The start says so once: the TUI shows, and a headless start prints on stderr, `No model was chosen; started on <model>. /model chooses another.` That model is not saved as the chosen model, so the next such start takes it from the list again. When the list has no DeepSeek model, or there is no list, the interactive TUI opens unbound (its banner reads `not set — /model chooses one`), and on a terminal the first-start chooser asks for a model once (`/login metask` chooses at once); a headless start (`-p`, `-`, `serve`, teammates) exits 2 before any turn with `error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.` `METACODES_NO_PROBE` skips the request and uses only the kept copy. Scope boundary: this changes only the sign-in flow. The Metask API key route (`--api-key`, or `METASK_API_KEY` alone) is unchanged: with no model it still binds the first listed model, as before. A start that names the `anthropic` alias rather than `metask` (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model keeps the earlier behavior: it binds the first compiled entry, `claude-opus-4-6`, and lists nothing |
 | stored default without a credential | a `global_selection` whose provider has no credential (a Metask one: no Metask session, no Metask key and no key in `auth.json`; a stored Metask route the session authenticates runs at the session's gateway, never at the compiled endpoint with the session's token, #527) is passed over for the levels below it, with one notice: `The default model, <provider> · <model>, has no key or sign-in; this session uses <model> · <origin>.` (under the TUI's banner, else on stderr) (#485) |
 | Metask session, chosen model | a start on the Metask session with a chosen model (`--model`, `METACODES_MODEL`, `--provider metask --model`, `.env` `METACODES_MODEL` or `auth.json` `selected_model`) binds it from the gateway's `GET <gateway>/v1/models` list (#1559), read once at start and handed to the session, so the start makes no second listing. A chosen model is listed even with `METACODES_NO_PROBE` set, as the session's own listing was before; only when the gateway does not answer with a model list does it bind from the list kept on this machine, and with neither it keeps the compiled route. The route is the wire the list offers the model on: a model whose entry offers only `capabilities.endpoints.chat_completions` (its `messages` endpoint `false`, absent or not a boolean) binds `openai_chat` at `<gateway>/v1/chat/completions` and never `/v1/messages`; a model the list offers on both wires keeps Messages; an entry that declares neither keeps Messages as before. The AgentCore offer list (`offers` without `refresh`) answers a cold process with the list kept for the signed-in gateway, so a TUI start picks the same wire without asking the gateway. When that kept list is older than the gateway and a turn sent to Messages is answered `unsupported_endpoint`, AgentCore lists the gateway once and, if the current list offers the model on Chat Completions only, sends the turn once more to `<gateway>/v1/chat/completions` and keeps the session there (#1571); otherwise the turn ends with the refusal. The API-key route is unchanged: it lists Messages models only, and a gateway answer `unsupported_endpoint` to a request sent to Messages ends `-p` with `Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions`; a refused request that already went to Chat Completions (`--openai-protocol chat_completions`) gets no such line (#1572) |
 | `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask (one on a model the Metask gateway serves is found in the copy of its list kept on this machine, else in the list it serves, before the session is revoked), deletes the copy of the session's model list kept on this machine, and prints one line (`Logged out of Metask.`, or `Not signed in to Metask.` when nothing was stored) with a `warning:` line only when the revocation failed or timed out, a stored default could not be checked, or a `METASK_API_KEY` left in the shell or `.env` still signs a start in (named, never printed, never removed); a symlinked `auth.json` is followed (its target is removed, then the link; a dangling link is removed alone on POSIX, and refused on Windows, where a link target cannot be read, so nothing is removed), and a link to anything other than a regular file, or a target that cannot be reached, refuses the logout before the session is revoked, so nothing is removed and the session stays as it was; `logout --provider <id>` prints `Logged out of <label>.` only when everything it held was removed. For an id not defined here, when something stayed it prints only the `warning:` line for what is left and exits 1; for a defined provider the same failure is `Logout failed: the stored key could not be removed` (or `Logout failed: the stored sign-in could not be removed`) and exits 1. The warning lines it can print: `<label> could not revoke it; it stays valid there until it expires.`, `<label> did not answer the revocation in time; it may stay valid there until it expires.`, `the key still works on <label> until you delete it there: <url>`, `<id> is not defined here, so its login was not revoked at the server.`, `the stored key for <id> could not be removed: <path>`, `the stored login for <id> could not be removed: <path>`, and for Metask `the stored default could not be checked (<error>)`. `logout --provider metask` is the same (#499) |
@@ -384,13 +402,6 @@ normative model; the entry points are:
 
 ### Session auto-title
 
-> Rollout status: PR-2b ships the underlying engine and `meta.json` `auto_title`
-> persistence only; AgentCore ABI rev 36 is unchanged and
-> `AbiSession.auto_title_enabled` defaults to `false`, so interactive TUI and
-> ABI hosts do not automatically generate titles until PR-4 (ABI rev 37) wires
-> `SessionCreateConfigV1.auto_title_code`, `session_control->rename_session`,
-> and `session_title_updated`.
-
 Persisted interactive sessions generate a one-shot background title after the
 first completed assistant turn (`end_turn`), persisting it to `meta.json` as
 `auto_title` without modifying `Conversation`, `transcript.jsonl`, or the
@@ -404,11 +415,25 @@ side-channel cost accounting. Lock edges are strictly acyclic:
 `Writer.flush_mutex`, and independent `AutoTitleRunner.sink_mutex` ->
 `AutoTitleRunner.pending_title_mutex`.
 
-Configuration precedence: `TTY_SKIP_MODEL=1` (force off) >
-`METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as
+Host opt-in and configuration precedence: in AgentCore ABI revision 37,
+`SessionCreateConfigV1.auto_title_code` defaults to `DEFAULT` (0), which leaves
+background auto-title off until a Host explicitly opts in with `ON` (1)
+(`OFF` (2) also disables it, and checkpoint-restored sessions keep it off).
+When a Host opts in with `ON` (1), precedence is `TTY_SKIP_MODEL=1` (force off)
+> `METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as
 unset) > root `"auto_title"` boolean in `<state root>/config.json` > default
-`true`. Headless `-p`, subagents (`agent_depth > 0`), and teammates/swarm
-members never trigger title generation.
+`true`, still subject to `cost_budget_usd`/`request_gate` and the low-cost
+provider matrix. Headless `-p`, subagents (`agent_depth > 0`), and
+teammates/swarm members never trigger title generation. Title updates are
+delivered via `session_title_updated` on `poll_events` or Run (when
+`CALLBACK_FLAG_EXTENDED_EVENTS` is set).
+
+Display labels (`display_label`) disambiguate duplicate effective titles within
+the same `(cwd_hash, effective_source)` group using the local timezone (UTC
+`created_at_ms` stays unchanged on disk). On POSIX, local timezone conversion
+uses the historical offset at `created_at_ms`; on Windows, local timezone
+conversion uses the current timezone offset only, so historical sessions
+created across a DST change may show a 1-hour offset difference.
 
 Per-provider low-cost selection matrix (`packages/coding/src/core/session_autotitle.zig`,
 keyed strictly by concrete `provider_id`, never `model_tiers`):
@@ -561,10 +586,11 @@ path unchanged.
 
 ## Session command surface (UI-neutral)
 
-The terminal REPL and `serve` parse input with
-`apps/cli/src/session_intent.zig`. Web and daemon dispatch commands through
-`web/session.zig` and submit runs through an AgentCore ABI session. The REPL
-uses the same session interface with its terminal input queue.
+`serve` parses input with `apps/cli/src/session_intent.zig`: its web and
+daemon drivers dispatch commands through `apps/cli/src/web/session.zig` and
+submit runs through an AgentCore ABI session. The interactive TUI
+(`metacodes-tui`) runs its sessions through the same AgentCore ABI, with its
+own terminal input queue.
 
 - **Intent classes.** `!cmd` is the shell lane; `/verb …` resolves against the
   built-in verb table (`session_intent.BUILTIN_VERBS`, built-ins win over
@@ -653,7 +679,7 @@ The state root must be outside the repository. All workers, pinned checks
 and verifier tools require Sandbox Foundations; an unavailable backend fails
 closed. Native and Claude Code implementer/reviewer seats are supported.
 Windows has no seat sandbox backend and no workspace tree id, so `teamwork
-run`/`resume`/`mcp`, REPL `/teamwork`, `Run.start` and `Run.reopen` fail with
+run`/`resume`/`mcp`, the TUI's `/teamwork`, `Run.start` and `Run.reopen` fail with
 `UnsupportedPlatform` before any run state is written.
 
 Teamwork is the `teamwork` **preview feature**, disabled by default. It uses
@@ -712,7 +738,7 @@ file), `skip_interview`, `interview` (the interviewer's draft approved
 unchanged) or `user_edited` (text the user edited, then approved). Runs
 saved before this field report `request_file`.
 
-In the REPL, `/teamwork <request>` accepts the same segments and the same
+In the TUI, `/teamwork <request>` accepts the same segments and the same
 configuration layers. With the `teamwork` preview feature off it prints an error and sends nothing
 to the model. Otherwise the interviewer seat (either harness) reads a
 disposable snapshot of the workspace and drafts a task statement, charged to
@@ -729,7 +755,7 @@ seat fills the cap) and leaves the next message unaffected. No
 implementer, reviewer, worktree or `ORIGINAL_REQUEST.md` exists before
 approval; the approved bytes are written to `ORIGINAL_REQUEST.md` unchanged,
 then the run continues on a background thread with its own provider client,
-and the REPL stays available. While a run is live, the TUI panel above the
+and the TUI stays available. While a run is live, the TUI panel above the
 input box shows its goal, `N/M done · $spent / $cap · <phase>` and one line
 per seat with its harness and status (`queued`, `working`, `needs_you`,
 `waiting`, `done`, `failed`); the interviewer is `needs_you` while the
@@ -738,8 +764,8 @@ the session's run; `/teamwork status <id>` prints the same JSON as
 `teamwork status`. In `metacodes-tui` the text after `status` names a run
 only when it is one word of printable ASCII; anything else, such as
 `/teamwork status page needs a rewrite`, is a request that begins with the
-word `status` (the built-in interface reads all of it as a run id). One run
-per REPL session at a time; leaving the REPL
+word `status`. One run
+per TUI session at a time; leaving the TUI
 cancels an unfinished run, which `teamwork resume <id> --approve` continues
 under the same permission mode and sandbox settings. `[skip-interview]` skips
 the interviewer: the same prompt shows the request text itself for approval.
@@ -801,7 +827,7 @@ A launched Manager (#545) is configured with `seats.manager` as a
 `claude_code` seat (absolute `command`, optional `model`/`effort`) and a
 top-level `manager_budget_usd`: its dollar allowance out of `budget_usd`,
 greater than zero and below the cap. `teamwork run`, `teamwork resume` and
-the REPL's `/teamwork` then start the Manager CLI themselves instead of the
+the TUI's `/teamwork` then start the Manager CLI themselves instead of the
 deterministic loop; worker harnesses stay configured per seat, independently
 of the Manager's. Before the Manager starts, `budget.jsonl.hold` durably holds
 its allowance, which workers and the audit cannot spend; the Manager's
@@ -848,7 +874,7 @@ Teamwork CLI hosts set `Config.mcp_connect = .disabled`: configured outbound
 MCP servers (including imported Claude Code config) are not launched. The
 built-in tool surface is still published before seat dependencies are built.
 This prevents recursive launches of the teamwork endpoint and empty native
-seat tool lists. Ordinary CLI/REPL MCP connection modes retain their behavior.
+seat tool lists. Ordinary CLI and TUI MCP connection modes retain their behavior.
 
 `metacodes --help` summarizes everyday commands and options, while
 `metacodes --help-all` enumerates the full flag set (routing, server, plugins,
@@ -864,11 +890,12 @@ manifests pin for the target, layout).
 contract: {binary_abi_version, binary_abi_revision, config_schema_version},
 expected_runtime_assets: [{name, version, sha256}]}`, where `sha256` is null
 when the vendored bundle has no artifact for the target. `metacodes doctor
-[--json | --plain] [--strict]` reports where ripgrep, TinyKG (CLI and daemon) and the two
-Lean governance kernels resolve from (`source`: `env`, `config`, `adjacent`,
-`path`, `fallback`), the SHA-256 of each resolved file, the digest the file is
+[--json | --plain] [--strict]` reports where ripgrep, TinyKG (CLI and daemon) and the
+Lean governance kernel resolve from (`source`: `env`, `config`, `adjacent`,
+`path`, `fallback`; the kernel is checked twice, as `formal_kernel` and
+`project_kernel`, both naming the one `metacodes-lean-kernel` binary), the SHA-256 of each resolved file, the digest the file is
 held to (the build's pin, or the environment pair's digest for a kernel named by
-`METACODES_<FORMAL|PROJECT>_KERNEL_PATH`/`_SHA256`), `match`, and
+`METACODES_LEAN_KERNEL_PATH`/`_SHA256`), `match`, and
 `provenance`: for the kernels, whether the sidecar beside the kernel is a valid
 manifest for *that* kernel (`formal_kernel`: the v4 manifest plus build
 receipt; `project_kernel`: the v6 manifest); for `tinykg`/`tinykgd`, whether
@@ -891,7 +918,59 @@ session reads from it and the names it ignores, never a value; `state` one of
 a `local_config` line, and neither affects `--strict`. `--strict` exits 1 when a binary is unresolved or mismatched, when a
 resolved kernel's `provenance` is not `true`, or when an environment override
 was present but resolved nothing (`source: "env"` with a null `resolved_path`);
-an unpinned kernel or daemon may be absent. `metacodes terminal-setup
+an unpinned kernel or daemon may be absent. The two Lean kernel checks
+(`formal_kernel` and `project_kernel`, and no other check) also report a
+`state`: `--json` adds `"state":"<state>"` to those two entries, plus
+`"warning"` when there is a note (a retired variable, an invalid `lean_kernel`
+setting); the plain line ends with ` state=<state>`; the terminal summary
+spells out an absent or corrupt kernel (`not installed (run metacodes lean
+install)`, `not installed (auto_download disabled in config.json)`,
+`downloading Lean component`, `corrupt (fallback state is invalid)`). The states are `installed_ok`,
+`not_installed`, `disabled_by_config` (not installed, and
+`lean_kernel.auto_download` is off), `downloading`, `corrupt`,
+`digest_mismatch`, `env_override` (a `METACODES_LEAN_KERNEL_PATH`/`_SHA256`
+override that is incomplete, names nothing usable, does not match or has an
+invalid sidecar) and
+`legacy_env_warning` (a retired `METACODES_FORMAL_KERNEL_*` or
+`METACODES_PROJECT_KERNEL_*` variable is still set; it is ignored). An absent kernel
+(`not_installed`, `disabled_by_config`, `downloading`) does not fail
+`--strict`; `corrupt`, `digest_mismatch` and `env_override` do.
+
+`metacodes lean <status|install|remove>` manages that kernel without starting
+a session ([LOCAL_CONFIG.md](LOCAL_CONFIG.md#lean-kernel)); `metacodes lean
+--help` prints the usage. `lean status [--json]` makes no network request and
+prints the kernel's `state` (one of the doctor states but
+`legacy_env_warning`, which it prints as a warning line instead),
+`installed`, `location`, `source`, `path`, `version`, `sha256`,
+`expected_sha256`, `provenance`, `auto_download` and `archive_pin`, one
+`key: value` line each; `--json` prints one object with those keys plus
+`legacy_env` and `config_error`. It exits 0 whatever the state. `lean install
+[--from <path>]` downloads the Lean archive this build pins, verifies it and
+installs it; `--from` installs from an unpacked directory or a local archive
+that matches the pin (`.tar.xz` on Linux and macOS, `.zip` on Windows,
+`.tar.gz` only when the build pins it). A build without an archive pin (a
+source build) refuses the download and asks for `--from <dir>` or the
+`METACODES_LEAN_KERNEL_PATH`/`METACODES_LEAN_KERNEL_SHA256` pair. `lean remove`
+deletes the installed kernel and installer leftovers and keeps
+`<state root>/project-rules/`. The download goes to
+`https://downloads.metask-ai.com/metacodes` first and to the GitHub release
+second; `METACODES_LEAN_KERNEL_BASE` and `METACODES_LEAN_KERNEL_FALLBACK_BASE`
+point them at a mirror
+([LOCAL_CONFIG.md](LOCAL_CONFIG.md#lean-download-mirror)).
+
+`lean_kernel.auto_download` in `<state root>/config.json` (default `true`;
+`METACODES_LEAN_KERNEL_AUTO_DOWNLOAD` set to `1`/`true` or `0`/`false`
+overrides it) decides whether a session may download the kernel when a project
+with active project rules needs it. Such a session prefetches the kernel in the
+background when it opens, and a run that needs it waits at most 60 seconds
+(`Esc` cancels the wait in the TUI). When the kernel cannot be made ready
+(`auto_download` off, the download failed, timed out or was cancelled, or the
+build pins no archive), the run is refused with a hint to run
+`metacodes lean install`; it never runs without the rules. A project without
+active project rules makes no request. `lean_kernel` is validated strictly: a
+`lean_kernel` that is not an object, an unknown key inside it, a non-boolean
+`auto_download` or an invalid `METACODES_LEAN_KERNEL_AUTO_DOWNLOAD` is an error,
+which `lean status` and `doctor` report. `metacodes terminal-setup
 [--dry-run | --restore] [--terminal <name>] [--keybindings <file>]` (also
 `/terminal-setup` in the TUI) binds Shift+Enter to a newline in Apple Terminal
 or a VS Code build's `keybindings.json` after a backup, and `--restore` undoes
@@ -1063,7 +1142,7 @@ removable by running uninstall again), and 2 means a usage error.
   `build.tui = "embedded"`), the Rust terminal interface is statically linked
   into `bin/metacodes[.exe]` and runs in-process with the invoked command name
   and newline key (`metacodes terminal-setup --newline-state`). No separate
-  `bin/metacodes-tui[.exe]` is shipped, and upgrading from `0.18.x` removes the
+  `bin/metacodes-tui[.exe]` is shipped, and upgrading from `0.18.2` or earlier removes the
   legacy file automatically. Builds created with `-Dtui=off`
   (`build.tui = "off"`) exit 2 on an interactive start with a message naming
   `-p/--print`; `-p`, `-`, `--resume-response`, `serve` and the subcommands
@@ -1841,7 +1920,7 @@ kernel pick; the startup line prints the address actually bound,
 `--web [port]` is gone: it exits 2, and its error says to use
 `metacodes serve [port]`, which serves the same HTTP routes.
 
-With `--agent-teams` each session is a team lead, as in the REPL: after each
+With `--agent-teams` each session is a team lead, as with `metacodes -p --agent-teams`: after each
 of its Runs the session starts the teammates its model asked for
 (`SpawnTeammate`, or `Task` with a `name`), each a Session of its own beside
 the lead (`--teammate-mode process` puts each in its own git worktree), and a
@@ -2043,7 +2122,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 36 does not carry them.
+AgentCore revision 37 does not carry them.
 
 ### Permission modes at startup
 
@@ -2907,7 +2986,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 36,
+table tails with fallback to the original profile. Both require ABI revision 37,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
