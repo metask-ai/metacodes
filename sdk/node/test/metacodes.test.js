@@ -1378,11 +1378,17 @@ test('run constraints callback failure poisons the Session', { skip }, async (t)
   await assert.rejects(session.run('poisoned'), /poison/);
 });
 
-test('run constraints background callbacks drain through asynchronous lifecycle', { skip }, async (t) => {
+test('run constraints background callbacks drain through asynchronous lifecycle', { skip, timeout: TIMEOUT }, async (t) => {
   const provider = await withProvider(t, [['tool', 'Task', { description: 'leased', prompt: 'child', run_in_background: true }]]);
   const { session } = open(t, { tools: ['Task'] }, provider, workspace(t), { permissionMode: 'full_access' });
   let calls = 0;
-  await session.run('delegate', { maxTurns: 1, requestGate: (bound) => { assert.equal(bound.runId, 1); return ++calls === 1; } });
+  let childAsked;
+  const asked = new Promise((resolve) => { childAsked = resolve; });
+  await session.run('delegate', {
+    maxTurns: 1,
+    requestGate: (bound) => { assert.equal(bound.runId, 1); if (++calls === 2) childAsked(); return calls === 1; },
+  });
+  await asked;
   await session.stopBackgroundWorkAsync();
   assert.ok(calls >= 2);
   assert.equal(provider.requests.length, 1);
