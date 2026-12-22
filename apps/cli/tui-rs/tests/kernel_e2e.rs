@@ -1640,7 +1640,7 @@ fn a_bare_resume_in_a_terminal_lists_the_real_saved_sessions_and_enter_resumes_t
         s.wait_for("first frame", |s| s.status().contains("input"));
         type_line(&mut s, prompt);
         s.wait_for("run ended", |s| {
-            s.status().contains("input") && provider.bodies().len() >= 1
+            s.status().contains("input") && !provider.bodies().is_empty()
         });
         s.wait_for("answer", |s| {
             screen_has(s, "⏺ older reply") || screen_has(s, "⏺ latest reply")
