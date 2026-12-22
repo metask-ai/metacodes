@@ -40,6 +40,7 @@ const HANGUP: i32 = libc::SIGHUP;
 const HANGUP: i32 = 1;
 const FRAME_WINDOW: Duration = Duration::from_millis(16);
 const SPINNER_TICK: Duration = Duration::from_millis(100);
+const CALLBACK_PANICKED: &str = "a kernel callback panicked; the session ended";
 pub const TEST_MARKS_ENV: &str = "METACODES_TUI_TEST_MARKS";
 
 pub struct RunOptions {
@@ -262,7 +263,7 @@ where
     let mut tick_at: Option<Instant> = None;
     let mut queued: VecDeque<Incoming> = VecDeque::new();
     let looped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
-        while !pending.quit && crate::term::ended_by().is_none() {
+        while !pending.quit && crate::term::ended_by().is_none() && !crate::term::caught_panic() {
             let now = Instant::now();
             let mut timeout = Duration::from_millis(500);
             if pending.dirty {
@@ -394,6 +395,10 @@ where
                 dim,
             )
         );
+    }
+    if crate::term::caught_panic() {
+        crate::term::print_deferred_panic();
+        return Err(io::Error::other(CALLBACK_PANICKED));
     }
     Ok(())
 }

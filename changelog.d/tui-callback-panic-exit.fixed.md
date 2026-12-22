@@ -1,0 +1,1 @@
+- A panic inside a kernel callback no longer leaves the interface running on a terminal already put back in normal mode, where the next Ctrl-C ended the process. The interface now stays in its terminal mode, ends the session cleanly with the transcript and the resume hint, and prints the panic message afterwards.
