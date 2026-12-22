@@ -308,6 +308,7 @@ const Env = struct {
             .update_source = if (source) |s| .{ .set = s } else .keep,
             .self_check = false,
         }, &self.log.writer);
+        self.clearProbeLog();
     }
 
     /// Publish `release` on the mirror: SUMS and its archive. `bad_sum`
@@ -2701,13 +2702,15 @@ fn serveLean(env: *Env, kernel: ?[]const u8) !void {
 
 fn installWithState(env: *Env, release: Release, state_dir: []const u8) !install.Outcome {
     const staged = try env.stage(release);
-    return install.run(env.arena(), testing.io, staged.dir, .{
+    const outcome = try install.run(env.arena(), testing.io, staged.dir, .{
         .prefix = env.prefix,
         .state_dir = state_dir,
         .upgrade = true,
         .allow_downgrade = true,
         .self_check = false,
     }, &env.log.writer);
+    env.clearProbeLog();
+    return outcome;
 }
 
 fn installedLean(env: *Env, kernel: []const u8) !void {

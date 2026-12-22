@@ -1007,9 +1007,13 @@ test "ownedPaths accepts an installed 0.18.x manifest without build.tui" {
 
     var out: std.Io.Writer.Allocating = .init(arena);
     const owned = try ownedPaths(arena, std.testing.io, prefix, null, .{ .w = &out.writer, .label = "uninstall" });
-    try std.testing.expectEqual(@as(usize, 3), owned.files.len);
+    try std.testing.expectEqual(@as(usize, 3 + 4), owned.files.len);
     const expected_bin = try std.fs.path.join(arena, &.{ prefix, "bin", "metacodes" });
     try std.testing.expectEqualStrings(expected_bin, owned.files[0]);
+    const libexec = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" });
+    for (owned.files[3..], [_][]const u8{ lean_kernel_name, lean_kernel_name ++ ".provenance.json", lean_kernel_name ++ ".build-receipt.json", "install.lock" }) |owned_file, name| {
+        try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ libexec, name }), owned_file);
+    }
 }
 
 fn writeTestInstallForSharedGuard(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, state_root_field: []const u8) ![]const u8 {

@@ -343,7 +343,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .keep => {},
     }
     if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, detail_log);
-    if (!in_place) refreshLean(arena, executable, version, had_lean, options.skip_lean, log, detail_log);
+    if (!in_place and !manifestHasPath(manifest, lean_kernel_rel)) refreshLean(arena, executable, version, had_lean, options.skip_lean, log, detail_log);
     const recovered = try recoverOrphanedState(arena, io, legacy_root, resolved_root, options.home orelse @import("platform").paths.homeDir(), options.bundled_models);
     if (options.self_check) try selfCheck(arena, io, outcome, log);
     switch (migration) {
