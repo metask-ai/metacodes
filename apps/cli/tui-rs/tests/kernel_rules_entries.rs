@@ -21,19 +21,30 @@ use metacodes_tui::transcript::CellKind;
 
 const FORK_SENTINEL: &str = "FORK_SKILL_RULES_SENTINEL";
 
-fn state_project(sandbox: &kernel_support::Sandbox) -> PathBuf {
-    let hash = metacodes_tui::kernel::lean_wait::workspace_cwd_hashes(&sandbox.workspace)
+fn workspace_hash(sandbox: &kernel_support::Sandbox) -> String {
+    metacodes_tui::kernel::lean_wait::workspace_cwd_hashes(&sandbox.workspace)
         .into_iter()
         .next()
-        .expect("a workspace hash");
-    sandbox.state.join("projects").join(hash)
+        .expect("a workspace hash")
 }
 
-fn activate_rules(sandbox: &kernel_support::Sandbox) -> PathBuf {
+fn state_project(sandbox: &kernel_support::Sandbox) -> PathBuf {
+    sandbox.state.join("projects").join(workspace_hash(sandbox))
+}
+
+fn rules_text(sandbox: &kernel_support::Sandbox) -> String {
+    format!(
+        "{}/projects/{}/project-rules",
+        sandbox.state.display(),
+        workspace_hash(sandbox)
+    )
+}
+
+fn activate_rules(sandbox: &kernel_support::Sandbox) -> String {
     let rules = state_project(sandbox).join("project-rules");
     std::fs::create_dir_all(&rules).unwrap();
     std::fs::write(rules.join("active.json"), "{\"fixture\":true}\n").unwrap();
-    rules
+    rules_text(sandbox)
 }
 
 #[cfg(unix)]
@@ -151,7 +162,7 @@ fn a_fork_skill_runs_when_the_project_has_no_active_rules() {
 #[test]
 fn a_fork_skill_is_refused_under_active_project_rules_and_the_refusal_names_them() {
     kernel_support::run_on_big_stack(|| {
-        let mut rules = PathBuf::new();
+        let mut rules = String::new();
         let run = run_fork_skill(|sandbox| {
             rules = activate_rules(sandbox);
             None::<()>
@@ -162,7 +173,7 @@ fn a_fork_skill_is_refused_under_active_project_rules_and_the_refusal_names_them
             error.contains("ProjectRulesUnsupportedForIsolatedRun"),
             "{error}"
         );
-        assert!(error.contains(&rules.display().to_string()), "{error}");
+        assert!(error.contains(&rules), "{error}");
         assert_eq!(run.requests, 0, "{}", run.sent);
     });
 }
@@ -174,16 +185,16 @@ fn a_fork_skill_is_refused_when_the_rules_lookup_cannot_check_a_location() {
         return;
     }
     kernel_support::run_on_big_stack(|| {
-        let mut unchecked = PathBuf::new();
+        let mut unchecked = String::new();
         let run = run_fork_skill(|sandbox| {
             let project = state_project(sandbox);
-            unchecked = project.join("project-rules");
+            unchecked = rules_text(sandbox);
             Some(Unreadable::new(project))
         });
         assert_eq!(run.end.outcome, RunOutcome::Failed, "{:?}", run.end);
         let error = run.end.error.unwrap_or_default();
         assert!(error.contains("cannot check"), "{error}");
-        assert!(error.contains(&unchecked.display().to_string()), "{error}");
+        assert!(error.contains(&unchecked), "{error}");
         assert_eq!(run.requests, 0, "{}", run.sent);
     });
 }
@@ -233,7 +244,7 @@ fn teamwork_refuses_to_start_under_active_project_rules_from_the_interview_entry
             text.contains("ProjectRulesUnsupportedForTeamwork"),
             "{text}"
         );
-        assert!(text.contains(&rules.display().to_string()), "{text}");
+        assert!(text.contains(&rules), "{text}");
         assert!(state.teamwork.is_none());
         assert!(provider.bodies().is_empty());
 
@@ -271,7 +282,7 @@ fn teamwork_refuses_to_start_when_the_rules_lookup_cannot_check_a_location() {
         let sandbox = kernel_support::sandbox();
         let (mut kernel, mut state, _provider, _inbox) = teamwork_kernel(&sandbox);
         let project = state_project(&sandbox);
-        let unchecked = project.join("project-rules");
+        let unchecked = rules_text(&sandbox);
         let held = Unreadable::new(project);
         let fx = metacodes_tui::commands::dispatch(&mut state, "/teamwork tidy the tree").unwrap();
         pump(&mut state, &mut kernel, fx);
@@ -279,7 +290,7 @@ fn teamwork_refuses_to_start_when_the_rules_lookup_cannot_check_a_location() {
         let (kind, text) = last_cell(&state);
         assert_eq!(kind, CellKind::ResultDanger, "{text}");
         assert!(text.contains("cannot check"), "{text}");
-        assert!(text.contains(&unchecked.display().to_string()), "{text}");
+        assert!(text.contains(&unchecked), "{text}");
         assert!(state.teamwork.is_none());
     });
 }
