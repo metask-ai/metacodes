@@ -23160,6 +23160,35 @@ test "L2 provider: concurrent writers both land, a stale expected_revision is CO
     try std.testing.expect(std.mem.indexOf(u8, text, "relay-a") != null and std.mem.indexOf(u8, text, "relay-b") != null and std.mem.indexOf(u8, text, "relay-c") != null);
 }
 
+test "L2 provider: add_custom lands while another reader holds config.json open, and that reader keeps the bytes it opened" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+
+    _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, "{\"id\":\"relay-a\",\"channels\":[{\"protocol\":\"openai_chat\",\"base_url\":\"https://a.example.com/v1\"}],\"models\":[{\"id\":\"a\"}]}", ""));
+    const opened = try configText(&fixture);
+    const config_path = try std.fs.path.joinZ(a, &.{ fixture.settings.root, "config.json" });
+    const reader = core.util_fs.openPrivateRead(config_path);
+    try std.testing.expect(reader >= 0);
+    defer pfs.close(reader);
+
+    _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, "{\"id\":\"relay-b\",\"channels\":[{\"protocol\":\"anthropic_messages\",\"base_url\":\"https://b.example.com\"}],\"models\":[{\"id\":\"b\"}]}", ""));
+    const listed = try providerList(&fixture);
+    try std.testing.expect(listedProvider(listed, "relay-a") != null);
+    try std.testing.expect(listedProvider(listed, "relay-b") != null);
+
+    var held: std.ArrayList(u8) = .empty;
+    var buffer: [4096]u8 = undefined;
+    while (true) {
+        const read = pfs.read(reader, &buffer);
+        try std.testing.expect(read >= 0);
+        if (read == 0) break;
+        try held.appendSlice(a, buffer[0..@intCast(read)]);
+    }
+    try std.testing.expectEqualStrings(opened, held.items);
+}
+
 test "L2 provider: probe asks a custom provider's endpoint with its stored key, an address without one, and refuses a built-in provider and a key sent to a new origin" {
     var fixture: AuthFixture = undefined;
     try fixture.init();
