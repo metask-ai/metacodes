@@ -359,8 +359,10 @@ for the gateway at most 5 s, then opens on the built-in model table and takes
 the answer when it comes.
 
 Leaving a session that has run a turn prints the command that reopens it,
-`metacodes --resume '<title>'`; inside the TUI, `/resume` lists this directory's
-sessions. To continue a conversation started in Claude Code, Codex, WorkBuddy
+`metacodes --resume '<title>'` on macOS/Linux or `metacodes --resume "<title>"`
+on Windows (falling back to bare `metacodes --resume` when a title cannot be
+safely quoted for all Windows shells); inside the TUI, `/resume` lists this
+directory's sessions. To continue a conversation started in Claude Code, Codex, WorkBuddy
 or DeepSeek Harness, run `metacodes import <claude-code|codex|workbuddy|dsh>
 <session-file>` in the project directory and resume the session title it prints;
 `metacodes import --help` lists where each agent keeps its sessions.

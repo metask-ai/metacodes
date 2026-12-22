@@ -128,17 +128,27 @@ pub fn runWithOutcome(
     const json_path = restored_json orelse {
         var hint_buf: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&hint_buf);
-        resume_hint.writeResumeCommand(arena, &w, command_name, explicit_state_dir, explicit_sessions_dir, restored.hint_target, null) catch {
-            var fallback_buf: [512]u8 = undefined;
-            var fw: std.Io.Writer = .fixed(&fallback_buf);
-            resume_hint.writeResumeCommand(arena, &fw, command_name, null, null, restored.hint_target, null) catch {
-                std.debug.print("Resume it with: {s} --resume\n", .{command_name});
-                return .{ .exit = 0 };
-            };
-            std.debug.print("Resume it with: {s}\n", .{fw.buffered()});
-            return .{ .exit = 0 };
+        const outcome = resume_hint.writeResumeCommand(arena, &w, command_name, explicit_state_dir, explicit_sessions_dir, restored.hint_target, null) catch |err| switch (err) {
+            error.Unquotable => return .{ .exit = 0 },
+            else => blk: {
+                var fallback_buf: [512]u8 = undefined;
+                var fw: std.Io.Writer = .fixed(&fallback_buf);
+                const fb_out = resume_hint.writeResumeCommand(arena, &fw, command_name, null, null, restored.hint_target, null) catch |fb_err| switch (fb_err) {
+                    error.Unquotable => return .{ .exit = 0 },
+                    else => {
+                        std.debug.print("Resume it with: {s} --resume\n", .{command_name});
+                        return .{ .exit = 0 };
+                    },
+                };
+                std.debug.print("Resume it with: {s}\n", .{fw.buffered()});
+                if (fb_out.fallback) std.debug.print("{s}\n", .{resume_hint.windows_fallback_note});
+                break :blk null;
+            },
         };
-        std.debug.print("Resume it with: {s}\n", .{w.buffered()});
+        if (outcome) |ok| {
+            std.debug.print("Resume it with: {s}\n", .{w.buffered()});
+            if (ok.fallback) std.debug.print("{s}\n", .{resume_hint.windows_fallback_note});
+        }
         return .{ .exit = 0 };
     };
     const RestoredJson = struct {
@@ -204,7 +214,7 @@ const Restored = struct {
 pub fn formatRestoredNotice(allocator: std.mem.Allocator, display_label: []const u8, cwd: []const u8) error{OutOfMemory}![]u8 {
     const clean = try session_query.sanitizeTerminalDisplay(allocator, display_label);
     defer allocator.free(clean);
-    const shown = if (clean.len > 0) clean else "(untitled session)";
+    const shown = session_query.displayLabelOrUntitled(clean);
     return std.fmt.allocPrint(allocator, "Restored '{s}' in {s}", .{ shown, cwd });
 }
 

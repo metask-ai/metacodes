@@ -91,7 +91,7 @@ Continuing writes or restoring a higher-version session returns a distinct upgra
   - Status code: `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (`36`).
   - Transcript flush error code: `METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`, reported in `RunResultV1.transcript_error_code`, `CompactResultV1.transcript_error_code`, and `session_control->describe` as `"unsupported_format"`).
   - Structured JSON error kind on `transcript->import_session` (for `source: "metacodes"`): `"unsupported_transcript_format"`, accompanied by `format_version`, `max_supported_format_version`, `writer_product`, and `kernel_version`.
-- **CLI / Daemon / TUI:** `--resume`, `--session`, REPL `/resume`, daemon `POST /sessions/create` (returning HTTP `422 Unprocessable Content` with the upgrade diagnostic), and `metacodes feedback reproduce` exit/fail with an actionable message instructing the user to upgrade.
+- **CLI / Daemon / TUI:** `--resume`, `--session`, TUI `/resume`, daemon `POST /sessions/create` (returning HTTP `422 Unprocessable Content` with the upgrade diagnostic), and `metacodes feedback reproduce` exit/fail with an actionable message instructing the user to upgrade.
 
 ### Zero On-Disk Mutation Guarantee
 

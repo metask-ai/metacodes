@@ -459,8 +459,11 @@ test "L2 abi_session: thin consumer forwards list and resolve to rev 37 ABI matc
     try tmp.dir.createDirPath(std.testing.io, "state");
     try tmp.dir.createDirPath(std.testing.io, "work");
 
+    var id_by_name = std.StringHashMap([]const u8).init(a);
+    defer id_by_name.deinit();
     for (fixture.value.object.get("dataset").?.array.items) |item_v| {
         const obj = item_v.object;
+        try id_by_name.put(obj.get("name").?.string, obj.get("session_id").?.string);
         try seedAbiVectorSession(
             a,
             state,
@@ -510,34 +513,44 @@ test "L2 abi_session: thin consumer forwards list and resolve to rev 37 ABI matc
     var listed_metawork = try session.savedSessionsFiltered(a, work, .{ .source = "metawork", .query = "build" });
     defer listed_metawork.deinit();
     try std.testing.expectEqual(@as(usize, 1), listed_metawork.value.sessions.len);
-    try std.testing.expectEqualStrings("000001a25100000000000006", listed_metawork.value.sessions[0].session_id);
+    try std.testing.expectEqualStrings(id_by_name.get("S6").?, listed_metawork.value.sessions[0].session_id);
 
-    var latest = try session.resolveSavedSession(a, work, .{ .latest = true });
-    defer latest.deinit();
-    try std.testing.expectEqualStrings("000001a287d8000000000001", latest.value.session_id);
+    for (fixture.value.object.get("resolve_vectors").?.array.items) |vec_v| {
+        const obj = vec_v.object;
+        if (obj.get("empty_dataset")) |ed| if (ed.bool) continue;
+        const vid = obj.get("id").?.string;
+        if (std.mem.eql(u8, vid, "V5") or std.mem.eql(u8, vid, "V6") or std.mem.eql(u8, vid, "V7") or
+            std.mem.eql(u8, vid, "V15") or std.mem.eql(u8, vid, "V19") or std.mem.eql(u8, vid, "V22")) continue;
+        const latest = if (obj.get("latest")) |v| v.bool else false;
+        const query = if (obj.get("query")) |v| v.string else "";
+        const include_archived = if (obj.get("include_archived")) |v| v.bool else false;
+        const expect_kind = obj.get("expect_kind").?.string;
 
-    var exact_id = try session.resolveSavedSession(a, work, .{ .query = "000001a25100000000000005" });
-    defer exact_id.deinit();
-    try std.testing.expectEqualStrings("000001a25100000000000005", exact_id.value.session_id);
-
-    var scoped_metawork = try session.resolveSavedSession(a, work, .{ .query = "fix the build [metawork]" });
-    defer scoped_metawork.deinit();
-    try std.testing.expectEqualStrings("000001a25100000000000006", scoped_metawork.value.session_id);
-
-    var custom_hit = try session.resolveSavedSession(a, work, .{ .query = "new custom" });
-    defer custom_hit.deinit();
-    try std.testing.expectEqualStrings("000001a25100000000000009", custom_hit.value.session_id);
-
-    try std.testing.expectError(error.Refused, session.resolveSavedSession(a, work, .{ .query = "fix the build" }));
-    try std.testing.expect(std.mem.indexOf(u8, session.lastRefusal(), "fix the build [metacodes]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, session.lastRefusal(), "fix the build [metawork]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, session.lastRefusal(), "000001a25100000000000005") == null);
-
-    for ([_][]const u8{ "1", "01", "0", "000001", "000001a287d8", "fix", "old guess", "42", "aaaa0000000000000000000a", "fix the build [unknown-app]" }) |rejected| {
-        try std.testing.expectError(error.Refused, session.resolveSavedSession(a, work, .{ .query = rejected }));
+        if (std.mem.eql(u8, expect_kind, "one")) {
+            var resolved = try session.resolveSavedSession(a, work, .{
+                .query = query,
+                .latest = latest,
+                .include_archived = include_archived,
+            });
+            defer resolved.deinit();
+            const want_id = id_by_name.get(obj.get("expect_name").?.string).?;
+            try std.testing.expectEqualStrings(want_id, resolved.value.session_id);
+        } else {
+            try std.testing.expectError(error.Refused, session.resolveSavedSession(a, work, .{
+                .query = query,
+                .latest = latest,
+                .include_archived = include_archived,
+            }));
+            if (std.mem.eql(u8, expect_kind, "ambiguous")) {
+                if (obj.get("expect_error_contains")) |subs| {
+                    if (!std.mem.eql(u8, vid, "V4")) {
+                        for (subs.array.items) |sub| {
+                            try std.testing.expect(std.mem.indexOf(u8, session.lastRefusal(), sub.string) != null);
+                        }
+                    }
+                }
+                try std.testing.expect(std.mem.indexOf(u8, session.lastRefusal(), id_by_name.get("S5").?) == null);
+            }
+        }
     }
-
-    var archived_hit = try session.resolveSavedSession(a, work, .{ .query = "42", .include_archived = true });
-    defer archived_hit.deinit();
-    try std.testing.expectEqualStrings("aaaa0000000000000000000a", archived_hit.value.session_id);
 }

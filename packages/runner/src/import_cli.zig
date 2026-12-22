@@ -111,15 +111,36 @@ pub fn formatImportOutput(
         defer display.deinit(allocator);
         if (session_query.sanitizeTerminalDisplay(allocator, display.display_label)) |clean_label| {
             defer allocator.free(clean_label);
-            const shown = if (clean_label.len > 0) clean_label else "(untitled session)";
+            const shown = session_query.displayLabelOrUntitled(clean_label);
             var w: std.Io.Writer = .fixed(out_buf);
-            const formatted_ok = blk: {
-                w.print("imported {d} messages as '{s}'\nresume it here with: ", .{ message_count, shown }) catch break :blk false;
-                resume_hint.writeResumeCommand(allocator, &w, command_name, explicit_state_dir, explicit_sessions_dir, display.hint_target, null) catch break :blk false;
-                w.writeByte('\n') catch break :blk false;
+            const header_ok = blk: {
+                w.print("imported {d} messages as '{s}'\n", .{ message_count, shown }) catch break :blk false;
                 break :blk true;
             };
-            if (formatted_ok) return w.buffered();
+            if (header_ok) {
+                const header_len = w.buffered().len;
+                const hint_res = blk: {
+                    w.writeAll("resume it here with: ") catch break :blk @as(?resume_hint.ResumeCommandOutcome, null);
+                    const outcome = resume_hint.writeResumeCommand(
+                        allocator,
+                        &w,
+                        command_name,
+                        explicit_state_dir,
+                        explicit_sessions_dir,
+                        display.hint_target,
+                        null,
+                    ) catch |err| switch (err) {
+                        error.Unquotable => return out_buf[0..header_len],
+                        error.OutOfMemory, error.WriteFailed => break :blk @as(?resume_hint.ResumeCommandOutcome, null),
+                    };
+                    w.writeByte('\n') catch break :blk @as(?resume_hint.ResumeCommandOutcome, null);
+                    if (outcome.fallback) {
+                        w.print("{s}\n", .{resume_hint.windows_fallback_note}) catch break :blk @as(?resume_hint.ResumeCommandOutcome, null);
+                    }
+                    break :blk @as(?resume_hint.ResumeCommandOutcome, outcome);
+                };
+                if (hint_res != null) return w.buffered();
+            }
         } else |_| {}
     } else |_| {}
     return std.fmt.bufPrint(

@@ -115,7 +115,9 @@ feedback reproduce` runs the runner as a child in the same process group,
 with stdin, stdout and stderr inherited and `--restored-json` naming a
 temporary file, so Ctrl+C stops both; on success it opens the restored session
 internally with `metacodes --state-dir <root> --resume <restored-session> [--model <model>]`
-(while user-facing hints print `--resume '<title>'`). With
+(while user-facing hints print `--resume '<title>'` on macOS/Linux or
+`--resume "<title>"` on Windows, falling back to bare `--resume` when a title
+cannot be safely quoted for all Windows shells). With
 `--no-resume`, or for its help and usage errors, it hands the command over
 like the others.
 

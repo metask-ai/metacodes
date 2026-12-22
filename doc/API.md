@@ -1115,17 +1115,20 @@ removable by running uninstall again), and 2 means a usage error.
   `--learning-turn*`, `--verifier*`, `--test-integrity*`). `--team-name`,
   `--parent-session-id`, `--teammate-lease-id` and `--teammate-cwd` without
   `--agent-name` exit 2 in every mode. Non-interactive
-  `metacodes -p --resume [<title>]` (and stdin `-`) resolves saved sessions of
-  the working directory by exact title or full `display_label` (without numeric
-  indices, short ID prefixes, or partial-substring guessing; a full 24-hex
-  session ID is accepted silently for script compatibility and is omitted from
-  help and user-facing messages), and stops with an ID-free error when none
-  matches or when multiple sessions match. `metacodes-tui --resume [<title>]`
-  resolves a title the same way and without one opens its session picker (or
-  resumes the latest session when it has no full-screen terminal); without a
-  full-screen terminal it prints `Resuming: <display_label>` to stderr in both
-  cases, and a query the engine refuses exits 1 with the engine's single
-  `error: --resume: ...` line, as the CLI does. `metacodes-tui` exits 2
+  `metacodes -p "<prompt>" --resume [<title>]` (and stdin `-`) resolves saved
+  sessions of the working directory using two-tier exact matching (current
+  effective title or full `display_label` first, falling back to exact
+  historical `title_guess` or superseded `auto_title` only when tier 1 finds no
+  match, without numeric indices, short ID prefixes, or partial-substring
+  guessing; a full 24-hex session ID is accepted silently for script
+  compatibility and is omitted from help and user-facing messages), and stops
+  with an ID-free error when none matches or when multiple sessions match.
+  `metacodes-tui --resume [<title>]` resolves a title the same way and
+  without one opens its session picker (or resumes the latest session when it
+  has no full-screen terminal); without a full-screen terminal it prints
+  `Resuming: <display_label>` to stderr in both cases, and a query the engine
+  refuses exits 1 with the engine's single `error: --resume: ...` line, as the
+  CLI does. `metacodes-tui` exits 2
   on an argument it does not take (`error: unknown flag '<argument>' (use
   --help to list supported flags)`), on an argument that is not UTF-8, and
   when `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` or
@@ -1258,11 +1261,16 @@ compatibility and is omitted from help text.
   stderr (without an ID) or exiting non-zero if the directory has no saved
   sessions. Explicit `--resume=` or `--resume ""` exits 2 with
   `empty value for --resume`.
-- **Exact title and `display_label` matching:** `--resume <title>` /
-  `--resume=<title>` (use `=` for titles starting with `-`) matches the
-  effective title (`custom_title > auto_title > title_guess`) or full
-  `display_label` exactly; numeric indices, short ID prefixes, and partial
-  substrings are rejected. When titles collide within the same directory and
+- **Two-tier exact title and `display_label` matching:** `--resume <title>` /
+  `--resume=<title>` (use `=` for titles starting with `-`) resolves in two
+  exact tiers: tier 1 matches the current effective title
+  (`custom_title > auto_title > title_guess`) or full `display_label` exactly;
+  only when tier 1 finds no match does tier 2 check historical titles
+  (`title_guess` and any superseded `auto_title`) with the same normalization,
+  `[<source>]` qualifier, and `include_archived` filtering. Both tiers require
+  exact matches — numeric indices, short ID prefixes, and partial substrings
+  are rejected — and tier-2 ambiguities list each matching session's current
+  `display_label`. When titles collide within the same directory and
   source, the engine appends an adaptive local-time suffix
   (`<title> · [YYYY-]MM-DD HH:MM[:SS]`) and treats `" · "` and spaces as
   equivalent only at that trailing timestamp separator (never inside the title
@@ -1280,7 +1288,9 @@ compatibility and is omitted from help text.
   well as interactively. `--resume` beside `serve`, `--resume-response`,
   `--session`, `--agent-name`, `--dump-prompt`, or `--dump-plugins` is a usage
   error (exit 2). A query that matches no session or matches multiple sessions
-  exits 1 before calling the model.
+  exits 1 before calling the model. When `-p` / `-` is passed with `--session`
+  naming an already-persisted session, headless startup likewise loads the
+  prior persisted conversation before running the new turn.
 
 Under the banner, a resumed interactive session writes the conversation back as
 its turns were shown live (at most the last 200 messages, opening at a typed
@@ -1319,13 +1329,15 @@ or Ctrl+D twice, EOF), the CLI prints, dim, `Resume this session with:` and
 `--sessions-dir <dir>` when those flags chose the state or saved-session root,
 or bare `--resume` if the label cannot be targeted uniquely); a session that
 never persisted a turn, and a run whose stdin is not a terminal, print nothing.
-On Windows the label is in double quotes, `metacodes --resume "<display_label>"`,
-which cmd.exe and PowerShell both read; a label containing `"`, `$`, `` ` ``,
-`%`, `!`, `^`, a control character or a trailing `\` gets bare `--resume` and
-the line `This title cannot be quoted for every Windows shell; pick the session
-from the list.`, and a `--state-dir`/`--sessions-dir` that cannot be quoted that
-way drops the hint. The rule is pinned by
-`tests/fixtures/resume_hint_quote_vectors.json`.
+In this exit hint and in CLI resume hints (`import`, `feedback reproduce`,
+and fallback hints), macOS and Linux quote the label with single quotes
+(`--resume '<display_label>'`), while Windows uses double quotes
+(`--resume "<display_label>"`), which `cmd.exe` and PowerShell both read; a
+label containing `"`, `$`, `` ` ``, `%`, `!`, `^`, a control character or a
+trailing `\` falls back to bare `--resume` with the line `This title cannot be
+quoted for every Windows shell; pick the session from the list.`, and a
+`--state-dir`/`--sessions-dir` that cannot be quoted that way drops the hint.
+The rule is pinned by `tests/fixtures/resume_hint_quote_vectors.json`.
 
 `--sessions-dir <dir>` (or `METACODES_SESSIONS_DIR=<dir>`, else
 `$METASK_HOME/sessions` when `METASK_HOME` is set to an absolute path) overrides
