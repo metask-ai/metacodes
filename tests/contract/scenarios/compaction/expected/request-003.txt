@@ -20,10 +20,7 @@ As you answer the user's questions, you can use the following context:\n
 Today's date is <DATE>. Time zone: UTC (UTC+00:00).\n
 \n
       IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n
-</system-reminder>"}]},
-{
-"role":"assistant",
-"content":[
+</system-reminder>"},
 {
 "type":"text",
 "text":"Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\n

@@ -586,6 +586,40 @@ pub fn noteStreamFailure(category: Category, retry: Retry, message: []const u8) 
     detail.message.set(message, capture.credential);
 }
 
+/// An accepted HTTP 200 stream that ended on a non-completion protocol stop
+/// reason (refusal, safety/content filter, paused server turn, context-window
+/// limit, malformed tool call, or cancelled response). Records the upstream
+/// stop identifier verbatim in `code` under the accepted response's head.
+pub fn noteAbnormalStop(category: Category, code: []const u8, message: []const u8) void {
+    const capture = active orelse return;
+    const detail = capture.fresh();
+    capture.withHead(detail);
+    detail.category = category;
+    detail.retry = .not_retryable;
+    if (code.len > 0) detail.code.set(code, capture.credential);
+    if (message.len > 0) {
+        detail.message.set(message, capture.credential);
+    } else {
+        var buf: [160]u8 = undefined;
+        detail.message.set(
+            std.fmt.bufPrint(
+                &buf,
+                "The model stopped before completing an answer ({s}).",
+                .{if (code.len > 0) code else "abnormal_stop"},
+            ) catch "The model stopped before completing an answer.",
+            capture.credential,
+        );
+    }
+}
+
+/// Fallback net for abnormal protocol stops when a test fake or wrapper did
+/// not already populate `Capture` via `noteAbnormalStop`.
+pub fn ensureAbnormalStop(category: Category, code: []const u8, message: []const u8) void {
+    const capture = active orelse return;
+    if (capture.has_failure) return;
+    noteAbnormalStop(category, code, message);
+}
+
 /// The Run stops on a context-window rejection that automatic compaction could
 /// not recover from. The provider's own rejection stays the reported failure
 /// when it is still the latest one; when a later recovery request replaced or

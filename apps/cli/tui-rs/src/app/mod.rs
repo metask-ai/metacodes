@@ -1814,6 +1814,17 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             }
             vec![Effect::Redraw]
         }
+        KernelMsg::LeanWait(on) => {
+            let Some(g) = state.generating_mut() else {
+                return Vec::new();
+            };
+            if on {
+                g.waiting = Some(LEAN_WAIT_VERB);
+            } else if g.waiting == Some(LEAN_WAIT_VERB) {
+                g.waiting = None;
+            }
+            vec![Effect::Redraw]
+        }
         KernelMsg::Warning(text) => {
             state
                 .transcript
@@ -2937,6 +2948,8 @@ pub const BUSY: &str = "Busy";
 
 pub const MCP_WAIT_VERB: &str = "Connecting to MCP servers";
 pub const COMPACTING_VERB: &str = "Compacting conversation";
+
+pub const LEAN_WAIT_VERB: &str = "正在准备 Lean 组件";
 
 pub const KG_WAIT_VERB: &str = "Starting TinyKG";
 

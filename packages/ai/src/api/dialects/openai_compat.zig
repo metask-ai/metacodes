@@ -183,9 +183,48 @@ pub fn extractReasoningContent(ctx: *anyopaque, raw: []const u8, a: std.mem.Allo
     return extractStringDelta(raw, "reasoning_content", a);
 }
 
-/// `extractReasoningContent` 的通用形:按字段名取一个流式字符串增量。
+/// 将原始 chat chunk 收窄到 `choices[0].delta`(或测试简写形态的顶层 `delta`),避免外层
+/// 网关元数据(如 citations / provider 诊断块)里的同名字段遮蔽真实增量。无包裹时退回 `raw`
+/// 自身(兼容调用方已直接传入 `delta` 对象的情形)。
+fn chatDeltaScope(raw: []const u8) []const u8 {
+    if (util_json.topLevelField(raw, "choices")) |choices| {
+        if (choices.len > 0 and choices[0] == '[') {
+            var i: usize = 1;
+            while (i < choices.len and choices[i] != '{') : (i += 1) {}
+            if (i < choices.len) {
+                var depth: i32 = 0;
+                var in_str = false;
+                var esc = false;
+                var j = i;
+                while (j < choices.len) : (j += 1) {
+                    const c = choices[j];
+                    if (in_str) {
+                        if (esc) esc = false else if (c == '\\') esc = true else if (c == '"') in_str = false;
+                        continue;
+                    }
+                    if (c == '"') in_str = true else if (c == '{') depth += 1 else if (c == '}') {
+                        depth -= 1;
+                        if (depth == 0) {
+                            const choice = choices[i .. j + 1];
+                            if (util_json.topLevelObjectField(choice, "delta")) |d| return d;
+                            break;
+                        }
+                    }
+                }
+            }
+            return "{}";
+        }
+    }
+    if (util_json.topLevelObjectField(raw, "delta")) |d| return d;
+    return raw;
+}
+
+/// `extractReasoningContent` 的通用形:按字段名从 `choices[0].delta`(或直接传入的 `delta` 对象)
+/// 取一个顶层流式字符串增量,不跨层做全文子串匹配。
 pub fn extractStringDelta(raw: []const u8, field: []const u8, a: std.mem.Allocator) !?[]u8 {
-    if (try util_json.extractAndUnescapeStringField(raw, field, a)) |r| {
+    const delta = chatDeltaScope(raw);
+    if (util_json.topLevelStringField(delta, field)) |escaped| {
+        const r = try util_json.unescapeString(escaped, a);
         if (r.len > 0) return r;
         a.free(r);
     }
@@ -208,4 +247,5 @@ test "base 方言: reasoning_content 增量解转义,空片段不出事件" {
     try std.testing.expectEqualStrings("a\nb", got);
     try std.testing.expect(try d.extractThinkingDelta("{\"delta\":{\"reasoning_content\":\"\"}}", a) == null);
     try std.testing.expect(try d.extractThinkingDelta("{\"delta\":{\"content\":\"x\"}}", a) == null);
+    try std.testing.expect(try d.extractThinkingDelta("{\"reasoning_content\":\"outer_noise\",\"choices\":[{\"delta\":{\"content\":\"x\"}}]}", a) == null);
 }

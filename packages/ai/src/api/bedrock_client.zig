@@ -928,8 +928,16 @@ const BedrockStream = struct {
                 break;
             };
         } else if (std.mem.eql(u8, event_type, "messageStop")) {
+            const raw_reason = stringField(payload, "stopReason") orelse "";
             self.stop_reported = true;
-            self.last_stop = mapStopReason(stringField(payload, "stopReason") orelse "");
+            self.last_stop = mapStopReason(raw_reason);
+            if (self.last_stop.isAbnormalTerminal()) {
+                model_error.noteAbnormalStop(
+                    if (self.last_stop == .context_window_exceeded) .context_window else .unknown,
+                    raw_reason,
+                    "",
+                );
+            }
         } else if (std.mem.eql(u8, event_type, "metadata")) {
             const usage = objectField(payload, "usage") orelse return;
             self.usage_reports.record(.{
@@ -1044,7 +1052,8 @@ fn intField(object: std.json.ObjectMap, name: []const u8) u64 {
 }
 
 /// Converse stop reasons. A guardrail or content filter stopped the answer on
-/// purpose: that is a refusal, not a truncation.
+/// purpose: that is a refusal/filter, not a truncation; context-window exhaustion
+/// is a window limit, not `inferenceConfig.maxTokens`.
 pub fn mapStopReason(reason: []const u8) StopReason {
     const table = [_]struct { []const u8, StopReason }{
         .{ "end_turn", .end_turn },
@@ -1052,8 +1061,8 @@ pub fn mapStopReason(reason: []const u8) StopReason {
         .{ "max_tokens", .max_tokens },
         .{ "stop_sequence", .stop_sequence },
         .{ "guardrail_intervened", .refusal },
-        .{ "content_filtered", .refusal },
-        .{ "model_context_window_exceeded", .max_tokens },
+        .{ "content_filtered", .content_filtered },
+        .{ "model_context_window_exceeded", .context_window_exceeded },
     };
     for (table) |row| if (std.mem.eql(u8, reason, row[0])) return row[1];
     return .unknown;
@@ -1254,7 +1263,8 @@ test "Converse body: a non-vision tool image becomes a placeholder and is report
 test "Converse stop reasons map onto the neutral set" {
     try testing.expectEqual(StopReason.tool_use, mapStopReason("tool_use"));
     try testing.expectEqual(StopReason.refusal, mapStopReason("guardrail_intervened"));
-    try testing.expectEqual(StopReason.max_tokens, mapStopReason("model_context_window_exceeded"));
+    try testing.expectEqual(StopReason.content_filtered, mapStopReason("content_filtered"));
+    try testing.expectEqual(StopReason.context_window_exceeded, mapStopReason("model_context_window_exceeded"));
     try testing.expectEqual(StopReason.unknown, mapStopReason("something_new"));
 }
 
