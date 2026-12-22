@@ -1063,7 +1063,9 @@ test "main bundle manifest stays readable by 0.18.2 UnitManifest schema 2 parser
     };
     const components = linuxComponents("0.1.0");
     const manifest = validManifest(&components, &linux_files);
-    try validate(manifest, expectedStable());
+    var buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
+    var storage: PathStorage = undefined;
+    try validateManifest(manifest, expectedStable(), linuxExpectedPaths(&buffer, &storage));
     const encoded = try std.json.Stringify.valueAlloc(testing.allocator, manifest, .{ .emit_null_optional_fields = false });
     defer testing.allocator.free(encoded);
     const parsed = try std.json.parseFromSlice(Legacy0182UnitManifest, testing.allocator, encoded, .{ .ignore_unknown_fields = true });
@@ -1074,6 +1076,13 @@ test "main bundle manifest stays readable by 0.18.2 UnitManifest schema 2 parser
     try testing.expectEqualStrings("stable", parsed.value.release.channel);
     try testing.expectEqualStrings("x86_64-linux-gnu", parsed.value.target.id);
     try testing.expectEqual(linux_files.len, parsed.value.files.len);
+    var bad = manifest;
+    bad.schema_version = 3;
+    const bad_encoded = try std.json.Stringify.valueAlloc(testing.allocator, bad, .{ .emit_null_optional_fields = false });
+    defer testing.allocator.free(bad_encoded);
+    const bad_parsed = try std.json.parseFromSlice(Legacy0182UnitManifest, testing.allocator, bad_encoded, .{ .ignore_unknown_fields = true });
+    defer bad_parsed.deinit();
+    try testing.expect(bad_parsed.value.schema_version != 2);
 }
 
 test "compatibility rules each have their own error" {
