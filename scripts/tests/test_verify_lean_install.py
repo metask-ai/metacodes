@@ -143,5 +143,33 @@ class VerifyLeanInstallTest(unittest.TestCase):
         self.assertEqual(vli.main(["verify_lean_install.py", "a", "b", "c"]), 2)
 
 
+class ReleaseWorkflowRunsItTest(unittest.TestCase):
+    STEP = "The Lean kernel archive installs and passes the rule vectors"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import yaml
+
+        root = Path(__file__).resolve().parents[2]
+        cls.jobs = yaml.safe_load((root / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+
+    def test_every_native_cli_job_installs_its_lean_archive_after_installing_the_unit(self) -> None:
+        for job, archive in (("build-posix", "metacodes-lean-kernel-*-${{ matrix.zig_target }}.tar.xz"), ("build-windows", "metacodes-lean-kernel-*-x86_64-windows-gnu.zip")):
+            with self.subTest(job=job):
+                names = [step.get("name") for step in self.jobs[job]["steps"]]
+                self.assertEqual(names.count(self.STEP), 1)
+                at = names.index(self.STEP)
+                self.assertLess(names.index("The archive installs"), at)
+                step = self.jobs[job]["steps"][at]
+                self.assertEqual(step["if"], "env.RELEASE_PRODUCT != 'agentcore'")
+                self.assertEqual(step["shell"], "bash")
+                self.assertNotIn("continue-on-error", step)
+                self.assertIn("set -euo pipefail", step["run"])
+                self.assertIn("scripts/verify_lean_install.py \"$RUNNER_TEMP/installed\"", step["run"])
+                self.assertIn(archive, step["run"])
+        self.assertEqual({(row["os"], row["arch"]) for row in self.jobs["build-posix"]["strategy"]["matrix"]["include"]},
+                         {("Linux", "X64"), ("Linux", "ARM64"), ("macOS", "ARM64"), ("macOS", "X64")})
+
+
 if __name__ == "__main__":
     unittest.main()
