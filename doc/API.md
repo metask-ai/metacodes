@@ -1435,16 +1435,28 @@ run journal, and `tool-results/` artifacts). When all three are omitted, an
 explicit `--state-dir` or `METACODES_HOME` keeps sessions under that
 `<state root>`, while an unset default (including default `~/.metacodes` and
 `install.json` installs) stores sessions in `~/.metask/sessions`
-(`%USERPROFILE%\.metask\sessions` on Windows). First startup under the default
-shared root runs an idempotent read-only copy migration from `<state root>`
+(`%USERPROFILE%\.metask\sessions` on Windows). Startup under the default
+shared root, or under `$METASK_HOME/sessions` when the state root is not
+explicit, runs an idempotent read-only copy migration from `<state root>`
 (preserving source originals, merging legacy-only sessions during transition
-with `~/.metask/sessions` winning on duplicate IDs, and falling back to
-`<state root>` with a warning if `~/.metask/sessions` is unwritable). During the
-transition period, rename, archive, and delete never mutate or remove legacy
-source originals, so legacy-only sessions must be resumed (migrated into
-`<sessions root>`) before renaming, archiving, or deleting them. Product
-configuration, credentials, MCP settings, `models.toml`, TinyKG, and memdir
-stay under `<state root>`.
+with the shared root winning on duplicate IDs, and falling back to
+`<state root>` with a warning if the shared root is unwritable). A migration
+that takes longer than about a second prints `Moving saved sessions… n/m` on
+stderr (never on stdout, so `-p --json` output is unchanged). Sessions that
+cannot move (symbolic links, hard-linked files, directories without
+`meta.json` or `transcript.jsonl`) produce one `note:` line with their count and
+reasons, shown once; the originals stay in `<state root>/projects`. When an
+older version kept writing a session after it moved, a shared copy that has not
+changed since is brought up to date from the legacy copy; if both copies moved
+on, neither is changed and one `note:` line names the legacy copy. Once a
+migration completes, `<sessions root>/.migration-state` records it and later
+starts only check whether `<state root>/projects` changed. Rename and archive
+never mutate legacy source originals: a legacy-only session is moved into
+`<sessions root>` first and the moved copy changes. Deleting a session removes the shared
+copy and the legacy original, and when the legacy original cannot be removed a
+marker under `<sessions root>/.deleted-sessions/` keeps it out of listing,
+resume and migration. Product configuration, credentials, MCP settings,
+`models.toml`, TinyKG, and memdir stay under `<state root>`.
 
 Saved session files (`meta.json` and `transcript.jsonl`) follow the cross-version
 contract in [doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md):
