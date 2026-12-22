@@ -140,7 +140,7 @@ fn spawn_lean_wait_watcher(
     done: Arc<AtomicBool>,
     prefix_dir: Option<PathBuf>,
     state_dir: PathBuf,
-    workspace_root: PathBuf,
+    rules: super::lean_wait::RulesPlace,
     bridge: Arc<Bridge>,
 ) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
@@ -148,7 +148,7 @@ fn spawn_lean_wait_watcher(
         .spawn(move || {
             let mut shown = false;
             while !done.load(Ordering::SeqCst) && !bridge.aborting.load(Ordering::SeqCst) {
-                let active = lean_wait_active(prefix_dir.as_deref(), &state_dir, &workspace_root);
+                let active = lean_wait_active(prefix_dir.as_deref(), &state_dir, &rules.lookup());
                 if active && !shown {
                     shown = true;
                     (bridge.sink)(KernelMsg::LeanWait(true));
@@ -359,6 +359,9 @@ pub struct RealConfig {
     pub allowed_tools: Vec<String>,
     pub persist_transcript: bool,
     pub resume_session_id: Option<String>,
+    pub resume_latest: bool,
+    pub announce_resume: bool,
+    pub open_resume_picker: bool,
     pub new_session_id: Option<String>,
     pub max_turns: u32,
     pub cost_budget_usd: Option<f64>,
@@ -412,6 +415,9 @@ impl RealConfig {
             allowed_tools: tools,
             persist_transcript: true,
             resume_session_id: None,
+            resume_latest: false,
+            announce_resume: false,
+            open_resume_picker: false,
             new_session_id: None,
             max_turns: DEFAULT_MAX_TURNS,
             cost_budget_usd: None,
@@ -596,6 +602,7 @@ pub fn status_name(status: u32) -> String {
         raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED => "PositionCompacted",
         raw::METASK_AGENTCORE_STATUS_CHECKPOINT_BUDGET_REQUIRED => "CheckpointBudgetRequired",
         raw::METASK_AGENTCORE_STATUS_LOGICAL_SESSION_CONFLICT => "LogicalSessionConflict",
+        raw::METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED => "UnsupportedTranscriptFormat",
         other => return format!("Status{other}"),
     };
     name.to_string()
@@ -815,6 +822,33 @@ struct Worker {
     run_id: u64,
 }
 
+const COMPACT_ABORT_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
+
+struct Compaction {
+    id: u64,
+    handle: JoinHandle<bool>,
+}
+
+fn compact_report(
+    result: &raw::metask_agentcore_compact_result_v1,
+    messages: u64,
+) -> super::CompactReport {
+    use super::CompactOutcome;
+    super::CompactReport {
+        outcome: match result.outcome_code {
+            raw::METASK_AGENTCORE_COMPACT_COMPACTED => CompactOutcome::Compacted,
+            raw::METASK_AGENTCORE_COMPACT_DEGRADED => CompactOutcome::Degraded,
+            raw::METASK_AGENTCORE_COMPACT_ABORTED => CompactOutcome::Aborted,
+            _ => CompactOutcome::NoChange,
+        },
+        before_tokens: result.before_context_tokens,
+        after_tokens: result.after_context_tokens,
+        messages,
+        window_tokens: result.window_tokens,
+        threshold: result.manual_compact_threshold,
+    }
+}
+
 struct OnceRoute {
     previous: crate::route::Route,
     used: bool,
@@ -838,6 +872,7 @@ pub struct RealKernel {
     login: *mut raw::metask_agentcore_login,
     skill_query: Option<String>,
     interview: Option<JoinHandle<()>>,
+    compaction: Option<Compaction>,
     once: Option<OnceRoute>,
     notices: Vec<String>,
     failure_route: Option<crate::app::next_step::Route>,
@@ -850,6 +885,7 @@ pub struct RealKernel {
     alerts: Vec<String>,
     start_input: Option<crate::route::start::StartInput>,
     problems: super::ConfigProblems,
+    announced_resume_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -908,6 +944,7 @@ impl RealKernel {
             login: ptr::null_mut(),
             skill_query: None,
             interview: None,
+            compaction: None,
             once: None,
             notices: Vec::new(),
             failure_route: None,
@@ -920,9 +957,27 @@ impl RealKernel {
             alerts: Vec::new(),
             problems: super::ConfigProblems::default(),
             start_input: None,
+            announced_resume_label: None,
         };
-        if let Some(query) = kernel.config.resume_session_id.take() {
-            kernel.config.resume_session_id = Some(kernel.stored_session(&query)?);
+        let resolved = if kernel.config.resume_latest {
+            Some(kernel.resolve_session("", true, false)?)
+        } else if let Some(query) = kernel.config.resume_session_id.take() {
+            Some(kernel.resolve_session(&query, false, false)?)
+        } else {
+            None
+        };
+        let mut resume_label = None;
+        if let Some(entry) = resolved {
+            let label = if !entry.display_label.is_empty() {
+                entry.display_label
+            } else {
+                entry.title
+            };
+            if kernel.config.resume_latest || kernel.config.announce_resume {
+                kernel.announced_resume_label = Some(label.clone());
+            }
+            resume_label = Some(label);
+            kernel.config.resume_session_id = Some(entry.session_id);
         }
         if let Some(input) = kernel.config.startup.take() {
             kernel.start_input = Some(input.clone());
@@ -962,8 +1017,19 @@ impl RealKernel {
         kernel.persisted = resume.is_some();
         let fresh = kernel.config.new_session_id.clone();
         kernel.connect_mcp();
-        (kernel.session, kernel.journal) =
-            kernel.create_session(resume.as_deref(), fresh.as_deref())?;
+        (kernel.session, kernel.journal) = kernel
+            .create_session(resume.as_deref(), fresh.as_deref())
+            .map_err(|err| match &resume_label {
+                Some(label) => KernelError {
+                    status: err.status,
+                    detail: crate::app::sessions::resume_failure(
+                        label,
+                        &err.detail,
+                        &err.to_string(),
+                    ),
+                },
+                None => err,
+            })?;
         kernel.reopen = Reopen::for_journal(kernel.journal);
         if let Some(id) = resume.or(fresh) {
             *kernel.bridge.session_id.lock().unwrap() = Some(id);
@@ -1390,6 +1456,7 @@ impl RealKernel {
         }
         self.join_worker();
         self.join_interview();
+        self.finish_compaction();
         let mut reopen = self.reopen;
         let result = reopen.run(self);
         self.reopen = reopen;
@@ -1463,6 +1530,10 @@ impl RealKernel {
         self.bridge.session_id.lock().ok().and_then(|s| s.clone())
     }
 
+    pub fn announced_resume_label(&self) -> Option<&str> {
+        self.announced_resume_label.as_deref()
+    }
+
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
@@ -1533,6 +1604,9 @@ impl RealKernel {
         create.model = view(model);
         let fresh = fresh.filter(|_| journal.run_control());
         create.persist_transcript = u32::from(cfg.persist_transcript && journal.run_control());
+        if create.persist_transcript == 1 {
+            sys::request_auto_title(&mut create);
+        }
         create.saved_session_id = view(saved.unwrap_or(""));
         create.new_session_id = view(fresh.unwrap_or(""));
         create.run_control_flags = if journal.run_control() {
@@ -1695,6 +1769,7 @@ impl RealKernel {
         }
         self.join_worker();
         self.join_interview();
+        self.finish_compaction();
         let call = self
             .api
             .teamwork()
@@ -1810,6 +1885,7 @@ impl RealKernel {
         self.settle_once();
         self.send_notices();
         self.join_worker();
+        self.finish_compaction();
         let mcp_describe = self
             .follow_mcp()
             .then(|| self.api.mcp().describe())
@@ -1842,10 +1918,15 @@ impl RealKernel {
             };
             (run.skill_id, run.catalog_revision, arguments)
         });
+        let lean_rules = super::lean_wait::RulesPlace::for_session(
+            &self.config.state_dir,
+            self.config.sessions_dir.as_deref(),
+            &self.config.workspace_root,
+            &self.session_id().unwrap_or_default(),
+        );
         let watch_lean = constraints_enforce_project_rules(&constraints)
-            && has_active_project_rules(&self.config.state_dir, &self.config.workspace_root);
+            && has_active_project_rules(&lean_rules.lookup());
         let lean_state_dir = self.config.state_dir.clone();
-        let lean_workspace_root = self.config.workspace_root.clone();
         let lean_prefix_dir = watch_lean.then(detect_prefix_dir).flatten();
         let max_turns = self.config.max_turns;
         let spawned = std::thread::Builder::new()
@@ -1871,7 +1952,7 @@ impl RealKernel {
                             lean_done.clone(),
                             lean_prefix_dir,
                             lean_state_dir,
-                            lean_workspace_root,
+                            lean_rules,
                             bridge.clone(),
                         )
                     })
@@ -1997,6 +2078,8 @@ impl RealKernel {
 
 pub const SUPPORTS_SESSIONS_DIR: bool = sys::SUPPORTS_SESSIONS_DIR;
 pub const SUPPORTS_METASK_LIST_ROUTE: bool = sys::SUPPORTS_METASK_LIST_ROUTE;
+pub const SUPPORTS_AUTO_TITLE: bool = sys::SUPPORTS_AUTO_TITLE;
+pub const SUPPORTS_RENAME_SESSION: bool = sys::SUPPORTS_RENAME_SESSION;
 pub const ABI_REVISION: u32 = sys::ABI_REVISION;
 pub const BUNDLE_VERSION: &str = sys::BUNDLE_VERSION;
 
@@ -2070,6 +2153,7 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
         .unwrap_or_default();
     settings.kg_service_executable = view(&kg_service);
     settings.state_dir = view(&state_dir);
+    settings.writer_product = view("metacodes");
     if !sys::set_runtime_settings_sessions_dir(&mut settings, view(&sessions_dir))
         && config.sessions_dir.is_some()
     {
@@ -2176,6 +2260,10 @@ impl Kernel for RealKernel {
             self.join_interview();
             self.persist_current_goal();
         }
+    }
+
+    fn compact_finished(&mut self) {
+        self.finish_compaction();
     }
 
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
@@ -2431,7 +2519,11 @@ impl Kernel for RealKernel {
     }
 
     fn abort(&mut self) {
-        let _ = self.abort_run();
+        if self.compaction_active() {
+            self.abort_compaction();
+        } else {
+            let _ = self.abort_run();
+        }
     }
 
     fn answer(&mut self, response: UiResponse) {
@@ -2447,6 +2539,7 @@ impl Kernel for RealKernel {
         }
         self.join_worker();
         self.join_interview();
+        self.finish_compaction();
         self.persist_current_goal();
         let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.replace_with_prepared(fresh)
@@ -2872,6 +2965,40 @@ impl Kernel for RealKernel {
     fn resume_id(&self) -> Option<String> {
         self.persisted.then(|| self.session_id()).flatten()
     }
+
+    fn resume_hint_target(&mut self) -> Option<String> {
+        let id = self.resume_id()?;
+        let listing = match self.dispatch_call(&super::Call::ListSessions) {
+            Ok(super::Reply::Json(listing)) => Some(listing),
+            _ => None,
+        };
+        Some(crate::app::sessions::hint_target(
+            &id,
+            listing.as_deref(),
+            |query| {
+                self.resolve_session(query, false, false)
+                    .ok()
+                    .map(|entry| entry.session_id)
+            },
+        ))
+    }
+
+    fn wants_resume_picker(&self) -> bool {
+        self.config.open_resume_picker
+    }
+
+    fn poll_events(&mut self) -> Result<(), String> {
+        if self.session.is_null() || self.is_running() {
+            return Ok(());
+        }
+        self.join_worker();
+        let Some(call) = self.api.session_control().poll_events() else {
+            return Ok(());
+        };
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.session, error.as_mut_ptr()) };
+        check(status, &error).map_err(|e| e.to_string())
+    }
 }
 
 impl ReopenSteps for RealKernel {
@@ -2901,6 +3028,7 @@ impl ReopenSteps for RealKernel {
 impl Drop for RealKernel {
     fn drop(&mut self) {
         self.release_login();
+        self.stop_compaction();
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
@@ -3056,21 +3184,75 @@ impl RealKernel {
         Ok(buffer_text(&out))
     }
 
-    fn stored_session(&mut self, query: &str) -> Result<String, KernelError> {
-        let listing = match self.dispatch_call(&super::Call::ListSessions)? {
-            super::Reply::Json(json) => json,
-            _ => String::new(),
-        };
-        let list = crate::app::sessions::parse(&listing).unwrap_or_default();
-        crate::app::sessions::named(&list, query)
-            .map(|entry| entry.session_id.clone())
-            .ok_or_else(|| KernelError {
-                status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
-                detail: format!(
-                    "no session matching '{query}' in {} (/resume lists them)",
-                    self.config.workspace_root.display()
-                ),
+    fn resolve_session(
+        &self,
+        query: &str,
+        latest: bool,
+        include_archived: bool,
+    ) -> Result<crate::app::sessions::SessionEntry, KernelError> {
+        if sys::ABI_REVISION < 37 {
+            let full_id = query.len() == 24
+                && query
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if latest || !full_id {
+                return Err(Self::unsupported("resolving --resume by title"));
+            }
+            return Ok(crate::app::sessions::SessionEntry {
+                session_id: query.to_string(),
+                ..Default::default()
+            });
+        }
+        let call = self
+            .api
+            .transcript()
+            .resolve_session_id()
+            .ok_or_else(|| Self::missing("resolve_session_id"))?;
+        let request = serde_json::json!({
+            "cwd": self.config.workspace_root.display().to_string(),
+            "query": query,
+            "latest": latest,
+            "include_archived": include_archived,
+        })
+        .to_string();
+        let json = self.runtime_json(call, &request)?;
+        serde_json::from_str::<crate::app::sessions::SessionEntry>(&json).map_err(|e| KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INTERNAL_ERROR,
+            detail: format!("invalid resolve_session_id response: {e}"),
+        })
+    }
+
+    fn list_sessions(&self, q: &super::SessionListQuery) -> Result<super::Reply, KernelError> {
+        let call = self
+            .api
+            .transcript()
+            .list_sessions()
+            .ok_or_else(|| Self::missing("list_sessions"))?;
+        let cwd = self.config.workspace_root.display().to_string();
+        let request = if sys::ABI_REVISION < 37 {
+            serde_json::json!({ "cwd": cwd })
+        } else {
+            serde_json::json!({
+                "cwd": cwd,
+                "query": q.query,
+                "match_mode": "picker",
+                "source": q.source,
+                "sort": q.sort,
+                "include_archived": q.include_archived,
             })
+        };
+        self.runtime_json(call, &request.to_string())
+            .map(super::Reply::Json)
+    }
+
+    fn unsupported(what: &str) -> KernelError {
+        KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+            detail: format!(
+                "Unsupported: {what} needs AgentCore ABI revision 37 or newer; this kernel has revision {}",
+                sys::ABI_REVISION
+            ),
+        }
     }
 
     fn missing(slot: &str) -> KernelError {
@@ -3095,7 +3277,7 @@ impl RealKernel {
                     None => Vec::new(),
                 }))
             }
-            Call::Compact => self.compact().map(Reply::Compact),
+            Call::Compact => self.start_compact().map(|()| Reply::Done),
             Call::Retry => {
                 if self.is_unbound() {
                     return Err(KernelError {
@@ -3141,22 +3323,59 @@ impl RealKernel {
                 check(status, &error)?;
                 Ok(Reply::Done)
             }
-            Call::ListSessions => {
+            Call::ListSessions => self.list_sessions(&super::SessionListQuery::default()),
+            Call::ListSessionsQuery(q) => self.list_sessions(q),
+            Call::ResolveSession {
+                query,
+                latest,
+                include_archived,
+            } => {
                 let call = self
                     .api
                     .transcript()
-                    .list_sessions()
-                    .ok_or_else(|| Self::missing("list_sessions"))?;
-                let request =
-                    serde_json::json!({"cwd": self.config.workspace_root.display().to_string()});
+                    .resolve_session_id()
+                    .ok_or_else(|| Self::missing("resolve_session_id"))?;
+                let request = serde_json::json!({
+                    "cwd": self.config.workspace_root.display().to_string(),
+                    "query": query,
+                    "latest": latest,
+                    "include_archived": include_archived,
+                });
                 self.runtime_json(call, &request.to_string())
                     .map(Reply::Json)
+            }
+            Call::RenameSession {
+                session_id,
+                custom_title,
+            } => {
+                let is_active =
+                    self.persisted && self.session_id().as_deref() == Some(session_id.as_str());
+                if is_active {
+                    let call = sys::session_control_rename(self.api.session_control())
+                        .ok_or_else(|| Self::unsupported("renaming the open session"))?;
+                    let request = serde_json::json!({
+                        "custom_title": custom_title,
+                    });
+                    self.session_json(call, &request.to_string())
+                        .map(Reply::Json)
+                } else {
+                    let call = sys::transcript_rename(self.api.transcript())
+                        .ok_or_else(|| Self::unsupported("renaming a saved session"))?;
+                    let request = serde_json::json!({
+                        "cwd": self.config.workspace_root.display().to_string(),
+                        "session_id": session_id,
+                        "custom_title": custom_title,
+                    });
+                    self.runtime_json(call, &request.to_string())
+                        .map(Reply::Json)
+                }
             }
             Call::Resume(id) => {
                 if self.session_id().as_deref() == Some(id.as_str()) && self.persisted {
                     return Ok(Reply::Messages(self.read_session(id)));
                 }
                 self.join_interview();
+                self.stop_compaction();
                 self.persist_current_goal();
                 let (fresh, journal) = self.create_session(Some(id), None)?;
                 self.replace_with_prepared(fresh)?;
@@ -3709,14 +3928,22 @@ impl RealKernel {
         }
     }
 
-    fn compact(&mut self) -> Result<super::CompactReport, KernelError> {
-        use super::CompactOutcome;
+    fn start_compact(&mut self) -> Result<(), KernelError> {
         if self.is_unbound() {
             return Err(KernelError {
                 status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
                 detail: self.unbound_refusal().to_string(),
             });
         }
+        if self.is_running() {
+            return Err(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_BUSY,
+                detail: status_name(raw::METASK_AGENTCORE_STATUS_BUSY),
+            });
+        }
+        self.join_worker();
+        self.join_interview();
+        self.finish_compaction();
         let call = self
             .api
             .session_control()
@@ -3730,28 +3957,91 @@ impl RealKernel {
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|value| value["conversation"]["message_count"].as_u64())
             .unwrap_or(0);
-        let mut result: raw::metask_agentcore_compact_result_v1 = unsafe { std::mem::zeroed() };
-        result.struct_size = size_of::<raw::metask_agentcore_compact_result_v1>() as u32;
-        let mut error = self.api.owned_buffer();
         let compact_id = self.next_run;
         self.next_run += 1;
-        let status = unsafe { call(self.session, compact_id, &mut result, error.as_mut_ptr()) };
-        check(status, &error)?;
-        self.persisted = true;
-        self.persist_current_goal();
-        Ok(super::CompactReport {
-            outcome: match result.outcome_code {
-                raw::METASK_AGENTCORE_COMPACT_COMPACTED => CompactOutcome::Compacted,
-                raw::METASK_AGENTCORE_COMPACT_DEGRADED => CompactOutcome::Degraded,
-                raw::METASK_AGENTCORE_COMPACT_ABORTED => CompactOutcome::Aborted,
-                _ => CompactOutcome::NoChange,
-            },
-            before_tokens: result.before_context_tokens,
-            after_tokens: result.after_context_tokens,
-            messages,
-            window_tokens: result.window_tokens,
-            threshold: result.manual_compact_threshold,
-        })
+        self.running.store(true, Ordering::SeqCst);
+        let api = Shared(self.api);
+        let session = Shared(self.session);
+        let bridge = self.bridge.clone();
+        let running = self.running.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("agentcore-compact-{compact_id}"))
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let session = session;
+                let mut result: raw::metask_agentcore_compact_result_v1 =
+                    unsafe { std::mem::zeroed() };
+                result.struct_size = size_of::<raw::metask_agentcore_compact_result_v1>() as u32;
+                let mut error = api.0.owned_buffer();
+                let status =
+                    unsafe { call(session.0, compact_id, &mut result, error.as_mut_ptr()) };
+                let outcome = check(status, &error)
+                    .map(|()| compact_report(&result, messages))
+                    .map_err(|err| err.to_string());
+                let succeeded = outcome.is_ok();
+                running.store(false, Ordering::SeqCst);
+                (bridge.sink)(KernelMsg::Compacted(outcome));
+                succeeded
+            });
+        match spawned {
+            Ok(handle) => {
+                self.compaction = Some(Compaction {
+                    id: compact_id,
+                    handle,
+                });
+                Ok(())
+            }
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                    detail: err.to_string(),
+                })
+            }
+        }
+    }
+
+    fn compaction_active(&self) -> bool {
+        self.compaction
+            .as_ref()
+            .is_some_and(|job| !job.handle.is_finished())
+    }
+
+    fn abort_compaction(&mut self) {
+        let Some(job) = self.compaction.as_ref() else {
+            return;
+        };
+        let Some(abort) = self.api.session_control().abort_compact() else {
+            return;
+        };
+        loop {
+            let mut diagnostic = self.api.owned_buffer();
+            let status = unsafe { abort(self.session, job.id, diagnostic.as_mut_ptr()) };
+            let not_yet_compacting = status == raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT
+                || status == raw::METASK_AGENTCORE_STATUS_INVALID_STATE;
+            if !not_yet_compacting || job.handle.is_finished() {
+                return;
+            }
+            std::thread::sleep(COMPACT_ABORT_RETRY);
+        }
+    }
+
+    fn finish_compaction(&mut self) {
+        let Some(job) = self.compaction.take() else {
+            return;
+        };
+        if job.handle.join().unwrap_or(false) {
+            self.persisted = true;
+            self.persist_current_goal();
+        }
+    }
+
+    fn stop_compaction(&mut self) {
+        if self.compaction_active() {
+            self.abort_compaction();
+        }
+        self.finish_compaction();
     }
 
     fn goal(&mut self, goal: &super::GoalCall) -> Result<super::Reply, KernelError> {

@@ -294,7 +294,11 @@ prompt 或工具 schema，因此启用 durability 不改变 prompt-cache key。
 报告 Run 失败后接着处理下一条消息一致）：本次输入不进入 Conversation，Session 回到 idle。被拒的
 suspended Run 续跑（`resumeWithResults`）同样不 poison，答案不进入 Conversation，SessionHost 保留
 挂起：`run_done` 给出错误名，同一 id 的 `ui_request` 再次写入 journal，请求按未回答记录，之后的
-`respond`（重启后也可以）照常续跑。journal 打不开仍会 poison。默认 `.ignored` 不读 bundle。ephemeral Session 上设置
+`respond`（重启后也可以）照常续跑。journal 打不开仍会 poison。gate 生效时，这个 Run 起的子循环
+（Task、TaskBatch 的子任务、模型调用的 `context: fork` Skill）都在同一个 gate 下判定工具调用，写进
+同一个 journal；会在 Run 之后继续跑的工作照旧被拒：`Task(run_in_background)`、带名字的 teammate 和
+`TeamCreate` 返回 `ProjectRulesRequireSynchronousAgent`，后台 `Bash` 和 `Monitor` 返回
+`ProjectRulesRequireSynchronousExecution`。默认 `.ignored` 不读 bundle。ephemeral Session 上设置
 非默认值在 create 时被拒（`error.RunControlRequiresRunJournal`）；启用 project rules 的
 Session 拒绝 `runIsolated`（`error.ProjectRulesUnsupportedForIsolatedRun`），因为 executor
 自己的 loop 不在 gate 之内。C ABI 的 `SessionConfigV1` 没有这个字段。

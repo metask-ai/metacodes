@@ -440,13 +440,21 @@ test "runner start: --resume of an unknown session exits 1 naming it before anyt
     var server = try harness.MockServer.startRepeatingStatus("{\"data\":[]}", "HTTP/1.1 200 OK", "");
     defer server.stop();
 
-    const run = try case.run(&.{
+    const env: []const []const u8 = &.{
         "METASK_API_KEY=mk-resume",
         try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}", .{try originOf(a, server)}),
-    }, &.{ "--resume", "nosuchsession" });
+    };
+    const run = try case.run(env, &.{ "-p", "hi", "--resume", "nosuchsession" });
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ run.exit_code, run.stderr });
     try testing.expectEqual(@as(i32, 1), run.exit_code);
-    try expectContains(run.stderr, "error: no session matching 'nosuchsession' in ");
+    try expectContains(run.stderr, "error: --resume: no session matching 'nosuchsession' (0 sessions in this directory).");
+    try testing.expectEqual(@as(usize, 0), server.requestCount());
+    try testing.expectEqual(@as(usize, 0), try case.sessionDirectories());
+
+    const bare = try case.run(env, &.{ "--resume", "nosuchsession" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ bare.exit_code, bare.stderr });
+    try testing.expectEqual(@as(i32, 2), bare.exit_code);
+    try expectContains(bare.stderr, "error: no prompt: pass -p <prompt>");
     try testing.expectEqual(@as(usize, 0), server.requestCount());
     try testing.expectEqual(@as(usize, 0), try case.sessionDirectories());
 }
@@ -1936,6 +1944,48 @@ test "runner -p: --openai-protocol chat on a provider that lists only Chat Compl
 
     const out = try case.run(&.{RELAY_ENV ++ "=" ++ RELAY_KEY}, &.{ "--provider", "house-relay", "--model", "relay-model", "--openai-protocol", "chat", "-p", "hi" });
     try expectOpenAiTurn(out, relay, "/relay/v1/chat/completions", .chat_completions);
+}
+
+fn queryRelayConfig(a: std.mem.Allocator, origin: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a,
+        \\{{"custom_providers": {{"house-relay": {{
+        \\  "display_name": "House relay",
+        \\  "credential_kinds": ["api_key"],
+        \\  "env_aliases": [{{"name": "{s}", "kind": "api_key", "canonical": true}}],
+        \\  "channels": [{{"id": "primary", "base_url": "{s}/relay/v1/?api-version=2024-10-21&user=a", "protocol": "openai_chat"}}],
+        \\  "models": [{{"request_model_id": "relay-model", "display_name": "Relay model"}}]}}}}}}
+    , .{ RELAY_ENV, origin });
+}
+
+test "runner -p: a channel base_url with a query string sends Chat Completions to the path with the query kept after it" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try queryRelayConfig(a, try originOf(a, relay)));
+
+    const out = try case.run(&.{RELAY_ENV ++ "=" ++ RELAY_KEY}, &.{ "--provider", "house-relay", "--model", "relay-model", "-p", "hi" });
+    try expectOpenAiTurn(out, relay, "/relay/v1/chat/completions?api-version=2024-10-21&user=a", .chat_completions);
+}
+
+test "runner -p: --openai-protocol responses on a channel base_url with a query string moves the path, keeps the query, and --verbose names the Responses wire" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{RESPONSES_SSE}, 0);
+    defer relay.stop();
+    const origin = try originOf(a, relay);
+    try case.write("state/config.json", try queryRelayConfig(a, origin));
+
+    const out = try case.run(&.{RELAY_ENV ++ "=" ++ RELAY_KEY}, &.{ "--provider", "house-relay", "--model", "relay-model", "--openai-protocol", "responses", "--verbose", "-p", "hi" });
+    try expectOpenAiTurn(out, relay, "/relay/v1/responses?api-version=2024-10-21&user=a", .responses);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "provider route: house-relay/primary [openai_responses]"));
+    try expectAbsent(out.stderr, "[openai_chat]");
+    const endpoint = try std.fmt.allocPrint(a, "  endpoint {s}/relay/v1/responses?api-version=2024-10-21&user=a\n", .{origin});
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, endpoint));
 }
 
 test "runner -p protocol route: an explicit responses protocol on a provider whose only OpenAI channel speaks Chat Completions moves there, sends to /responses, and the note names /responses" {

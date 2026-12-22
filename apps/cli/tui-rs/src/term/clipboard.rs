@@ -1,6 +1,8 @@
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::process::Child;
+use std::process::ChildStdin;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::atomic::AtomicU8;
@@ -9,13 +11,22 @@ use std::time::Duration;
 use std::time::Instant;
 
 pub const PBCOPY: &str = "/usr/bin/pbcopy";
-const NATIVE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const NATIVE_TIMEOUT: Duration = Duration::from_secs(2);
+const FEED_STACK: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Piped {
+    Copied,
+    Failed,
+    TimedOut,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyNotice {
     SystemClipboard { chars: NonZeroUsize },
     TerminalClipboard { chars: NonZeroUsize },
     TmuxDropped,
+    TimedOut { chars: NonZeroUsize },
 }
 
 impl CopyNotice {
@@ -42,11 +53,21 @@ impl CopyNotice {
                 "! tmux: set-clipboard on".to_string(),
                 "! set-clipboard on".to_string(),
             ],
+            CopyNotice::TimedOut { chars } => {
+                let count = char_count(chars);
+                vec![
+                    format!(
+                        "! The system clipboard timed out; sent {count} to the terminal's clipboard"
+                    ),
+                    format!("! Copy timed out; sent {count}"),
+                    "! Copy timed out".to_string(),
+                ]
+            }
         }
     }
 
     pub fn warns(self) -> bool {
-        self == CopyNotice::TmuxDropped
+        matches!(self, CopyNotice::TmuxDropped | CopyNotice::TimedOut { .. })
     }
 }
 
@@ -85,14 +106,12 @@ pub fn tmux_clipboard(set_clipboard: &str) -> TmuxClipboard {
     }
 }
 
-pub fn notice_for(copied_natively: bool, tmux: TmuxClipboard, chars: NonZeroUsize) -> CopyNotice {
-    if copied_natively {
-        return CopyNotice::SystemClipboard { chars };
-    }
-    if tmux == TmuxClipboard::Drops {
-        CopyNotice::TmuxDropped
-    } else {
-        CopyNotice::TerminalClipboard { chars }
+pub fn notice_for(native: Piped, tmux: TmuxClipboard, chars: NonZeroUsize) -> CopyNotice {
+    match (native, tmux) {
+        (Piped::Copied, _) => CopyNotice::SystemClipboard { chars },
+        (_, TmuxClipboard::Drops) => CopyNotice::TmuxDropped,
+        (Piped::TimedOut, _) => CopyNotice::TimedOut { chars },
+        (Piped::Failed, _) => CopyNotice::TerminalClipboard { chars },
     }
 }
 
@@ -159,81 +178,126 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
-pub fn pipe_to(program: &Path, text: &str) -> bool {
-    pipe_with_args(program, &[], text)
+pub fn pipe_to(program: &Path, text: &str, timeout: Duration) -> Piped {
+    pipe_with_args(program, &[], text, Instant::now() + timeout)
 }
 
-pub fn pipe_with_args(program: &Path, args: &[&str], text: &str) -> bool {
-    let Ok(mut child) = Command::new(program)
+pub fn pipe_with_args(program: &Path, args: &[&str], text: &str, deadline: Instant) -> Piped {
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let Ok(mut child) = command.spawn() else {
+        return Piped::Failed;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
+    if let Some(stdin) = child.stdin.take()
+        && feed_in_background(stdin, text).is_err()
+    {
+        stop(&mut child);
+        return Piped::Failed;
     }
-    let deadline = Instant::now() + NATIVE_TIMEOUT;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) if status.success() => return Piped::Copied,
+            Ok(Some(_)) => return Piped::Failed,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
+            Ok(None) => {
+                stop(&mut child);
+                return Piped::TimedOut;
+            }
+            Err(_) => {
+                stop(&mut child);
+                return Piped::Failed;
             }
         }
     }
 }
 
+fn feed_in_background(mut stdin: ChildStdin, text: &str) -> std::io::Result<()> {
+    let bytes = text.as_bytes().to_vec();
+    std::thread::Builder::new()
+        .name("clipboard-feed".to_string())
+        .stack_size(FEED_STACK)
+        .spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        })
+        .map(drop)
+}
+
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(group) = i32::try_from(child.id()) {
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn copy(text: &str, env: &super::env::TerminalEnv, out: &mut impl Write) -> Option<CopyNotice> {
     if env.copies_natively() {
-        return copy_with(text, Some(copy_natively), known_tmux(), out);
+        let native = |text: &str| copy_natively(text, NATIVE_TIMEOUT);
+        return copy_with(text, Some(native), known_tmux(), out);
     }
-    copy_then_programs(text, &env.clipboard_programs(), known_tmux(), out)
+    copy_then_programs(
+        text,
+        &env.clipboard_programs(),
+        known_tmux(),
+        NATIVE_TIMEOUT,
+        out,
+    )
 }
 
 pub fn copy_then_programs(
     text: &str,
     programs: &[&[&str]],
     tmux: TmuxClipboard,
+    timeout: Duration,
     out: &mut impl Write,
 ) -> Option<CopyNotice> {
     let _ = out.write_all(osc52(text).as_bytes());
     let _ = out.flush();
     let chars = NonZeroUsize::new(text.chars().count())?;
-    let copied = programs.iter().any(|argv| match argv.split_first() {
-        Some((program, args)) => pipe_with_args(Path::new(program), args, text),
-        None => false,
-    });
+    let deadline = Instant::now() + timeout;
+    let mut copied = Piped::Failed;
+    for argv in programs {
+        let Some((program, args)) = argv.split_first() else {
+            continue;
+        };
+        copied = pipe_with_args(Path::new(program), args, text, deadline);
+        if copied != Piped::Failed {
+            break;
+        }
+    }
     Some(notice_for(copied, tmux, chars))
 }
 
 pub fn copy_with(
     text: &str,
-    native: Option<impl FnOnce(&str) -> bool>,
+    native: Option<impl FnOnce(&str) -> Piped>,
     tmux: TmuxClipboard,
     out: &mut impl Write,
 ) -> Option<CopyNotice> {
-    let copied_natively = native.is_some_and(|copy| copy(text));
-    if !copied_natively {
+    let copied = native.map_or(Piped::Failed, |copy| copy(text));
+    if copied != Piped::Copied {
         let _ = out.write_all(osc52(text).as_bytes());
         let _ = out.flush();
     }
-    NonZeroUsize::new(text.chars().count()).map(|chars| notice_for(copied_natively, tmux, chars))
+    NonZeroUsize::new(text.chars().count()).map(|chars| notice_for(copied, tmux, chars))
 }
 
 #[cfg(not(windows))]
-fn copy_natively(text: &str) -> bool {
-    pipe_to(Path::new(PBCOPY), text)
+fn copy_natively(text: &str, timeout: Duration) -> Piped {
+    pipe_to(Path::new(PBCOPY), text, timeout)
 }
 
 #[cfg(windows)]
-fn copy_natively(text: &str) -> bool {
+fn copy_natively(text: &str, timeout: Duration) -> Piped {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::CloseClipboard;
     use windows_sys::Win32::System::DataExchange::EmptyClipboard;
@@ -246,10 +310,10 @@ fn copy_natively(text: &str) -> bool {
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let deadline = Instant::now() + NATIVE_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     while unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
         if Instant::now() >= deadline {
-            return false;
+            return Piped::TimedOut;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -275,7 +339,7 @@ fn copy_natively(text: &str) -> bool {
         }
     };
     unsafe { CloseClipboard() };
-    copied
+    if copied { Piped::Copied } else { Piped::Failed }
 }
 
 pub fn text_from_utf16(units: &[u16]) -> String {
@@ -338,11 +402,11 @@ mod tests {
     fn text_put_on_the_windows_clipboard_is_read_back_whole() {
         let before = read_text();
         let text = "第一行\r\nline two 😀";
-        if copy_natively(text) {
+        if copy_natively(text, NATIVE_TIMEOUT) == Piped::Copied {
             assert_eq!(read_text().as_deref(), Some(text));
         }
         if let Some(before) = before {
-            copy_natively(&before);
+            copy_natively(&before, NATIVE_TIMEOUT);
         }
     }
 }

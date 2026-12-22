@@ -4062,6 +4062,14 @@ does not save a transcript; it restores the checkpoint's own state.
 | `transcript->migrate_sessions(runtime, request_json, out_result_json, out_error)` | `{"source_state_dir","legacy_blobs_only":false,"session_cwd_map":[{"session_id","cwd"}],"dry_run":false}` | `{"migrated":[{"session_id","blobs_copied","bytes_copied"}],"missing_meta":[],"skipped_locked":[],"unmapped_orphans":[],"failed":[{"session_id","reason"}]}`; `dry_run: true` performs zero disk writes |
 | `session_control->rename_session(session, request_json, out_result_json, out_error)` | `{"custom_title"}` (`""` falls back `auto_title` -> `title_guess`) | `{"session_id","title","custom_title","auto_title","title_source","display_label"}`; cancels in-flight auto-title, writes atomically under `Writer.flush_mutex`, bumps `title_revision`, and queues `session_title_updated`. Returns `BUSY` during an active Run/compact, `INVALID_STATE` when non-persistent, and `TRANSCRIPT_FORMAT_UNSUPPORTED` on newer formats |
 
+`display_label` is display text: the effective title with terminal escape
+sequences, control characters, zero-width and bidirectional controls removed
+and runs of whitespace collapsed, while `title`, `title_guess`, `auto_title`
+and `custom_title` keep the stored text. A session with no title has the
+`display_label` `(untitled session)` in `list_sessions`, `resolve_session_id`,
+both `rename_session` calls and `session_title_updated`; that placeholder is
+never matched as a query.
+
 Duplicate titles within the same `(cwd_hash, effective_source)` group receive a
 local-time suffix in `display_label` (`MM-DD HH:MM`, upgrading to `:SS` or
 `YYYY-MM-DD` when needed; underlying `created_at_ms` remains UTC). On POSIX,
@@ -4080,7 +4088,12 @@ background auto-title, still subject to `config.json` `"auto_title": false`,
 `request_gate`, and the low-cost provider matrix;
 `METASK_AGENTCORE_AUTO_TITLE_OFF` (2) explicitly disables it; any other code or
 non-zero `reserved1` returns `INVALID_ARGUMENT`. Checkpoint-restored sessions
-(`session_control->restore`) never enable auto-title.
+(`session_control->restore`) never enable auto-title. `METACODES_AUTO_TITLE=1`
+and `config.json` `"auto_title": true` cannot turn auto-title on for `DEFAULT`
+(0) or `OFF` (2). For `ON` (1), the Run that ends with `end_turn` reads
+`TTY_SKIP_MODEL`, `METACODES_AUTO_TITLE` and `config.json` once, before the
+`request_gate` preflight, and the background title request follows that
+decision; a configuration change after it applies from the next Run.
 
 A session's `title` is the first text the user typed, cut to at most 80
 bytes: the rendered context envelope a Run's context blocks lead its record

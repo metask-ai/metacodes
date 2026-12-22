@@ -48,3 +48,8 @@ codegen-units = 1
 lto = "fat"
 opt-level = "z"
 strip = true
+
+[[test]]
+name = "windows_shell_resume_hint"
+path = "tests/windows_shell_resume_hint.rs"
+harness = false

@@ -786,7 +786,7 @@ fn writeSessionEntry(out: *Writer, entry: transcript.SessionListEntry, display_l
     try out.raw("{\"session_id\":");
     try out.string(entry.id);
     try out.raw(",\"display_label\":");
-    try out.string(display_label);
+    try out.string(session_query.displayLabelOrUntitled(display_label));
     try out.raw(",\"title\":");
     try out.string(eff.text);
     try out.raw(",\"title_guess\":");
@@ -840,7 +840,7 @@ fn writeRenamed(
     try out.raw(",\"title_source\":");
     try out.string(@tagName(title_source));
     try out.raw(",\"display_label\":");
-    try out.string(display_label);
+    try out.string(session_query.displayLabelOrUntitled(display_label));
     try out.raw("}");
 }
 

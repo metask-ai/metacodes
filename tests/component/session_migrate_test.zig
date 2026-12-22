@@ -723,7 +723,7 @@ test "L2 session_migrate: App resume falls back to legacy dir with full history 
         config.state_root = old_root;
         config.sessions_root = new_root;
         config.session_id = sid.asSlice();
-        config.resume_session = sid.asSlice();
+        config.resume_session = .{ .query = sid.asSlice() };
         const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
         defer app.deinit();
 
@@ -763,7 +763,7 @@ test "L2 session_migrate: App resume falls back to legacy dir with full history 
         config.state_root = old_root;
         config.sessions_root = new_root;
         config.session_id = sid.asSlice();
-        config.resume_session = sid.asSlice();
+        config.resume_session = .{ .query = sid.asSlice() };
         const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
         defer app.deinit();
 
@@ -1938,6 +1938,117 @@ test "L2 project_rules copied pointer: headless -p refuses a Run whose active ru
     try expectCopiedPointerRefused(.headless);
 }
 
+test "L2 project_rules: headless -p refuses a Run before any request when the session directory cannot be created and the project has active rules" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const work_dir = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(work_dir);
+    const work_git_dir = try std.fmt.allocPrint(a, "{s}/.git", .{work_dir});
+    defer a.free(work_git_dir);
+    const state_root = try std.fmt.allocPrint(a, "{s}/state", .{base});
+    defer a.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_root);
+    const evidence_dir = try std.fmt.allocPrint(a, "{s}/evidence", .{base});
+    defer a.free(evidence_dir);
+    try util_fs.mkdirParents(work_git_dir);
+    try util_fs.mkdirParents(state_root);
+    try util_fs.mkdirParents(sessions_root);
+
+    const checker = try installWriteDenyChecker(a, base);
+    defer a.free(checker.path);
+    const checker_z = try a.dupeZ(u8, checker.path);
+    defer a.free(checker_z);
+    const sha_z = try a.dupeZ(u8, &checker.sha256);
+    defer a.free(sha_z);
+
+    const ppaths = @import("platform").paths;
+    ppaths.setEnv("METACODES_LEAN_KERNEL_PATH", checker_z.ptr);
+    ppaths.setEnv("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
+    ppaths.setEnv("METACODES_NO_PROBE", "1");
+    ppaths.setEnv("METACODES_KG_AUTOSTART", "0");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    defer ppaths.unsetEnv("METACODES_NO_PROBE");
+    defer ppaths.unsetEnv("METACODES_KG_AUTOSTART");
+
+    const hash = try transcript.sessionCwdHash(a, work_dir);
+    const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer a.free(rules_dir);
+    try promoteWriteDenyBundle(a, evidence_dir, rules_dir, work_dir, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+
+    const sessions_z = try a.dupeZ(u8, sessions_root);
+    defer a.free(sessions_z);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(sessions_z.ptr, 0o500));
+    defer _ = pfs.chmod(sessions_z.ptr, 0o755);
+
+    const target_file = try std.fmt.allocPrint(a, "{s}/headless-unjournaled.txt", .{work_dir});
+    defer a.free(target_file);
+    const write_sse = try writeToolUseSse(a, target_file);
+    defer a.free(write_sse);
+
+    const harness = @import("harness");
+    var server = try harness.MockServer.startCassette(&.{ write_sse, RULE_FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const url_z = try a.dupeZ(u8, url);
+    defer a.free(url_z);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var config = runner.startup.parseArgsForTest(
+        &.{ "metacodes", "-p", "write a file", "--permission", "acceptEdits", "--base-url", url_z.ptr, "--model", "test-model" },
+        arena,
+        noHelpText,
+    );
+    try std.testing.expect(config.parse_error == null);
+    config.state_root = state_root;
+    config.sessions_root = sessions_root;
+
+    const prev_cwd = try util_fs.getCwd(a);
+    defer a.free(prev_cwd);
+    const work_z = try a.dupeZ(u8, work_dir);
+    defer a.free(work_z);
+    const prev_z = try a.dupeZ(u8, prev_cwd);
+    defer a.free(prev_z);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chdir(work_z.ptr));
+    defer _ = pfs.chdir(prev_z.ptr);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    const app = try runner.app_module.App.init(arena, io_runtime.io(), config, "test-key");
+    defer app.deinit();
+    try std.testing.expect(app.sessionDir() == null);
+
+    const code = blk: {
+        const saved_stdout = std.c.dup(1);
+        try std.testing.expect(saved_stdout >= 0);
+        defer {
+            _ = std.c.dup2(saved_stdout, 1);
+            pfs.close(saved_stdout);
+        }
+        const devnull = pfs.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+        try std.testing.expect(devnull >= 0);
+        defer pfs.close(devnull);
+        try std.testing.expect(std.c.dup2(devnull, 1) >= 0);
+        break :blk try runner.repl_headless.run(app, arena, "write a file", null, false, null);
+    };
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    try std.testing.expect(!try pathExists(a, target_file));
+}
+
 const pr3b_meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"legacy history\",\"compact_boundary\":0,\"compact_summary\":null}\n";
 const pr3b_meta4 = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":20,\"message_count\":4,\"title_guess\":\"legacy history\",\"compact_boundary\":0,\"compact_summary\":null}\n";
 const pr3b_tr =
@@ -2154,7 +2265,7 @@ test "PR-3b B2 L2 session_migrate: a payload-less target dir left by an earlier 
         config.state_root = old_root;
         config.sessions_root = new_root;
         config.session_id = sid_resume.asSlice();
-        config.resume_session = sid_resume.asSlice();
+        config.resume_session = .{ .query = sid_resume.asSlice() };
         const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
         defer app.deinit();
         try std.testing.expectEqualStrings(new_resume, app.sessionDir().?);

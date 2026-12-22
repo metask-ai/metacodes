@@ -17,6 +17,7 @@ const std = @import("std");
 const pfs = @import("platform").fs;
 const util_json = @import("metacodes-base").util.json;
 const util_fs = @import("metacodes-base").util.fs;
+const loader = @import("loader.zig");
 
 /// 把 rule 加入 settings.local.json 的 permissions.allow 数组。
 /// project_dir 非 null → 优先用 project local;否则用 ~/.claude/settings.json。
@@ -91,7 +92,7 @@ fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     if (path.len + 1 > pbuf.len) return error.PathTooLong;
     @memcpy(pbuf[0..path.len], path);
     pbuf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&pbuf), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = loader.openSettingsFile(@ptrCast(&pbuf));
     if (fd < 0) return error.FileNotFound;
     defer _ = pfs.close(fd);
     var all: std.ArrayList(u8) = .empty;
@@ -245,6 +246,34 @@ fn writeValue(out: *std.ArrayList(u8), alloc: std.mem.Allocator, v: std.json.Val
 // ============================================================================
 
 const testing = std.testing;
+
+test "an allow rule lands while the permission loader still holds settings.local.json open, and that reader keeps the bytes it opened" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try tmp.dir.createDirPath(testing.io, ".claude");
+    var path_out: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try addAllowRule(testing.allocator, root, root, "Read", &path_out);
+    var opened_buf: [256]u8 = undefined;
+    const opened = try tmp.dir.readFile(testing.io, ".claude/settings.local.json", &opened_buf);
+
+    var path_z_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_z = try std.fmt.bufPrintZ(&path_z_buf, "{s}", .{path});
+    const reader = loader.openSettingsFile(path_z.ptr);
+    try testing.expect(reader >= 0);
+    defer pfs.close(reader);
+    var again_out: [std.fs.max_path_bytes]u8 = undefined;
+    _ = try addAllowRule(testing.allocator, root, root, "Bash", &again_out);
+
+    var held_buf: [256]u8 = undefined;
+    const held = pfs.read(reader, &held_buf);
+    try testing.expect(held >= 0);
+    try testing.expectEqualStrings(opened, held_buf[0..@intCast(held)]);
+    var landed_buf: [256]u8 = undefined;
+    const landed = try tmp.dir.readFile(testing.io, ".claude/settings.local.json", &landed_buf);
+    try testing.expect(std.mem.indexOf(u8, landed, "\"Bash\"") != null);
+}
 
 test "rewriteWithAllow: 空 settings 加新规则" {
     const src = "{}";

@@ -334,3 +334,173 @@ fn escape_sequences_in_tool_output_never_reach_the_terminal() {
         );
     }
 }
+
+fn window_title(t: &str) -> Vec<u8> {
+    format!("\x1b]0;{t}\x07").into_bytes()
+}
+
+fn type_slowly(s: &mut Session, text: &str) {
+    let keys: Vec<Vec<u8>> = text.chars().map(|c| c.to_string().into_bytes()).collect();
+    let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+    s.send_slowly(&refs);
+}
+
+const RENAME_SCRIPT: &str = "pace instant
+await-input
+session-title fix timeout
+assistant done
+end
+await-input
+";
+
+#[test]
+fn ctrl_r_in_the_resume_picker_renames_the_active_session_and_the_pty_window_title() {
+    let (spec, dir) = Spawn::demo(RENAME_SCRIPT, 80, 24);
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "fix timeout");
+    s.wait_for("first turn reply", |s| screen_has(s, "⏺ done"));
+    s.wait_for("first turn session title", |s| {
+        s.count(&window_title("fix timeout · metacodes")) >= 1
+    });
+
+    type_line(&mut s, "/resume");
+    s.wait_for("picker", |s| screen_has(s, "Resume a session"));
+    s.wait_for("active session row", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains('❯') && l.contains("fix timeout"))
+    });
+    s.send(b"\x12");
+    s.wait_for("rename prompt", |s| screen_has(s, "Rename: fix timeout"));
+    s.send(b"\x15");
+    s.wait_for("rename input cleared", |s| {
+        s.lines().iter().any(|l| l.trim_end().ends_with("Rename:"))
+    });
+    type_slowly(&mut s, "排查超时");
+    s.wait_for("rename typed", |s| screen_has(s, "Rename: 排查超时"));
+    s.send(ENTER);
+    s.wait_for("renamed window title", |s| {
+        s.count(&window_title("排查超时 · metacodes")) == 1
+    });
+    s.wait_for("renamed row", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains('❯') && l.contains("排查超时"))
+    });
+    s.send(b"\x1b");
+    s.wait_for("picker closed", |s| !screen_has(s, "Resume a session"));
+    assert_eq!(s.count(&window_title("排查超时 · metacodes")), 1);
+    assert!(
+        !window_titles(&s.raw)
+            .iter()
+            .any(|t| t.contains("aaaa") || t.contains("demo-session")),
+        "{:?}",
+        window_titles(&s.raw)
+    );
+}
+
+const POLLED_TITLE_SCRIPT: &str = "pace instant
+await-input
+assistant done
+poll-event {\"session_title_updated\":{\"session_id\":\"demo-session\",\"title\":\"\\u001b]0;evil\\u0007排查 Windows 超时\",\"display_label\":\"排查 Windows 超时\",\"title_source\":\"auto\"}}
+end
+await-input
+";
+
+#[test]
+fn an_auto_title_from_poll_events_refreshes_the_pty_window_title_after_the_first_turn() {
+    let (spec, dir) = Spawn::demo(POLLED_TITLE_SCRIPT, 80, 24);
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    s.wait_for("initial title", |s| {
+        s.count(&window_title("metacodes ~")) == 1
+    });
+    type_line(&mut s, "fix the windows timeout");
+    s.wait_for("first turn reply", |s| screen_has(s, "⏺ done"));
+    s.wait_for("auto title in the window title", |s| {
+        s.count(&window_title("排查 Windows 超时 · metacodes")) == 1
+    });
+    assert!(
+        !window_titles(&s.raw).iter().any(|t| t.contains("evil")),
+        "{:?}",
+        window_titles(&s.raw)
+    );
+    type_line(&mut s, "next");
+    s.wait_for("working with the auto title", |s| {
+        s.count(&window_title("✳ 排查 Windows 超时 · metacodes")) == 1
+    });
+}
+
+const STARTUP_SESSIONS: &str = "pace instant
+sessions {\"project_dir\":\"/p\",\"sessions\":[{\"session_id\":\"aaaa00000000000000000001\",\"title\":\"fix the build\",\"model\":\"m1\",\"last_modified_ns\":2,\"message_count\":1},{\"session_id\":\"bbbb00000000000000000002\",\"title\":\"older notes\",\"model\":\"m2\",\"last_modified_ns\":1,\"message_count\":3}]}
+saved-session aaaa00000000000000000001 resumed question
+saved-session bbbb00000000000000000002 older question
+await-input
+";
+
+fn demo_with_bare_resume(script: &str) -> Session {
+    let (mut spec, dir) = Spawn::demo(script, 80, 24);
+    spec.args.push("--resume".to_string());
+    Session::start(spec, dir)
+}
+
+#[test]
+fn a_bare_resume_in_a_terminal_opens_the_picker_on_the_latest_session_and_enter_resumes_it() {
+    let mut s = demo_with_bare_resume(STARTUP_SESSIONS);
+    s.wait_for("picker at startup", |s| screen_has(s, "Resume a session"));
+    s.wait_for("latest row highlighted", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains('❯') && l.contains("fix the build"))
+    });
+    let lines = s.lines();
+    let older = lines
+        .iter()
+        .find(|l| l.contains("older notes"))
+        .unwrap_or_else(|| panic!("{}", s.dump()));
+    assert!(!older.contains('❯'), "{}", s.dump());
+    assert!(
+        !lines.iter().any(|l| l.contains("1.") || l.contains("2.")),
+        "{}",
+        s.dump()
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("aaaa0000") || l.contains("bbbb0000")),
+        "{}",
+        s.dump()
+    );
+
+    s.send(ENTER);
+    s.wait_for("resumed transcript", |s| screen_has(s, "resumed question"));
+    s.wait_for("picker closed", |s| !screen_has(s, "Resume a session"));
+    s.wait_for("resumed summary", |s| {
+        screen_has(s, "Resumed session (1 message")
+    });
+    assert!(!screen_has(&s, "older question"), "{}", s.dump());
+    assert!(
+        !s.lines()
+            .iter()
+            .any(|l| l.contains("aaaa0000") || l.contains("bbbb0000")),
+        "{}",
+        s.dump()
+    );
+}
+
+#[test]
+fn a_bare_resume_in_a_terminal_with_no_saved_sessions_shows_the_empty_picker() {
+    let mut s = demo_with_bare_resume(
+        "pace instant\nsessions {\"project_dir\":\"/p\",\"sessions\":[]}\nawait-input\n",
+    );
+    s.wait_for("picker at startup", |s| screen_has(s, "Resume a session"));
+    s.wait_for("empty state", |s| {
+        screen_has(s, "No previous sessions in this project.")
+    });
+    s.send(ENTER);
+    s.settle(Duration::from_millis(300));
+    assert!(screen_has(&s, "Resume a session"), "{}", s.dump());
+    s.send(b"\x1b");
+    s.wait_for("picker closed", |s| !screen_has(s, "Resume a session"));
+}
