@@ -134,12 +134,16 @@ fn maybePushFile(
     });
 }
 
+pub fn openSettingsFile(path: [*:0]const u8) pfs.Fd {
+    return pfs.openReadShared(path);
+}
+
 fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
     if (path.len + 1 > pbuf.len) return error.PathTooLong;
     @memcpy(pbuf[0..path.len], path);
     pbuf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&pbuf), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = openSettingsFile(@ptrCast(&pbuf));
     if (fd < 0) return if (pfs.lastErrnoIs(.NOENT)) error.FileNotFound else error.OpenFailed;
     defer _ = pfs.close(fd);
 
