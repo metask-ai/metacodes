@@ -5,6 +5,7 @@ const testing = std.testing;
 
 pub const std_options: std.Options = .{
     .logFn = log,
+    .unexpected_error_tracing = builtin.os.tag != .windows and (std.Options{}).unexpected_error_tracing,
 };
 
 comptime {
