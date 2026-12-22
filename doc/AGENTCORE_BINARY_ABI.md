@@ -1522,8 +1522,35 @@ The CLI's `/compact` drops the older half without a summary;
 On `METASK_AGENTCORE_STATUS_OK`, `CompactResultV1.before_context_tokens` and
 `after_context_tokens` are context-size estimates for UI and policy decisions;
 they are not provider billing values. The four provider usage-delta fields are
-semantically separate. `METASK_AGENTCORE_COMPACT_DEGRADED` exposes no structured
-reason in Revision 32, and a Host must not infer one by parsing diagnostics.
+semantically separate.
+
+A manual compact that cannot make its summary changes nothing: the
+Conversation, the saved transcript and its compact boundary stay as they
+were, and `session_compact` never returns `METASK_AGENTCORE_COMPACT_DEGRADED`
+(automatic compaction still reports a degraded replacement, see below). It
+returns `METASK_AGENTCORE_STATUS_OK` with `METASK_AGENTCORE_COMPACT_ABORTED`,
+the code that means "nothing was replaced", in each of these cases:
+
+- the summary request failed: an HTTP error, a dropped stream, or an answer
+  with no text;
+- the model declined to write it (stop reason `refusal` or
+  `content_filtered`) or stopped it abnormally;
+- the durable budget refused the request, its result or the replacement;
+- the Host cancelled it with `abort_compact`.
+
+Only the cancel leaves the diagnostic empty. In every other case
+`session_compact` writes a diagnostic even though it returns
+`METASK_AGENTCORE_STATUS_OK`: it names the cause and ends with "the
+Conversation is unchanged". An HTTP failure gives the status and the
+provider's message, masked as `model_error.message` is; a refusal gives the
+stop reason. It never carries Conversation text or a credential. A Host
+releases the diagnostic whatever the status, as with every call. The rest of
+`CompactResultV1` is filled in as usual: `after_context_tokens` equals
+`before_context_tokens`, and the usage fields report what the failed summary
+request consumed (the durable budget is charged for it as for any request).
+The Session stays usable: the next Run, compact or mutation proceeds as
+usual, and the Host may retry the compact. Internal failures keep their error
+statuses.
 
 ### Automatic compaction inside a Run
 
@@ -1542,7 +1569,12 @@ of a tool batch. Three pressures start it:
 
 `summary_fallback` and `tool_result_pressure` replace the cause when the
 summary request failed (the kernel's degraded replacement, which keeps the
-user's own requests) or oversized tool results had to be cut as well. A summary
+user's own requests) or oversized tool results had to be cut as well. A
+degraded replacement also sends one `notification` event saying the older
+messages were dropped from the model's context without a summary, why
+(the request failed, or the model declined to write it), and that their full
+text is still in the session transcript: the Conversation keeps every
+message, and only the compact boundary moves. A summary
 the provider cut at its output token limit is kept, with a note saying so. The cause
 set is open; a Host must accept one it does not know. While a compaction runs,
 `run_state.phase` is `compacting`.
@@ -4799,10 +4831,11 @@ thresholds that do not rise is `invalid_run_policy` with the field in
 the next turn. The cost budget holds for every Run, a Skill invocation that
 runs in its own context included; the gates hold for text Runs, as the CLI
 arms them only for a prompt. `background_job_notifications` (off by default)
-makes a Run, as the CLI's does, wait at its end for the background shell
-commands it started and tell the model when each ends, so a Run that starts
-one may last until it finishes; off, the Run ends as soon as the model does
-and the jobs keep running. The call is a mutation: BUSY while a Run,
+makes a Run, as the CLI's does, wait at its end for every background shell
+command this Session started whose end has not yet been reported, those
+started before the switch was turned on included, and tell the model when
+each ends, so a Run may last until they finish; off, the Run ends as soon as
+the model does and the jobs keep running. The call is a mutation: BUSY while a Run,
 compact, checkpoint or other mutation is in progress.
 
 `project_instructions` (off by default) puts the workspace's project
@@ -5311,7 +5344,12 @@ with `decision` `reject` records the decision and starts nothing (`outcome`
 `rejected`); with `approve` it starts the run on the proposal, or on `text`
 when the user edited it, and returns `outcome` `started`. A `run_id` that is
 not the pending proposal's is `run_id_mismatch`, no pending proposal
-`no_proposal`, `start` before `interview` `not_interviewed`.
+`no_proposal`, `start` before `interview` `not_interviewed`. Teamwork seats
+run outside the project rule gate, so on a Session whose `project_rules` is
+enforced, `prepare`, `interview` and `start` return `INVALID_STATE` while the
+project has active rules (the message names
+`ProjectRulesUnsupportedForTeamwork` and the rules directory) or while the
+rules lookup cannot check a location (the message names that path).
 
 With the `teamwork` preview and `CALLBACK_FLAG_EXTENDED_EVENTS`, a Session
 publishes two additional single-key JSON observations through `on_event`.

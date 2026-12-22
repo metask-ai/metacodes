@@ -297,10 +297,25 @@ object in `<state root>/config.json`:
   stops the loop with the reason and leaves the goal active. Headless (`-p`)
   refuses a Run before any request when the project has active rules and its
   session directory cannot be opened, since the rule checks could not be
-  recorded. Two gaps remain for now: in the interactive interface a
-  `context: fork` Skill the user invokes directly is refused
-  (`ProjectRulesUnsupportedForIsolatedRun`) even when the project has no
-  active rules, and Teamwork (preview) seats run outside the project rules.
+  recorded. A `context: fork` Skill the user invokes directly runs its own
+  loop outside the gate, so it is checked first: with no active project
+  rules it runs; with active rules it is refused
+  (`ProjectRulesUnsupportedForIsolatedRun`) and the refusal names the rules
+  directory; a location the lookup cannot check refuses it with
+  `ProjectRulesLookupUnavailable` and that path. Teamwork (preview) seats
+  also run outside the gate, so on a Session that enforces project rules
+  Teamwork refuses to prepare, interview or start while the project has
+  active rules (`ProjectRulesUnsupportedForTeamwork`, naming the rules
+  directory) or while the lookup cannot check a location (the path is in
+  the refusal); this covers `/teamwork` in the interactive interface.
+  `metacodes teamwork run`, `resume` and `mcp` check the same locations for
+  the working directory (the state root, the repository root, the working
+  directory, the legacy root, and, as there is no session directory, the
+  location beside a session derived from the sessions root and the working
+  directory's canonical and legacy hashes; a sessions root that does not
+  exist holds no rules) and exit 1 with the same messages
+  before any model request; `metacodes teamwork status` keeps working, so a
+  run that is already going can still be inspected.
 - Headless (`-p`) writes progress and failure hints as single lines to stderr
   only, keeping stdout and `--json` clean. The full-screen TUI shows a transient
   single-line `Preparing the Lean component…` indicator only while a Run is

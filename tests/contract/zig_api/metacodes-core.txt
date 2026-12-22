@@ -822,6 +822,7 @@ metacodes-core.agent_session.CompactCommitGuard.allowFn: *const fn ( ctx: *anyop
 metacodes-core.agent_session.CompactOptions: struct
 metacodes-core.agent_session.CompactOptions.keep_recent: usize = 10
 metacodes-core.agent_session.CompactOptions.commit_guard: ?CompactCommitGuard = null
+metacodes-core.agent_session.CompactOptions.on_summary_failure: compact_kernel.SummaryFailurePolicy = .degrade
 metacodes-core.agent_session.IsolatedRunExecutor: struct
 metacodes-core.agent_session.IsolatedRunExecutor.ctx: *anyopaque
 metacodes-core.agent_session.IsolatedRunExecutor.executeFn: *const fn ( ctx: *anyopaque, allocator: std.mem.Allocator, identity: RunIdentity, backend: *const ui_backend.UiBackend, abort: *const AbortSignal, evidence: RunExecutionEvidence, out_final_text: *std.ArrayList(u8), ) anyerror!agent_loop.RunResult
@@ -1116,6 +1117,7 @@ metacodes-core.agent_session.AgentSession.submitInput: fn submitInput(self: *Age
 metacodes-core.agent_session.AgentSession.lastAdmittedRunId: fn lastAdmittedRunId(self: *AgentSession) u64
 metacodes-core.agent_session.AgentSession.runInputReconciliation: fn runInputReconciliation(self: *AgentSession, run_id: u64) ?run_input.Reconciliation
 metacodes-core.agent_session.AgentSession.admitRun: fn admitRun( self: *AgentSession, run_id: u64, sink: EventSink, ) LifecycleError!AdmittedRun
+metacodes-core.agent_session.AgentSession.activeProjectRules: fn activeProjectRules(self: *const AgentSession, allocator: std.mem.Allocator) !project_rule_activation.RulesLookupResult
 metacodes-core.agent_session.AgentSession.abort: fn abort(self: *AgentSession, run_id: u64, reason: AbortReason) LifecycleError!void
 metacodes-core.agent_session.AgentSession.emitLifecycleEvent: fn emitLifecycleEvent(self: *AgentSession, event: CoreEvent) void
 metacodes-core.agent_session.AgentSession.noteCallbackFailure: fn noteCallbackFailure(self: *AgentSession) void
@@ -1329,6 +1331,20 @@ metacodes-core.compact_summary.summarize: fn summarize( allocator: std.mem.Alloc
 metacodes-core.compact_summary.summarizeWithModel: fn summarizeWithModel( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, ) ?[]u8
 metacodes-core.compact_summary.summarizeAbortable: fn summarizeAbortable( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, abort: *const AbortSignal, usage_out: *UsageDelta, ) error{Aborted}!?[]u8
 metacodes-core.compact_summary.summarizeAbortableWithGate: fn summarizeAbortableWithGate( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, abort: *const AbortSignal, usage_out: *UsageDelta, gate: ?@import("request_gate.zig").Gate, ) error{ Aborted, RequestBudgetDenied }!?[]u8
+metacodes-core.compact_summary.RequestFailure: union(enum)
+metacodes-core.compact_summary.RequestFailure.err: anyerror
+metacodes-core.compact_summary.RequestFailure.stopped: StopReason
+metacodes-core.compact_summary.RequestFailure.empty
+metacodes-core.compact_summary.SummaryFailure: union(enum)
+metacodes-core.compact_summary.SummaryFailure.request_failed: RequestFailure
+metacodes-core.compact_summary.SummaryFailure.declined: StopReason
+metacodes-core.compact_summary.SummaryFailure.cancelled
+metacodes-core.compact_summary.SummaryFailure.budget
+metacodes-core.compact_summary.SummaryFailure.format: fn format(self: SummaryFailure, w: *std.Io.Writer) std.Io.Writer.Error!void
+metacodes-core.compact_summary.SummaryAttempt: union(enum)
+metacodes-core.compact_summary.SummaryAttempt.summary: []u8
+metacodes-core.compact_summary.SummaryAttempt.failed: SummaryFailure
+metacodes-core.compact_summary.attemptSummary: fn attemptSummary( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, abort: *const AbortSignal, usage_out: *UsageDelta, gate: ?@import("request_gate.zig").Gate, ) SummaryAttempt
 metacodes-core.compact_summary.isCompactedHistory: fn isCompactedHistory(allocator: std.mem.Allocator, text: []const u8) bool
 metacodes-core.compact_summary.applySummaryPrefix: fn applySummaryPrefix(allocator: std.mem.Allocator, summary_suffix: []const u8) ![]u8
 metacodes-core.compact_summary.buildTaskAnchor: fn buildTaskAnchor(allocator: std.mem.Allocator, tasks: *task_store.TaskStore) ?[]u8
@@ -1344,6 +1360,11 @@ metacodes-core.compact_kernel.Outcome.degraded
 metacodes-core.compact_kernel.Outcome.aborted
 metacodes-core.compact_kernel.Outcome.budget
 metacodes-core.compact_kernel.Outcome.refused
+metacodes-core.compact_kernel.Outcome.summary_failed
+metacodes-core.compact_kernel.SummaryFailurePolicy: enum
+metacodes-core.compact_kernel.SummaryFailurePolicy.degrade
+metacodes-core.compact_kernel.SummaryFailurePolicy.keep_history
+metacodes-core.compact_kernel.SummaryFailure = metacodes-core.compact_summary.SummaryFailure
 metacodes-core.compact_kernel.SummaryRequestOutcome: enum
 metacodes-core.compact_kernel.SummaryRequestOutcome.success
 metacodes-core.compact_kernel.SummaryRequestOutcome.degraded
@@ -1361,6 +1382,7 @@ metacodes-core.compact_kernel.Report.usage: UsageDelta
 metacodes-core.compact_kernel.Report.emergency_reduced: bool = false
 metacodes-core.compact_kernel.Report.summary_overhead_tokens: usize = 0
 metacodes-core.compact_kernel.Report.summary_request: ?SummaryRequest = null
+metacodes-core.compact_kernel.Report.summary_failure: ?SummaryFailure = null
 metacodes-core.compact_kernel.Estimator: struct
 metacodes-core.compact_kernel.Estimator.ctx: *anyopaque
 metacodes-core.compact_kernel.Estimator.estimate_fn: *const fn (ctx: *anyopaque, conversation: *const Conversation) usize
@@ -1384,6 +1406,7 @@ metacodes-core.compact_kernel.Options.request_gate: ?request_gate.Gate = null
 metacodes-core.compact_kernel.Options.target_tokens: ?usize = null
 metacodes-core.compact_kernel.Options.committer: ?Committer = null
 metacodes-core.compact_kernel.Options.preserve_user_prompts_tokens: usize = 0
+metacodes-core.compact_kernel.Options.on_summary_failure: SummaryFailurePolicy = .degrade
 metacodes-core.compact_kernel.Error: const = error{ OutOfMemory, ConcurrentMutation, }
 metacodes-core.compact_kernel.run: fn run( allocator: std.mem.Allocator, conversation: *Conversation, provider: provider_mod.Provider, abort: *const AbortSignal, options: Options, ) Error!Report
 metacodes-core.compaction_control: file
@@ -4076,6 +4099,8 @@ metacodes-core.project_rule_activation.shadowed_rules_format: const = "note: enf
 metacodes-core.project_rule_activation.shadowed_unavailable_format: const = "note: enforcing the project rules at {s}; {s} could not be checked for other active project rules"
 metacodes-core.project_rule_activation.shadowNotice: fn shadowNotice(allocator: std.mem.Allocator, rules: ActiveRules) !?[]u8
 metacodes-core.project_rule_activation.lookup_unavailable_format: const = "error: ProjectRulesLookupUnavailable: cannot check {s} for active project rules"
+metacodes-core.project_rule_activation.isolated_run_refused_format: const = "error: ProjectRulesUnsupportedForIsolatedRun: the project rules at {s} are active, and a fork Skill runs outside their gate"
+metacodes-core.project_rule_activation.teamwork_refused_format: const = "error: ProjectRulesUnsupportedForTeamwork: the project rules at {s} are active, and Teamwork seats run outside their gate"
 metacodes-core.project_rule_activation.prefetchActiveRules: fn prefetchActiveRules( prefetcher: *lean_trigger.Prefetcher, allocator: std.mem.Allocator, lookup: RulesLookup, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) bool
 metacodes-core.project_rule_activation.ensureActiveRulesLean: fn ensureActiveRulesLean( allocator: std.mem.Allocator, io: std.Io, lookup: RulesLookup, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) (error{ ProjectRulesStateRootUnavailable, ProjectRulesLookupUnavailable, InvalidSessionDirectory } || lean_trigger.Error)!lean_trigger.EnsureResult
 metacodes-core.project_rule_activation.anyActiveRules: fn anyActiveRules(io: std.Io, allocator: std.mem.Allocator, state_root: []const u8, sessions_root: ?[]const u8, legacy_root: ?[]const u8) error{OutOfMemory}!bool
@@ -4085,6 +4110,7 @@ metacodes-core.project_rule_activation.RulesLookup.state_root: ?[]const u8
 metacodes-core.project_rule_activation.RulesLookup.project_root: []const u8
 metacodes-core.project_rule_activation.RulesLookup.cwd: []const u8
 metacodes-core.project_rule_activation.RulesLookup.legacy_root: ?[]const u8
+metacodes-core.project_rule_activation.RulesLookup.sessions_root: ?[]const u8 = null
 metacodes-core.project_rule_activation.HashStyle: enum
 metacodes-core.project_rule_activation.HashStyle.host
 metacodes-core.project_rule_activation.HashStyle.posix

@@ -695,6 +695,7 @@ fn refresh_triggers_update_cached_context() {
         messages: 12,
         window_tokens: 200_000,
         threshold: 100_000,
+        reason: String::new(),
     });
     send(&mut d, "/compact");
     assert_eq!(d.state.context_tokens, 16_000);

@@ -958,6 +958,45 @@ fn panic_restores_terminal() {
     }
 }
 
+#[test]
+fn a_panic_caught_in_a_kernel_callback_ends_the_session_cleanly() {
+    let message = metacodes_tui::kernel::fake::CALLBACK_PANIC;
+    let (spec, dir) = Spawn::demo("user 回调之前\ncallback-panic\n", 80, 24);
+    let mut s = Session::start(spec, dir);
+    s.wait_step(0);
+    s.advance(1, 1);
+    assert!(s.screen().alternate_screen());
+    s.send(&[F12, CTRL_C].concat());
+    let (code, signal) = s.wait_end();
+    assert_eq!(signal, None, "ended by a signal\n{}", s.dump());
+    assert_ne!(code, 0);
+    assert!(
+        !s.screen().alternate_screen(),
+        "still on the alternate screen"
+    );
+    assert!(!s.screen().hide_cursor(), "cursor left hidden");
+    assert!(!s.screen().bracketed_paste(), "bracketed paste left on");
+    assert_eq!(s.count(b"\x1b[?1049l"), 1, "{}", s.dump());
+    let restore = find(&s.raw, b"\x1b[?1049l").expect("left alt screen");
+    let echoed = s.raw[restore..]
+        .windows("回调之前".len())
+        .position(|w| w == "回调之前".as_bytes())
+        .map(|at| at + restore)
+        .expect("the conversation is written to the main screen");
+    let printed = find(&s.raw[restore..], message.as_bytes())
+        .map(|at| at + restore)
+        .expect("panic message after the terminal was restored");
+    assert!(
+        echoed < printed,
+        "the conversation comes before the panic message"
+    );
+    #[cfg(unix)]
+    if let Some(lflag) = s.termios_lflag() {
+        let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
+        assert_eq!(lflag & mask, mask, "raw mode not undone after the panic");
+    }
+}
+
 #[cfg(unix)]
 fn banner_rows(s: &Session) -> (String, String) {
     let lines = s.lines();

@@ -822,6 +822,36 @@ test "EditTool after read succeeds" {
     try std.testing.expect(std.mem.indexOf(u8, result, "\"success\":true") != null);
 }
 
+test "EditTool after a ranged read of a file of 10 MB or more succeeds" {
+    const a = std.testing.allocator;
+    var pbuf: [256]u8 = undefined;
+    const path = tt.path(&pbuf, "edit-after-ranged-read-test.txt");
+    defer pfs.unlinkPath(path.ptr) catch {};
+
+    const read = @import("read.zig");
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    try std.testing.expect(fd >= 0);
+    try std.testing.expect(pfs.writeAll(fd, "first line to change\n"));
+    const filler = "x" ** 65536;
+    var written: u64 = 0;
+    while (written < read.STREAM_PATH_MIN_SIZE) : (written += filler.len) try std.testing.expect(pfs.writeAll(fd, filler));
+    try std.testing.expect(pfs.writeAll(fd, "\n"));
+    _ = pfs.close(fd);
+
+    var rs = @import("../core/read_state.zig").ReadState.init(a);
+    defer rs.deinit();
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+    var rb: [320]u8 = undefined;
+    const rout = try read.execute(&ctx, try std.fmt.bufPrint(&rb, "{{\"file_path\":\"{s}\",\"offset\":1,\"limit\":1}}", .{path}));
+    defer a.free(rout);
+    try std.testing.expect(std.mem.indexOf(u8, rout, "first line to change") != null);
+
+    var abuf: [320]u8 = undefined;
+    const result = try execute(&ctx, try std.fmt.bufPrint(&abuf, "{{\"file_path\":\"{s}\",\"old_string\":\"first line to change\",\"new_string\":\"first line changed\"}}", .{path}));
+    defer a.free(result);
+    try std.testing.expect(std.mem.indexOf(u8, result, "\"success\":true") != null);
+}
+
 test "findSmartQuote matches straight needle against curly haystack" {
     // haystack 含弯双引号 “hi” ；needle 用直引号 "hi"
     const haystack = "say \xE2\x80\x9Chi\xE2\x80\x9D now";

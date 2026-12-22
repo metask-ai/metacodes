@@ -6261,6 +6261,29 @@ const AutoCompactOutcome = enum {
 /// The stop a compaction outcome imposes on the Run, or null when the Run
 /// continues. One mapping for every boundary, so a new outcome cannot be
 /// silently treated as "continue".
+fn emitSummaryFallbackNotice(
+    allocator: std.mem.Allocator,
+    backend: *const UiBackend,
+    sess: @import("metacodes-kernel").session_id.SessionId,
+    failure: ?compact_kernel.SummaryFailure,
+) void {
+    const fallback = "Older messages were dropped from the model's context without a summary. Their full text is still in the session transcript.";
+    const reason = failure orelse {
+        backend.emitEvent(sess, .{ .notification = .{ .message = fallback } });
+        return;
+    };
+    const notice = std.fmt.allocPrint(
+        allocator,
+        "Older messages were dropped from the model's context without a summary ({f}). Their full text is still in the session transcript.",
+        .{reason},
+    ) catch {
+        backend.emitEvent(sess, .{ .notification = .{ .message = fallback } });
+        return;
+    };
+    defer allocator.free(notice);
+    backend.emitEvent(sess, .{ .notification = .{ .message = notice } });
+}
+
 fn compactStopReason(outcome: AutoCompactOutcome, abort: ?*const AbortSignal) ?StopReason {
     return switch (outcome) {
         .not_needed, .compacted, .skipped_no_savings => null,
@@ -6955,7 +6978,7 @@ fn runAutoCompactControlled(
         // PostCompact hook below has extended the summary.
         defer if (control) |c| c.settle(trigger, switch (report.outcome) {
             .compacted, .degraded => .{ .committed = conversation },
-            .no_change, .aborted, .budget, .refused => .not_committed,
+            .no_change, .aborted, .budget, .refused, .summary_failed => .not_committed,
         });
         // Persist metered usage before the diagnostic event. If the process is
         // hard-killed between the two complete NDJSON records, budget evidence
@@ -6987,6 +7010,10 @@ fn runAutoCompactControlled(
             .refused => {
                 compact_lifecycle_outcome = "refused";
                 return .refused;
+            },
+            .summary_failed => {
+                compact_lifecycle_outcome = "summary_failed";
+                return .api_error;
             },
             .no_change => {
                 if (compact_with == null and report.summary_request != null) {
@@ -7031,6 +7058,7 @@ fn runAutoCompactControlled(
                     .after_tokens = @intCast(report.after_tokens),
                     .cause = cause,
                 } });
+                if (report.outcome == .degraded) emitSummaryFallbackNotice(allocator, backend, sess, report.summary_failure);
                 outcome = .compacted;
                 request_tokens_before = report.after_tokens;
                 pressure = pressureFor(provider, model_override, configured_threshold, request_tokens_before);

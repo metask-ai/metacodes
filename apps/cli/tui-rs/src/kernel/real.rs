@@ -1,8 +1,6 @@
 use std::ffi::c_void;
 use std::io::Write;
 use std::mem::size_of;
-use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
@@ -694,7 +692,7 @@ unsafe extern "C" fn on_event(
     run: *const raw::metask_agentcore_run_context_v1,
     json: raw::metask_agentcore_bytes_view_v1,
 ) -> u32 {
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    let result = crate::term::catch_quietly(|| {
         let bridge = unsafe { &*(ctx as *const Bridge) };
         bridge.note_run(run);
         let Ok(bytes) = (unsafe { sys::borrowed_bytes(json) }) else {
@@ -709,7 +707,7 @@ unsafe extern "C" fn on_event(
             }
             (bridge.sink)(KernelMsg::Event(event));
         }
-    }));
+    });
     match result {
         Ok(()) => raw::METASK_AGENTCORE_EVENT_CONTINUE,
         Err(_) => raw::METASK_AGENTCORE_EVENT_FATAL,
@@ -722,7 +720,7 @@ unsafe extern "C" fn on_ui_request(
     json: raw::metask_agentcore_bytes_view_v1,
     out: *mut raw::metask_agentcore_owned_bytes_v1,
 ) -> u32 {
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    let result = crate::term::catch_quietly(|| {
         let bridge = unsafe { &*(ctx as *const Bridge) };
         bridge.note_run(run);
         let Ok(bytes) = (unsafe { sys::borrowed_bytes(json) }) else {
@@ -761,7 +759,7 @@ unsafe extern "C" fn on_ui_request(
             }
             None => raw::METASK_AGENTCORE_UI_UNAVAILABLE,
         }
-    }));
+    });
     result.unwrap_or(raw::METASK_AGENTCORE_UI_FATAL)
 }
 
@@ -772,9 +770,9 @@ unsafe extern "C" fn release_response(
     if bytes.is_null() {
         return;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+    let _ = crate::term::catch_quietly(|| unsafe {
         let _ = sys::release_host_bytes(&mut *bytes);
-    }));
+    });
 }
 
 fn view(text: &str) -> raw::metask_agentcore_bytes_view_v1 {
@@ -832,6 +830,7 @@ struct Compaction {
 fn compact_report(
     result: &raw::metask_agentcore_compact_result_v1,
     messages: u64,
+    reason: String,
 ) -> super::CompactReport {
     use super::CompactOutcome;
     super::CompactReport {
@@ -846,6 +845,7 @@ fn compact_report(
         messages,
         window_tokens: result.window_tokens,
         threshold: result.manual_compact_threshold,
+        reason,
     }
 }
 
@@ -3977,7 +3977,7 @@ impl RealKernel {
                 let status =
                     unsafe { call(session.0, compact_id, &mut result, error.as_mut_ptr()) };
                 let outcome = check(status, &error)
-                    .map(|()| compact_report(&result, messages))
+                    .map(|()| compact_report(&result, messages, buffer_text(&error)))
                     .map_err(|err| err.to_string());
                 let succeeded = outcome.is_ok();
                 running.store(false, Ordering::SeqCst);

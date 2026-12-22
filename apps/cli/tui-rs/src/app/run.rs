@@ -5,6 +5,7 @@ use std::io::IsTerminal;
 use std::io::Stdout;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -39,6 +40,7 @@ const HANGUP: i32 = libc::SIGHUP;
 const HANGUP: i32 = 1;
 const FRAME_WINDOW: Duration = Duration::from_millis(16);
 const SPINNER_TICK: Duration = Duration::from_millis(100);
+const CALLBACK_PANICKED: &str = "a kernel callback panicked; the session ended";
 pub const TEST_MARKS_ENV: &str = "METACODES_TUI_TEST_MARKS";
 
 pub struct RunOptions {
@@ -236,11 +238,13 @@ where
         let _ = ending.send(Incoming::Ending);
     });
     spawn_input_thread(tx.clone(), held);
-    if let Some(interval) = options.auto_interval {
-        spawn_ticker(tx, interval);
-    } else {
-        drop(tx);
-    }
+    let _ticker = match options.auto_interval {
+        Some(interval) => Some(spawn_ticker(tx, interval)),
+        None => {
+            drop(tx);
+            None
+        }
+    };
 
     let home = crate::kernel::home_dir();
     let mut titles = Titles {
@@ -259,7 +263,7 @@ where
     let mut tick_at: Option<Instant> = None;
     let mut queued: VecDeque<Incoming> = VecDeque::new();
     let looped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
-        while !pending.quit && crate::term::ended_by().is_none() {
+        while !pending.quit && crate::term::ended_by().is_none() && !crate::term::caught_panic() {
             let now = Instant::now();
             let mut timeout = Duration::from_millis(500);
             if pending.dirty {
@@ -393,6 +397,10 @@ where
                 dim,
             )
         );
+    }
+    if crate::term::caught_panic() {
+        crate::term::print_deferred_panic();
+        return Err(io::Error::other(CALLBACK_PANICKED));
     }
     Ok(())
 }
@@ -1632,22 +1640,77 @@ fn take_waiting(rx: &mpsc::Receiver<Incoming>, queued: &mut VecDeque<Incoming>) 
     }
 }
 
-fn spawn_ticker(tx: mpsc::Sender<Incoming>, interval: Duration) -> thread::JoinHandle<()> {
-    let due = Arc::new(AtomicUsize::new(0));
+#[derive(Debug, PartialEq, Eq)]
+enum Beat {
+    Send,
+    Count,
+    Stop,
+}
+
+struct Ticker {
+    stopped: Arc<AtomicBool>,
+}
+
+struct Beats {
+    due: Arc<AtomicUsize>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Ticker {
+    fn new() -> (Ticker, Beats) {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let beats = Beats {
+            due: Arc::new(AtomicUsize::new(0)),
+            stopped: Arc::clone(&stopped),
+        };
+        (Ticker { stopped }, beats)
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+impl Beats {
+    fn count_beat(&self) -> bool {
+        self.due.fetch_add(1, Ordering::AcqRel) > 0
+    }
+
+    fn decide(&self, already_out: bool) -> Beat {
+        if self.stopped.load(Ordering::Acquire) {
+            Beat::Stop
+        } else if already_out {
+            Beat::Count
+        } else {
+            Beat::Send
+        }
+    }
+
+    fn advance(&self) -> Incoming {
+        Incoming::Advance(Arc::clone(&self.due))
+    }
+}
+
+fn spawn_ticker(tx: mpsc::Sender<Incoming>, interval: Duration) -> Ticker {
+    let (ticker, beats) = Ticker::new();
     thread::spawn(move || {
         loop {
             thread::sleep(interval);
-            if due.fetch_add(1, Ordering::AcqRel) > 0 {
-                if Arc::strong_count(&due) == 1 {
-                    return;
+            let already_out = beats.count_beat();
+            match beats.decide(already_out) {
+                Beat::Stop => return,
+                Beat::Count => {}
+                Beat::Send => {
+                    if tx.send(beats.advance()).is_err() {
+                        return;
+                    }
                 }
-                continue;
-            }
-            if tx.send(Incoming::Advance(Arc::clone(&due))).is_err() {
-                return;
             }
         }
-    })
+    });
+    ticker
 }
 
 fn advance_due<K: Kernel + ?Sized>(kernel: &mut K, due: &AtomicUsize) {
@@ -1943,7 +2006,9 @@ mod ticker_tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use super::Beat;
     use super::Incoming;
+    use super::Ticker;
     use super::advance_due;
     use super::spawn_ticker;
     use super::take_waiting;
@@ -2008,18 +2073,55 @@ mod ticker_tests {
     }
 
     #[test]
-    fn the_ticker_ends_once_its_waiting_advance_is_dropped_unread() {
+    fn a_beat_whose_advance_is_handled_between_count_and_decision_keeps_ticking() {
+        let (tx, _rx) = mpsc::channel::<Incoming>();
+        let sink: KernelSink = Arc::new(move |msg| {
+            let _ = tx.send(Incoming::Kernel(msg));
+        });
+        let script = Script::parse("think one\nthink two\nthink three\n").unwrap();
+        let mut kernel = FakeKernel::new(script, Pace::Manual, sink);
+        let (_ticker, beats) = Ticker::new();
+
+        let already_out = beats.count_beat();
+        assert_eq!(beats.decide(already_out), Beat::Send);
+        let Incoming::Advance(sent) = beats.advance() else {
+            unreachable!()
+        };
+
+        let already_out = beats.count_beat();
+        advance_due(&mut kernel, &sent);
+        drop(sent);
+        assert_eq!(beats.decide(already_out), Beat::Count);
+        assert_eq!(kernel.debug_steps(), 2);
+
+        let already_out = beats.count_beat();
+        assert_eq!(beats.decide(already_out), Beat::Send);
+    }
+
+    #[test]
+    fn a_beat_after_the_handle_is_dropped_stops_the_ticker() {
+        let (ticker, beats) = Ticker::new();
+        drop(ticker);
+        let already_out = beats.count_beat();
+        assert_eq!(beats.decide(already_out), Beat::Stop);
+    }
+
+    #[test]
+    fn the_ticker_thread_ends_once_its_handle_is_dropped() {
         let (tx, rx) = mpsc::channel();
         let ticker = spawn_ticker(tx, Duration::from_millis(1));
         let first = rx.recv_timeout(Duration::from_secs(5));
         assert!(matches!(first, Ok(Incoming::Advance(_))));
-        drop(first);
-        drop(rx);
+        drop(ticker);
         let gone = Instant::now() + Duration::from_secs(5);
-        while !ticker.is_finished() && Instant::now() < gone {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(ticker.is_finished());
+        let ended = loop {
+            match rx.recv_timeout(gone.saturating_duration_since(Instant::now())) {
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break true,
+                Err(mpsc::RecvTimeoutError::Timeout) => break false,
+            }
+        };
+        assert!(ended);
     }
 
     #[test]

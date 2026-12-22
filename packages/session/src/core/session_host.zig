@@ -2173,8 +2173,8 @@ pub const HostedSession = struct {
             .update_permission_rules => |rules| if (self.session.updatePermissionRules(rules)) |_| null else |err| err,
             .compact => blk: {
                 self.last_compact_id += 1;
-                _ = self.session.compact(self.last_compact_id, .{}) catch |err| break :blk err;
-                break :blk null;
+                const report = self.session.compact(self.last_compact_id, .{ .on_summary_failure = .keep_history }) catch |err| break :blk err;
+                break :blk if (report.outcome == .summary_failed) error.CompactSummaryFailed else null;
             },
             .cancel_cron_job => |id| blk: {
                 const found = self.session.cancelCronJob(id) catch |err| break :blk err;

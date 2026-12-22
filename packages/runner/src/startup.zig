@@ -1710,6 +1710,7 @@ fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leadin
         platform_term.exitProcess(0);
     }
     const cwd = try @import("metacodes-internal").util.fs.getCwd(arena);
+    refuseTeamworkUnderProjectRules(arena, state_root, cwd);
     options.host_config.preview = leading_preview.overlay(options.host_config.preview);
     if (options.approve) options.host_config.preview = try @import("metacodes-internal").core.file_config.resolvePreview(arena, state_root, options.host_config.preview);
     const prepared = teamwork_command.prepare(arena, options, state_root, cwd) catch |err| {
@@ -1724,6 +1725,28 @@ fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leadin
     if (@import("metacodes-internal").platform.fs.chdir(workspace_z) != 0) return error.WorkingDirectoryUnavailable;
     host_config.* = options.host_config;
     return prepared;
+}
+
+fn refuseTeamworkUnderProjectRules(arena: std.mem.Allocator, state_root: []const u8, cwd: []const u8) void {
+    const rules = @import("metacodes-internal").core.project_rule_activation;
+    var found = rules.lookupActiveRules(arena, .{
+        .session_dir = "",
+        .state_root = if (state_root.len > 0) state_root else null,
+        .project_root = cwd,
+        .cwd = cwd,
+        .legacy_root = @import("metacodes-internal").util.state_root.legacySessionsRoot(),
+        .sessions_root = if (@import("metacodes-internal").util.state_root.resolveSessionsRoot()) |resolved| resolved.path else |_| null,
+    }) catch |err| {
+        std.debug.print("error: teamwork: cannot check the project rules: {s}\n", .{@errorName(err)});
+        platform_term.exitProcess(1);
+    };
+    defer found.deinit(arena);
+    switch (found) {
+        .none => return,
+        .found => |active| std.debug.print(rules.teamwork_refused_format ++ "\n", .{active.directory}),
+        .unavailable => |path| std.debug.print(rules.lookup_unavailable_format ++ "\n", .{path}),
+    }
+    platform_term.exitProcess(1);
 }
 
 pub const selectedProfileIsMetask = configuration.selectedProfileIsMetask;

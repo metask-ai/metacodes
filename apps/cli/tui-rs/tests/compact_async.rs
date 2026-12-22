@@ -148,7 +148,7 @@ fn escape_cancels_compaction_and_keeps_the_transcript() {
         after[before.len()..],
         [(
             CellKind::CommandResult,
-            "Compaction was interrupted; nothing changed.".to_string()
+            "Compaction cancelled; history was not changed.".to_string()
         )]
     );
 }
