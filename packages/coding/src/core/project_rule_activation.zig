@@ -414,7 +414,12 @@ pub fn lookupActiveRulesForStyle(allocator: std.mem.Allocator, lookup: RulesLook
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const plan = try rulesPlan(arena, lookup, style);
+    const repo_root = switch (try probeRepoRoot(arena, lookup, style)) {
+        .unknown => |path| return .{ .unavailable = try allocator.dupe(u8, path) },
+        .found => |root| root,
+        .none => null,
+    };
+    const plan = try planFor(arena, lookup, style, repo_root);
     var first: ?RulesCandidate = null;
     var shadowed: ?[]const u8 = null;
     for (plan.candidates) |candidate| {
@@ -471,17 +476,39 @@ fn identityRootFor(arena: std.mem.Allocator, roots: []const []const u8, hit: Rul
     return if (roots.len > 0) roots[0] else "";
 }
 
+const RepoRootProbe = union(enum) { found: []const u8, none, unknown: []const u8 };
+
+fn probeRepoRoot(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle) !RepoRootProbe {
+    if (style != .host) return .none;
+    const start = if (lookup.cwd.len > 0) lookup.cwd else lookup.project_root;
+    if (start.len == 0) return .none;
+    var dir = start;
+    while (dir.len > 1 and std.fs.path.isSep(dir[dir.len - 1])) dir = dir[0 .. dir.len - 1];
+    while (true) {
+        const git = try std.fmt.allocPrintSentinel(arena, "{s}{s}.git", .{ dir, if (std.fs.path.isSep(dir[dir.len - 1])) "" else "/" }, 0);
+        switch (@import("platform").fs.presence(git.ptr)) {
+            .present => return .{ .found = dir },
+            .unknown => return .{ .unknown = git },
+            .absent => {},
+        }
+        const parent = std.fs.path.dirname(dir) orelse return .none;
+        if (parent.len >= dir.len) return .none;
+        dir = parent;
+    }
+}
+
 pub fn rulesPlan(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle) !RulesPlan {
+    return switch (try probeRepoRoot(arena, lookup, style)) {
+        .unknown => error.ProjectRulesLookupUnavailable,
+        .found => |root| planFor(arena, lookup, style, root),
+        .none => planFor(arena, lookup, style, null),
+    };
+}
+
+fn planFor(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle, repo_root: ?[]const u8) !RulesPlan {
     const session_parent = std.fs.path.dirname(lookup.session_dir) orelse return error.InvalidSessionDirectory;
     var roots: std.ArrayList([]const u8) = .empty;
-    if (style == .host) {
-        const start = if (lookup.cwd.len > 0) lookup.cwd else lookup.project_root;
-        if (start.len > 0) {
-            if (@import("metacodes-base").util.path.findRepoRoot(arena, start)) |repo_root| {
-                try appendUniqueRoot(arena, &roots, repo_root);
-            } else |_| {}
-        }
-    }
+    if (repo_root) |root| try appendUniqueRoot(arena, &roots, root);
     try appendUniqueRoot(arena, &roots, lookup.project_root);
     try appendUniqueRoot(arena, &roots, lookup.cwd);
 

@@ -237,7 +237,11 @@ object in `<state root>/config.json`:
   another project is refused); a later location with a different pointer is
   named in a one-line note and not enforced. A location that cannot be
   checked (permission or IO error) refuses the Run with
-  `ProjectRulesLookupUnavailable` and its path. When
+  `ProjectRulesLookupUnavailable` and its path; so does a parent of the
+  working directory whose `.git` cannot be checked while looking for the
+  repository root. `-p` writes the note and the path to stderr; the
+  interactive interface, `serve` and AgentCore hosts get the note as a
+  `notification` event and the path in the refused Run's error. When
   `require_state_root` is set and `state_root` is unavailable, lookup fails
   closed with `ProjectRulesStateRootUnavailable` and performs zero network
   requests. Headless (`-p`), enforced `agent_session` Runs, `FormalAuditTask`

@@ -9,3 +9,9 @@
 - `-p` refuses a Run before any request when the project has active rules and
   the session directory cannot be opened, instead of running without the rule
   checks.
+- The interactive interface, `serve` and AgentCore hosts now show the note
+  naming active project rules that are not enforced, and the path a refused
+  rules lookup could not check; before, only `-p` showed them.
+- A rules lookup that cannot tell whether a parent of the working directory
+  is the git repository root now refuses the Run with that path, instead of
+  skipping the rules activated for the repository root.
