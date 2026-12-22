@@ -932,7 +932,11 @@ const OpenAIStream = struct {
     /// chat chunk 的内容侧:finish_reason、refusal、content、reasoning(方言)、tool_calls 增量。
     /// 返回至多一个内容事件(text/thinking),或 null(无可 emit 内容 / 增量累积中)。
     fn parseChatDelta(self: *OpenAIStream, data: []const u8) !?StreamEvent {
-        if (chatFirstChoiceDelta(data)) |delta_obj| {
+        const has_choices = util_json.topLevelField(data, "choices") != null;
+        const delta_scope: ?[]const u8 = chatFirstChoiceDelta(data) orelse
+            if (!has_choices) (util_json.topLevelObjectField(data, "delta") orelse data) else null;
+
+        if (delta_scope) |delta_obj| {
             if (util_json.topLevelStringField(delta_obj, "refusal")) |raw_refusal| {
                 const unescaped = try util_json.unescapeString(raw_refusal, self.allocator);
                 defer self.allocator.free(unescaped);
@@ -941,9 +945,54 @@ const OpenAIStream = struct {
                     try self.refusal_buf.appendSlice(self.allocator, unescaped);
                 }
             }
+
+            // delta.reasoning_content → thinking(DeepSeek/Kimi/Qwen/GLM-5/OpenRouter)。
+            // 先于 delta.content 入队:过渡 chunk 同时携带思考收尾与首段正文时保持"先思考后正文"的语义顺序,
+            // 且不再提前 return 以免丢弃同 chunk 的 content 或 tool_calls。
+            if (try self.dialect.extractThinkingDelta(delta_obj, self.allocator)) |reasoning| {
+                if (reasoning.len > 0) {
+                    errdefer self.allocator.free(reasoning);
+                    try self.content_q.append(self.allocator, .{ .thinking = reasoning });
+                } else {
+                    self.allocator.free(reasoning);
+                }
+            }
+
+            // list 型 delta.content(Mistral,issue #437) 与 string 型 delta.content(限定在 delta_obj 顶层,
+            // 防止外层网关 citations/metadata 的同名 `"content"` 字段遮蔽或注入噪声)。
+            if (self.content_chunks != .none) {
+                if (deltaContentList(data)) |list| try self.queueContentChunks(list);
+            }
+            try self.queueContent(.text, util_json.topLevelField(delta_obj, "content"));
+
+            // delta.tool_calls 增量(P0.1 并行):按 `index` 分槽累积。与 thinking/content 共存于同一 chunk
+            // 时照常累积进槽,待流尾 finishFlush 统一吐出 tool_use_start。
+            if (findToolCallsArray(delta_obj)) |arr| {
+                self.tc_active = true;
+                var it = ElemIter{ .s = arr };
+                while (it.next()) |elem| {
+                    const idx = util_json.extractIntField(elem, "index"); // OpenAI 恒发 index;缺失→0
+                    const acc = self.accFor(idx) catch continue;
+                    // id:整个 tool_call 只发一次;仅在本槽尚未填时写(防重复拼接)。
+                    if (util_json.topLevelStringField(elem, "id") orelse util_json.extractStringField(elem, "id")) |id| {
+                        if (id.len > 0 and acc.id.items.len == 0) acc.id.appendSlice(self.allocator, id) catch {};
+                    }
+                    const fn_obj = util_json.topLevelObjectField(elem, "function") orelse elem;
+                    if (util_json.topLevelStringField(fn_obj, "name") orelse util_json.extractStringField(fn_obj, "name")) |name| {
+                        acc.name.appendSlice(self.allocator, name) catch {};
+                    }
+                    // arguments 片段按**原始转义字节**拼接,flush 时一次解码(decode-once,见 buildFlush)。
+                    if (util_json.topLevelStringField(fn_obj, "arguments") orelse util_json.extractRawStringField(fn_obj, "arguments")) |args| {
+                        try acc.args.appendSlice(self.allocator, args);
+                    }
+                }
+            }
         }
-        // finish_reason → StopReason(末 chunk)。
-        if (chatFirstChoiceFinishReason(data) orelse util_json.extractStringField(data, "finish_reason")) |fr| {
+
+        // finish_reason → StopReason(放在 tool_calls 累积之后,保证单 chunk tool_calls+finish_reason 时 tc_active 已置位)。
+        const finish_reason = chatFirstChoiceFinishReason(data) orelse
+            if (!has_choices) util_json.extractStringField(data, "finish_reason") else null;
+        if (finish_reason) |fr| {
             // 空串与 null 同义:部分兼容端在中间块里发 `"finish_reason":""`,它不是停止报告。
             if (fr.len > 0 and !std.mem.eql(u8, fr, "null")) {
                 var mapped = mapFinish(fr);
@@ -959,56 +1008,8 @@ const OpenAIStream = struct {
                 }
             }
         }
-        // delta.content → text。OpenAI: {"choices":[{"delta":{"content":"hi"},...}]}
-        // SSE string 片段带一层 JSON 转义(\n/\"/\uXXXX):必须解除后再交对话/UI,
-        // 否则转义序列以字面量进入 assistant 文本(issue #4)。空片段 free 不发事件。
-        // 已知局限(review F3 登记):文本走逐片段解码,`\uXXXX` 代理对若被 chunk 边界
-        // 拆开会变两个 U+FFFD——修复需跨 chunk 解码状态;arguments 有缓冲故已修,文本暂不。
-        // list 型 delta.content(Mistral,issue #437):思考装在 thinking chunk 里,过渡块
-        // 同时带收尾的思考和第一段正文,之后 content 又变回字符串。只有声明了
-        // `content_chunks` 的方言才读;其余方言照旧忽略 list(下方字符串提取对 list 返回 null)。
-        if (self.content_chunks != .none) {
-            if (deltaContentList(data)) |list| try self.queueContentChunks(list);
-        }
-        if (try util_json.extractAndUnescapeStringField(data, "content", self.allocator)) |content| {
-            if (content.len > 0) return StreamEvent{ .text = content };
-            self.allocator.free(content);
-        }
-        // delta.reasoning_content → thinking(DeepSeek/Kimi/Qwen/GLM-5)。
-        // OpenAI 原生不返回此字段(仅 reasoning_tokens 计数);兼容端点把它作为平级字符串返回。
-        // 委托给 dialect(按 model 选解析逻辑;OpenAI 原生 dialect 返 null)。
-        if (try self.dialect.extractThinkingDelta(data, self.allocator)) |reasoning| {
-            if (reasoning.len > 0) {
-                return StreamEvent{ .thinking = reasoning };
-            }
-            self.allocator.free(reasoning);
-        }
-        // delta.tool_calls 增量(P0.1 并行):按 `index` 分槽累积。OpenAI 流式对每个并行 tool_call
-        // 用独立 index;同一 chunk 的 tool_calls array 可含多个元素,元素跨 chunk 续拼 arguments。
-        // 逐元素定位/新建对应 index 的槽,追加 id/name/arguments 片段。done 时全部 flush。
-        if (findToolCallsArray(data)) |arr| {
-            self.tc_active = true;
-            var it = ElemIter{ .s = arr };
-            while (it.next()) |elem| {
-                const idx = util_json.extractIntField(elem, "index"); // OpenAI 恒发 index;缺失→0
-                const acc = self.accFor(idx) catch continue;
-                // id:整个 tool_call 只发一次;仅在本槽尚未填时写(防重复拼接)。
-                if (util_json.extractStringField(elem, "id")) |id| {
-                    if (id.len > 0 and acc.id.items.len == 0) acc.id.appendSlice(self.allocator, id) catch {};
-                }
-                // name = function.name(元素内首个 "name");arguments = function.arguments 片段。
-                if (util_json.extractStringField(elem, "name")) |name| {
-                    acc.name.appendSlice(self.allocator, name) catch {};
-                }
-                // arguments 片段按**原始转义字节**拼接,flush 时一次解码(decode-once,
-                // 见 buildFlush):片段可在 `\uXXXX` 代理对中间断开,逐片段解码会把拆开
-                // 的高/低代理各变成一个 U+FFFD(review F3)。
-                if (util_json.extractRawStringField(elem, "arguments")) |args| {
-                    try acc.args.appendSlice(self.allocator, args);
-                }
-            }
-        }
-        // list 型 content 排进队的第一个事件;其余由 takeQueued 在读下一行之前吐出。
+
+        // 按到达顺序弹出本 chunk 入队的首个事件;其余由 takeQueued 在读下一行之前逐个吐出。
         return self.takeContent();
     }
 
@@ -1071,7 +1072,8 @@ const OpenAIStream = struct {
         // delta 是 JSON string 片段 → 解除一层转义(同 chat content 分支);空片段 free 不发。
         // 已知局限(同 chat content,review F3):逐片段解码,拆开的代理对会变 U+FFFD。
         if (std.mem.eql(u8, ev_type, "response.output_text.delta")) {
-            if (try util_json.extractAndUnescapeStringField(data, "delta", self.allocator)) |text| {
+            if (util_json.topLevelStringField(data, "delta")) |raw_delta| {
+                const text = try util_json.unescapeString(raw_delta, self.allocator);
                 if (text.len > 0) return StreamEvent{ .text = text };
                 self.allocator.free(text);
             }
@@ -3554,6 +3556,28 @@ test "OpenAI Chat and Responses classify content_filter, refusal, and cancelled 
         defer got.deinit(a);
         try std.testing.expectEqual(StopReason.cancelled, got.stop);
     }
+}
+
+test "OpenAIStream preserves reasoning_content, content, and tool_calls in one chunk and ignores outer metadata" {
+    const a = std.testing.allocator;
+    var got = try replaySse(
+        a,
+        "deepseek-reasoner",
+        .chat_completions,
+        "data: {\"citations\":[{\"content\":\"NOISE\",\"finish_reason\":\"stop\"}],\"reasoning_content\":\"OUTER_NOISE\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think-tail\",\"content\":\"Let me read it.\",\"tool_calls\":[{\"index\":0,\"id\":\"call_mixed\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.zig\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+            "data: [DONE]\n\n",
+    );
+    defer got.deinit(a);
+
+    try std.testing.expectEqual(StopReason.tool_use, got.stop);
+    try std.testing.expectEqualStrings("think-tail", got.thinking.items);
+    try std.testing.expectEqualStrings("Let me read it.", got.text.items);
+    try std.testing.expectEqual(@as(usize, 1), got.tools.items.len);
+    try std.testing.expectEqualStrings("call_mixed", got.tools.items[0].id);
+    try std.testing.expectEqualStrings("Read", got.tools.items[0].name);
+    try std.testing.expectEqualStrings("{\"path\":\"a.zig\"}", got.tools.items[0].input);
+    try std.testing.expectEqualSlices(std.meta.Tag(StreamEvent), &.{ .thinking, .text, .tool_use_start }, got.kinds.items);
 }
 
 test "issue #269 Responses: EOF without response.completed/incomplete is StreamIncomplete" {
