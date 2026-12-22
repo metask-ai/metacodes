@@ -901,7 +901,8 @@ glm-5.3-flash:catalog 推出的可用输入 917,504,实测 ≈883K 就拒)。所
 减去请求真正要的输出:服务端校验 输入 + max_tokens ≤ 窗口,所以预留的就是请求发的 max_tokens,
 而它取 `min(catalog 输出上限, 窗口 / 2)`(`Client.resolveMaxTokensFor`;显式 `--max-tokens` 原样发)。
 输出上限和窗口一样大的模型(2026-11-23 Metask 网关的 kimi-k3.1-pro,都是 1,048,576)若全额预留,
-可用输入就是 0,每条消息都在本地被拦下。预留不少于 20K(`OUTPUT_RESERVE_TOKENS`),窗口不到 40K 时这个
+可用输入就是 0,每条消息都在本地被拦下。OpenAI 兼容和 Gemini 客户端的窗口只要不是 Host 声明的(`models.toml` 或默认值),
+水位预留也封顶为窗口一半(`Provider.outputReserveFor`);`maxTokensFor` 仍是真实外发值,请求闸门按它预占。预留不少于 20K(`OUTPUT_RESERVE_TOKENS`),窗口不到 40K 时这个
 下限改取窗口的一半,blocking buffer 也不超过可用输入的一半:窗口 16,384、输出 4,096 的模型可用输入是
 8,192、blocking limit 是 5,192,而不是两个 0(#1295)。自动压缩阈值的 32K 下限
 (`MIN_AUTO_COMPACT_THRESHOLD`)不高于 blocking limit:可用输入不到 35K 时(小窗口,或学到的上限很小),

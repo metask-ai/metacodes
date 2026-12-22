@@ -6815,6 +6815,11 @@ metacodes-core.context_pressure.TOKEN_WARNING_BUFFER_TOKENS: const usize = 20_00
 metacodes-core.context_pressure.BUFFER_REFERENCE_WINDOW_TOKENS: const usize = 200_000
 metacodes-core.context_pressure.scaledBuffer: fn scaledBuffer(base: usize, effective_window: usize) usize
 metacodes-core.context_pressure.requestOutputTokens: fn requestOutputTokens(listed_output_tokens: u32, raw_context_window: u32) u32
+metacodes-core.context_pressure.Window: union(enum)
+metacodes-core.context_pressure.Window.host_declared: u32
+metacodes-core.context_pressure.Window.estimated: u32
+metacodes-core.context_pressure.Window.tokens: fn tokens(self: Window) u32
+metacodes-core.context_pressure.Window.outputReserve: fn outputReserve(self: Window, output_tokens: u32) u32
 metacodes-core.context_pressure.ContextPressure: struct
 metacodes-core.context_pressure.ContextPressure.Level: enum
 metacodes-core.context_pressure.ContextPressure.Level.low
@@ -8398,6 +8403,7 @@ metacodes-core.client.AnthropicProvider.maxTokensFn: *const fn (ctx: *anyopaque)
 metacodes-core.client.AnthropicProvider.maxInputTokensFn: *const fn (ctx: *anyopaque) u32
 metacodes-core.client.AnthropicProvider.maxTokensForFn: ?*const fn (ctx: *anyopaque, model: []const u8) u32 = null
 metacodes-core.client.AnthropicProvider.maxInputTokensForFn: ?*const fn (ctx: *anyopaque, model: []const u8) u32 = null
+metacodes-core.client.AnthropicProvider.outputReserveForFn: ?*const fn (ctx: *anyopaque, model: []const u8) u32 = null
 metacodes-core.client.AnthropicProvider.reasoningEffortFn: *const fn (ctx: *anyopaque) ?types.ReasoningEffort
 metacodes-core.client.AnthropicProvider.setReasoningEffortFn: ?*const fn (ctx: *anyopaque, effort: ?types.ReasoningEffort) void = null
 metacodes-core.client.AnthropicProvider.requestOverridesFn: *const fn (ctx: *anyopaque) request_overrides.RequestOverrides = defaultRequestOverrides
@@ -8425,6 +8431,7 @@ metacodes-core.client.AnthropicProvider.maxTokens: fn maxTokens(self: Provider) 
 metacodes-core.client.AnthropicProvider.maxInputTokens: fn maxInputTokens(self: Provider) u32
 metacodes-core.client.AnthropicProvider.maxInputTokensFor: fn maxInputTokensFor(self: Provider, model_override: ?[]const u8) u32
 metacodes-core.client.AnthropicProvider.maxTokensFor: fn maxTokensFor(self: Provider, model_override: ?[]const u8) u32
+metacodes-core.client.AnthropicProvider.outputReserveFor: fn outputReserveFor(self: Provider, model_override: ?[]const u8) u32
 metacodes-core.client.AnthropicProvider.reasoningEffort: fn reasoningEffort(self: Provider) ?types.ReasoningEffort
 metacodes-core.client.AnthropicProvider.setReasoningEffort: fn setReasoningEffort(self: Provider, effort: ?types.ReasoningEffort) !void
 metacodes-core.client.AnthropicProvider.requestOverrides: fn requestOverrides(self: Provider) request_overrides.RequestOverrides

@@ -30,7 +30,7 @@
 //!     inline_data part,issue #10;图像 **tool_result**(Read 工具)也已做——Gemini 3 系发
 //!     官方 multimodal functionResponse,旧世代发同级 inline_data part,见
 //!     serializeGeminiContent;图像输出/其它媒体仍未做。)
-//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明了 gemini 方言时,`--max-tokens` 和 run policy 的 max_tokens override 作为 `maxOutputTokens` 外发并作本地预算;没声明的路由不接这个覆盖值。Host 声明和 8192 默认只进本地预算,从不外发;context window 取 Host 声明,再按 ModelContext 解析,未命中以 1M 兜底。
+//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明了 gemini 方言时,`--max-tokens` 和 run policy 的 max_tokens override 作为 `maxOutputTokens` 外发原值并作请求预算;没声明的路由不接这个覆盖值。Host 声明和 8192 默认只进本地预算,从不外发;context window 取 Host 声明,再按 ModelContext 解析,未命中以 1M 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
 //!
 //! 取舍登记:keep_alive=false(每请求新连接)——牺牲真后端连接池(省 TLS 握手)换稳定性;
 //! 流式请求被长流独占,池化收益本就小,且当前 per-job client 用法几乎不复用连接。
@@ -55,6 +55,7 @@ const liveness_reader = @import("liveness_reader.zig");
 const capability = @import("capability.zig");
 const cache = @import("cache.zig");
 const request_overrides = @import("request_overrides.zig");
+const context_pressure = @import("../core/context_pressure.zig");
 const dialect_mod = @import("dialect.zig");
 const catalog_mod = @import("catalog.zig");
 const image_capability = @import("image_capability.zig");
@@ -207,6 +208,7 @@ pub const GeminiClient = struct {
             .maxInputTokensFn = &pMaxInputTokens,
             .maxTokensForFn = &pMaxTokensFor,
             .maxInputTokensForFn = &pMaxInputTokensFor,
+            .outputReserveForFn = &pOutputReserveFor,
             .reasoningEffortFn = &pReasoningEffort,
             .requestOverridesFn = &pRequestOverrides,
             .setRequestOverridesFn = &pSetRequestOverrides,
@@ -284,10 +286,16 @@ pub const GeminiClient = struct {
         );
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
+        return cast(ctx).windowFor(model).tokens();
+    }
+    fn windowFor(self: *const GeminiClient, model: []const u8) context_pressure.Window {
+        if (self.host_capabilities.maxInputTokensFor(model)) |declared| return .{ .host_declared = declared };
+        if (self.model_context) |mc| if (mc.windowFor(model)) |w| return .{ .estimated = w };
+        return .{ .estimated = self.context_window };
+    }
+    fn pOutputReserveFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
-        if (self.host_capabilities.maxInputTokensFor(model)) |declared| return declared;
-        if (self.model_context) |mc| if (mc.windowFor(model)) |w| return w;
-        return self.context_window;
+        return self.windowFor(model).outputReserve(self.outputBudgetFor(model).tokens);
     }
     fn pReasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
         return null;

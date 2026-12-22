@@ -20,7 +20,7 @@
 //! **诚实登记——以下未做**:
 //!   - **非流式 pSend**:返回 error.NotImplemented → auto-compact summary 在 OpenAI 路径退化成
 //!     纯丢老消息(compact_summary.summarize catch 兜底,不崩)。
-//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明的厂商有文档字段时(`request_overrides.zig`),`--max-tokens` 和 run policy 的 max_tokens override 既外发也作本地预算;其余路由不接这个覆盖值,否则本地预算与服务端脱节。Host 声明和 4096 默认只进本地预算,从不外发;context window 取 Host 声明,再按 ModelContext 解析,未命中以 128000 兜底。
+//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明的厂商有文档字段时(`request_overrides.zig`),`--max-tokens` 和 run policy 的 max_tokens override 外发原值并作请求预算;其余路由不接这个覆盖值,否则本地预算与服务端脱节。Host 声明和 4096 默认只进本地预算,从不外发;context window 取 Host 声明,再按 ModelContext 解析,未命中以 128000 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
 //!   - **keep_alive=false**(每请求新连接):牺牲连接池(省 TLS 握手)换稳定性;流式池化收益小。
 //!   - thinking/o1-reasoning、prompt cache、completion(非 chat)。
 //!
@@ -56,6 +56,7 @@ const liveness_reader = @import("liveness_reader.zig");
 const capability = @import("capability.zig");
 const cache = @import("cache.zig");
 const request_overrides = @import("request_overrides.zig");
+const context_pressure = @import("../core/context_pressure.zig");
 const dialect_mod = @import("dialect.zig");
 const openrouter_dialect = @import("dialects/openrouter.zig");
 const catalog_mod = @import("catalog.zig");
@@ -180,6 +181,7 @@ pub const OpenAIClient = struct {
             .maxInputTokensFn = &pMaxInputTokens,
             .maxTokensForFn = &pMaxTokensFor,
             .maxInputTokensForFn = &pMaxInputTokensFor,
+            .outputReserveForFn = &pOutputReserveFor,
             .reasoningEffortFn = &pReasoningEffort,
             .setReasoningEffortFn = &pSetReasoningEffort,
             .routeFn = &pRoute,
@@ -264,10 +266,16 @@ pub const OpenAIClient = struct {
         );
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
+        return cast(ctx).windowFor(model).tokens();
+    }
+    fn windowFor(self: *const OpenAIClient, model: []const u8) context_pressure.Window {
+        if (self.host_capabilities.maxInputTokensFor(model)) |declared| return .{ .host_declared = declared };
+        if (self.model_context) |mc| if (mc.windowFor(model)) |w| return .{ .estimated = w };
+        return .{ .estimated = self.context_window };
+    }
+    fn pOutputReserveFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
-        if (self.host_capabilities.maxInputTokensFor(model)) |declared| return declared;
-        if (self.model_context) |mc| if (mc.windowFor(model)) |w| return w;
-        return self.context_window;
+        return self.windowFor(model).outputReserve(self.outputBudgetFor(model).tokens);
     }
     fn pReasoningEffort(ctx: *anyopaque) ?types.ReasoningEffort {
         return cast(ctx).reasoning_effort;

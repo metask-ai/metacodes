@@ -16,6 +16,7 @@ pub const api_dialect = @import("metacodes-internal").api.dialect;
 pub const api_reasoning_item = @import("metacodes-internal").api.request.reasoning_item;
 pub const api_request = @import("metacodes-internal").api.request;
 pub const api_request_overrides = @import("metacodes-internal").api.request_overrides;
+pub const api_model_context = @import("metacodes-internal").api.model_context;
 pub const model_adapter = @import("metacodes-internal").api.model_adapter;
 pub const time_context = @import("metacodes-internal").core.time_context;
 pub const image_capability = @import("metacodes-internal").api.image_capability;

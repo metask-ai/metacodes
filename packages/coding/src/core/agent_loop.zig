@@ -6300,7 +6300,7 @@ fn pressureFor(
     const learned = context_caps.learnedInputCap(provider.endpointId(), model);
     return context_pressure_mod.ContextPressure.fromModelWithCap(
         provider.maxInputTokensFor(model_override),
-        provider.maxTokensFor(model_override),
+        provider.outputReserveFor(model_override),
         configured_threshold,
         request_tokens,
         if (learned) |cap| @intCast(@min(cap, @as(u64, std.math.maxInt(usize)))) else null,

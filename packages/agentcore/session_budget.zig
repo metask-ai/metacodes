@@ -1172,6 +1172,7 @@ pub const BudgetedProvider = struct {
             .maxInputTokensFn = maxInputTokens,
             .maxTokensForFn = maxTokensFor,
             .maxInputTokensForFn = maxInputTokensFor,
+            .outputReserveForFn = outputReserveFor,
             .lastContextWindowNumbersFn = lastContextWindowNumbers,
             .endpointIdFn = endpointId,
             .reasoningEffortFn = reasoningEffort,
@@ -1364,6 +1365,10 @@ pub const BudgetedProvider = struct {
 
     fn maxInputTokensFor(raw: *anyopaque, name: []const u8) u32 {
         return cast(raw).base.maxInputTokensFor(name);
+    }
+
+    fn outputReserveFor(raw: *anyopaque, name: []const u8) u32 {
+        return cast(raw).base.outputReserveFor(name);
     }
 
     fn lastContextWindowNumbers(raw: *anyopaque) core.api_error_class.ContextWindowNumbers {
@@ -3128,6 +3133,9 @@ test "issue #430: the budgeted Provider reports the real model window and passes
         fn maxTokensFor(_: *anyopaque, _: []const u8) u32 {
             return 2048;
         }
+        fn outputReserveFor(_: *anyopaque, _: []const u8) u32 {
+            return 512;
+        }
         fn maxInputTokens(_: *anyopaque) u32 {
             return 131_072;
         }
@@ -3156,6 +3164,7 @@ test "issue #430: the budgeted Provider reports the real model window and passes
         .sendFn = Fake.send,
         .maxTokensFn = Fake.maxTokens,
         .maxTokensForFn = Fake.maxTokensFor,
+        .outputReserveForFn = Fake.outputReserveFor,
         .maxInputTokensFn = Fake.maxInputTokens,
         .maxInputTokensForFn = Fake.maxInputTokensFor,
         .endpointIdFn = Fake.endpointId,
@@ -3174,12 +3183,20 @@ test "issue #430: the budgeted Provider reports the real model window and passes
     try std.testing.expectEqual(@as(u32, 131_072), wrapped.maxInputTokens());
     try std.testing.expectEqual(@as(u32, 32_768), wrapped.maxInputTokensFor("child"));
     try std.testing.expectEqual(@as(u32, 2048), wrapped.maxTokensFor("child"));
+    try std.testing.expectEqual(@as(u32, 512), wrapped.outputReserveFor("child"));
     try std.testing.expectEqualStrings("https://endpoint.test", wrapped.endpointId());
     try std.testing.expectEqual(@as(?u64, 1000), wrapped.lastContextWindowNumbers().input_limit);
     const messages = [_]core.types.ApiMessage{.{
         .role = .user,
         .content = &[_]core.types.ApiContent{.{ .text = "hello" }},
     }};
+    var reservation = try budgeted.beginProvider(&messages, null, null, null, "child");
+    try std.testing.expectEqual(
+        try canonicalRequestBytes(std.testing.allocator, "child", 2048, &messages, null, null, null, false) +
+            controller.profile.provider_result_cap_bytes + controller.profile.audit_reserve_bytes,
+        reservation.reserved_bytes,
+    );
+    try reservation.settleTransient(0);
     // The loop's context-window recovery sees the provider's own error.
     try std.testing.expectError(
         error.ContextWindowExceeded,

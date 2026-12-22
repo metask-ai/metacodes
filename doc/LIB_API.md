@@ -394,7 +394,7 @@ driver 就这样做：队列空闲时至多每 `cron_poll_ms` 取一次，只取
 声明的窗口压过 `models.toml`、provider 目录（只有 Anthropic Messages 路由读）和默认值。
 声明的输出上限在 Messages 和 Bedrock 路由上让位于 run policy 的 `request_overrides.max_tokens`；
 OpenAI 兼容和 Gemini 路由上声明只进本地预算，从不外发；`request_overrides.max_tokens` 只在
-`SessionConfig.dialect` 声明的厂商有对应字段时外发并作本地预算（字段见
+`SessionConfig.dialect` 声明的厂商有对应字段时按原值外发并计入请求预算；窗口不是 Host 声明时，窗口水位的输出预留不超过窗口一半（字段见
 [API.md](API.md)），其余路由不接这个覆盖值。
 声明压过 provider 目录与内置家族表，对 Session 当前模型、每个 `setModel` 目标和工具用的
 provider 都生效。`Provider.imageInput(model_override)` 返回 `{supported, source}`，`source`

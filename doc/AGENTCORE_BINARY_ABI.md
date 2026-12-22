@@ -1778,9 +1778,9 @@ Only the Messages route reads a provider listing, as before this revision.
 On the Messages and Bedrock routes the output limit is also the request's
 `max_tokens`. On an OpenAI-compatible or Gemini route a Host declaration is
 only the output the local checks reserve inside the window and is never sent.
-The run policy's `max_tokens` is sent there, and is then also what the local
-checks reserve, only when the route's `dialect` (`set_route`) names a vendor
-with an output limit field on that protocol:
+The run policy's `max_tokens` is sent there, unchanged, and is then also the
+output that request budgets count, only when the route's `dialect`
+(`set_route`) names a vendor with an output limit field on that protocol:
 
 | Route | `dialect` vendor | Field |
 |---|---|---|
@@ -1791,12 +1791,20 @@ with an output limit field on that protocol:
 
 On every other OpenAI-compatible or Gemini route, a route without a `dialect`
 and a `metask` one included, the run policy's `max_tokens` does not apply and
-no output limit is sent. The window sets the local window check before each request, the
+no output limit is sent.
+
+The window checks on OpenAI-compatible and Gemini routes reserve the output
+limit whole only inside a window the Host declares. Inside a `models.toml` or
+default window they reserve at most half of it, so a limit as large as an
+understated window leaves room for the input; the request still carries the
+run policy's own value, and `describe`'s `max_tokens` reports it.
+
+The window sets the local window check before each request, the
 automatic and manual compaction thresholds (`describe`'s `context`,
 `CompactResultV1.window_tokens` and `manual_compact_threshold`), the
 tool-result inline budget, and the smaller window `set_model` or `set_route`
 compacts for. Declaring an output limit without the window reserves it inside
-whatever window applies, so a Host that knows only the output limit of a model
+whatever window applies (at most half of it on the routes above), so a Host that knows only the output limit of a model
 whose window it cannot state usually declares neither.
 
 The limits hold, like image input, for the Session's model, every
