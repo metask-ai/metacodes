@@ -1648,6 +1648,32 @@ test "lookupActiveRules reports the candidate it cannot look up instead of treat
     try std.testing.expectError(error.ProjectRulesLookupUnavailable, RunGate.loadWithOptions(allocator, session_dir, project_root, null, null, .{ .state_root = state_root }));
 }
 
+test "lookupActiveRules without a session directory skips the location beside a session and still finds the state root's rules" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const project_root = try std.fs.path.join(arena, &.{ base, "work" });
+    const state_root = try std.fs.path.join(arena, &.{ base, "state" });
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+
+    var nothing = try lookupActiveRules(allocator, testLookup("", state_root, project_root));
+    defer nothing.deinit(allocator);
+    try std.testing.expect(nothing == .none);
+
+    const hash = try transcript.sessionCwdHash(arena, project_root);
+    const state_rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    try writeActivePointerFile(arena, state_rules_dir);
+    var found = try lookupActiveRules(allocator, testLookup("", state_root, project_root));
+    defer found.deinit(allocator);
+    try std.testing.expectEqualStrings(state_rules_dir, found.found.directory);
+}
+
 test "lookupActiveRules on Windows finds rules beside the session under the backslash hash of a real directory" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
