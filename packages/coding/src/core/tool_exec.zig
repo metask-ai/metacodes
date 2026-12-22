@@ -93,6 +93,7 @@ pub const Slot = struct {
     /// Canonical arguments (including PreToolUse rewrites), owned by this slot.
     admitted_input: ?[]u8 = null,
     write_binding: tools_mod.WriteBinding = .none,
+    admitted_root: []const u8 = "",
     /// 执行后填:成功内容 或 错误内容(均 owned by caller allocator)。
     content: ?[]u8 = null,
     /// Sealed handle published at the batch commit boundary; deinit discards
@@ -1565,10 +1566,18 @@ const SlotDispatch = struct {
                 observeSuccessfulExecutions(batch, self.ctx);
             return;
         }
-        if (execution_mode == .parallel and batch.len > 1) {
+        var readmitted_denial = false;
+        if (self.ctx.readmit) |readmit| {
+            for (batch) |*slot| {
+                try readmit.readmitFn(readmit.ctx, @ptrCast(slot));
+                if (slot.decision != .run) readmitted_denial = true;
+            }
+        }
+        if (execution_mode == .parallel and batch.len > 1 and !readmitted_denial) {
             try runConcurrentBatch(batch, self.ctx, self.allocator, self.rid);
         } else {
             for (batch) |*slot| {
+                if (slot.decision != .run) continue;
                 var job = Job{ .slot = slot, .ctx = self.ctx, .parent_allocator = self.allocator, .rid = self.rid };
                 runJob(&job);
                 if (job.fatal) return error.HostToolFatal;

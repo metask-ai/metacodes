@@ -508,8 +508,12 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     //    路径当 Write 语义逐个喂回权限引擎,任一 deny 或 protected → 整批拒(对齐 Linus 要求)。
     //    批量的单次 tool 审批不覆盖 explicit deny/protected。
     const targets = (try plannedTargets(arena, ctx, args)) orelse return error.EmptyPatch;
-    const admitted = ctx.write_binding == .paths and try filesystem.bindingCovers(ctx, ctx.write_binding, targets);
-    const binding = if (admitted) ctx.write_binding else try filesystem.bindTargets(ctx, targets, arena);
+    if (ctx.write_binding == .paths and !try filesystem.bindingCovers(ctx, ctx.write_binding, targets)) {
+        @import("metacodes-base").util.log.warn("permission", "apply_patch binding does not cover every planned path", .{});
+        setDetail(ctx, allocator, "apply_patch denied: a planned path is not among the paths checked for this call.", .{});
+        return error.PermissionDenied;
+    }
+    const binding = if (ctx.write_binding == .paths) ctx.write_binding else try filesystem.bindTargets(ctx, targets, arena);
     var bound_ctx = ctx.*;
     bound_ctx.write_binding = binding;
     if (ctx.permission_ctx) |pctx| {

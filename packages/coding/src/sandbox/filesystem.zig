@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("platform");
 const pfs = platform.fs;
+const log = @import("metacodes-base").util.log;
 const exec = @import("metacodes-guard").sandbox.exec;
 const protocol = @import("metacodes-guard").sandbox.filesystem_helper;
 const rule_spec = @import("metacodes-guard").permission.rule_spec;
@@ -134,7 +135,7 @@ pub fn openForWrite(
     defer if (before) |physical| allocator.free(physical);
     try expectBound(ctx, path, absolute, true, before);
     const physical = before orelse return refuse(ctx, "writing '{s}' refused: the file system reports no drive, volume or device path for its target, or it is a symbolic link whose target does not exist.", path);
-    if (ctx.write_binding.find(absolute, true) == null and !std.mem.eql(u8, physical, absolute)) try recheckPathRules(ctx, tool_name, path, physical);
+    if (ctx.write_binding == .none and !std.mem.eql(u8, physical, absolute)) try recheckPathRules(ctx, tool_name, path, physical);
     if (mkdir_parents) {
         const parents_on = if (pfs.volumeNameForm(physical) == .dos) physical else absolute;
         try @import("metacodes-base").util.fs.mkdirParentsOf(parents_on);
@@ -262,7 +263,11 @@ fn resolvePhysicalNoting(allocator: std.mem.Allocator, absolute: []const u8, fol
 }
 
 fn expectBound(ctx: *const ToolContext, path: []const u8, absolute: []const u8, follow_final_link: bool, now: ?[]const u8) error{PermissionDenied}!void {
-    const bound = ctx.write_binding.find(absolute, follow_final_link) orelse return;
+    if (ctx.write_binding == .none) return;
+    const bound = ctx.write_binding.find(absolute, follow_final_link) orelse {
+        log.warn("permission", "write binding has no entry for {s}", .{absolute});
+        return refuse(ctx, "writing '{s}' refused: it is not among the paths checked for this call.", path);
+    };
     if ((bound.physical == null) == (now == null)) {
         if (now == null or std.mem.eql(u8, bound.physical.?, now.?)) return;
     }

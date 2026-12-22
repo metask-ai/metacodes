@@ -2428,7 +2428,13 @@ macOS, a per-directory `openat` walk with `O_NOFOLLOW` on Linux, and on
 Windows an open that refuses reparse points, compares the handle's final path
 and truncates only after that check; a refused open there can leave an empty
 new file behind). A link that already points inside the workspace keeps
-receiving the write at its target. On Windows the physical path comes from the
+receiving the write at its target. When an earlier call in the same batch
+moves the session's working root (EnterWorktree or ExitWorktree), every write
+call that has not run yet is checked again under the new root before it runs,
+with the same rules, protected paths, working-directory check and mode (PreToolUse
+hooks and host decision callbacks are not run a second time); a call that would
+now ask is asked, and where nobody can be asked it is refused with a request to
+issue the write again. On Windows the physical path comes from the
 drive path, or, on a volume that reports none, from the volume GUID path and
 then the device path; only when none can be read is the write refused, and the
 error names the path.

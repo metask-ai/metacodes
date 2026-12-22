@@ -405,6 +405,11 @@ pub const ToolSetExecutionPolicy = struct {
 
 pub const BoundPath = @import("metacodes-guard").permission.rule_spec.BoundPath;
 
+pub const Readmit = struct {
+    ctx: *anyopaque,
+    readmitFn: *const fn (ctx: *anyopaque, slot: *anyopaque) error{OutOfMemory}!void,
+};
+
 pub const WriteBinding = union(enum) {
     none,
     paths: []const BoundPath,
@@ -484,6 +489,7 @@ pub const ToolContext = struct {
     /// msg 用 ctx.allocator 分配(errorToJson 会拷贝,arena 释放前读取安全)。null = 不支持。
     error_detail: ?*?[]const u8 = null,
     write_binding: WriteBinding = .none,
+    readmit: ?Readmit = null,
     /// L3 挂起:工具发起的 custom UI 请求拿到 RequestOutcome.pending 时,在 `return error.UiPending`
     /// 前把 `{kind, payload_json}` 写进这个槽;tool_exec(runJob)读到后填 Slot.pending_payload,
     /// agent_loop 据此 emit ui_request_pending + 挂起。null = 不支持挂起(同步/无异步 backend)。

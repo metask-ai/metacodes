@@ -1512,6 +1512,49 @@ test "CLI permission classification uses builtin metadata after dynamic lookup" 
 /// (ANSI 颜色 / 工具卡渲染)由 backend 实现(TuiBackend / WriterBackend)完成。
 /// Shared admission for model-authored calls and JavaScript host requests.
 /// Permissions and PreToolUse execute exactly once, on the calling loop thread.
+fn workingRootNow(opts: Options) []const u8 {
+    if (opts.host_services) |hs| if (hs.workingRoot()) |root| return root;
+    return @import("child_environment.zig").ChildEnvironment.from(opts).cwd_abs;
+}
+
+fn isWriteTool(name: []const u8) bool {
+    for ([_][]const u8{ "Write", "Edit", "NotebookEdit", "ApplyPatch" }) |tool| {
+        if (std.mem.eql(u8, name, tool)) return true;
+    }
+    return false;
+}
+
+const RootChangeReadmission = struct {
+    admission: *const ToolAdmission,
+    allocator: std.mem.Allocator,
+
+    fn readmit(raw: *anyopaque, slot_raw: *anyopaque) error{OutOfMemory}!void {
+        const self: *RootChangeReadmission = @ptrCast(@alignCast(raw));
+        const slot: *tool_exec_mod.Slot = @ptrCast(@alignCast(slot_raw));
+        if (slot.decision != .run or slot.prefetched or !isWriteTool(slot.name)) return;
+        if (std.mem.eql(u8, slot.admitted_root, workingRootNow(self.admission.opts))) return;
+        const input = try self.allocator.dupe(u8, slot.input);
+        var input_owned = true;
+        defer if (input_owned) self.allocator.free(input);
+        var again = self.admission.*;
+        again.after_root_change = true;
+        var fresh = again.admit(.{ .id = slot.id, .name = slot.name, .input = input }, self.allocator) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            slot.decision = .denied;
+            slot.is_error = true;
+            if (slot.content) |old| self.allocator.free(old);
+            slot.content = try tool_error.errorToJson("PermissionDenied", "'{s}' did not run: the working directory changed after it was checked; please issue this write again", .{slot.name}, self.allocator);
+            return;
+        };
+        if (fresh.admitted_input == null and fresh.input.ptr == input.ptr) {
+            fresh.admitted_input = input;
+            input_owned = false;
+        }
+        slot.deinit(self.allocator);
+        slot.* = fresh;
+    }
+};
+
 const ToolAdmission = struct {
     opts: Options,
     permission_ctx: *const permission_mod.PermissionContext,
@@ -1522,6 +1565,7 @@ const ToolAdmission = struct {
     rid: log.RequestId,
     learning_pass: bool,
     verifier_leads: bool,
+    after_root_change: bool = false,
 
     fn admit(self: *const ToolAdmission, requested: msg.ToolUse, allocator: std.mem.Allocator) !tool_exec_mod.Slot {
         if (try admitToolCallId(requested, allocator)) |rejected| return rejected;
@@ -1548,6 +1592,7 @@ const ToolAdmission = struct {
         pc_nohooks.hooks = null;
         pc_nohooks.tool_call_id = tu.id;
         pc_nohooks.publishes_policy_decision = self.depth == 0 or opts.event_projection != .legacy;
+        if (self.after_root_change) pc_nohooks.decision_override = null;
         const tool_exec = tool_exec_mod;
         // 权限侧真名(review round 2 / R2-3):hook 匹配、分类、规则与 ask 记忆都必须
         // 看**将被执行的名字**。dispatcher 宇宙 exact-name 不修;遗留分支用与 executeOne
@@ -1622,7 +1667,7 @@ const ToolAdmission = struct {
         };
         errdefer allocator.free(eff_input);
         // PreToolUse hook(有配置才跑):可 block(拒)或 updatedInput(改写工具输入)。
-        if (hookset) |hs| if (hs.hasPre()) {
+        if (!self.after_root_change) if (hookset) |hs| if (hs.hasPre()) {
             const pre = hooks_mod.runPreToolUseFull(hs, allocator, canonical_name, eff_input, opts.abort);
             if (pre.modified_input) |mi| {
                 allocator.free(eff_input);
@@ -1710,7 +1755,7 @@ const ToolAdmission = struct {
         const forced_confirm = if (permission_ctx.confirm_gate) |gate| gate.requires(tu.id, canonical_name) else false;
         if (forced_confirm and perm_result == .allow) perm_result = .ask;
         log.infoId("permission", rid, "tool={s} decision={s}{s}", .{ tu.name, @tagName(perm_result), if (forced_confirm) " (confirm required)" else "" });
-        var slot = tool_exec.Slot{ .decision = .run, .name = tu.name, .id = tu.id, .input = eff_input, .write_binding = write_binding };
+        var slot = tool_exec.Slot{ .decision = .run, .name = tu.name, .id = tu.id, .input = eff_input, .write_binding = write_binding, .admitted_root = bind_ctx.cwd_abs };
         var policy_allowed = perm_result == .allow;
         switch (perm_result) {
             .deny => {
@@ -1745,7 +1790,9 @@ const ToolAdmission = struct {
                 log.infoId("permission", rid, "prompt tool={s} user_allowed={} unanswered={s}", .{ tu.name, allowed, if (unanswered) |cause| @errorName(cause) else "-" });
                 if (!allowed) {
                     slot.decision = .denied;
-                    slot.content = if (unanswered) |cause|
+                    slot.content = if (unanswered != null and self.after_root_change)
+                        try tool_error.errorToJson("PermissionPromptUnanswered", "'{s}' did not run: the working directory changed after it was checked; please issue this write again", .{tu.name}, allocator)
+                    else if (unanswered) |cause|
                         try unansweredPromptJson(cause, tu.name, allocator)
                     else
                         try tool_error.errorToJson("PermissionDenied", "user declined '{s}' via prompt", .{tu.name}, allocator);
@@ -5146,6 +5193,8 @@ const TurnDriver = struct {
             .cron_registry = opts.cron_registry,
         };
         @import("child_environment.zig").ChildEnvironment.from(opts).apply(&base_ctx);
+        var root_change_readmission = RootChangeReadmission{ .admission = &admission, .allocator = allocator };
+        base_ctx.readmit = .{ .ctx = @ptrCast(&root_change_readmission), .readmitFn = RootChangeReadmission.readmit };
 
         // 工具执行期 progress 通路(对齐 cc onProgress):把 WebSearch 子请求的
         // query_update/results_received 格式化成第二行文本,经 backend.emit(.tool_progress) 喂 UI。
@@ -8781,54 +8830,106 @@ test "a write admitted through a link whose target does not exist is denied, not
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing.txt", .{}));
 }
 
-test "a relative write admitted before the working root moves lands under the new root" {
+const MovingRoot = struct {
+    root: []const u8,
+
+    fn current(raw: *anyopaque) []const u8 {
+        const self: *MovingRoot = @ptrCast(@alignCast(raw));
+        return self.root;
+    }
+};
+
+const MovedRootCall = struct { name: []const u8, input: []const u8 };
+
+fn runAfterRootMove(
+    a: std.mem.Allocator,
+    pc: *permission_mod.PermissionContext,
+    moving: *MovingRoot,
+    new_root: []const u8,
+    calls: []const MovedRootCall,
+    slots: []tool_exec_mod.Slot,
+) !usize {
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const host = tools_mod.HostServices{ .ctx = @ptrCast(moving), .workingRootFn = MovingRoot.current };
+    const admission = writeAdmission(.{ .cwd_abs = moving.root, .resolve_relative_paths = true, .host_services = host }, pc, &backend);
+    var admitted: usize = 0;
+    errdefer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    for (calls, 0..) |call, i| {
+        slots[i] = try admission.admit(.{ .id = "m", .name = call.name, .input = call.input }, a);
+        admitted += 1;
+    }
+    moving.root = new_root;
+    pc.match_ctx.cwd = new_root;
+    pc.match_ctx.project_root = new_root;
+    var readmission = RootChangeReadmission{ .admission = &admission, .allocator = a };
+    const ctx = tools_mod.ToolContext{
+        .allocator = a,
+        .permission_ctx = pc,
+        .cwd_abs = new_root,
+        .resolve_relative_paths = true,
+        .host_services = host,
+        .readmit = .{ .ctx = @ptrCast(&readmission), .readmitFn = RootChangeReadmission.readmit },
+    };
+    for (slots[0..admitted]) |*slot| try tool_exec_mod.executeSlots(slot[0..1], &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+    return admitted;
+}
+
+const moved_root_notebook =
+    \\{"cells":[{"cell_type":"code","id":"c1","metadata":{},"source":"x = 1","outputs":[],"execution_count":null}],"metadata":{"language_info":{"name":"python"}},"nbformat":4,"nbformat_minor":5}
+;
+
+fn movedRootCalls(a: std.mem.Allocator, prefix: []const u8) ![4]MovedRootCall {
+    const written = try std.fs.path.join(a, &.{ prefix, "written.txt" });
+    defer a.free(written);
+    const edited = try std.fs.path.join(a, &.{ prefix, "edited.txt" });
+    defer a.free(edited);
+    const book = try std.fs.path.join(a, &.{ prefix, "book.ipynb" });
+    defer a.free(book);
+    const patched = try std.fs.path.join(a, &.{ prefix, "patched.txt" });
+    defer a.free(patched);
+    const patch = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Add File: {s}\n+patched\n*** End Patch\n", .{patched});
+    defer a.free(patch);
+    return .{
+        .{ .name = "Write", .input = try std.json.Stringify.valueAlloc(a, .{ .file_path = written, .content = "written" }, .{}) },
+        .{ .name = "Edit", .input = try std.json.Stringify.valueAlloc(a, .{ .file_path = edited, .old_string = "before", .new_string = "after" }, .{}) },
+        .{ .name = "NotebookEdit", .input = try std.json.Stringify.valueAlloc(a, .{ .notebook_path = book, .cell_id = "c1", .new_source = "x = 2" }, .{}) },
+        .{ .name = "ApplyPatch", .input = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{}) },
+    };
+}
+
+fn freeMovedRootCalls(a: std.mem.Allocator, calls: []const MovedRootCall) void {
+    for (calls) |call| a.free(call.input);
+}
+
+fn seedMovedRootFiles(dir: std.Io.Dir, io: std.Io, sub: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    try dir.createDirPath(io, sub);
+    try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/edited.txt", .{sub}), .data = "before\n" });
+    try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/book.ipynb", .{sub}), .data = moved_root_notebook });
+}
+
+test "writes admitted before the working root moves are checked again and land under the new root" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "ws/checkout");
-    const notebook =
-        \\{"cells":[{"cell_type":"code","id":"c1","metadata":{},"source":"x = 1","outputs":[],"execution_count":null}],"metadata":{"language_info":{"name":"python"}},"nbformat":4,"nbformat_minor":5}
-    ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "ws/checkout/edited.txt", .data = "before\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ws/checkout/book.ipynb", .data = notebook });
+    try seedMovedRootFiles(tmp.dir, io, "ws/checkout");
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
     const ws = try std.fs.path.join(a, &.{ root, "ws" });
     defer a.free(ws);
     const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
     defer a.free(checkout);
-
-    var pc = permission_mod.createContext(.bypass_permissions, a);
+    var pc = permission_mod.createContext(.accept_edits, a);
     pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
-    var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
-    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
-    const write_input = try std.json.Stringify.valueAlloc(a, .{ .file_path = "written.txt", .content = "written" }, .{});
-    defer a.free(write_input);
-    const edit_input = try std.json.Stringify.valueAlloc(a, .{ .file_path = "edited.txt", .old_string = "before", .new_string = "after" }, .{});
-    defer a.free(edit_input);
-    const notebook_input = try std.json.Stringify.valueAlloc(a, .{ .notebook_path = "book.ipynb", .cell_id = "c1", .new_source = "x = 2" }, .{});
-    defer a.free(notebook_input);
-    const patch_input = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Add File: patched.txt\n+patched\n*** End Patch\n" }, .{});
-    defer a.free(patch_input);
-    const calls = [_]struct { []const u8, []const u8 }{
-        .{ "Write", write_input },
-        .{ "Edit", edit_input },
-        .{ "NotebookEdit", notebook_input },
-        .{ "ApplyPatch", patch_input },
-    };
+    var moving = MovingRoot{ .root = ws };
+    const calls = try movedRootCalls(a, "");
+    defer freeMovedRootCalls(a, &calls);
     var slots: [calls.len]tool_exec_mod.Slot = undefined;
-    var admitted: usize = 0;
+    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &calls, &slots);
     defer for (slots[0..admitted]) |*slot| slot.deinit(a);
-    for (calls, 0..) |call, i| {
-        slots[i] = try admission.admit(.{ .id = "r", .name = call[0], .input = call[1] }, a);
-        admitted += 1;
-        try std.testing.expect(slots[i].decision == .run);
-    }
-    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = checkout, .resolve_relative_paths = true };
-    for (slots[0..admitted]) |*slot| {
-        try tool_exec_mod.executeSlots(slot[0..1], &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+    for (slots[0..admitted]) |slot| {
         std.testing.expect(!slot.is_error) catch |err| {
             std.debug.print("{s}: {s}\n", .{ slot.name, slot.content orelse "" });
             return err;
@@ -8840,7 +8941,111 @@ test "a relative write admitted before the working root moves lands under the ne
     try std.testing.expect(std.mem.indexOf(u8, try tmp.dir.readFile(io, "ws/checkout/book.ipynb", &buf), "x = 2") != null);
     try std.testing.expectEqualStrings("patched\n", try tmp.dir.readFile(io, "ws/checkout/patched.txt", &buf));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/written.txt", .{}));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/patched.txt", .{}));
+}
+
+test "after the working root moves, a write through a link under the new root that leads outside is not written without asking" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ true, false }) |entering| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "ws/checkout");
+        try seedMovedRootFiles(tmp.dir, io, "outside");
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+        const ws = try std.fs.path.join(a, &.{ root, "ws" });
+        defer a.free(ws);
+        const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+        defer a.free(checkout);
+        const outside = try std.fs.path.join(a, &.{ root, "outside" });
+        defer a.free(outside);
+        const new_root = if (entering) checkout else ws;
+        const old_root = if (entering) ws else checkout;
+        try tmp.dir.symLink(io, outside, if (entering) "ws/checkout/out" else "ws/out", .{ .is_directory = true });
+        var pc = permission_mod.createContext(.accept_edits, a);
+        pc.match_ctx = .{ .cwd = old_root, .project_root = old_root, .alloc = a };
+        var moving = MovingRoot{ .root = old_root };
+        const calls = try movedRootCalls(a, "out");
+        defer freeMovedRootCalls(a, &calls);
+        var slots: [calls.len]tool_exec_mod.Slot = undefined;
+        const admitted = try runAfterRootMove(a, &pc, &moving, new_root, &calls, &slots);
+        defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+        for (slots[0..admitted]) |slot| {
+            std.testing.expect(slot.is_error) catch |err| {
+                std.debug.print("entering={} {s} ran: {s}\n", .{ entering, slot.name, slot.content orelse "" });
+                return err;
+            };
+        }
+        var buf: [256]u8 = undefined;
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/written.txt", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/patched.txt", .{}));
+        try std.testing.expectEqualStrings("before\n", try tmp.dir.readFile(io, "outside/edited.txt", &buf));
+        try std.testing.expectEqualStrings(moved_root_notebook, try tmp.dir.readFile(io, "outside/book.ipynb", &buf));
+    }
+}
+
+test "after the working root moves, a protected path under the new root is not written without asking" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/checkout");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+    var pc = permission_mod.createContext(.accept_edits, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var moving = MovingRoot{ .root = ws };
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = ".env", .content = "TOKEN=x" }, .{});
+    defer a.free(input);
+    var slots: [1]tool_exec_mod.Slot = undefined;
+    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &.{.{ .name = "Write", .input = input }}, &slots);
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    try std.testing.expect(slots[0].is_error);
+    try std.testing.expect(std.mem.indexOf(u8, slots[0].content.?, "working directory changed") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/checkout/.env", .{}));
+}
+
+test "after the working root moves, a deny rule still refuses the write in bypass mode" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const settings_mod = @import("metacodes-guard").permission.settings;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/checkout");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+    const rule_path = try a.dupe(u8, checkout);
+    defer a.free(rule_path);
+    for (rule_path) |*c| if (c.* == '\\') {
+        c.* = '/';
+    };
+    const deny_rule = if (@import("builtin").os.tag == .windows)
+        try std.fmt.allocPrint(a, "Write(//{s}/**)", .{rule_path})
+    else
+        try std.fmt.allocPrint(a, "Write(/{s}/**)", .{rule_path});
+    defer a.free(deny_rule);
+    var rules = try settings_mod.buildRuleSet(a, .{ .deny = &.{deny_rule} }, .{});
+    defer rules.deinit();
+    var pc = permission_mod.createContext(.bypass_permissions, a);
+    pc.settings = &rules;
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var moving = MovingRoot{ .root = ws };
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = "secret.txt", .content = "x" }, .{});
+    defer a.free(input);
+    var slots: [1]tool_exec_mod.Slot = undefined;
+    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &.{.{ .name = "Write", .input = input }}, &slots);
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    try std.testing.expect(slots[0].decision == .denied);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/checkout/secret.txt", .{}));
 }
 
 test "a write admitted through a link that points inside the workspace still lands at the link's target" {
