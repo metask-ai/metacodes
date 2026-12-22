@@ -937,15 +937,17 @@ impl RealKernel {
         } else {
             None
         };
+        let mut resume_label = None;
         if let Some(entry) = resolved {
+            let label = if !entry.display_label.is_empty() {
+                entry.display_label
+            } else {
+                entry.title
+            };
             if kernel.config.resume_latest || kernel.config.announce_resume {
-                let label = if !entry.display_label.is_empty() {
-                    entry.display_label
-                } else {
-                    entry.title
-                };
-                kernel.announced_resume_label = Some(label);
+                kernel.announced_resume_label = Some(label.clone());
             }
+            resume_label = Some(label);
             kernel.config.resume_session_id = Some(entry.session_id);
         }
         if let Some(input) = kernel.config.startup.take() {
@@ -986,8 +988,19 @@ impl RealKernel {
         kernel.persisted = resume.is_some();
         let fresh = kernel.config.new_session_id.clone();
         kernel.connect_mcp();
-        (kernel.session, kernel.journal) =
-            kernel.create_session(resume.as_deref(), fresh.as_deref())?;
+        (kernel.session, kernel.journal) = kernel
+            .create_session(resume.as_deref(), fresh.as_deref())
+            .map_err(|err| match &resume_label {
+                Some(label) => KernelError {
+                    status: err.status,
+                    detail: crate::app::sessions::resume_failure(
+                        label,
+                        &err.detail,
+                        &err.to_string(),
+                    ),
+                },
+                None => err,
+            })?;
         kernel.reopen = Reopen::for_journal(kernel.journal);
         if let Some(id) = resume.or(fresh) {
             *kernel.bridge.session_id.lock().unwrap() = Some(id);
@@ -1562,7 +1575,7 @@ impl RealKernel {
         let fresh = fresh.filter(|_| journal.run_control());
         create.persist_transcript = u32::from(cfg.persist_transcript && journal.run_control());
         if create.persist_transcript == 1 {
-            create.auto_title_code = raw::METASK_AGENTCORE_AUTO_TITLE_ON;
+            sys::request_auto_title(&mut create);
         }
         create.saved_session_id = view(saved.unwrap_or(""));
         create.new_session_id = view(fresh.unwrap_or(""));
@@ -2033,6 +2046,8 @@ impl RealKernel {
 
 pub const SUPPORTS_SESSIONS_DIR: bool = sys::SUPPORTS_SESSIONS_DIR;
 pub const SUPPORTS_METASK_LIST_ROUTE: bool = sys::SUPPORTS_METASK_LIST_ROUTE;
+pub const SUPPORTS_AUTO_TITLE: bool = sys::SUPPORTS_AUTO_TITLE;
+pub const SUPPORTS_RENAME_SESSION: bool = sys::SUPPORTS_RENAME_SESSION;
 pub const ABI_REVISION: u32 = sys::ABI_REVISION;
 pub const BUNDLE_VERSION: &str = sys::BUNDLE_VERSION;
 
@@ -3133,6 +3148,19 @@ impl RealKernel {
         latest: bool,
         include_archived: bool,
     ) -> Result<crate::app::sessions::SessionEntry, KernelError> {
+        if sys::ABI_REVISION < 37 {
+            let full_id = query.len() == 24
+                && query
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if latest || !full_id {
+                return Err(Self::unsupported("resolving --resume by title"));
+            }
+            return Ok(crate::app::sessions::SessionEntry {
+                session_id: query.to_string(),
+                ..Default::default()
+            });
+        }
         let call = self
             .api
             .transcript()
@@ -3150,6 +3178,16 @@ impl RealKernel {
             status: raw::METASK_AGENTCORE_STATUS_INTERNAL_ERROR,
             detail: format!("invalid resolve_session_id response: {e}"),
         })
+    }
+
+    fn unsupported(what: &str) -> KernelError {
+        KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+            detail: format!(
+                "Unsupported: {what} needs AgentCore ABI revision 37 or newer; this kernel has revision {}",
+                sys::ABI_REVISION
+            ),
+        }
     }
 
     fn missing(slot: &str) -> KernelError {
@@ -3280,22 +3318,16 @@ impl RealKernel {
                 let is_active =
                     self.persisted && self.session_id().as_deref() == Some(session_id.as_str());
                 if is_active {
-                    let call = self
-                        .api
-                        .session_control()
-                        .rename_session()
-                        .ok_or_else(|| Self::missing("session_control rename_session"))?;
+                    let call = sys::session_control_rename(self.api.session_control())
+                        .ok_or_else(|| Self::unsupported("renaming the open session"))?;
                     let request = serde_json::json!({
                         "custom_title": custom_title,
                     });
                     self.session_json(call, &request.to_string())
                         .map(Reply::Json)
                 } else {
-                    let call = self
-                        .api
-                        .transcript()
-                        .rename_session()
-                        .ok_or_else(|| Self::missing("transcript rename_session"))?;
+                    let call = sys::transcript_rename(self.api.transcript())
+                        .ok_or_else(|| Self::unsupported("renaming a saved session"))?;
                     let request = serde_json::json!({
                         "cwd": self.config.workspace_root.display().to_string(),
                         "session_id": session_id,

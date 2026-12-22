@@ -24,6 +24,7 @@ pub enum Ask {
         id: String,
         line: String,
         title: Option<String>,
+        untitled: bool,
     },
     Goal(GoalCall),
     GoalRun(u32),
@@ -472,9 +473,14 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             ),
         },
         Ask::RenameSession { .. } => Vec::new(),
-        Ask::Resume { id, line, title } => match outcome {
+        Ask::Resume {
+            id,
+            line,
+            title,
+            untitled,
+        } => match outcome {
             Ok(Reply::Messages(messages)) => {
-                let mut fx = super::sessions::resumed(state, &line, &messages);
+                let mut fx = super::sessions::resumed(state, &line, &messages, untitled);
                 if title.is_some() {
                     state.session_title = title;
                 } else {

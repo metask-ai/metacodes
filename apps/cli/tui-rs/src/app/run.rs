@@ -536,8 +536,9 @@ pub fn prepare_state<K: Kernel>(
         {
             state.goal_status = super::goal::decode(&json).map(|g| g.status);
         }
-        state.auto_title_ever_armed = true;
-        if let Some(Some(title)) = super::sessions::current_title(kernel, None) {
+        let entry = super::sessions::current_entry(kernel);
+        state.auto_title_ever_armed = !entry.as_ref().is_some_and(|e| e.untitled());
+        if let Some(title) = entry.as_ref().and_then(super::sessions::session_title) {
             state.session_title = Some(title);
         }
     } else if kernel.wants_resume_picker() {

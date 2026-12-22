@@ -3583,6 +3583,45 @@ test "A:compact 投影状态 round-trip(flush 存 meta → load 恢复 boundary/
     try std.testing.expectEqual(@as(usize, 2), conv2.activeMessages().len); // 活跃窗口=最后 2
 }
 
+test "firstUserPromptExcerpt takes the earliest real user prompt of a resumed long or compacted session" {
+    const a = std.testing.allocator;
+    const tmp_home = blk_home: {
+        var _tb: [512]u8 = undefined;
+        break :blk_home try std.fmt.allocPrint(a, "{s}/cc-zig-transcript-first-prompt-{d}", .{ @import("metacodes-base").tools.test_tmp.dir(&_tb), util_time.nowMs() });
+    };
+    defer {
+        util_fs.testing.rmrfBestEffort(tmp_home);
+        a.free(tmp_home);
+    }
+    var writer = try Writer.init(a, "/dummy/cwd", .{ .path = tmp_home }, "claude-sonnet", genSessionId());
+    defer writer.deinit();
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendHostText("host injected line");
+    try conv.appendText(.user, "investigate the build failure in CI");
+    try conv.appendText(.assistant, "first answer");
+    var i: usize = 0;
+    while (i < 300) : (i += 1) {
+        try conv.appendText(.user, "a later prompt");
+        try conv.appendText(.assistant, "a later answer");
+    }
+    conv.compact_boundary = conv.len() - 4;
+    conv.compact_summary = try a.dupe(u8, "SUMMARY_OF_EARLIER_TURNS");
+    writer.flush(&conv);
+
+    var resumed = Conversation.init(a);
+    defer resumed.deinit();
+    try loadTranscript(&resumed, writer.dir, a);
+    try std.testing.expect(resumed.compact_boundary > 0);
+    try std.testing.expect(resumed.activeMessages().len < resumed.len());
+    try resumed.appendText(.user, "the prompt typed after resuming");
+
+    const excerpt = (try firstUserPromptExcerpt(a, resumed.messages.items, 1_000)).?;
+    defer a.free(excerpt);
+    try std.testing.expectEqualStrings("investigate the build failure in CI", excerpt);
+}
+
 test "A:未压缩 session 兼容(meta 无投影字段 → boundary=0/summary=null,不崩)" {
     const a = std.testing.allocator;
     const tmp_home = blk_home: {

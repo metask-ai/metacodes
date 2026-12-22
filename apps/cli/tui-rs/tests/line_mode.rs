@@ -502,7 +502,7 @@ fn resume_without_a_terminal_lists_sessions_with_their_age_instead_of_a_picker()
     assert!(!out.contains("[2J"), "{out:?}");
     assert!(!out.contains('\u{FFFD}'), "{out:?}");
     assert!(
-        out.contains("  (no title)  (2 msgs, metacodes, model=m2, 3h ago)"),
+        out.contains("  (untitled session)  (2 msgs, metacodes, model=m2, 3h ago)"),
         "{out}"
     );
     assert!(!out.contains("1) "), "{out}");

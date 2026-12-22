@@ -693,7 +693,7 @@ fn stale_goal_refresh_reply_after_clear_or_session_change_is_ignored() {
     );
     let mut state = UiState::new(kernel.session_info(), 100, 30);
     let msgs = vec![saved("user", "q"), saved("assistant", "a")];
-    let fx = sessions::resumed(&mut state, "/resume first session", &msgs);
+    let fx = sessions::resumed(&mut state, "/resume first session", &msgs, false);
     let stale_ask = fx
         .into_iter()
         .find_map(|e| match e {
@@ -720,7 +720,7 @@ fn stale_goal_refresh_reply_after_clear_or_session_change_is_ignored() {
     assert_eq!(state.goal_status, None);
     assert_eq!(state.transcript.cells().len(), cells_after_clear);
 
-    let fx2 = sessions::resumed(&mut state, "/resume second session", &msgs);
+    let fx2 = sessions::resumed(&mut state, "/resume second session", &msgs, false);
     let current_ask = fx2
         .into_iter()
         .find_map(|e| match e {

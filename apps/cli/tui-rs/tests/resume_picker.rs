@@ -48,7 +48,7 @@ fn listing(first_title: &str) -> String {
     serde_json::json!({
         "project_dir": "/p",
         "sessions": [
-            {"session_id": FIRST, "title": first_title, "model": "m1", "last_modified_ns": ns_ago(5 * 60 + 2), "message_count": 4},
+            {"session_id": FIRST, "title": first_title, "auto_title": first_title, "model": "m1", "last_modified_ns": ns_ago(5 * 60 + 2), "message_count": 4},
             {"session_id": SECOND, "title": "", "model": "model-two", "last_modified_ns": ns_ago(3 * 3600 + 2), "message_count": 2},
         ]
     })
@@ -112,7 +112,7 @@ fn bare_resume_opens_a_picker_with_title_time_and_model_on_each_row() {
     assert!(first.contains("m1"), "{first:?}");
     assert!(!first.contains("1."), "{first:?}");
     assert!(!first.contains(FIRST), "{first:?}");
-    let second = row_with(&rows, "(no title)");
+    let second = row_with(&rows, "(untitled session)");
     assert!(!second.contains('❯'), "{second:?}");
     assert!(second.contains("3h ago"), "{second:?}");
     assert!(second.contains("model-two"), "{second:?}");
@@ -149,7 +149,10 @@ fn arrows_move_the_selection_and_enter_resumes_the_selected_session() {
     d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Down));
     let rows = d.rows();
-    assert!(row_with(&rows, "(no title)").contains('❯'), "{rows:#?}");
+    assert!(
+        row_with(&rows, "(untitled session)").contains('❯'),
+        "{rows:#?}"
+    );
     d.event(key(KeyCode::Up));
     let rows = d.rows();
     assert!(row_with(&rows, "fix the build").contains('❯'), "{rows:#?}");
@@ -169,7 +172,10 @@ fn arrows_move_the_selection_and_enter_resumes_the_selected_session() {
     assert_eq!(cells[0].0, CellKind::Banner);
     assert_eq!(cells[1].1, format!("question in {SECOND}"));
     assert_eq!(cells[2].1, "old answer");
-    assert_eq!(cells[3], (CellKind::User, "/resume (no title)".to_string()));
+    assert_eq!(
+        cells[3],
+        (CellKind::User, "/resume (untitled session)".to_string())
+    );
     assert!(!cells[3].1.contains(SECOND));
     assert_eq!(
         cells.last().unwrap(),
@@ -387,7 +393,7 @@ fn enter_during_a_reply_holds_the_resume_until_the_reply_ends() {
         d.state
             .queued
             .iter()
-            .any(|q| q.text == "/resume (no title)"),
+            .any(|q| q.text == "/resume (untitled session)"),
         "{:#?}",
         d.state.queued
     );
@@ -856,10 +862,9 @@ fn resuming_a_session_drops_a_pending_auto_title_poll() {
     assert!(d.state.auto_title_pending);
 
     send(&mut d, "/resume");
-    d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Enter));
-    assert_eq!(resumed(&d), vec![SECOND.to_string()]);
-    assert_eq!(d.state.session_title, None);
+    assert_eq!(resumed(&d), vec![FIRST.to_string()]);
+    assert_eq!(d.state.session_title.as_deref(), Some("fix the build"));
     assert!(!d.state.auto_title_pending);
     assert_eq!(polls_on_tick(&mut d), 0);
 
@@ -869,15 +874,37 @@ fn resuming_a_session_drops_a_pending_auto_title_poll() {
 }
 
 #[test]
-fn a_turn_in_a_session_resumed_with_slash_resume_never_polls_for_an_auto_title() {
+fn a_titled_session_resumed_with_slash_resume_never_polls_for_an_auto_title() {
     let mut d = with_two_sessions("await-input\nassistant one\nend\n");
+    send(&mut d, "/resume");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(resumed(&d), vec![FIRST.to_string()]);
+
+    finish_first_turn(&mut d, "after resume");
+    assert!(!d.state.auto_title_pending);
+    assert_eq!(polls_on_tick(&mut d), 0);
+}
+
+#[test]
+fn an_untitled_session_resumed_with_slash_resume_arms_the_poll_once_after_the_next_turn() {
+    let mut d =
+        with_two_sessions("await-input\nassistant one\nend\nawait-input\nassistant two\nend\n");
     send(&mut d, "/resume");
     d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Enter));
     assert_eq!(resumed(&d), vec![SECOND.to_string()]);
-    assert_eq!(d.state.session_title, None);
+    assert!(!d.state.auto_title_pending);
+    assert_eq!(polls_on_tick(&mut d), 0);
 
     finish_first_turn(&mut d, "after resume");
+    assert!(d.state.auto_title_pending);
+    let armed = d.state.clock;
+    assert_eq!(polls_on_tick(&mut d), 1);
+    d.state.clock = armed + metacodes_tui::app::AUTO_TITLE_POLL_WINDOW + Duration::from_millis(1);
+    assert_eq!(polls_on_tick(&mut d), 0);
+    assert!(!d.state.auto_title_pending);
+
+    finish_first_turn(&mut d, "second turn after resume");
     assert!(!d.state.auto_title_pending);
     assert_eq!(polls_on_tick(&mut d), 0);
 }
@@ -899,7 +926,7 @@ fn a_bare_resume_at_startup_opens_the_picker_on_the_latest_session_without_numbe
     let first = row_with(&rows, "fix the build");
     assert!(first.contains('❯'), "{first:?}");
     assert!(!first.contains("1."), "{first:?}");
-    let second = row_with(&rows, "(no title)");
+    let second = row_with(&rows, "(untitled session)");
     assert!(!second.contains('❯'), "{second:?}");
     assert!(!second.contains("2."), "{second:?}");
     assert!(!screen(&d).contains(FIRST), "{rows:#?}");
@@ -948,8 +975,24 @@ fn without_a_bare_resume_the_startup_opens_no_picker() {
 }
 
 #[test]
-fn a_turn_in_a_session_resumed_at_startup_never_polls_for_an_auto_title() {
-    let mut d = driver("await-input\nassistant one\nend\n");
+fn a_titled_session_resumed_at_startup_never_polls_for_an_auto_title() {
+    let mut d = with_two_sessions("await-input\nassistant one\nend\n");
+    d.kernel.resume_id = Some(FIRST.into());
+    d.kernel.saved_messages = vec![
+        saved("user", "old question"),
+        saved("assistant", "old answer"),
+    ];
+    start_up(&mut d);
+    assert_eq!(d.state.session_title.as_deref(), Some("fix the build"));
+    finish_first_turn(&mut d, "after startup resume");
+    assert!(!d.state.auto_title_pending);
+    assert_eq!(polls_on_tick(&mut d), 0);
+}
+
+#[test]
+fn an_untitled_session_resumed_at_startup_arms_the_poll_once_after_the_next_turn() {
+    let mut d =
+        with_two_sessions("await-input\nassistant one\nend\nawait-input\nassistant two\nend\n");
     d.kernel.resume_id = Some(SECOND.into());
     d.kernel.saved_messages = vec![
         saved("user", "old question"),
@@ -957,9 +1000,55 @@ fn a_turn_in_a_session_resumed_at_startup_never_polls_for_an_auto_title() {
     ];
     start_up(&mut d);
     assert_eq!(d.state.session_title, None);
+    assert!(!d.state.auto_title_pending);
+    finish_first_turn(&mut d, "after startup resume");
+    assert!(d.state.auto_title_pending);
+    d.kernel
+        .pending_poll_events
+        .push_back(title_update(SECOND, "older notes"));
+    assert_eq!(polls_on_tick(&mut d), 1);
+    assert_eq!(d.state.session_title.as_deref(), Some("older notes"));
+
+    finish_first_turn(&mut d, "second turn after resume");
+    assert!(!d.state.auto_title_pending);
+    assert_eq!(polls_on_tick(&mut d), 0);
+}
+
+#[test]
+fn a_session_resumed_at_startup_whose_listing_is_unknown_never_polls_for_an_auto_title() {
+    let mut d = driver("await-input\nassistant one\nend\n");
+    d.kernel.resume_id = Some(SECOND.into());
+    d.kernel.saved_messages = vec![
+        saved("user", "old question"),
+        saved("assistant", "old answer"),
+    ];
+    start_up(&mut d);
     finish_first_turn(&mut d, "after startup resume");
     assert!(!d.state.auto_title_pending);
     assert_eq!(polls_on_tick(&mut d), 0);
+}
+
+#[test]
+fn an_interrupted_first_turn_still_lets_the_next_normal_turn_arm_the_poll() {
+    let mut d = driver("await-input\nassistant one\nend\nawait-input\nassistant two\nend\n");
+    d.kernel.resume_id = Some(FIRST.into());
+    d.kernel.sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [{"session_id": FIRST, "title": "first", "model": "m1", "last_modified_ns": ns_ago(5), "message_count": 2}]
+        })
+        .to_string(),
+    );
+    send(&mut d, "first");
+    d.event(key(KeyCode::Esc));
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    assert!(!d.state.auto_title_pending);
+    assert_eq!(d.state.session_title.as_deref(), Some("first"));
+
+    finish_first_turn(&mut d, "second");
+    assert!(d.state.auto_title_pending);
+    assert_eq!(polls_on_tick(&mut d), 1);
 }
 
 #[test]
@@ -1234,7 +1323,7 @@ fn a_message_typed_while_the_resume_waits_for_the_reply_is_not_sent_into_the_res
             .iter()
             .map(|q| q.text.as_str())
             .collect::<Vec<_>>(),
-        vec!["/resume (no title)", "meant for the old session"]
+        vec!["/resume (untitled session)", "meant for the old session"]
     );
     d.advance(4);
     assert!(!d.state.is_generating());
@@ -1386,4 +1475,37 @@ fn a_bare_resume_at_startup_whose_listing_fails_says_why() {
         "{}",
         screen(&d)
     );
+}
+
+#[test]
+fn an_untitled_session_uses_the_engine_placeholder_in_the_picker_but_never_in_the_tab() {
+    use metacodes_tui::app::sessions;
+    assert_eq!(sessions::NO_TITLE, "(untitled session)");
+    let untitled = sessions::SessionEntry {
+        session_id: SECOND.into(),
+        display_label: "(untitled session)".into(),
+        ..Default::default()
+    };
+    assert_eq!(sessions::title(&untitled), "(untitled session)");
+    assert_eq!(sessions::session_title(&untitled), None);
+    let bare = sessions::SessionEntry {
+        session_id: SECOND.into(),
+        ..Default::default()
+    };
+    assert_eq!(sessions::title(&bare), "(untitled session)");
+
+    let mut d = driver("await-input\nassistant done\nend\n");
+    finish_first_turn(&mut d, "hello");
+    d.kernel
+        .pending_poll_events
+        .push_back(metacodes_tui::kernel::CoreEvent::SessionTitleUpdated(
+            metacodes_tui::kernel::event::SessionTitleUpdated {
+                session_id: FIRST.into(),
+                title: String::new(),
+                display_label: "(untitled session)".into(),
+                title_source: "guess".into(),
+            },
+        ));
+    d.event(Event::Tick);
+    assert_eq!(d.state.session_title, None);
 }

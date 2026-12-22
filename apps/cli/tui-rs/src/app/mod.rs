@@ -2072,13 +2072,7 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             return Vec::new();
         }
         CoreEvent::SessionTitleUpdated(updated) => {
-            let raw = if !updated.title.trim().is_empty() {
-                updated.title.trim()
-            } else {
-                updated.display_label.trim()
-            };
-            let clean = crate::term::title::sanitize(raw);
-            state.session_title = (!clean.is_empty()).then_some(clean);
+            state.session_title = sessions::tab_title(&updated.title);
             state.auto_title_pending = false;
             state.auto_title_armed_at = None;
             state.auto_title_polled_at = None;
@@ -2231,7 +2225,7 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     state.phase = Phase::Input;
     let end_turn = end.stop == Some(StopReason::EndTurn)
         || (end.stop.is_none() && end.outcome == RunOutcome::Completed);
-    if end_turn && !state.auto_title_ever_armed && state.session_title.is_none() {
+    if end_turn && !state.auto_title_ever_armed {
         state.auto_title_ever_armed = true;
         state.auto_title_pending = true;
         state.auto_title_armed_at = Some(state.clock);
@@ -2489,6 +2483,7 @@ fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
                     id: resume.id,
                     line: resume.line,
                     title: resume.title,
+                    untitled: resume.untitled,
                 }),
                 Effect::Redraw,
             ];

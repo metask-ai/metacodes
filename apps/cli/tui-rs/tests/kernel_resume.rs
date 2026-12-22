@@ -1118,3 +1118,67 @@ fn a_session_that_does_not_persist_its_transcript_asks_for_no_auto_title() {
         );
     });
 }
+
+#[test]
+fn this_tree_kernel_never_skips_the_revision_37_tests() {
+    use metacodes_tui::kernel::real::ABI_REVISION;
+    use metacodes_tui::kernel::real::SUPPORTS_AUTO_TITLE;
+    use metacodes_tui::kernel::real::SUPPORTS_RENAME_SESSION;
+    let tree_raw = include_str!("../../../../sdk/rust/src/raw.rs");
+    let tree_revision: u32 = tree_raw
+        .lines()
+        .find_map(|line| line.strip_prefix("pub const METASK_AGENTCORE_ABI_REVISION: u32 = "))
+        .and_then(|rest| rest.trim_end_matches(';').parse().ok())
+        .expect("this tree's ABI revision");
+    assert!(
+        tree_revision >= 37,
+        "this tree's kernel is revision {tree_revision}"
+    );
+    if ABI_REVISION < tree_revision {
+        eprintln!(
+            "linked kernel revision {ABI_REVISION} is older than this tree's {tree_revision}; the revision 37 tests run in TUI kernel"
+        );
+        assert!(!SUPPORTS_AUTO_TITLE || ABI_REVISION >= 37);
+        return;
+    }
+    assert!(
+        SUPPORTS_AUTO_TITLE,
+        "auto_title_code not detected in this tree's bindings"
+    );
+    assert!(
+        SUPPORTS_RENAME_SESSION,
+        "rename_session not detected in this tree's bindings"
+    );
+    assert!(!kernel_support::skip_below_abi_revision(37));
+}
+
+#[test]
+fn renaming_on_a_kernel_without_rename_session_says_it_is_unsupported() {
+    use metacodes_tui::kernel::real::SUPPORTS_RENAME_SESSION;
+    if SUPPORTS_RENAME_SESSION {
+        return;
+    }
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("first answer".into())]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        kernel.run_input("initial task").expect("run");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let active = kernel.resume_id().expect("persisted session");
+        for session_id in [active, "0123456789abcdef01234699".to_string()] {
+            let refused = kernel
+                .call(&Call::RenameSession {
+                    session_id,
+                    custom_title: "new name".into(),
+                })
+                .expect_err("rename on an old kernel");
+            assert!(
+                refused.contains("Unsupported: renaming")
+                    && refused.contains("needs AgentCore ABI revision 37 or newer"),
+                "{refused}"
+            );
+        }
+    });
+}

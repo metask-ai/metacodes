@@ -469,7 +469,8 @@ fn run_fake(args: Args, handoff: LaunchHandoff) -> i32 {
 }
 
 pub fn start_refusal(detail: &str) -> (String, i32) {
-    if detail.starts_with("error: --resume:") {
+    if detail.starts_with("error: --resume:") || detail.starts_with("error: cannot resume session ")
+    {
         (format!("{detail}\n"), EXIT_FAILURE)
     } else {
         (format!("error: {detail}\n"), EXIT_USAGE)

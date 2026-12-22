@@ -3,8 +3,13 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
+#[path = "src/abi_features.rs"]
+mod abi_features;
 #[path = "src/link_mode.rs"]
 mod link_mode;
+
+use abi_features::AbiFeatures;
+use abi_features::RELEASE_ENV;
 
 use link_mode::parse_link_mode;
 use link_mode::LinkMode;
@@ -41,11 +46,30 @@ fn link_mode() -> Result<LinkMode, String> {
 
 fn emit_abi_cfgs(bundle: &Path) -> Result<(), String> {
     println!("cargo:rustc-check-cfg=cfg(agentcore_has_sessions_dir)");
-    let raw_path = bundle.join("bindings/rust/src/raw.rs");
-    if raw_path.is_file() {
-        let raw_src = read(&raw_path)?;
-        if raw_src.contains("pub sessions_dir:") {
-            println!("cargo:rustc-cfg=agentcore_has_sessions_dir");
+    println!("cargo:rustc-check-cfg=cfg(agentcore_has_auto_title)");
+    println!("cargo:rustc-check-cfg=cfg(agentcore_has_rename_session)");
+    println!("cargo:rerun-if-env-changed={RELEASE_ENV}");
+    let source = |name: &str| -> Result<String, String> {
+        let path = bundle.join("bindings/rust/src").join(name);
+        if path.is_file() {
+            read(&path)
+        } else {
+            Ok(String::new())
+        }
+    };
+    let features = AbiFeatures::probe(&source("raw.rs")?, &source("lib.rs")?);
+    if features.sessions_dir {
+        println!("cargo:rustc-cfg=agentcore_has_sessions_dir");
+    }
+    if features.auto_title {
+        println!("cargo:rustc-cfg=agentcore_has_auto_title");
+    }
+    if features.rename_session {
+        println!("cargo:rustc-cfg=agentcore_has_rename_session");
+    }
+    if env::var_os(RELEASE_ENV).is_some_and(|v| v == "1") {
+        if let Some(gap) = features.release_gap() {
+            return Err(gap);
         }
     }
     Ok(())

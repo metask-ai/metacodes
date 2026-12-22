@@ -66,6 +66,10 @@ impl SessionEntry {
         }
     }
 
+    pub fn untitled(&self) -> bool {
+        self.custom_title.trim().is_empty() && self.auto_title.trim().is_empty()
+    }
+
     pub fn is_read_only_future(&self) -> bool {
         self.format_version > 1
     }
@@ -83,15 +87,13 @@ struct RenameResponse {
     session_id: String,
     #[serde(default)]
     title: String,
-    #[serde(default)]
-    display_label: String,
 }
 
 pub const LINE_LIST_MAX: usize = 50;
 pub const MAX_CUSTOM_TITLE_BYTES: usize = 256;
 pub const EMPTY: &str = "No previous sessions in this project.";
 pub const NO_MATCH: &str = "no session matches the filter";
-pub const NO_TITLE: &str = "(no title)";
+pub const NO_TITLE: &str = "(untitled session)";
 pub const DISMISSED: &str = "Resume picker dismissed";
 pub const LINE_MODE_HINT: &str =
     "Run `metacodes --resume \"<title>\"` to resume, or open an interactive terminal to search.";
@@ -180,6 +182,7 @@ pub struct ConfirmedResume {
     pub id: String,
     pub line: String,
     pub title: Option<String>,
+    pub untitled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -633,15 +636,11 @@ pub fn shown(text: &str) -> String {
 }
 
 pub fn session_title(entry: &SessionEntry) -> Option<String> {
-    let raw = if !entry.title.trim().is_empty() {
-        entry.title.trim()
-    } else {
-        entry.display_label.trim()
-    };
-    if raw.is_empty() {
-        return None;
-    }
-    let clean = crate::term::title::sanitize(raw);
+    tab_title(&entry.title)
+}
+
+pub fn tab_title(title: &str) -> Option<String> {
+    let clean = crate::term::title::sanitize(title.trim());
     (!clean.is_empty()).then_some(clean)
 }
 
@@ -652,6 +651,18 @@ pub fn title(entry: &SessionEntry) -> String {
     } else {
         label
     }
+}
+
+pub fn current_entry<K: crate::kernel::Kernel + ?Sized>(kernel: &mut K) -> Option<SessionEntry> {
+    let owned = kernel.resume_id()?;
+    let crate::kernel::Reply::Json(json) = kernel.call(&crate::kernel::Call::ListSessions).ok()?
+    else {
+        return None;
+    };
+    parse(&json)
+        .ok()?
+        .into_iter()
+        .find(|entry| entry.session_id == owned)
 }
 
 pub fn session_title_in(list: &[SessionEntry], session_id: &str) -> Option<String> {
@@ -674,6 +685,17 @@ pub fn current_title<K: crate::kernel::Kernel + ?Sized>(
     };
     let list = parse(&json).ok()?;
     Some(session_title_in(&list, &owned))
+}
+
+pub fn resume_failure(label: &str, detail: &str, status_line: &str) -> String {
+    let clean = crate::term::title::sanitize(label);
+    let label = if clean.is_empty() { NO_TITLE } else { &clean };
+    let reason = if detail.trim().is_empty() {
+        status_line
+    } else {
+        detail
+    };
+    format!("error: cannot resume session '{label}': {}", shown(reason))
 }
 
 pub fn hint_target(
@@ -787,6 +809,7 @@ fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
             let id = entry.session_id.clone();
             let line = format!("/resume {}", title(entry));
             let session_title = session_title(entry);
+            let untitled = entry.untitled();
             state.close_segment();
             if state.is_generating() {
                 return super::hold_confirmed_resume(
@@ -795,6 +818,7 @@ fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
                         id,
                         line,
                         title: session_title,
+                        untitled,
                     },
                 );
             }
@@ -803,6 +827,7 @@ fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
                     id,
                     line,
                     title: session_title,
+                    untitled,
                 }),
                 Effect::Redraw,
             ]
@@ -874,13 +899,7 @@ pub fn renamed(
     match outcome {
         Ok(json) => {
             if let Ok(parsed) = serde_json::from_str::<RenameResponse>(&json) {
-                let raw = if !parsed.title.trim().is_empty() {
-                    parsed.title.trim()
-                } else {
-                    parsed.display_label.trim()
-                };
-                let clean = crate::term::title::sanitize(raw);
-                let new_title = (!clean.is_empty()).then_some(clean);
+                let new_title = tab_title(&parsed.title);
                 if active_match {
                     state.session_title = new_title;
                     state.auto_title_pending = false;
@@ -919,7 +938,12 @@ pub fn renamed(
     }
 }
 
-pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Vec<Effect> {
+pub fn resumed(
+    state: &mut UiState,
+    line: &str,
+    messages: &[SavedMessage],
+    untitled: bool,
+) -> Vec<Effect> {
     let dropped = std::mem::take(&mut state.queued);
     state.pending_resume = None;
     state.pending_skill_changes.clear();
@@ -931,7 +955,7 @@ pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Ve
     state.auto_title_pending = false;
     state.auto_title_armed_at = None;
     state.auto_title_polled_at = None;
-    state.auto_title_ever_armed = true;
+    state.auto_title_ever_armed = !untitled;
     state.loop_remaining = None;
     state.session_epoch = state.session_epoch.wrapping_add(1);
     state.context_tokens = 0;
