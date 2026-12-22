@@ -1070,7 +1070,7 @@ fn abiCompactResult(abi: *WebAbi, wb: *WebBackend) void {
     const ok = result.outcome_code != sdk.types.COMPACT_ABORTED;
     const message = switch (result.outcome_code) {
         sdk.types.COMPACT_NO_CHANGE => "nothing to compact",
-        sdk.types.COMPACT_ABORTED => "compact aborted",
+        sdk.types.COMPACT_ABORTED => nonEmpty(abi.session.lastRefusal()) orelse "compact aborted",
         else => std.fmt.bufPrint(&buf, "compacted ({d} → {d} context tokens)", .{ result.before_context_tokens, result.after_context_tokens }) catch "compacted",
     };
     wb.journalHost(.{ .command_result = .{ .command = "compact", .ok = ok, .error_name = if (ok) null else "CompactAborted", .message = message } });

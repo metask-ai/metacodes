@@ -515,9 +515,9 @@ impl FakeKernel {
     }
 
     fn compact_outcome(&self) -> Option<Result<super::CompactReport, String>> {
-        match (&self.compact_failure, self.compact_report) {
+        match (&self.compact_failure, &self.compact_report) {
             (Some(why), _) => Some(Err(why.clone())),
-            (None, report) => report.map(Ok),
+            (None, report) => report.clone().map(Ok),
         }
     }
 

@@ -1489,6 +1489,7 @@ pub const CompactOptions = struct {
     /// the existing Conversation replacement linearization point. Default
     /// callers retain the canonical degraded-compaction behavior.
     commit_guard: ?CompactCommitGuard = null,
+    on_summary_failure: compact_kernel.SummaryFailurePolicy = .degrade,
 };
 
 /// Synchronous isolated execution hook used by a facade that needs a fresh
@@ -4414,6 +4415,7 @@ pub const AgentSession = struct {
                     .ctx = &commit_context,
                     .commit_fn = commitCompact,
                 },
+                .on_summary_failure = options.on_summary_failure,
             },
         );
     }

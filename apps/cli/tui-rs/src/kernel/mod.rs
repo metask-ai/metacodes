@@ -349,7 +349,7 @@ impl Slot {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompactReport {
     pub outcome: CompactOutcome,
     pub before_tokens: u64,
@@ -357,6 +357,7 @@ pub struct CompactReport {
     pub messages: u64,
     pub window_tokens: u64,
     pub threshold: u64,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

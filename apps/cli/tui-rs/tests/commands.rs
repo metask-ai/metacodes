@@ -335,6 +335,7 @@ fn compact_reports_the_kernel_result_in_the_zig_words() {
         messages,
         window_tokens: 200_000,
         threshold: 100_000,
+        reason: String::new(),
     };
     for (report, text) in [
         (
@@ -373,9 +374,55 @@ fn compact_reports_the_kernel_result_in_the_zig_words() {
         ..Default::default()
     });
     send(&mut d, "/compact");
-    assert_eq!(last(&d).1, "Compaction was interrupted; nothing changed.");
+    assert_eq!(last(&d).1, "Compaction cancelled; history was not changed.");
     send(&mut d, "/compact now");
     assert_eq!(last(&d).1, "/compact takes no arguments");
+}
+
+#[test]
+fn a_compact_that_could_not_make_its_summary_says_why_and_that_history_was_kept() {
+    let mut d = driver("");
+    for (reason, text) in [
+        (
+            "compact: the summary request failed with HTTP 400: bad \x1b[31mrequest; the Conversation is unchanged",
+            "Compaction failed: the summary request failed with HTTP 400: bad \u{FFFD}[31mrequest; history was not changed. Run /compact to try again.",
+        ),
+        (
+            "compact: the model declined to write the summary (stop reason refusal); the Conversation is unchanged",
+            "Compaction failed: the model declined to write the summary (stop reason refusal); history was not changed. Run /compact to try again.",
+        ),
+        (
+            "compact: the checkpoint budget does not allow the summary; the Conversation is unchanged",
+            "Compaction failed: the checkpoint budget does not allow the summary; history was not changed.",
+        ),
+    ] {
+        d.kernel.compact_report = Some(CompactReport {
+            outcome: CompactOutcome::Aborted,
+            before_tokens: 120_000,
+            after_tokens: 120_000,
+            reason: reason.into(),
+            ..Default::default()
+        });
+        send(&mut d, "/compact");
+        assert_eq!(last(&d), (CellKind::ResultDanger, text.into()));
+    }
+}
+
+#[test]
+fn a_compact_the_user_cancelled_says_cancelled() {
+    let mut d = driver("");
+    d.kernel.compact_report = Some(CompactReport {
+        outcome: CompactOutcome::Aborted,
+        ..Default::default()
+    });
+    send(&mut d, "/compact");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Compaction cancelled; history was not changed.".into()
+        )
+    );
 }
 
 fn saved(role: &str, text: &str) -> SavedMessage {

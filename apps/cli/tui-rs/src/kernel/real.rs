@@ -830,6 +830,7 @@ struct Compaction {
 fn compact_report(
     result: &raw::metask_agentcore_compact_result_v1,
     messages: u64,
+    reason: String,
 ) -> super::CompactReport {
     use super::CompactOutcome;
     super::CompactReport {
@@ -844,6 +845,7 @@ fn compact_report(
         messages,
         window_tokens: result.window_tokens,
         threshold: result.manual_compact_threshold,
+        reason,
     }
 }
 
@@ -3975,7 +3977,7 @@ impl RealKernel {
                 let status =
                     unsafe { call(session.0, compact_id, &mut result, error.as_mut_ptr()) };
                 let outcome = check(status, &error)
-                    .map(|()| compact_report(&result, messages))
+                    .map(|()| compact_report(&result, messages, buffer_text(&error)))
                     .map_err(|err| err.to_string());
                 let succeeded = outcome.is_ok();
                 running.store(false, Ordering::SeqCst);
