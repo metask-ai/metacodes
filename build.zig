@@ -561,7 +561,13 @@ fn addRunnerExecutable(b: *std.Build, target: std.Build.ResolvedTarget, build_in
     });
     module.addOptions("build_info", build_info);
     addRunnerInternal(b, module);
-    return b.addExecutable(.{ .name = "metacodes-runner", .root_module = module });
+    const exe = b.addExecutable(.{ .name = "metacodes-runner", .root_module = module });
+    exe.link_data_sections = needsCoffTlsDataSections(target.result);
+    return exe;
+}
+
+pub fn needsCoffTlsDataSections(target: std.Target) bool {
+    return target.os.tag == .windows and target.cpu.arch == .aarch64;
 }
 
 /// `-Dbuild-commit` names the commit when no repository is available (an

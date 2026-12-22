@@ -246,6 +246,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     });
     // Non-Zig consumers do not implicitly link Zig's compiler_rt builtins.
     agentcore_lib.bundle_compiler_rt = true;
+    agentcore_lib.link_data_sections = root.needsCoffTlsDataSections(target.result);
     const agentcore_symbol_gate_cmd = b.addRunArtifact(agentcore_symbol_gate_tool);
     agentcore_symbol_gate_cmd.addFileArg(agentcore_lib.getEmittedBin());
     isolateHome(agentcore_symbol_gate_cmd, "agentcore-symbol-gate-static");
@@ -265,6 +266,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .use_llvm = true,
         .use_lld = target.result.ofmt != .macho,
     });
+    agentcore_shared_lib.link_data_sections = root.needsCoffTlsDataSections(target.result);
     if (target.result.ofmt == .elf)
         agentcore_shared_lib.setVersionScript(b.path("packages/agentcore/shared_exports.map"));
     const agentcore_shared_gate_cmd = b.addRunArtifact(agentcore_symbol_gate_tool);
