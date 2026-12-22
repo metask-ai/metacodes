@@ -140,7 +140,7 @@ fn spawn_lean_wait_watcher(
     done: Arc<AtomicBool>,
     prefix_dir: Option<PathBuf>,
     state_dir: PathBuf,
-    workspace_root: PathBuf,
+    rules: super::lean_wait::RulesPlace,
     bridge: Arc<Bridge>,
 ) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
@@ -148,7 +148,7 @@ fn spawn_lean_wait_watcher(
         .spawn(move || {
             let mut shown = false;
             while !done.load(Ordering::SeqCst) && !bridge.aborting.load(Ordering::SeqCst) {
-                let active = lean_wait_active(prefix_dir.as_deref(), &state_dir, &workspace_root);
+                let active = lean_wait_active(prefix_dir.as_deref(), &state_dir, &rules.lookup());
                 if active && !shown {
                     shown = true;
                     (bridge.sink)(KernelMsg::LeanWait(true));
@@ -1873,10 +1873,15 @@ impl RealKernel {
             };
             (run.skill_id, run.catalog_revision, arguments)
         });
+        let lean_rules = super::lean_wait::RulesPlace::for_session(
+            &self.config.state_dir,
+            self.config.sessions_dir.as_deref(),
+            &self.config.workspace_root,
+            &self.session_id().unwrap_or_default(),
+        );
         let watch_lean = constraints_enforce_project_rules(&constraints)
-            && has_active_project_rules(&self.config.state_dir, &self.config.workspace_root);
+            && has_active_project_rules(&lean_rules.lookup());
         let lean_state_dir = self.config.state_dir.clone();
-        let lean_workspace_root = self.config.workspace_root.clone();
         let lean_prefix_dir = watch_lean.then(detect_prefix_dir).flatten();
         let max_turns = self.config.max_turns;
         let spawned = std::thread::Builder::new()
@@ -1902,7 +1907,7 @@ impl RealKernel {
                             lean_done.clone(),
                             lean_prefix_dir,
                             lean_state_dir,
-                            lean_workspace_root,
+                            lean_rules,
                             bridge.clone(),
                         )
                     })

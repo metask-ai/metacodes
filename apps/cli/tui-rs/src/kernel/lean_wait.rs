@@ -108,52 +108,285 @@ fn normalize_canonical(raw: &str, windows_style: bool) -> String {
     s
 }
 
-pub fn workspace_cwd_hashes(workspace_root: &Path) -> Vec<String> {
-    let mut hashes = Vec::new();
-    let mut push_unique = |candidate: &str| {
-        if candidate.is_empty() {
-            return;
-        }
-        let h = cwd_hash_hex(candidate);
-        if !hashes.contains(&h) {
-            hashes.push(h);
-        }
-    };
-
-    if let Ok(resolved) = workspace_root.canonicalize()
-        && let Some(text) = resolved.to_str()
-    {
-        let canonical = normalize_canonical(text, cfg!(windows));
-        push_unique(&canonical);
-    }
-
-    if let Some(raw) = workspace_root.to_str() {
-        push_unique(raw);
-        if cfg!(windows) {
-            push_unique(&raw.replace('\\', "/"));
-        }
-    }
-
-    hashes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashStyle {
+    Host,
+    Posix,
+    Windows,
 }
 
-pub fn has_active_project_rules(state_dir: &Path, workspace_root: &Path) -> bool {
-    let legacy = state_dir.join("project-rules").join("active.json");
-    if std::fs::symlink_metadata(legacy).is_ok() {
-        return true;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CwdHashes {
+    pub canonical: String,
+    pub legacy: Vec<String>,
+}
+
+impl CwdHashes {
+    fn new(canonical: String) -> Self {
+        Self {
+            canonical,
+            legacy: Vec::new(),
+        }
     }
-    let projects_dir = state_dir.join("projects");
-    workspace_cwd_hashes(workspace_root)
-        .into_iter()
-        .any(|hash| {
-            std::fs::symlink_metadata(
-                projects_dir
-                    .join(hash)
-                    .join("project-rules")
-                    .join("active.json"),
-            )
-            .is_ok()
-        })
+
+    fn add_legacy(&mut self, hash: String) {
+        if hash != self.canonical && !self.legacy.contains(&hash) && self.legacy.len() < 2 {
+            self.legacy.push(hash);
+        }
+    }
+}
+
+fn normalized(raw: &str, windows_style: bool) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if windows_style && raw.starts_with(r"\\?\") && !raw.starts_with(r"\\?\UNC\") {
+        let rest = &raw[4..];
+        let bytes = rest.as_bytes();
+        if !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':') {
+            return None;
+        }
+    }
+    Some(normalize_canonical(raw, windows_style))
+}
+
+fn hashes_for_style(raw: &str, windows_style: bool) -> CwdHashes {
+    let canon = normalized(raw, windows_style);
+    let mut out = CwdHashes::new(cwd_hash_hex(canon.as_deref().unwrap_or(raw)));
+    if !raw.is_empty() {
+        out.add_legacy(cwd_hash_hex(raw));
+    }
+    if windows_style && let Some(canon) = &canon {
+        out.add_legacy(cwd_hash_hex(&canon.replace('/', "\\")));
+    }
+    out
+}
+
+pub fn canonical_session_cwd(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('\0') || !Path::new(raw).is_absolute() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(raw).ok()?;
+    normalized(resolved.to_str()?, cfg!(windows))
+}
+
+pub fn session_cwd_hashes(raw: &str, style: HashStyle) -> CwdHashes {
+    match style {
+        HashStyle::Posix => hashes_for_style(raw, false),
+        HashStyle::Windows => hashes_for_style(raw, true),
+        HashStyle::Host => match canonical_session_cwd(raw) {
+            Some(canon) => {
+                let mut out = CwdHashes::new(cwd_hash_hex(&canon));
+                if !raw.is_empty() {
+                    out.add_legacy(cwd_hash_hex(raw));
+                }
+                if cfg!(windows) {
+                    out.add_legacy(cwd_hash_hex(&canon.replace('/', "\\")));
+                }
+                out
+            }
+            None => hashes_for_style(raw, cfg!(windows)),
+        },
+    }
+}
+
+pub fn session_cwd_hash(raw: &str) -> String {
+    session_cwd_hashes(raw, HashStyle::Host).canonical
+}
+
+fn is_sep(b: u8) -> bool {
+    b == b'/' || b == b'\\'
+}
+
+pub fn find_repo_root(start: &str) -> Option<String> {
+    let bytes = start.as_bytes();
+    let mut dir_len = bytes.len();
+    while dir_len > 1 && is_sep(bytes[dir_len - 1]) {
+        dir_len -= 1;
+    }
+    while dir_len > 0 {
+        let dir = &start[..dir_len];
+        if std::fs::symlink_metadata(format!("{dir}/.git")).is_ok()
+            || Path::new(&format!("{dir}/.git")).exists()
+        {
+            return Some(dir.to_string());
+        }
+        if dir_len == 1 {
+            break;
+        }
+        let mut parent_len = dir_len;
+        while parent_len > 1 && !is_sep(bytes[parent_len - 1]) {
+            parent_len -= 1;
+        }
+        while parent_len > 1 && is_sep(bytes[parent_len - 1]) {
+            parent_len -= 1;
+        }
+        if parent_len == dir_len {
+            break;
+        }
+        dir_len = parent_len;
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RulesLookup<'a> {
+    pub session_dir: &'a str,
+    pub state_root: Option<&'a str>,
+    pub project_root: &'a str,
+    pub cwd: &'a str,
+    pub legacy_root: Option<&'a str>,
+}
+
+fn is_cwd_hash(text: &str) -> bool {
+    text.len() == 16 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn rules_candidates(lookup: &RulesLookup<'_>, style: HashStyle) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut add_root = |roots: &mut Vec<String>, root: &str| {
+        if !root.is_empty() && !roots.iter().any(|r| r == root) {
+            roots.push(root.to_string());
+        }
+    };
+    if style == HashStyle::Host {
+        let start = if lookup.cwd.is_empty() {
+            lookup.project_root
+        } else {
+            lookup.cwd
+        };
+        if !start.is_empty()
+            && let Some(repo) = find_repo_root(start)
+        {
+            add_root(&mut roots, &repo);
+        }
+    }
+    add_root(&mut roots, lookup.project_root);
+    add_root(&mut roots, lookup.cwd);
+
+    let per_root: Vec<CwdHashes> = roots
+        .iter()
+        .map(|root| session_cwd_hashes(root, style))
+        .collect();
+    let mut hashes: Vec<String> = Vec::new();
+    for entry in &per_root {
+        if !hashes.contains(&entry.canonical) {
+            hashes.push(entry.canonical.clone());
+        }
+    }
+    for entry in &per_root {
+        for legacy in &entry.legacy {
+            if !hashes.contains(legacy) {
+                hashes.push(legacy.clone());
+            }
+        }
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut add = |candidate: String| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    let non_empty = |root: Option<&'_ str>| root.filter(|r| !r.is_empty()).map(str::to_string);
+    if let Some(state) = non_empty(lookup.state_root) {
+        for hash in &hashes {
+            add(format!("{state}/projects/{hash}/project-rules"));
+        }
+    }
+    let session_parent = Path::new(lookup.session_dir)
+        .parent()
+        .and_then(Path::to_str)
+        .unwrap_or("");
+    add(format!("{session_parent}/project-rules"));
+    let session_hash = Path::new(session_parent)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let session_hash_is_cwd_hash = is_cwd_hash(session_hash);
+    if session_hash_is_cwd_hash
+        && let Some(projects_dir) = Path::new(session_parent).parent().and_then(Path::to_str)
+    {
+        for hash in &hashes {
+            add(format!("{projects_dir}/{hash}/project-rules"));
+        }
+    }
+    if let Some(legacy) = non_empty(lookup.legacy_root) {
+        if session_hash_is_cwd_hash {
+            add(format!("{legacy}/projects/{session_hash}/project-rules"));
+        }
+        for hash in &hashes {
+            add(format!("{legacy}/projects/{hash}/project-rules"));
+        }
+    }
+    candidates
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RulesFound {
+    None,
+    Found(String),
+    Unavailable(String),
+}
+
+pub fn lookup_active_rules(lookup: &RulesLookup<'_>, style: HashStyle) -> RulesFound {
+    for candidate in rules_candidates(lookup, style) {
+        match std::fs::symlink_metadata(format!("{candidate}/active.json")) {
+            Ok(_) => return RulesFound::Found(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return RulesFound::Unavailable(candidate),
+        }
+    }
+    RulesFound::None
+}
+
+pub fn has_active_project_rules(lookup: &RulesLookup<'_>) -> bool {
+    matches!(
+        lookup_active_rules(lookup, HashStyle::Host),
+        RulesFound::Found(_)
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RulesPlace {
+    pub session_dir: String,
+    pub state_root: String,
+    pub workspace_root: String,
+    pub legacy_root: Option<String>,
+}
+
+impl RulesPlace {
+    pub fn for_session(
+        state_dir: &Path,
+        sessions_dir: Option<&Path>,
+        workspace_root: &Path,
+        session_id: &str,
+    ) -> Self {
+        let state_root = state_dir.display().to_string();
+        let sessions_root = sessions_dir.unwrap_or(state_dir).display().to_string();
+        let workspace_root = workspace_root.display().to_string();
+        let session_dir = format!(
+            "{sessions_root}/projects/{}/{session_id}",
+            session_cwd_hash(&workspace_root)
+        );
+        let legacy_root = (sessions_root != state_root).then(|| state_root.clone());
+        Self {
+            session_dir,
+            state_root,
+            workspace_root,
+            legacy_root,
+        }
+    }
+
+    pub fn lookup(&self) -> RulesLookup<'_> {
+        RulesLookup {
+            session_dir: &self.session_dir,
+            state_root: Some(&self.state_root),
+            project_root: &self.workspace_root,
+            cwd: &self.workspace_root,
+            legacy_root: self.legacy_root.as_deref(),
+        }
+    }
 }
 
 pub fn lean_install_dir_active(dir: &Path) -> bool {
@@ -175,9 +408,9 @@ pub fn lean_install_dir_active(dir: &Path) -> bool {
 pub fn lean_wait_active(
     prefix_dir: Option<&Path>,
     state_dir: &Path,
-    workspace_root: &Path,
+    rules: &RulesLookup<'_>,
 ) -> bool {
-    if !has_active_project_rules(state_dir, workspace_root) {
+    if !has_active_project_rules(rules) {
         return false;
     }
     if let Some(prefix) = prefix_dir
@@ -209,17 +442,25 @@ mod tests {
     #[test]
     fn lean_wait_active_uses_writable_lock_handle_and_scopes_to_cwd() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let state = tmp.path().join("state");
-        let prefix = tmp.path().join("prefix");
-        let current = tmp.path().join("current-project");
-        let other = tmp.path().join("other-project");
+        let base = tmp.path().canonicalize().expect("canonical tempdir");
+        let state = base.join("state");
+        let prefix = base.join("prefix");
+        let current = base.join("current-project");
+        let other = base.join("other-project");
         let target = prefix.join("libexec").join("metacodes");
         std::fs::create_dir_all(&state).expect("mkdir state");
         std::fs::create_dir_all(&current).expect("mkdir current");
         std::fs::create_dir_all(&other).expect("mkdir other");
         std::fs::create_dir_all(&target).expect("mkdir target");
+        let sid = "0123456789abcdef01234601";
+        let current_place = RulesPlace::for_session(&state, None, &current, sid);
+        let other_place = RulesPlace::for_session(&state, None, &other, sid);
 
-        assert!(!lean_wait_active(Some(&prefix), &state, &current));
+        assert!(!lean_wait_active(
+            Some(&prefix),
+            &state,
+            &current_place.lookup()
+        ));
 
         let lock_path = target.join("install.lock");
         let holder = std::fs::OpenOptions::new()
@@ -231,44 +472,56 @@ mod tests {
             .expect("open lock");
         holder.try_lock().expect("acquire exclusive lock");
 
-        let other_hash = workspace_cwd_hashes(&other)
-            .into_iter()
-            .next()
-            .expect("other hash");
         let other_rules = state
             .join("projects")
-            .join(other_hash)
+            .join(session_cwd_hash(other.to_str().unwrap()))
             .join("project-rules");
         std::fs::create_dir_all(&other_rules).expect("mkdir other rules");
         std::fs::write(other_rules.join("active.json"), "{}").expect("write other active");
 
-        assert!(has_active_project_rules(&state, &other));
-        assert!(!lean_wait_active(Some(&prefix), &state, &other));
+        assert!(has_active_project_rules(&other_place.lookup()));
+        assert!(!lean_wait_active(
+            Some(&prefix),
+            &state,
+            &other_place.lookup()
+        ));
 
         std::fs::create_dir_all(target.join("staging")).expect("mkdir staging");
 
-        assert!(!has_active_project_rules(&state, &current));
-        assert!(!lean_wait_active(Some(&prefix), &state, &current));
-        assert!(has_active_project_rules(&state, &other));
-        assert!(lean_wait_active(Some(&prefix), &state, &other));
+        assert!(!has_active_project_rules(&current_place.lookup()));
+        assert!(!lean_wait_active(
+            Some(&prefix),
+            &state,
+            &current_place.lookup()
+        ));
+        assert!(has_active_project_rules(&other_place.lookup()));
+        assert!(lean_wait_active(
+            Some(&prefix),
+            &state,
+            &other_place.lookup()
+        ));
 
-        let current_hash = workspace_cwd_hashes(&current)
-            .into_iter()
-            .next()
-            .expect("current hash");
         let current_rules = state
             .join("projects")
-            .join(current_hash)
+            .join(session_cwd_hash(current.to_str().unwrap()))
             .join("project-rules");
         std::fs::create_dir_all(&current_rules).expect("mkdir current rules");
         std::fs::write(current_rules.join("active.json"), "{}").expect("write current active");
 
-        assert!(has_active_project_rules(&state, &current));
-        assert!(lean_wait_active(Some(&prefix), &state, &current));
+        assert!(has_active_project_rules(&current_place.lookup()));
+        assert!(lean_wait_active(
+            Some(&prefix),
+            &state,
+            &current_place.lookup()
+        ));
 
         holder.unlock().expect("unlock lock");
         drop(holder);
-        assert!(!lean_wait_active(Some(&prefix), &state, &current));
+        assert!(!lean_wait_active(
+            Some(&prefix),
+            &state,
+            &current_place.lookup()
+        ));
 
         assert!(constraints_enforce_project_rules(
             r#"{"project_rules":true}"#
