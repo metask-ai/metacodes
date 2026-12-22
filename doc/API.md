@@ -1392,8 +1392,8 @@ In this exit hint and in CLI resume hints (`import`, `feedback reproduce`,
 and fallback hints), macOS and Linux quote the label with single quotes
 (`--resume '<display_label>'`), while Windows uses double quotes
 (`--resume "<display_label>"`), which `cmd.exe` and PowerShell both read; a
-label containing `"`, `$`, `` ` ``, `%`, `!`, `^`, a control character or a
-trailing `\` falls back to bare `--resume` with the line `This title cannot be
+label containing `"`, `“`, `”`, `„`, `$`, `` ` ``, `%`, `!`, `^`, a control
+character or a trailing `\` falls back to bare `--resume` with the line `This title cannot be
 quoted for every Windows shell; pick the session from the list.`, and a
 `--state-dir`/`--sessions-dir` that cannot be quoted that way drops the hint.
 The rule is pinned by `tests/fixtures/resume_hint_quote_vectors.json`.

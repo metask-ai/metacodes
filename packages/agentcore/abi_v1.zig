@@ -2263,6 +2263,10 @@ const AbiSession = struct {
     }
 
     fn computeLiveDisplayLabel(self: *AbiSession, arena: std.mem.Allocator, fallback: []const u8) []const u8 {
+        return core.session_query.displayLabelOrUntitled(self.computeLiveDisplayLabelRaw(arena, fallback));
+    }
+
+    fn computeLiveDisplayLabelRaw(self: *AbiSession, arena: std.mem.Allocator, fallback: []const u8) []const u8 {
         var f: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
         const root_path = auth_login.resolvedSessionsRoot(&f) catch return fallback;
         if (root_path.len == 0) return fallback;

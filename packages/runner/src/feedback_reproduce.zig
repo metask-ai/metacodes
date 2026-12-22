@@ -336,7 +336,7 @@ fn reportId(arena: std.mem.Allocator, report: ?[]const u8) ?[]const u8 {
 fn summary(arena: std.mem.Allocator, report: ?[]const u8, report_id: []const u8) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    try w.print("Feedback report {s}\n", .{report_id});
+    try w.print("Feedback report {s}\n", .{try session_query.sanitizeTerminalDisplay(arena, report_id)});
     const bytes = report orelse {
         try w.writeAll("  (no report.json in the bundle)\n");
         return out.written();
@@ -347,38 +347,38 @@ fn summary(arena: std.mem.Allocator, report: ?[]const u8, report_id: []const u8)
     };
     if (value != .object) return out.written();
     const root = value.object;
-    for ([_][]const u8{ "kind", "created_at", "session_id" }) |name| try line(w, name, root.get(name));
+    for ([_][]const u8{ "kind", "created_at", "session_id" }) |name| try line(arena, w, name, root.get(name));
     if (root.get("client")) |client| if (client == .object) {
-        for ([_][]const u8{ "version", "commit", "os", "arch", "terminal", "model", "provider" }) |name| try line(w, name, client.object.get(name));
+        for ([_][]const u8{ "version", "commit", "os", "arch", "terminal", "model", "provider" }) |name| try line(arena, w, name, client.object.get(name));
     };
     if (root.get("diagnostics")) |diagnostics| if (diagnostics == .object and diagnostics.object.count() > 0) {
         try w.writeAll("  diagnostics:\n");
         var it = diagnostics.object.iterator();
         while (it.next()) |entry| {
-            try w.print("    {s}: ", .{entry.key_ptr.*});
-            try writeScalar(w, entry.value_ptr.*);
+            try w.print("    {s}: ", .{try session_query.sanitizeTerminalDisplay(arena, entry.key_ptr.*)});
+            try writeScalar(arena, w, entry.value_ptr.*);
             try w.writeAll("\n");
         }
     };
     if (root.get("description")) |description| if (description == .string and description.string.len > 0) {
         try w.writeAll("  description:\n");
         var lines = std.mem.splitScalar(u8, description.string, '\n');
-        while (lines.next()) |text| try w.print("    {s}\n", .{text});
+        while (lines.next()) |text| try w.print("    {s}\n", .{try session_query.sanitizeTerminalDisplay(arena, text)});
     };
     return out.written();
 }
 
-fn line(w: *std.Io.Writer, name: []const u8, value: ?std.json.Value) !void {
+fn line(arena: std.mem.Allocator, w: *std.Io.Writer, name: []const u8, value: ?std.json.Value) !void {
     const found = value orelse return;
     if (found == .null) return;
     try w.print("  {s}: ", .{name});
-    try writeScalar(w, found);
+    try writeScalar(arena, w, found);
     try w.writeAll("\n");
 }
 
-fn writeScalar(w: *std.Io.Writer, value: std.json.Value) !void {
+fn writeScalar(arena: std.mem.Allocator, w: *std.Io.Writer, value: std.json.Value) !void {
     switch (value) {
-        .string => |text| try w.writeAll(text),
+        .string => |text| try w.writeAll(try session_query.sanitizeTerminalDisplay(arena, text)),
         else => try std.json.Stringify.value(value, .{}, w),
     }
 }
@@ -420,6 +420,22 @@ test "the summary shows the version, model and diagnostics of the report" {
     const text = try summary(arena_state.allocator(), "{\"id\":\"FB-1\",\"kind\":\"bug\",\"client\":{\"product\":\"metacodes\",\"version\":\"0.15.1\",\"model\":\"m\"},\"diagnostics\":{\"http_status\":429},\"description\":\"a\\nb\"}", "FB-1");
     try testing.expectEqualStrings(
         "Feedback report FB-1\n  kind: bug\n  version: 0.15.1\n  model: m\n  diagnostics:\n    http_status: 429\n  description:\n    a\n    b\n",
+        text,
+    );
+}
+
+test "the summary strips terminal escape sequences from every report field it prints" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const text = try summary(
+        arena_state.allocator(),
+        "{\"kind\":\"bug\\u001b[2J\",\"client\":{\"version\":\"1\\u001b]0;pwn\\u0007.0\"},\"diagnostics\":{\"k\\u001b[31m\":\"v\\u001b[0m\"},\"description\":\"lost\\u001b]0;pwn\\u0007 it\\nline\\u001b[2J two\"}",
+        "FB-\x1b]0;x\x072",
+    );
+    try testing.expect(std.mem.indexOfScalar(u8, text, 0x1b) == null);
+    try testing.expect(std.mem.indexOfScalar(u8, text, 0x07) == null);
+    try testing.expectEqualStrings(
+        "Feedback report FB-2\n  kind: bug\n  version: 1.0\n  diagnostics:\n    k: v\n  description:\n    lost it\n    line two\n",
         text,
     );
 }

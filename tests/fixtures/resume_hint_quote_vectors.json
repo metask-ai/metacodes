@@ -29,6 +29,8 @@
     {"name": "windows_dirs", "platform": "windows", "label": "fix the build", "state_dir": "C:\\state", "sessions_dir": "C:\\Users\\a b\\sessions", "command": "metacodes --state-dir C:\\state --sessions-dir \"C:\\Users\\a b\\sessions\" --resume \"fix the build\"", "fallback": false},
     {"name": "windows_dirs_with_fallback_label", "platform": "windows", "label": "100%", "state_dir": "C:\\state", "command": "metacodes --state-dir C:\\state --resume", "fallback": true},
     {"name": "windows_dir_unquotable", "platform": "windows", "label": "fix the build", "state_dir": "C:\\a%b c", "command": null, "fallback": false},
-    {"name": "windows_dir_trailing_backslash", "platform": "windows", "label": "fix the build", "sessions_dir": "C:\\a b\\", "command": null, "fallback": false}
+    {"name": "windows_dir_trailing_backslash", "platform": "windows", "label": "fix the build", "sessions_dir": "C:\\a b\\", "command": null, "fallback": false},
+    {"name": "windows_curly_double_quotes", "platform": "windows", "label": "看看“超时”问题", "command": "metacodes --resume", "fallback": true},
+    {"name": "windows_low_double_quote", "platform": "windows", "label": "„fix the build", "command": "metacodes --resume", "fallback": true}
   ]
 }

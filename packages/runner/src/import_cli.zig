@@ -11,7 +11,7 @@ pub const usage =
     \\usage: metacodes import <claude-code|codex|workbuddy|dsh> <session-file>
     \\
     \\Copies a session saved by another agent into this directory's sessions,
-    \\so `metacodes --resume '<title>'` or /resume continues it.
+    \\so `metacodes --resume "<title>"` or /resume continues it.
     \\Where each agent keeps its sessions:
     \\  claude-code  ~/.claude/projects/<project>/<session>.jsonl
     \\  codex        ~/.codex/sessions/<yyyy>/<mm>/<dd>/rollout-*.jsonl
@@ -210,7 +210,16 @@ test "formatImportOutput falls back to bare --resume on OOM and strips malicious
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = meta_path, .data = meta });
 
     const normal_out = formatImportOutput(a, sessions, null, work, sid_str, 2, "metacodes", null, null, &out_buf);
-    try std.testing.expectEqualStrings("imported 2 messages as 'ab'\nresume it here with: metacodes --resume 'ab'\n", normal_out);
+    if (@import("builtin").os.tag == .windows) {
+        try std.testing.expectEqualStrings("imported 2 messages as 'ab'\nresume it here with: metacodes --resume \"ab\"\n", normal_out);
+    } else {
+        try std.testing.expectEqualStrings("imported 2 messages as 'ab'\nresume it here with: metacodes --resume 'ab'\n", normal_out);
+    }
     try std.testing.expect(std.mem.indexOfScalar(u8, normal_out, 0x1b) == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, normal_out, 0x07) == null);
+}
+
+test "import usage spells the resume command with double quotes that cmd.exe, PowerShell and POSIX shells all accept" {
+    try std.testing.expect(std.mem.indexOf(u8, usage, "metacodes --resume \"<title>\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "'<title>'") == null);
 }
