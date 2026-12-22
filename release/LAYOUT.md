@@ -7,11 +7,14 @@ manifest (#47 §5.2, stage 5 / #80). `zig build release:stage -Drelease-layout=t
 also runs the executables. Nothing outside this tree is part of the unit, and a
 file inside it that the manifest does not name fails `release:check`.
 
-The unit is self-contained on every release target (manifest `schema_version` 3,
+The unit is self-contained on every release target (manifest `schema_version` 2,
 doc/INSTALL_DESIGN.md): the embedded TUI and the full TinyKG (CLI and daemon)
 ship inside the main archive, while the Lean governance kernel
 (`metacodes-lean-kernel[.exe]`) ships as a separate verified archive downloaded
-on demand when project rules or formal verification need it.
+on demand when project rules or formal verification need it. Keeping
+`schema_version` at `2` with optional `components[].delivery` and `archive`
+fields lets released `0.18.x` `metacodes update` and `install.sh` upgrade
+directly (`ignore_unknown_fields`).
 
 Documents and licences are declared in `release/documents.json`. The full
 release and `zig build release:docs` share these exact copy steps.

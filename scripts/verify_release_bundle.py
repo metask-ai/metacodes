@@ -639,7 +639,7 @@ def _fixture(root: Path) -> dict:
         "license": "Apache-2.0", "license_path": "share/licenses/tinykg-LICENSE",
     }
     manifest = {
-        "schema_version": 3,
+        "schema_version": 2,
         "vendor": "metask",
         "name": "metacodes-cli",
         "release": {"version": "0.1.0", "channel": "stable", "tag": "0.1.0"},

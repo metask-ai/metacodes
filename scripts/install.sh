@@ -633,7 +633,7 @@ main() {
   # Releases before the installer (manifest v1) have no `install` command, and
   # their executable would take the word as a prompt: refuse them here.
   if ! grep -q '"name": *"metacodes-cli"' "$root/manifest.json" ||
-     ! grep -Eq '"schema_version": *(2|3)[,}[:space:]]' "$root/manifest.json"; then
+     ! grep -Eq '"schema_version": *2[,}[:space:]]' "$root/manifest.json"; then
     die "this release unit predates \`metacodes install\` (manifest v1); use a release that ships it, or --dev"
   fi
   sdk_root=""

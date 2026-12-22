@@ -1612,7 +1612,8 @@ jobs:
         run: |
           zig build kernels:stage -Dlean-kernels=on --prefix "%RELEASE_WORK_DIR%\lean-prefix" || exit /b 1
           python scripts\verify_lean_kernel_vectors.py "%RELEASE_WORK_DIR%\lean-prefix\libexec\metacodes\metacodes-lean-kernel.exe" || exit /b 1
-          for /f "delims=" %%V in ('python -c "import re, pathlib; m = re.search(r'\.version\s*=\s*\"([^\"]+)\"', pathlib.Path('build.zig.zon').read_text(encoding='utf-8')); print(m.group(1))"') do set "LEAN_VER=%%V"
+          python -c "import pathlib, re; t = pathlib.Path('build.zig.zon').read_text('utf-8'); print(re.search(r'\.version\s*=\s*\x22([^\x22]+)\x22', t).group(1))" > "%RELEASE_WORK_DIR%\lean-ver.txt" || exit /b 1
+          set /p LEAN_VER=<"%RELEASE_WORK_DIR%\lean-ver.txt"
           python scripts\release_archive.py --kind lean-kernel "%RELEASE_WORK_DIR%\lean-prefix" "%RELEASE_WORK_DIR%\lean-dist" --version "%LEAN_VER%" --target-id x86_64-windows-gnu --os windows || exit /b 1
           for %%A in ("%RELEASE_WORK_DIR%\lean-dist\metacodes-lean-kernel-*-x86_64-windows-gnu.zip") do (
             python scripts\verify_release_bundle.py --lean-archive "%%A" || exit /b 1

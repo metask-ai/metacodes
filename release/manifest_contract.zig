@@ -100,7 +100,7 @@ pub const Manifest = struct {
 
 pub const Channel = enum { stable, pre };
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 2;
 
 pub const degraded_components = [_][]const u8{ "tinykg", "tinykgd", "lean_kernel" };
 
@@ -777,7 +777,7 @@ test "a valid pre manifest carries the commit as build metadata and no tag" {
 test "the schema example parses into Manifest" {
     const allocator = testing.allocator;
     const json =
-        \\{"schema_version":3,"vendor":"metask","name":"metacodes-cli",
+        \\{"schema_version":2,"vendor":"metask","name":"metacodes-cli",
         \\ "release":{"version":"0.1.0","channel":"stable","tag":"0.1.0"},
         \\ "source":{"commit":"0123456789abcdef0123456789abcdef01234567","dirty":false},
         \\ "toolchain":{"zig_version":"0.16.0"},
@@ -802,6 +802,8 @@ test "identity rules each have their own error" {
 
     var m = base;
     m.schema_version = 1;
+    try testing.expectError(error.UnsupportedSchemaVersion, validateIdentity(m, expected));
+    m.schema_version = 3;
     try testing.expectError(error.UnsupportedSchemaVersion, validateIdentity(m, expected));
     m = base;
     m.vendor = "someone";
@@ -1048,6 +1050,30 @@ test "component rules each have their own error" {
     try testing.expectError(error.TinykgdComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[4], base[5] }, &linux_files, "linux", "0.1.0"));
     try testing.expectError(error.KernelComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[3], base[5] }, &linux_files, "linux", "0.1.0"));
     try testing.expectError(error.PrimaryExecutableInvalid, validateComponents(base[1..], &linux_files, "linux", "0.1.0"));
+}
+
+test "main bundle manifest stays readable by 0.18.2 UnitManifest schema 2 parser" {
+    const Legacy0182UnitManifest = struct {
+        schema_version: u32,
+        name: []const u8,
+        release: struct { version: []const u8, channel: []const u8 = "" },
+        source: struct { commit: []const u8 = "", dirty: bool = false } = .{},
+        target: struct { id: []const u8 = "" } = .{},
+        files: []const FileEntry,
+    };
+    const components = linuxComponents("0.1.0");
+    const manifest = validManifest(&components, &linux_files);
+    try validate(manifest, expectedStable());
+    const encoded = try std.json.Stringify.valueAlloc(testing.allocator, manifest, .{ .emit_null_optional_fields = false });
+    defer testing.allocator.free(encoded);
+    const parsed = try std.json.parseFromSlice(Legacy0182UnitManifest, testing.allocator, encoded, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try testing.expectEqual(@as(u32, 2), parsed.value.schema_version);
+    try testing.expectEqualStrings("metacodes-cli", parsed.value.name);
+    try testing.expectEqualStrings("0.1.0", parsed.value.release.version);
+    try testing.expectEqualStrings("stable", parsed.value.release.channel);
+    try testing.expectEqualStrings("x86_64-linux-gnu", parsed.value.target.id);
+    try testing.expectEqual(linux_files.len, parsed.value.files.len);
 }
 
 test "compatibility rules each have their own error" {

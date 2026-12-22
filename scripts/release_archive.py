@@ -165,7 +165,7 @@ def load_bundle(bundle_root: Path, kind: str) -> Bundle:
     expected_name = "agentcore" if kind == "agentcore" else "metacodes-cli"
     # The CLI unit is manifest v2 since it ships the TinyKG daemon and the Lean
     # kernels (release/LAYOUT.md); the AgentCore unit is still v1.
-    expected_schema = 1 if kind == "agentcore" else 3
+    expected_schema = 1 if kind == "agentcore" else 2
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         schema_version = manifest["schema_version"]
@@ -575,7 +575,7 @@ def _cli_fixture(root: Path, target_os: str, target_id: str, version: str, chann
     executable.parent.mkdir(parents=True)
     executable.write_bytes(_program_fixture(target_os) if executable_bytes is None else executable_bytes)
     manifest = {
-        "schema_version": 3,
+        "schema_version": 2,
         "vendor": "metask",
         "name": "metacodes-cli",
         "release": {"version": version, "channel": channel, "tag": version if channel == "stable" else None},

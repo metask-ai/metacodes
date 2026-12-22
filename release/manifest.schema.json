@@ -7,7 +7,7 @@
   "additionalProperties": false,
   "required": ["schema_version", "vendor", "name", "release", "source", "toolchain", "target", "build", "contract", "components", "compatibility", "files"],
   "properties": {
-    "schema_version": { "const": 3 },
+    "schema_version": { "const": 2 },
     "vendor": { "const": "metask" },
     "name": { "const": "metacodes-cli" },
     "release": {

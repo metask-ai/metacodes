@@ -195,8 +195,8 @@ class InstallShTest(unittest.TestCase):
         os.close(leader)
         return completed.returncode, b"".join(chunks).decode("utf-8", errors="replace"), argv
 
-    def test_accepts_manifest_schema_2_and_3_and_rejects_unknown_versions(self):
-        for schema, ok in ((2, True), (3, True), (1, False), (4, False)):
+    def test_accepts_manifest_schema_2_and_rejects_unknown_versions(self):
+        for schema, ok in ((2, True), (1, False), (3, False), (4, False)):
             with self.subTest(schema=schema):
                 unit = self.unit("0.19.0", guards=True, sources=True, shared_state=True, drops_sdk=True)
                 manifest = unit / "manifest.json"
