@@ -5391,7 +5391,7 @@ pub const AgentSession = struct {
                 const maybe_rules_dir: ?[]const u8 = switch (found) {
                     .none => null,
                     .found => |rules| hit: {
-                        if (rules.shadowed) |other| rules_notice = std.fmt.allocPrint(self.allocator, project_rule_activation.shadowed_rules_format, .{ rules.directory, other }) catch null;
+                        rules_notice = project_rule_activation.shadowNotice(self.allocator, rules) catch null;
                         break :hit rules.directory;
                     },
                     .unavailable => |path| {

@@ -1748,6 +1748,7 @@ test "lookupActiveRules enforces the first active rules and reports a later cand
     try std.testing.expect(found == .found);
     try std.testing.expectEqualStrings(state_rules_dir, found.found.directory);
     try std.testing.expectEqualStrings(beside, found.found.shadowed.?);
+    try std.testing.expectEqual(ShadowKind.unavailable, found.found.shadow_kind);
 }
 
 fn expectRepoMarkers(start: []const u8, windows_style: bool, expected: []const []const u8) !void {
