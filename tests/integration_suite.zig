@@ -141,6 +141,7 @@ test {
     _ = @import("component/environment_fault_stop_test.zig");
     _ = @import("component/permission_name_normalization_test.zig");
     _ = @import("component/dialect_matrix_test.zig");
+    _ = @import("component/signed_thinking_test.zig");
     _ = @import("component/stream_liveness_test.zig");
     _ = @import("component/stream_dead_connection_test.zig");
     _ = @import("component/stream_error_taxonomy_test.zig");

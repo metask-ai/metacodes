@@ -13,6 +13,7 @@ pub const api_gemini = @import("metacodes-internal").api.gemini_client;
 pub const api_bedrock = @import("metacodes-internal").api.bedrock_client;
 pub const api_aws_event_stream = @import("metacodes-internal").api.aws_event_stream;
 pub const api_dialect = @import("metacodes-internal").api.dialect;
+pub const api_reasoning_item = @import("metacodes-internal").api.request.reasoning_item;
 pub const api_request = @import("metacodes-internal").api.request;
 pub const api_request_overrides = @import("metacodes-internal").api.request_overrides;
 pub const model_adapter = @import("metacodes-internal").api.model_adapter;

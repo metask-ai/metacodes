@@ -1445,7 +1445,7 @@ the Run id stays reusable and nothing is sent.
 - **What it does not show.** No tool call of a withdrawn attempt is announced
   or executed: `tool_start` follows a completed stream. A read-only call the
   loop may have started speculatively while the attempt streamed is joined
-  and its result dropped. An OpenAI Responses reasoning item never crosses
+  and its result dropped. A provider's opaque reasoning item never crosses
   this ABI; one from a withdrawn attempt is dropped with it and is never sent
   back to the model. Results of tools that completed on earlier turns stay in
   the Conversation and in the re-issued request.

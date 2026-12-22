@@ -1893,7 +1893,9 @@ This is not `Block.thinking`. A thinking block is readable assistant
 reasoning that the UI displays and that only a model asking for its reasoning
 back receives (see the previous section); a reasoning item is opaque provider
 state that is never displayed, never enters a compaction summary, and never
-becomes assistant text. Every dialect other than OpenAI Responses skips it.
+becomes assistant text. Bedrock, Anthropic Messages and OpenRouter keep their
+signed reasoning in the same block (next section); each wire sends only the
+items that are its own and skips every other.
 
 Capture is event-independent: the same item may arrive in
 `response.output_item.done`, in the terminal `response.completed`'s
@@ -1908,6 +1910,40 @@ rather than sent to a model that would reject them. Reasoning items round-trip
 through the JSONL transcript and the AgentCore checkpoint (block tag 6), so a
 resumed session keeps the continuity. A conversation with no reasoning items
 serializes byte-identically to before.
+
+### Signed thinking (Anthropic Messages, OpenRouter)
+
+A response whose thinking is signed or encrypted becomes one
+`Block.reasoning_item` whose `json` names its wire:
+
+- `{"anthropic_messages":{"prefix":"<32 hex>","content":[...]}}`: the
+  response's `thinking` (with `signature`) and `redacted_thinking` blocks,
+  an empty signed block included. When text or tool calls came between them,
+  `text_ref` and `tool_use_ref` entries hold their places by length and digest.
+- `{"openrouter_chat":{"prefix":"<32 hex>","reasoning_details":[...]}}`: the
+  streamed `delta.reasoning_details`, text and summary fragments merged by
+  `index`, encrypted entries left whole.
+
+One response makes one item, so its blocks go back together or not at all; a
+response with an unsigned block among them makes none. `prefix` is a digest of
+the system prompt, the tools and the messages of the request that produced the
+response. An item is sent when the wire and the model name match and, unless
+the model or its route is known not to be Claude, the same digest still holds:
+Claude 5.5 and later bind a signature to exactly that prefix and answer 400
+once it changed. A withheld item leaves the request as it was before items
+existed, with OpenRouter getting `reasoning_content` again. An item whose text
+or call in between was changed since is withheld as well.
+
+When a provider refuses a signature all the same (`is bound to a different
+conversation`, `Invalid signature in thinking block`), the agent loop removes
+every signed item from the conversation and sends the request once more; the
+later requests of that session no longer carry them. This covers Bedrock's
+items too.
+
+Each item counts as 2,048 tokens in the conversation's own estimate, like the
+Responses items. The estimate and the AgentCore byte budget that serialize the
+request in the Anthropic shape count an Anthropic item's real bytes and leave
+out the other wires' items.
 
 ## Web and daemon HTTP surface
 
