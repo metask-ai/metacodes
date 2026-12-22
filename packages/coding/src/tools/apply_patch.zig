@@ -1161,6 +1161,82 @@ test "execute: a deny rule on Write blocks ApplyPatch on a path no protected-pat
     try testing.expectEqualStrings("ORIGINAL\n", now);
 }
 
+fn writeFixture(path: [:0]const u8, content: []const u8) !void {
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    try testing.expect(fd >= 0);
+    defer _ = pfs.close(fd);
+    try testing.expect(pfs.writeAll(fd, content));
+}
+
+fn patchArgs(a: std.mem.Allocator, patch_body: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .patch = patch_body }, .{});
+}
+
+test "execute: a deny rule judges each planned path with its exact name, quotes and separators included" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const settings_mod = @import("metacodes-guard").permission.settings;
+    var deny_locks = try settings_mod.buildRuleSet(a, .{ .deny = &.{"Write(**/*.lock)"} }, .{});
+    defer deny_locks.deinit();
+
+    var qb: [256]u8 = undefined;
+    const quoted = tt.path(&qb, "q\"x.lock");
+    defer pfs.unlinkPath(quoted.ptr) catch {};
+    try writeFixture(quoted, "ORIGINAL\n");
+    var bb: [256]u8 = undefined;
+    const backslashed = tt.path(&bb, "b\\x.lock");
+    defer pfs.unlinkPath(backslashed.ptr) catch {};
+    try writeFixture(backslashed, "ORIGINAL\n");
+
+    var pctx = permission.createContext(.default, a);
+    pctx.settings = &deny_locks;
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = "/";
+    ctx.permission_ctx = &pctx;
+    for ([_][:0]const u8{ quoted, backslashed }) |target| {
+        const body = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n@@\n-ORIGINAL\n+CHANGED\n*** End Patch\n", .{target});
+        defer a.free(body);
+        const args = try patchArgs(a, body);
+        defer a.free(args);
+        try testing.expectError(error.PermissionDenied, execute(&ctx, args));
+        const now = try readWhole(a, target);
+        defer a.free(now);
+        try testing.expectEqualStrings("ORIGINAL\n", now);
+    }
+}
+
+test "execute: a deny rule on the source of a move blocks ApplyPatch" {
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const settings_mod = @import("metacodes-guard").permission.settings;
+    var deny_locks = try settings_mod.buildRuleSet(a, .{ .deny = &.{"Write(**/*.lock)"} }, .{});
+    defer deny_locks.deinit();
+
+    var sb: [256]u8 = undefined;
+    const source = tt.path(&sb, "moved-source.lock");
+    defer pfs.unlinkPath(source.ptr) catch {};
+    try writeFixture(source, "ORIGINAL\n");
+    var db: [256]u8 = undefined;
+    const dest = tt.path(&db, "moved-dest.txt");
+    defer pfs.unlinkPath(dest.ptr) catch {};
+
+    var pctx = permission.createContext(.default, a);
+    pctx.settings = &deny_locks;
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = "/";
+    ctx.permission_ctx = &pctx;
+    const body = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n*** Move to: {s}\n@@\n-ORIGINAL\n+CHANGED\n*** End Patch\n", .{ source, dest });
+    defer a.free(body);
+    const args = try patchArgs(a, body);
+    defer a.free(args);
+    try testing.expectError(error.PermissionDenied, execute(&ctx, args));
+    const now = try readWhole(a, source);
+    defer a.free(now);
+    try testing.expectEqualStrings("ORIGINAL\n", now);
+    try testing.expect(!pfs.exists(dest.ptr));
+}
+
 test "execute: bypass gates ApplyPatch under both spellings: a deny rule and a protected path still block" {
     const a = testing.allocator;
     const permission = @import("metacodes-guard").permission_root;
