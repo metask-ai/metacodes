@@ -717,6 +717,7 @@ test "teamwork command: run, resume and mcp refuse to start under active project
 }
 
 test "teamwork command: a run refuses to start when the project rules lookup cannot check a location" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (std.c.geteuid() == 0) return error.SkipZigTest;
     var c: Case = undefined;
     try c.init();
