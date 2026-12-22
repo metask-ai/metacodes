@@ -28,11 +28,7 @@
   warns once instead of being dropped without a word:** neither has a
   `response_format` field, so the request still goes without it, and the
   session says so in one warning line that names the route (on stderr for
-  `-p`, under the banner in the built-in interface).
-- **`--response-format` on an Anthropic Messages route warns once instead of
-  being dropped without a word:** Messages has no `response_format` field, so
-  the request still goes without it, and the session says so in one warning
-  line (on stderr for `-p`, under the banner in the built-in interface).
+  `-p`).
 - **A Metask sign-in with no chosen model starts on DeepSeek:** instead of
   opening the model chooser, `metacodes-tui` starts on `deepseek-v4-pro` when
   the Metask gateway lists it, otherwise on the first listed model whose id
