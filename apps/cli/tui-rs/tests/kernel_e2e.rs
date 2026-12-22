@@ -1345,6 +1345,7 @@ fn a_bare_resume_without_a_terminal_resumes_the_latest_session_and_names_it_with
         Step::Text("older reply".into()),
         Step::Text("latest reply".into()),
         Step::Text("resumed reply".into()),
+        Step::Text("titled reply".into()),
     ]);
     let older = piped_run(
         &provider,
@@ -1386,6 +1387,23 @@ fn a_bare_resume_without_a_terminal_resumes_the_latest_session_and_names_it_with
     let texts = kernel_support::user_texts(&bodies[2]);
     assert!(texts.iter().any(|t| t == "fix the build"), "{texts:#?}");
     assert!(!texts.iter().any(|t| t == "older notes"), "{texts:#?}");
+
+    let titled = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &["--resume", "older notes"],
+        b"back to it\n",
+    );
+    let stderr = String::from_utf8_lossy(&titled.stderr);
+    assert!(titled.status.success(), "{stderr}");
+    assert!(stderr.contains("Resuming: older notes\n"), "{stderr}");
+    assert!(!has_session_id(&stderr), "{stderr}");
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 4, "{stderr}");
+    let texts = kernel_support::user_texts(&bodies[3]);
+    assert!(texts.iter().any(|t| t == "older notes"), "{texts:#?}");
 }
 
 #[test]
@@ -1403,14 +1421,11 @@ fn a_bare_resume_without_a_terminal_in_an_empty_directory_fails_without_an_id() 
         b"hi\n",
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
-    assert_ne!(out.status.code(), Some(0), "{stderr}");
-    assert!(
-        stderr.contains("no saved sessions in this directory"),
-        "{stderr}"
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        stderr,
+        "error: --resume: no saved sessions in this directory.\n"
     );
-    assert!(!stderr.contains("Resuming:"), "{stderr}");
-    assert!(!has_session_id(&stderr), "{stderr}");
     assert!(provider.bodies().is_empty());
 }
 

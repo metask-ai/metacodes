@@ -319,6 +319,7 @@ pub struct RealConfig {
     pub persist_transcript: bool,
     pub resume_session_id: Option<String>,
     pub resume_latest: bool,
+    pub announce_resume: bool,
     pub open_resume_picker: bool,
     pub new_session_id: Option<String>,
     pub max_turns: u32,
@@ -374,6 +375,7 @@ impl RealConfig {
             persist_transcript: true,
             resume_session_id: None,
             resume_latest: false,
+            announce_resume: false,
             open_resume_picker: false,
             new_session_id: None,
             max_turns: DEFAULT_MAX_TURNS,
@@ -814,7 +816,7 @@ pub struct RealKernel {
     alerts: Vec<String>,
     start_input: Option<crate::route::start::StartInput>,
     problems: super::ConfigProblems,
-    resumed_latest_label: Option<String>,
+    announced_resume_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -885,19 +887,24 @@ impl RealKernel {
             alerts: Vec::new(),
             problems: super::ConfigProblems::default(),
             start_input: None,
-            resumed_latest_label: None,
+            announced_resume_label: None,
         };
-        if kernel.config.resume_latest {
-            let entry = kernel.resolve_session("", true, false)?;
-            let label = if !entry.display_label.is_empty() {
-                entry.display_label
-            } else {
-                entry.title
-            };
-            kernel.config.resume_session_id = Some(entry.session_id);
-            kernel.resumed_latest_label = Some(label);
+        let resolved = if kernel.config.resume_latest {
+            Some(kernel.resolve_session("", true, false)?)
         } else if let Some(query) = kernel.config.resume_session_id.take() {
-            let entry = kernel.resolve_session(&query, false, false)?;
+            Some(kernel.resolve_session(&query, false, false)?)
+        } else {
+            None
+        };
+        if let Some(entry) = resolved {
+            if kernel.config.resume_latest || kernel.config.announce_resume {
+                let label = if !entry.display_label.is_empty() {
+                    entry.display_label
+                } else {
+                    entry.title
+                };
+                kernel.announced_resume_label = Some(label);
+            }
             kernel.config.resume_session_id = Some(entry.session_id);
         }
         if let Some(input) = kernel.config.startup.take() {
@@ -1439,8 +1446,8 @@ impl RealKernel {
         self.bridge.session_id.lock().ok().and_then(|s| s.clone())
     }
 
-    pub fn resumed_latest_label(&self) -> Option<&str> {
-        self.resumed_latest_label.as_deref()
+    pub fn announced_resume_label(&self) -> Option<&str> {
+        self.announced_resume_label.as_deref()
     }
 
     pub fn is_running(&self) -> bool {

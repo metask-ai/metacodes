@@ -901,3 +901,31 @@ fn an_openai_protocol_on_a_provider_without_an_openai_route_stops_the_start_with
     );
     assert!(!err.contains("built-in interface"), "{err}");
 }
+
+#[test]
+fn a_resume_the_engine_refuses_at_startup_is_reported_once_with_the_cli_exit_code() {
+    use metacodes_tui::entry::EXIT_FAILURE;
+    use metacodes_tui::entry::EXIT_USAGE;
+    use metacodes_tui::entry::start_refusal;
+    assert_eq!(
+        start_refusal("error: --resume: no saved sessions in this directory."),
+        (
+            "error: --resume: no saved sessions in this directory.\n".to_string(),
+            EXIT_FAILURE
+        )
+    );
+    assert_eq!(
+        start_refusal(
+            "error: --resume: no session matching 'x' (3 sessions in this directory). Run --resume in a terminal to pick one."
+        ),
+        (
+            "error: --resume: no session matching 'x' (3 sessions in this directory). Run --resume in a terminal to pick one.\n"
+                .to_string(),
+            EXIT_FAILURE
+        )
+    );
+    assert_eq!(
+        start_refusal("unknown provider 'x'"),
+        ("error: unknown provider 'x'\n".to_string(), EXIT_USAGE)
+    );
+}

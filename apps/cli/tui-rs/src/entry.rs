@@ -468,6 +468,14 @@ fn run_fake(args: Args, handoff: LaunchHandoff) -> i32 {
     }
 }
 
+pub fn start_refusal(detail: &str) -> (String, i32) {
+    if detail.starts_with("error: --resume:") {
+        (format!("{detail}\n"), EXIT_FAILURE)
+    } else {
+        (format!("error: {detail}\n"), EXIT_USAGE)
+    }
+}
+
 #[cfg(not(feature = "kernel"))]
 fn run_kernel(_: Args, _: LaunchHandoff) -> i32 {
     write_stderr(
@@ -574,6 +582,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
         }
         Some(ResumeArg::Query(query)) => {
             config.resume_session_id = Some(query);
+            config.announce_resume = !interactive_tty;
         }
         None => {}
     }
@@ -619,7 +628,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
                 refused.set(true);
                 e.detail.clone()
             })?;
-            if let Some(label) = kernel.resumed_latest_label() {
+            if let Some(label) = kernel.announced_resume_label() {
                 write_stderr(&format!("Resuming: {label}\n"));
             }
             Ok(kernel)
@@ -628,8 +637,9 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     match result {
         Ok(()) => EXIT_OK,
         Err(err) if refused.get() => {
-            write_stderr(&format!("error: {err}\n"));
-            EXIT_USAGE
+            let (line, code) = start_refusal(&err.to_string());
+            write_stderr(&line);
+            code
         }
         Err(err) => {
             write_stderr(&format!("metacodes-tui: {err}\n"));
