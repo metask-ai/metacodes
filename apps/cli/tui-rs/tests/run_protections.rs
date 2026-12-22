@@ -134,8 +134,41 @@ fn an_abandoned_run_is_reported_once_as_a_warning() {
     assert_eq!(last(&d), (CellKind::Warning, notice.to_string()));
 }
 
+fn every_source() -> [RunSource; 3] {
+    let all = [RunSource::Prompt, RunSource::Skill, RunSource::Macro];
+    for source in all {
+        match source {
+            RunSource::Prompt | RunSource::Skill | RunSource::Macro => {}
+        }
+    }
+    all
+}
+
 #[test]
-fn skills_and_macros_run_without_the_stall_gate_and_macros_without_project_rules() {
+fn every_run_source_carries_project_rules_and_the_journal_on_a_durable_session() {
+    for source in every_source() {
+        for gate in [
+            StallGate::HostDefault,
+            StallGate::Enforce,
+            StallGate::Observe,
+            StallGate::Off,
+        ] {
+            let durable = from(source, RunJournal::DurableWorkspace, gate);
+            assert_eq!(durable["journal"], json!(true), "{source:?} {gate:?}");
+            assert_eq!(durable["project_rules"], json!(true), "{source:?} {gate:?}");
+            let ephemeral = from(source, RunJournal::Ephemeral, gate);
+            assert_eq!(ephemeral["journal"], json!(false), "{source:?} {gate:?}");
+            assert_eq!(
+                ephemeral["project_rules"],
+                json!(false),
+                "{source:?} {gate:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn skills_and_macros_run_without_the_stall_gate() {
     for gate in [
         StallGate::HostDefault,
         StallGate::Enforce,
@@ -152,8 +185,8 @@ fn skills_and_macros_run_without_the_stall_gate_and_macros_without_project_rules
         assert_eq!(
             from(RunSource::Macro, RunJournal::DurableWorkspace, gate),
             json!({
-                "journal": false,
-                "project_rules": false,
+                "journal": true,
+                "project_rules": true,
                 "policy": { "stall_gate": null },
             })
         );
