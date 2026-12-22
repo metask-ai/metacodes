@@ -1592,7 +1592,6 @@ const ToolAdmission = struct {
         pc_nohooks.hooks = null;
         pc_nohooks.tool_call_id = tu.id;
         pc_nohooks.publishes_policy_decision = self.depth == 0 or opts.event_projection != .legacy;
-        if (self.after_root_change) pc_nohooks.decision_override = null;
         const tool_exec = tool_exec_mod;
         // 权限侧真名(review round 2 / R2-3):hook 匹配、分类、规则与 ask 记忆都必须
         // 看**将被执行的名字**。dispatcher 宇宙 exact-name 不修;遗留分支用与 executeOne
@@ -9015,6 +9014,87 @@ test "after the working root moves, a protected path reached under the new root 
     try std.testing.expect(slots[0].is_error);
     try std.testing.expect(std.mem.indexOf(u8, slots[0].content.?, "working directory changed") != null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "home/.ssh/authorized_keys", .{}));
+}
+
+const CountingHostDecision = struct {
+    answers: []const ?@import("metacodes-guard").permission.decision.Decision,
+    calls: usize = 0,
+    calls_for_id: usize = 0,
+    prompts: usize = 0,
+
+    fn decide(raw: *anyopaque, _: []const u8, _: []const u8, _: @import("metacodes-guard").permission.decision.ImportedDecision) ?@import("metacodes-guard").permission.decision.Decision {
+        const self: *CountingHostDecision = @ptrCast(@alignCast(raw));
+        return self.answer();
+    }
+
+    fn decideCall(raw: *anyopaque, tool_call_id: []const u8, _: []const u8, _: []const u8, _: @import("metacodes-guard").permission.decision.ImportedDecision) ?@import("metacodes-guard").permission.decision.Decision {
+        const self: *CountingHostDecision = @ptrCast(@alignCast(raw));
+        if (std.mem.eql(u8, tool_call_id, "m")) self.calls_for_id += 1;
+        return self.answer();
+    }
+
+    fn answer(self: *CountingHostDecision) ?@import("metacodes-guard").permission.decision.Decision {
+        const index = @min(self.calls, self.answers.len - 1);
+        self.calls += 1;
+        return self.answers[index];
+    }
+
+    fn request(raw: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId, _: std.mem.Allocator, _: *const @import("metacodes-guard").core.protocol.ui_request.UiRequest, _: *@import("metacodes-guard").core.protocol.ui_request.UiResponse) anyerror!@import("metacodes-guard").core.protocol.ui_request.RequestOutcome {
+        const self: *CountingHostDecision = @ptrCast(@alignCast(raw));
+        self.prompts += 1;
+        return .unavailable;
+    }
+};
+
+fn hostDecisionAfterRootMove(a: std.mem.Allocator, host: *CountingHostDecision) !struct { ran: bool, content: []u8, written: bool } {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/checkout");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+    var pc = permission_mod.createContext(.default, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    pc.decision_override = .{ .ctx = @ptrCast(host), .decideFn = CountingHostDecision.decide, .decideCallFn = CountingHostDecision.decideCall };
+    pc.ui_requester = .{ .ctx = @ptrCast(host), .requestFn = CountingHostDecision.request };
+    var moving = MovingRoot{ .root = ws };
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = "notes.txt", .content = "x" }, .{});
+    defer a.free(input);
+    var slots: [1]tool_exec_mod.Slot = undefined;
+    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &.{.{ .name = "Write", .input = input }}, &slots);
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    var written = true;
+    tmp.dir.access(io, "ws/checkout/notes.txt", .{}) catch {
+        written = false;
+    };
+    return .{ .ran = !slots[0].is_error, .content = try a.dupe(u8, slots[0].content orelse ""), .written = written };
+}
+
+test "after the working root moves, the host decides the call again under its id and its last answer counts" {
+    const a = std.testing.allocator;
+    var host = CountingHostDecision{ .answers = &.{.allow} };
+    const outcome = try hostDecisionAfterRootMove(a, &host);
+    defer a.free(outcome.content);
+    try std.testing.expect(outcome.ran);
+    try std.testing.expect(outcome.written);
+    try std.testing.expectEqual(@as(usize, 2), host.calls_for_id);
+    try std.testing.expectEqual(@as(usize, 0), host.prompts);
+}
+
+test "after the working root moves, an earlier host allow is not carried over when the host now asks" {
+    const a = std.testing.allocator;
+    var host = CountingHostDecision{ .answers = &.{ .allow, .ask } };
+    const outcome = try hostDecisionAfterRootMove(a, &host);
+    defer a.free(outcome.content);
+    try std.testing.expect(!outcome.ran);
+    try std.testing.expect(!outcome.written);
+    try std.testing.expectEqual(@as(usize, 2), host.calls_for_id);
+    try std.testing.expectEqual(@as(usize, 1), host.prompts);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.content, "working directory changed") != null);
 }
 
 test "after the working root moves, a deny rule still refuses the write in bypass mode" {

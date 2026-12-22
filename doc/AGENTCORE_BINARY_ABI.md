@@ -3400,6 +3400,12 @@ The exact source vocabulary is `core_safety`, `active_skill`, `explicit_deny`,
 deny, shared Core safety, active Skill narrowing, and existing shared Session denial are authority
 ceilings: the AgentCore Session seam observes them for provenance but cannot
 replace their result.
+When an earlier call in the same batch moves the Session's working root
+(`EnterWorktree` or `ExitWorktree`), each `Write`, `Edit`, `NotebookEdit` and
+`ApplyPatch` call that has not run yet is decided again under the new root
+before it runs, so the Host's decision seam and, when that decision asks,
+`on_ui_request` can see a second request with the same `tool_call_id`; the last
+decision is the one that counts. PreToolUse hooks do not run a second time.
 Host callback response and final authorization are separate facts. Audit
 storage is prepared before a Session grant can be added, then the same receipt
 is committed only when the authoritative `policy_decision` event supplies the
