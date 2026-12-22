@@ -3930,6 +3930,94 @@ test "install selfCheck warns and succeeds when pinned kernel is missing" {
     try testing.expect(std.mem.indexOf(u8, log.written(), lean_kernel_warning) != null);
 }
 
+test "install selfCheck passes without a word when the on-demand kernel is not installed" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const prefix = try fixture.path(arena, "opt/mc");
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const not_installed_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null,\"state\":\"not_installed\"}";
+    const not_installed_project = "{\"name\":\"project_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null,\"state\":\"not_installed\"}";
+    const json_doc = try doctorJsonFixture(arena, state, true, not_installed_formal, not_installed_project);
+    const unit = try kernelDoctorUnit(&fixture, arena, "0.4.0", state, json_doc, 0);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, unit, .{ .prefix = prefix }, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "warning") == null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "self-check") == null);
+}
+
+test "install keeps a Lean kernel an older unit listed when it matches the new unit's pin, and removes one that does not" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const cwd = std.Io.Dir.cwd();
+    const Entry = struct { rel: []const u8, data: []const u8 };
+    const writeUnit = struct {
+        fn call(alloc: std.mem.Allocator, dir: []const u8, ver: []const u8, entries: []const Entry, lean_pin: []const u8) !void {
+            const c = std.Io.Dir.cwd();
+            var files: std.ArrayList(FileEntry) = .empty;
+            for (entries) |e| {
+                const full = try std.fs.path.join(alloc, &.{ dir, e.rel });
+                try c.createDirPath(testing.io, std.fs.path.dirname(full).?);
+                try c.writeFile(testing.io, .{ .sub_path = full, .data = e.data });
+                var d: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(e.data, &d, .{});
+                try files.append(alloc, .{ .path = e.rel, .sha256 = try alloc.dupe(u8, &std.fmt.bytesToHex(d, .lower)) });
+            }
+            const m = try std.json.Stringify.valueAlloc(alloc, .{
+                .schema_version = 2,
+                .name = "metacodes-cli",
+                .release = .{ .version = ver, .channel = "stable" },
+                .build = .{ .tui = "embedded" },
+                .components = &[_]UnitManifest.Component{.{ .name = "lean_kernel", .sha256 = lean_pin }},
+                .files = files.items,
+            }, .{ .whitespace = .indent_2 });
+            try c.writeFile(testing.io, .{ .sub_path = try std.fs.path.join(alloc, &.{ dir, "manifest.json" }), .data = m });
+        }
+    }.call;
+    const digest = struct {
+        fn of(alloc: std.mem.Allocator, data: []const u8) ![]const u8 {
+            var d: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(data, &d, .{});
+            return alloc.dupe(u8, &std.fmt.bytesToHex(d, .lower));
+        }
+    }.of;
+    for ([_]struct { pinned: []const u8, kept: bool }{ .{ .pinned = "dev-kernel", .kept = true }, .{ .pinned = "release-kernel", .kept = false } }, 0..) |case, i| {
+        const prefix = try std.fs.path.join(a, &.{ root, try std.fmt.allocPrint(a, "prefix-{d}", .{i}) });
+        const old_unit = try std.fs.path.join(a, &.{ root, try std.fmt.allocPrint(a, "old-{d}", .{i}) });
+        const new_unit = try std.fs.path.join(a, &.{ root, try std.fmt.allocPrint(a, "new-{d}", .{i}) });
+        try writeUnit(a, old_unit, "0.19.0-dev", &.{
+            .{ .rel = "bin/metacodes", .data = "old-bin" },
+            .{ .rel = lean_kernel_rel, .data = "dev-kernel" },
+            .{ .rel = lean_kernel_rel ++ ".provenance.json", .data = "{}" },
+        }, try digest(a, "dev-kernel"));
+        try writeUnit(a, new_unit, "0.19.0", &.{.{ .rel = "bin/metacodes", .data = "new-bin" }}, try digest(a, case.pinned));
+        var log_buf: [1024]u8 = undefined;
+        var discarding: std.Io.Writer.Discarding = .init(&log_buf);
+        _ = try run(a, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &discarding.writer);
+        _ = try run(a, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &discarding.writer);
+        const kernel = try std.fs.path.join(a, &.{ prefix, lean_kernel_rel });
+        const sidecar = try std.fs.path.join(a, &.{ prefix, lean_kernel_rel ++ ".provenance.json" });
+        if (case.kept) {
+            try testing.expectEqualStrings("dev-kernel", try cwd.readFileAlloc(testing.io, kernel, a, .limited(1024)));
+            try cwd.access(testing.io, sidecar, .{});
+        } else {
+            try testing.expectError(error.FileNotFound, cwd.access(testing.io, kernel, .{}));
+            try testing.expectError(error.FileNotFound, cwd.access(testing.io, sidecar, .{}));
+            try testing.expectError(error.FileNotFound, cwd.access(testing.io, try std.fs.path.join(a, &.{ prefix, "libexec" }), .{}));
+        }
+    }
+}
+
 test "install selfCheck warns and succeeds when pinned kernel bytes are corrupt" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

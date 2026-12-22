@@ -9,7 +9,7 @@
 //!   - `install …` runs the real installer (apps/cli/src/app/install.zig) from the unit
 //!     around this executable, without the `doctor --strict` self check, unless
 //!     `METACODES_UPDATE_PROBE_EXIT` asks for a failure exit first, which it
-//!     reports on stderr;
+//!     reports on stderr, and its warnings on stderr when it succeeds;
 //!   - `kgd` stands for this install's TinyKG service: it starts the prefix's
 //!     `vendor/tinykg/tinykgd wait-stdin` on a pipe and waits, and
 //!     `wait-stdin` exits when its stdin closes, as tinykgd does when its
@@ -141,6 +141,8 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("{s}update_unit_probe: install failed: {s}\n", .{ log.written(), @errorName(err) });
         return 1;
     };
+    var lines = std.mem.splitScalar(u8, log.written(), '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "warning: ")) std.debug.print("{s}\n", .{line});
     return 0;
 }
 
