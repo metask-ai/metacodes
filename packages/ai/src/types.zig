@@ -626,11 +626,11 @@ pub const ApiContent = union(enum) {
     /// wire 翻译按 provider 方言(dialect.serializeImagePart);不支持图像输入的
     /// (provider, model) 序列化时必须返回显式能力错误,绝不静默丢弃或降级为文本。
     image: ImageBlock,
-    /// Provider 私有的推理续传状态(issue #23)。目前唯一生产者/消费者是 OpenAI
-    /// Responses(`store:false` 下的 `reasoning` item + `encrypted_content`):
-    /// 服务端不存响应,推理上下文只能由客户端原样回传。**不是**可读文本——
+    /// Provider 私有的推理续传状态(issue #23):OpenAI Responses 在 `store:false` 下的
+    /// `reasoning` item(`encrypted_content`)等,推理上下文只能由客户端原样回传。**不是**可读文本——
     /// 与 `.thinking` 是两回事,永不展示、永不进 summary、永不当 assistant 正文。
-    /// 其它方言序列化时整块跳过(它们各有自己的推理回传约定或根本不需要)。
+    /// Bedrock、Anthropic Messages 与 OpenRouter 的签名思考也存成这种块,`json` 以各自的
+    /// 协议标识开头(`api/request.zig` 的 `reasoning_item`);每个 wire 只发自己的条目,其余整块跳过。
     reasoning_item: ReasoningItemBlock,
 };
 

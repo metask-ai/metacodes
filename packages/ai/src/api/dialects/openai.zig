@@ -101,6 +101,7 @@ const Native = struct {
         var d = compat.base;
         d.serializeThinkingFn = serializeThinking;
         d.extractThinkingDeltaFn = extractThinkingDelta;
+        d.rawThinkingDeltaFn = null;
         break :blk d;
     };
 };

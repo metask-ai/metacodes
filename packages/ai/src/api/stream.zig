@@ -5,6 +5,7 @@ const log = @import("metacodes-base").util.log;
 const util_time = @import("metacodes-base").util.time;
 const error_class = @import("error_class.zig");
 const model_error = @import("model_error.zig");
+const reasoning_item = @import("request.zig").reasoning_item;
 
 /// Maximum accepted SSE line size. Tool input deltas can legitimately be much
 /// larger than the transport reader buffer, but a peer-controlled line must
@@ -23,6 +24,122 @@ pub const SseParser = struct {
         if (line.len <= name.len or !std.mem.startsWith(u8, line, name) or line[name.len] != ':') return null;
         const value = line[name.len + 1 ..];
         return if (std.mem.startsWith(u8, value, " ")) value[1..] else value;
+    }
+};
+
+pub fn takeSseLine(
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    overflow: *std.ArrayList(u8),
+) error{ StreamTooLong, ReadFailed, OutOfMemory }!?[]const u8 {
+    const short = reader.takeDelimiter('\n') catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        error.StreamTooLong => {
+            overflow.clearRetainingCapacity();
+            var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, overflow);
+            const streamed = reader.streamDelimiterLimit(&writer.writer, '\n', .limited(MAX_SSE_LINE_BYTES + 1));
+            overflow.* = writer.toArrayList();
+            const len = streamed catch |stream_err| return switch (stream_err) {
+                error.StreamTooLong => error.StreamTooLong,
+                error.ReadFailed => error.ReadFailed,
+                error.WriteFailed => error.OutOfMemory,
+            };
+            if (reader.bufferedLen() > 0) reader.toss(1);
+            if (len > MAX_SSE_LINE_BYTES) return error.StreamTooLong;
+            return overflow.items;
+        },
+    };
+    const line = short orelse return null;
+    if (line.len > MAX_SSE_LINE_BYTES) return error.StreamTooLong;
+    return line;
+}
+
+pub const SseEventAssembler = struct {
+    buffer: std.ArrayList(u8) = .empty,
+    nesting: JsonNesting = .{},
+    delivered: bool = false,
+
+    pub fn deinit(self: *SseEventAssembler, allocator: std.mem.Allocator) void {
+        self.buffer.deinit(allocator);
+    }
+
+    pub fn push(
+        self: *SseEventAssembler,
+        allocator: std.mem.Allocator,
+        line: []const u8,
+    ) error{ StreamTooLong, OutOfMemory }!?[]const u8 {
+        if (self.delivered) {
+            self.buffer.clearRetainingCapacity();
+            self.delivered = false;
+        }
+        if (std.mem.trim(u8, line, " \r\n").len == 0) return self.deliver();
+        const value = dataValue(line) orelse return null;
+        if (self.buffer.items.len == 0) {
+            const single = std.mem.trim(u8, value, " ");
+            if (single.len == 0) return null;
+            if (single[0] != '{' and single[0] != '[') return single;
+            self.nesting = .{};
+            self.nesting.feed(value);
+            if (self.nesting.closed) return single;
+            try self.buffer.appendSlice(allocator, value);
+            return null;
+        }
+        if (self.buffer.items.len + 1 + value.len > MAX_SSE_LINE_BYTES) return error.StreamTooLong;
+        const start = self.buffer.items.len;
+        try self.buffer.ensureUnusedCapacity(allocator, 1 + value.len);
+        self.buffer.appendAssumeCapacity('\n');
+        self.buffer.appendSliceAssumeCapacity(value);
+        self.nesting.feed(self.buffer.items[start..]);
+        return if (self.nesting.closed) self.deliver() else null;
+    }
+
+    fn deliver(self: *SseEventAssembler) ?[]const u8 {
+        if (self.buffer.items.len == 0) return null;
+        self.delivered = true;
+        return self.buffer.items;
+    }
+
+    fn dataValue(line: []const u8) ?[]const u8 {
+        const field = std.mem.trimEnd(u8, std.mem.trimStart(u8, line, " \r"), "\r\n");
+        if (!std.mem.startsWith(u8, field, "data:")) return null;
+        const value = field["data:".len..];
+        return if (std.mem.startsWith(u8, value, " ")) value[1..] else value;
+    }
+};
+
+const JsonNesting = struct {
+    depth: usize = 0,
+    in_string: bool = false,
+    escaped: bool = false,
+    closed: bool = false,
+
+    fn feed(self: *JsonNesting, bytes: []const u8) void {
+        for (bytes) |byte| {
+            if (self.escaped) {
+                self.escaped = false;
+                continue;
+            }
+            if (self.in_string) {
+                switch (byte) {
+                    '\\' => self.escaped = true,
+                    '"' => self.in_string = false,
+                    else => {},
+                }
+                continue;
+            }
+            switch (byte) {
+                '"' => self.in_string = true,
+                '{', '[' => self.depth += 1,
+                '}', ']' => {
+                    self.depth -|= 1;
+                    if (self.depth == 0) {
+                        self.closed = true;
+                        return;
+                    }
+                },
+                else => {},
+            }
+        }
     }
 };
 
@@ -83,18 +200,26 @@ fn jsonStringEnd(data: []const u8, content_start: usize) ?usize {
     return null;
 }
 
+fn isWhitespace(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
+}
+
+fn skipWhitespace(data: []const u8, from: usize) usize {
+    var i = from;
+    while (i < data.len and isWhitespace(data[i])) : (i += 1) {}
+    return i;
+}
+
 /// 在 top-level object 中查找指定字段的 string 值。跳过嵌套 object/array 和字符串内部。
 /// data 应以 `{` 开头；本函数只查 depth==1 的 key:value。
 fn findTopLevelStringField(data: []const u8, field: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    // 跳空白
-    while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == '\n')) : (i += 1) {}
+    var i = skipWhitespace(data, 0);
     if (i >= data.len or data[i] != '{') return null;
     i += 1;
 
     while (i < data.len) {
         // 跳空白 / 逗号
-        while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == '\n' or data[i] == ',')) : (i += 1) {}
+        while (i < data.len and (isWhitespace(data[i]) or data[i] == ',')) : (i += 1) {}
         if (i >= data.len or data[i] == '}') return null;
 
         // key：必须是字符串
@@ -106,7 +231,7 @@ fn findTopLevelStringField(data: []const u8, field: []const u8) ?[]const u8 {
         i += 1; // 跳 closing "
 
         // 跳 : 和空白
-        while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == ':')) : (i += 1) {}
+        while (i < data.len and (isWhitespace(data[i]) or data[i] == ':')) : (i += 1) {}
         if (i >= data.len) return null;
 
         const is_target = std.mem.eql(u8, key, field);
@@ -157,7 +282,7 @@ fn findTopLevelStringField(data: []const u8, field: []const u8) ?[]const u8 {
                 // scalar：读到 , 或 } 为止
                 const v_start = i;
                 while (i < data.len and data[i] != ',' and data[i] != '}') : (i += 1) {}
-                if (is_target) return std.mem.trim(u8, data[v_start..i], " \t");
+                if (is_target) return std.mem.trim(u8, data[v_start..i], " \t\r\n");
             },
         }
     }
@@ -173,6 +298,10 @@ pub const ToolUseResult = struct {
 
 /// 从 content_block_delta 中提取文本增量（反转义后的 owned bytes，caller free）。
 pub fn extractTextDelta(data: []const u8, allocator: std.mem.Allocator) !?[]u8 {
+    return try util_json.unescapeString(rawTextDelta(data) orelse return null, allocator);
+}
+
+fn rawTextDelta(data: []const u8) ?[]const u8 {
     if (parseEventType(data) != .content_block_delta) return null;
     const delta_obj = findTopLevelObjectField(data, "delta") orelse return null;
     // Some older compatible providers omit delta.type. Preserve that accepted
@@ -181,19 +310,21 @@ pub fn extractTextDelta(data: []const u8, allocator: std.mem.Allocator) !?[]u8 {
     if (findTopLevelStringField(delta_obj, "type")) |delta_type| {
         if (!std.mem.eql(u8, delta_type, "text_delta")) return null;
     }
-    const raw_text = findTopLevelStringField(delta_obj, "text") orelse return null;
-    return try util_json.unescapeString(raw_text, allocator);
+    return findTopLevelStringField(delta_obj, "text");
 }
 
 /// 从 content_block_delta 中提取 thinking 增量(Anthropic thinking_delta)。
 /// 返回反转义后的 owned bytes(caller free)。非 thinking_delta → null。
 pub fn extractThinkingDelta(data: []const u8, allocator: std.mem.Allocator) !?[]u8 {
+    return try util_json.unescapeString(rawThinkingDelta(data) orelse return null, allocator);
+}
+
+fn rawThinkingDelta(data: []const u8) ?[]const u8 {
     if (parseEventType(data) != .content_block_delta) return null;
     const delta_obj = findTopLevelObjectField(data, "delta") orelse return null;
     const delta_type = findTopLevelStringField(delta_obj, "type") orelse return null;
     if (!std.mem.eql(u8, delta_type, "thinking_delta")) return null;
-    const raw = findTopLevelStringField(delta_obj, "thinking") orelse return null;
-    return try util_json.unescapeString(raw, allocator);
+    return findTopLevelStringField(delta_obj, "thinking");
 }
 
 /// 从 content_block_delta 中提取 tool_use 的 input_json_delta.partial_json 片段。
@@ -322,12 +453,11 @@ pub fn renderWebSearchResults(allocator: std.mem.Allocator, content_array: []con
 
 /// 同 findTopLevelObjectFieldRaw 但找 array `[...]`。
 fn findTopLevelArrayFieldRaw(data: []const u8, field: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == '\n')) : (i += 1) {}
+    var i = skipWhitespace(data, 0);
     if (i >= data.len or data[i] != '{') return null;
     i += 1;
     while (i < data.len) {
-        while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == '\n' or data[i] == ',')) : (i += 1) {}
+        while (i < data.len and (isWhitespace(data[i]) or data[i] == ',')) : (i += 1) {}
         if (i >= data.len or data[i] == '}') return null;
         if (data[i] != '"') return null;
         i += 1;
@@ -335,7 +465,7 @@ fn findTopLevelArrayFieldRaw(data: []const u8, field: []const u8) ?[]const u8 {
         i = jsonStringEnd(data, i) orelse return null;
         const k = data[k_start..i];
         i += 1;
-        while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == ':' or data[i] == '\n')) : (i += 1) {}
+        while (i < data.len and (isWhitespace(data[i]) or data[i] == ':')) : (i += 1) {}
         if (i >= data.len) return null;
         const match = std.mem.eql(u8, k, field);
         if (data[i] == '[' and match) {
@@ -420,13 +550,12 @@ fn findTopLevelObjectField(data: []const u8, field: []const u8) ?[]const u8 {
 }
 
 fn findTopLevelObjectFieldRaw(data: []const u8, field: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == '\n')) : (i += 1) {}
+    var i = skipWhitespace(data, 0);
     if (i >= data.len or data[i] != '{') return null;
     i += 1;
 
     while (i < data.len) {
-        while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == '\n' or data[i] == ',')) : (i += 1) {}
+        while (i < data.len and (isWhitespace(data[i]) or data[i] == ',')) : (i += 1) {}
         if (i >= data.len or data[i] == '}') return null;
 
         if (data[i] != '"') return null;
@@ -436,7 +565,7 @@ fn findTopLevelObjectFieldRaw(data: []const u8, field: []const u8) ?[]const u8 {
         const key = data[key_start..i];
         i += 1;
 
-        while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == ':')) : (i += 1) {}
+        while (i < data.len and (isWhitespace(data[i]) or data[i] == ':')) : (i += 1) {}
         if (i >= data.len) return null;
 
         const is_target = std.mem.eql(u8, key, field);
@@ -695,6 +824,7 @@ pub const Event = union(enum) {
     /// 子请求(web_search.zig)据此 reportProgress(.query_update) 刷新 TUI 第二行
     /// `Searching: <query>`。owned,caller free。
     web_search_query: []u8,
+    reasoning_item: []u8,
     /// 用量统计（来自 message_start 或 message_delta 的 usage 字段）；数值不拥有资源
     usage: UsageDelta,
     /// 结束信号
@@ -713,6 +843,7 @@ pub const Event = union(enum) {
                 allocator.free(w.content_json);
             },
             .web_search_query => |q| allocator.free(q),
+            .reasoning_item => |json| allocator.free(json),
             .usage, .done => {},
         }
     }
@@ -796,6 +927,7 @@ pub const StopReason = enum {
     context_window_exceeded,
     malformed_tool_call,
     cancelled,
+    malformed_output,
 
     pub fn fromStr(s: []const u8) StopReason {
         if (std.mem.eql(u8, s, "end_turn")) return .end_turn;
@@ -817,6 +949,7 @@ pub const StopReason = enum {
             .context_window_exceeded,
             .malformed_tool_call,
             .cancelled,
+            .malformed_output,
             => true,
             .unknown, .end_turn, .tool_use, .max_tokens, .stop_sequence => false,
         };
@@ -873,6 +1006,7 @@ pub const StreamHandle = struct {
     /// 原生发出。切片由流对象拥有、随其 deinit 释放;元素借用请求消息里的 id 字节,只在
     /// agent_loop 紧接请求之后做送达判断时读取。
     image_placeholder_ids: ?[]const []const u8 = null,
+    signed_thinking_sent: bool = false,
     nextFn: *const fn (ctx: *anyopaque) anyerror!?StreamEvent,
     deinitFn: *const fn (ctx: *anyopaque) void,
     stopReasonFn: *const fn (ctx: *anyopaque) StopReason,
@@ -1042,6 +1176,245 @@ pub const ProgressHook = struct {
     keepalive: ?*const fn (*anyopaque) void = null,
 };
 
+pub const reasoning_capture = struct {
+    const SignedThinking = struct {
+        prefix: reasoning_item.Digest,
+        recorder: reasoning_item.AnthropicRecorder,
+        block: Block = .none,
+        text: std.ArrayList(u8) = .empty,
+        signature: std.ArrayList(u8) = .empty,
+
+        const Block = enum { none, thinking, text };
+
+        pub fn init(allocator: std.mem.Allocator, prefix: reasoning_item.Digest) SignedThinking {
+            return .{ .prefix = prefix, .recorder = .init(allocator) };
+        }
+
+        pub fn deinit(self: *SignedThinking) void {
+            const allocator = self.recorder.allocator;
+            self.recorder.deinit();
+            self.text.deinit(allocator);
+            self.signature.deinit(allocator);
+        }
+
+        pub fn blockStart(self: *SignedThinking, data: []const u8) !void {
+            try self.closeBlock();
+            const block = util_json.topLevelObjectField(data, "content_block") orelse return self.recorder.otherBlock();
+            const kind = util_json.topLevelStringField(block, "type") orelse return self.recorder.otherBlock();
+            if (std.mem.eql(u8, kind, "thinking")) {
+                self.block = .thinking;
+                try self.append(&self.text, util_json.topLevelStringField(block, "thinking"));
+                try self.append(&self.signature, util_json.topLevelStringField(block, "signature"));
+            } else if (std.mem.eql(u8, kind, "redacted_thinking")) {
+                const allocator = self.recorder.allocator;
+                const payload = try util_json.unescapeString(util_json.topLevelStringField(block, "data") orelse "", allocator);
+                defer allocator.free(payload);
+                try self.recorder.redactedThinking(payload);
+            } else if (std.mem.eql(u8, kind, "text")) {
+                const opening = util_json.topLevelStringField(block, "text") orelse "";
+                if (opening.len > 0) self.recorder.otherBlock();
+                self.block = .text;
+            } else if (!std.mem.eql(u8, kind, "tool_use")) {
+                self.recorder.otherBlock();
+            }
+        }
+
+        pub fn blockDelta(self: *SignedThinking, data: []const u8) !void {
+            const delta = util_json.topLevelObjectField(data, "delta") orelse return;
+            const kind = util_json.topLevelStringField(delta, "type") orelse "text_delta";
+            switch (self.block) {
+                .none => {},
+                .thinking => if (std.mem.eql(u8, kind, "thinking_delta")) {
+                    try self.append(&self.text, util_json.topLevelStringField(delta, "thinking"));
+                } else if (std.mem.eql(u8, kind, "signature_delta")) {
+                    try self.append(&self.signature, util_json.topLevelStringField(delta, "signature"));
+                },
+                .text => if (std.mem.eql(u8, kind, "text_delta")) {
+                    try self.append(&self.text, util_json.topLevelStringField(delta, "text"));
+                },
+            }
+        }
+
+        pub fn closeBlock(self: *SignedThinking) !void {
+            const allocator = self.recorder.allocator;
+            const block = self.block;
+            self.block = .none;
+            defer {
+                self.text.clearRetainingCapacity();
+                self.signature.clearRetainingCapacity();
+            }
+            if (block == .none) return;
+            const text = try util_json.unescapeString(self.text.items, allocator);
+            defer allocator.free(text);
+            switch (block) {
+                .none => unreachable,
+                .text => try self.recorder.text(text),
+                .thinking => {
+                    const signature = try util_json.unescapeString(self.signature.items, allocator);
+                    defer allocator.free(signature);
+                    try self.recorder.thinking(text, signature);
+                },
+            }
+        }
+
+        pub fn toolUse(self: *SignedThinking, id: []const u8, name: []const u8, input: []const u8) !void {
+            try self.recorder.toolUse(id, name, input);
+        }
+
+        pub fn finish(self: *SignedThinking) !?[]u8 {
+            try self.closeBlock();
+            return self.recorder.finish(self.prefix);
+        }
+
+        fn append(self: *SignedThinking, buffer: *std.ArrayList(u8), raw: ?[]const u8) !void {
+            if (raw) |bytes| try buffer.appendSlice(self.recorder.allocator, bytes);
+        }
+    };
+
+    pub const ReasoningDetails = struct {
+        prefix: reasoning_item.Digest,
+        arena: std.heap.ArenaAllocator,
+        details: std.ArrayList(Detail) = .empty,
+
+        const Kind = enum { text, summary, encrypted, other };
+        const Member = struct { key: []const u8, value: std.ArrayList(u8) };
+        const Detail = struct {
+            kind: Kind,
+            members: std.ArrayList(Member) = .empty,
+
+            fn get(self: *const Detail, key: []const u8) ?*Member {
+                for (self.members.items) |*member| if (std.mem.eql(u8, member.key, key)) return member;
+                return null;
+            }
+
+            fn stringValue(self: *const Detail, key: []const u8) []const u8 {
+                const member = self.get(key) orelse return "";
+                const raw = member.value.items;
+                return if (raw.len >= 2 and raw[0] == '"') raw[1 .. raw.len - 1] else "";
+            }
+        };
+
+        pub fn init(allocator: std.mem.Allocator, prefix: reasoning_item.Digest) ReasoningDetails {
+            return .{ .prefix = prefix, .arena = .init(allocator) };
+        }
+
+        pub fn deinit(self: *ReasoningDetails) void {
+            self.arena.deinit();
+        }
+
+        pub fn observe(self: *ReasoningDetails, delta: []const u8) !void {
+            const list = util_json.topLevelField(delta, "reasoning_details") orelse return;
+            var elements = util_json.arrayElements(list);
+            while (elements.next()) |element| try self.add(element);
+        }
+
+        fn add(self: *ReasoningDetails, element: []const u8) !void {
+            const kind = kindOf(element) orelse return;
+            const detail = self.openDetail(kind, element) orelse blk: {
+                try self.details.append(self.arena.allocator(), .{ .kind = kind });
+                break :blk &self.details.items[self.details.items.len - 1];
+            };
+            var members = util_json.objectMembers(element);
+            while (members.next()) |member| try self.merge(detail, member.key, member.value);
+        }
+
+        fn kindOf(element: []const u8) ?Kind {
+            const name = util_json.topLevelStringField(element, "type") orelse return null;
+            if (std.mem.eql(u8, name, "reasoning.text")) return .text;
+            if (std.mem.eql(u8, name, "reasoning.summary")) return .summary;
+            if (std.mem.eql(u8, name, "reasoning.encrypted")) return .encrypted;
+            return .other;
+        }
+
+        fn openDetail(self: *ReasoningDetails, kind: Kind, element: []const u8) ?*Detail {
+            if (kind != .text and kind != .summary) return null;
+            const index = util_json.topLevelField(element, "index");
+            const id = util_json.topLevelStringField(element, "id") orelse "";
+            var i = self.details.items.len;
+            while (i > 0) {
+                i -= 1;
+                const detail = &self.details.items[i];
+                const other = if (detail.get("index")) |member| member.value.items else null;
+                const same_index = index == null or other == null or std.mem.eql(u8, index.?, other.?);
+                if (!same_index) continue;
+                const known_id = detail.stringValue("id");
+                const same_id = id.len == 0 or known_id.len == 0 or std.mem.eql(u8, id, known_id);
+                const open = detail.kind == kind and same_id and detail.stringValue("signature").len == 0;
+                return if (open) detail else null;
+            }
+            return null;
+        }
+
+        fn merge(self: *ReasoningDetails, detail: *Detail, key: []const u8, value: []const u8) !void {
+            const a = self.arena.allocator();
+            const existing = detail.get(key) orelse {
+                var owned: std.ArrayList(u8) = .empty;
+                try owned.appendSlice(a, value);
+                try detail.members.append(a, .{ .key = try a.dupe(u8, key), .value = owned });
+                return;
+            };
+            if (std.mem.eql(u8, existing.value.items, "null")) {
+                existing.value.clearRetainingCapacity();
+                return existing.value.appendSlice(a, value);
+            }
+            const prose = switch (detail.kind) {
+                .text => "text",
+                .summary => "summary",
+                .encrypted, .other => return,
+            };
+            if (std.mem.eql(u8, key, prose)) {
+                if (value.len < 2 or value[0] != '"' or existing.value.items[0] != '"') return;
+                _ = existing.value.pop();
+                return existing.value.appendSlice(a, value[1..]);
+            }
+            if (std.mem.eql(u8, key, "signature") and detail.stringValue("signature").len == 0) {
+                existing.value.clearRetainingCapacity();
+                try existing.value.appendSlice(a, value);
+            }
+        }
+
+        fn replayable(self: *const ReasoningDetails) bool {
+            var signed: usize = 0;
+            var unsigned: usize = 0;
+            var encrypted: usize = 0;
+            for (self.details.items) |*detail| switch (detail.kind) {
+                .text => if (detail.stringValue("signature").len > 0) {
+                    signed += 1;
+                } else {
+                    unsigned += 1;
+                },
+                .encrypted => {
+                    const data = detail.stringValue("data");
+                    if (data.len == 0 or std.mem.eql(u8, data, "[REDACTED]")) return false;
+                    encrypted += 1;
+                },
+                .summary, .other => {},
+            };
+            if (signed > 0 and unsigned > 0) return false;
+            return signed + encrypted > 0;
+        }
+
+        pub fn finish(self: *ReasoningDetails) !?[]u8 {
+            if (!self.replayable()) return null;
+            const a = self.arena.allocator();
+            var out: std.ArrayList(u8) = .empty;
+            try out.append(a, '[');
+            for (self.details.items, 0..) |detail, i| {
+                try out.appendSlice(a, if (i == 0) "{" else ",{");
+                for (detail.members.items, 0..) |member, j| {
+                    try out.appendSlice(a, if (j == 0) "\"" else ",\"");
+                    try out.appendSlice(a, member.key);
+                    try out.appendSlice(a, "\":");
+                    try out.appendSlice(a, member.value.items);
+                }
+                try out.append(a, '}');
+            }
+            try out.append(a, ']');
+            return try reasoning_item.wrapReasoningDetails(self.arena.child_allocator, self.prefix, out.items);
+        }
+    };
+};
+
 pub const EventIterator = struct {
     reader: *std.Io.Reader,
     abort: ?*const AbortSignal = null,
@@ -1063,17 +1436,18 @@ pub const EventIterator = struct {
     /// 最后一次 message_delta 报告的 stop_reason(枚举化,避免 owned 字符串)。
     /// agent_loop drain 完后读它判断是否 max_tokens 续写。
     last_stop_reason: StopReason = .unknown,
-    /// 某个 message_delta 报告过 stop_reason(含本枚举不认识的值)。与 last_stop_reason
+    /// 某个 message_delta 报告过 stop_reason(含本枚举不认识的值),或只报过 null 而 message_stop 已到。与 last_stop_reason
     /// 分开:`.unknown` 既可能是"报了个新值",也可能是"根本没报",而流是否完整只看后者。
     /// 没有它的 EOF 不是收尾——丢的那几个字节可能正是 `max_tokens`(issue #269)。
     stop_reported: bool = false,
+    null_stop_seen: bool = false,
     usage_reports: UsageReportCursor = .{},
     pending_done: bool = false,
 
     /// 跨多个 SSE 事件累加的 tool_use 状态。
     /// `content_block_start`(tool_use) 时填入 id/name，input_buf 清空。
-    /// 后续 `content_block_delta`(input_json_delta) 持续 append partial_json 到 input_buf。
-    /// `content_block_stop` 时整体 emit 为 `.tool_use_start`（带完整 input_json）并清空。
+    /// 后续 `content_block_delta`(input_json_delta) 持续 append partial_json 的原始转义字节到 input_buf。
+    /// `content_block_stop` 时一次反转义,整体 emit 为 `.tool_use_start`（带完整 input_json）并清空。
     pending_tool: ?PendingTool = null,
     /// A `tool_use` block has opened in this stream, whether or not it closed
     /// (#461, `StreamHandle.toolCallStarted`).
@@ -1084,6 +1458,12 @@ pub const EventIterator = struct {
     /// 时模型把整块 JSON 作为一条 >8KB 的 data 行推送)才走 streamDelimiterEnding 累积到此。
     /// 复用同一 ArrayList,每次清空再用;deinit 时释放。修复 StreamTooLong bug。
     line_overflow: std.ArrayList(u8) = .empty,
+    events: SseEventAssembler = .{},
+    replay: ?[]const u8 = null,
+    text_decoder: util_json.FragmentDecoder = .{},
+    thinking_decoder: util_json.FragmentDecoder = .{},
+    request_prefix: ?reasoning_item.Digest = null,
+    signed_thinking: ?reasoning_capture.SignedThinking = null,
 
     /// web_search per-search 渲染状态(对齐 cc 真实表现:每次搜索两行一组)。
     /// cc 真实输出形如:
@@ -1093,7 +1473,7 @@ pub const EventIterator = struct {
     /// query 来自 input_json_delta(content_block_start 的 query 是占位符);本代理后端 query
     /// 也是占位符,但用户要求照 cc 格式显示(即便占位)。
     ws_start_ms: ?i64 = null, // 本次搜索开始时间(server_tool_use 时记)
-    ws_query: std.ArrayList(u8) = .empty, // 本次搜索 query(input_json_delta 累积,provider 给的常是占位符)
+    ws_query: std.ArrayList(u8) = .empty, // 本次搜索 query 的原始转义片段(input_json_delta 累积,provider 给的常是占位符)
     ws_in_server_tool: bool = false, // 当前在 web_search server_tool_use 块内(delta 路由到 ws_query)
     /// 本轮用户原始输入(borrowed)。对齐 mecode web_search.rs:provider 返回的 query 常被
     /// 改写成占位符("web search"/"searching the web"),**优先显示用户原始输入**,
@@ -1144,8 +1524,49 @@ pub const EventIterator = struct {
             pt.input_buf.deinit(allocator);
             self.pending_tool = null;
         }
+        if (self.signed_thinking) |*capture| capture.deinit();
+        self.signed_thinking = null;
         self.line_overflow.deinit(allocator);
+        self.events.deinit(allocator);
         self.ws_query.deinit(allocator);
+    }
+
+    pub fn captureSignedThinking(self: *EventIterator, request_prefix: reasoning_item.Digest) void {
+        self.request_prefix = request_prefix;
+    }
+
+    fn observeThinking(self: *EventIterator, allocator: std.mem.Allocator, ev_type: SseEventType, data: []const u8) !void {
+        const prefix = self.request_prefix orelse return;
+        if (self.signed_thinking == null) self.signed_thinking = .init(allocator, prefix);
+        const capture = &self.signed_thinking.?;
+        switch (ev_type) {
+            .content_block_start => try capture.blockStart(data),
+            .content_block_delta => try capture.blockDelta(data),
+            .content_block_stop => try capture.closeBlock(),
+            else => {},
+        }
+    }
+
+    fn messageEnd(self: *EventIterator) Event {
+        if (self.usage_reports.finish()) |usage| {
+            self.pending_done = true;
+            return .{ .usage = usage };
+        }
+        self.pending_done = false;
+        self.done_flag = true;
+        return .{ .done = {} };
+    }
+
+    fn takeSignedThinking(self: *EventIterator) !?Event {
+        if (!self.finished()) return null;
+        if (self.signed_thinking) |*capture| {
+            const item = if (self.last_stop_reason.isAbnormalTerminal()) null else try capture.finish();
+            capture.deinit();
+            self.signed_thinking = null;
+            self.request_prefix = null;
+            if (item) |json| return Event{ .reasoning_item = json };
+        }
+        return null;
     }
 
     /// UTF-8 安全截断:超过 max 字节则截到 max 内最后一个完整 codepoint + "…"。
@@ -1170,7 +1591,9 @@ pub const EventIterator = struct {
         defer allocator.free(time_str);
         // query 显示(对齐 mecode web_search.rs):优先用户原始输入(provider 的 query 常是
         // 占位符 "web search"/"searching the web");用户输入为空才回退 provider query。
-        const provider_q = util_json.extractStringField(self.ws_query.items, "query") orelse "";
+        const provider_input = try util_json.unescapeString(self.ws_query.items, allocator);
+        defer allocator.free(provider_input);
+        const provider_q = util_json.extractStringField(provider_input, "query") orelse "";
         const raw_q: []const u8 = if (self.ws_user_query.len > 0) self.ws_user_query else provider_q;
         // 截断显示(过长 query 折行难看);按字节 60,UTF-8 边界对齐避免切半个字。
         const q = truncateUtf8(raw_q, 60);
@@ -1184,68 +1607,74 @@ pub const EventIterator = struct {
     /// 返回借用 slice(指向 reader buffer 或 self.line_overflow);null = EOF。
     /// 修复:大 input_json_delta(写大文件)曾因 8KB 上限直接 StreamTooLong→RequestFailed。
     fn takeLine(self: *EventIterator, allocator: std.mem.Allocator) !?[]const u8 {
-        if (self.reader.takeDelimiter('\n')) |line_opt| {
-            if (line_opt) |line| {
-                if (line.len > MAX_SSE_LINE_BYTES) return error.StreamTooLong;
-            }
-            return line_opt; // 含 EOF→null 的快路径
-        } else |err| switch (err) {
-            error.StreamTooLong => {
-                // 慢路径:行比 reader buffer 长。limit 取 max+1，允许恰好 max
-                // 字节后紧跟分隔符，同时保证无分隔符的恶意流最多只累积 max+1。
-                self.line_overflow.clearRetainingCapacity();
-                var alloc_w: std.Io.Writer.Allocating = .fromArrayList(allocator, &self.line_overflow);
-                const line_len = self.reader.streamDelimiterLimit(
-                    &alloc_w.writer,
-                    '\n',
-                    .limited(MAX_SSE_LINE_BYTES + 1),
-                ) catch |e| {
-                    self.line_overflow = alloc_w.toArrayList();
-                    self.logWarn("streamDelimiterLimit failed: {s}", .{@errorName(e)});
-                    return switch (e) {
-                        error.StreamTooLong => error.StreamTooLong,
-                        error.ReadFailed => error.ReadFailed,
-                        // Allocating.writer reports allocation failure through
-                        // Writer.Error; restore the ArrayList above, then expose
-                        // the actionable allocator error to the caller.
-                        error.WriteFailed => error.OutOfMemory,
-                    };
-                };
-                // streamDelimiterEnding 停在分隔符处(buffer 首字节是 '\n')或 EOF(buffer 空)。
-                // 若还有分隔符,吞掉它,让下次从下一行开始。
-                if (self.reader.bufferedLen() > 0) self.reader.toss(1);
-                self.line_overflow = alloc_w.toArrayList(); // 取回所有权
-                if (line_len > MAX_SSE_LINE_BYTES) return error.StreamTooLong;
-                return self.line_overflow.items;
-            },
-            else => return err,
-        }
+        return takeSseLine(allocator, self.reader, &self.line_overflow);
     }
 
-    /// 读到下一个有语义的事件。跳过 ping / unknown / 空行 / 非 data 行。
-    /// 遇到 message_stop 返回 .done（同时标记 done_flag）。之后所有调用返回 null。
-    pub fn next(self: *EventIterator, allocator: std.mem.Allocator) !?Event {
-        if (self.pending_done) {
-            self.pending_done = false;
-            self.done_flag = true;
-            return Event{ .done = {} };
+    fn nextPayload(self: *EventIterator, allocator: std.mem.Allocator) !?[]const u8 {
+        if (self.replay) |payload| {
+            self.replay = null;
+            return payload;
         }
-        if (self.done_flag) return null;
-        if (self.abort) |a| try a.throwIfAborted();
-
-        var parser = SseParser{};
         while (true) {
             if (self.abort) |a| try a.throwIfAborted();
 
-            const line_opt = self.takeLine(allocator) catch |err| {
+            const line = self.takeLine(allocator) catch |err| {
                 // A read/limit failure can leave the transport positioned in
                 // the middle of a line. Make the iterator terminal so callers
                 // cannot accidentally parse the suffix as a fresh SSE frame.
                 self.done_flag = true;
                 self.logWarn("takeLine failed: {s}", .{@errorName(err)});
                 return err;
+            } orelse return null;
+
+            // 进展记账:非保活行才续正文空闲时钟(包括下面会被 continue 掉的 input_json_delta /
+            // unknown 事件)。ping / 注释行不续——网关在上游沉默期间照样发它们;它们只交给
+            // 保活学习。
+            if (self.progress) |hook| switch (classifyLine(line)) {
+                .progress => hook.call(hook.ctx),
+                .keepalive => if (hook.keepalive) |keepalive| keepalive(hook.ctx),
+                .separator => {},
             };
-            const line = line_opt orelse {
+
+            // record/replay(Stage 7):录原始 SSE 行(保留 data: 帧 + 空行框架)。no-op 当未录制。
+            @import("../core/recorder.zig").recordSseLine(line);
+
+            const payload = self.events.push(allocator, line) catch |err| {
+                self.done_flag = true;
+                self.logWarn("SSE event assembly failed: {s}", .{@errorName(err)});
+                return err;
+            };
+            if (payload) |data| return data;
+        }
+    }
+
+    fn settleHeldText(self: *EventIterator, allocator: std.mem.Allocator, ev_type: SseEventType, data: []const u8) !?Event {
+        if (!self.text_decoder.holding() and !self.thinking_decoder.holding()) return null;
+        const delta = ev_type == .content_block_delta;
+        switch (ev_type) {
+            .content_block_start, .content_block_delta, .content_block_stop, .message_delta, .message_stop => {},
+            else => return null,
+        }
+        if (!delta or rawTextDelta(data) == null) if (try self.text_decoder.finish(allocator)) |text| {
+            self.replay = data;
+            return Event{ .text_delta = text };
+        };
+        if (!delta or rawThinkingDelta(data) == null) if (try self.thinking_decoder.finish(allocator)) |thinking| {
+            self.replay = data;
+            return Event{ .thinking_delta = thinking };
+        };
+        return null;
+    }
+
+    /// 读到下一个有语义的事件。跳过 ping / unknown / 空行 / 非 data 行。
+    /// 遇到 message_stop 返回 .done（同时标记 done_flag）。之后所有调用返回 null。
+    pub fn next(self: *EventIterator, allocator: std.mem.Allocator) !?Event {
+        if (self.pending_done) return self.messageEnd();
+        if (self.done_flag) return null;
+        if (self.abort) |a| try a.throwIfAborted();
+
+        while (true) {
+            const data = (try self.nextPayload(allocator)) orelse {
                 @import("../core/recorder.zig").finishSse();
                 self.done_flag = true;
                 // message_stop 是 Anthropic 流的终止事件,但它不携带数据:stop_reason 在它之前
@@ -1261,22 +1690,10 @@ pub const EventIterator = struct {
                 self.logWarn("EOF before the stream finished (stop_reason reported={}, tool_use block open={})", .{ self.stop_reported, self.pending_tool != null });
                 return error.StreamIncomplete;
             };
-
-            // 进展记账:非保活行才续正文空闲时钟(包括下面会被 continue 掉的 input_json_delta /
-            // unknown 事件)。ping / 注释行不续——网关在上游沉默期间照样发它们;它们只交给
-            // 保活学习。
-            if (self.progress) |hook| switch (classifyLine(line)) {
-                .progress => hook.call(hook.ctx),
-                .keepalive => if (hook.keepalive) |keepalive| keepalive(hook.ctx),
-                .separator => {},
-            };
-
-            // record/replay(Stage 7):录原始 SSE 行(保留 data: 帧 + 空行框架)。no-op 当未录制。
-            @import("../core/recorder.zig").recordSseLine(line);
-
-            const data = parser.parseLine(line) orelse continue;
             const ev_type = parseEventType(data);
-            self.logDebug("event: {s} line_len={d} data={s}", .{ @tagName(ev_type), line.len, data });
+            self.logDebug("event: {s} payload_len={d} data={s}", .{ @tagName(ev_type), data.len, data });
+            if (try self.settleHeldText(allocator, ev_type, data)) |ev| return ev;
+            try self.observeThinking(allocator, ev_type, data);
             switch (ev_type) {
                 .content_block_start => {
                     // 检查是不是 tool_use block
@@ -1287,11 +1704,11 @@ pub const EventIterator = struct {
                             allocator.free(old.name);
                             old.input_buf.deinit(allocator);
                         }
-                        self.pending_tool = .{
-                            .id = try allocator.dupe(u8, tu.id),
-                            .name = try allocator.dupe(u8, tu.name),
-                            .input_buf = .empty,
-                        };
+                        self.pending_tool = null;
+                        const id = try allocator.dupe(u8, tu.id);
+                        errdefer allocator.free(id);
+                        const name = try allocator.dupe(u8, tu.name);
+                        self.pending_tool = .{ .id = id, .name = name, .input_buf = .empty };
                         self.tool_call_started = true;
                         self.logInfo("tool_use_start id={s} name={s}", .{ tu.id, tu.name });
                         // tool_use 的参数通过后续 input_json_delta 累加——不立即 emit
@@ -1323,24 +1740,30 @@ pub const EventIterator = struct {
                 .content_block_delta => {
                     // 区分 text_delta 和 input_json_delta
                     if (extractInputJsonDelta(data)) |partial| {
-                        const unescaped = try util_json.unescapeString(partial, allocator);
-                        defer allocator.free(unescaped);
                         if (self.ws_in_server_tool) {
                             // web_search 的真实 query 经此累积(content_block_start 是占位符)。
-                            try self.ws_query.appendSlice(allocator, unescaped);
+                            try self.ws_query.appendSlice(allocator, partial);
                         } else if (self.pending_tool) |*pt| {
-                            // partial 是 JSON 字符串里的原始片段（"\"path\":\"" 之类）
-                            // 它本身在 SSE data 里被 JSON 转义过，反转义后累加。
-                            try pt.input_buf.appendSlice(allocator, unescaped);
-                            self.logDebug("input_json_delta partial={s}", .{unescaped});
+                            try pt.input_buf.appendSlice(allocator, partial);
+                            self.logDebug("input_json_delta partial={s}", .{partial});
                         }
                         continue;
                     }
-                    if (try extractTextDelta(data, allocator)) |text| {
+                    if (rawTextDelta(data)) |raw| {
+                        const text = try self.text_decoder.decode(raw, allocator);
+                        if (text.len == 0 and raw.len != 0) {
+                            allocator.free(text);
+                            continue;
+                        }
                         self.logDebug("text_delta bytes={d}", .{text.len});
                         return Event{ .text_delta = text };
                     }
-                    if (try extractThinkingDelta(data, allocator)) |think| {
+                    if (rawThinkingDelta(data)) |raw| {
+                        const think = try self.thinking_decoder.decode(raw, allocator);
+                        if (think.len == 0 and raw.len != 0) {
+                            allocator.free(think);
+                            continue;
+                        }
                         self.logDebug("thinking_delta bytes={d}", .{think.len});
                         return Event{ .thinking_delta = think };
                     }
@@ -1355,12 +1778,14 @@ pub const EventIterator = struct {
                         const full_input = if (pt.input_buf.items.len == 0)
                             try allocator.dupe(u8, "{}")
                         else
-                            try pt.input_buf.toOwnedSlice(allocator);
+                            try util_json.unescapeString(pt.input_buf.items, allocator);
                         errdefer allocator.free(full_input);
 
                         validateJsonObject(full_input) catch {
                             self.logWarn("tool input invalid JSON (emitted anyway, repaired downstream): {s}", .{full_input});
                         };
+
+                        if (self.signed_thinking) |*capture| try capture.toolUse(pt.id, pt.name, full_input);
 
                         const id = pt.id;
                         const name = pt.name;
@@ -1379,7 +1804,9 @@ pub const EventIterator = struct {
                     // query 常是占位符("web search"/"searching the web",见 webSearchGroup 同款逻辑);
                     // 无用户 query 才回退 provider 累积值。
                     if (self.ws_in_server_tool) {
-                        const provider_q = util_json.extractStringField(self.ws_query.items, "query") orelse "";
+                        const provider_input = try util_json.unescapeString(self.ws_query.items, allocator);
+                        defer allocator.free(provider_input);
+                        const provider_q = util_json.extractStringField(provider_input, "query") orelse "";
                         const q: []const u8 = if (self.ws_user_query.len > 0) self.ws_user_query else provider_q;
                         if (q.len > 0) {
                             const owned = try allocator.dupe(u8, q);
@@ -1390,29 +1817,31 @@ pub const EventIterator = struct {
                 },
                 .message_stop => {
                     @import("../core/recorder.zig").finishSse();
+                    if (self.null_stop_seen and self.pending_tool == null) self.stop_reported = true;
                     if (!self.finished()) {
                         self.done_flag = true;
                         self.logWarn("message_stop before the stream finished (stop_reason reported={}, tool_use block open={})", .{ self.stop_reported, self.pending_tool != null });
                         return error.StreamIncomplete;
                     }
                     self.logInfo("message_stop", .{});
-                    if (self.usage_reports.finish()) |usage| {
+                    if (try self.takeSignedThinking()) |ev| {
                         self.pending_done = true;
-                        return Event{ .usage = usage };
+                        return ev;
                     }
-                    self.done_flag = true;
-                    return Event{ .done = {} };
+                    return self.messageEnd();
                 },
                 .message_delta => {
                     if (findTopLevelObjectField(data, "delta")) |delta_obj| {
-                        if (findTopLevelStringField(delta_obj, "stop_reason")) |sr| {
+                        if (util_json.topLevelStringField(delta_obj, "stop_reason")) |sr| {
                             self.last_stop_reason = StopReason.fromStr(sr);
                             if (sr.len > 0) self.stop_reported = true;
                             if (self.last_stop_reason.isAbnormalTerminal()) {
+                                const explanation = try stopExplanation(allocator, delta_obj);
+                                defer if (explanation) |text| allocator.free(text);
                                 model_error.noteAbnormalStop(
                                     if (self.last_stop_reason == .context_window_exceeded) .context_window else .unknown,
                                     sr,
-                                    "",
+                                    explanation orelse "",
                                 );
                             }
                             if (std.mem.eql(u8, sr, "max_tokens")) {
@@ -1420,11 +1849,14 @@ pub const EventIterator = struct {
                             } else {
                                 self.logInfo("stop_reason: {s}", .{sr});
                             }
+                        } else if (util_json.topLevelField(delta_obj, "stop_reason")) |value| {
+                            if (std.mem.eql(u8, value, "null")) self.null_stop_seen = true;
                         }
                     }
                     if (findTopLevelObjectField(data, "usage")) |usage_obj| {
                         self.usage_reports.merge(parseUsagePatch(usage_obj));
                     }
+                    if (try self.takeSignedThinking()) |ev| return ev;
                     continue;
                 },
                 .message_start => {
@@ -1462,11 +1894,11 @@ pub const EventIterator = struct {
     }
 
     /// 流已说完:报告过 stop_reason,且没有半截的 tool_use 块(它的参数可能残缺,而它是
-    /// 要在本地执行的)。其它没收到 content_block_stop 的块不拦:stop_reason 只在所有内容
+    /// 要在本地执行的;异常终止时不执行工具,故不拦)。其它没收到 content_block_stop 的块不拦:stop_reason 只在所有内容
     /// 之后出现,文本已经完整;server_tool_use 在服务端执行,以它收尾而无结果块正是合法的
     /// `pause_turn` 形态。部分翻译代理也不发 text 块的 content_block_stop。
     fn finished(self: *const EventIterator) bool {
-        return self.stop_reported and self.pending_tool == null;
+        return self.stop_reported and (self.pending_tool == null or self.last_stop_reason.isAbnormalTerminal());
     }
 
     // --- 内部日志 helper：带 req_id 时用 *Id 变体，否则普通 ---
@@ -1480,6 +1912,12 @@ pub const EventIterator = struct {
         if (self.req_id) |id| log.warnId("stream", id, fmt, args) else log.warn("stream", fmt, args);
     }
 };
+
+fn stopExplanation(allocator: std.mem.Allocator, delta: []const u8) !?[]u8 {
+    const details = findTopLevelObjectField(delta, "stop_details") orelse return null;
+    const raw = util_json.topLevelStringField(details, "explanation") orelse return null;
+    return try util_json.unescapeString(raw, allocator);
+}
 
 /// 用 std.json.Scanner 校验累加后的 input_json 是否是合法 JSON object。
 /// 成功返 void；失败返 error.InvalidJson。用 Scanner 而不是 parseFromSlice 是因为
@@ -2375,4 +2813,527 @@ test "extractThinkingDelta: unescape 转义内容" {
     defer if (got) |g| a.free(g);
     try std.testing.expect(got != null);
     try std.testing.expectEqualStrings("line1\nline2", got.?);
+}
+
+const Transcript = struct {
+    text: std.ArrayList(u8) = .empty,
+    thinking: std.ArrayList(u8) = .empty,
+    tools: std.ArrayList(u8) = .empty,
+    kinds: std.ArrayList(std.meta.Tag(Event)) = .empty,
+    stop: StopReason = .unknown,
+
+    fn read(a: std.mem.Allocator, sse: []const u8) !Transcript {
+        var reader = std.Io.Reader.fixed(sse);
+        var it = EventIterator.init(&reader);
+        defer it.deinit(a);
+        var out: Transcript = .{};
+        errdefer out.deinit(a);
+        while (try it.next(a)) |ev| {
+            defer ev.deinit(a);
+            switch (ev) {
+                .text_delta => |t| try out.text.appendSlice(a, t),
+                .thinking_delta => |t| try out.thinking.appendSlice(a, t),
+                .tool_use_start => |t| try out.tools.print(a, "{s}:{s};", .{ t.name, t.input_json }),
+                else => {},
+            }
+            try out.kinds.append(a, std.meta.activeTag(ev));
+        }
+        out.stop = it.last_stop_reason;
+        return out;
+    }
+
+    fn deinit(self: *Transcript, a: std.mem.Allocator) void {
+        self.text.deinit(a);
+        self.thinking.deinit(a);
+        self.tools.deinit(a);
+        self.kinds.deinit(a);
+    }
+};
+
+const BLOCK_END = "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+const TURN_END = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+const TOOL_OPEN = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Write\",\"input\":{}}}\n\n";
+
+fn splitDelta(a: std.mem.Allocator, delta_type: []const u8, field: []const u8, raw: []const u8, cut: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for ([_][]const u8{ raw[0..cut], raw[cut..] }) |part|
+        try out.print(a, "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"{s}\",\"{s}\":\"{s}\"}}}}\n\n", .{ delta_type, field, part });
+    return out.toOwnedSlice(a);
+}
+
+fn endsInsideEscape(part: []const u8) bool {
+    var run: usize = 0;
+    while (run < part.len and part[part.len - 1 - run] == '\\') run += 1;
+    return run % 2 == 1;
+}
+
+test "EventIterator: a surrogate pair cut at any byte arrives whole in text, thinking and tool input" {
+    const a = std.testing.allocator;
+    const prose = "a\\n\\uD83D\\uDE00\\\\b";
+    for (1..prose.len) |cut| {
+        if (endsInsideEscape(prose[0..cut])) continue;
+        inline for (.{ .{ "text_delta", "text" }, .{ "thinking_delta", "thinking" } }) |kind| {
+            const deltas = try splitDelta(a, kind[0], kind[1], prose, cut);
+            defer a.free(deltas);
+            const wire = try std.mem.concat(a, u8, &.{ deltas, BLOCK_END, TURN_END });
+            defer a.free(wire);
+            var got = try Transcript.read(a, wire);
+            defer got.deinit(a);
+            try std.testing.expectEqualStrings("a\n\u{1F600}\\b", @field(got, kind[1]).items);
+        }
+    }
+    const input = "{\\\"t\\\":\\\"\\\\ud83d\\\\ude00 \\uD83D\\uDE00 \\\\n\\\"}";
+    for (1..input.len) |cut| {
+        if (endsInsideEscape(input[0..cut])) continue;
+        const deltas = try splitDelta(a, "input_json_delta", "partial_json", input, cut);
+        defer a.free(deltas);
+        const wire = try std.mem.concat(a, u8, &.{ TOOL_OPEN, deltas, BLOCK_END, TURN_END });
+        defer a.free(wire);
+        var got = try Transcript.read(a, wire);
+        defer got.deinit(a);
+        try std.testing.expectEqualStrings("Write:{\"t\":\"\\ud83d\\ude00 \u{1F600} \\n\"};", got.tools.items);
+    }
+}
+
+test "EventIterator: a lone high surrogate is one U+FFFD before whatever ends its block" {
+    const a = std.testing.allocator;
+    const lone = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\\uD83D\"}}\n\n";
+    const think = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\\uD83D\"}}\n\n";
+    const plain = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"y\"}}\n\n";
+    const ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+    const Case = struct { wire: []const u8, text: []const u8, thinking: []const u8 = "", kinds: []const std.meta.Tag(Event) };
+    for ([_]Case{
+        .{ .wire = lone ++ ping ++ plain ++ TURN_END, .text = "x\u{FFFD}y", .kinds = &.{ .text_delta, .text_delta, .done } },
+        .{ .wire = lone ++ BLOCK_END ++ TURN_END, .text = "x\u{FFFD}", .kinds = &.{ .text_delta, .text_delta, .done } },
+        .{ .wire = lone ++ TURN_END, .text = "x\u{FFFD}", .kinds = &.{ .text_delta, .text_delta, .done } },
+        .{ .wire = lone ++ TOOL_OPEN ++ BLOCK_END ++ TURN_END, .text = "x\u{FFFD}", .kinds = &.{ .text_delta, .text_delta, .tool_use_start, .done } },
+        .{ .wire = think ++ plain ++ TURN_END, .text = "y", .thinking = "\u{FFFD}", .kinds = &.{ .thinking_delta, .text_delta, .done } },
+    }) |case| {
+        var got = try Transcript.read(a, case.wire);
+        defer got.deinit(a);
+        try std.testing.expectEqualStrings(case.text, got.text.items);
+        try std.testing.expectEqualStrings(case.thinking, got.thinking.items);
+        try std.testing.expectEqualSlices(std.meta.Tag(Event), case.kinds, got.kinds.items);
+    }
+}
+
+const PRETTY_TURN =
+    "event: message_start\ndata: {\ndata:   \"type\": \"message_start\",\ndata:   \"message\": {\ndata:     \"usage\": {\ndata:       \"input_tokens\": 7\ndata:     }\ndata:   }\ndata: }\n\n" ++
+    "event: content_block_delta\ndata: {\r\ndata:   \"type\": \"content_block_delta\",\r\n: keep-alive\r\ndata:   \"delta\": {\r\ndata:     \"type\": \"text_delta\",\r\ndata:     \"text\": \"hi }\"\r\ndata:   }\r\ndata: }\r\n\r\n" ++
+    "data: {\ndata:   \"type\": \"content_block_start\",\ndata:   \"content_block\": {\ndata:     \"type\": \"tool_use\",\ndata:     \"id\": \"t1\",\ndata:     \"name\": \"Read\",\ndata:     \"input\": {}\ndata:   }\ndata: }\n\n" ++
+    "data: {\ndata:   \"type\": \"content_block_delta\",\ndata:   \"delta\": {\ndata:     \"type\": \"input_json_delta\",\ndata:     \"partial_json\": \"{\\\"p\\\":1}\"\ndata:   }\ndata: }\n\n" ++
+    "data: {\ndata:   \"type\": \"content_block_stop\"\ndata: }\n\n" ++
+    "data: {\ndata:   \"type\": \"message_delta\",\ndata:   \"delta\": {\ndata:     \"stop_reason\": \"tool_use\"\ndata:   },\ndata:   \"usage\": {\ndata:     \"output_tokens\": 3\ndata:   }\ndata: }\n\n" ++
+    "data: {\ndata:   \"type\": \"message_stop\"\ndata: }";
+
+test "EventIterator: pretty-printed events over several data lines read like single-line ones" {
+    const a = std.testing.allocator;
+    var got = try Transcript.read(a, PRETTY_TURN);
+    defer got.deinit(a);
+    try std.testing.expectEqualStrings("hi }", got.text.items);
+    try std.testing.expectEqualStrings("Read:{\"p\":1};", got.tools.items);
+    try std.testing.expectEqualSlices(std.meta.Tag(Event), &.{ .text_delta, .tool_use_start, .usage, .done }, got.kinds.items);
+    try std.testing.expectEqual(StopReason.tool_use, got.stop);
+}
+
+test "EventIterator: liveness still counts physical lines of a joined event" {
+    const Count = struct {
+        progress: usize = 0,
+        keepalive: usize = 0,
+        fn onProgress(ctx: *anyopaque) void {
+            @as(*@This(), @ptrCast(@alignCast(ctx))).progress += 1;
+        }
+        fn onKeepalive(ctx: *anyopaque) void {
+            @as(*@This(), @ptrCast(@alignCast(ctx))).keepalive += 1;
+        }
+    };
+    var count: Count = .{};
+    var reader = std.Io.Reader.fixed("data: {\n: ping\ndata: \"type\":\"content_block_delta\",\ndata: \"delta\":{\"text\":\"x\"}}\n\n");
+    var it = EventIterator.init(&reader);
+    defer it.deinit(std.testing.allocator);
+    it.setProgressHook(.{ .ctx = &count, .call = Count.onProgress, .keepalive = Count.onKeepalive });
+    const ev = (try it.next(std.testing.allocator)).?;
+    defer ev.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("x", ev.text_delta);
+    try std.testing.expectEqual(@as(usize, 3), count.progress);
+    try std.testing.expectEqual(@as(usize, 1), count.keepalive);
+}
+
+test "EventIterator: a stream cut inside a tool call or a joined event is StreamIncomplete and runs nothing" {
+    const a = std.testing.allocator;
+    const args = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"p\\\":\\\"\\uD83D\"}}\n\n";
+    for ([_][]const u8{
+        TOOL_OPEN ++ args,
+        TOOL_OPEN ++ args ++ "data: {\ndata: \"type\":\"content_block_stop\"",
+        "data: {\ndata: \"type\":\"message_delta\",\ndata: \"delta\":{\"stop_reason\":\"end_turn\"}",
+    }) |wire| {
+        var reader = std.Io.Reader.fixed(wire);
+        var it = EventIterator.init(&reader);
+        defer it.deinit(a);
+        try std.testing.expectError(error.StreamIncomplete, it.next(a));
+        try std.testing.expect(try it.next(a) == null);
+    }
+}
+
+test "EventIterator: a joined event over the limit is StreamTooLong, then terminal" {
+    const a = std.testing.allocator;
+    const half = MAX_SSE_LINE_BYTES / 2 + 1;
+    const wire = try a.alloc(u8, 2 * (half + "data: ".len + 1));
+    defer a.free(wire);
+    @memset(wire, ' ');
+    for ([_]usize{ 0, wire.len / 2 }) |at| {
+        @memcpy(wire[at..][0.."data: [".len], "data: [");
+        wire[at + wire.len / 2 - 1] = '\n';
+    }
+    var reader = std.Io.Reader.fixed(wire);
+    var it = EventIterator.init(&reader);
+    defer it.deinit(a);
+    try std.testing.expectError(error.StreamTooLong, it.next(a));
+    try std.testing.expect(try it.next(a) == null);
+}
+
+test "EventIterator: a refusal inside an open tool_use block ends as that refusal and drops the call" {
+    const a = std.testing.allocator;
+    var capture: model_error.Capture = .{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
+    model_error.noteResponseHead(200, "req_open_tool", null, "");
+    const open = TOOL_OPEN ++ "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"p\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n";
+    for ([_][]const u8{ open ++ "data: {\"type\":\"message_stop\"}\n\n", open }) |wire| {
+        var got = try Transcript.read(a, wire);
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.refusal, got.stop);
+        try std.testing.expectEqual(@as(usize, 0), got.tools.items.len);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings("refusal", detail.view().code.?);
+    }
+}
+
+fn readAndDrop(a: std.mem.Allocator, wire: []const u8) !void {
+    var got = try Transcript.read(a, wire);
+    got.deinit(a);
+}
+
+test "EventIterator: every allocation failure surfaces and frees" {
+    const lone = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\\uD83D\"}}\n\n";
+    const search = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"s\",\"name\":\"web_search\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"zig\\\"}\"}}\n\n" ++ BLOCK_END ++
+        "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"s\",\"content\":[]}}\n\n";
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, readAndDrop, .{search ++ lone ++ PRETTY_TURN});
+}
+
+fn expectEvents(sse: []const u8, expected: []const []const u8) !void {
+    var reader = std.Io.Reader.fixed(sse);
+    var overflow: std.ArrayList(u8) = .empty;
+    defer overflow.deinit(std.testing.allocator);
+    var events: SseEventAssembler = .{};
+    defer events.deinit(std.testing.allocator);
+    var seen: usize = 0;
+    while (try takeSseLine(std.testing.allocator, &reader, &overflow)) |line| {
+        const payload = (try events.push(std.testing.allocator, line)) orelse continue;
+        try std.testing.expect(seen < expected.len);
+        try std.testing.expectEqualStrings(expected[seen], payload);
+        seen += 1;
+    }
+    try std.testing.expectEqual(expected.len, seen);
+}
+
+test "SSE events: single data lines pass through, with or without a blank line between them" {
+    try expectEvents("data: {\"a\":1}\ndata:{\"b\":[2,\"}\"]} \r\n\ndata: [DONE]\n", &.{ "{\"a\":1}", "{\"b\":[2,\"}\"]}", "[DONE]" });
+    try expectEvents("event: x\nid: 1\n: note\ndata:\ndata: plain\n\n", &.{"plain"});
+}
+
+test "SSE events: a single data line is borrowed, not copied" {
+    var events: SseEventAssembler = .{};
+    defer events.deinit(std.testing.allocator);
+    const line = "data: {\"a\":\"\\\"}\"}";
+    const payload = (try events.push(std.testing.failing_allocator, line)).?;
+    try std.testing.expectEqual(line.ptr + "data: ".len, payload.ptr);
+}
+
+test "SSE events: several data lines join with a newline and leave when the JSON closes" {
+    try expectEvents(
+        "event: message\ndata: {\ndata:   \"a\": \"}\\\"\",\n: keep-alive\nid: 7\ndata:   \"b\": [\r\ndata: 1]\ndata: }\n\ndata: {\"c\":3}\n\n",
+        &.{ "{\n  \"a\": \"}\\\"\",\n  \"b\": [\n1]\n}", "{\"c\":3}" },
+    );
+}
+
+test "SSE events: the last event needs no blank line, an unclosed one leaves at the blank line and never at the end" {
+    try expectEvents("data: {\ndata: \"a\":1}", &.{"{\n\"a\":1}"});
+    try expectEvents("data: {\"a\":1\n\ndata: {\"b\":2}\n", &.{ "{\"a\":1", "{\"b\":2}" });
+    try expectEvents("data: {\ndata: \"a\":1", &.{});
+}
+
+test "SSE events: a joined event stays under the line limit" {
+    const a = std.testing.allocator;
+    const half = try a.alloc(u8, MAX_SSE_LINE_BYTES / 2);
+    defer a.free(half);
+    @memset(half, 'x');
+    @memcpy(half[0.."data: [\"".len], "data: [\"");
+    var events: SseEventAssembler = .{};
+    defer events.deinit(a);
+    try std.testing.expect(try events.push(a, half) == null);
+    @memcpy(half[0.."data: xx".len], "data: xx");
+    try std.testing.expect(try events.push(a, half) == null);
+    try std.testing.expectError(error.StreamTooLong, events.push(a, half));
+    try std.testing.expect(events.buffer.items.len <= MAX_SSE_LINE_BYTES);
+}
+
+test "SSE lines: longer than the reader buffer, cut at the limit" {
+    const a = std.testing.allocator;
+    var source = std.Io.Reader.fixed("data: " ++ "y" ** 500 ++ "\nnext\n");
+    var small: [32]u8 = undefined;
+    var limited = std.Io.Reader.limited(&source, .unlimited, &small);
+    var overflow: std.ArrayList(u8) = .empty;
+    defer overflow.deinit(a);
+    try std.testing.expectEqual(@as(usize, 506), (try takeSseLine(a, &limited.interface, &overflow)).?.len);
+    try std.testing.expectEqualStrings("next", (try takeSseLine(a, &limited.interface, &overflow)).?);
+    try std.testing.expect(try takeSseLine(a, &limited.interface, &overflow) == null);
+}
+
+fn assembleAll(allocator: std.mem.Allocator, sse: []const u8) !void {
+    var source = std.Io.Reader.fixed(sse);
+    var small: [16]u8 = undefined;
+    var limited = std.Io.Reader.limited(&source, .unlimited, &small);
+    var overflow: std.ArrayList(u8) = .empty;
+    defer overflow.deinit(allocator);
+    var events: SseEventAssembler = .{};
+    defer events.deinit(allocator);
+    while (try takeSseLine(allocator, &limited.interface, &overflow)) |line| _ = try events.push(allocator, line);
+}
+
+test "SSE events: every allocation failure surfaces and frees" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, assembleAll, .{
+        "data: {\ndata: \"key\": \"" ++ "z" ** 200 ++ "\",\ndata: \"n\": [1,\ndata: 2]}\n\n",
+    });
+}
+
+const TEST_PREFIX: reasoning_item.Digest = @splat('a');
+
+fn captureDetails(allocator: std.mem.Allocator, deltas: []const []const u8) !?[]u8 {
+    var capture = reasoning_capture.ReasoningDetails.init(allocator, TEST_PREFIX);
+    defer capture.deinit();
+    for (deltas) |delta| try capture.observe(delta);
+    return capture.finish();
+}
+
+fn expectDetails(expected: ?[]const u8, deltas: []const []const u8) !void {
+    const item = try captureDetails(std.testing.allocator, deltas) orelse
+        return std.testing.expectEqual(@as(?[]const u8, null), expected);
+    defer std.testing.allocator.free(item);
+    const details = reasoning_item.openRouterDetails(.{ .model = "m", .json = item }, .{ .model = "m", .prefix = TEST_PREFIX }).?;
+    try std.testing.expectEqualStrings(expected orelse return error.TestUnexpectedItem, details);
+}
+
+test "ReasoningDetails merges text fragments by index and lets a signature close the block" {
+    try expectDetails(
+        "[{\"type\":\"reasoning.text\",\"text\":\"one \\uD83D\\uDE00\",\"signature\":\"s1\",\"id\":\"r1\",\"format\":\"anthropic-claude-v1\",\"index\":0,\"x_new\":{\"k\":1}}," ++
+            "{\"type\":\"reasoning.text\",\"text\":\"two\",\"index\":1,\"signature\":\"s2\"}," ++
+            "{\"type\":\"reasoning.text\",\"text\":\"three\",\"signature\":\"s3\",\"index\":1}]",
+        &.{
+            "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"one \\uD83D\",\"signature\":null,\"id\":null,\"format\":\"anthropic-claude-v1\",\"index\":0,\"x_new\":{\"k\":1}}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"\\uDE00\",\"id\":\"r1\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"two\",\"index\":1}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"s1\",\"index\":0},{\"type\":\"reasoning.text\",\"signature\":\"s2\",\"index\":1}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"three\",\"signature\":\"s3\",\"index\":1}]}",
+            "{\"content\":\"x\"}",
+        },
+    );
+}
+
+test "ReasoningDetails keeps encrypted entries whole and apart, and merges summary fragments" {
+    try expectDetails(
+        "[{\"type\":\"reasoning.summary\",\"summary\":\"plan it\",\"index\":0}," ++
+            "{\"type\":\"reasoning.encrypted\",\"data\":\"AAA\",\"id\":\"rs_1\",\"index\":0}," ++
+            "{\"type\":\"reasoning.encrypted\",\"data\":\"BBB\",\"id\":\"rs_2\",\"index\":0}]",
+        &.{
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"plan \",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"it\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"AAA\",\"id\":\"rs_1\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"BBB\",\"id\":\"rs_2\",\"index\":0}]}",
+        },
+    );
+}
+
+test "ReasoningDetails merges neither across an encrypted entry of the same index nor between two ids" {
+    try expectDetails(
+        "[{\"type\":\"reasoning.summary\",\"summary\":\"first\",\"id\":\"rs_1\",\"index\":0}," ++
+            "{\"type\":\"reasoning.encrypted\",\"data\":\"E1\",\"id\":\"rs_1\",\"index\":0}," ++
+            "{\"type\":\"reasoning.summary\",\"summary\":\"second half\",\"index\":0,\"id\":\"rs_2\"}," ++
+            "{\"type\":\"reasoning.summary\",\"summary\":\"third\",\"id\":\"rs_3\",\"index\":0}," ++
+            "{\"type\":\"reasoning.encrypted\",\"data\":\"E2\",\"id\":\"rs_3\",\"index\":0}]",
+        &.{
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"first\",\"id\":\"rs_1\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"E1\",\"id\":\"rs_1\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"second \",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"half\",\"id\":\"rs_2\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"third\",\"id\":\"rs_3\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"E2\",\"id\":\"rs_3\",\"index\":0}]}",
+        },
+    );
+}
+
+test "ReasoningDetails makes no item without state to replay, or with part of it missing" {
+    try expectDetails(null, &.{"{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"plain\",\"signature\":null}]}"});
+    try expectDetails(null, &.{"{\"reasoning_details\":[]}"});
+    try expectDetails(null, &.{"{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"[REDACTED]\"}]}"});
+    try expectDetails(null, &.{"{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"a\",\"signature\":\"s\",\"index\":0},{\"type\":\"reasoning.text\",\"text\":\"b\",\"index\":1}]}"});
+}
+
+fn captureDetailsUnderPressure(allocator: std.mem.Allocator) !void {
+    const item = try captureDetails(allocator, &.{
+        "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"a\",\"index\":0}]}",
+        "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"b\",\"signature\":\"s\",\"index\":0},{\"type\":\"reasoning.encrypted\",\"data\":\"X\"}]}",
+    });
+    allocator.free(item.?);
+}
+
+test "ReasoningDetails releases everything when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, captureDetailsUnderPressure, .{});
+}
+
+const SignedRead = struct {
+    kinds: std.ArrayList(std.meta.Tag(Event)) = .empty,
+    item: ?[]u8 = null,
+
+    fn read(a: std.mem.Allocator, sse: []const u8) !SignedRead {
+        var reader = std.Io.Reader.fixed(sse);
+        var it = EventIterator.init(&reader);
+        defer it.deinit(a);
+        it.captureSignedThinking(TEST_PREFIX);
+        var out: SignedRead = .{};
+        errdefer out.deinit(a);
+        while (try it.next(a)) |ev| {
+            defer ev.deinit(a);
+            try out.kinds.append(a, std.meta.activeTag(ev));
+            if (ev != .reasoning_item) continue;
+            try std.testing.expect(out.item == null);
+            out.item = try a.dupe(u8, ev.reasoning_item);
+        }
+        return out;
+    }
+
+    fn deinit(self: *SignedRead, a: std.mem.Allocator) void {
+        self.kinds.deinit(a);
+        if (self.item) |item| a.free(item);
+    }
+
+    fn readAndFree(a: std.mem.Allocator, sse: []const u8) !void {
+        var got = try read(a, sse);
+        got.deinit(a);
+    }
+};
+
+const SIGNED_TOOL_TURN = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"a\\uD83D\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\\uDE00 b\\uD83D\"}}\n\n" ++
+    "data: {\ndata: \"type\":\"content_block_delta\",\"index\":0,\ndata: \"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG\"}}\n\n" ++ BLOCK_END ++
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"SECRET\"}}\n\n" ++ BLOCK_END ++
+    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\\uD83D\"}}\n\n" ++ BLOCK_END ++ TOOL_OPEN ++
+    "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n";
+
+fn stopWith(comptime reason: []const u8) []const u8 {
+    return "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" ++ reason ++ "\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":4}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+}
+
+test "signed thinking: a held half escape leaves first and the item is made once, with the pair whole" {
+    const a = std.testing.allocator;
+    var got = try SignedRead.read(a, SIGNED_TOOL_TURN ++ BLOCK_END ++ comptime stopWith("tool_use"));
+    defer got.deinit(a);
+    try std.testing.expectEqualSlices(std.meta.Tag(Event), &.{
+        .thinking_delta, .thinking_delta, .thinking_delta, .text_delta, .text_delta, .tool_use_start, .reasoning_item, .usage, .done,
+    }, got.kinds.items);
+    const item = got.item.?;
+    try std.testing.expect(std.mem.indexOf(u8, item, "\"thinking\":\"a\u{1F600} b\u{FFFD}\",\"signature\":\"SIG\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, item, "\"data\":\"SECRET\"") != null);
+}
+
+test "signed thinking: an abnormal stop keeps the item back, with the tool call closed or still open" {
+    const a = std.testing.allocator;
+    inline for (.{ "refusal", "pause_turn", "content_filter", "model_context_window_exceeded" }) |reason| {
+        inline for (.{ BLOCK_END, "" }) |tool_end| {
+            var got = try SignedRead.read(a, SIGNED_TOOL_TURN ++ tool_end ++ comptime stopWith(reason));
+            defer got.deinit(a);
+            try std.testing.expect(got.item == null);
+            try std.testing.expectEqual(tool_end.len > 0, std.mem.indexOfScalar(std.meta.Tag(Event), got.kinds.items, .tool_use_start) != null);
+        }
+    }
+    try std.testing.expectError(error.StreamIncomplete, SignedRead.read(a, SIGNED_TOOL_TURN ++ comptime stopWith("tool_use")));
+}
+
+test "signed thinking: a null stop_reason in the middle of the answer is no report, so later blocks stay in the item" {
+    const a = std.testing.allocator;
+    const null_stop = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null},\"usage\":{\"output_tokens\":1}}\n\n";
+    const thinking = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"";
+    const answer = thinking ++ "SIG-1\"}}\n\n" ++ BLOCK_END ++ null_stop ++ thinking ++ "SIG-2\"}}\n\n" ++ BLOCK_END;
+    var got = try SignedRead.read(a, answer ++ comptime stopWith("end_turn"));
+    defer got.deinit(a);
+    const item = got.item.?;
+    try std.testing.expect(std.mem.indexOf(u8, item, "\"signature\":\"SIG-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, item, "\"signature\":\"SIG-2\"") != null);
+    try std.testing.expectError(error.StreamIncomplete, SignedRead.read(a, answer));
+}
+
+test "signed thinking: message_stop after nothing but a null stop_reason ends the answer and makes the item once" {
+    const a = std.testing.allocator;
+    const null_stop = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null},\"usage\":{\"output_tokens\":1}}\n\n";
+    const signed = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"SIG-1\"}}\n\n" ++ BLOCK_END;
+    const message_stop = "data: {\"type\":\"message_stop\"}\n\n";
+    var got = try SignedRead.read(a, signed ++ null_stop ++ message_stop);
+    defer got.deinit(a);
+    try std.testing.expectEqualSlices(std.meta.Tag(Event), &.{ .reasoning_item, .usage, .done }, got.kinds.items);
+    try std.testing.expect(std.mem.indexOf(u8, got.item.?, "\"signature\":\"SIG-1\"") != null);
+    try std.testing.expectError(error.StreamIncomplete, SignedRead.read(a, signed ++ TOOL_OPEN ++ null_stop ++ message_stop));
+    try std.testing.checkAllAllocationFailures(a, SignedRead.readAndFree, .{@as([]const u8, signed ++ null_stop ++ message_stop)});
+}
+
+test "EventIterator: message_stop after nothing but a null stop_reason is a complete answer with an unknown stop" {
+    const a = std.testing.allocator;
+    var reader = std.Io.Reader.fixed("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"x\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
+    var it = EventIterator.init(&reader);
+    const text = (try it.next(a)).?;
+    defer text.deinit(a);
+    try std.testing.expectEqualStrings("x", text.text_delta);
+    try std.testing.expectEqual(std.meta.Tag(Event).done, std.meta.activeTag((try it.next(a)).?));
+    try std.testing.expect(try it.next(a) == null);
+    try std.testing.expectEqual(StopReason.unknown, it.last_stop_reason);
+}
+
+test "signed thinking: allocation failures across held escapes, joined events and the item never leak" {
+    inline for (.{ SIGNED_TOOL_TURN ++ BLOCK_END ++ comptime stopWith("tool_use"), SIGNED_TOOL_TURN ++ comptime stopWith("refusal") }) |wire|
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, SignedRead.readAndFree, .{@as([]const u8, wire)});
+}
+
+fn replayRefusalDetails(a: std.mem.Allocator, details: []const u8, expected: []const u8) !void {
+    var capture: model_error.Capture = .{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
+    var sse_buf: [512]u8 = undefined;
+    const sse = try std.fmt.bufPrint(&sse_buf, "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"refusal\"{s}}}}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n", .{details});
+    var reader = std.Io.Reader.fixed(sse);
+    var it = EventIterator.init(&reader);
+    defer it.deinit(a);
+    while (try it.next(a)) |event| event.deinit(a);
+    var detail: model_error.Detail = .{};
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings("refusal", detail.view().code.?);
+    try std.testing.expectEqualStrings(expected, detail.view().message);
+}
+
+test "EventIterator: a refusal carries the provider's explanation, or a message of our own without one" {
+    const fallback = "The model stopped before completing an answer (refusal).";
+    const a = std.testing.allocator;
+    try std.testing.checkAllAllocationFailures(a, replayRefusalDetails, .{
+        ",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"Declined: \\\"cyber\\\" \\u4e2d.\"}",
+        "Declined: \"cyber\" 中.",
+    });
+    try replayRefusalDetails(a, ",\"stop_details\":{\"type\":\"refusal\",\"category\":null,\"explanation\":null}", fallback);
+    try replayRefusalDetails(a, ",\"stop_details\":null", fallback);
+    try replayRefusalDetails(a, "", fallback);
 }

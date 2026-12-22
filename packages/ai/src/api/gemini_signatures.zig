@@ -107,6 +107,7 @@ pub fn chunkSignatures(gpa: std.mem.Allocator, data: []const u8) error{OutOfMemo
             .string => |text| if (text.len > 0) try gpa.dupe(u8, text) else null,
             else => null,
         } else null;
+        errdefer if (signature) |value| gpa.free(value);
         try out.append(gpa, signature);
     }
     return try out.toOwnedSlice(gpa);
@@ -147,6 +148,16 @@ test "chunkSignatures lines signatures up with the functionCall parts" {
     try testing.expect(sigs[1] == null);
     try testing.expect(try chunkSignatures(a, "not json") == null);
     try testing.expect(try chunkSignatures(a, "{\"usageMetadata\":{}}") == null);
+}
+
+fn readChunkSignatures(allocator: std.mem.Allocator, data: []const u8) !void {
+    freeChunkSignatures(allocator, (try chunkSignatures(allocator, data)).?);
+}
+
+test "chunkSignatures frees every signature when an allocation fails" {
+    try testing.checkAllAllocationFailures(testing.allocator, readChunkSignatures, .{
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"a\"},\"thoughtSignature\":\"S1\"},{\"functionCall\":{\"name\":\"b\"},\"thoughtSignature\":\"S2\"}]}}]}",
+    });
 }
 
 test "the store keeps the newest signatures and replaces a repeated id" {

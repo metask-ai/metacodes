@@ -278,7 +278,7 @@ core 因此把它**已经知道**的判定发出来。一个 **段** = 一次 pr
 | `commentary` | 可见过程信息(本轮跟着工具调用,或主机拒绝了这次"过早的最终答案") |
 | `final` | Run 的完成结果 |
 | `continued` | 被 max_tokens 截断,与**同 `group`** 的下一段合成一个结果 |
-| `partial` | 可见但未完成(abort / 预算终止 / 二次拒绝 / 续写额度用尽后仍被截断) |
+| `partial` | 可见但未完成(abort / 预算终止 / 二次拒绝 / 续写额度用尽后仍被截断 / 供应商异常终止) |
 | `discarded` | 从未进入 Conversation(流内失败回滚),前端须丢弃已缓冲的该段字节 |
 
 `index` 在 Run 内单调,**被丢弃的段也占一个索引**("回滚过"与"没发生过"必须可区分)。
@@ -760,7 +760,7 @@ envelope（`rows/cursor/total/truncated`）；其余超限 inline 结果写入 S
 投影；`ReadArtifact` 从首个请求就属于冻结工具目录，避免因溢出动态改 schema 而破坏 prompt cache。
 图像形态结果（`Read` 读图返回的 `{"type":"image",...}`，`result_projection.isImageResult`）豁免两轮投影：
 vision 路由的方言原生消费它（image block / data URL / inlineData），非 vision 路由收到有界占位文本
-（Host 声明里的窗口和输出上限同样压过 `models.toml`、provider 目录（只有 Messages 路由读）和默认值；输出上限在 Messages、Bedrock 上让位于 run policy 的 max_tokens，OpenAI 兼容和 Gemini 不接该覆盖值。能力真相三层,强者在前:Host 声明(`SessionConfig.model_capabilities`)> provider `/v1/models` 目录的
+（Host 声明里的窗口和输出上限同样压过 `models.toml`、provider 目录（只有 Messages 路由读）和默认值；输出上限在 Messages、Bedrock 上让位于 run policy 的 max_tokens，OpenAI 兼容和 Gemini 只在路由声明的厂商方言有对应字段时接该覆盖值并外发（`api/request_overrides.zig`），Host 声明和默认值从不外发。能力真相三层,强者在前:Host 声明(`SessionConfig.model_capabilities`)> provider `/v1/models` 目录的
 `image_input` 声明 > `model_adapter.familyImageInput` 家族表;都没说 = `image_input_source == .unknown`,
 按不支持拒绝(issue #273)。三个 client 的 `dialectFor` 都经 `Dialect.declareImageInput` 叠加,
 `Provider.imageInput` 连同来源一起答;`Read` 在执行期按 `ToolContext.image_input_supported` 先门控——活动模型收不了图就
@@ -901,7 +901,8 @@ glm-5.3-flash:catalog 推出的可用输入 917,504,实测 ≈883K 就拒)。所
 减去请求真正要的输出:服务端校验 输入 + max_tokens ≤ 窗口,所以预留的就是请求发的 max_tokens,
 而它取 `min(catalog 输出上限, 窗口 / 2)`(`Client.resolveMaxTokensFor`;显式 `--max-tokens` 原样发)。
 输出上限和窗口一样大的模型(2026-11-23 Metask 网关的 kimi-k3.1-pro,都是 1,048,576)若全额预留,
-可用输入就是 0,每条消息都在本地被拦下。预留不少于 20K(`OUTPUT_RESERVE_TOKENS`),窗口不到 40K 时这个
+可用输入就是 0,每条消息都在本地被拦下。OpenAI 兼容和 Gemini 客户端的窗口只要不是 Host 声明的(`models.toml` 或默认值),
+水位预留也封顶为窗口一半(`Provider.outputReserveFor`);`maxTokensFor` 仍是真实外发值,请求闸门按它预占。预留不少于 20K(`OUTPUT_RESERVE_TOKENS`),窗口不到 40K 时这个
 下限改取窗口的一半,blocking buffer 也不超过可用输入的一半:窗口 16,384、输出 4,096 的模型可用输入是
 8,192、blocking limit 是 5,192,而不是两个 0(#1295)。自动压缩阈值的 32K 下限
 (`MIN_AUTO_COMPACT_THRESHOLD`)不高于 blocking limit:可用输入不到 35K 时(小窗口,或学到的上限很小),
@@ -1220,7 +1221,9 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
   续写安全网不开火。报告过停止原因、只丢了帧尾(`message_stop`、`[DONE]`、其后的 usage 块)的流
   照常收尾:帧尾不携带回答的任何内容,停止原因(含 `max_tokens`)照样驱动续写。反过来,帧尾到了
   而没有停止报告(只有 `message_stop`、只有 `[DONE]`)同样是未完成。值不认识的停止原因也算
-  "报告过"(`StopReason.unknown` 只用于分支,不再兼任"没报");空串、Gemini 的
+  "报告过"(`StopReason.unknown` 只用于分支,不再兼任"没报"),按正常收尾处理;唯一的例外是本轮有
+  工具调用的参数不是合法 JSON:此时不修补、不预取、不执行,按 `malformed_tool_call` 异常终止收口
+  (以 `tool_use` / `end_turn` 等已知原因收尾的,参数照旧修补后执行)。空串、Gemini 的
   `FINISH_REASON_UNSPECIFIED` 不算。Anthropic 流里仍开着的 tool_use 块(EOF 或 `message_stop`
   时)一律算未完成——参数可能残缺,而它要在本地执行;其它没收到 `content_block_stop` 的块不拦
   (stop_reason 之后文本已完整;server_tool_use 无结果块即收尾是合法的 `pause_turn`)。Gemini 的
@@ -1229,6 +1232,14 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
   `RunResult.continuations` 记本次 `run` 的
   max_tokens 续写次数,headless `--json` 结果行同名字段携带它:续写后的正文是无缝拼接,只看结果
   的消费者没有别的办法知道回答被截断过。
+- **异常终止 = 模型失败,不是回答**(issue #1731):`StopReason.isAbnormalTerminal()` 的停止原因
+  (`refusal`、`content_filtered`、`pause_turn`、`context_window_exceeded`、`malformed_tool_call`、
+  `malformed_output`、`cancelled`)以 `stop_reason=api_error` 收口:该段定性 `partial`,残片与工具调用都
+  不进 Conversation,已预取的只读结果作废,不学习输入上限,也不触发自动压缩重试。
+  `model_error` 的 `code` 是上游原始停止码,`message` 优先用上游说明(OpenAI refusal 原文、Anthropic
+  `stop_details.explanation`、Gemini `finishMessage` / `blockReasonMessage`)。chat 端点以
+  `insufficient_system_resource`、`aborted`、`network_error`、`error` 收尾是供应商自己的失败,走流内失败与重发规则,
+  不算异常终止。压缩摘要同样拒收异常终止的文本;只被 `max_tokens` 截断的摘要保留并注明被截断。
 - **续写额度用尽后仍被截断 = 显式未完成**(issue #394):一个 `run` 至多**连续**续写
   `MAX_CONTINUATIONS`(3)次;某轮不再以 max-token 收尾或带了 tool_use(模型已恢复)时连续计数
   归零,所以长任务里分散的截断不会累计耗尽额度(`RunResult.continuations` 仍记总数)。额度用尽后,没有 tool_use 的一轮仍以 max-token 终止(Anthropic `max_tokens`、chat

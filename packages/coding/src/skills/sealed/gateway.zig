@@ -1311,11 +1311,11 @@ fn activeWindowJson(arena: std.mem.Allocator, conversation: *const Conversation)
 }
 
 /// Rebuild the loop's conversation from a continuation. The summary, when
-/// there is one, leads as a synthetic assistant turn: that is the projection
-/// the loop makes of `compact_summary` anyway (one assistant text message
-/// before the active window), so the model sees the same conversation — and
-/// being an ordinary message now, it is part of what the next compaction
-/// summarizes, instead of being replaced and lost with the originals gone.
+/// there is one, leads as a synthetic assistant turn, which the loop's request
+/// projection sends as the user text it makes of `compact_summary` itself, so
+/// the model sees the same conversation — and being an ordinary message now,
+/// it is part of what the next compaction summarizes, instead of being
+/// replaced and lost with the originals gone.
 fn restoreConversation(arena: std.mem.Allocator, conversation: *Conversation, messages: std.json.Array, summary: ?[]const u8) !void {
     const allocator = conversation.allocator;
     if (summary) |text| {
