@@ -3135,8 +3135,11 @@ test "PR-3b T1 L2 session_migrate: a source file carrying a BSD immutable flag i
     defer a.free(old_dir);
     const new_dir = try roots.newDir(a, sid);
     defer a.free(new_dir);
+    const big_transcript = try a.alloc(u8, 512 * 1024);
+    defer a.free(big_transcript);
+    for (big_transcript, 0..) |*b, n| b.* = if (n % 97 == 96) '\n' else 'x';
     try writeFile(a, old_dir, "meta.json", pr3b_meta);
-    try writeFile(a, old_dir, "transcript.jsonl", pr3b_tr);
+    try writeFile(a, old_dir, "transcript.jsonl", big_transcript);
 
     const Flags = struct {
         extern "c" fn fchflags(fd: c_int, flags: c_uint) c_int;
@@ -3169,8 +3172,8 @@ test "PR-3b T1 L2 session_migrate: a source file carrying a BSD immutable flag i
     defer report.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), report.migrated.len);
     try std.testing.expectEqual(@as(usize, 0), report.failed.len);
-    try std.testing.expectEqual(@as(usize, 1), report.migrated[0].files_cloned);
-    try expectFileBytes(a, new_dir, "transcript.jsonl", pr3b_tr);
+    try std.testing.expectEqual(@as(usize, 0), report.migrated[0].files_cloned);
+    try expectFileBytes(a, new_dir, "transcript.jsonl", big_transcript);
     const dst_tr = try std.fmt.allocPrint(a, "{s}/transcript.jsonl", .{new_dir});
     defer a.free(dst_tr);
     try std.testing.expectEqual(@as(u32, 0), try Flags.of(a, dst_tr));

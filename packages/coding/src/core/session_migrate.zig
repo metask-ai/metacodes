@@ -570,7 +570,7 @@ fn runStartupMigrationOnce(
     fingerprint: u64,
     progress: ?Progress,
 ) error{OutOfMemory}!StartupMigrationOutcome {
-    var state = try readState(allocator, target_sessions_root);
+    var state = try readState(allocator, target_sessions_root, .without_signatures);
     defer state.deinit(allocator);
     const same_legacy = if (state.legacy) |l| std.mem.eql(u8, l, legacy_state_root) else false;
 
@@ -587,6 +587,10 @@ fn runStartupMigrationOnce(
         return .{ .effective_sessions_root = target_sessions_root, .skipped_unchanged = true };
     }
 
+    if (same_legacy) {
+        state.deinit(allocator);
+        state = try readState(allocator, target_sessions_root, .with_signatures);
+    }
     var report = try migrate(allocator, legacy_state_root, target_sessions_root, .{
         .known_signatures = if (same_legacy) &state.signatures else null,
         .progress = progress,
@@ -895,7 +899,9 @@ const StateRecord = struct {
 
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 
-fn readState(allocator: std.mem.Allocator, target_sessions_root: []const u8) error{OutOfMemory}!MigrationState {
+const StateDetail = enum { without_signatures, with_signatures };
+
+fn readState(allocator: std.mem.Allocator, target_sessions_root: []const u8, detail: StateDetail) error{OutOfMemory}!MigrationState {
     const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
     defer allocator.free(path_z);
     const bytes = (try readSmallFile(allocator, path_z, MAX_STATE_BYTES)) orelse return .{};
@@ -917,6 +923,7 @@ fn readState(allocator: std.mem.Allocator, target_sessions_root: []const u8) err
         } else if (std.mem.startsWith(u8, line, "notified_diverged=")) {
             state.notified_diverged = std.fmt.parseInt(u64, line["notified_diverged=".len..], 16) catch 0;
         } else if (std.mem.startsWith(u8, line, "sig=")) {
+            if (detail == .without_signatures) continue;
             try parseSignatureLine(allocator, &state.signatures, line["sig=".len..]);
         } else if (std.mem.startsWith(u8, line, "retry=")) {
             try parseRetryLine(allocator, &state.retries, line["retry=".len..]);
@@ -1036,19 +1043,22 @@ fn fingerprintSessionEntries(allocator: std.mem.Allocator, hasher: *std.hash.Wyh
     const names = try listEntryNames(allocator, dir);
     defer freeStringSlice(allocator, names);
     sortNames(names);
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var transcript_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     for (names) |name| {
         if (SessionId.fromSlice(name) == null) continue;
-        const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, name }, 0);
-        defer allocator.free(path_z);
         hasher.update(name);
+        const path_z = std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ dir, name }) catch {
+            hasher.update("?");
+            continue;
+        };
         const st = pfs.statNoFollow(path_z.ptr) catch {
             hasher.update("?");
             continue;
         };
         hashStat(hasher, st);
         if (st.kind != .directory) continue;
-        const transcript_z = try std.fmt.allocPrintSentinel(allocator, "{s}/transcript.jsonl", .{path_z}, 0);
-        defer allocator.free(transcript_z);
+        const transcript_z = std.fmt.bufPrintZ(&transcript_buf, "{s}/transcript.jsonl", .{path_z}) catch continue;
         const tr_st = pfs.statNoFollow(transcript_z.ptr) catch continue;
         hashStat(hasher, tr_st);
     }
@@ -2260,6 +2270,8 @@ fn copyTreeValidated(
     }
 }
 
+const CLONE_MIN_BYTES: u64 = 256 * 1024;
+
 fn cloneAllowed() bool {
     if (builtin.is_test and (testing_hooks.clone_disabled or testing_hooks.write_override != null)) return false;
     return true;
@@ -2291,7 +2303,7 @@ fn copyAndVerifyRegularFile(
     var cloned = false;
 
     if (dst_z_opt) |dst_z| {
-        if (cloneAllowed()) switch (pfs.cloneFileNoReplace(src_fd, dst_z.ptr, 0o600)) {
+        if (src_info.size >= CLONE_MIN_BYTES and cloneAllowed()) switch (pfs.cloneFileNoReplace(src_fd, dst_z.ptr, 0o600)) {
             .cloned => |fd| {
                 dst_fd = fd;
                 cloned = true;
@@ -2976,10 +2988,11 @@ test "L2 session_migrate: copy-on-write clones keep the verified bytes, owner-on
     const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
     defer allocator.free(src_dir);
     const meta_bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":5,\"message_count\":1,\"title_guess\":\"clone\",\"compact_boundary\":0,\"compact_summary\":null}\n";
-    var big: [200 * 1024]u8 = undefined;
-    for (&big, 0..) |*b, i| b.* = if (i % 97 == 96) '\n' else @as(u8, 'a' + @as(u8, @intCast(i % 26)));
+    const big = try allocator.alloc(u8, 512 * 1024);
+    defer allocator.free(big);
+    for (big, 0..) |*b, i| b.* = if (i % 97 == 96) '\n' else @as(u8, 'a' + @as(u8, @intCast(i % 26)));
     try testWriteFile(allocator, src_dir, "meta.json", meta_bytes);
-    try testWriteFile(allocator, src_dir, "transcript.jsonl", &big);
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", big);
     const src_tr_z = try std.fmt.allocPrintSentinel(allocator, "{s}/transcript.jsonl", .{src_dir}, 0);
     defer allocator.free(src_tr_z);
     try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(src_tr_z.ptr, 0o644));
@@ -2987,7 +3000,7 @@ test "L2 session_migrate: copy-on-write clones keep the verified bytes, owner-on
     var cloned = try migrate(allocator, old_root, cloned_root, .{});
     defer cloned.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), cloned.migrated.len);
-    if (builtin.os.tag.isDarwin()) try std.testing.expect(cloned.migrated[0].files_cloned >= 2);
+    if (builtin.os.tag.isDarwin()) try std.testing.expectEqual(@as(usize, 1), cloned.migrated[0].files_cloned);
     if (is_windows) try std.testing.expectEqual(@as(usize, 0), cloned.migrated[0].files_cloned);
 
     testing_hooks.clone_disabled = true;
@@ -3003,7 +3016,7 @@ test "L2 session_migrate: copy-on-write clones keep the verified bytes, owner-on
         defer allocator.free(dst_dir);
         const tr = try testReadFile(allocator, dst_dir, "transcript.jsonl");
         defer allocator.free(tr);
-        try std.testing.expectEqualSlices(u8, &big, tr);
+        try std.testing.expectEqualSlices(u8, big, tr);
         const meta = try testReadFile(allocator, dst_dir, "meta.json");
         defer allocator.free(meta);
         try std.testing.expectEqualStrings(meta_bytes, meta);
