@@ -577,7 +577,12 @@ pub fn importSessionWithProduct(
     var label_buf: [64]u8 = undefined;
     const label = std.fmt.bufPrint(&label_buf, "imported:{s}", .{source.name()}) catch unreachable;
     const sid = session_id.gen();
-    var writer = try transcript.Writer.init(gpa, cwd, state_root, label, sid);
+    const canon_cwd = transcript.canonicalSessionCwd(gpa, cwd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => null,
+    };
+    defer if (canon_cwd) |c| gpa.free(c);
+    var writer = try transcript.Writer.init(gpa, canon_cwd orelse cwd, state_root, label, sid);
     defer writer.deinit();
     writer.setWriterProduct(writer_product);
     writer.flush(&conversation);

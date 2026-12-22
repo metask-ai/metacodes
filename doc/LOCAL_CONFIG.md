@@ -124,6 +124,20 @@ Move the old directory outside the prefix first. An explicit install-time
 `--state-dir "$HOME/.local/opt/metacodes/state"` (`-StateDir` on Windows)
 keeps the install on its old root.
 
+Saved sessions default to `~/.metask/sessions` (`%USERPROFILE%\.metask\sessions`
+on Windows) whenever `--sessions-dir`, `METACODES_SESSIONS_DIR`, `METASK_HOME`,
+`--state-dir`, and `METACODES_HOME` are not explicitly set; explicit
+`--state-dir` or `METACODES_HOME` keeps sessions under that state root, while
+`METASK_HOME` selects `$METASK_HOME/sessions` and `--sessions-dir` /
+`METACODES_SESSIONS_DIR` select an explicit directory directly. On first startup
+under `~/.metask/sessions`, existing sessions from `<state root>/projects/` are
+copied read-only without deleting the originals, legacy-only sessions remain
+visible and migrate on resume, and an unwritable `~/.metask/sessions` falls back
+to `<state root>` with a warning. If you downgrade to an older binary that only
+reads `~/.metacodes/projects`, sessions written after migration are not visible
+there and continuing the same session ID on an older binary can diverge from the
+newer copy in `~/.metask/sessions`.
+
 `metacodes doctor` shows the state root and the file. `metacodes install` and
 `metacodes update` write a template, `.env.example`, beside it, with one line
 for every built-in provider; they rewrite the template on every install and

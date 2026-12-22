@@ -339,10 +339,14 @@ pub fn restoreWithProduct(
     };
 
     const sid = session_id.gen();
-    const dir = try transcript.sessionDir(arena, state_root, cwd, sid);
+    const session_cwd = transcript.canonicalSessionCwd(arena, cwd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => cwd,
+    };
+    const dir = try transcript.sessionDir(arena, state_root, session_cwd, sid);
     util_fs.mkdirParents(dir) catch return error.WriteFailed;
     var held = @import("session_lock.zig").SessionLock.acquire(dir) catch return error.WriteFailed;
-    errdefer transcript.deleteSession(gpa, state_root, cwd, sid) catch {};
+    errdefer transcript.deleteSession(gpa, state_root, session_cwd, sid) catch {};
     defer held.release();
     try writeSessionFile(gpa, dir, transcript_name, validated.repaired_bytes orelse bytes);
     try writeSessionFile(gpa, dir, meta_name, final_meta);

@@ -858,7 +858,10 @@ pub const ArtifactStoreConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
-            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
+            .saved_session => |dir| if (dir.exact_dir) |exact|
+                allocator.dupe(u8, exact)
+            else
+                transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
 
@@ -889,6 +892,7 @@ pub const RunJournalConfig = union(enum) {
     pub const SavedSessionDir = struct {
         state_root: transcript_mod.StateRoot,
         cwd: []const u8,
+        exact_dir: ?[]const u8 = null,
     };
 
     pub fn enabled(self: RunJournalConfig) bool {
@@ -917,7 +921,10 @@ pub const RunJournalConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
-            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
+            .saved_session => |dir| if (dir.exact_dir) |exact|
+                allocator.dupe(u8, exact)
+            else
+                transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
 
@@ -1011,6 +1018,8 @@ pub const SessionConfig = struct {
     kg_state_root: []const u8 = "",
     kg_service_executable: []const u8 = "",
     sessions_root: []const u8 = "",
+    rules_state_root: []const u8 = "",
+    require_rules_state_root: bool = false,
     metask_ledger: bool = false,
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a
@@ -2098,6 +2107,8 @@ pub const AgentSession = struct {
     artifact_root: []u8,
     earlier_artifact_root: []u8,
     sessions_root_abs: []u8,
+    rules_state_root: []u8,
+    require_rules_state_root: bool,
     run_journal_root: []u8,
     /// `RunJournalConfig.resolveEarlierRoot`: a journal found there is settled
     /// and moved aside before a Run opens `run_journal_root`.
@@ -2717,6 +2728,8 @@ pub const AgentSession = struct {
         const sessions_root_src = if (config.sessions_root.len > 0) config.sessions_root else workspace.state_root;
         const sessions_root_abs = try allocator.dupe(u8, sessions_root_src);
         errdefer allocator.free(sessions_root_abs);
+        const rules_state_root = try allocator.dupe(u8, config.rules_state_root);
+        errdefer allocator.free(rules_state_root);
         const run_journal_root = try config.run_journal.resolve(allocator, workspace, session_id);
         errdefer allocator.free(run_journal_root);
         if (config.run_journal.enabled()) try util_fs.mkdirParents(run_journal_root);
@@ -2761,6 +2774,8 @@ pub const AgentSession = struct {
             .artifact_root = artifact_root,
             .earlier_artifact_root = earlier_artifact_root,
             .sessions_root_abs = sessions_root_abs,
+            .rules_state_root = rules_state_root,
+            .require_rules_state_root = config.require_rules_state_root,
             .metask_ledger = config.metask_ledger,
             .run_journal_root = run_journal_root,
             .earlier_run_journal_root = earlier_run_journal_root,
@@ -3138,6 +3153,7 @@ pub const AgentSession = struct {
         allocator.free(self.artifact_root);
         allocator.free(self.earlier_artifact_root);
         allocator.free(self.sessions_root_abs);
+        allocator.free(self.rules_state_root);
         allocator.free(self.run_journal_root);
         allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);
@@ -5284,6 +5300,12 @@ pub const AgentSession = struct {
         var report: tool_observation_journal.OpenReport = .{};
         self.clearRunRefusal();
         self.settleEarlierRunJournal(identity.session_id, &report) catch |err| return self.refuseOnBusyLease(err, &report);
+        const effective_state_root: []const u8 = if (self.rules_state_root.len > 0)
+            self.rules_state_root
+        else if (self.require_rules_state_root)
+            ""
+        else
+            self.workspace.state_root;
         const control = project_rule_activation.RunControl.initWithOptions(
             self.allocator,
             self.run_journal_root,
@@ -5293,12 +5315,15 @@ pub const AgentSession = struct {
                 .abandoned_run = self.run_control.abandoned_run,
                 .prompt = prompt,
                 .report = &report,
+                .state_root = if (effective_state_root.len > 0) effective_state_root else null,
+                .require_state_root = self.require_rules_state_root,
             },
         ) catch |err| return self.refuseOnBusyLease(err, &report);
         self.noteAbandonedRun(&report);
         switch (if (project_rules) |enabled| (if (enabled) ProjectRules.enforced else ProjectRules.ignored) else self.run_control.project_rules) {
             .ignored => {},
             .enforced => control.loadProjectGate(self.workspace.root, &self.abort_signal) catch |err| {
+                if (err == error.ProjectRulesStateRootUnavailable) self.noteRunRefusal(err, &report);
                 control.deinit();
                 return .{ .refused = err };
             },

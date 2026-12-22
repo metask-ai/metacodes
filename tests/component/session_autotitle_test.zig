@@ -1525,7 +1525,7 @@ test "S4 L2: custom Anthropic endpoint without explicit provider_id skips auto-t
     try testing.expectEqual(@as(usize, 1), server.requestCount());
 }
 
-test "S6: side-channel cost debit is preserved when a subsequent Run fails before calling the model, then debited once" {
+test "S6: side-channel cost debit is preserved when a subsequent Run is denied before network or fails with HTTP 400 before completing a turn, then debited once" {
     const a = testing.allocator;
     const saved_auto = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
     defer saved_auto.restore(a);
@@ -1612,7 +1612,7 @@ test "S6: side-channel cost debit is preserved when a subsequent Run fails befor
     try testing.expectApproxEqAbs(expected_title_cost, session.sideChannelCostSnapshot().pendingUsd(), 1e-9);
     try testing.expectApproxEqAbs(@as(f64, 0), session.sideChannelCostSnapshot().charged_usd, 1e-9);
 
-    const r3 = try session.runText(3, "HTTP 500 fails before any turn completes", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+    const r3 = try session.runText(3, "HTTP 400 fails before any turn completes", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
     try testing.expectEqual(cc.agent_loop.StopReason.api_error, r3.stop_reason);
     try testing.expectEqual(@as(u32, 0), r3.turns);
     try testing.expectApproxEqAbs(expected_title_cost, session.sideChannelCostSnapshot().pendingUsd(), 1e-9);

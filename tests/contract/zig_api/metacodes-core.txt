@@ -687,6 +687,7 @@ metacodes-core.agent_session.RunJournalConfig.saved_session: SavedSessionDir
 metacodes-core.agent_session.RunJournalConfig.SavedSessionDir: struct
 metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.state_root: transcript_mod.StateRoot
 metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.cwd: []const u8
+metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.exact_dir: ?[]const u8 = null
 metacodes-core.agent_session.RunJournalConfig.enabled: fn enabled(self: RunJournalConfig) bool
 metacodes-core.agent_session.RunWaitReason: enum
 metacodes-core.agent_session.RunWaitReason.knowledge_graph
@@ -718,6 +719,8 @@ metacodes-core.agent_session.SessionConfig.workspace: WorkspaceConfig
 metacodes-core.agent_session.SessionConfig.kg_state_root: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.kg_service_executable: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.sessions_root: []const u8 = ""
+metacodes-core.agent_session.SessionConfig.rules_state_root: []const u8 = ""
+metacodes-core.agent_session.SessionConfig.require_rules_state_root: bool = false
 metacodes-core.agent_session.SessionConfig.metask_ledger: bool = false
 metacodes-core.agent_session.SessionConfig.artifact_store: ArtifactStoreConfig = .disabled
 metacodes-core.agent_session.SessionConfig.run_journal: RunJournalConfig = .ephemeral
@@ -886,6 +889,8 @@ metacodes-core.agent_session.AgentSession.worktree_stack: std.ArrayList(Worktree
 metacodes-core.agent_session.AgentSession.artifact_root: []u8
 metacodes-core.agent_session.AgentSession.earlier_artifact_root: []u8
 metacodes-core.agent_session.AgentSession.sessions_root_abs: []u8
+metacodes-core.agent_session.AgentSession.rules_state_root: []u8
+metacodes-core.agent_session.AgentSession.require_rules_state_root: bool
 metacodes-core.agent_session.AgentSession.run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.earlier_run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.run_control: RunControlConfig
@@ -3997,6 +4002,8 @@ metacodes-core.project_rule_activation.artifact_actuation: const observation.For
 metacodes-core.project_rule_activation.RunControl: struct
 metacodes-core.project_rule_activation.RunControl.allocator: std.mem.Allocator
 metacodes-core.project_rule_activation.RunControl.session_dir: []u8
+metacodes-core.project_rule_activation.RunControl.state_root: ?[]u8 = null
+metacodes-core.project_rule_activation.RunControl.require_state_root: bool = false
 metacodes-core.project_rule_activation.RunControl.journal: journal_mod.Journal
 metacodes-core.project_rule_activation.RunControl.project_gate: ?*RunGate
 metacodes-core.project_rule_activation.RunControl.operational_observation_id: ?[64]u8
@@ -4006,6 +4013,8 @@ metacodes-core.project_rule_activation.RunControl.Options.abandoned_run: journal
 metacodes-core.project_rule_activation.RunControl.Options.prompt: ?@import("prompt_sections.zig").Manifest = null
 metacodes-core.project_rule_activation.RunControl.Options.abort: ?*const @import("abort.zig").AbortSignal = null
 metacodes-core.project_rule_activation.RunControl.Options.report: ?*journal_mod.OpenReport = null
+metacodes-core.project_rule_activation.RunControl.Options.state_root: ?[]const u8 = null
+metacodes-core.project_rule_activation.RunControl.Options.require_state_root: bool = false
 metacodes-core.project_rule_activation.RunControl.init: fn init( allocator: std.mem.Allocator, session_dir: []const u8, session_id: session_id_mod.SessionId, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, report: ?*journal_mod.OpenReport, ) !*RunControl
 metacodes-core.project_rule_activation.RunControl.initWithOptions: fn initWithOptions( allocator: std.mem.Allocator, session_dir: []const u8, session_id: session_id_mod.SessionId, options: Options, ) !*RunControl
 metacodes-core.project_rule_activation.RunControl.loadProjectGate: fn loadProjectGate( self: *RunControl, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, ) !void
@@ -4022,8 +4031,14 @@ metacodes-core.project_rule_activation.RunGate.directory: []u8
 metacodes-core.project_rule_activation.RunGate.active: bundle.LoadedActive
 metacodes-core.project_rule_activation.RunGate.runtime: runtime_gate.RuntimeGate
 metacodes-core.project_rule_activation.RunGate.load: fn load( allocator: std.mem.Allocator, session_dir: []const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, ) !?*RunGate
+metacodes-core.project_rule_activation.RunGate.LoadOptions: struct
+metacodes-core.project_rule_activation.RunGate.LoadOptions.state_root: ?[]const u8 = null
+metacodes-core.project_rule_activation.RunGate.LoadOptions.require_state_root: bool = false
+metacodes-core.project_rule_activation.RunGate.loadWithStateRoot: fn loadWithStateRoot( allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, ) !?*RunGate
+metacodes-core.project_rule_activation.RunGate.loadWithOptions: fn loadWithOptions( allocator: std.mem.Allocator, session_dir: []const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, options: LoadOptions, ) !?*RunGate
 metacodes-core.project_rule_activation.RunGate.gate: fn gate(self: *RunGate) protocol.Gate
 metacodes-core.project_rule_activation.RunGate.deinit: fn deinit(self: *RunGate) void
+metacodes-core.project_rule_activation.resolveActiveRulesDirectory: fn resolveActiveRulesDirectory( allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, ) !?[]u8
 metacodes-core.message_repair: file
 metacodes-core.message_repair.isValidJson: fn isValidJson(data: []const u8) bool
 metacodes-core.message_repair.repairToolArgs: fn repairToolArgs(allocator: std.mem.Allocator, raw: []const u8) ![]u8
@@ -4634,6 +4649,24 @@ metacodes-core.transcript.createdAtMsFromSessionId: fn createdAtMsFromSessionId(
 metacodes-core.transcript.genSessionId: fn genSessionId() SessionId
 metacodes-core.transcript.hashCwd: fn hashCwd(cwd: []const u8) [16]u8
 metacodes-core.transcript.canonicalSessionCwd: fn canonicalSessionCwd(allocator: std.mem.Allocator, raw_cwd: []const u8) error{ InvalidCwd, OutOfMemory }![]u8
+metacodes-core.transcript.CwdHashes: struct
+metacodes-core.transcript.CwdHashes.canonical: [16]u8
+metacodes-core.transcript.CwdHashes.legacy: [2][16]u8 = @splat(@splat(0))
+metacodes-core.transcript.CwdHashes.legacy_len: usize = 0
+metacodes-core.transcript.CwdHashes.legacySlice: fn legacySlice(self: *const CwdHashes) []const [16]u8
+metacodes-core.transcript.ResolvedSessionPath: struct
+metacodes-core.transcript.ResolvedSessionPath.path: []u8
+metacodes-core.transcript.ResolvedSessionPath.cwd_hash: [16]u8
+metacodes-core.transcript.ResolvedSessionPath.is_legacy_root: bool
+metacodes-core.transcript.ResolvedSessionPath.is_legacy_hash: bool
+metacodes-core.transcript.ResolvedSessionPath.deinit: fn deinit(self: ResolvedSessionPath, allocator: std.mem.Allocator) void
+metacodes-core.transcript.sessionCwdHash: fn sessionCwdHash(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}![16]u8
+metacodes-core.transcript.sessionCwdHashesForStyle: fn sessionCwdHashesForStyle( allocator: std.mem.Allocator, raw_cwd: []const u8, resolved_cwd: ?[]const u8, windows_style: bool, ) error{OutOfMemory}!CwdHashes
+metacodes-core.transcript.sessionCwdHashes: fn sessionCwdHashes(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}!CwdHashes
+metacodes-core.transcript.projectDirForHash: fn projectDirForHash(allocator: std.mem.Allocator, state_root: StateRoot, cwd_hash: []const u8) error{OutOfMemory}![]u8
+metacodes-core.transcript.sessionDirForHash: fn sessionDirForHash( allocator: std.mem.Allocator, state_root: StateRoot, cwd_hash: []const u8, sid: SessionId, ) error{OutOfMemory}![]u8
+metacodes-core.transcript.resolveExistingSessionDirWithLegacyRoot: fn resolveExistingSessionDirWithLegacyRoot( allocator: std.mem.Allocator, sessions_root: StateRoot, legacy_root: ?StateRoot, cwd: []const u8, sid: SessionId, ) error{OutOfMemory}!?ResolvedSessionPath
+metacodes-core.transcript.resolveExistingSessionDir: fn resolveExistingSessionDir( allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8, sid: SessionId, ) error{OutOfMemory}!?[]u8
 metacodes-core.transcript.projectDir: fn projectDir(allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8) error{OutOfMemory}![]u8
 metacodes-core.transcript.sessionDir: fn sessionDir( allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8, sid: SessionId, ) error{OutOfMemory}![]u8
 metacodes-core.transcript.Metadata: struct
@@ -4764,6 +4797,7 @@ metacodes-core.transcript.SessionListEntry.archived: bool = false
 metacodes-core.transcript.SessionListEntry.byte_size: u64 = 0
 metacodes-core.transcript.listSessions: fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.Allocator) ![]SessionListEntry
 metacodes-core.transcript.listSessionsInProjectDir: fn listSessionsInProjectDir(project_dir: []const u8, allocator: std.mem.Allocator) ![]SessionListEntry
+metacodes-core.transcript.listSessionsMerged: fn listSessionsMerged( cwd: []const u8, sessions_root: StateRoot, legacy_root: ?StateRoot, allocator: std.mem.Allocator, ) ![]SessionListEntry
 metacodes-core.transcript.parseFormatInfoFromBytes: fn parseFormatInfoFromBytes(bytes: []const u8, allocator: std.mem.Allocator) !FormatInfo
 metacodes-core.transcript.readFormatInfo: fn readFormatInfo(session_dir: []const u8, allocator: std.mem.Allocator) !FormatInfo
 metacodes-core.transcript.checkWritableMetaBytes: fn checkWritableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, InvalidMeta, OutOfMemory }!void
@@ -4806,6 +4840,55 @@ metacodes-core.session_lock.RemovalLock.acquireForRemoval: fn acquireForRemoval(
 metacodes-core.session_lock.RemovalLock.giveUp: fn giveUp(self: *RemovalLock) void
 metacodes-core.session_lock.RemovalLock.disown: fn disown(self: *RemovalLock) void
 metacodes-core.session_lock.RemovalLock.deinit: fn deinit(self: *RemovalLock) void
+metacodes-core.session_migrate: file
+metacodes-core.session_migrate.MIGRATION_LOCK_NAME: const = ".migration.lock"
+metacodes-core.session_migrate.STAGING_PREFIX: const = ".migrating-"
+metacodes-core.session_migrate.WINDOWS_RENAME_MAX_ATTEMPTS: const usize = 8
+metacodes-core.session_migrate.WINDOWS_RENAME_RETRY_MS: const u64 = 25
+metacodes-core.session_migrate.SessionCwdMapping: struct
+metacodes-core.session_migrate.SessionCwdMapping.session_id: []const u8
+metacodes-core.session_migrate.SessionCwdMapping.cwd: []const u8
+metacodes-core.session_migrate.MigrateOptions: struct
+metacodes-core.session_migrate.MigrateOptions.legacy_blobs_only: bool = false
+metacodes-core.session_migrate.MigrateOptions.session_cwd_map: []const SessionCwdMapping = &.{}
+metacodes-core.session_migrate.MigrateOptions.dry_run: bool = false
+metacodes-core.session_migrate.MigratedEntry: struct
+metacodes-core.session_migrate.MigratedEntry.session_id: []const u8
+metacodes-core.session_migrate.MigratedEntry.blobs_copied: usize = 0
+metacodes-core.session_migrate.MigratedEntry.bytes_copied: u64 = 0
+metacodes-core.session_migrate.FailedEntry: struct
+metacodes-core.session_migrate.FailedEntry.session_id: []const u8
+metacodes-core.session_migrate.FailedEntry.reason: []const u8
+metacodes-core.session_migrate.AnomalousEntry: struct
+metacodes-core.session_migrate.AnomalousEntry.session_id: []const u8
+metacodes-core.session_migrate.AnomalousEntry.path: []const u8
+metacodes-core.session_migrate.AnomalousEntry.reason: []const u8
+metacodes-core.session_migrate.MigrateReport: struct
+metacodes-core.session_migrate.MigrateReport.migrated: []MigratedEntry = &.{}
+metacodes-core.session_migrate.MigrateReport.missing_meta: [][]const u8 = &.{}
+metacodes-core.session_migrate.MigrateReport.skipped_existing: usize = 0
+metacodes-core.session_migrate.MigrateReport.skipped_empty: usize = 0
+metacodes-core.session_migrate.MigrateReport.skipped_locked: [][]const u8 = &.{}
+metacodes-core.session_migrate.MigrateReport.skipped_anomalous: []AnomalousEntry = &.{}
+metacodes-core.session_migrate.MigrateReport.unmapped_orphans: [][]const u8 = &.{}
+metacodes-core.session_migrate.MigrateReport.failed: []FailedEntry = &.{}
+metacodes-core.session_migrate.MigrateReport.lock_contended: bool = false
+metacodes-core.session_migrate.MigrateReport.target_unwritable: bool = false
+metacodes-core.session_migrate.MigrateReport.cleaned_stale_staging: usize = 0
+metacodes-core.session_migrate.MigrateReport.deinit: fn deinit(self: *MigrateReport, allocator: std.mem.Allocator) void
+metacodes-core.session_migrate.StartupMigrationOutcome: struct
+metacodes-core.session_migrate.StartupMigrationOutcome.effective_sessions_root: []const u8
+metacodes-core.session_migrate.StartupMigrationOutcome.used_fallback: bool = false
+metacodes-core.session_migrate.StartupMigrationOutcome.warning: ?[]u8 = null
+metacodes-core.session_migrate.StartupMigrationOutcome.report: MigrateReport = .{}
+metacodes-core.session_migrate.StartupMigrationOutcome.deinit: fn deinit(self: *StartupMigrationOutcome, allocator: std.mem.Allocator) void
+metacodes-core.session_migrate.SingleMigrateError: const = error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, TargetUnwritable, UnsafeSource, ChecksumMismatch, CopyFailed, RenameFailed, OutOfMemory, }
+metacodes-core.session_migrate.SingleMigrateResult: enum
+metacodes-core.session_migrate.SingleMigrateResult.migrated
+metacodes-core.session_migrate.SingleMigrateResult.already_present
+metacodes-core.session_migrate.runStartupMigration: fn runStartupMigration( allocator: std.mem.Allocator, legacy_state_root: []const u8, target_sessions_root: []const u8, ) error{OutOfMemory}!StartupMigrationOutcome
+metacodes-core.session_migrate.migrate: fn migrate( allocator: std.mem.Allocator, source_state_dir: []const u8, target_sessions_root: []const u8, options: MigrateOptions, ) error{OutOfMemory}!MigrateReport
+metacodes-core.session_migrate.migrateSingleSession: fn migrateSingleSession( allocator: std.mem.Allocator, source_session_dir: []const u8, target_sessions_root: []const u8, target_cwd_hash: []const u8, sid: SessionId, ) SingleMigrateError!SingleMigrateResult
 metacodes-core.session_query: file
 metacodes-core.session_query.MAX_AMBIGUOUS_CANDIDATES: const usize = 20
 metacodes-core.session_query.DISPLAY_SEPARATOR: const []const u8 = " \xc2\xb7 "
@@ -14253,6 +14336,7 @@ metacodes-core.util_state_root: file
 metacodes-core.util_state_root.env_variable: const = "METACODES_HOME"
 metacodes-core.util_state_root.sessions_env_variable: const = "METACODES_SESSIONS_DIR"
 metacodes-core.util_state_root.metask_env_variable: const = "METASK_HOME"
+metacodes-core.util_state_root.shared_home_dir_name: const = ".metask"
 metacodes-core.util_state_root.shared_sessions_subdir: const = "sessions"
 metacodes-core.util_state_root.manifest_relative_path: const = "etc/metacodes/install.json"
 metacodes-core.util_state_root.manifest_schema: const = "metacodes-install-v1"
@@ -14271,6 +14355,7 @@ metacodes-core.util_state_root.SessionRootSource.flag
 metacodes-core.util_state_root.SessionRootSource.env
 metacodes-core.util_state_root.SessionRootSource.metask_home
 metacodes-core.util_state_root.SessionRootSource.state_root
+metacodes-core.util_state_root.SessionRootSource.default_shared
 metacodes-core.util_state_root.SessionRootSource.label: fn label(source: SessionRootSource) []const u8
 metacodes-core.util_state_root.ResolvedSessionRoot: struct
 metacodes-core.util_state_root.ResolvedSessionRoot.path: []const u8
@@ -14289,6 +14374,7 @@ metacodes-core.util_state_root.Inputs.exe_path: ?[]const u8 = null
 metacodes-core.util_state_root.Inputs.home: ?[]const u8 = null
 metacodes-core.util_state_root.resolveFrom: fn resolveFrom(inputs: Inputs, buf: []u8) Error!Resolved
 metacodes-core.util_state_root.resolveSessionsFrom: fn resolveSessionsFrom(inputs: SessionInputs, buf: []u8) Error!ResolvedSessionRoot
+metacodes-core.util_state_root.legacyStateRootFor: fn legacyStateRootFor(state: Resolved, sessions: ResolvedSessionRoot) ?[]const u8
 metacodes-core.util_state_root.prefixOf: fn prefixOf(exe_path: []const u8) ?[]const u8
 metacodes-core.util_state_root.setFlagOverride: fn setFlagOverride(dir: []const u8) Error!void
 metacodes-core.util_state_root.setSessionsFlagOverride: fn setSessionsFlagOverride(dir: []const u8) Error!void
@@ -14298,4 +14384,8 @@ metacodes-core.util_state_root.adoptFlagOverrides: fn adoptFlagOverrides(state_d
 metacodes-core.util_state_root.resetForTest: fn resetForTest() void
 metacodes-core.util_state_root.resolve: fn resolve() Error!Resolved
 metacodes-core.util_state_root.resolveSessionsRoot: fn resolveSessionsRoot() Error!ResolvedSessionRoot
+metacodes-core.util_state_root.setLegacySessionsRoot: fn setLegacySessionsRoot(dir: ?[]const u8) Error!void
+metacodes-core.util_state_root.fallbackSessionsRootToStateRoot: fn fallbackSessionsRootToStateRoot() Error!ResolvedSessionRoot
+metacodes-core.util_state_root.legacySessionsRoot: fn legacySessionsRoot() ?[]const u8
+metacodes-core.util_state_root.sharedDefault: fn sharedDefault(allocator: std.mem.Allocator, home: []const u8) error{OutOfMemory}![]u8
 metacodes-core.util_state_root.legacyDefault: fn legacyDefault(allocator: std.mem.Allocator, home: []const u8) error{OutOfMemory}![]u8

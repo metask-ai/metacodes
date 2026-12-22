@@ -2142,7 +2142,7 @@ const AbiSession = struct {
         if (phase == .poisoned) self.facade_poisoned.store(true, .release);
         if (!self.emitTerminalRunStateIfOpen(session_id, run_id, phase))
             return self.failOnRecordedCallbackFailure(out_error);
-        if (err == error.JournalBusy) if (self.core_session.run_refusal_notice) |notice|
+        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable) if (self.core_session.run_refusal_notice) |notice|
             return fail(status, notice, out_error);
         return failError(status, err, out_error);
     }
@@ -7359,6 +7359,7 @@ fn runtimeCreateImpl(
         error.OutOfMemory => return fail(wire.STATUS_OUT_OF_MEMORY, runtime_settings.message(err), out_error),
         else => return fail(wire.STATUS_INVALID_ARGUMENT, runtime_settings.message(err), out_error),
     };
+    maybeRunStartupSessionMigration();
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
@@ -8338,6 +8339,69 @@ fn routeDialect(
     return metask;
 }
 
+fn maybeRunStartupSessionMigration() void {
+    const legacy_root = core.state_root.legacySessionsRoot() orelse return;
+    const resolved_sessions = core.state_root.resolveSessionsRoot() catch return;
+    if (std.mem.eql(u8, legacy_root, resolved_sessions.path)) return;
+    var outcome = core.session_migrate.runStartupMigration(allocator, legacy_root, resolved_sessions.path) catch return;
+    defer outcome.deinit(allocator);
+    if (outcome.used_fallback) {
+        if (outcome.warning) |w| core.util_log.warn("session_migrate", "{s}", .{w});
+        _ = core.state_root.fallbackSessionsRootToStateRoot() catch {};
+    }
+}
+
+fn canonicalSessionCwdOwned(a: std.mem.Allocator, raw_root: []const u8) error{OutOfMemory}![]u8 {
+    return core.transcript.canonicalSessionCwd(a, raw_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => return a.dupe(u8, raw_root),
+    };
+}
+
+fn legacySessionsRootOpt() ?core.transcript.StateRoot {
+    const legacy = core.state_root.legacySessionsRoot() orelse return null;
+    return .{ .path = legacy };
+}
+
+fn prepareSavedSessionDirForResume(
+    a: std.mem.Allocator,
+    sessions_root: core.transcript.StateRoot,
+    raw_root: []const u8,
+    canonical_root: []const u8,
+    id: core.session_id.SessionId,
+    lock_holder_out: ?*core.session_lock.LockHolder,
+) ![]u8 {
+    const found = (try core.transcript.resolveExistingSessionDirWithLegacyRoot(a, sessions_root, legacySessionsRootOpt(), raw_root, id)) orelse
+        return core.transcript.sessionDir(a, sessions_root, canonical_root, id);
+    if (!found.is_legacy_root and !found.is_legacy_hash) {
+        return found.path;
+    }
+    var free_found = true;
+    defer if (free_found) found.deinit(a);
+    core.transcript.checkWritableFormat(found.path, a) catch |err| switch (err) {
+        error.UnsupportedTranscriptFormat => return error.UnsupportedTranscriptFormat,
+        else => {},
+    };
+    const canonical_hash = try core.transcript.sessionCwdHash(a, canonical_root);
+    _ = core.session_migrate.migrateSingleSession(a, found.path, sessions_root.path, canonical_hash[0..], id) catch |err| switch (err) {
+        error.SessionLocked => {
+            if (core.session_lock.SessionLock.acquireWithHolder(found.path, lock_holder_out)) |probe| {
+                var p = probe;
+                p.release();
+            } else |_| {}
+            return error.SessionAlreadyOpen;
+        },
+        error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            core.util_log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), found.path, @errorName(err) });
+            free_found = false;
+            return found.path;
+        },
+    };
+    return core.transcript.sessionDir(a, sessions_root, canonical_root, id);
+}
+
 fn sessionStateRoot(state_dir: []const u8) core.state_root.Error![]const u8 {
     if (state_dir.len != 0) return state_dir;
     if (@import("platform").paths.metacodesHomeEnv() == null) return "";
@@ -8504,6 +8568,20 @@ fn buildAbiSession(
     ) orelse return error.InvalidProviderProtocol;
     var workspace = config.workspace;
     if (workspace.state_root.len == 0) workspace.state_root = try sessionStateRoot(runtime_settings.stateDirectoryOverride());
+    const rules_state_root: []const u8 = if (workspace.state_root.len > 0)
+        workspace.state_root
+    else if (core.state_root.resolve()) |resolved|
+        resolved.path
+    else |_|
+        "";
+    const session_cwd = try canonicalSessionCwdOwned(allocator, config.workspace.root);
+    defer allocator.free(session_cwd);
+    const saved_id = if (config.transcript) |persistence| persistence.saved_id else null;
+    var saved_dir: ?[]u8 = if (saved_id) |id|
+        try prepareSavedSessionDirForResume(allocator, config.transcript.?.state_root, config.workspace.root, session_cwd, id, config.lock_holder_out)
+    else
+        null;
+    defer if (saved_dir) |dir| allocator.free(dir);
     const oauth_gateway = usesMetaskGateway(workspace.state_root, config.base_url);
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
@@ -8524,13 +8602,15 @@ fn buildAbiSession(
             resolved.path
         else |_|
             "",
+        .rules_state_root = rules_state_root,
+        .require_rules_state_root = true,
         .metask_ledger = oauth_gateway,
         .artifact_store = if (config.transcript) |persistence|
-            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } }
+            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = saved_dir } }
         else
             .session_under_workspace_home,
         .run_journal = if (config.transcript) |persistence| switch (config.run_journal) {
-            .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } },
+            .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = saved_dir } },
             else => config.run_journal,
         } else config.run_journal,
         .run_control = config.run_control,
@@ -8545,12 +8625,6 @@ fn buildAbiSession(
         .model_capabilities = config.model_capabilities,
         .team = config.team,
     };
-    const saved_id = if (config.transcript) |persistence| persistence.saved_id else null;
-    var saved_dir: ?[]u8 = if (saved_id) |id|
-        try core.transcript.sessionDir(allocator, config.transcript.?.state_root, config.workspace.root, id)
-    else
-        null;
-    defer if (saved_dir) |dir| allocator.free(dir);
     var saved_conversation = core.conversation.Conversation.init(allocator);
     defer saved_conversation.deinit();
     var saved_read: SavedTranscriptRead = .{
@@ -8559,7 +8633,7 @@ fn buildAbiSession(
     };
     defer if (saved_read.session_lock) |*lock| lock.release();
     var new_dir: ?[]u8 = if (config.new_session_id) |id| if (config.transcript) |persistence|
-        try core.transcript.sessionDir(allocator, persistence.state_root, config.workspace.root, id)
+        try core.transcript.sessionDir(allocator, persistence.state_root, session_cwd, id)
     else
         null else null;
     defer if (new_dir) |dir| allocator.free(dir);
@@ -8665,7 +8739,7 @@ fn buildAbiSession(
             if (pfs.exists(file.ptr)) return error.TranscriptExists;
             new_dir = null;
             break :blk core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, 0, held_lock);
-        } else core.transcript.Writer.initWithHolder(allocator, config.workspace.root, persistence.state_root, self.transcript_model, self.core_session.session_id, config.lock_holder_out) catch |err| {
+        } else core.transcript.Writer.initWithHolder(allocator, session_cwd, persistence.state_root, self.transcript_model, self.core_session.session_id, config.lock_holder_out) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.SessionAlreadyOpen) return error.SessionAlreadyOpen;
             if (err == error.UnsupportedTranscriptFormat) return error.UnsupportedTranscriptFormat;
@@ -8724,7 +8798,9 @@ fn restoreCheckpointReporting(
     defer inspected.deinit(allocator);
     var restored_transcript: ?RestoredTranscript = null;
     if (config.transcript) |persistence| {
-        const dir = try core.transcript.sessionDir(allocator, persistence.state_root, config.workspace.root, decoded.descriptor.session_id);
+        const session_cwd = try canonicalSessionCwdOwned(allocator, config.workspace.root);
+        defer allocator.free(session_cwd);
+        const dir = try core.transcript.sessionDir(allocator, persistence.state_root, session_cwd, decoded.descriptor.session_id);
         defer allocator.free(dir);
         const session_id = decoded.descriptor.session_id;
         if (!(try runtime.core_runtime.tryReserveSessionId(session_id))) return error.SessionAlreadyOpen;
@@ -9591,7 +9667,8 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
             defer diag_arena.deinit();
             const info: core.transcript.FormatInfo = if (transcript_persistence) |p| blk: {
                 const sid = p.saved_id orelse new_session_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
-                const dir = core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), workspace.root, sid) catch null;
+                const dir = if (found) |f| f.path else core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
                 break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             const msg = core.transcript.formatUnsupportedDiagnostic(diag_arena.allocator(), info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
@@ -9828,7 +9905,8 @@ fn sessionRestoreWithState(
             defer diag_arena.deinit();
             const info: core.transcript.FormatInfo = if (transcript) |p| blk: {
                 const sid = restored_session_id orelse p.saved_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
-                const dir = core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), workspace.root, sid) catch null;
+                const dir = if (found) |f| f.path else core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
                 break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             const msg = core.transcript.formatUnsupportedDiagnostic(diag_arena.allocator(), info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";

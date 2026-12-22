@@ -160,3 +160,4 @@ zig:a stable release refuses a unit without metacodes-tui, and a pre-release tak
 py:VerifyInstallPrefixTest.test_a_prefix_with_the_rust_interface_needs_its_notices	py:VerifyInstallPrefixTest.test_tui_layout_and_notices_are_checked_bidirectionally
 py:InstallShTest.test_a_dev_build_clears_the_bundle_an_earlier_build_staged	py:InstallShTest.test_a_dev_build_uses_staticlib_without_staging_an_agentcore_bundle
 py:InstallShTest.test_a_bundle_directory_that_is_a_symlink_is_replaced_and_not_followed	py:InstallShTest.test_a_symlinked_sdk_directory_under_tui_stage_is_left_alone_by_staticlib
+zig:S6: side-channel cost debit is preserved when a subsequent Run fails before calling the model, then debited once	zig:S6: side-channel cost debit is preserved when a subsequent Run is denied before network or fails with HTTP 400 before completing a turn, then debited once

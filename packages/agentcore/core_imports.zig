@@ -57,6 +57,7 @@ pub const session_autotitle = @import("metacodes-coding").core.session_autotitle
 pub const session_autotitle_runner = @import("metacodes-session").core.session_autotitle_runner;
 pub const session_id = @import("metacodes-kernel").session_id;
 pub const session_lock = @import("metacodes-coding").core.session_lock;
+pub const session_migrate = @import("metacodes-coding").core.session_migrate;
 pub const skills_runtime = @import("metacodes-coding").skills.runtime.root;
 pub const skill_projection = @import("metacodes-coding").skills.skill;
 pub const tool_changes = @import("metacodes-coding").core.tool_changes;

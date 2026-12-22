@@ -140,7 +140,6 @@ fn isTitleWhitespace(cp: u21) bool {
         cp == 0x3000 or
         cp == 0xfeff;
 }
-
 pub fn validateCustomTitle(title: []const u8) TitleValidationError!void {
     if (title.len == 0) return;
     if (title.len > MAX_CUSTOM_TITLE_BYTES) return error.TitleTooLong;
@@ -220,25 +219,232 @@ fn normalizeCanonicalSessionCwd(allocator: std.mem.Allocator, resolved: []const 
     return buf;
 }
 
-/// `<state root>/projects/<hashCwd(cwd)>`, caller-owned: the sessions of one
-/// working directory.
-pub fn projectDir(allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8) error{OutOfMemory}![]u8 {
-    const cwd_hash = hashCwd(cwd);
-    return std.fmt.allocPrint(allocator, "{s}/projects/{s}", .{ state_root.path, cwd_hash[0..] });
+pub const CwdHashes = struct {
+    canonical: [16]u8,
+    legacy: [2][16]u8 = @splat(@splat(0)),
+    legacy_len: usize = 0,
+
+    pub fn legacySlice(self: *const CwdHashes) []const [16]u8 {
+        return self.legacy[0..self.legacy_len];
+    }
+
+    fn addLegacy(self: *CwdHashes, h: [16]u8) void {
+        if (std.mem.eql(u8, &h, &self.canonical)) return;
+        for (self.legacy[0..self.legacy_len]) |existing| {
+            if (std.mem.eql(u8, &existing, &h)) return;
+        }
+        if (self.legacy_len < self.legacy.len) {
+            self.legacy[self.legacy_len] = h;
+            self.legacy_len += 1;
+        }
+    }
+};
+
+pub const ResolvedSessionPath = struct {
+    path: []u8,
+    cwd_hash: [16]u8,
+    is_legacy_root: bool,
+    is_legacy_hash: bool,
+
+    pub fn deinit(self: ResolvedSessionPath, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+    }
+};
+
+pub fn sessionCwdHash(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}![16]u8 {
+    if (canonicalSessionCwd(allocator, raw_cwd)) |canon| {
+        defer allocator.free(canon);
+        return hashCwd(canon);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => {},
+    }
+    if (normalizeCanonicalSessionCwd(allocator, raw_cwd, @import("builtin").os.tag == .windows)) |norm| {
+        defer allocator.free(norm);
+        return hashCwd(norm);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => return hashCwd(raw_cwd),
+    }
 }
 
-/// `<state root>/projects/<hashCwd(cwd)>/<sid>`, caller-owned: the directory
-/// `loadTranscript` reads and `Writer` appends to. The one definition of the
-/// layout; a Host resuming a Session derives the path here instead of
-/// spelling it out, so both sides cannot drift apart.
+pub fn sessionCwdHashesForStyle(
+    allocator: std.mem.Allocator,
+    raw_cwd: []const u8,
+    resolved_cwd: ?[]const u8,
+    windows_style: bool,
+) error{OutOfMemory}!CwdHashes {
+    const canon_owned = if (resolved_cwd) |resolved|
+        normalizeCanonicalSessionCwd(allocator, resolved, windows_style) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidCwd => null,
+        }
+    else
+        normalizeCanonicalSessionCwd(allocator, raw_cwd, windows_style) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidCwd => null,
+        };
+    defer if (canon_owned) |c| allocator.free(c);
+
+    const canonical_hash = if (canon_owned) |c| hashCwd(c) else hashCwd(raw_cwd);
+    var out: CwdHashes = .{ .canonical = canonical_hash };
+    if (raw_cwd.len > 0) {
+        out.addLegacy(hashCwd(raw_cwd));
+    }
+    if (resolved_cwd) |resolved| {
+        if (resolved.len > 0) out.addLegacy(hashCwd(resolved));
+    }
+    if (windows_style) {
+        if (canon_owned) |c| {
+            const backslash = try allocator.dupe(u8, c);
+            defer allocator.free(backslash);
+            for (backslash) |*ch| {
+                if (ch.* == '/') ch.* = '\\';
+            }
+            out.addLegacy(hashCwd(backslash));
+        }
+    }
+    return out;
+}
+
+pub fn sessionCwdHashes(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}!CwdHashes {
+    const is_windows = @import("builtin").os.tag == .windows;
+    const canon_opt: ?[]u8 = canonicalSessionCwd(allocator, raw_cwd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => null,
+    };
+    defer if (canon_opt) |c| allocator.free(c);
+    if (canon_opt) |canon| {
+        var out: CwdHashes = .{ .canonical = hashCwd(canon) };
+        if (raw_cwd.len > 0) out.addLegacy(hashCwd(raw_cwd));
+        if (is_windows) {
+            const backslash = try allocator.dupe(u8, canon);
+            defer allocator.free(backslash);
+            for (backslash) |*ch| {
+                if (ch.* == '/') ch.* = '\\';
+            }
+            out.addLegacy(hashCwd(backslash));
+        }
+        return out;
+    }
+    return sessionCwdHashesForStyle(allocator, raw_cwd, null, is_windows);
+}
+
+pub fn projectDirForHash(allocator: std.mem.Allocator, state_root: StateRoot, cwd_hash: []const u8) error{OutOfMemory}![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/projects/{s}", .{ state_root.path, cwd_hash });
+}
+
+pub fn sessionDirForHash(
+    allocator: std.mem.Allocator,
+    state_root: StateRoot,
+    cwd_hash: []const u8,
+    sid: SessionId,
+) error{OutOfMemory}![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/projects/{s}/{s}", .{ state_root.path, cwd_hash, sid.bytes[0..] });
+}
+
+fn sessionDirHasPayload(dir: []const u8) bool {
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (std.fmt.bufPrintZ(&path_buf, "{s}/meta.json", .{dir})) |meta_z| {
+        if (pfs.exists(meta_z.ptr)) return true;
+    } else |_| {}
+    if (std.fmt.bufPrintZ(&path_buf, "{s}/transcript.jsonl", .{dir})) |tr_z| {
+        if (pfs.exists(tr_z.ptr)) return true;
+    } else |_| {}
+    return false;
+}
+
+fn sessionDirIsDirectory(dir: []const u8) bool {
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const dir_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{dir}) catch return false;
+    const st = pfs.statNoFollow(dir_z.ptr) catch return false;
+    return st.kind == .directory;
+}
+
+pub fn resolveExistingSessionDirWithLegacyRoot(
+    allocator: std.mem.Allocator,
+    sessions_root: StateRoot,
+    legacy_root: ?StateRoot,
+    cwd: []const u8,
+    sid: SessionId,
+) error{OutOfMemory}!?ResolvedSessionPath {
+    const hashes = try sessionCwdHashes(allocator, cwd);
+    const has_distinct_legacy = if (legacy_root) |lr|
+        lr.path.len > 0 and !std.mem.eql(u8, lr.path, sessions_root.path)
+    else
+        false;
+
+    const canon_new = try sessionDirForHash(allocator, sessions_root, hashes.canonical[0..], sid);
+    if (sessionDirHasPayload(canon_new)) {
+        return .{ .path = canon_new, .cwd_hash = hashes.canonical, .is_legacy_root = false, .is_legacy_hash = false };
+    }
+    allocator.free(canon_new);
+
+    for (hashes.legacySlice()) |legacy_hash| {
+        const legacy_new = try sessionDirForHash(allocator, sessions_root, legacy_hash[0..], sid);
+        if (sessionDirHasPayload(legacy_new)) {
+            return .{ .path = legacy_new, .cwd_hash = legacy_hash, .is_legacy_root = false, .is_legacy_hash = true };
+        }
+        allocator.free(legacy_new);
+    }
+
+    if (has_distinct_legacy) {
+        const lr = legacy_root.?;
+        const canon_old = try sessionDirForHash(allocator, lr, hashes.canonical[0..], sid);
+        if (sessionDirHasPayload(canon_old)) {
+            return .{ .path = canon_old, .cwd_hash = hashes.canonical, .is_legacy_root = true, .is_legacy_hash = false };
+        }
+        allocator.free(canon_old);
+
+        for (hashes.legacySlice()) |legacy_hash| {
+            const legacy_old = try sessionDirForHash(allocator, lr, legacy_hash[0..], sid);
+            if (sessionDirHasPayload(legacy_old)) {
+                return .{ .path = legacy_old, .cwd_hash = legacy_hash, .is_legacy_root = true, .is_legacy_hash = true };
+            }
+            allocator.free(legacy_old);
+        }
+    }
+
+    const canon_new_dir = try sessionDirForHash(allocator, sessions_root, hashes.canonical[0..], sid);
+    if (sessionDirIsDirectory(canon_new_dir)) {
+        return .{ .path = canon_new_dir, .cwd_hash = hashes.canonical, .is_legacy_root = false, .is_legacy_hash = false };
+    }
+    allocator.free(canon_new_dir);
+
+    for (hashes.legacySlice()) |legacy_hash| {
+        const legacy_new_dir = try sessionDirForHash(allocator, sessions_root, legacy_hash[0..], sid);
+        if (sessionDirIsDirectory(legacy_new_dir)) {
+            return .{ .path = legacy_new_dir, .cwd_hash = legacy_hash, .is_legacy_root = false, .is_legacy_hash = true };
+        }
+        allocator.free(legacy_new_dir);
+    }
+
+    return null;
+}
+
+pub fn resolveExistingSessionDir(
+    allocator: std.mem.Allocator,
+    state_root: StateRoot,
+    cwd: []const u8,
+    sid: SessionId,
+) error{OutOfMemory}!?[]u8 {
+    const found = (try resolveExistingSessionDirWithLegacyRoot(allocator, state_root, null, cwd, sid)) orelse return null;
+    return found.path;
+}
+
+pub fn projectDir(allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8) error{OutOfMemory}![]u8 {
+    const cwd_hash = try sessionCwdHash(allocator, cwd);
+    return projectDirForHash(allocator, state_root, cwd_hash[0..]);
+}
+
 pub fn sessionDir(
     allocator: std.mem.Allocator,
     state_root: StateRoot,
     cwd: []const u8,
     sid: SessionId,
 ) error{OutOfMemory}![]u8 {
-    const cwd_hash = hashCwd(cwd);
-    return std.fmt.allocPrint(allocator, "{s}/projects/{s}/{s}", .{ state_root.path, cwd_hash[0..], sid.bytes[0..] });
+    const cwd_hash = try sessionCwdHash(allocator, cwd);
+    return sessionDirForHash(allocator, state_root, cwd_hash[0..], sid);
 }
 
 pub const Metadata = struct {
@@ -691,7 +897,6 @@ pub const Writer = struct {
         _ = try self.mutateMetaLocked(.{ .rename = custom_title });
         return (try self.readPersistedTitlesLocked(allocator)) orelse error.InvalidMeta;
     }
-
     pub fn setArchived(self: *Writer, archived: bool) MetaMutationError!void {
         self.flush_mutex.lock();
         defer self.flush_mutex.unlock();
@@ -768,6 +973,7 @@ pub const Writer = struct {
             .title_guess = guess,
         };
     }
+
     fn mutateMetaLocked(self: *Writer, patch: MetaPatch) MetaMutationError!bool {
         if (!self.session_lock.isHeldFor(self.dir)) return error.LockBusy;
         var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -2338,32 +2544,24 @@ pub const SessionListEntry = struct {
     byte_size: u64 = 0,
 };
 
-pub fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.Allocator) ![]SessionListEntry {
-    const project_dir = try projectDir(allocator, state_root, cwd);
-    defer allocator.free(project_dir);
-    return listSessionsInProjectDir(project_dir, allocator);
-}
-
-pub fn listSessionsInProjectDir(project_dir: []const u8, allocator: std.mem.Allocator) ![]SessionListEntry {
+fn appendProjectDirSessions(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(SessionListEntry),
+    seen_ids: *std.StringHashMapUnmanaged(void),
+    project_dir: []const u8,
+) !void {
     const root_path = try allocator.dupeZ(u8, project_dir);
     defer allocator.free(root_path);
 
-    var it = pdir.open(@ptrCast(root_path.ptr)) orelse {
-        return try allocator.alloc(SessionListEntry, 0);
-    };
+    var it = pdir.open(@ptrCast(root_path.ptr)) orelse return;
     defer pdir.close(&it);
-
-    var list = std.ArrayList(SessionListEntry).empty;
-    errdefer {
-        for (list.items) |e| freeSessionEntryFields(e, allocator);
-        list.deinit(allocator);
-    }
 
     while (pdir.next(&it)) |ent| {
         const name = ent.name;
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         const parsed_id = SessionId.fromSlice(name) orelse continue;
         if (std.mem.eql(u8, &parsed_id.bytes, &SessionId.single.bytes)) continue;
+        if (seen_ids.contains(name)) continue;
 
         const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ project_dir, parsed_id.bytes[0..] });
         errdefer allocator.free(full_path);
@@ -2412,6 +2610,71 @@ pub fn listSessionsInProjectDir(project_dir: []const u8, allocator: std.mem.Allo
         };
         try list.append(allocator, entry);
         meta_owned = .{};
+        try seen_ids.put(allocator, entry.id, {});
+    }
+}
+
+fn appendProjectHashSessions(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(SessionListEntry),
+    seen_ids: *std.StringHashMapUnmanaged(void),
+    root: StateRoot,
+    cwd_hash: []const u8,
+) !void {
+    const project_dir = try projectDirForHash(allocator, root, cwd_hash);
+    defer allocator.free(project_dir);
+    try appendProjectDirSessions(allocator, list, seen_ids, project_dir);
+}
+
+pub fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.Allocator) ![]SessionListEntry {
+    return listSessionsMerged(cwd, state_root, null, allocator);
+}
+
+pub fn listSessionsInProjectDir(project_dir: []const u8, allocator: std.mem.Allocator) ![]SessionListEntry {
+    var list = std.ArrayList(SessionListEntry).empty;
+    errdefer {
+        for (list.items) |e| freeSessionEntryFields(e, allocator);
+        list.deinit(allocator);
+    }
+    var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_ids.deinit(allocator);
+
+    try appendProjectDirSessions(allocator, &list, &seen_ids, project_dir);
+    const out = try list.toOwnedSlice(allocator);
+    std.sort.heap(SessionListEntry, out, {}, struct {
+        fn lt(_: void, a: SessionListEntry, b: SessionListEntry) bool {
+            return a.last_modified_ns > b.last_modified_ns;
+        }
+    }.lt);
+    return out;
+}
+
+pub fn listSessionsMerged(
+    cwd: []const u8,
+    sessions_root: StateRoot,
+    legacy_root: ?StateRoot,
+    allocator: std.mem.Allocator,
+) ![]SessionListEntry {
+    const hashes = try sessionCwdHashes(allocator, cwd);
+    var list = std.ArrayList(SessionListEntry).empty;
+    errdefer {
+        for (list.items) |e| freeSessionEntryFields(e, allocator);
+        list.deinit(allocator);
+    }
+    var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_ids.deinit(allocator);
+
+    try appendProjectHashSessions(allocator, &list, &seen_ids, sessions_root, hashes.canonical[0..]);
+    for (hashes.legacySlice()) |legacy_hash| {
+        try appendProjectHashSessions(allocator, &list, &seen_ids, sessions_root, legacy_hash[0..]);
+    }
+    if (legacy_root) |lr| {
+        if (lr.path.len > 0 and !std.mem.eql(u8, lr.path, sessions_root.path)) {
+            try appendProjectHashSessions(allocator, &list, &seen_ids, lr, hashes.canonical[0..]);
+            for (hashes.legacySlice()) |legacy_hash| {
+                try appendProjectHashSessions(allocator, &list, &seen_ids, lr, legacy_hash[0..]);
+            }
+        }
     }
 
     const out = try list.toOwnedSlice(allocator);
@@ -3043,7 +3306,8 @@ pub fn renameSession(
     custom_title: []const u8,
 ) MetaMutationError!void {
     try validateCustomTitle(custom_title);
-    const dir = try sessionDir(allocator, state_root, cwd, id);
+    const dir = (try resolveExistingSessionDir(allocator, state_root, cwd, id)) orelse
+        try sessionDir(allocator, state_root, cwd, id);
     defer allocator.free(dir);
     try mutateInactiveSessionDir(allocator, dir, .{ .rename = custom_title });
 }
@@ -3059,7 +3323,8 @@ pub fn setArchived(
     id: SessionId,
     archived: bool,
 ) MetaMutationError!void {
-    const dir = try sessionDir(allocator, state_root, cwd, id);
+    const dir = (try resolveExistingSessionDir(allocator, state_root, cwd, id)) orelse
+        try sessionDir(allocator, state_root, cwd, id);
     defer allocator.free(dir);
     try mutateInactiveSessionDir(allocator, dir, .{ .set_archived = archived });
 }
@@ -3098,7 +3363,8 @@ pub fn deleteSession(
     cwd: []const u8,
     id: SessionId,
 ) DeleteError!void {
-    const dir = try sessionDir(allocator, state_root, cwd, id);
+    const dir = (try resolveExistingSessionDir(allocator, state_root, cwd, id)) orelse
+        try sessionDir(allocator, state_root, cwd, id);
     defer allocator.free(dir);
     const dir_z = try allocator.dupeZ(u8, dir);
     defer allocator.free(dir_z);
@@ -5133,7 +5399,6 @@ test "renameSession and setArchived reject non-regular meta.json symlink and dir
     defer a.free(outside_after);
     try std.testing.expectEqualStrings(outside_body, outside_after);
 }
-
 test "firstUserPromptExcerpt and firstAssistantTextExcerpt handle long UTF-8, host/context filtering, and Skill JSON expansion" {
     const a = std.testing.allocator;
     var conv = Conversation.init(a);
@@ -5173,6 +5438,91 @@ test "firstUserPromptExcerpt and firstAssistantTextExcerpt handle long UTF-8, ho
     const asst_ex = (try firstAssistantTextExcerpt(a, conv_long.messages.items, 400)).?;
     defer a.free(asst_ex);
     try std.testing.expectEqualStrings("Visible assistant answer", asst_ex);
+}
+
+test "canonical CWD writes and legacy-hash fallback read/list/rename/archive/delete for symlinked POSIX dirs and Windows-style paths" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const sessions_path = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_path);
+    const root: StateRoot = .{ .path = sessions_path };
+
+    const win_hashes = try sessionCwdHashesForStyle(a, "c:\\Users\\dev\\repo\\", "C:\\Users\\dev\\repo", true);
+    const win_canon = hashCwd("C:/Users/dev/repo");
+    try std.testing.expectEqualSlices(u8, &win_canon, &win_hashes.canonical);
+    try std.testing.expect(win_hashes.legacySlice().len >= 1);
+    var saw_raw_win = false;
+    for (win_hashes.legacySlice()) |lh| {
+        if (std.mem.eql(u8, &lh, &hashCwd("c:\\Users\\dev\\repo\\"))) saw_raw_win = true;
+    }
+    try std.testing.expect(saw_raw_win);
+
+    if (@import("builtin").os.tag == .windows) return;
+
+    const real_dir = try std.fmt.allocPrint(a, "{s}/real-work", .{base});
+    defer a.free(real_dir);
+    try util_fs.mkdirParents(real_dir);
+    const link_dir = try std.fmt.allocPrint(a, "{s}/link-work", .{base});
+    defer a.free(link_dir);
+    try tmp.dir.symLink(std.testing.io, real_dir, "link-work", .{ .is_directory = true });
+
+    const legacy_hash = hashCwd(link_dir);
+    const canon_hash = try sessionCwdHash(a, link_dir);
+    try std.testing.expect(!std.mem.eql(u8, &legacy_hash, &canon_hash));
+
+    const legacy_sid = genSessionId();
+    const legacy_dir = try sessionDirForHash(a, root, legacy_hash[0..], legacy_sid);
+    defer a.free(legacy_dir);
+    try util_fs.mkdirParents(legacy_dir);
+    try writeTestFile(a, legacy_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":100,\"message_count\":1,\"title_guess\":\"from legacy hash\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try writeTestFile(a, legacy_dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"from legacy hash\"}]}\n");
+
+    const canon_sid = genSessionId();
+    {
+        var w = try Writer.init(a, link_dir, root, "m", canon_sid);
+        defer w.deinit();
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "new canonical write");
+        w.flush(&conv);
+        try std.testing.expect(std.mem.indexOf(u8, w.dir, canon_hash[0..]) != null);
+    }
+
+    const listed = try listSessions(link_dir, root, a);
+    defer freeSessionList(listed, a);
+    try std.testing.expectEqual(@as(usize, 2), listed.len);
+
+    const resolved_legacy = (try resolveExistingSessionDir(a, root, link_dir, legacy_sid)).?;
+    defer a.free(resolved_legacy);
+    try std.testing.expectEqualStrings(legacy_dir, resolved_legacy);
+
+    try renameSession(a, root, link_dir, legacy_sid, "renamed via symlink");
+    try setArchived(a, root, link_dir, legacy_sid, true);
+    const updated_meta = try readSessionMeta(legacy_dir, a);
+    defer updated_meta.deinit(a);
+    try std.testing.expectEqualStrings("renamed via symlink", updated_meta.custom_title);
+    try std.testing.expect(updated_meta.archived);
+
+    const dup_canon_dir = try sessionDirForHash(a, root, canon_hash[0..], legacy_sid);
+    defer a.free(dup_canon_dir);
+    try util_fs.mkdirParents(dup_canon_dir);
+    try writeTestFile(a, dup_canon_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":200,\"message_count\":2,\"title_guess\":\"canonical wins\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+
+    const listed_dup = try listSessions(link_dir, root, a);
+    defer freeSessionList(listed_dup, a);
+    try std.testing.expectEqual(@as(usize, 2), listed_dup.len);
+    for (listed_dup) |entry| {
+        if (std.mem.eql(u8, entry.id, legacy_sid.asSlice())) {
+            try std.testing.expectEqualStrings("canonical wins", entry.title);
+        }
+    }
+
+    try deleteSession(a, root, link_dir, legacy_sid);
+    try deleteSession(a, root, link_dir, legacy_sid);
+    try std.testing.expect((try resolveExistingSessionDir(a, root, link_dir, legacy_sid)) == null);
 }
 
 test "S7: expandSkillInvocationExcerpt handles arbitrary JSON key order and rejects duplicates" {

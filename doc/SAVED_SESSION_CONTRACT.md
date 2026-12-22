@@ -17,7 +17,16 @@ A persisted session lives under `<sessions root>/projects/<cwd hash>/<session id
 1. Explicit runtime/CLI override (`--sessions-dir <dir>` or `RuntimeSettingsV1.sessions_dir`).
 2. Environment variable `METACODES_SESSIONS_DIR`.
 3. Environment variable `METASK_HOME` (resolves to `$METASK_HOME/sessions`; must be an absolute path and rejects unsupported Windows verbatim paths).
-4. Fallback to the resolved `<state root>` (`--state-dir` / `RuntimeSettingsV1.state_dir` > `METACODES_HOME` > install record > `~/.metacodes`; switching the unset default to `~/.metask/sessions` ships with first-run migration in a follow-up change).
+4. Explicit `--state-dir` / `RuntimeSettingsV1.state_dir` or `METACODES_HOME` (keeps sessions under `<state root>` so explicit isolated state roots remain self-contained).
+5. Unset default (including default `~/.metacodes` and `install.json` installs without explicit `--state-dir`/`METACODES_HOME`): `~/.metask/sessions` on POSIX (`$HOME/.metask/sessions`) or `%USERPROFILE%\.metask\sessions` on Windows.
+
+On first startup under the default shared root `~/.metask/sessions`, MetaCodes runs an idempotent, read-only copy migration (`session_migrate`) from `<state root>/projects/` and legacy rev `<= 33` `<state root>/agentcore/sessions/` blobs into `<sessions root>/projects/`:
+
+- Source directories are never moved or deleted; empty and lock-only directories are skipped, while non-empty directories missing both `meta.json` and `transcript.jsonl` are preserved in place with a warning.
+- Copy staging uses a same-volume sibling `.migrating-*` directory under an exclusive non-blocking `<sessions root>/.migration.lock`, rejects symlinks and hardlinks, verifies sizes and SHA-256 digests, and uses no-replace directory rename (with bounded Windows retry on sharing/access/lock violations).
+- Listing and read-only operations perform transitional dual-directory merging across `<sessions root>` (canonical and legacy CWD hash) and `<state root>`, with `<sessions root>` always winning on duplicate session IDs; resuming a legacy-only session atomically migrates it before writing. During the transition period, rename, archive, and delete never modify or remove legacy source originals, so a legacy-only session must be resumed (migrated into `<sessions root>`) before it can be renamed, archived, or deleted.
+- If `~/.metask/sessions` is unwritable (permission denied or disk full), startup does not fail: it emits one warning and falls back to `<state root>`.
+- Rollback note: before any new turn is written under `~/.metask/sessions`, switching back to the legacy path is lossless; once new turns are written under `~/.metask/sessions`, older binaries reading only `~/.metacodes/projects` see the pre-migration snapshot and continuing the same session ID there would diverge.
 
 Product-specific configuration and state — credentials, OAuth sessions, `.env`, `config.json` (including MCP server configuration), `models.toml`, learned `context_caps.json`, TinyKG stores (`kg/` and per-project KG pointers), `memory/` (`memdir`), paste placeholders, logs, and teamwork state — remain under `<state root>` so two products with separate `<state root>` directories can share one `<sessions root>` without sharing configuration or credentials.
 

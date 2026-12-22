@@ -120,6 +120,7 @@ pub const transcript = @import("metacodes-internal").core.transcript;
 pub const session_autotitle = @import("metacodes-internal").core.session_autotitle;
 pub const session_autotitle_runner = @import("metacodes-internal").core.session_autotitle_runner;
 pub const session_query = @import("metacodes-internal").core.session_query;
+pub const session_migrate = @import("metacodes-internal").core.session_migrate;
 pub const file_config = @import("metacodes-internal").core.file_config;
 pub const session_bundle = @import("metacodes-internal").core.session_bundle;
 pub const version = @import("metacodes-internal").version;
