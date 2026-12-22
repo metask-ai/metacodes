@@ -5849,6 +5849,9 @@ const OptimizationNotes = struct { harnessmm: bool, rsi: bool };
 
 const HistoryImages = enum { native, omitted };
 
+const COMPACTED_HISTORY_NOTE = "[Earlier conversation history was compacted.]";
+const COMPACTED_HISTORY_END = "\n\n[End of the compacted history. The conversation continues below.]\n\n";
+
 const OMITTED_HISTORY_IMAGE = "[an image from an earlier message was omitted: this model does not support image input]";
 
 fn buildApiMessagesWithFeatures(
@@ -5871,6 +5874,7 @@ fn buildApiMessagesWithFeatures(
     if (inject_user_context) |ctx_text| {
         if (ctx_text.len > 0) {
             const contents = try allocator.alloc(types.ApiContent, 1);
+            errdefer allocator.free(contents);
             contents[0] = .{ .text = ctx_text };
             try out.append(allocator, .{ .role = .user, .content = contents });
         }
@@ -5882,9 +5886,12 @@ fn buildApiMessagesWithFeatures(
     //    首条 role == "assistant" 的请求(400);
     // 2. activeMessages()[0] 若为含 thinking/reasoning_item 的 assistant 消息,把摘要标为
     //    assistant 会在 mergeConsecutiveRoles 时把摘要文本拼到 thinking 块之前,触发 400。
+    var compacted: ?[]const u8 = null;
     if (conversation.compact_summary) |summ| {
         if (summ.len > 0) {
+            compacted = summ;
             const contents = try allocator.alloc(types.ApiContent, 1);
+            errdefer allocator.free(contents);
             contents[0] = .{ .text = summ }; // 借用 conversation 拥有的摘要字节
             try out.append(allocator, .{ .role = .user, .content = contents });
         }
@@ -5892,10 +5899,14 @@ fn buildApiMessagesWithFeatures(
 
     const active = conversation.activeMessages();
     if (out.items.len == 0 and conversation.compact_boundary > 0 and active.len > 0 and active[0].role == .assistant) {
+        compacted = COMPACTED_HISTORY_NOTE;
         const contents = try allocator.alloc(types.ApiContent, 1);
-        contents[0] = .{ .text = "[Earlier conversation history was compacted.]" };
+        errdefer allocator.free(contents);
+        contents[0] = .{ .text = COMPACTED_HISTORY_NOTE };
         try out.append(allocator, .{ .role = .user, .content = contents });
     }
+    const restored_summary = compacted == null and leadsWithRestoredSummary(allocator, active);
+    if (restored_summary) compacted = active[0].blocks[0].text;
     const current_prompt = latestUserPromptIndex(active);
     for (active, 0..) |m, index| {
         // A restored host instruction cannot reactivate a disabled feature.
@@ -5907,13 +5918,16 @@ fn buildApiMessagesWithFeatures(
                 (!notes.rsi and std.mem.startsWith(u8, text, @import("../skills/rsi.zig").PREFIX))) continue;
         }
         const appended = out.items.len;
-        try kernel.appendHistoryMessage(&out, allocator, m);
+        var projected = m;
+        if (index == 0 and restored_summary) projected.role = .user;
+        try kernel.appendHistoryMessage(&out, allocator, projected);
         if (history_images == .omitted and index < current_prompt and out.items.len > appended)
             try omitImages(allocator, &out.items[appended]);
     }
     if (synthetic_user_input) |synthetic_text| {
         if (synthetic_text.len > 0) {
             const contents = try allocator.alloc(types.ApiContent, 1);
+            errdefer allocator.free(contents);
             contents[0] = .{ .text = synthetic_text };
             try out.append(allocator, .{ .role = .user, .content = contents });
         }
@@ -5921,7 +5935,38 @@ fn buildApiMessagesWithFeatures(
     // P0.6 弱模型健壮性层:发请求前规范化——剥孤儿 tool_result + 补缺失结果 + 合并连续同角色。
     // 维持 content 数组 owned / block 借用的内存契约(见 message_repair 顶注)。
     try @import("message_repair.zig").normalizeApiMessages(allocator, &out);
+    if (conversation.compact_boundary > 0 and (out.items.len == 0 or out.items[0].role == .assistant)) {
+        const contents = try allocator.alloc(types.ApiContent, 1);
+        errdefer allocator.free(contents);
+        contents[0] = .{ .text = COMPACTED_HISTORY_NOTE };
+        try out.insert(allocator, 0, .{ .role = .user, .content = contents });
+    }
+    if (compacted) |text| try separateCompactedHistory(allocator, out.items, text);
     return out;
+}
+
+fn leadsWithRestoredSummary(allocator: std.mem.Allocator, active: []const msg.Message) bool {
+    if (active.len == 0 or active[0].role != .assistant or active[0].blocks.len != 1) return false;
+    return switch (active[0].blocks[0]) {
+        .text => |text| @import("compact_summary.zig").isCompactedHistory(allocator, text),
+        else => false,
+    };
+}
+
+fn separateCompactedHistory(allocator: std.mem.Allocator, messages: []types.ApiMessage, compacted: []const u8) !void {
+    for (messages) |*message| {
+        for (message.content, 1..) |part, next| {
+            if (part != .text or part.text.ptr != compacted.ptr) continue;
+            if (next == message.content.len or message.content[next] != .text) return;
+            const content = try allocator.alloc(types.ApiContent, message.content.len + 1);
+            @memcpy(content[0..next], message.content[0..next]);
+            content[next] = .{ .text = COMPACTED_HISTORY_END };
+            @memcpy(content[next + 1 ..], message.content[next..]);
+            allocator.free(message.content);
+            message.content = content;
+            return;
+        }
+    }
 }
 
 fn latestUserPromptIndex(messages: []const msg.Message) usize {
@@ -8418,7 +8463,7 @@ test "auto-compact summary carries in_progress task anchor through compaction" {
     );
     try std.testing.expectEqual(AutoCompactOutcome.compacted, outcome);
 
-    // 投影:摘要存在 compact_summary(投影时作边界前一条 assistant 消息注入),不在 messages.items。
+    // 投影:摘要存在 compact_summary(投影时作边界前一条 user 消息注入),不在 messages.items。
     // 里面必须带确定性任务锚(进行中任务 + 闭合指引),completed 不进锚。
     try std.testing.expect(c.compact_summary != null);
     const summ = c.compact_summary.?;
@@ -10956,6 +11001,119 @@ test "a call whose arguments arrived cut is not prefetched before the stream say
     }
 }
 
+const CompactionWires = struct {
+    chat: []u8,
+    responses: []u8,
+    gemini: []u8,
+    bedrock: []u8,
+    anthropic: []u8,
+
+    fn render(a: std.mem.Allocator, messages: []const types.ApiMessage) !CompactionWires {
+        const api = @import("metacodes-ai").api;
+        const chat = try api.openai_client.serializeOpenAIRequest(a, "gpt-4o", messages, null, null, null, null);
+        errdefer a.free(chat);
+        const responses = try api.openai_client.serializeOpenAIResponsesRequest(a, "gpt-5", messages, null, null, .{}, api.dialect.dialectFor(.openai, "gpt-5"));
+        errdefer a.free(responses);
+        const gemini = try api.gemini_client.serializeGeminiRequest(a, messages, null, null, null, "gemini-2.5-pro", null, null);
+        errdefer a.free(gemini);
+        var report = json_mod.SerializationReport{};
+        defer report.deinit(a);
+        const model = "us.anthropic.claude-sonnet-4-6";
+        const bedrock = try api.bedrock_client.serializeConverseRequest(a, .{
+            .model = model,
+            .messages = messages,
+            .system = null,
+            .tools = null,
+            .max_tokens = 100,
+            .dialect = api.dialect.dialectFor(.bedrock, model),
+        }, &report);
+        errdefer a.free(bedrock);
+        const anthropic = try json_mod.serializeMessagesRequest(.{ .model = "claude-sonnet-4", .max_tokens = 100, .messages = messages }, a);
+        return .{ .chat = chat, .responses = responses, .gemini = gemini, .bedrock = bedrock, .anthropic = anthropic };
+    }
+
+    fn all(self: CompactionWires) [5][]const u8 {
+        return .{ self.chat, self.responses, self.gemini, self.bedrock, self.anthropic };
+    }
+
+    fn deinit(self: CompactionWires, a: std.mem.Allocator) void {
+        for (self.all()) |wire| a.free(wire);
+    }
+};
+
+test "compacted history keeps a boundary before the next user text on every wire" {
+    const a = std.testing.allocator;
+    const marker = "[End of the compacted history. The conversation continues below.]";
+
+    var compacted = Conversation.init(a);
+    defer compacted.deinit();
+    try compacted.appendText(.user, "old question");
+    try compacted.appendText(.assistant, "old answer");
+    try compacted.appendText(.user, "NEXT-PROMPT");
+    compacted.compact_boundary = 2;
+    compacted.compact_summary = try a.dupe(u8, "SUMMARY-END");
+    for ([_]?[]const u8{ null, "<system-reminder>ctx</system-reminder>\n" }) |context| {
+        var api = try buildApiMessages(&compacted, a, context, null);
+        defer freeApiMessages(&api, a);
+        try std.testing.expectEqual(@as(usize, 1), api.items.len);
+        const wires = try CompactionWires.render(a, api.items);
+        defer wires.deinit(a);
+        for (wires.all()) |wire| {
+            try std.testing.expect(std.mem.indexOf(u8, wire, "SUMMARY-ENDNEXT-PROMPT") == null);
+            const summary = std.mem.indexOf(u8, wire, "SUMMARY-END").?;
+            const end = std.mem.indexOf(u8, wire, marker) orelse return error.BoundaryMissing;
+            try std.testing.expect(summary < end and end < std.mem.indexOf(u8, wire, "NEXT-PROMPT").?);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, marker));
+        }
+    }
+
+    var degraded = Conversation.init(a);
+    defer degraded.deinit();
+    try degraded.appendText(.user, "old question");
+    const thinking = try a.alloc(msg.Block, 1);
+    thinking[0] = .{ .thinking = try a.dupe(u8, "only thinking") };
+    try degraded.append(.{ .role = .assistant, .blocks = thinking });
+    try degraded.appendText(.user, "NEXT-PROMPT");
+    degraded.compact_boundary = 1;
+    var note = try buildApiMessages(&degraded, a, null, null);
+    defer freeApiMessages(&note, a);
+    const note_wires = try CompactionWires.render(a, note.items);
+    defer note_wires.deinit(a);
+    for (note_wires.all()) |wire| try std.testing.expect(std.mem.indexOf(u8, wire, marker) != null);
+}
+
+test "compacted history adds no boundary without a following user text and none without compaction" {
+    const a = std.testing.allocator;
+    var plain = Conversation.init(a);
+    defer plain.deinit();
+    try plain.appendText(.user, "hello");
+    try plain.appendText(.assistant, "hi");
+    var untouched = try buildApiMessages(&plain, a, "CTX", null);
+    defer freeApiMessages(&untouched, a);
+    const wires = try CompactionWires.render(a, untouched.items);
+    defer wires.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, wires.chat, "\"messages\":[{\"role\":\"user\",\"content\":\"CTXhello\"},{\"role\":\"assistant\",\"content\":\"hi\"}]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wires.anthropic, "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"CTX\"},{\"type\":\"text\",\"text\":\"hello\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]") != null);
+
+    plain.compact_boundary = 1;
+    plain.compact_summary = try a.dupe(u8, "SUMMARY");
+    var last = try buildApiMessages(&plain, a, "CTX", null);
+    defer freeApiMessages(&last, a);
+    try std.testing.expectEqual(@as(usize, 2), last.items[0].content.len);
+    try std.testing.expectEqual(types.MessageRole.assistant, last.items[1].role);
+}
+
+fn separateOwnedCopy(a: std.mem.Allocator, parts: []const types.ApiContent) !void {
+    var messages = [_]types.ApiMessage{.{ .role = .user, .content = try a.dupe(types.ApiContent, parts) }};
+    defer a.free(messages[0].content);
+    try separateCompactedHistory(a, &messages, parts[0].text);
+    try std.testing.expectEqual(@as(usize, 3), messages[0].content.len);
+}
+
+test "compacted history boundary keeps the message owned when an allocation fails" {
+    const parts = [_]types.ApiContent{ .{ .text = "SUMMARY" }, .{ .text = "next" } };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, separateOwnedCopy, .{&parts});
+}
 const ScriptedStopFake = struct {
     const Ev = union(enum) { text: []const u8, thinking: []const u8, reasoning: []const u8, tool: struct { id: []const u8, name: []const u8, input: []const u8 }, usage: u64 };
     allocator: std.mem.Allocator,
@@ -11181,4 +11339,94 @@ test "a run that ends on an abnormal stop leaks nothing when any allocation fail
         if (exhausted) return;
     }
     return error.TestUnexpectedResult;
+}
+
+fn projectCompacted(a: std.mem.Allocator, conversation: *const Conversation) !void {
+    var api = try buildApiMessages(conversation, a, "CTX", "SYNTHETIC");
+    defer freeApiMessages(&api, a);
+    try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+}
+
+test "a restored summary that leads as an assistant message is sent exactly as the live compaction sends it" {
+    const a = std.testing.allocator;
+    const summaries = [_][]u8{
+        try @import("compact_summary.zig").applySummaryPrefix(a, "SUMMARY-END"),
+        try a.dupe(u8, "Earlier conversation was compacted without a model summary. Only the user's own requests survive, verbatim:\n[1] first"),
+    };
+    defer for (summaries) |summary| a.free(summary);
+    for (summaries) |summary| for ([_]?[]const u8{ null, "CTX" }) |context| for ([_]bool{ false, true }) |answer_first| {
+        var live = Conversation.init(a);
+        defer live.deinit();
+        try live.appendText(.user, "old question");
+        live.compact_boundary = 1;
+        live.compact_summary = try a.dupe(u8, summary);
+        var restored = Conversation.init(a);
+        defer restored.deinit();
+        try restored.appendText(.assistant, summary);
+        for ([_]*Conversation{ &live, &restored }) |conversation| {
+            if (answer_first) try conversation.appendText(.assistant, "answer");
+            try conversation.appendText(.user, "NEXT-PROMPT");
+        }
+
+        var live_api = try buildApiMessages(&live, a, context, null);
+        defer freeApiMessages(&live_api, a);
+        var restored_api = try buildApiMessages(&restored, a, context, null);
+        defer freeApiMessages(&restored_api, a);
+        const live_wires = try CompactionWires.render(a, live_api.items);
+        defer live_wires.deinit(a);
+        const restored_wires = try CompactionWires.render(a, restored_api.items);
+        defer restored_wires.deinit(a);
+        for (live_wires.all(), restored_wires.all()) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqual(types.MessageRole.user, restored_api.items[0].role);
+        try std.testing.expectEqual(msg.Role.assistant, restored.messages.items[0].role);
+    };
+}
+
+test "an ordinary leading assistant message keeps its role" {
+    const a = std.testing.allocator;
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.assistant, "Hello, how can I help?");
+    try conversation.appendText(.user, "hi");
+    var api = try buildApiMessages(&conversation, a, null, null);
+    defer freeApiMessages(&api, a);
+    try std.testing.expectEqual(types.MessageRole.assistant, api.items[0].role);
+    try std.testing.expectEqual(@as(usize, 1), api.items[1].content.len);
+}
+
+test "compacted history still leads with a user message after an orphan tool result is stripped" {
+    const a = std.testing.allocator;
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "old question");
+    const results = try a.alloc(msg.Block, 1);
+    results[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "gone"), .content = try a.dupe(u8, "late"), .is_error = false } };
+    try conversation.append(.{ .role = .user, .blocks = results });
+    conversation.compact_boundary = 1;
+    {
+        var alone = try buildApiMessages(&conversation, a, null, null);
+        defer freeApiMessages(&alone, a);
+        try std.testing.expectEqual(@as(usize, 1), alone.items.len);
+        try std.testing.expectEqualStrings(COMPACTED_HISTORY_NOTE, alone.items[0].content[0].text);
+    }
+    try conversation.appendText(.assistant, "answer");
+    try conversation.appendText(.user, "next");
+    var api = try buildApiMessages(&conversation, a, null, null);
+    defer freeApiMessages(&api, a);
+    try std.testing.expectEqual(@as(usize, 3), api.items.len);
+    try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+    try std.testing.expectEqualStrings(COMPACTED_HISTORY_NOTE, api.items[0].content[0].text);
+    try std.testing.expectEqual(types.MessageRole.assistant, api.items[1].role);
+}
+
+test "projecting compacted history releases everything when an allocation fails" {
+    const a = std.testing.allocator;
+    var with_summary = Conversation.init(a);
+    defer with_summary.deinit();
+    try with_summary.appendText(.user, "old question");
+    try with_summary.appendText(.assistant, "old answer");
+    try with_summary.appendText(.user, "next");
+    with_summary.compact_boundary = 2;
+    with_summary.compact_summary = try a.dupe(u8, "SUMMARY");
+    try std.testing.checkAllAllocationFailures(a, projectCompacted, .{&with_summary});
 }

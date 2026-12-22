@@ -289,6 +289,16 @@ fn accumulateUsage(total: *UsageDelta, delta: UsageDelta) void {
     total.cache_creation_input_tokens +|= delta.cache_creation_input_tokens;
 }
 
+pub fn isCompactedHistory(allocator: std.mem.Allocator, text: []const u8) bool {
+    if (std.mem.startsWith(u8, text, trimRightAscii(DEFAULT_SUMMARY_PREFIX, " \t\r\n"))) return true;
+    if (std.mem.startsWith(u8, text, PROMPTS_ONLY_PREAMBLE)) return true;
+    if (std.c.getenv(COMPACT_SUMMARY_PREFIX_FILE_ENV) == null) return false;
+    const template = loadTemplateOrDefault(allocator, COMPACT_SUMMARY_PREFIX_FILE_ENV, DEFAULT_SUMMARY_PREFIX) catch return false;
+    defer allocator.free(template);
+    const prefix = trimRightAscii(template, " \t\r\n");
+    return prefix.len != 0 and std.mem.startsWith(u8, text, prefix);
+}
+
 pub fn applySummaryPrefix(allocator: std.mem.Allocator, summary_suffix: []const u8) ![]u8 {
     const prefix = try loadTemplateOrDefault(allocator, COMPACT_SUMMARY_PREFIX_FILE_ENV, DEFAULT_SUMMARY_PREFIX);
     defer allocator.free(prefix);

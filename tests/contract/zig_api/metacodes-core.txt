@@ -1316,6 +1316,7 @@ metacodes-core.compact_summary.summarize: fn summarize( allocator: std.mem.Alloc
 metacodes-core.compact_summary.summarizeWithModel: fn summarizeWithModel( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, ) ?[]u8
 metacodes-core.compact_summary.summarizeAbortable: fn summarizeAbortable( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, abort: *const AbortSignal, usage_out: *UsageDelta, ) error{Aborted}!?[]u8
 metacodes-core.compact_summary.summarizeAbortableWithGate: fn summarizeAbortableWithGate( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, abort: *const AbortSignal, usage_out: *UsageDelta, gate: ?@import("request_gate.zig").Gate, ) error{ Aborted, RequestBudgetDenied }!?[]u8
+metacodes-core.compact_summary.isCompactedHistory: fn isCompactedHistory(allocator: std.mem.Allocator, text: []const u8) bool
 metacodes-core.compact_summary.applySummaryPrefix: fn applySummaryPrefix(allocator: std.mem.Allocator, summary_suffix: []const u8) ![]u8
 metacodes-core.compact_summary.buildTaskAnchor: fn buildTaskAnchor(allocator: std.mem.Allocator, tasks: *task_store.TaskStore) ?[]u8
 metacodes-core.compact_summary.appendTaskAnchor: fn appendTaskAnchor(allocator: std.mem.Allocator, summary: []u8, anchor: ?[]const u8) []u8

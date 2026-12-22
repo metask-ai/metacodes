@@ -132,7 +132,7 @@ pub const Conversation = struct {
     /// **一致性铁律**:任何"发给模型"的投影和"token 估算"的投影必须用同一 boundary+summary,否则
     /// 压缩后估算不降→死循环,或估算降了实际发全量→爆 context。
     compact_boundary: usize = 0,
-    compact_summary: ?[]u8 = null, // owned;压缩摘要,投影时作为边界前的一条 assistant 消息注入
+    compact_summary: ?[]u8 = null, // owned;压缩摘要,投影时作为边界前的一条 user 消息注入
     mutation_version: u64 = 0,
     /// **前缀破坏代数**(R2/F1):删除或整体替换已存在消息的变更在此 +1(/retry 回卷、
     /// compact 的 replaceWithOwned)。transcript.Writer 据此发现 append-only 假设失效 →
@@ -180,7 +180,7 @@ pub const Conversation = struct {
         return self.messages.items[self.activeStart()..];
     }
 
-    /// 压缩摘要作为边界前一条虚拟 assistant 消息注入(P1.5:投影时才拼,不改原始 messages)。
+    /// 压缩摘要作为边界前一条虚拟 user 消息注入(P1.5:投影时才拼,不改原始 messages)。
     /// 设 compact_summary(替换旧摘要,owned 转移;传 null 清除)。
     fn setCompactSummary(self: *Conversation, s: ?[]u8) void {
         if (self.compact_summary) |old| self.allocator.free(old);
@@ -745,7 +745,7 @@ pub const Conversation = struct {
     }
 
     /// 9 段结构化 compact:先把要丢的消息交给 summarize_fn 生成 summary,再丢老消息,
-    /// 把 summary 作为一条 assistant 消息 prepend 到队首(保住早期上下文,对齐 cc)。
+    /// 把 summary 存为 compact_summary,投影时作为一条 user 消息放在队首(保住早期上下文,对齐 cc)。
     /// summarize_fn 返回 null(无 client/失败)→ 退回纯 compactKeepRecent(降级)。
     /// 返回丢弃的消息数。
     pub fn compactWithSummary(
