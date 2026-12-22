@@ -260,7 +260,7 @@ const Env = struct {
             try members.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_name, item.rel }), .kind = if (item.exec) .executable else .file, .data = item.data });
         }
         const manifest = try std.json.Stringify.valueAlloc(a, .{
-            .schema_version = 2,
+            .schema_version = 3,
             .name = "metacodes-cli",
             .release = .{ .version = release.manifest_version orelse release.version, .channel = "stable" },
             .source = .{ .commit = "0123456789ab", .dirty = false },
@@ -1391,7 +1391,7 @@ fn stageRealUnit(env: *Env) ![]const u8 {
         try files.append(a, .{ .path = source[0], .sha256 = try a.dupe(u8, &digest) });
     }
     const manifest = try std.json.Stringify.valueAlloc(a, .{
-        .schema_version = 2,
+        .schema_version = 3,
         .name = "metacodes-cli",
         .release = .{ .version = "1.0.0", .channel = "stable" },
         .build = .{ .tui = "embedded" },
@@ -2514,7 +2514,7 @@ test "install --upgrade from 0.18.x removes the dropped bin/metacodes-runner fil
     try old_files.append(a, .{ .path = runner_rel, .sha256 = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) });
     old_manifest.files = old_files.items;
     const patched_manifest = try std.json.Stringify.valueAlloc(a, .{
-        .schema_version = 2,
+        .schema_version = 3,
         .name = "metacodes-cli",
         .release = .{ .version = "0.18.3", .channel = "stable" },
         .source = .{ .commit = "0123456789ab", .dirty = false },

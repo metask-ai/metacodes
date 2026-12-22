@@ -385,8 +385,8 @@ fn replaceError(err: anyerror) anyerror {
 
 pub fn failureHint(err: anyerror) []const u8 {
     return switch (err) {
-        error.NotAReleaseUnit => "run `metacodes install` from an unpacked release archive, or stage one from source: `zig build kernels:stage --prefix <u>` then `zig build release:verify -Drelease-layout=true --prefix <u> $(python3 scripts/kernel_pins.py <u>)`",
-        error.UnsupportedManifest => "the unit's manifest.json is not a metacodes-cli schema 2 release manifest",
+        error.NotAReleaseUnit => "run `metacodes install` from an unpacked release archive, or stage one from source: `zig build kernels:stage --prefix <lean>` then `zig build release:verify -Drelease-layout=true --prefix <u> $(python3 scripts/kernel_pins.py <lean> --archive <archive>)`",
+        error.UnsupportedManifest => "the unit's manifest.json is not a metacodes-cli schema 3 release manifest",
         error.PrefixOccupied => "the prefix holds files that are not a metacodes install; choose another or pass --force",
         error.DifferentVersionInstalled => "another metacodes version is installed there; pass --upgrade to replace it (its state is kept), or choose another prefix",
         error.NewerVersionInstalled => "a newer metacodes version is installed there (above); pass --allow-downgrade to replace it with this older one (install.sh --allow-downgrade, install.ps1 -AllowDowngrade), or choose another prefix",
@@ -820,7 +820,7 @@ pub fn measure(arena: std.mem.Allocator, io: std.Io, prefix: []const u8) !Measur
         };
     } else |_| {}
     const manifest = result.manifest orelse {
-        result.problem = "manifest.json is missing or not a metacodes-cli schema 2 manifest";
+        result.problem = "manifest.json is missing or not a metacodes-cli schema 2 or 3 manifest";
         return result;
     };
     if (!std.mem.eql(u8, manifest.release.version, record.version)) {
