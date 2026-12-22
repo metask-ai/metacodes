@@ -1298,10 +1298,7 @@ transition period, rename, archive, and delete never mutate or remove legacy
 source originals, so legacy-only sessions must be resumed (migrated into
 `<sessions root>`) before renaming, archiving, or deleting them. Product
 configuration, credentials, MCP settings, `models.toml`, TinyKG, and memdir
-stay under `<state root>`. A session archived by another product that shares
-the sessions root (`"archived": true` in its `meta.json`) does not appear in
-the `/resume` picker, and metacodes has no command or key to archive a
-session, unarchive it or list archived sessions.
+stay under `<state root>`.
 
 Saved session files (`meta.json` and `transcript.jsonl`) follow the cross-version
 contract in [doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md):
