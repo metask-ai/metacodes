@@ -1545,9 +1545,20 @@ input window and output limit (`Declaration.max_input_tokens` and
 `max_tokens`, or `ModelProfileV1` over the ABI); they outrank
 `models.toml`, the catalog (read on the Messages route only) and the defaults.
 On the Messages and Bedrock routes the run policy's
-`request_overrides.max_tokens` outranks the declared output limit; the
-OpenAI-compatible and Gemini routes send no output limit and do not apply that
-override
+`request_overrides.max_tokens` outranks the declared output limit. On an
+OpenAI-compatible or Gemini route a declared output limit is only the local
+reservation and is never sent. The user's own limit (`--max-tokens`, or
+`request_overrides.max_tokens`) is sent there, and becomes the local
+reservation too, only when the route or the bound model's entry declares its
+vendor dialect and that vendor documents a field for it:
+`max_completion_tokens` on Chat Completions for `openai`, `kimi`, `minimax`,
+`qwen` and `openrouter`; `max_tokens` for `deepseek`, `glm` and `mistral`;
+`max_output_tokens` (raised to its minimum of 16) on Responses for `openai`,
+except the ChatGPT sign-in, which refuses one; `generation_config.maxOutputTokens`
+for `gemini`. On every other such route, the Metask gateway included, the
+user's limit is not applied. These vendors count reasoning tokens toward the
+limit, so a small one can end a reply before any visible text. An AgentCore
+Session declares its vendor with `set_route`'s `dialect`
 ([AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#model-token-limits)). The
 image-input truth has three layers, resolved in each
 client's `dialectFor` (Anthropic, OpenAI and Gemini alike) through

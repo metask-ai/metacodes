@@ -43,4 +43,3 @@
   stream (#1741).
 - A chat endpoint that streams `message` instead of `delta` shows its answer
   again (#1741).
-- PLACEHOLDER for the output token limit of #1741 (replace this item when the phase-two branches are combined).

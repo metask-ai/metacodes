@@ -24,5 +24,3 @@
   OpenRouter go back to the provider on later turns, a restored Session
   included. They are stored as opaque reasoning items in transcripts and
   checkpoints and are never delivered as text (#1740).
-- PLACEHOLDER for the Host-visible part of the output token limit of #1741
-  (replace this item when the phase-two branches are combined).
