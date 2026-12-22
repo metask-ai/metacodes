@@ -38884,7 +38884,7 @@ test "L2 rev 37 an untitled session carries the (untitled session) display_label
 
     const rename_fn = fixture.api.sessionControl().renameSession().?;
     const active_renamed = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"\"}"));
-    try std.testing.expectEqualStrings("(untitled session)", active_renamed.get("display_label").?.string);
+    try std.testing.expectStringStartsWith(active_renamed.get("display_label").?.string, "(untitled session) \xc2\xb7 ");
 }
 
 fn expectFormatUnsupportedSession(

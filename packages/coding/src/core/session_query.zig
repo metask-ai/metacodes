@@ -237,7 +237,8 @@ fn buildPreparedItems(
             else
                 try std.fmt.allocPrint(arena, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ dt.month, dt.day, dt.hour, dt.minute });
 
-            const label = try std.fmt.allocPrint(arena, "{s}" ++ DISPLAY_SEPARATOR ++ "{s}", .{ items.items[idx].effective_title, suffix });
+            const base = if (items.items[idx].effective_title.len > 0) items.items[idx].effective_title else untitled_session_label;
+            const label = try std.fmt.allocPrint(arena, "{s}" ++ DISPLAY_SEPARATOR ++ "{s}", .{ base, suffix });
             const norm_label = try normalizeText(arena, label);
             const norm_space = if (items.items[idx].norm_title.len > 0)
                 try std.fmt.allocPrint(arena, "{s} {s}", .{ items.items[idx].norm_title, suffix })
@@ -865,6 +866,22 @@ test "effectiveTitle priority user > auto > guess" {
     const t4 = effectiveTitle("", "", "");
     try std.testing.expectEqualStrings("", t4.text);
     try std.testing.expectEqual(TitleSource.guess, t4.source);
+}
+
+test "untitled sessions that collide get the untitled label before their time suffix" {
+    const a = std.testing.allocator;
+    const entries = [_]transcript.SessionListEntry{
+        .{ .id = "000001a25100000000000301", .path = "a", .title = "", .last_modified_ns = 1, .message_count = 1, .model = "m", .created_at_ms = 1797670567000, .creator_product = "metacodes" },
+        .{ .id = "000001a25100000000000302", .path = "b", .title = "", .last_modified_ns = 2, .message_count = 1, .model = "m", .created_at_ms = 1797674167000, .creator_product = "metacodes" },
+    };
+    const labels = try computeDisplayLabels(a, &entries, false, .{ .now_unix_seconds = 1797818400, .fixed_offset_minutes = 0 });
+    defer freeDisplayLabels(a, labels);
+    try std.testing.expectEqual(@as(usize, 2), labels.len);
+    for (labels) |label| {
+        try std.testing.expect(label.has_time_suffix);
+        try std.testing.expect(std.mem.startsWith(u8, label.display_label, untitled_session_label ++ DISPLAY_SEPARATOR));
+    }
+    try std.testing.expect(!std.mem.eql(u8, labels[0].display_label, labels[1].display_label));
 }
 
 test "resume_resolve_vectors.json full suite" {
