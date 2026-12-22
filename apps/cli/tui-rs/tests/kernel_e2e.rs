@@ -150,7 +150,12 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
         "{main_screen}"
     );
     assert!(
-        main_screen.contains("metacodes --state-dir ") && main_screen.contains(" --resume 'hi'"),
+        main_screen.contains("metacodes --state-dir ")
+            && main_screen.contains(if cfg!(windows) {
+                " --resume \"hi\""
+            } else {
+                " --resume 'hi'"
+            }),
         "{main_screen}"
     );
     let hint_line = main_screen

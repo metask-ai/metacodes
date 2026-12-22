@@ -817,53 +817,130 @@ pub fn settle_variant(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintShell {
+    Posix,
+    Windows,
+}
+
+impl HintShell {
+    pub const HOST: Self = if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Posix
+    };
+}
+
+pub const RESUME_FALLBACK_NOTE: &str =
+    "This title cannot be quoted for every Windows shell; pick the session from the list.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeCommand {
+    pub command: String,
+    pub fallback: bool,
+}
+
+pub fn resume_command(
+    shell: HintShell,
+    target_label: &str,
+    state_dir: Option<&str>,
+    sessions_dir: Option<&str>,
+) -> Option<ResumeCommand> {
+    let mut command = "metacodes".to_string();
+    for (flag, dir) in [("--state-dir", state_dir), ("--sessions-dir", sessions_dir)] {
+        if let Some(dir) = dir {
+            command.push(' ');
+            command.push_str(flag);
+            command.push(' ');
+            command.push_str(&shell_word(shell, dir)?);
+        }
+    }
+    let quoted = if target_label.is_empty() {
+        None
+    } else {
+        quoted_label(shell, target_label)
+    };
+    let fallback = !target_label.is_empty() && quoted.is_none();
+    match quoted {
+        None => command.push_str(" --resume"),
+        Some(label) if target_label.starts_with('-') => {
+            command.push_str(" --resume=");
+            command.push_str(&label);
+        }
+        Some(label) => {
+            command.push_str(" --resume ");
+            command.push_str(&label);
+        }
+    }
+    Some(ResumeCommand { command, fallback })
+}
+
 pub fn resume_hint(
     target_label: &str,
     state_dir: Option<&str>,
     sessions_dir: Option<&str>,
     dim: bool,
 ) -> String {
+    resume_hint_for(HintShell::HOST, target_label, state_dir, sessions_dir, dim)
+}
+
+pub fn resume_hint_for(
+    shell: HintShell,
+    target_label: &str,
+    state_dir: Option<&str>,
+    sessions_dir: Option<&str>,
+    dim: bool,
+) -> String {
+    let Some(resume) = resume_command(shell, target_label, state_dir, sessions_dir) else {
+        return String::new();
+    };
     let (on, off) = if dim {
         ("\x1b[2m", "\x1b[0m")
     } else {
         ("", "")
     };
-    let mut out = format!("\n{on}Resume this session with:{off}\n{on}metacodes");
-    if let Some(dir) = state_dir {
-        out.push_str(" --state-dir ");
-        out.push_str(&shell_word(dir));
+    let mut out = format!(
+        "\n{on}Resume this session with:{off}\n{on}{}{off}\n",
+        resume.command
+    );
+    if resume.fallback {
+        out.push_str(&format!("{on}{RESUME_FALLBACK_NOTE}{off}\n"));
     }
-    if let Some(dir) = sessions_dir {
-        out.push_str(" --sessions-dir ");
-        out.push_str(&shell_word(dir));
-    }
-    if target_label.is_empty() {
-        out.push_str(" --resume");
-    } else if target_label.starts_with('-') {
-        out.push_str(" --resume=");
-        out.push_str(&single_quoted(target_label));
-    } else {
-        out.push_str(" --resume ");
-        out.push_str(&single_quoted(target_label));
-    }
-    out.push_str(off);
-    out.push('\n');
     out
+}
+
+fn quoted_label(shell: HintShell, label: &str) -> Option<String> {
+    match shell {
+        HintShell::Posix => Some(single_quoted(label)),
+        HintShell::Windows => double_quoted(label),
+    }
 }
 
 fn single_quoted(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-fn shell_word(word: &str) -> String {
+fn double_quoted(word: &str) -> Option<String> {
+    let unsafe_char = |c: char| c.is_control() || "\"$`%!^".contains(c);
+    if word.chars().any(unsafe_char) || word.ends_with('\\') {
+        return None;
+    }
+    Some(format!("\"{word}\""))
+}
+
+fn shell_word(shell: HintShell, word: &str) -> Option<String> {
+    let extra: &[u8] = match shell {
+        HintShell::Posix => b"/._-+,:@%=",
+        HintShell::Windows => b"/\\._-+,:@=",
+    };
     let bare = !word.is_empty()
         && word
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"/._-+,:@%=".contains(&c));
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c));
     if bare {
-        return word.to_string();
+        return Some(word.to_string());
     }
-    single_quoted(word)
+    quoted_label(shell, word)
 }
 
 fn dir_label_for_run(cwd: &str, home: Option<&std::path::Path>) -> String {
