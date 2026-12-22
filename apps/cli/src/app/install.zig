@@ -133,7 +133,8 @@ pub fn commandOf(launcher: []const u8) []const u8 {
 }
 
 const unit_name = "metacodes-cli";
-const unit_schema: u32 = 2;
+const unit_schema: u32 = 3;
+const legacy_unit_schema: u32 = 2;
 const sdk_name = "agentcore";
 const install_manifest_rel = state_root.manifest_relative_path;
 /// `state_env.example_file_name`, beside the `.env` it documents.
@@ -611,12 +612,13 @@ fn chooseStateRoot(arena: std.mem.Allocator, options: Options, previous_root: ?[
 }
 
 /// The release manifest of the unit (or install) at `root`.
-fn readUnitManifestMode(arena: std.mem.Allocator, io: std.Io, root: []const u8, require_tui: bool) !UnitManifest {
+fn readUnitManifestMode(arena: std.mem.Allocator, io: std.Io, root: []const u8, require_tui: bool, allow_legacy_schema: bool) !UnitManifest {
     const path = try std.fs.path.join(arena, &.{ root, "manifest.json" });
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4 << 20));
     const manifest = std.json.parseFromSliceLeaky(UnitManifest, arena, bytes, .{ .ignore_unknown_fields = true }) catch
         return error.UnsupportedManifest;
-    if (!std.mem.eql(u8, manifest.name, unit_name) or manifest.schema_version != unit_schema) return error.UnsupportedManifest;
+    const schema_ok = manifest.schema_version == unit_schema or (allow_legacy_schema and manifest.schema_version == legacy_unit_schema);
+    if (!std.mem.eql(u8, manifest.name, unit_name) or !schema_ok) return error.UnsupportedManifest;
     if (manifest.build.tui) |tui| {
         if (!std.mem.eql(u8, tui, "embedded") and !std.mem.eql(u8, tui, "off")) return error.UnsupportedManifest;
     } else if (require_tui) {
@@ -626,11 +628,11 @@ fn readUnitManifestMode(arena: std.mem.Allocator, io: std.Io, root: []const u8, 
 }
 
 pub fn readUnitManifest(arena: std.mem.Allocator, io: std.Io, root: []const u8) !UnitManifest {
-    return readUnitManifestMode(arena, io, root, true);
+    return readUnitManifestMode(arena, io, root, true, false);
 }
 
 pub fn readInstalledUnitManifest(arena: std.mem.Allocator, io: std.Io, root: []const u8) !UnitManifest {
-    return readUnitManifestMode(arena, io, root, false);
+    return readUnitManifestMode(arena, io, root, false, true);
 }
 
 const Replace = struct { replace_version: bool, allow_downgrade: bool, force: bool };
@@ -1204,7 +1206,7 @@ test "install retry after removeDropped failure recovers to new manifest" {
                 try files.append(alloc, .{ .path = e.rel, .sha256 = try alloc.dupe(u8, &std.fmt.bytesToHex(d, .lower)) });
             }
             const m = try std.json.Stringify.valueAlloc(alloc, .{
-                .schema_version = 2,
+                .schema_version = 3,
                 .name = "metacodes-cli",
                 .release = .{ .version = ver, .channel = "stable" },
                 .source = .{ .commit = "0123456789ab", .dirty = false },
@@ -4248,22 +4250,58 @@ test "readUnitManifest requires build.tui while readInstalledUnitManifest accept
 
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = "manifest.json",
-        .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"build\":{\"tui\":null},\"files\":[]}",
+        .data = "{\"schema_version\":3,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"build\":{\"tui\":null},\"files\":[]}",
     });
     try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
     try testing.expect((try readInstalledUnitManifest(a, testing.io, root)).build.tui == null);
 
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = "manifest.json",
-        .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"build\":{\"tui\":\"embedded\"},\"files\":[]}",
+        .data = "{\"schema_version\":3,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"build\":{\"tui\":\"embedded\"},\"files\":[]}",
     });
     const embedded = try readUnitManifest(a, testing.io, root);
     try testing.expectEqualStrings("embedded", embedded.build.tui.?);
 
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = "manifest.json",
-        .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"build\":{\"tui\":\"separate\"},\"files\":[]}",
+        .data = "{\"schema_version\":3,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"build\":{\"tui\":\"separate\"},\"files\":[]}",
     });
     try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
     try testing.expectError(error.UnsupportedManifest, readInstalledUnitManifest(a, testing.io, root));
+}
+
+test "readInstalledUnitManifest accepts schema 2 and 3 while rejecting unknown versions" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "manifest.json",
+        .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.18.2\",\"channel\":\"stable\"},\"build\":{\"tui\":\"embedded\"},\"files\":[]}",
+    });
+    const v2 = try readInstalledUnitManifest(a, testing.io, root);
+    try testing.expectEqual(@as(u32, 2), v2.schema_version);
+    try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "manifest.json",
+        .data = "{\"schema_version\":3,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"build\":{\"tui\":\"embedded\"},\"files\":[]}",
+    });
+    const v3_installed = try readInstalledUnitManifest(a, testing.io, root);
+    try testing.expectEqual(@as(u32, 3), v3_installed.schema_version);
+    const v3_new = try readUnitManifest(a, testing.io, root);
+    try testing.expectEqual(@as(u32, 3), v3_new.schema_version);
+
+    inline for (.{ "1", "4" }) |bad_ver| {
+        try tmp.dir.writeFile(testing.io, .{
+            .sub_path = "manifest.json",
+            .data = "{\"schema_version\":" ++ bad_ver ++ ",\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"build\":{\"tui\":\"embedded\"},\"files\":[]}",
+        });
+        try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
+        try testing.expectError(error.UnsupportedManifest, readInstalledUnitManifest(a, testing.io, root));
+    }
 }

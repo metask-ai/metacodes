@@ -356,14 +356,24 @@ build_from_source() { # <checkout> <unit-dir> <target>
     note "$building; build log: $build_log"
   fi
   build_step "building the Lean kernels" "$1" zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$2"
-  pins=$(cd "$1" && python3 scripts/kernel_pins.py "$2" </dev/null)
+  lean_os=${3#*-}; lean_os=${lean_os%%-*}
+  dev_version=$(python3 -c 'import re, pathlib, sys; m = re.search(r"\.version\s*=\s*\"([^\"]+)\"", pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print(m.group(1))' "$1/build.zig.zon")
+  mkdir -p "$work/lean-dist"
+  build_step "archiving the Lean kernel" "$1" python3 scripts/release_archive.py --kind lean-kernel "$2" "$work/lean-dist" --version "$dev_version" --target-id "$3" --os "$lean_os"
+  lean_archive=""
+  for candidate in "$work"/lean-dist/metacodes-lean-kernel-*-"$3".tar.xz; do
+    [ -f "$candidate" ] && lean_archive=$candidate
+  done
+  [ -n "$lean_archive" ] || die "lean-kernel archive was not created for $3"
+  pins=$(cd "$1" && python3 scripts/kernel_pins.py "$2" --archive "$lean_archive" </dev/null)
+  bin_pin=$(cd "$1" && python3 scripts/kernel_pins.py "$2" </dev/null)
   build_sdk=0
   if [ -z "$sdk" ] && [ "$want_sdk" = 1 ]; then build_sdk=1; fi
   sdk_stage="$work/sdk-stage"
   if [ "$build_sdk" = 1 ]; then
     mkdir -p "$work/sdk-dist"
     # shellcheck disable=SC2086
-    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe --prefix "$sdk_stage" -Dagentcore-archive-dir="$work/sdk-dist" $pins
+    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe --prefix "$sdk_stage" -Dagentcore-archive-dir="$work/sdk-dist" $bin_pin
     for candidate in "$work"/sdk-dist/metask-agentcore-*-"$3".tar.gz; do
       [ -f "$candidate" ] && sdk=$candidate
     done
@@ -623,7 +633,7 @@ main() {
   # Releases before the installer (manifest v1) have no `install` command, and
   # their executable would take the word as a prompt: refuse them here.
   if ! grep -q '"name": *"metacodes-cli"' "$root/manifest.json" ||
-     ! grep -Eq '"schema_version": *2[,}[:space:]]' "$root/manifest.json"; then
+     ! grep -Eq '"schema_version": *(2|3)[,}[:space:]]' "$root/manifest.json"; then
     die "this release unit predates \`metacodes install\` (manifest v1); use a release that ships it, or --dev"
   fi
   sdk_root=""

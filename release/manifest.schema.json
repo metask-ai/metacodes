@@ -7,7 +7,7 @@
   "additionalProperties": false,
   "required": ["schema_version", "vendor", "name", "release", "source", "toolchain", "target", "build", "contract", "components", "compatibility", "files"],
   "properties": {
-    "schema_version": { "const": 2 },
+    "schema_version": { "const": 3 },
     "vendor": { "const": "metask" },
     "name": { "const": "metacodes-cli" },
     "release": {
@@ -89,6 +89,17 @@
           "license": { "type": "string" },
           "license_path": { "type": "string" },
           "provenance_path": { "type": "string" },
+          "delivery": { "enum": ["bundled", "on_demand"] },
+          "archive": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "sha256", "bytes"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "bytes": { "type": "integer", "minimum": 1 }
+            }
+          },
           "compat": {
             "type": "object",
             "additionalProperties": false,

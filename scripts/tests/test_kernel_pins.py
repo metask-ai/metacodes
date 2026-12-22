@@ -46,6 +46,30 @@ class KernelPinsTest(unittest.TestCase):
             self.assertEqual(1, kernel_pins.main(["kernel_pins.py", str(prefix)]))
             self.assertEqual(2, kernel_pins.main(["kernel_pins.py"]))
 
+    def test_prints_archive_pins_alongside_binary_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory)
+            bin_digest = _stage(prefix, "metacodes-lean-kernel", b"lean-kernel")
+            archive = prefix / "metacodes-lean-kernel-0.19.0-aarch64-macos.tar.xz"
+            body = b"archive-bytes"
+            archive.write_bytes(body)
+            arc_digest = hashlib.sha256(body).hexdigest()
+            self.assertEqual(
+                [
+                    f"-Dlean-kernel-sha256={bin_digest}",
+                    f"-Dlean-kernel-archive-name={archive.name}",
+                    f"-Dlean-kernel-archive-sha256={arc_digest}",
+                    f"-Dlean-kernel-archive-bytes={len(body)}",
+                ],
+                kernel_pins.pins(prefix, archive),
+            )
+            with self.assertRaisesRegex(ValueError, "missing"):
+                kernel_pins.pins(prefix, prefix / "missing.tar.xz")
+            empty = prefix / "empty.tar.xz"
+            empty.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "empty"):
+                kernel_pins.pins(prefix, empty)
+
 
 if __name__ == "__main__":
     unittest.main()

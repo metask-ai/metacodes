@@ -168,15 +168,45 @@ fn loadStatus(kind: KernelKind) enum { missing, invalid, configured } {
     };
 }
 
+fn resolvePinFromValues(
+    version: []const u8,
+    binary_sha_opt: ?[]const u8,
+    archive_name_opt: ?[]const u8,
+    archive_sha_opt: ?[]const u8,
+    archive_bytes_opt: ?u64,
+) Error!lean_installer.Pin {
+    const sha_raw = binary_sha_opt orelse return error.ArchivePinMissing;
+    if (!lean_installer.isLowerHex64(sha_raw)) return error.InvalidArchivePin;
+    const archive_name = archive_name_opt orelse return error.ArchivePinMissing;
+    const archive_sha_raw = archive_sha_opt orelse return error.ArchivePinMissing;
+    const archive_bytes = archive_bytes_opt orelse return error.ArchivePinMissing;
+    if (!lean_installer.isLowerHex64(archive_sha_raw) or archive_bytes == 0) return error.InvalidArchivePin;
+    const pin = lean_installer.Pin{
+        .version = version,
+        .binary_sha256 = sha_raw[0..64].*,
+        .archive = .{
+            .name = archive_name,
+            .sha256 = archive_sha_raw[0..64].*,
+            .bytes = archive_bytes,
+        },
+    };
+    _ = try lean_installer.validatePin(pin);
+    return pin;
+}
+
 fn resolvePin(opts: EnsureOptions) Error!lean_installer.Pin {
     if (opts.pin_override) |pin| {
         if (pin.archive == null and pin.alt_archive == null) return error.ArchivePinMissing;
         _ = try lean_installer.validatePin(pin);
         return pin;
     }
-    const sha_raw = opts.binary_sha256_override orelse build_options.lean_kernel_expected_sha256 orelse return error.ArchivePinMissing;
-    if (!lean_installer.isLowerHex64(sha_raw)) return error.InvalidArchivePin;
-    return error.ArchivePinMissing;
+    return resolvePinFromValues(
+        opts.version_override orelse base_version.semver,
+        opts.binary_sha256_override orelse build_options.lean_kernel_expected_sha256,
+        build_options.lean_kernel_archive_name,
+        build_options.lean_kernel_archive_sha256,
+        build_options.lean_kernel_archive_bytes,
+    );
 }
 
 fn checkPolicyAndPin(arena: std.mem.Allocator, opts: EnsureOptions) Error!lean_installer.Pin {
@@ -920,4 +950,31 @@ test "isRefusalError matches Lean refusal errors and excludes OOM and unrelated 
     try testing.expect(isRefusalError(error.DigestMismatch));
     try testing.expect(!isRefusalError(error.OutOfMemory));
     try testing.expect(!isRefusalError(error.JournalBusy));
+}
+
+test "resolvePinFromValues reads injected build archive pin and rejects partial or invalid pins" {
+    const bin_sha = "a" ** 64;
+    const arc_sha = "b" ** 64;
+    const pin = try resolvePinFromValues(
+        "0.19.0",
+        bin_sha,
+        "metacodes-lean-kernel-0.19.0-aarch64-macos.tar.xz",
+        arc_sha,
+        1309828,
+    );
+    try testing.expectEqualStrings("0.19.0", pin.version);
+    try testing.expectEqualStrings(bin_sha, &pin.binary_sha256);
+    try testing.expect(pin.archive != null);
+    try testing.expectEqualStrings("metacodes-lean-kernel-0.19.0-aarch64-macos.tar.xz", pin.archive.?.name);
+    try testing.expectEqualStrings(arc_sha, &pin.archive.?.sha256);
+    try testing.expectEqual(@as(u64, 1309828), pin.archive.?.bytes);
+
+    try testing.expectError(error.ArchivePinMissing, resolvePinFromValues("0.19.0", null, "a.tar.xz", arc_sha, 10));
+    try testing.expectError(error.ArchivePinMissing, resolvePinFromValues("0.19.0", bin_sha, null, arc_sha, 10));
+    try testing.expectError(error.ArchivePinMissing, resolvePinFromValues("0.19.0", bin_sha, "a.tar.xz", null, 10));
+    try testing.expectError(error.ArchivePinMissing, resolvePinFromValues("0.19.0", bin_sha, "a.tar.xz", arc_sha, null));
+    try testing.expectError(error.InvalidArchivePin, resolvePinFromValues("0.19.0", "bad", "a.tar.xz", arc_sha, 10));
+    try testing.expectError(error.InvalidArchivePin, resolvePinFromValues("0.19.0", bin_sha, "../evil.tar.xz", arc_sha, 10));
+    try testing.expectError(error.InvalidArchivePin, resolvePinFromValues("0.19.0", bin_sha, "a.tar.xz", "bad", 10));
+    try testing.expectError(error.InvalidArchivePin, resolvePinFromValues("0.19.0", bin_sha, "a.tar.xz", arc_sha, 0));
 }

@@ -35,34 +35,19 @@ ALLOWED_ENTRIES = frozenset(("bin", "bin/metacodes", "bin/metacodes.exe", "bin/m
 RIPGREP_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/ripgrep-LICENSE-MIT", "bin/rg", "bin/rg.exe"))
 TUI_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/metacodes-tui-NOTICES.md"))
 BUSYBOX_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/busybox-LICENSE", "bin/busybox", "bin/busybox.exe"))
-# release:stage adds the unit's own licence, TinyKG's, the notices, the docs,
-# the TinyKG daemon, both Lean kernels with their sidecars and the licences of
-# the Lean runtime they link, and, after release:manifest, manifest.json
-# (release/LAYOUT.md, manifest v2).
 RELEASE_ENTRIES = frozenset((
     "share/licenses/metacodes-LICENSE",
     "share/licenses/tinykg-LICENSE",
     "share/licenses/THIRD_PARTY_NOTICES.md",
-    "share/licenses/lean4-LICENSE",
-    "share/licenses/gmp-COPYING.LESSERv3",
-    "share/licenses/gmp-COPYINGv3",
-    "share/licenses/gmp-COPYINGv2",
-    "share/licenses/libuv-LICENSE",
-    "share/licenses/libuv-LICENSE-extra",
     "share/doc",
     "share/doc/README.md",
     "vendor/tinykg/tinykgd.provenance.json",
-    "libexec",
-    "libexec/metacodes",
 ))
-# Executables whose name gains `.exe` on Windows: (posix path, release only).
 SUFFIXED = (
     ("vendor/tinykg/tinykgd", True),
-    ("libexec/metacodes/metacodes-lean-kernel", True),
 )
-KERNEL_SIDECARS = {
-    "libexec/metacodes/metacodes-lean-kernel": (".provenance.json", ".build-receipt.json"),
-}
+KERNEL_SIDECARS: dict[str, tuple[str, ...]] = {}
+ON_DEMAND_KERNEL_STATES = frozenset(("not_installed", "disabled_by_config", "downloading"))
 RELEASE_CHANGELOG_PREFIX = "share/doc/CHANGELOG-"
 CLI_EXECUTABLES = ("bin/metacodes",)
 SANDBOX_HELPER = "bin/metacodes-fs-helper"
@@ -646,11 +631,17 @@ def evaluate_kernels(by_name: dict, prefix: Path, release: bool = False) -> list
             continue
         resolved = kernel.get("resolved_path")
         expected = kernel.get("expected_sha256")
+        state = kernel.get("state")
         if resolved is None:
+            if state in ON_DEMAND_KERNEL_STATES:
+                continue
+            if state in ("corrupt", "digest_mismatch", "env_override"):
+                findings.append(f"doctor: {name} state is {state!r}")
+                continue
             if expected is not None:
                 findings.append(f"doctor: {name} is pinned ({expected}) but not shipped under {kernel_dir}")
             elif release:
-                findings.append(f"doctor: a release prefix ships {name} under {kernel_dir}, but doctor did not resolve it")
+                findings.append(f"doctor: {name} did not report an on-demand state or resolved path")
             continue
         if kernel.get("source") != "adjacent":
             findings.append(f"doctor: {name} source is {kernel.get('source')!r}, expected 'adjacent'")

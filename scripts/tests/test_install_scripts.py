@@ -195,6 +195,20 @@ class InstallShTest(unittest.TestCase):
         os.close(leader)
         return completed.returncode, b"".join(chunks).decode("utf-8", errors="replace"), argv
 
+    def test_accepts_manifest_schema_2_and_3_and_rejects_unknown_versions(self):
+        for schema, ok in ((2, True), (3, True), (1, False), (4, False)):
+            with self.subTest(schema=schema):
+                unit = self.unit("0.19.0", guards=True, sources=True, shared_state=True, drops_sdk=True)
+                manifest = unit / "manifest.json"
+                manifest.write_text(manifest.read_text(encoding="utf-8").replace('"schema_version": 2', f'"schema_version": {schema}'), encoding="utf-8")
+                prefix = self.prefix(None)
+                code, err, _ = self.install(unit, prefix, "--no-link")
+                if ok:
+                    self.assertEqual(code, 0, err)
+                else:
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("predates", err)
+
     def test_uninstall_protects_previous_state_after_switch_to_shared_state(self):
         prefix = self.prefix("0.6.0")
         shared = self.tmp / "home" / ".metacodes"
@@ -698,9 +712,24 @@ class InstallShTest(unittest.TestCase):
         for rel in ("build.zig", "release/manifest_contract.zig"):
             (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
             (checkout / rel).write_text("// fixture\n", encoding="utf-8")
+        (checkout / "build.zig.zon").write_text('.{ .version = "0.9.0-dev" }\n', encoding="utf-8")
         (checkout / "scripts").mkdir()
         (checkout / "scripts" / "kernel_pins.py").write_text(
-            'print("-Dlean-kernel-sha256=lean-pin")\n', encoding="utf-8"
+            'import sys\n'
+            'if "--archive" in sys.argv:\n'
+            '    print("-Dlean-kernel-sha256=lean-pin -Dlean-kernel-archive-name=lean.tar.xz -Dlean-kernel-archive-sha256=arc-pin -Dlean-kernel-archive-bytes=12")\n'
+            'else:\n'
+            '    print("-Dlean-kernel-sha256=lean-pin")\n',
+            encoding="utf-8",
+        )
+        (checkout / "scripts" / "release_archive.py").write_text(
+            'import pathlib, sys\n'
+            'out = pathlib.Path(sys.argv[sys.argv.index("lean-kernel") + 2])\n'
+            'version = sys.argv[sys.argv.index("--version") + 1]\n'
+            'target = sys.argv[sys.argv.index("--target-id") + 1]\n'
+            'out.mkdir(parents=True, exist_ok=True)\n'
+            '(out / f"metacodes-lean-kernel-{version}-{target}.tar.xz").write_bytes(b"lean-archive")\n',
+            encoding="utf-8",
         )
         if tui:
             release_build = checkout / "apps" / "cli" / "tui-rs" / "scripts" / "release-build.sh"
@@ -842,7 +871,7 @@ class InstallShTest(unittest.TestCase):
                 self.assertIn(f"build log: {log}", err)
                 self.assertNotIn("output line", err)
                 self.assertNotIn("diagnostic", err)
-                self.assertLessEqual(len(err.splitlines()), 5, err)
+                self.assertLessEqual(len(err.splitlines()), 6, err)
                 written = log.read_text(encoding="utf-8").splitlines()
                 self.assertIn("kernels:stage output line 100", written)
                 self.assertIn("release:verify diagnostic", written)

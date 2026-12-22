@@ -35,29 +35,26 @@ DEFAULT_FILES = (
 RELEASE_FILES = (
     "bin/metacodes", "bin/metacodes-fs-helper", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT", "share/licenses/metacodes-LICENSE",
     "share/licenses/tinykg-LICENSE", "share/licenses/THIRD_PARTY_NOTICES.md", "share/doc/README.md",
-    "share/licenses/lean4-LICENSE", "share/licenses/gmp-COPYING.LESSERv3", "share/licenses/gmp-COPYINGv3",
-    "share/licenses/gmp-COPYINGv2", "share/licenses/libuv-LICENSE", "share/licenses/libuv-LICENSE-extra",
     "share/doc/CHANGELOG-0.2.0-dev.md", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.provenance.json",
     "vendor/tinykg/tinykgd", "vendor/tinykg/tinykgd.provenance.json",
-    "libexec/metacodes/metacodes-lean-kernel", "libexec/metacodes/metacodes-lean-kernel.provenance.json",
-    "libexec/metacodes/metacodes-lean-kernel.build-receipt.json",
 )
 
 
 def release_report(root, **overrides):
-    """The doctor report of a healthy v2 release prefix; `overrides` maps a
-    check name to the fields that differ."""
     shipped = {
         "ripgrep": "bin/rg",
         "tinykg": "vendor/tinykg/tinykg",
         "tinykgd": "vendor/tinykg/tinykgd",
-        "formal_kernel": "libexec/metacodes/metacodes-lean-kernel",
-        "project_kernel": "libexec/metacodes/metacodes-lean-kernel",
     }
     checks = []
     for name, path in shipped.items():
         check = {"name": name, "resolved_path": str(root / path), "sha256": "ab" * 32, "expected_sha256": "ab" * 32,
                  "match": True, "source": "adjacent", "provenance": None if name == "ripgrep" else True}
+        check.update(overrides.get(name, {}))
+        checks.append(check)
+    for name in ("formal_kernel", "project_kernel"):
+        check = {"name": name, "resolved_path": None, "sha256": None, "expected_sha256": "ab" * 32,
+                 "match": None, "source": None, "provenance": None, "state": "not_installed"}
         check.update(overrides.get(name, {}))
         checks.append(check)
     return {"checks": checks}
@@ -289,21 +286,24 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertTrue(any("expected true" in finding for finding in findings))
         self.assertEqual(evaluate_doctor({"nope": 1}, root), ["doctor: report has no checks array"])
 
-    def test_release_prefix_carries_licences_docs_kernels_daemon_and_manifest(self):
+    def test_release_prefix_carries_licences_docs_daemon_and_manifest_without_bundled_lean(self):
         root = self._make(RELEASE_FILES)
         (root / "bin/metacodes").write_bytes(macho_image((0x0F, 0x01, 0x3C)))
         self.assertEqual(check(root, release=True), [])
         self.assertIn("unexpected: share/licenses/metacodes-LICENSE", check(root))
-        self.assertIn("unexpected: libexec/metacodes/metacodes-lean-kernel", check(root))
         (root / "manifest.json").write_text(json.dumps({"build": {"strip": True, "tui": "off"}}), encoding="utf-8")
         self.assertEqual(check(root, release=True), [])
+        (root / "libexec/metacodes").mkdir(parents=True)
+        (root / "libexec/metacodes/metacodes-lean-kernel").write_bytes(b"lean")
+        self.assertIn("unexpected: libexec/metacodes/metacodes-lean-kernel", check(root, release=True))
+        (root / "libexec/metacodes/metacodes-lean-kernel").unlink()
+        (root / "libexec/metacodes").rmdir()
+        (root / "libexec").rmdir()
         (root / "share/doc/CHANGELOG-0.2.0-dev.md").unlink()
         self.assertIn("missing: share/doc/CHANGELOG-<version>.md", check(root, release=True))
         (root / "vendor/tinykg/tinykgd").unlink()
-        (root / "libexec/metacodes/metacodes-lean-kernel.build-receipt.json").unlink()
         findings = check(root, release=True)
         self.assertIn("missing: vendor/tinykg/tinykgd", findings)
-        self.assertIn("missing: libexec/metacodes/metacodes-lean-kernel.build-receipt.json", findings)
 
     def test_tui_layout_and_notices_are_checked_bidirectionally(self):
         root = self._make(RELEASE_FILES)
@@ -511,7 +511,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
             (root / "bin/metacodes.exe").write_bytes(b"MZshort")
             self.assertEqual(check_hidden_symbols(root), ["unreadable or malformed executable for symbol check: bin/metacodes.exe"])
 
-    def test_windows_release_prefix_names_exe_kernels_and_their_sidecars(self):
+    def test_windows_release_prefix_names_exe_assets_without_bundled_lean(self):
         renames = {
             "bin/metacodes": "bin/metacodes.exe", "bin/rg": "bin/rg.exe", "vendor/tinykg/tinykg": "vendor/tinykg/tinykg.exe",
             "vendor/tinykg/tinykgd": "vendor/tinykg/tinykgd.exe",
@@ -520,10 +520,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         for name in RELEASE_FILES:
             if name == "bin/metacodes-fs-helper":
                 continue
-            name = renames.get(name, name)
-            for stem in ("metacodes-lean-kernel",):
-                name = name.replace(f"libexec/metacodes/{stem}", f"libexec/metacodes/{stem}.exe")
-            files.append(name)
+            files.append(renames.get(name, name))
         root = self._make(files + ["bin/busybox.exe", "share/licenses/busybox-LICENSE"])
         (root / "bin/metacodes.exe").write_bytes(pe_image())
         self.assertEqual(check(root, release=True), [])
@@ -537,17 +534,17 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         entry.update(kernel)
         return {"checks": base + [{"name": "formal_kernel", "resolved_path": None, "expected_sha256": None, "provenance": None}, entry, KERNELS_ABSENT[2]]}
 
-    def test_an_unpinned_absent_kernel_is_fine_in_development_only(self):
+    def test_on_demand_absent_kernel_is_valid_while_corrupt_or_mismatched_fails(self):
         root = self._make(DEFAULT_FILES)
         self.assertEqual(evaluate_doctor(self._kernel_report(root), root), [])
+        self.assertEqual(evaluate_doctor(release_report(root), root, release=True), [])
         findings = evaluate_doctor(self._kernel_report(root, expected_sha256="ab" * 32), root)
         self.assertEqual(len(findings), 1)
         self.assertIn("project_kernel is pinned", findings[0])
         self.assertIn("not shipped", findings[0])
-        # A release prefix ships both kernels and the daemon: absent is a finding.
-        findings = evaluate_doctor(release_report(root, project_kernel={"resolved_path": None, "expected_sha256": None}, tinykgd={"resolved_path": None, "expected_sha256": None}), root, release=True)
+        findings = evaluate_doctor(release_report(root, project_kernel={"state": "corrupt"}, tinykgd={"resolved_path": None, "expected_sha256": None}), root, release=True)
         self.assertEqual(len(findings), 2)
-        self.assertTrue(any("ships project_kernel" in finding for finding in findings))
+        self.assertTrue(any("project_kernel state is 'corrupt'" in finding for finding in findings))
         self.assertTrue(any("ships tinykgd" in finding for finding in findings))
         findings = evaluate_doctor(release_report(root, tinykgd={"expected_sha256": None, "match": None}), root, release=True)
         self.assertTrue(any("does not pin the tinykgd it ships" in finding for finding in findings))
