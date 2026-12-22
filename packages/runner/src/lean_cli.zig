@@ -388,7 +388,8 @@ fn runInstall(
         })
     else blk: {
         if (pin.archive == null and pin.alt_archive == null) {
-            stderr.print("error: {s}\n", .{lean_installer.errorHint(error.ArchivePinMissing)}) catch {};
+            stderr.writeAll("error: ") catch {};
+            writeFailureHint(allocator, cfg, error.ArchivePinMissing, stderr);
             return 1;
         }
         break :blk lean_installer.ensureInstalled(allocator, io, .{
@@ -404,7 +405,8 @@ fn runInstall(
             .location_failure = &failure,
         });
     }) catch |err| {
-        stderr.print("error: lean install failed ({s}): {s}\n", .{ @errorName(err), lean_installer.errorHint(err) }) catch {};
+        stderr.print("error: lean install failed ({s}): ", .{@errorName(err)}) catch {};
+        writeFailureHint(allocator, cfg, err, stderr);
         if (err == error.NoWritableLocation) writeLocationFailure(allocator, cfg, failure, stderr);
         return 1;
     };
@@ -414,6 +416,22 @@ fn runInstall(
     writePrintable(stdout, outcome.path) catch return 1;
     stdout.print("\nsource: {s}\n", .{if (from_path != null) "local" else if (outcome.used_fallback_source) "fallback" else "primary"}) catch return 1;
     return 0;
+}
+
+fn writeFailureHint(allocator: std.mem.Allocator, cfg: Config, err: lean_installer.Error, stderr: *std.Io.Writer) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const dev_command: ?[]const u8 = if (lean_installer.isArchiveUnavailable(err) and lean_installer.isDevelopmentVersion(cfg.version))
+        if (cfg.prefix_dir) |prefix| lean_installer.devInstallCommand(arena_state.allocator(), prefix) else null
+    else
+        null;
+    if (dev_command) |command| {
+        stderr.writeAll(lean_installer.dev_archive_missing_hint) catch return;
+        writePrintable(stderr, command) catch return;
+    } else {
+        stderr.writeAll(lean_installer.errorHint(err)) catch return;
+    }
+    stderr.writeAll("\n") catch return;
 }
 
 fn writeLocationFailure(allocator: std.mem.Allocator, cfg: Config, failure: lean_installer.LocationFailure, stderr: *std.Io.Writer) void {
@@ -829,4 +847,34 @@ test "lean status --json reports whether any project has active rules that need 
         const expected = if (active) "\"active_rules\":true" else "\"active_rules\":false";
         try testing.expect(std.mem.indexOf(u8, out.written(), expected) != null);
     }
+}
+
+test "lean install in a development build without a published Lean archive prints the lean install --from command for its checkout" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const checkout = try std.fs.path.join(arena, &.{ root, "checkout" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ prefix, "etc", "metacodes" }));
+    const record = try std.json.Stringify.valueAlloc(arena, .{ .schema_version = "1", .version = "0.18.3-dev+0123456789ab", .state_root = "state", .update_source = .{ .kind = "checkout", .path = checkout } }, .{});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ prefix, "etc", "metacodes", "install.json" }), .data = record });
+    const cfg: Config = .{
+        .prefix_dir = prefix,
+        .state_root = try std.fs.path.join(arena, &.{ root, "state" }),
+        .version = "0.18.3-dev+0123456789ab",
+        .binary_sha256 = "a" ** 64,
+        .use_env_overrides = false,
+    };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err_out.deinit();
+    try testing.expectEqual(@as(u8, 1), runWithWriters(testing.allocator, testing.io, &.{"install"}, cfg, &out.writer, &err_out.writer));
+    const from = try std.fs.path.join(arena, &.{ checkout, "zig-out", "dev-unit-lean" });
+    try testing.expect(std.mem.indexOf(u8, err_out.written(), "this development build's Lean archive is not published") != null);
+    try testing.expect(std.mem.indexOf(u8, err_out.written(), from) != null);
 }

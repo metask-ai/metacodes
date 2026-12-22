@@ -694,6 +694,9 @@ main() {
   fi
 
   "$root/bin/metacodes" "$@" </dev/null
+  if [ "$dev" = 1 ] && [ ! -e "$prefix/libexec/metacodes/metacodes-lean-kernel" ]; then
+    note "the Lean kernel is not installed; to add it, run: $prefix/bin/metacodes lean install --from $unit-lean"
+  fi
 
   # An existing default state (from a development build or an older install)
   # is never merged in silently; say how to reuse it.

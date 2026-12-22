@@ -904,6 +904,8 @@ class InstallShTest(unittest.TestCase):
         archive = recorded["kernel_pins-archive"][recorded["kernel_pins-archive"].index("--archive") + 1]
         self.assertTrue(Path(archive).name.startswith("metacodes-lean-kernel-0.9.0-dev+0123456789ab-"))
         self.assertIn("-Dlean-kernel-archive-name=lean.tar.xz", verify)
+        prefix = argv[argv.index("--prefix") + 1]
+        self.assertIn(f"install.sh: the Lean kernel is not installed; to add it, run: {prefix}/bin/metacodes lean install --from {lean_prefix}", err)
 
     def test_a_failed_dev_build_prints_the_last_40_lines_of_its_log_and_keeps_the_exit_code(self):
         for shell in posix_shells():

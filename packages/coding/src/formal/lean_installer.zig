@@ -1172,6 +1172,36 @@ fn readSmallFilePfs(arena: std.mem.Allocator, path: []const u8, max_bytes: usize
     return out.items;
 }
 
+pub const dev_archive_missing_hint = "this development build's Lean archive is not published; run: ";
+
+pub fn isDevelopmentVersion(version: []const u8) bool {
+    return std.mem.indexOfScalar(u8, version, '-') != null;
+}
+
+pub fn isArchiveUnavailable(err: anyerror) bool {
+    return err == error.HttpStatus or err == error.MissingOnMirror or err == error.ArchivePinMissing;
+}
+
+const InstallRecordSource = struct {
+    update_source: ?struct {
+        kind: []const u8 = "",
+        path: ?[]const u8 = null,
+    } = null,
+};
+
+pub fn devInstallCommand(arena: std.mem.Allocator, prefix_dir: []const u8) ?[]const u8 {
+    const record_path = std.fs.path.join(arena, &.{ prefix_dir, "etc", "metacodes", "install.json" }) catch return null;
+    const bytes = readSmallFilePfs(arena, record_path, 64 << 10) orelse return null;
+    const record = std.json.parseFromSliceLeaky(InstallRecordSource, arena, bytes, .{ .ignore_unknown_fields = true }) catch return null;
+    const source = record.update_source orelse return null;
+    if (!std.mem.eql(u8, source.kind, "checkout")) return null;
+    const checkout = source.path orelse return null;
+    if (checkout.len == 0) return null;
+    const exe = std.fs.path.join(arena, &.{ prefix_dir, "bin", if (is_windows) "metacodes.exe" else "metacodes" }) catch return null;
+    const from = std.fs.path.join(arena, &.{ checkout, "zig-out", "dev-unit-lean" }) catch return null;
+    return std.fmt.allocPrint(arena, "{s} lean install --from {s}", .{ exe, from }) catch null;
+}
+
 pub fn probeFallback(arena: std.mem.Allocator, state_root: []const u8) FallbackProbe {
     if (state_root.len == 0) return .absent;
     const root_dir = fallbackRoot(arena, state_root) catch return .absent;

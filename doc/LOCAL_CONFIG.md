@@ -286,6 +286,12 @@ written, `lean install` names both directories and why. An installed kernel in
 either place is used before `auto_download` is looked at: the switch only
 decides whether a missing kernel may be downloaded.
 
+A development install (`scripts/install.sh --dev`) carries no Lean kernel, and
+the archive its pin names is not published. The script ends with the command
+that installs the kernel it built (`<prefix>/bin/metacodes lean install --from
+<checkout>/zig-out/dev-unit-lean`), and when such a build cannot download its
+archive, the error names the same command.
+
 An installed kernel that no longer matches this build's pin (left by an
 upgrade, replaced by hand, or damaged; `lean status` and `doctor` report
 `corrupt` or `digest_mismatch`) is reinstalled the next time Lean is needed,

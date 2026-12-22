@@ -80,6 +80,25 @@ pub fn isRefusalError(err: anyerror) bool {
 }
 
 pub fn formatFailure(buf: []u8, err: Error) []const u8 {
+    var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return formatFailureIn(buf, err, base_version.semver, detectPrefixDir(&prefix_buf));
+}
+
+pub fn formatFailureIn(buf: []u8, err: Error, version: []const u8, prefix_dir: ?[]const u8) []const u8 {
+    if (lean_installer.isArchiveUnavailable(err) and lean_installer.isDevelopmentVersion(version)) {
+        if (prefix_dir) |prefix| {
+            var scratch: [16 * 1024]u8 = undefined;
+            var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+            if (lean_installer.devInstallCommand(fixed.allocator(), prefix)) |command| {
+                if (std.fmt.bufPrint(buf, "{s}{s}", .{ lean_installer.dev_archive_missing_hint, command })) |message| {
+                    for (message) |*byte| if (byte.* < 0x20 or byte.* == 0x7f) {
+                        byte.* = '?';
+                    };
+                    return message;
+                } else |_| {}
+            }
+        }
+    }
     return switch (err) {
         error.AutoDownloadDisabled => std.fmt.bufPrint(
             buf,
@@ -1266,4 +1285,33 @@ test "a Lean kernel already installed in the state fallback is used with auto_do
         .inject_fallback_path = false,
         .load_override = .missing,
     }));
+}
+
+test "a development build whose Lean archive is not published names the lean install --from command for its checkout" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const checkout = try std.fs.path.join(arena, &.{ root, "checkout" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ prefix, "etc", "metacodes" }));
+    const record = try std.json.Stringify.valueAlloc(arena, .{ .schema_version = "1", .version = "0.18.3-dev+0123456789ab", .state_root = "state", .update_source = .{ .kind = "checkout", .path = checkout } }, .{});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ prefix, "etc", "metacodes", "install.json" }), .data = record });
+    const command = try std.fmt.allocPrint(arena, "{s} lean install --from {s}", .{
+        try std.fs.path.join(arena, &.{ prefix, "bin", if (@import("builtin").os.tag == .windows) "metacodes.exe" else "metacodes" }),
+        try std.fs.path.join(arena, &.{ checkout, "zig-out", "dev-unit-lean" }),
+    });
+
+    var buf: [1024]u8 = undefined;
+    for ([_]Error{ error.HttpStatus, error.MissingOnMirror, error.ArchivePinMissing }) |err| {
+        const message = formatFailureIn(&buf, err, "0.18.3-dev+0123456789ab", prefix);
+        try testing.expect(std.mem.indexOf(u8, message, "this development build's Lean archive is not published") != null);
+        try testing.expect(std.mem.indexOf(u8, message, command) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, formatFailureIn(&buf, error.HttpStatus, "0.18.3", prefix), "development") == null);
+    try testing.expect(std.mem.indexOf(u8, formatFailureIn(&buf, error.Timeout, "0.18.3-dev+0123456789ab", prefix), "development") == null);
+    try testing.expect(std.mem.indexOf(u8, formatFailureIn(&buf, error.HttpStatus, "0.18.3-dev+0123456789ab", root), "development") == null);
 }
