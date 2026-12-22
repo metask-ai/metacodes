@@ -138,6 +138,12 @@ reads `~/.metacodes/projects`, sessions written after migration are not visible
 there and continuing the same session ID on an older binary can diverge from the
 newer copy in `~/.metask/sessions`.
 
+The copy leaves `<state root>/projects/` (`~/.metacodes/projects` for a
+standard install) as it was, and metacodes never cleans that directory up.
+Keep it, even though it doubles the space the sessions take: 0.18.2 and
+earlier read saved sessions only from there, so it is what you resume from if
+you go back to an older release. Removing it by hand is not recommended.
+
 `metacodes doctor` shows the state root and the file. `metacodes install` and
 `metacodes update` write a template, `.env.example`, beside it, with one line
 for every built-in provider; they rewrite the template on every install and
@@ -275,6 +281,43 @@ absent Lean kernel (`not_installed`, `disabled_by_config`, or `downloading`) is
 not a failure and `metacodes doctor --strict` exits `0`. A missing, corrupt, or
 mismatched `METACODES_LEAN_KERNEL_PATH`/`SHA256` override, a corrupt binary or
 sidecar, or a digest mismatch still fails and exits `1`.
+
+### Lean download mirror
+
+`metacodes lean install` and the automatic download fetch the Lean archive
+this release pins from `https://downloads.metask-ai.com/metacodes/v<version>/<archive>`
+first and, when that fails, from the GitHub release,
+`https://github.com/metask-ai/metacodes/releases/download/<version>/<archive>`.
+Two environment variables replace those bases, for example with a mirror on an
+internal network:
+
+- `METACODES_LEAN_KERNEL_BASE` replaces the first base; the archive is fetched
+  from `<base>/v<version>/<archive>`.
+- `METACODES_LEAN_KERNEL_FALLBACK_BASE` replaces the second; the archive is
+  fetched from `<base>/<version>/<archive>`.
+
+Each must be an `https://` URL, or an `http://` URL whose host is a loopback
+address (`127.0.0.1` or another `127.x.x.x`, `localhost`, `::1`). A plain
+`http://` URL to any other host, a user name or password in the URL, a query
+or a fragment is refused with an error that names the rule, and nothing is
+downloaded. A trailing `/` is ignored, and an empty variable counts as unset.
+
+To serve the archive from your own mirror, copy the release's Lean archive (the
+file of that name on the release page) to the same relative path under your
+base, then set the variable in the environment metacodes starts in:
+
+```sh
+export METACODES_LEAN_KERNEL_BASE=https://mirror.example.internal/metacodes
+```
+
+With that setting the archive is fetched from
+`https://mirror.example.internal/metacodes/v<version>/<archive>`. The mirror
+has to answer with the file itself, not a redirect (only a loopback
+`METACODES_LEAN_KERNEL_FALLBACK_BASE` may redirect, and only within its own
+address). Whatever the source, the
+archive must match the SHA-256 digest compiled into the release, so a mirror
+cannot change what is installed. Without network access at all, use
+`metacodes lean install --from <archive or directory>` instead.
 
 ## Writing the file
 
