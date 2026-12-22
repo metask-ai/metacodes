@@ -836,8 +836,9 @@ test "lean status --json reports whether any project has active rules that need 
     };
     for ([_]bool{ false, true }) |active| {
         if (active) {
-            try tmp.dir.createDirPath(testing.io, "sessions/0123/project-rules");
-            try tmp.dir.writeFile(testing.io, .{ .sub_path = "sessions/0123/project-rules/active.json", .data = "{}" });
+            const rules = try @import("metacodes-base").util.project_rules_layout.underRoot(arena, cfg.sessions_root.?, "0123456789abcdef");
+            try std.Io.Dir.cwd().createDirPath(testing.io, rules);
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ rules, "active.json" }), .data = "{}" });
         }
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();

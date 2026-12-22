@@ -5,6 +5,7 @@ const install = @import("install.zig");
 const update = @import("update.zig");
 const state_root = @import("metacodes-base").util.state_root;
 const product_executable = @import("metacodes-base").util.product_executable;
+const rules_layout = @import("metacodes-base").util.project_rules_layout;
 
 const is_windows = builtin.os.tag == .windows;
 const process_scan = platform.process_scan;
@@ -261,7 +262,6 @@ fn ownedPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, inside_s
 }
 
 const lean_kernel_name = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
-const project_rules_dir = "project-rules";
 
 fn appendLeanPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, files: *std.ArrayList([]const u8), trees: *std.ArrayList([]const u8)) !void {
     for ([_][]const u8{ lean_kernel_name, lean_kernel_name ++ ".provenance.json", lean_kernel_name ++ ".build-receipt.json", "install.lock" }) |name| {
@@ -290,11 +290,37 @@ fn appendLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, rel
 }
 
 fn appendStateRoot(arena: std.mem.Allocator, io: std.Io, root: []const u8, files: *std.ArrayList([]const u8), trees: *std.ArrayList([]const u8), log: update.Log) !void {
-    const rules = try std.fs.path.join(arena, &.{ root, project_rules_dir });
-    std.Io.Dir.cwd().access(io, rules, .{}) catch {
+    const projects = try std.fs.path.join(arena, &.{ root, rules_layout.projects_dir });
+    var kept: std.ArrayList([]const u8) = .empty;
+    var removable: std.ArrayList([]const u8) = .empty;
+    var removable_dirs: std.ArrayList([]const u8) = .empty;
+    if (std.Io.Dir.cwd().openDir(io, projects, .{ .iterate = true })) |opened| {
+        var projects_dir = opened;
+        defer projects_dir.close(io);
+        var it = projects_dir.iterate();
+        while (try it.next(io)) |entry| {
+            const project = try std.fs.path.join(arena, &.{ projects, entry.name });
+            const rules = try std.fs.path.join(arena, &.{ project, rules_layout.rules_dir });
+            const has_rules = entry.kind == .directory and if (std.Io.Dir.cwd().access(io, rules, .{})) |_| true else |_| false;
+            if (!has_rules) {
+                try (if (entry.kind == .directory) &removable_dirs else &removable).append(arena, project);
+                continue;
+            }
+            try kept.append(arena, rules);
+            var project_dir = try std.Io.Dir.cwd().openDir(io, project, .{ .iterate = true });
+            defer project_dir.close(io);
+            var inner = project_dir.iterate();
+            while (try inner.next(io)) |item| {
+                if (sameName(item.name, rules_layout.rules_dir)) continue;
+                const path = try std.fs.path.join(arena, &.{ project, item.name });
+                try (if (item.kind == .directory) &removable_dirs else &removable).append(arena, path);
+            }
+        }
+    } else |_| {}
+    if (kept.items.len == 0) {
         try trees.append(arena, root);
         return;
-    };
+    }
     var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch {
         try trees.append(arena, root);
         return;
@@ -302,11 +328,13 @@ fn appendStateRoot(arena: std.mem.Allocator, io: std.Io, root: []const u8, files
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (sameName(entry.name, project_rules_dir)) continue;
+        if (sameName(entry.name, rules_layout.projects_dir)) continue;
         const path = try std.fs.path.join(arena, &.{ root, entry.name });
         try (if (entry.kind == .directory) trees else files).append(arena, path);
     }
-    log.note("kept {s}: your project rules and their evidence", .{rules});
+    try files.appendSlice(arena, removable.items);
+    try trees.appendSlice(arena, removable_dirs.items);
+    for (kept.items) |rules| log.note("kept {s}: your project rules and their evidence", .{rules});
 }
 
 fn joinListed(arena: std.mem.Allocator, prefix: []const u8, base: RelPath, listed: []const u8, log: update.Log) ![]const u8 {

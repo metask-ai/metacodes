@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const bundle = @import("project_rule_bundle.zig");
+const rules_layout = @import("metacodes-base").util.project_rules_layout;
 const runtime_gate = @import("project_rule_gate.zig");
 const transcript = @import("transcript.zig");
 const lean_trigger = @import("../formal/lean_trigger.zig");
@@ -371,61 +372,72 @@ pub fn ensureActiveRulesLean(
 }
 
 pub fn anyActiveRules(io: std.Io, allocator: std.mem.Allocator, state_root: []const u8, sessions_root: ?[]const u8, legacy_root: ?[]const u8) error{OutOfMemory}!bool {
-    if (nonEmptyRoot(state_root)) |root| {
-        if (try anyProjectHasActiveRules(io, allocator, root, "projects")) return true;
-    }
-    if (nonEmptyRoot(sessions_root)) |root| {
-        if (try anyProjectHasActiveRules(io, allocator, root, "")) return true;
-    }
-    if (nonEmptyRoot(legacy_root)) |root| {
-        if (try anyProjectHasActiveRules(io, allocator, root, "projects")) return true;
+    for ([_]?[]const u8{ state_root, sessions_root, legacy_root }) |candidate| {
+        const root = nonEmptyRoot(candidate) orelse continue;
+        if (try anyProjectHasActiveRules(io, allocator, root)) return true;
     }
     return false;
 }
 
-fn anyProjectHasActiveRules(io: std.Io, allocator: std.mem.Allocator, root: []const u8, sub: []const u8) error{OutOfMemory}!bool {
-    const parent = if (sub.len > 0) try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, sub }) else try allocator.dupe(u8, root);
-    defer allocator.free(parent);
-    var dir = std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return false;
+fn anyProjectHasActiveRules(io: std.Io, allocator: std.mem.Allocator, root: []const u8) error{OutOfMemory}!bool {
+    const projects = try rules_layout.projectsOf(allocator, root);
+    defer allocator.free(projects);
+    var dir = std.Io.Dir.cwd().openDir(io, projects, .{ .iterate = true }) catch return false;
     defer dir.close(io);
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
         if (entry.kind != .directory) continue;
-        const rules_dir = try std.fmt.allocPrint(allocator, "{s}/{s}/project-rules", .{ parent, entry.name });
+        const rules_dir = try rules_layout.inProjects(allocator, projects, entry.name);
         defer allocator.free(rules_dir);
         if (probeActive(rules_dir) != .absent) return true;
     }
     return false;
 }
 
-test "anyActiveRules finds the active rules that need the Lean kernel under any project of the state root, the sessions root or the legacy root, and nothing else" {
+test "anyActiveRules finds the active rules that need the Lean kernel wherever the rules lookup looks: the state root, beside a custom sessions root, the legacy root and the 0.18.2 layout" {
     const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    const state_root = try std.fmt.allocPrint(allocator, "{s}/state", .{base});
-    defer allocator.free(state_root);
-    const sessions_root = try std.fmt.allocPrint(allocator, "{s}/sessions", .{base});
-    defer allocator.free(sessions_root);
-    const legacy_root = try std.fmt.allocPrint(allocator, "{s}/legacy", .{base});
-    defer allocator.free(legacy_root);
-    try tmp.dir.createDirPath(std.testing.io, "state/projects/aaaa/project-rules");
-    try tmp.dir.createDirPath(std.testing.io, "sessions/bbbb/project-rules");
-    try tmp.dir.createDirPath(std.testing.io, "legacy/projects/cccc/project-rules");
-    try std.testing.expect(!try anyActiveRules(std.testing.io, allocator, state_root, sessions_root, legacy_root));
+    const project = try std.fmt.allocPrint(arena, "{s}/work", .{base});
+    const state_root = try std.fmt.allocPrint(arena, "{s}/state", .{base});
+    const sessions_root = try std.fmt.allocPrint(arena, "{s}/custom-sessions", .{base});
+    const legacy_root = try std.fmt.allocPrint(arena, "{s}/home/.metacodes", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(project);
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234567").?;
+    const session_dir = try transcript.sessionDir(arena, .{ .path = sessions_root }, project, sid);
+    const legacy_session_dir = try transcript.sessionDir(arena, .{ .path = legacy_root }, project, sid);
+    const current = try rulesPlan(arena, .{ .session_dir = session_dir, .state_root = state_root, .project_root = project, .cwd = project, .legacy_root = legacy_root }, .host);
+    const released = try rulesPlan(arena, .{ .session_dir = legacy_session_dir, .state_root = legacy_root, .project_root = project, .cwd = project, .legacy_root = null }, .host);
+
+    const Case = struct { directory: []const u8, state: []const u8, sessions: ?[]const u8, legacy: ?[]const u8 };
+    var cases: std.ArrayList(Case) = .empty;
+    for (current.candidates) |candidate| {
+        try cases.append(arena, .{ .directory = candidate.directory, .state = state_root, .sessions = sessions_root, .legacy = legacy_root });
+    }
+    for (released.candidates) |candidate| {
+        try cases.append(arena, .{ .directory = candidate.directory, .state = "", .sessions = null, .legacy = legacy_root });
+    }
+    var saw_state = false;
+    var saw_sessions = false;
+    var saw_legacy = false;
+    for (cases.items) |case| {
+        try std.testing.expect(!try anyActiveRules(std.testing.io, allocator, case.state, case.sessions, case.legacy));
+        try @import("metacodes-base").util.fs.mkdirParents(case.directory);
+        const active = try std.fmt.allocPrint(arena, "{s}/{s}", .{ case.directory, bundle.ACTIVE_FILE });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active, .data = "{}" });
+        try std.testing.expect(try anyActiveRules(std.testing.io, allocator, case.state, case.sessions, case.legacy));
+        try std.Io.Dir.cwd().deleteFile(std.testing.io, active);
+        saw_state = saw_state or std.mem.startsWith(u8, case.directory, state_root);
+        saw_sessions = saw_sessions or std.mem.startsWith(u8, case.directory, sessions_root);
+        saw_legacy = saw_legacy or std.mem.startsWith(u8, case.directory, legacy_root);
+    }
+    try std.testing.expect(saw_state and saw_sessions and saw_legacy);
     try std.testing.expect(!try anyActiveRules(std.testing.io, allocator, "", null, null));
-
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "legacy/projects/cccc/project-rules/active.json", .data = "{}" });
-    try std.testing.expect(try anyActiveRules(std.testing.io, allocator, state_root, null, legacy_root));
-    try std.testing.expect(!try anyActiveRules(std.testing.io, allocator, state_root, sessions_root, null));
-
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sessions/bbbb/project-rules/active.json", .data = "{}" });
-    try std.testing.expect(try anyActiveRules(std.testing.io, allocator, state_root, sessions_root, null));
-    try std.testing.expect(!try anyActiveRules(std.testing.io, allocator, state_root, null, null));
-
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "state/projects/aaaa/project-rules/active.json", .data = "{}" });
-    try std.testing.expect(try anyActiveRules(std.testing.io, allocator, state_root, null, null));
 }
 
 pub const RulesLookup = struct {
@@ -659,25 +671,25 @@ fn planFor(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle, repo
     var candidates: std.ArrayList(RulesCandidate) = .empty;
     if (nonEmptyRoot(lookup.state_root)) |state_root| {
         for (hashes.items) |tagged| {
-            try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state_root, tagged.hash[0..] }), .root_index = tagged.root_index });
+            try appendUniqueCandidate(arena, &candidates, .{ .directory = try rules_layout.underRoot(arena, state_root, tagged.hash[0..]), .root_index = tagged.root_index });
         }
     }
-    try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/project-rules", .{session_parent}), .root_index = null });
+    try appendUniqueCandidate(arena, &candidates, .{ .directory = try rules_layout.beside(arena, session_parent), .root_index = null });
     const session_hash = std.fs.path.basename(session_parent);
     const session_hash_is_cwd_hash = isCwdHash(session_hash);
     if (session_hash_is_cwd_hash) {
         if (std.fs.path.dirname(session_parent)) |projects_dir| {
             for (hashes.items) |tagged| {
-                try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/{s}/project-rules", .{ projects_dir, tagged.hash[0..] }), .root_index = tagged.root_index });
+                try appendUniqueCandidate(arena, &candidates, .{ .directory = try rules_layout.inProjects(arena, projects_dir, tagged.hash[0..]), .root_index = tagged.root_index });
             }
         }
     }
     if (nonEmptyRoot(lookup.legacy_root)) |legacy_root| {
         if (session_hash_is_cwd_hash) {
-            try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ legacy_root, session_hash }), .root_index = null });
+            try appendUniqueCandidate(arena, &candidates, .{ .directory = try rules_layout.underRoot(arena, legacy_root, session_hash), .root_index = null });
         }
         for (hashes.items) |tagged| {
-            try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ legacy_root, tagged.hash[0..] }), .root_index = tagged.root_index });
+            try appendUniqueCandidate(arena, &candidates, .{ .directory = try rules_layout.underRoot(arena, legacy_root, tagged.hash[0..]), .root_index = tagged.root_index });
         }
     }
     return .{ .roots = try roots.toOwnedSlice(arena), .candidates = try candidates.toOwnedSlice(arena) };

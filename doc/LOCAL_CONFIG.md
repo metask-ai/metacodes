@@ -336,7 +336,9 @@ An installed kernel that no longer matches this build's pin (left by an
 upgrade, replaced by hand, or damaged; `lean status` and `doctor` report
 `corrupt` or `digest_mismatch`) is reinstalled the next time Lean is needed,
 through the same verified download and atomic publish, unless
-`auto_download` is false. A process older than its install (the install's
+`auto_download` is false. A damaged kernel in the prefix never hides a valid
+one in `<state root>/components/lean-kernel/`: it is removed and the valid one
+is used, without a download. A process older than its install (the install's
 `manifest.json` pins another kernel) never reinstalls its own kernel; its
 checks fail closed until it is restarted.
 

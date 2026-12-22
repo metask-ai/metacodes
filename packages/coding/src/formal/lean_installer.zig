@@ -762,6 +762,11 @@ pub fn locateInstalled(allocator: std.mem.Allocator, io: std.Io, prefix_dir: ?[]
     };
     if (state_root.len == 0) return null;
     const found = (try findValidFallbackBinary(arena, io, state_root, pin)) orelse return null;
+    if (prefix_dir) |prefix| if (prefix.len > 0) {
+        if (try retireInvalidPrefixKernel(arena, io, try prefixLibexecDir(arena, prefix), pin)) |valid_path| {
+            return .{ .path = try allocator.dupeZ(u8, valid_path), .location = .prefix, .status = .already_installed };
+        }
+    };
     if (inject_fallback_path) try toolchain.setLeanKernelFallbackPath(found.path);
     return .{
         .path = try allocator.dupeZ(u8, found.path),
@@ -769,6 +774,18 @@ pub fn locateInstalled(allocator: std.mem.Allocator, io: std.Io, prefix_dir: ?[]
         .status = .already_installed,
         .generation = found.generation,
     };
+}
+
+fn retireInvalidPrefixKernel(arena: std.mem.Allocator, io: std.Io, prefix_root: []const u8, pin: Pin) Error!?[]const u8 {
+    const bin_path = try std.fs.path.join(arena, &.{ prefix_root, kernel_binary_name });
+    const bin_z = try arena.dupeZ(u8, bin_path);
+    _ = pfs.statNoFollow(bin_z.ptr) catch return null;
+    const deadline_ms = time.nowMs() + @as(i64, @intCast(rename_backoff_budget_ms));
+    const fd = tryAcquireLock(arena, prefix_root, 0o755, null, deadline_ms) catch return null;
+    defer _ = pfs.close(fd);
+    if (verifyInstalledBinary(arena, io, bin_path, pin)) return bin_path;
+    _ = removePrefixLeanFiles(arena, io, prefix_root);
+    return null;
 }
 
 fn installImpl(
@@ -3980,4 +3997,59 @@ test "a Lean install into a libexec that holds install.lock but cannot be writte
     try testing.expect(failure.prefix_reason != null);
     try testing.expect(failure.state_reason != null);
     try testing.expect(std.mem.indexOf(u8, errorHint(error.NoWritableLocation), "libexec/metacodes") != null);
+}
+
+test "a damaged Lean kernel in the prefix does not hide a valid kernel in the state fallback: it is removed and the fallback is used without a request" {
+    try requireCurl();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bundle = try buildTestBundle(arena, "0.19.0", "fake-lean-kernel-fallback-over-damaged-prefix", true, null);
+    const routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .serve_bytes, .bytes = bundle.archive_bytes },
+    };
+    var srv: FakeServer = .{ .listener = undefined, .routes = &routes };
+    try srv.start();
+    defer srv.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const primary = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.listener.port});
+
+    var placed = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = null,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = primary,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer placed.deinit(testing.allocator);
+    try testing.expectEqual(InstallLocation.state_fallback, placed.location);
+    const requests = srv.requests.load(.monotonic);
+
+    const damaged = try std.fs.path.join(arena, &.{ try prefixLibexecDir(arena, prefix), kernel_binary_name });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(damaged).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = damaged, .data = "damaged kernel" });
+
+    var repaired = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = primary,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer repaired.deinit(testing.allocator);
+    try testing.expectEqual(InstallLocation.state_fallback, repaired.location);
+    try testing.expectEqualStrings(placed.path, repaired.path);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, damaged, .{}));
+    try testing.expectEqual(requests, srv.requests.load(.monotonic));
 }

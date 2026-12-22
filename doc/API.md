@@ -1148,7 +1148,7 @@ sidecars, `install.lock`, `staging/`, `downloads/`, `retired-*` and `*.old`
 leftovers under `<prefix>/libexec/metacodes/` are removed too. A Lean kernel
 in a shared state root (`components/lean-kernel/`) is kept and named, with
 `run metacodes lean remove to remove shared Lean cache`. A state root inside the prefix is
-removed with it, except its `project-rules/`, which uninstall never deletes;
+removed with it, except its `projects/<hash>/project-rules/` folders, which uninstall never deletes;
 an outside state root is preserved. With an outside state
 root, it also refuses while the old `<prefix>/state` still has files; move that
 state elsewhere or delete it first. On Windows it refuses while its current

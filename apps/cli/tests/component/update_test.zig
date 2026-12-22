@@ -16,6 +16,7 @@ const cc = @import("cc");
 const state_env = @import("metacodes-runner").app.state_env;
 const harness = @import("harness");
 const platform = @import("platform");
+const rules_layout = @import("metacodes-base").util.project_rules_layout;
 const net = platform.net;
 const update = cc.app_update;
 const uninstall = cc.app_uninstall;
@@ -2659,8 +2660,6 @@ test "update: legacy bin/metacodes-tui cleanup failure warns, preserves entry, s
     try testing.expect(std.mem.indexOf(u8, env.log.written(), legacy_tui) != null);
 }
 
-// ── the Lean component (on demand) ───────────────────────────────────────────
-
 const legacy_kernels = [_]ExtraFile{
     .{ .rel = "libexec/metacodes/metacodes-formal-kernel" ++ LEGACY_KERNEL_SUFFIX, .data = "formal-0.18.2", .exec = true },
     .{ .rel = "libexec/metacodes/metacodes-formal-kernel" ++ LEGACY_KERNEL_SUFFIX ++ ".provenance.json", .data = "{}" },
@@ -2796,9 +2795,9 @@ test "update: the 0.18.2 layout with two kernels gets the on-demand Lean compone
     try testing.expect(env.mirror.requested("/lean/kernel"));
     try testing.expectEqualStrings("lean-0.19.0", try readText(&env, try libexecPath(&env, LEAN_KERNEL)));
 
-    const rules = try std.fs.path.join(env.arena(), &.{ state, "project-rules", "active.json" });
+    const rules = try std.fs.path.join(env.arena(), &.{ try rules_layout.underRoot(env.arena(), state, "0123456789abcdef"), "active.json" });
     try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(rules).?);
-    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = rules, .data = "{}" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = rules, .data = "{\"rules\":\"kept\"}" });
     const shared_current = try std.fs.path.join(env.arena(), &.{ state, "components", "lean-kernel", "current" });
     try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(shared_current).?);
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = shared_current, .data = "gen-0123456789abcdef\n" });
@@ -2825,7 +2824,7 @@ test "update: the 0.18.2 layout with two kernels gets the on-demand Lean compone
     }, &env.log.writer);
     try testing.expect(removed.removal == .removed);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
-    try std.Io.Dir.cwd().access(testing.io, rules, .{});
+    try testing.expectEqualStrings("{\"rules\":\"kept\"}", try readText(&env, rules));
     try std.Io.Dir.cwd().access(testing.io, shared_current, .{});
     try testing.expect(std.mem.indexOf(u8, env.log.written(), "run metacodes lean remove") != null);
 }
@@ -2904,4 +2903,37 @@ test "update: Lean kernels an earlier run moved aside as .old are removed, and o
     _ = try env.run(.{});
     for (leftovers) |name| try testing.expect(!present(try libexecPath(&env, name)));
     for (kept) |name| try testing.expect(present(try libexecPath(&env, name)));
+}
+
+test "uninstall: removes the Lean kernel and, with the state root inside the prefix, keeps every projects/<hash>/project-rules byte for byte and removes the rest" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const state = try std.fs.path.join(a, &.{ env.prefix, "state" });
+    _ = try installWithState(&env, .{ .version = "1.0.0" }, state);
+    const ruled = "0123456789abcdef";
+    const active = try std.fs.path.join(a, &.{ try rules_layout.underRoot(a, state, ruled), "active.json" });
+    const evidence = try std.fs.path.join(a, &.{ try rules_layout.underRoot(a, state, ruled), "evidence", "receipt.json" });
+    const session = try std.fs.path.join(a, &.{ try rules_layout.projectsOf(a, state), ruled, "0123456789abcdef01234567", "transcript.jsonl" });
+    const unruled = try std.fs.path.join(a, &.{ try rules_layout.projectsOf(a, state), "fedcba9876543210", "transcript.jsonl" });
+    const config = try std.fs.path.join(a, &.{ state, "config.json" });
+    try installedLean(&env, "lean-kernel");
+    for ([_][2][]const u8{ .{ active, "{\"active\":1}" }, .{ evidence, "receipt bytes" }, .{ session, "session" }, .{ unruled, "other" }, .{ config, "{}" } }) |item| {
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(item[0]).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = item[0], .data = item[1] });
+    }
+
+    env.log.clearRetainingCapacity();
+    _ = try uninstall.run(a, testing.io, .{
+        .prefix = env.prefix,
+        .executable = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE }),
+    }, &env.log.writer);
+    try testing.expectEqualStrings("{\"active\":1}", try readText(&env, active));
+    try testing.expectEqualStrings("receipt bytes", try readText(&env, evidence));
+    for ([_][]const u8{ session, unruled, config, try libexecPath(&env, LEAN_KERNEL), try std.fs.path.join(a, &.{ env.prefix, "bin", EXE }), try std.fs.path.join(a, &.{ env.prefix, "manifest.json" }) }) |gone| {
+        try testing.expect(!present(gone));
+    }
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "your project rules and their evidence") != null);
 }
