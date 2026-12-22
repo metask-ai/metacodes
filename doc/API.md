@@ -419,8 +419,8 @@ side-channel cost accounting. Lock edges are strictly acyclic:
 Only a title response that finishes normally (`end_turn`, `stop_sequence`, or
 a stop reason this build does not recognize) is used. A response that stops on a
 refusal, a content filter, `max_tokens`, a context-window overflow,
-`pause_turn`, a malformed tool call, or a cancellation is discarded, and so
-is a stream that fails before it finishes: `auto_title` stays empty, the session
+`pause_turn`, a malformed tool call or output, or a cancellation is discarded,
+and so is a stream that fails before it finishes: `auto_title` stays empty, the session
 keeps its first-prompt title, and the request's cost is still recorded. The
 Run that started the request reads `config.json` and `METACODES_AUTO_TITLE`
 once, and the background request follows that decision. The title request
