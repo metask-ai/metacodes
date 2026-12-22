@@ -9,6 +9,7 @@
     "materialize": "dirs, git_dirs (a .git directory inside), git_files (a .git file inside, as in a worktree or submodule) and symlinks are created before the lookup; host-style project_root and cwd are created too.",
     "hash_input": "hash_input is hashed in its canonical form for host style (as the product does, symlinks resolved) and as given otherwise; raw_hash_input is always hashed as given.",
     "identity": "identity_of writes an active pointer recording that root's project identity; expected_identity is the root the gate must verify the bundle against; expected_shadowed is the different active pointer the lookup reports and does not enforce.",
+    "no_session": "{\"sessions_root\": R} in place of session_dir runs the lookup with no session directory and that sessions root; a missing sessions root holds no rules.",
     "posix_only": "Vectors marked posix_only need symlinks and do not run on Windows; every other vector runs on every platform."
   },
   "vectors": [
@@ -850,6 +851,61 @@
         "hash_input": "@/repo/sub"
       },
       "expected_identity": "@/repo"
+    },
+    {
+      "name": "no_session_rules_beside_sessions_under_canonical_hash",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "project_root": "@/repo",
+      "cwd": "@/repo",
+      "no_session": {
+        "sessions_root": "@/sessions"
+      },
+      "active": [
+        {
+          "root": "@/sessions",
+          "hash_input": "@/repo"
+        }
+      ],
+      "expected": {
+        "root": "@/sessions",
+        "hash_input": "@/repo"
+      }
+    },
+    {
+      "name": "no_session_rules_beside_sessions_under_legacy_raw_hash",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "project_root": "@/repo/",
+      "cwd": "@/repo/",
+      "no_session": {
+        "sessions_root": "@/sessions"
+      },
+      "active": [
+        {
+          "root": "@/sessions",
+          "raw_hash_input": "@/repo/"
+        }
+      ],
+      "expected": {
+        "root": "@/sessions",
+        "raw_hash_input": "@/repo/"
+      }
+    },
+    {
+      "name": "no_session_missing_sessions_root_is_no_rules",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "project_root": "@/repo",
+      "cwd": "@/repo",
+      "no_session": {
+        "sessions_root": "@/no-such-sessions"
+      },
+      "active": [],
+      "expected": null
     }
   ]
 }

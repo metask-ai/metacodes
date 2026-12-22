@@ -752,3 +752,26 @@ test "teamwork command: status still reads a run while the project has active ru
     try testing.expect(parsed.object.get("budget") != null);
     try testing.expectEqualStrings(saved, try c.read("state/teamwork/approved1/run.json"));
 }
+
+test "teamwork command: a run refuses to start when the only active rules sit beside the sessions" {
+    var c: Case = undefined;
+    try c.init();
+    defer c.deinit();
+    const a = c.arena.allocator();
+    try c.write("state/config.json", "{}");
+    const hash = try cc.transcript.sessionCwdHash(a, c.repo);
+    const rules = try std.fmt.allocPrint(a, "sessions/projects/{s}/project-rules", .{hash[0..]});
+    try c.tmp.dir.createDirPath(testing.io, rules);
+    try c.write(try std.fmt.allocPrint(a, "{s}/active.json", .{rules}), "{\"fixture\":true}\n");
+    const sessions = try std.fmt.allocPrint(a, "{s}/sessions", .{c.root});
+    const refused = try c.cliLeadingInput(
+        &.{ "run", "--request-file", try c.request(), "--approve", "--budget-usd", "2", "--api-key", "fixture-key", "--base-url", "http://127.0.0.1:1/v1/messages", "--preview" },
+        &.{},
+        null,
+        &.{ "--sessions-dir", sessions },
+    );
+    try testing.expectEqual(@as(i32, 1), refused.exit_code);
+    try testing.expect(std.mem.indexOf(u8, refused.stderr, "ProjectRulesUnsupportedForTeamwork") != null);
+    try testing.expect(std.mem.indexOf(u8, refused.stderr, try std.fmt.allocPrint(a, "{s}/{s}", .{ c.root, rules })) != null);
+    try testing.expect(!try c.exists("state/teamwork"));
+}

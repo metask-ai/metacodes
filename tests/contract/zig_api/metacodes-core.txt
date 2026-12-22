@@ -4074,6 +4074,7 @@ metacodes-core.project_rule_activation.RulesLookup.state_root: ?[]const u8
 metacodes-core.project_rule_activation.RulesLookup.project_root: []const u8
 metacodes-core.project_rule_activation.RulesLookup.cwd: []const u8
 metacodes-core.project_rule_activation.RulesLookup.legacy_root: ?[]const u8
+metacodes-core.project_rule_activation.RulesLookup.sessions_root: ?[]const u8 = null
 metacodes-core.project_rule_activation.HashStyle: enum
 metacodes-core.project_rule_activation.HashStyle.host
 metacodes-core.project_rule_activation.HashStyle.posix
