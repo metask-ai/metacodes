@@ -1108,14 +1108,14 @@ test "an installed Lean kernel that no longer matches the pin is reinstalled by 
             .inject_fallback_path = false,
             .load_override = .adjacent,
         };
-        try testing.expectEqual(EnsureResult.installed, try ensureForActiveRules(testing.allocator, testing.io, opts));
+        try testing.expectEqual(EnsureResult.installed, try ensureForStateRootRulesForTest(testing.allocator, testing.io, opts));
         try testing.expect(server.requests.load(.acquire) > before_requests);
         try testing.expectEqual(lean_installer.StatusKind.installed_ok, try prefixStatus(prefix, state, test_bundle.pin));
         const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, bin, arena, .limited(1024));
         try testing.expectEqualStrings(new_kernel, bytes);
 
         const after_requests = server.requests.load(.acquire);
-        try testing.expectEqual(EnsureResult.ready, try ensureForActiveRules(testing.allocator, testing.io, opts));
+        try testing.expectEqual(EnsureResult.ready, try ensureForStateRootRulesForTest(testing.allocator, testing.io, opts));
         try testing.expectEqual(after_requests, server.requests.load(.acquire));
     }
 }
@@ -1190,7 +1190,7 @@ test "the background prefetch also reinstalls an installed Lean kernel that no l
     const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
 
     var prefetcher = Prefetcher{};
-    try testing.expect(prefetcher.startForActiveRules(.{
+    try testing.expect(startForStateRootRulesForTest(&prefetcher, .{
         .prefix_dir = prefix,
         .state_root = state,
         .pin_override = test_bundle.pin,
@@ -1243,7 +1243,7 @@ test "a Lean kernel already installed in the state fallback is used with auto_do
     const requests = server.requests.load(.acquire);
 
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "config.json" }), .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
-    try testing.expectEqual(EnsureResult.ready, try ensureForActiveRules(testing.allocator, testing.io, .{
+    try testing.expectEqual(EnsureResult.ready, try ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
         .prefix_dir = prefix,
         .state_root = state,
         .pin_override = test_bundle.pin,
@@ -1256,7 +1256,7 @@ test "a Lean kernel already installed in the state fallback is used with auto_do
     try testing.expectEqual(requests, server.requests.load(.acquire));
 
     try std.Io.Dir.cwd().deleteTree(testing.io, try lean_installer.fallbackRoot(arena, state));
-    try testing.expectError(error.AutoDownloadDisabled, ensureForActiveRules(testing.allocator, testing.io, .{
+    try testing.expectError(error.AutoDownloadDisabled, ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
         .prefix_dir = prefix,
         .state_root = state,
         .pin_override = test_bundle.pin,

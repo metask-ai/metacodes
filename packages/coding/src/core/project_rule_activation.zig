@@ -372,9 +372,6 @@ pub fn ensureActiveRulesLean(
 
 pub fn anyActiveRules(io: std.Io, allocator: std.mem.Allocator, state_root: []const u8, sessions_root: ?[]const u8, legacy_root: ?[]const u8) error{OutOfMemory}!bool {
     if (nonEmptyRoot(state_root)) |root| {
-        const state_rules = try lean_trigger.projectRulesDir(allocator, root);
-        defer allocator.free(state_rules);
-        if (probeActive(state_rules) != .absent) return true;
         if (try anyProjectHasActiveRules(io, allocator, root, "projects")) return true;
     }
     if (nonEmptyRoot(sessions_root)) |root| {
@@ -428,11 +425,6 @@ test "anyActiveRules finds the active rules that need the Lean kernel under any 
     try std.testing.expect(!try anyActiveRules(std.testing.io, allocator, state_root, null, null));
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "state/projects/aaaa/project-rules/active.json", .data = "{}" });
-    try std.testing.expect(try anyActiveRules(std.testing.io, allocator, state_root, null, null));
-
-    try tmp.dir.deleteTree(std.testing.io, "state/projects");
-    try tmp.dir.createDirPath(std.testing.io, "state/project-rules");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "state/project-rules/active.json", .data = "{}" });
     try std.testing.expect(try anyActiveRules(std.testing.io, allocator, state_root, null, null));
 }
 
