@@ -1545,7 +1545,7 @@ test "update: the real installer names every option update passes to a release u
     const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ cli, "install", "--help" } });
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
-    for ([_][]const u8{ "--prefix", "--upgrade", "--sdk", "--no-sdk", "--allow-downgrade", "--release-base", "--checkout" }) |flag| {
+    for ([_][]const u8{ "--prefix", "--upgrade", "--sdk", "--no-sdk", "--allow-downgrade", "--release-base", "--checkout", "--skip-lean" }) |flag| {
         if (std.mem.indexOf(u8, result.stdout, flag) == null) {
             std.debug.print("`metacodes install --help` no longer names {s}:\n{s}\n", .{ flag, result.stdout });
             return error.TestExpectedEqual;

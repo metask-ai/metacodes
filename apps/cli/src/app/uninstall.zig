@@ -4,6 +4,7 @@ const platform = @import("platform");
 const install = @import("install.zig");
 const update = @import("update.zig");
 const state_root = @import("metacodes-base").util.state_root;
+const product_executable = @import("metacodes-base").util.product_executable;
 
 const is_windows = builtin.os.tag == .windows;
 const process_scan = platform.process_scan;
@@ -190,6 +191,7 @@ fn runWithSharedHomes(
         break :blk .removed;
     };
     logKeptStateRoot(log, kept_state_root, kept_shared_metask);
+    if (kept_state_root) |root| logSharedLean(arena, io, root, log);
     return .{
         .prefix = options.prefix,
         .kept_state_root = kept_state_root,
@@ -248,13 +250,63 @@ fn ownedPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, inside_s
         try files.append(arena, try joinRel(arena, prefix, &.{ "sdk", "agentcore", "manifest.json" }));
     } else |_| {}
     try trees.append(arena, try joinRel(arena, prefix, &.{".update"}));
+    try appendLeanPaths(arena, io, prefix, &files, &trees);
     if (inside_state_root) |root| {
-        if (!samePath(root, prefix)) try trees.append(arena, root);
+        if (!samePath(root, prefix)) try appendStateRoot(arena, io, root, &files, &trees, log);
     }
     try anchors.append(arena, try joinRel(arena, prefix, &.{ "state", "x" }));
     try anchors.appendSlice(arena, files.items);
     try anchors.appendSlice(arena, trees.items);
     return .{ .files = files.items, .trees = trees.items, .dirs = try ancestorsOf(arena, prefix, anchors.items) };
+}
+
+const lean_kernel_name = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
+const project_rules_dir = "project-rules";
+
+fn appendLeanPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, files: *std.ArrayList([]const u8), trees: *std.ArrayList([]const u8)) !void {
+    for ([_][]const u8{ lean_kernel_name, lean_kernel_name ++ ".provenance.json", lean_kernel_name ++ ".build-receipt.json", "install.lock" }) |name| {
+        try files.append(arena, try joinRel(arena, prefix, &.{ "libexec", "metacodes", name }));
+    }
+    for ([_][]const u8{ "staging", "downloads" }) |name| try trees.append(arena, try joinRel(arena, prefix, &.{ "libexec", "metacodes", name }));
+    try appendLeftovers(arena, io, prefix, &.{ "libexec", "metacodes" }, files, trees);
+    try appendLeftovers(arena, io, prefix, &.{"bin"}, files, trees);
+}
+
+fn appendLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, rel: RelPath, files: *std.ArrayList([]const u8), trees: *std.ArrayList([]const u8)) !void {
+    const dir_path = try joinRel(arena, prefix, rel);
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        const in_libexec = rel.len == 2;
+        const leftover = if (in_libexec)
+            std.mem.startsWith(u8, entry.name, "retired-") or std.mem.startsWith(u8, entry.name, ".tmp-lean-") or (entry.kind != .directory and std.mem.endsWith(u8, entry.name, ".old"))
+        else
+            entry.kind != .directory and product_executable.isOldExecutableName(entry.name);
+        if (!leftover) continue;
+        const path = try std.fs.path.join(arena, &.{ dir_path, entry.name });
+        try (if (entry.kind == .directory) trees else files).append(arena, path);
+    }
+}
+
+fn appendStateRoot(arena: std.mem.Allocator, io: std.Io, root: []const u8, files: *std.ArrayList([]const u8), trees: *std.ArrayList([]const u8), log: update.Log) !void {
+    const rules = try std.fs.path.join(arena, &.{ root, project_rules_dir });
+    std.Io.Dir.cwd().access(io, rules, .{}) catch {
+        try trees.append(arena, root);
+        return;
+    };
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch {
+        try trees.append(arena, root);
+        return;
+    };
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (sameName(entry.name, project_rules_dir)) continue;
+        const path = try std.fs.path.join(arena, &.{ root, entry.name });
+        try (if (entry.kind == .directory) trees else files).append(arena, path);
+    }
+    log.note("kept {s}: your project rules and their evidence", .{rules});
 }
 
 fn joinListed(arena: std.mem.Allocator, prefix: []const u8, base: RelPath, listed: []const u8, log: update.Log) ![]const u8 {
@@ -597,6 +649,13 @@ fn samePath(a: []const u8, b: []const u8) bool {
 
 fn stripVerbatim(path: []const u8) []const u8 {
     return if (is_windows and std.mem.startsWith(u8, path, "\\\\?\\")) path[4..] else path;
+}
+
+fn logSharedLean(arena: std.mem.Allocator, io: std.Io, root: []const u8, log: update.Log) void {
+    const lean_dir = std.fs.path.join(arena, &.{ root, "components", "lean-kernel" }) catch return;
+    const current = std.fs.path.join(arena, &.{ lean_dir, "current" }) catch return;
+    std.Io.Dir.cwd().access(io, current, .{}) catch return;
+    log.note("kept the Lean component in {s}, which other installs may share; run metacodes lean remove to remove shared Lean cache", .{lean_dir});
 }
 
 fn logKeptStateRoot(log: update.Log, kept_state_root: ?[]const u8, kept_shared_metask: bool) void {
