@@ -754,7 +754,7 @@ pub fn openWithoutLinks(path: []const u8, flags: O, mode: c_uint) NoLinkOpenErro
         return linuxOpenWithoutLinks(pbuf[0..path.len :0], flags, mode);
     } else {
         var no_links = flags;
-        no_links.NOFOLLOW = true;
+        no_links.NOFOLLOW = false;
         no_links.CLOEXEC = true;
         const raw: u32 = @bitCast(no_links);
         const fd = std.c.open(path_z, @bitCast(raw | darwin_nofollow_any), mode);
