@@ -6258,9 +6258,6 @@ const AutoCompactOutcome = enum {
     api_error,
 };
 
-/// The stop a compaction outcome imposes on the Run, or null when the Run
-/// continues. One mapping for every boundary, so a new outcome cannot be
-/// silently treated as "continue".
 fn emitSummaryFallbackNotice(
     allocator: std.mem.Allocator,
     backend: *const UiBackend,
@@ -6284,6 +6281,9 @@ fn emitSummaryFallbackNotice(
     backend.emitEvent(sess, .{ .notification = .{ .message = notice } });
 }
 
+/// The stop a compaction outcome imposes on the Run, or null when the Run
+/// continues. One mapping for every boundary, so a new outcome cannot be
+/// silently treated as "continue".
 fn compactStopReason(outcome: AutoCompactOutcome, abort: ?*const AbortSignal) ?StopReason {
     return switch (outcome) {
         .not_needed, .compacted, .skipped_no_savings => null,

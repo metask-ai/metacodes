@@ -1292,7 +1292,7 @@ removable by running uninstall again), and 2 means a usage error.
   and these classes apply while it runs: the line above the prompt reads
   `Compacting conversation…` with the seconds it has taken, the prompt keeps
   taking input, and a message typed meanwhile is sent once compaction ends.
-  Esc stops it and prints `Compaction was interrupted; nothing changed.`
+  Esc stops it and prints `Compaction cancelled; history was not changed.`
   The second class keeps one choice of each kind until the reply ends: a
   later `/model` choice replaces the earlier one, a later
   `/effort <level>` the earlier level, and a later `/skills` change the
