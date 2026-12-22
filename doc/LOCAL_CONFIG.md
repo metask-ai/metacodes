@@ -302,7 +302,9 @@ export METACODES_LEAN_KERNEL_BASE=https://mirror.example.internal/metacodes
 
 With that setting the archive is fetched from
 `https://mirror.example.internal/metacodes/v<version>/<archive>`. The mirror
-has to answer with the file itself, not a redirect. Whatever the source, the
+has to answer with the file itself, not a redirect (only a loopback
+`METACODES_LEAN_KERNEL_FALLBACK_BASE` may redirect, and only within its own
+address). Whatever the source, the
 archive must match the SHA-256 digest compiled into the release, so a mirror
 cannot change what is installed. Without network access at all, use
 `metacodes lean install --from <archive or directory>` instead.

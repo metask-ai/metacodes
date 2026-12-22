@@ -893,13 +893,19 @@ session reads from it and the names it ignores, never a value; `state` one of
 a `local_config` line, and neither affects `--strict`. `--strict` exits 1 when a binary is unresolved or mismatched, when a
 resolved kernel's `provenance` is not `true`, or when an environment override
 was present but resolved nothing (`source: "env"` with a null `resolved_path`);
-an unpinned kernel or daemon may be absent. Each Lean kernel check also has a
-`state`, which the plain line ends with (`state=<state>`) and the terminal
-summary names; `--json` does not carry it. The states are `installed_ok`,
+an unpinned kernel or daemon may be absent. The two Lean kernel checks
+(`formal_kernel` and `project_kernel`, and no other check) also report a
+`state`: `--json` adds `"state":"<state>"` to those two entries, plus
+`"warning"` when there is a note (a retired variable, an invalid `lean_kernel`
+setting); the plain line ends with ` state=<state>`; the terminal summary
+spells out an absent or corrupt kernel (`not installed (run metacodes lean
+install)`, `not installed (auto_download disabled in config.json)`,
+`downloading Lean component`, `corrupt (fallback state is invalid)`). The states are `installed_ok`,
 `not_installed`, `disabled_by_config` (not installed, and
 `lean_kernel.auto_download` is off), `downloading`, `corrupt`,
 `digest_mismatch`, `env_override` (a `METACODES_LEAN_KERNEL_PATH`/`_SHA256`
-override that is incomplete, names nothing usable or does not match) and
+override that is incomplete, names nothing usable, does not match or has an
+invalid sidecar) and
 `legacy_env_warning` (a retired `METACODES_FORMAL_KERNEL_*` or
 `METACODES_PROJECT_KERNEL_*` variable is still set; it is ignored). An absent kernel
 (`not_installed`, `disabled_by_config`, `downloading`) does not fail
