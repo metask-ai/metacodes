@@ -3333,7 +3333,7 @@ fn dialog_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
         }
         DialogOutcome::Done(answer) => {
             let tool = match &state.dialog {
-                Some(Dialog::Permission(d)) => Some(d.request.tool.name.clone()),
+                Some(Dialog::Permission(d)) => session_rule_name(&d.request.tool),
                 _ => None,
             };
             state.dialog = None;
@@ -3346,6 +3346,10 @@ fn dialog_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
             fx
         }
     }
+}
+
+fn session_rule_name(tool: &crate::kernel::event::PermissionTool) -> Option<String> {
+    (tool.namespace != "mcp").then(|| tool.name.clone())
 }
 
 fn remember_session_rule(
