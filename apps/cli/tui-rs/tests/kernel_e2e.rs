@@ -1280,3 +1280,131 @@ fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
     quit(&mut s);
     assert_eq!(provider.bodies().len(), TURNS + 1);
 }
+
+fn has_session_id(text: &str) -> bool {
+    text.as_bytes().windows(24).any(|w| {
+        w.iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    })
+}
+
+fn piped_run(
+    provider: &MockProvider,
+    state: &std::path::Path,
+    home: &std::path::Path,
+    work: &std::path::Path,
+    extra: &[&str],
+    stdin: &[u8],
+) -> std::process::Output {
+    use std::io::Write;
+    let mut args = vec![
+        "--provider".to_string(),
+        "anthropic".to_string(),
+        "--base-url".to_string(),
+        provider.url.clone(),
+        "--model".to_string(),
+        "mock-model".to_string(),
+        "--api-key".to_string(),
+        "test-key".to_string(),
+        "--state-dir".to_string(),
+        state.display().to_string(),
+    ];
+    args.extend(extra.iter().map(|a| a.to_string()));
+    let mut child = std::process::Command::new(BIN)
+        .args(&args)
+        .env_clear()
+        .env("HOME", home)
+        .env("TERM", "xterm-256color")
+        .envs(kernel_support::bundle_tools_env())
+        .current_dir(work)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(stdin)
+        .expect("write");
+    child.wait_with_output().expect("run")
+}
+
+#[test]
+fn a_bare_resume_without_a_terminal_resumes_the_latest_session_and_names_it_without_an_id() {
+    let state = tempfile::tempdir().expect("state");
+    let home = tempfile::tempdir().expect("home");
+    let work = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![
+        Step::Text("older reply".into()),
+        Step::Text("latest reply".into()),
+        Step::Text("resumed reply".into()),
+    ]);
+    let older = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &[],
+        b"older notes\n",
+    );
+    assert!(older.status.success(), "{older:?}");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let latest = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &[],
+        b"fix the build\n",
+    );
+    assert!(latest.status.success(), "{latest:?}");
+
+    let resumed = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &["--resume"],
+        b"and now?\n",
+    );
+    let stderr = String::from_utf8_lossy(&resumed.stderr);
+    let stdout = String::from_utf8_lossy(&resumed.stdout);
+    assert!(resumed.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains("Resuming: fix the build\n"), "{stderr}");
+    assert!(!has_session_id(&stderr), "{stderr}");
+    assert!(!has_session_id(&stdout), "{stdout}");
+    assert!(stdout.contains("resumed reply"), "{stdout}");
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 3, "{stdout}{stderr}");
+    let texts = kernel_support::user_texts(&bodies[2]);
+    assert!(texts.iter().any(|t| t == "fix the build"), "{texts:#?}");
+    assert!(!texts.iter().any(|t| t == "older notes"), "{texts:#?}");
+}
+
+#[test]
+fn a_bare_resume_without_a_terminal_in_an_empty_directory_fails_without_an_id() {
+    let state = tempfile::tempdir().expect("state");
+    let home = tempfile::tempdir().expect("home");
+    let work = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![Step::Text("never".into())]);
+    let out = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &["--resume"],
+        b"hi\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("no saved sessions in this directory"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Resuming:"), "{stderr}");
+    assert!(!has_session_id(&stderr), "{stderr}");
+    assert!(provider.bodies().is_empty());
+}

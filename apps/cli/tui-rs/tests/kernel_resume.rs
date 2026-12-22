@@ -1039,3 +1039,44 @@ fn real_kernel_sets_writer_product_delegates_rename_and_resolves_id_free_hint() 
         kernel.poll_events().expect("poll_events");
     });
 }
+
+#[test]
+fn renaming_the_active_session_while_its_run_is_going_answers_busy() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![
+            Step::Text("first answer".into()),
+            Step::After(
+                std::time::Duration::from_secs(2),
+                Box::new(Step::Text("slow answer".into())),
+            ),
+        ]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        kernel.run_input("initial task").expect("run 1");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let active = kernel.resume_id().expect("persisted session");
+
+        kernel.run_input("slow task").expect("run 2");
+        let refused = kernel
+            .call(&Call::RenameSession {
+                session_id: active.clone(),
+                custom_title: "运行中改名".into(),
+            })
+            .expect_err("rename during a run");
+        assert!(refused.starts_with("Busy"), "{refused}");
+        let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed, "{:#?}", inbox.seen);
+
+        kernel
+            .call(&Call::RenameSession {
+                session_id: active,
+                custom_title: "运行后改名".into(),
+            })
+            .expect("rename after the run");
+    });
+}
