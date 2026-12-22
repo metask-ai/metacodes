@@ -374,6 +374,14 @@ jobs:
           "$RUNNER_TEMP/installed/bin/metacodes" doctor --strict
           sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed-xz" "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}.tar.xz
           "$RUNNER_TEMP/installed-xz/bin/metacodes" doctor --strict
+      - name: The Lean kernel archive installs and passes the rule vectors
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for archive in "$RUNNER_TEMP"/dist/metacodes-lean-kernel-*-${{ matrix.zig_target }}.tar.xz; do
+            python3 scripts/verify_lean_install.py "$RUNNER_TEMP/installed" "$archive"
+          done
       - name: The installed terminal interface starts
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: bash
@@ -611,6 +619,14 @@ jobs:
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
         run: for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 "%%F" -Prefix "%RUNNER_TEMP%\installed" -NoPath && "%RUNNER_TEMP%\installed\bin\metacodes.exe" doctor --strict
+      - name: The Lean kernel archive installs and passes the rule vectors
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for archive in "$RUNNER_TEMP"/dist/metacodes-lean-kernel-*-x86_64-windows-gnu.zip; do
+            python scripts/verify_lean_install.py "$RUNNER_TEMP/installed" "$archive"
+          done
       - name: The installed terminal interface starts
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: pwsh
