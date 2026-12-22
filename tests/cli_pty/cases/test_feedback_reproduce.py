@@ -13,6 +13,10 @@ from pty_cli import IS_WINDOWS, case_tmpdir, cli, isolated_env, screen_text
 EXE = ".exe" if IS_WINDOWS else ""
 
 
+def _resume_flag(label):
+    return f'--resume "{label}"' if IS_WINDOWS else f"--resume '{label}'"
+
+
 def _install_with_stub(bin_path):
     beside = os.path.dirname(os.path.abspath(bin_path))
     install = case_tmpdir("cc-cli-feedback-bin-")
@@ -45,7 +49,7 @@ def test_reproduce_restores_a_reported_session_and_hands_it_to_the_interface(bin
     for expected in ("Feedback report FB-TEST-REPRO", "version: 9.9.9", "model: reported-model", "http_status: 429"):
         assert expected in done.stderr, done.stderr
     assert "Restored '[FB-TEST-REPRO] remember HERON-42' in " in done.stderr, done.stderr
-    assert "Resume it with: " in done.stderr and "--resume '[FB-TEST-REPRO] remember HERON-42'" in done.stderr, done.stderr
+    assert "Resume it with: " in done.stderr and _resume_flag("[FB-TEST-REPRO] remember HERON-42") in done.stderr, done.stderr
     restored = glob.glob(os.path.join(state, "projects", "*", "*", "transcript.jsonl"))
     assert len(restored) == 1, done.stderr
     session_id = os.path.basename(os.path.dirname(restored[0]))
@@ -161,5 +165,5 @@ def test_reproduce_sanitizes_malicious_terminal_title_and_hint(bin_path):
     assert "\x1b" not in done.stderr and "\x07" not in done.stderr, repr(done.stderr)
     assert "\x1b" not in done.stdout and "\x07" not in done.stdout, repr(done.stdout)
     assert "Restored '[FB-TEST-ESC] fix the build' in " in done.stderr, done.stderr
-    assert "--resume '[FB-TEST-ESC] fix the build'" in done.stderr, done.stderr
+    assert _resume_flag("[FB-TEST-ESC] fix the build") in done.stderr, done.stderr
     assert not re.search(r"\b[0-9a-f]{24}\b", done.stderr), done.stderr
