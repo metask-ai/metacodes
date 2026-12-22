@@ -232,8 +232,8 @@ fn seedHeadlessSession(
 
     const body = try std.fmt.allocPrint(
         allocator,
-        "{{\"role\":\"user\",\"blocks\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}\n{{\"role\":\"assistant\",\"blocks\":[{{\"type\":\"text\",\"text\":\"ack-{s}\"}}]}}\n",
-        .{ user_marker, user_marker },
+        "{{\"role\":\"user\",\"blocks\":[{{\"type\":\"text\",\"text\":{f}}}]}}\n{{\"role\":\"assistant\",\"blocks\":[{{\"type\":\"text\",\"text\":\"ack-{s}\"}}]}}\n",
+        .{ std.json.fmt(title, .{}), user_marker },
     );
     defer allocator.free(body);
     const transcript_path = try std.fs.path.join(allocator, &.{ dir, "transcript.jsonl" });
@@ -463,4 +463,48 @@ test "L2 B1 -p --resume: strips ESC/OSC/CSI/BEL in Resuming:, ambiguity errors, 
     try std.testing.expect(std.mem.indexOfScalar(u8, amb_run.stderr, 0x07) == null);
     try std.testing.expect(!containsAnyHex24Id(amb_run.stderr));
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+}
+
+test "L2 U5 -p --session: fresh session starts clean and subsequent -p --session resumes prior conversation without creating a second session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try a.dupe(u8, root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
+    for ([_][]const u8{ "state", "work" }) |dir| try tmp.dir.createDirPath(std.testing.io, dir);
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    const work = try std.fs.path.join(a, &.{ root, "work" });
+    const cli = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, std.mem.span(raw_cli), a);
+
+    var server = try harness.MockServer.startCassette(&.{
+        RESUME_TURN1_SSE,
+        RESUME_TURN2_SSE,
+    }, 0);
+    defer server.stop();
+    const base_url = try server.urlOwned(a);
+    const sid = "000001a251000000000000e5";
+
+    const turn1 = try runCliHeadless(a, cli, root, state, work, base_url, &.{ "--session", sid, "-p", "u5-turn-one-prompt" }, null);
+    try std.testing.expectEqual(@as(i32, 0), turn1.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, turn1.stderr, "Resuming:") == null);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(0).?.body(), "u5-turn-one-prompt") != null);
+
+    const turn2 = try runCliHeadless(a, cli, root, state, work, base_url, &.{ "--session", sid, "-p", "u5-turn-two-prompt" }, null);
+    try std.testing.expectEqual(@as(i32, 0), turn2.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, turn2.stderr, "Resuming:") == null);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const req2 = server.requestAt(1).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req2, "u5-turn-one-prompt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req2, "alpha-reply-marker") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req2, "u5-turn-two-prompt") != null);
+
+    const list = try core.transcript.listSessions(work, .{ .path = state }, a);
+    try std.testing.expectEqual(@as(usize, 1), list.len);
+    try std.testing.expectEqualStrings(sid, list[0].id);
 }

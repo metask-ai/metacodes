@@ -9,7 +9,12 @@ const SessionId = transcript.SessionId;
 
 pub const MAX_AMBIGUOUS_CANDIDATES: usize = 20;
 pub const DISPLAY_SEPARATOR: []const u8 = " \xc2\xb7 ";
+pub const untitled_session_label: []const u8 = "(untitled session)";
 const MIDDLE_DOT_UTF8: []const u8 = "\xc2\xb7";
+
+pub fn displayLabelOrUntitled(label: []const u8) []const u8 {
+    return if (label.len > 0) label else untitled_session_label;
+}
 
 pub const TitleSource = enum {
     user,
@@ -130,6 +135,8 @@ const PreparedItem = struct {
     effective_title: []const u8,
     title_source: TitleSource,
     norm_title: []const u8,
+    norm_title_guess: []const u8 = "",
+    norm_auto_title: []const u8 = "",
     source: []const u8,
     created_at_ms: i64,
     local_dt: LocalDateTime,
@@ -156,6 +163,9 @@ fn buildPreparedItems(
         const eff = entryEffectiveTitle(entry);
         const clean_title = try sanitizeTerminalDisplay(arena, eff.text);
         const norm_title = try normalizeText(arena, clean_title);
+        const raw_guess = if (entry.title_guess.len > 0) entry.title_guess else entry.title;
+        const norm_guess = if (eff.source != .guess and raw_guess.len > 0) try normalizeText(arena, raw_guess) else "";
+        const norm_auto = if (eff.source == .user and entry.auto_title.len > 0) try normalizeText(arena, entry.auto_title) else "";
         const src = effectiveSource(entry.creator_product, entry.writer_product);
         const created_ms = effectiveCreatedAtMs(entry);
         const created_s = @divFloor(created_ms, 1000);
@@ -167,6 +177,8 @@ fn buildPreparedItems(
             .effective_title = clean_title,
             .title_source = eff.source,
             .norm_title = norm_title,
+            .norm_title_guess = norm_guess,
+            .norm_auto_title = norm_auto,
             .source = src,
             .created_at_ms = created_ms,
             .local_dt = dt,
@@ -409,6 +421,33 @@ fn collectExactMatches(
     return matches.toOwnedSlice(arena);
 }
 
+fn collectHistoricalExactMatches(
+    arena: std.mem.Allocator,
+    prepared: []const PreparedItem,
+    q_norm: []const u8,
+    source_filter: ?[]const u8,
+) error{OutOfMemory}![]MatchedPrepared {
+    var matches = std.ArrayList(MatchedPrepared).empty;
+    if (q_norm.len == 0) return matches.toOwnedSlice(arena);
+
+    var seen_ids = std.StringHashMap(void).init(arena);
+    for (prepared) |item| {
+        if (source_filter) |src| {
+            if (!std.mem.eql(u8, item.source, src)) continue;
+        }
+        const guess_match = item.norm_title_guess.len > 0 and std.mem.eql(u8, item.norm_title_guess, q_norm);
+        const auto_match = item.norm_auto_title.len > 0 and std.mem.eql(u8, item.norm_auto_title, q_norm);
+        if (!guess_match and !auto_match) continue;
+        const gop = try seen_ids.getOrPut(item.entry.id);
+        if (gop.found_existing) continue;
+        try matches.append(arena, .{
+            .item = item,
+            .reason = .raw_title,
+        });
+    }
+    return matches.toOwnedSlice(arena);
+}
+
 fn isKnownSourceQualifier(prepared: []const PreparedItem, candidate: []const u8) bool {
     if (candidate.len == 0) return false;
     if (std.mem.eql(u8, candidate, "metacodes") or std.mem.eql(u8, candidate, "metawork")) return true;
@@ -553,11 +592,25 @@ pub fn resolve(
         return buildResolveOutcome(allocator, direct_matches, prepared.len);
     }
 
-    if (splitSourceQualifier(prepared, q)) |split| {
+    const source_split = splitSourceQualifier(prepared, q);
+    if (source_split) |split| {
         const base_norm = try normalizeText(arena, split.base_query);
         const scoped_matches = try collectExactMatches(arena, prepared, base_norm, split.source);
         if (scoped_matches.len > 0) {
             return buildResolveOutcome(allocator, scoped_matches, prepared.len);
+        }
+    }
+
+    const historical_direct = try collectHistoricalExactMatches(arena, prepared, q_norm, null);
+    if (historical_direct.len > 0) {
+        return buildResolveOutcome(allocator, historical_direct, prepared.len);
+    }
+
+    if (source_split) |split| {
+        const base_norm = try normalizeText(arena, split.base_query);
+        const historical_scoped = try collectHistoricalExactMatches(arena, prepared, base_norm, split.source);
+        if (historical_scoped.len > 0) {
+            return buildResolveOutcome(allocator, historical_scoped, prepared.len);
         }
     }
 
@@ -620,7 +673,7 @@ pub fn formatResolveError(
                 if (!shares_second) all_same_second = false;
                 const clean_label = try sanitizeTerminalDisplay(allocator, cand.display_label);
                 defer allocator.free(clean_label);
-                const shown_label = if (clean_label.len > 0) clean_label else "(untitled session)";
+                const shown_label = displayLabelOrUntitled(clean_label);
                 w.writeAll("  ") catch return error.OutOfMemory;
                 w.writeAll(shown_label) catch return error.OutOfMemory;
                 if (amb.cross_source) {
@@ -661,7 +714,7 @@ pub fn formatResolveError(
 pub fn formatResumingNotice(allocator: std.mem.Allocator, display_label: []const u8) error{OutOfMemory}![]u8 {
     const clean = try sanitizeTerminalDisplay(allocator, display_label);
     defer allocator.free(clean);
-    const shown = if (clean.len > 0) clean else "(untitled session)";
+    const shown = displayLabelOrUntitled(clean);
     return std.fmt.allocPrint(allocator, "Resuming: {s}", .{shown});
 }
 
@@ -1601,4 +1654,99 @@ test "B1 sanitizeTerminalDisplay matches terminal_title_sanitize_vectors.json ac
     try std.testing.expect(std.mem.indexOfScalar(u8, manual_msg, 0x07) == null);
     try std.testing.expect(std.mem.indexOf(u8, manual_msg, "  ab [metacodes]\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, manual_msg, "  (untitled session) [metawork]\n") != null);
+}
+
+test "resume_resolve_vectors.json supplemental R1 two-tier exact matching vectors" {
+    const a = std.testing.allocator;
+    const bytes = try readFixtureBytes(a, "tests/fixtures/resume_resolve_vectors.json");
+    defer a.free(bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const now_unix_s: i64 = @intCast(root.get("now_unix_s").?.integer);
+
+    const groups = root.get("supplemental_r1_two_tier_vectors").?.array.items;
+    try std.testing.expect(groups.len >= 4);
+
+    for (groups) |group_v| {
+        const gobj = group_v.object;
+        const tz_offset: i32 = @intCast(gobj.get("tz_offset_minutes").?.integer);
+        const dataset_arr = gobj.get("entries").?.array.items;
+        var entries = try a.alloc(transcript.SessionListEntry, dataset_arr.len);
+        defer a.free(entries);
+        var names = try a.alloc([]const u8, dataset_arr.len);
+        defer a.free(names);
+
+        for (dataset_arr, 0..) |ev, idx| {
+            const eo = ev.object;
+            names[idx] = eo.get("name").?.string;
+            const tg = eo.get("title_guess").?.string;
+            const at = eo.get("auto_title").?.string;
+            const ct = eo.get("custom_title").?.string;
+            const eff = effectiveTitle(ct, at, tg);
+            entries[idx] = .{
+                .id = eo.get("session_id").?.string,
+                .path = eo.get("session_id").?.string,
+                .title = eff.text,
+                .title_guess = tg,
+                .auto_title = at,
+                .custom_title = ct,
+                .created_at_ms = @intCast(eo.get("created_at_ms").?.integer),
+                .last_modified_ns = @as(i128, eo.get("updated_ns").?.integer),
+                .message_count = 1,
+                .model = "test-model",
+                .creator_product = eo.get("creator_product").?.string,
+                .writer_product = eo.get("writer_product").?.string,
+                .archived = eo.get("archived").?.bool,
+            };
+        }
+
+        for (gobj.get("checks").?.array.items) |cv| {
+            const co = cv.object;
+            const query = co.get("query").?.string;
+            const include_archived = if (co.get("include_archived")) |v| v.bool else false;
+            var res = try resolve(a, entries, .{
+                .query = query,
+                .include_archived = include_archived,
+                .time_context = .{
+                    .now_unix_seconds = now_unix_s,
+                    .fixed_offset_minutes = tz_offset,
+                },
+            });
+            defer res.deinit(a);
+
+            const want_kind = co.get("expect_kind").?.string;
+            if (std.mem.eql(u8, want_kind, "one")) {
+                try std.testing.expect(res == .one);
+                try std.testing.expectEqualStrings(co.get("expect_name").?.string, names[res.one.entry_index]);
+            } else if (std.mem.eql(u8, want_kind, "ambiguous")) {
+                try std.testing.expect(res == .ambiguous);
+                const want_names = co.get("expect_names").?.array.items;
+                try std.testing.expectEqual(want_names.len, res.ambiguous.candidates.len);
+                for (want_names, 0..) |wn, i| {
+                    try std.testing.expectEqualStrings(wn.string, names[res.ambiguous.candidates[i].entry_index]);
+                }
+                if (co.get("expect_cross_source")) |cs| {
+                    try std.testing.expectEqual(cs.bool, res.ambiguous.cross_source);
+                }
+                const formatted = (try formatResolveError(a, query, res)).?;
+                defer a.free(formatted);
+                for (entries) |e| {
+                    try std.testing.expect(std.mem.indexOf(u8, formatted, e.id) == null);
+                }
+                if (co.get("expect_error_contains")) |subs| {
+                    for (subs.array.items) |sub| {
+                        try std.testing.expect(std.mem.indexOf(u8, formatted, sub.string) != null);
+                    }
+                }
+            } else if (std.mem.eql(u8, want_kind, "not_found")) {
+                try std.testing.expect(res == .not_found);
+            } else if (std.mem.eql(u8, want_kind, "empty_query")) {
+                try std.testing.expect(res == .empty_query);
+            } else {
+                return error.InvalidVectorKind;
+            }
+        }
+    }
 }

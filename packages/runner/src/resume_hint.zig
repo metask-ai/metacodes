@@ -1,15 +1,76 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const transcript = @import("metacodes-internal").core.transcript;
 const session_query = @import("metacodes-internal").core.session_query;
 
-pub const WriteError = std.Io.Writer.Error || error{OutOfMemory};
+pub const HintPlatform = enum {
+    posix,
+    windows,
+
+    pub fn host() HintPlatform {
+        return if (builtin.os.tag == .windows) .windows else .posix;
+    }
+};
+
+pub const windows_fallback_note: []const u8 = "This title cannot be quoted for every Windows shell; pick the session from the list.";
+
+pub const WriteError = std.Io.Writer.Error || error{ OutOfMemory, Unquotable };
+
+pub const ResumeCommandOutcome = struct {
+    fallback: bool = false,
+};
+
+pub const FormattedResumeCommand = struct {
+    command: []u8,
+    fallback: bool,
+
+    pub fn deinit(self: FormattedResumeCommand, allocator: std.mem.Allocator) void {
+        allocator.free(self.command);
+    }
+};
+
+fn isWindowsDoubleQuotable(word: []const u8) bool {
+    if (word.len == 0 or word[word.len - 1] == '\\') return false;
+    var i: usize = 0;
+    while (i < word.len) {
+        const b = word[i];
+        if (b < 0x80) {
+            if (b < 0x20 or b == 0x7f) return false;
+            if (std.mem.indexOfScalar(u8, "\"$`%!^", b) != null) return false;
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch return false;
+        if (i + seq_len > word.len) return false;
+        const cp = std.unicode.utf8Decode(word[i .. i + seq_len]) catch return false;
+        if (cp >= 0x80 and cp <= 0x9f) return false;
+        i += seq_len;
+    }
+    return true;
+}
 
 pub fn writeShellWord(allocator: std.mem.Allocator, w: *std.Io.Writer, word: []const u8) WriteError!void {
+    return writeShellWordForPlatform(allocator, w, HintPlatform.host(), word);
+}
+
+pub fn writeShellWordForPlatform(
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    platform: HintPlatform,
+    word: []const u8,
+) WriteError!void {
+    const extra: []const u8 = switch (platform) {
+        .posix => "/._-+,:@%=",
+        .windows => "/\\._-+,:@=",
+    };
     const bare = word.len > 0 and for (word) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "/._-+,:@%=", c) != null)) break false;
+        if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, extra, c) != null)) break false;
     } else true;
     if (bare) return w.writeAll(word);
-    try writeSingleQuoted(allocator, w, word);
+    switch (platform) {
+        .posix => try writeSingleQuoted(allocator, w, word),
+        .windows => try writeDoubleQuoted(w, word),
+    }
 }
 
 pub fn writeSingleQuoted(allocator: std.mem.Allocator, w: *std.Io.Writer, word: []const u8) WriteError!void {
@@ -22,6 +83,13 @@ pub fn writeSingleQuoted(allocator: std.mem.Allocator, w: *std.Io.Writer, word: 
     try w.writeByte('\'');
 }
 
+pub fn writeDoubleQuoted(w: *std.Io.Writer, word: []const u8) WriteError!void {
+    if (!isWindowsDoubleQuotable(word)) return error.Unquotable;
+    try w.writeByte('"');
+    try w.writeAll(word);
+    try w.writeByte('"');
+}
+
 pub fn writeResumeCommand(
     allocator: std.mem.Allocator,
     w: *std.Io.Writer,
@@ -30,37 +98,112 @@ pub fn writeResumeCommand(
     sessions_dir: ?[]const u8,
     target_label: []const u8,
     model: ?[]const u8,
-) WriteError!void {
-    try writeShellWord(allocator, w, command_name);
+) WriteError!ResumeCommandOutcome {
+    return writeResumeCommandForPlatform(
+        allocator,
+        w,
+        HintPlatform.host(),
+        command_name,
+        state_dir,
+        sessions_dir,
+        target_label,
+        model,
+    );
+}
+
+pub fn writeResumeCommandForPlatform(
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    platform: HintPlatform,
+    command_name: []const u8,
+    state_dir: ?[]const u8,
+    sessions_dir: ?[]const u8,
+    target_label: []const u8,
+    model: ?[]const u8,
+) WriteError!ResumeCommandOutcome {
+    try writeShellWordForPlatform(allocator, w, platform, command_name);
     if (state_dir) |dir| {
         if (dir.len > 0) {
             try w.writeAll(" --state-dir ");
-            try writeShellWord(allocator, w, dir);
+            try writeShellWordForPlatform(allocator, w, platform, dir);
         }
     }
     if (sessions_dir) |dir| {
         if (dir.len > 0) {
             try w.writeAll(" --sessions-dir ");
-            try writeShellWord(allocator, w, dir);
+            try writeShellWordForPlatform(allocator, w, platform, dir);
         }
     }
     const clean_target = try session_query.sanitizeTerminalDisplay(allocator, target_label);
     defer allocator.free(clean_target);
+    var fallback = false;
     if (clean_target.len == 0) {
         try w.writeAll(" --resume");
-    } else if (clean_target[0] == '-') {
-        try w.writeAll(" --resume=");
-        try writeSingleQuoted(allocator, w, clean_target);
-    } else {
-        try w.writeAll(" --resume ");
-        try writeSingleQuoted(allocator, w, clean_target);
+    } else switch (platform) {
+        .posix => {
+            if (clean_target[0] == '-') {
+                try w.writeAll(" --resume=");
+                try writeSingleQuoted(allocator, w, clean_target);
+            } else {
+                try w.writeAll(" --resume ");
+                try writeSingleQuoted(allocator, w, clean_target);
+            }
+        },
+        .windows => {
+            if (isWindowsDoubleQuotable(clean_target)) {
+                if (clean_target[0] == '-') {
+                    try w.writeAll(" --resume=");
+                    try writeDoubleQuoted(w, clean_target);
+                } else {
+                    try w.writeAll(" --resume ");
+                    try writeDoubleQuoted(w, clean_target);
+                }
+            } else {
+                try w.writeAll(" --resume");
+                fallback = true;
+            }
+        },
     }
     if (model) |name| {
         if (name.len > 0) {
             try w.writeAll(" --model ");
-            try writeShellWord(allocator, w, name);
+            try writeShellWordForPlatform(allocator, w, platform, name);
         }
     }
+    return .{ .fallback = fallback };
+}
+
+pub fn formatResumeCommandForPlatform(
+    allocator: std.mem.Allocator,
+    platform: HintPlatform,
+    command_name: []const u8,
+    state_dir: ?[]const u8,
+    sessions_dir: ?[]const u8,
+    target_label: []const u8,
+    model: ?[]const u8,
+) error{OutOfMemory}!?FormattedResumeCommand {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const outcome = writeResumeCommandForPlatform(
+        allocator,
+        &aw.writer,
+        platform,
+        command_name,
+        state_dir,
+        sessions_dir,
+        target_label,
+        model,
+    ) catch |err| switch (err) {
+        error.Unquotable => {
+            aw.deinit();
+            return null;
+        },
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return .{
+        .command = try aw.toOwnedSlice(),
+        .fallback = outcome.fallback,
+    };
 }
 
 pub const SessionDisplay = struct {
@@ -82,7 +225,7 @@ pub fn resolveSessionDisplay(
 ) error{OutOfMemory}!SessionDisplay {
     const list = transcript.listSessionsMerged(cwd, .{ .path = sessions_dir }, legacy_root, allocator) catch {
         return .{
-            .display_label = try allocator.dupe(u8, "(untitled session)"),
+            .display_label = try allocator.dupe(u8, session_query.untitled_session_label),
             .hint_target = try allocator.dupe(u8, ""),
         };
     };
@@ -100,7 +243,7 @@ pub fn resolveSessionDisplay(
         if (clean_label.len == 0) {
             allocator.free(clean_label);
             return .{
-                .display_label = try allocator.dupe(u8, "(untitled session)"),
+                .display_label = try allocator.dupe(u8, session_query.untitled_session_label),
                 .hint_target = try allocator.dupe(u8, ""),
             };
         }
@@ -143,7 +286,7 @@ pub fn resolveSessionDisplay(
     }
 
     return .{
-        .display_label = try allocator.dupe(u8, "(untitled session)"),
+        .display_label = try allocator.dupe(u8, session_query.untitled_session_label),
         .hint_target = try allocator.dupe(u8, ""),
     };
 }
@@ -152,23 +295,114 @@ test "writeResumeCommand formats flags and shell quoting" {
     const a = std.testing.allocator;
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try writeResumeCommand(a, &w, "metacodes", null, null, "fix the build", null);
+    const r1 = try writeResumeCommandForPlatform(a, &w, .posix, "metacodes", null, null, "fix the build", null);
+    try std.testing.expect(!r1.fallback);
     try std.testing.expectEqualStrings("metacodes --resume 'fix the build'", w.buffered());
 
     w = .fixed(&buf);
-    try writeResumeCommand(a, &w, "mc", "/srv/my state", "/srv/it's sessions", "it's broken · 12-19 16:56", "claude sonnet");
+    const r2 = try writeResumeCommandForPlatform(a, &w, .posix, "mc", "/srv/my state", "/srv/it's sessions", "it's broken · 12-19 16:56", "claude sonnet");
+    try std.testing.expect(!r2.fallback);
     try std.testing.expectEqualStrings(
         "mc --state-dir '/srv/my state' --sessions-dir '/srv/it'\\''s sessions' --resume 'it'\\''s broken · 12-19 16:56' --model 'claude sonnet'",
         w.buffered(),
     );
 
     w = .fixed(&buf);
-    try writeResumeCommand(a, &w, "metacodes", null, null, "-leading-dash", null);
+    const r3 = try writeResumeCommandForPlatform(a, &w, .posix, "metacodes", null, null, "-leading-dash", null);
+    try std.testing.expect(!r3.fallback);
     try std.testing.expectEqualStrings("metacodes --resume='-leading-dash'", w.buffered());
 
     w = .fixed(&buf);
-    try writeResumeCommand(a, &w, "metacodes", null, null, "", "claude sonnet");
+    const r4 = try writeResumeCommandForPlatform(a, &w, .posix, "metacodes", null, null, "", "claude sonnet");
+    try std.testing.expect(!r4.fallback);
     try std.testing.expectEqualStrings("metacodes --resume --model 'claude sonnet'", w.buffered());
+}
+
+test "B1 resume_hint_quote_vectors.json matches all 28 POSIX and Windows vectors" {
+    const a = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/fixtures/resume_hint_quote_vectors.json", a, .limited(64 * 1024));
+    defer a.free(bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings(windows_fallback_note, root.get("fallback_note").?.string);
+
+    const cases = root.get("cases").?.array.items;
+    try std.testing.expectEqual(@as(usize, 28), cases.len);
+
+    for (cases) |case_v| {
+        const obj = case_v.object;
+        const plat_str = obj.get("platform").?.string;
+        const platform: HintPlatform = if (std.mem.eql(u8, plat_str, "windows")) .windows else .posix;
+        const label = obj.get("label").?.string;
+        const state_dir: ?[]const u8 = if (obj.get("state_dir")) |v| if (v == .string) v.string else null else null;
+        const sessions_dir: ?[]const u8 = if (obj.get("sessions_dir")) |v| if (v == .string) v.string else null else null;
+        const want_fallback = obj.get("fallback").?.bool;
+        const want_cmd = obj.get("command").?;
+
+        const got = try formatResumeCommandForPlatform(a, platform, "metacodes", state_dir, sessions_dir, label, null);
+        if (want_cmd == .null) {
+            try std.testing.expect(got == null);
+            continue;
+        }
+        try std.testing.expect(got != null);
+        defer got.?.deinit(a);
+        try std.testing.expectEqualStrings(want_cmd.string, got.?.command);
+        try std.testing.expectEqual(want_fallback, got.?.fallback);
+    }
+}
+
+test "B1 Windows shell probe verifies cmd.exe and PowerShell argv parsing for quoted resume hints" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const tools_common = @import("metacodes-internal").tools.common;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "echo_args.cmd",
+        .data = "@echo off\r\necho [%~1][%~2]\r\n",
+    });
+    const probe_cmd = try std.fs.path.join(a, &.{ root, "echo_args.cmd" });
+    defer a.free(probe_cmd);
+
+    const ProbeCase = struct { label: []const u8, expect_arg1: []const u8, expect_arg2: []const u8 };
+    const probe_cases = [_]ProbeCase{
+        .{ .label = "fix the build", .expect_arg1 = "--resume", .expect_arg2 = "fix the build" },
+        .{ .label = "it's broken", .expect_arg1 = "--resume", .expect_arg2 = "it's broken" },
+        .{ .label = "-leading-dash", .expect_arg1 = "--resume=-leading-dash", .expect_arg2 = "" },
+    };
+
+    for (probe_cases) |pc| {
+        const formatted = (try formatResumeCommandForPlatform(a, .windows, probe_cmd, null, null, pc.label, null)).?;
+        defer formatted.deinit(a);
+        try std.testing.expect(!formatted.fallback);
+        const want_line = try std.fmt.allocPrint(a, "[{s}][{s}]", .{ pc.expect_arg1, pc.expect_arg2 });
+        defer a.free(want_line);
+
+        const cmd_z = try a.dupeZ(u8, formatted.command);
+        defer a.free(cmd_z);
+        var cmd_argv = [_]?[*:0]const u8{ "cmd.exe", "/d", "/c", cmd_z.ptr, null };
+        const cmd_out = try tools_common.spawnCaptureWithStderrTimed(&cmd_argv, a, null, 30_000, null, tools_common.MAX_SPAWN_CAPTURE_BYTES, root);
+        defer a.free(cmd_out.stdout);
+        defer a.free(cmd_out.stderr);
+        try std.testing.expectEqual(@as(i32, 0), cmd_out.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, cmd_out.stdout, want_line) != null);
+
+        const args_tail = std.mem.trimStart(u8, formatted.command[probe_cmd.len..], " ");
+        const ps_script = try std.fmt.allocPrint(a, "& {{ param($a,$b) Write-Output \"[$a][$b]\" }} {s}", .{args_tail});
+        defer a.free(ps_script);
+        const ps_z = try a.dupeZ(u8, ps_script);
+        defer a.free(ps_z);
+        var ps_argv = [_]?[*:0]const u8{ "powershell", "-NoProfile", "-Command", ps_z.ptr, null };
+        const ps_out = try tools_common.spawnCaptureWithStderrTimed(&ps_argv, a, null, 30_000, null, tools_common.MAX_SPAWN_CAPTURE_BYTES, root);
+        defer a.free(ps_out.stdout);
+        defer a.free(ps_out.stderr);
+        try std.testing.expectEqual(@as(i32, 0), ps_out.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, ps_out.stdout, want_line) != null);
+    }
 }
 
 test "B1 resume_hint sanitizes terminal escapes in writeSingleQuoted, writeResumeCommand, and resolveSessionDisplay with round-trip and fallback" {
@@ -198,7 +432,8 @@ test "B1 resume_hint sanitizes terminal escapes in writeSingleQuoted, writeResum
     }
 
     var only_esc_w: std.Io.Writer = .fixed(&buf);
-    try writeResumeCommand(a, &only_esc_w, "metacodes", null, null, "\x1b]0;pwn\x07", null);
+    const esc_res = try writeResumeCommandForPlatform(a, &only_esc_w, .posix, "metacodes", null, null, "\x1b]0;pwn\x07", null);
+    try std.testing.expect(!esc_res.fallback);
     try std.testing.expectEqualStrings("metacodes --resume", only_esc_w.buffered());
 
     var tmp = std.testing.tmpDir(.{});
@@ -276,11 +511,12 @@ test "B1 resume_hint sanitizes terminal escapes in writeSingleQuoted, writeResum
     try std.testing.expectEqualStrings("", disp_collided.hint_target);
 
     var fallback_w: std.Io.Writer = .fixed(&buf);
-    try writeResumeCommand(a, &fallback_w, "metacodes", null, null, disp_collided.hint_target, null);
+    const fb_res = try writeResumeCommandForPlatform(a, &fallback_w, .posix, "metacodes", null, null, disp_collided.hint_target, null);
+    try std.testing.expect(!fb_res.fallback);
     try std.testing.expectEqualStrings("metacodes --resume", fallback_w.buffered());
 
     const disp_empty = try resolveSessionDisplay(a, sessions, null, work, sid_empty);
     defer disp_empty.deinit(a);
-    try std.testing.expectEqualStrings("(untitled session)", disp_empty.display_label);
+    try std.testing.expectEqualStrings(session_query.untitled_session_label, disp_empty.display_label);
     try std.testing.expectEqualStrings("", disp_empty.hint_target);
 }

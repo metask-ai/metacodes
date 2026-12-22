@@ -973,7 +973,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
 
     // Headless 模式：`-p "..."` / stdin pipe → 跑单次 prompt 后退出，不进 REPL。
     if (config.prompt) |p| {
-        if (config.resume_session != null) {
+        if (config.resume_session != null or (config.session_id != null and app.hasPersistedTranscript())) {
             _ = app.resumePersistedConversation() catch |err| {
                 var buf: [256]u8 = undefined;
                 const reason = switch (err) {
@@ -991,7 +991,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 if (session_query.formatResumingNotice(allocator, label)) |notice| {
                     std.debug.print("{s}\n", .{notice});
                 } else |_| {
-                    std.debug.print("Resuming: (untitled session)\n", .{});
+                    std.debug.print("Resuming: {s}\n", .{session_query.untitled_session_label});
                 }
             }
         }
@@ -1042,7 +1042,7 @@ fn sessionFailure(app: *app_mod.App, operation: []const u8, reason: []const u8) 
 pub fn formatResumeFailure(allocator: std.mem.Allocator, display_label: []const u8, reason: []const u8) error{OutOfMemory}![]u8 {
     const clean = try session_query.sanitizeTerminalDisplay(allocator, display_label);
     defer allocator.free(clean);
-    const shown = if (clean.len > 0) clean else "(untitled session)";
+    const shown = session_query.displayLabelOrUntitled(clean);
     return std.fmt.allocPrint(allocator, "error: cannot resume session '{s}': {s}", .{ shown, reason });
 }
 
@@ -1620,7 +1620,7 @@ fn resolveResumeSession(
     };
     const owned_label = if (clean_label.len > 0) clean_label else blk: {
         allocator.free(clean_label);
-        break :blk allocator.dupe(u8, "(untitled session)") catch {
+        break :blk allocator.dupe(u8, session_query.untitled_session_label) catch {
             std.debug.print("error: --resume: out of memory\n", .{});
             return error.ResumeTargetNotFound;
         };
