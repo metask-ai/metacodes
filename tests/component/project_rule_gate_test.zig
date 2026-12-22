@@ -5140,7 +5140,8 @@ test "L2 #445 SessionHost project rules: an enforced Session's Runs are gated by
     defer allocator.free(solo_dir);
     const ignored_dir = try std.fmt.allocPrint(allocator, "{s}/sessions/ignored", .{root});
     defer allocator.free(ignored_dir);
-    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/sessions/project-rules", .{root});
+    const root_hash = try cc.transcript.sessionCwdHash(allocator, root);
+    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ root, root_hash[0..] });
     defer allocator.free(rules_dir);
     const project = cc.project_rule_bundle.projectIdentity(root);
     const checker_path_z = try allocator.dupeZ(u8, config.checker_path);
@@ -5189,6 +5190,7 @@ test "L2 #445 SessionHost project rules: an enforced Session's Runs are gated by
         .base_url = url,
         .permission_mode = .bypass_permissions,
         .workspace = .{ .root = root, .home = root, .state_root = root, .shell = .disabled },
+        .rules_state_root = root,
         .allowed_tools = &.{ "Write", "TeamCreate" },
         .run_journal = .{ .exact_root = lead_dir },
         .run_control = .{ .project_rules = .enforced },

@@ -1286,6 +1286,132 @@ test "L2 project_rules: AgentSession enforces real active bundle from state_root
     try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
 }
 
+test "L2 project_rules R4-F1: default AgentSession without rules_state_root fails closed with ProjectRulesStateRootUnavailable" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const work_dir = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(work_dir);
+    const sessions_root = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_root);
+    try util_fs.mkdirParents(work_dir);
+    try util_fs.mkdirParents(sessions_root);
+
+    const target_file = try std.fmt.allocPrint(a, "{s}/should-not-exist.txt", .{work_dir});
+    defer a.free(target_file);
+    const write_sse = try writeToolUseSse(a, target_file);
+    defer a.free(write_sse);
+
+    const harness = @import("harness");
+    var server = try harness.MockServer.startCassette(&.{ write_sse, RULE_FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const runtime = try core.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{"Write"} });
+    defer runtime.destroy() catch unreachable;
+
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .base_url = url,
+        .permission_mode = .accept_edits,
+        .workspace = .{ .root = work_dir, .home = work_dir, .state_root = sessions_root },
+        .sessions_root = sessions_root,
+        .run_journal = .{ .saved_session = .{ .state_root = .{ .path = sessions_root }, .cwd = work_dir } },
+        .run_control = .{ .project_rules = .enforced },
+        .allowed_tools = &.{"Write"},
+    });
+    defer session.destroy() catch {};
+
+    const Sink = struct {
+        fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.ui_event.CoreEvent) bool {
+            return true;
+        }
+    };
+    var sink_ctx: u8 = 0;
+
+    try std.testing.expect(session.require_rules_state_root);
+    try std.testing.expectError(error.ProjectRulesStateRootUnavailable, session.runText(1, "write a file", 4, .{ .ctx = &sink_ctx, .emit = Sink.emit }));
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    try std.testing.expect(!try pathExists(a, target_file));
+}
+
+test "L2 project_rules R4-F1: default SessionHost without rules_state_root fails closed with ProjectRulesStateRootUnavailable" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const work_dir = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(work_dir);
+    const sessions_root = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_root);
+    try util_fs.mkdirParents(work_dir);
+    try util_fs.mkdirParents(sessions_root);
+
+    const target_file = try std.fmt.allocPrint(a, "{s}/host-should-not-exist.txt", .{work_dir});
+    defer a.free(target_file);
+    const write_sse = try writeToolUseSse(a, target_file);
+    defer a.free(write_sse);
+
+    const harness = @import("harness");
+    var server = try harness.MockServer.startCassette(&.{ write_sse, RULE_FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const runtime = try core.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{"Write"} });
+    defer runtime.destroy() catch unreachable;
+    var host = SessionHost.init(a, runtime, .{ .transcripts = true });
+    defer host.deinit();
+
+    const hosted = try host.open(.{
+        .config = .{
+            .provider_kind = .anthropic,
+            .api_key = "test-key",
+            .model = "test-model",
+            .base_url = url,
+            .permission_mode = .accept_edits,
+            .workspace = .{ .root = work_dir, .home = work_dir, .state_root = sessions_root },
+            .sessions_root = sessions_root,
+            .run_journal = .{ .saved_session = .{ .state_root = .{ .path = sessions_root }, .cwd = work_dir } },
+            .run_control = .{ .project_rules = .enforced },
+            .allowed_tools = &.{"Write"},
+        },
+    });
+    defer host.release(hosted);
+
+    try hosted.submit(.{ .text = "write a file" });
+    var cursor: usize = 0;
+    var saw_unavailable = false;
+    var attempts: usize = 0;
+    while (!saw_unavailable and attempts < 64) : (attempts += 1) {
+        var start: usize = 0;
+        if (try hosted.journal.waitSinceFrom(a, cursor, 5000, &start)) |lines| {
+            defer {
+                for (lines) |line| a.free(line);
+                a.free(lines);
+            }
+            for (lines) |line| {
+                if (std.mem.indexOf(u8, line, "\"stop_reason\":null,\"error_name\":\"ProjectRulesStateRootUnavailable\"") != null) {
+                    saw_unavailable = true;
+                    break;
+                }
+            }
+            cursor = start + lines.len;
+        } else break;
+    }
+    try std.testing.expect(saw_unavailable);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    try std.testing.expect(!try pathExists(a, target_file));
+}
+
 test "L2 project_rules: headless -p enforces real active bundle from state_root when sessions_root is separate and blocks Write" {
     if (is_windows) return error.SkipZigTest;
     const a = std.testing.allocator;

@@ -10949,14 +10949,18 @@ fn sessionRunInputImpl(
         self.core_session.auto_title_override != false)
     {
         if (self.transcript_writer) |*w| {
-            if (!w.hasExistingTitle() and self.core_session.selectAutoTitleProfile() != null) {
-                if (constraints) |owned| {
-                    if (owned.native().request_gate) |gate| {
-                        if (!gate.allowsRequest(.{
-                            .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
-                            .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
-                        })) {
-                            autotitle_gate_allowed = false;
+            if (!w.hasExistingTitle()) {
+                const profile_opt = self.core_session.selectAutoTitleProfileOwned(allocator) catch null;
+                if (profile_opt) |profile| {
+                    profile.deinit(allocator);
+                    if (constraints) |owned| {
+                        if (owned.native().request_gate) |gate| {
+                            if (!gate.allowsRequest(.{
+                                .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
+                                .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
+                            })) {
+                                autotitle_gate_allowed = false;
+                            }
                         }
                     }
                 }

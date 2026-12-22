@@ -2252,8 +2252,8 @@ test "L2 #445 SessionHost project rules: an enforced Session opens the daemon's 
     defer a.free(enforced_root);
     const ignored_root = try std.fmt.allocPrint(a, "{s}/ignored", .{state});
     defer a.free(ignored_root);
-    // The daemon's layout: the bundle beside the session directories.
-    const rules_dir = try std.fmt.allocPrint(a, "{s}/project-rules", .{state});
+    const ws_hash = try cc.transcript.sessionCwdHash(a, workspace);
+    const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state, ws_hash[0..] });
     defer a.free(rules_dir);
     try writeFileUnder(rules_dir, cc.project_rule_bundle.ACTIVE_FILE, "{}");
     // A kernel configuration that cannot be used (a path without its
@@ -2282,6 +2282,7 @@ test "L2 #445 SessionHost project rules: an enforced Session opens the daemon's 
     try std.testing.expectError(error.RunControlRequiresRunJournal, host.open(.{ .config = ephemeral }));
 
     var enforced_config = baseConfig(url, workspace, home, &.{});
+    enforced_config.rules_state_root = state;
     enforced_config.run_journal = .{ .exact_root = enforced_root };
     enforced_config.run_control = .{ .project_rules = .enforced };
     const enforced = try host.open(.{ .config = enforced_config });
@@ -2354,7 +2355,8 @@ test "L2 #445 SessionHost project rules: a resumption the rules refuse fails tha
     const state = try subdir(&tmp, "state", &state_buf);
     const journal_root = try std.fmt.allocPrint(a, "{s}/sessions", .{state});
     defer a.free(journal_root);
-    const rules_dir = try std.fmt.allocPrint(a, "{s}/project-rules", .{state});
+    const ws_hash = try cc.transcript.sessionCwdHash(a, workspace);
+    const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state, ws_hash[0..] });
     defer a.free(rules_dir);
     const active = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ rules_dir, cc.project_rule_bundle.ACTIVE_FILE }, 0);
     defer a.free(active);
@@ -2375,6 +2377,7 @@ test "L2 #445 SessionHost project rules: a resumption the rules refuse fails tha
     const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &tools });
     defer runtime.destroy() catch unreachable;
     var config = baseConfig(url, workspace, home, &tools);
+    config.rules_state_root = state;
     config.run_journal = .{ .exact_root = journal_root };
     config.run_control = .{ .project_rules = .enforced };
 
