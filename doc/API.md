@@ -2120,13 +2120,18 @@ for `-p` and `serve`, and the log while the built-in Zig interface
 owns the terminal.
 
 A protected path is recognized however a call spells it. `/` and `\` both
-separate segments and names compare ASCII case-insensitively, so `.ENV`,
-`.git\config` and `.GIT/config` are `.env` and `.git/config`; the letters a
-case-insensitive volume such as macOS's default APFS reads as ASCII letters
-compare as those letters too (`ß` and `ẞ` as `ss`, `ſ` as `s`, the Kelvin
-sign as `k`, the ligatures `ﬀ` `ﬁ` `ﬂ` `ﬃ` `ﬄ` `ﬅ` `ﬆ` as the letters they
-join), so `.proﬁle` and `.ßh/authorized_keys` are `.profile` and
-`.ssh/authorized_keys` even before the file exists; a segment's
+separate segments and names compare case-insensitively, so `.ENV`,
+`.git\config` and `.GIT/config` are `.env` and `.git/config`. Names compare
+character by character the way a case-insensitive, normalization-insensitive
+volume such as macOS's default APFS reads them: Unicode case folding (`ß` and
+`ẞ` as `ss`, `ſ` as `s`, the Kelvin sign as `k`, the ligatures `ﬀ` `ﬁ` `ﬂ`
+`ﬃ` `ﬄ` `ﬅ` `ﬆ` as the letters they join, `ı` as `i`), composed and
+decomposed forms as one (`é` and `e` followed by a combining acute, `が` and
+`か` followed by a combining voiced mark, a compatibility ideograph and its
+unified ideograph), and Default_Ignorable code points such as zero-width
+joiners left out, so `.proﬁle`, `.e<U+200C>nv` and `.ßh/authorized_keys` are
+`.profile`, `.env` and `.ssh/authorized_keys` even before the file exists,
+while two different words in any script stay different; a segment's
 trailing dots and spaces and an NTFS stream suffix (`:name`) are ignored, and
 `.docker/config.json` and `.kube/config` match the path's last two segments.
 The check reads the path the tool opens (Write's `file_path` or `path`, Edit's
@@ -2153,9 +2158,20 @@ path matches. When no physical path can be worked out, including through a
 dangling link, both checks fail closed: an allow rule and the
 working-directory check do not match, and a deny or ask rule matches. Deny and
 ask path rules match as the protected paths do on every platform; an allow path
-rule matches as the host opens files: case-insensitively with both separators
-on Windows, and case-sensitively with `/` only elsewhere, where a differently
-spelled path asks instead.
+rule matches as the host opens files: ASCII case-insensitively with both
+separators on Windows, and byte for byte with `/` only elsewhere, where a
+differently spelled path asks instead.
+
+Write, Edit, NotebookEdit and ApplyPatch write only the file that was checked.
+The physical path of the target is worked out when the call is checked, before
+and after the decision, and again when the file is opened, before and after
+any missing parent directories are created on that physical path; when the
+two differ the call is denied or the write refused, and nothing is written.
+The file is then opened so that no link can appear on the way (`O_NOFOLLOW_ANY`
+on macOS, a per-directory `openat` walk with `O_NOFOLLOW` on Linux, and on
+Windows an open that refuses reparse points, compares the handle's final path
+and truncates only after that check). A link that already points inside the
+workspace keeps receiving the write at its target.
 
 AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
 and `disableAutoMode` do not apply to them; the host decides which modes it offers.

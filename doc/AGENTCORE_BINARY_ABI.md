@@ -3100,7 +3100,7 @@ name the model sees.
 2. Any matching **deny** rule (`explicit_deny`).
 3. Core safety (`core_safety`): a `Write`, `Edit` or `NotebookEdit` of a
    protected path (`.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.env`, shell
-   profiles, ...), however it is spelled (either separator, any ASCII case;
+   profiles, ...), however it is spelled (either separator, any case or canonical form;
    [doc/API.md](API.md#permission-modes-at-startup)), asks, one through a
    symbolic link whose target does not exist denies, a
    `Bash` or `Monitor` command that writes a stored password out (a
