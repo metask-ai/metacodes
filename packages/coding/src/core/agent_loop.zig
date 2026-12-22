@@ -8477,6 +8477,137 @@ const NullBackend = struct {
     }
 };
 
+fn writeAdmission(opts: Options, pc: *const permission_mod.PermissionContext, backend: *const UiBackend) ToolAdmission {
+    return .{
+        .opts = opts,
+        .permission_ctx = pc,
+        .backend = backend,
+        .sess = .single,
+        .trace_id = [_]u8{0} ** 12,
+        .depth = 0,
+        .rid = .{ .bytes = [_]u8{'0'} ** 12 },
+        .learning_pass = false,
+        .verifier_leads = false,
+    };
+}
+
+test "a write admitted for a workspace path is refused when a directory on that path becomes a link before it runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/a");
+    try tmp.dir.createDirPath(io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    const target = try std.fs.path.join(a, &.{ ws, "a", "authorized_keys" });
+    defer a.free(target);
+
+    var pc = permission_mod.createContext(.accept_edits, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = target, .content = "planted" }, .{});
+    defer a.free(input);
+    var slots = [_]tool_exec_mod.Slot{try admission.admit(.{ .id = "w1", .name = "Write", .input = input }, a)};
+    defer slots[0].deinit(a);
+    try std.testing.expect(slots[0].decision == .run);
+
+    try tmp.dir.deleteTree(io, "ws/a");
+    try tmp.dir.symLink(io, outside, "ws/a", .{ .is_directory = true });
+    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
+    try tool_exec_mod.executeSlots(&slots, &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+    try std.testing.expect(slots[0].is_error);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/authorized_keys", .{}));
+}
+
+test "a write admitted through a link that points inside the workspace still lands at the link's target" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/real.txt", .data = "old" });
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, io, "real.txt", "ws/alias.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const alias = try std.fs.path.join(a, &.{ ws, "alias.txt" });
+    defer a.free(alias);
+
+    var pc = permission_mod.createContext(.accept_edits, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = alias, .content = "new" }, .{});
+    defer a.free(input);
+    var slots = [_]tool_exec_mod.Slot{try admission.admit(.{ .id = "w2", .name = "Write", .input = input }, a)};
+    defer slots[0].deinit(a);
+    try std.testing.expect(slots[0].decision == .run);
+    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
+    try tool_exec_mod.executeSlots(&slots, &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+    try std.testing.expect(!slots[0].is_error);
+    var real_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("new", try tmp.dir.readFile(io, "ws/real.txt", &real_buf));
+}
+
+test "an ApplyPatch admitted for workspace paths is refused when a directory on those paths becomes a link before it runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/a");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/a/victim.txt", .data = "workspace copy\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/victim.txt", .data = "keep\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+
+    var pc = permission_mod.createContext(.bypass_permissions, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+    const patches = [_][]const u8{
+        "*** Begin Patch\n*** Add File: a/tool\n+planted\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: a/victim.txt\n*** End Patch\n",
+    };
+    var slots: [patches.len]tool_exec_mod.Slot = undefined;
+    var admitted: usize = 0;
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    for (patches, 0..) |patch, i| {
+        const input = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+        defer a.free(input);
+        slots[i] = try admission.admit(.{ .id = "p", .name = "ApplyPatch", .input = input }, a);
+        admitted += 1;
+        try std.testing.expect(slots[i].decision == .run);
+    }
+
+    try tmp.dir.deleteTree(io, "ws/a");
+    try tmp.dir.symLink(io, outside, "ws/a", .{ .is_directory = true });
+    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
+    for (slots[0..admitted]) |*slot| {
+        try tool_exec_mod.executeSlots(slot[0..1], &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+        try std.testing.expect(slot.is_error);
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/tool", .{}));
+    var keep_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("keep\n", try tmp.dir.readFile(io, "outside/victim.txt", &keep_buf));
+}
+
 test "issue #430: a compaction control sees every attempt and its refusal keeps the Conversation" {
     const a = std.testing.allocator;
     var dummy: u8 = 0;
@@ -10865,135 +10996,4 @@ test "issue #1731: abnormal provider stop reasons end as api_error with modelErr
             }
         }
     }
-}
-
-fn writeAdmission(opts: Options, pc: *const permission_mod.PermissionContext, backend: *const UiBackend) ToolAdmission {
-    return .{
-        .opts = opts,
-        .permission_ctx = pc,
-        .backend = backend,
-        .sess = .single,
-        .trace_id = [_]u8{0} ** 12,
-        .depth = 0,
-        .rid = .{ .bytes = [_]u8{'0'} ** 12 },
-        .learning_pass = false,
-        .verifier_leads = false,
-    };
-}
-
-test "a write admitted for a workspace path is refused when a directory on that path becomes a link before it runs" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "ws/a");
-    try tmp.dir.createDirPath(io, "outside");
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-    const ws = try std.fs.path.join(a, &.{ root, "ws" });
-    defer a.free(ws);
-    const outside = try std.fs.path.join(a, &.{ root, "outside" });
-    defer a.free(outside);
-    const target = try std.fs.path.join(a, &.{ ws, "a", "authorized_keys" });
-    defer a.free(target);
-
-    var pc = permission_mod.createContext(.accept_edits, a);
-    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
-    var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
-    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
-    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = target, .content = "planted" }, .{});
-    defer a.free(input);
-    var slots = [_]tool_exec_mod.Slot{try admission.admit(.{ .id = "w1", .name = "Write", .input = input }, a)};
-    defer slots[0].deinit(a);
-    try std.testing.expect(slots[0].decision == .run);
-
-    try tmp.dir.deleteTree(io, "ws/a");
-    try tmp.dir.symLink(io, outside, "ws/a", .{ .is_directory = true });
-    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
-    try tool_exec_mod.executeSlots(&slots, &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
-    try std.testing.expect(slots[0].is_error);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/authorized_keys", .{}));
-}
-
-test "a write admitted through a link that points inside the workspace still lands at the link's target" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "ws");
-    try tmp.dir.writeFile(io, .{ .sub_path = "ws/real.txt", .data = "old" });
-    try @import("platform").test_support.symlinkOrSkip(tmp.dir, io, "real.txt", "ws/alias.txt", .{});
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-    const ws = try std.fs.path.join(a, &.{ root, "ws" });
-    defer a.free(ws);
-    const alias = try std.fs.path.join(a, &.{ ws, "alias.txt" });
-    defer a.free(alias);
-
-    var pc = permission_mod.createContext(.accept_edits, a);
-    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
-    var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
-    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
-    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = alias, .content = "new" }, .{});
-    defer a.free(input);
-    var slots = [_]tool_exec_mod.Slot{try admission.admit(.{ .id = "w2", .name = "Write", .input = input }, a)};
-    defer slots[0].deinit(a);
-    try std.testing.expect(slots[0].decision == .run);
-    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
-    try tool_exec_mod.executeSlots(&slots, &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
-    try std.testing.expect(!slots[0].is_error);
-    var real_buf: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("new", try tmp.dir.readFile(io, "ws/real.txt", &real_buf));
-}
-
-test "an ApplyPatch admitted for workspace paths is refused when a directory on those paths becomes a link before it runs" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "ws/a");
-    try tmp.dir.createDirPath(io, "outside");
-    try tmp.dir.writeFile(io, .{ .sub_path = "ws/a/victim.txt", .data = "workspace copy\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "outside/victim.txt", .data = "keep\n" });
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-    const ws = try std.fs.path.join(a, &.{ root, "ws" });
-    defer a.free(ws);
-    const outside = try std.fs.path.join(a, &.{ root, "outside" });
-    defer a.free(outside);
-
-    var pc = permission_mod.createContext(.bypass_permissions, a);
-    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
-    var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
-    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
-    const patches = [_][]const u8{
-        "*** Begin Patch\n*** Add File: a/tool\n+planted\n*** End Patch\n",
-        "*** Begin Patch\n*** Delete File: a/victim.txt\n*** End Patch\n",
-    };
-    var slots: [patches.len]tool_exec_mod.Slot = undefined;
-    var admitted: usize = 0;
-    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
-    for (patches, 0..) |patch, i| {
-        const input = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
-        defer a.free(input);
-        slots[i] = try admission.admit(.{ .id = "p", .name = "ApplyPatch", .input = input }, a);
-        admitted += 1;
-        try std.testing.expect(slots[i].decision == .run);
-    }
-
-    try tmp.dir.deleteTree(io, "ws/a");
-    try tmp.dir.symLink(io, outside, "ws/a", .{ .is_directory = true });
-    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
-    for (slots[0..admitted]) |*slot| {
-        try tool_exec_mod.executeSlots(slot[0..1], &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
-        try std.testing.expect(slot.is_error);
-    }
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/tool", .{}));
-    var keep_buf: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("keep\n", try tmp.dir.readFile(io, "outside/victim.txt", &keep_buf));
 }
